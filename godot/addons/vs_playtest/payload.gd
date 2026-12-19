@@ -7,7 +7,7 @@ const LOG_LINES_MAX := 200
 const LOG_LINE_MAX_CHARS := 300 # server clips at 500; stay small so telemetry stays under its 64 KB cap
 const TRUNC_MARKER := " ...[vs_playtest: truncated]"
 const DEFAULT_TEXT := "(playtest capture, no note)"
-const TELEMETRY_KEYS: Array[String] = ["clickedPoint", "viewport", "cursorNode", "scene", "state", "seed", "adapter", "buildHash", "engine", "platform", "logLines", "recentActions", "lastFocusedNode"]
+const TELEMETRY_KEYS: Array[String] = ["clickedPoint", "viewport", "cursorNode", "scene", "state", "seed", "adapter", "buildHash", "engine", "platform", "logLines", "recentActions", "lastFocusedNode", "bucket", "buildId"]
 
 
 ## RFC 4122 v4 uuid.

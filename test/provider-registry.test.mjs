@@ -263,3 +263,117 @@ test("idea-2700 I2: Claude image transport spec, its own proof, and the claude-s
   assert.equal(hasValidToolsOffProof(bare, "images"), false);
   assert.equal(getGuestImageSpec(bare, "claude-opus-5-5"), null);
 });
+
+test("idea-2923: the Codex tools-off proof is bound to the exact guest argv and generated model catalog", async () => {
+  const { PROVIDERS: REG, getGuestImageSpec, getAllowedGuestTools, hasValidToolsOffProof } = await import("../server/provider-registry.mjs");
+  const codex = REG.codex;
+  const proof = codex.oneShotToolsOff, spec = codex.oneShotGuest;
+  assert.deepEqual(proof.args, spec.args);
+  assert.deepEqual(proof.modelCatalog, spec.modelCatalog);
+  assert.deepEqual(proof.toolsAllowed, []);
+  assert.equal(proof.transcriptRef, "docs/conf-2700-probe/codex-tools-off.txt");
+  assert.equal(hasValidToolsOffProof(codex), true);
+  assert.deepEqual(getAllowedGuestTools(codex, "gpt-6.2-sol"), []);
+  assert.ok(spec.args.includes("--ephemeral") && spec.args.at(-1) === "-");
+  assert.equal(spec.args[spec.args.indexOf("-m") + 1], "{model}");
+
+  const clone = () => structuredClone({ ...codex, badge: undefined });
+  // Drift in one argv element voids the proof (changed, dropped or added arg).
+  for (const mutate of [
+    e => { e.oneShotGuest.args[e.oneShotGuest.args.indexOf("code_mode_host")] = "goals"; },
+    e => { e.oneShotGuest.args.splice(e.oneShotGuest.args.indexOf("--ephemeral"), 1); },
+    e => { e.oneShotGuest.args.splice(-1, 0, "--image=x.png"); },
+    e => { e.oneShotToolsOff.args = e.oneShotToolsOff.args.slice(0, -1); },
+    e => { e.oneShotToolsOff.args = "exec"; },
+  ]) {
+    const e = clone(); mutate(e);
+    assert.equal(hasValidToolsOffProof(e), false, String(mutate));
+    assert.equal(getAllowedGuestTools(e, "gpt-6.2-sol"), null, String(mutate));
+  }
+  // Drift in one catalog field voids it too (spec side or proof side).
+  for (const mutate of [
+    e => { e.oneShotGuest.modelCatalog.entry.shell_type = "unified_exec"; },
+    e => { e.oneShotGuest.modelCatalog.entry.experimental_supported_tools = ["apply_patch"]; },
+    e => { e.oneShotGuest.modelCatalog.entry.tool_mode = "code"; },
+    e => { e.oneShotGuest.modelCatalog.path = [".codex", "other.json"]; },
+    e => { e.oneShotToolsOff.modelCatalog.entry.base_instructions += " "; },
+    e => { delete e.oneShotGuest.modelCatalog; },
+  ]) {
+    const e = clone(); mutate(e);
+    assert.equal(hasValidToolsOffProof(e), false, String(mutate));
+  }
+  // A transport that writes a catalog must carry a bound proof: a legacy (unbound) proof is not enough.
+  const legacy = clone();
+  legacy.oneShotToolsOff = { probedAt: "2026-12-13", transcriptRef: "conf-u0-probe/transcript-codex-final.txt" };
+  assert.equal(hasValidToolsOffProof(legacy), false);
+  const noCatalogInProof = clone();
+  delete noCatalogInProof.oneShotToolsOff.modelCatalog;
+  assert.equal(hasValidToolsOffProof(noCatalogInProof), false);
+  // Unbound legacy proofs on transports without a catalog keep working.
+  const plain = clone();
+  delete plain.oneShotGuest.modelCatalog;
+  plain.oneShotToolsOff = { probedAt: "2026-12-13", transcriptRef: "x" };
+  assert.equal(hasValidToolsOffProof(plain), true);
+
+  // The transcript records the bound argv for every probed model, the catalog, and the request-capture result.
+  const { readFileSync } = await import("node:fs");
+  const transcript = readFileSync(new URL(`../${proof.transcriptRef}`, import.meta.url), "utf8");
+  for (const model of ["gpt-6.2-sol", "gpt-6.3-astra"]) {
+    const argv = spec.args.map(a => a === "{model}" ? model : a);
+    assert.ok(transcript.includes(`argv: codex ${JSON.stringify(argv)}\n`), `transcript records the registry argv for ${model}`);
+  }
+  assert.ok(transcript.includes(`catalog: ${JSON.stringify({ models: [{ ...spec.modelCatalog.entry, slug: "gpt-6.2-sol" }] })}\n`));
+  assert.match(transcript, /"tools": \[\]/);
+  assert.match(transcript, /NO additional_tools item/);
+  assert.match(transcript, /codex-cli 0\.177\.3/);
+  assert.doesNotMatch(transcript, /chatgpt-account-id:|account_id|"session_meta"/i);
+  // Codex still declares no image transport.
+  assert.equal(getGuestImageSpec(codex, "gpt-6.2-sol"), null);
+  assert.equal(hasValidToolsOffProof(codex, "images"), false);
+});
+
+test("idea-2923 M1/M4: the Codex proof is bound to its probed slugs and CLI version", async () => {
+  const { PROVIDERS: REG, getAllowedGuestTools, guestCliVersions, guestModelUnprobed, hasValidToolsOffProof } = await import("../server/provider-registry.mjs");
+  const codex = REG.codex;
+  const probed = ["gpt-6.2-sol", "gpt-6.3-astra"];
+  assert.deepEqual(codex.oneShotToolsOff.models, probed);
+  assert.deepEqual(codex.oneShotGuest.models, probed);
+  assert.deepEqual(guestCliVersions(codex), ["codex-cli 0.177.3"]);
+  for (const row of codex.models.filter(r => r.status === "active" || r.status === "trial")) {
+    const inScope = probed.includes(row.id);
+    assert.deepEqual(getAllowedGuestTools(codex, row.id), inScope ? [] : null, row.id);
+    assert.equal(guestModelUnprobed(codex, row.id), !inScope, row.id);
+  }
+  // Providers without a slug-bound proof are never reported as "unprobed" and carry no version binding.
+  assert.equal(guestModelUnprobed(REG.claude, "claude-opus-5-5"), false);
+  assert.equal(guestCliVersions(REG.claude), null);
+
+  const clone = () => structuredClone({ ...codex, badge: undefined });
+  for (const mutate of [
+    e => { e.oneShotGuest.models = [...probed, "gpt-6-sol"]; }, // a slug added to the transport, not the proof
+    e => { delete e.oneShotGuest.models; }, // an unscoped transport admits every slug
+    e => { e.oneShotToolsOff.models = ["gpt-6.2-sol"]; },
+    e => { delete e.oneShotToolsOff.models; },
+    e => { e.oneShotToolsOff.models = []; },
+    e => { delete e.oneShotToolsOff.cliVersions; },
+    e => { e.oneShotToolsOff.cliVersions = []; },
+    e => { e.oneShotToolsOff.cliVersions = [""]; },
+  ]) {
+    const e = clone(); mutate(e);
+    assert.equal(hasValidToolsOffProof(e), false, String(mutate));
+    assert.equal(getAllowedGuestTools(e, "gpt-6.2-sol"), null, String(mutate));
+    assert.equal(guestCliVersions(e), null, String(mutate));
+  }
+});
+
+test("idea-2923 round 4 M3: a version-bound CLI guest (codex) and the grok acp guest are blocked on win32 only", async () => {
+  const { PROVIDERS, guestPlatformBlocked } = await import("../server/provider-registry.mjs");
+  assert.equal(guestPlatformBlocked(PROVIDERS.codex, "win32"), true);
+  assert.equal(guestPlatformBlocked(PROVIDERS.codex, "linux"), false);
+  assert.equal(guestPlatformBlocked(PROVIDERS.codex, "darwin"), false);
+  // A CLI guest without a version-bound proof is not affected.
+  assert.equal(guestPlatformBlocked(PROVIDERS.claude, "win32"), false);
+  assert.equal(guestPlatformBlocked({ oneShotGuest: { kind: "cli", cli: "x" }, oneShotToolsOff: { cliVersions: [] } }, "win32"), false);
+  assert.equal(guestPlatformBlocked({ oneShotGuest: { kind: "acp", cli: "grok" } }, "win32"), true);
+  assert.equal(guestPlatformBlocked(undefined, "win32"), false);
+});

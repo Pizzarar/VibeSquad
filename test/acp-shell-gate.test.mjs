@@ -54,6 +54,14 @@ test("doneCheck R6: a fake ACP worker's `sleep 45` and `while ...; do sleep 5; d
   await refused("sleep 45", /R6.*limit 30s/);
   await refused("while ! test -f never; do sleep 5; done", /R6.*poll loop/);
   await refused("until false; do sleep 10; done", /poll loop/);
+  await refused("while true; do sleep 5; done", /poll loop/);
+  await refused("timeout 900 sleep 600", /R6/);
+});
+
+test("idea-2949 R6: bounded foreground waits (timeout <=300, finite for, test runs) pass the ACP shell gate", { skip: !posix }, async () => {
+  closeDrain();
+  await allowed("timeout 60 sleep 0.1; echo bounded-ok");
+  await allowed("npm --version >/dev/null; npm test --help >/dev/null 2>&1 || true; echo t-ok");
 });
 
 test("doneCheck drain: a background shell started during a restart drain is refused mid-turn; foreground runs", { skip: !posix }, async () => {

@@ -12,7 +12,8 @@ import { getLocalToken } from "../server/auth.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
 import { TEAMS_REGISTRY, browserSkipReason, closeServer, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
 
-const caps = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true };
+// The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
+const caps = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
 const seats = guestSeats(caps).map(seat => /opus/i.test(seat.model) ? { ...seat, available: false, reason: "disabled" } : seat);
 const lineup = seats.filter(seat => seat.available).slice(0, 3);
 const firstPitch = "Raw round one owner marker";

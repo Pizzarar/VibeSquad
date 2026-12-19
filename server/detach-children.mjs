@@ -16,18 +16,27 @@ export const parentOf = (a) => String(a?.labels?.[PARENT_LABEL] || a?.parentAgen
 
 /**
  * Every non-archived agent from a DaemonClient. DaemonClient has `fetchAgents` (paged, max 200 a page),
- * not `listAgents`. Returns [] when the daemon can't be read.
+ * not `listAgents`. Returns [] (or the pages read so far) when the daemon can't be read: janitor, Buddy and handoff callers
+ * treat that as "nothing to act on".
+ * opts.strict (idea-2915 L1): a page that fails to read throws instead, for callers where "no agent" and "unread" must differ
+ * (the capped-lead successor check: an empty roster would read as "no successor" and mint a second one).
  */
-export async function listDaemonAgents(client, { maxPages = 10 } = {}) {
+export async function listDaemonAgents(client, { maxPages = 10, strict = false } = {}) {
   const backend = getBackend(client);
-  if (!backend || typeof backend.fetchAgents !== "function") return [];
+  if (!backend || typeof backend.fetchAgents !== "function") {
+    if (strict) throw new Error("listDaemonAgents: no fetchAgents on this client");
+    return [];
+  }
   const out = [];
   let cursor;
   for (let page = 0; page < maxPages; page++) {
     const res = await backend
       .fetchAgents({ filter: { includeArchived: false }, page: { limit: 200, ...(cursor ? { cursor } : {}) } })
-      .catch(() => null);
-    if (!res) break;
+      .catch((err) => { if (strict) throw err; return null; });
+    if (!res) {
+      if (strict) throw new Error("listDaemonAgents: empty fetchAgents response");
+      break;
+    }
     const entries = Array.isArray(res) ? res : Array.isArray(res.entries) ? res.entries : [];
     for (const e of entries) out.push(e?.agent ?? e);
     cursor = res.pageInfo?.hasMore ? res.pageInfo.nextCursor : null;

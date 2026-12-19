@@ -5,6 +5,7 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, writ
 import path from "node:path";
 import { listEvidence, registerEvidence } from "./evidence.mjs";
 import { isValidProjectSlug } from "./playable-store.mjs";
+import { validateWireframeSpec } from "./wireframe-spec.ts";
 import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 
 export const MAX_MOCK_BYTES = 512 * 1024;
@@ -77,7 +78,7 @@ function serialize(key, fn) {
 
 async function addVersion(project, id, html, { title = null, createdBy = null } = {}, options) {
   const bytes = checkHtml(html);
-  if (title !== null && (typeof title !== "string" || title.length > 200)) fail("INVALID_TITLE", "Invalid title");
+  if (title !== null && (typeof title !== "string" || title.length > 200 || title.includes("\0"))) fail("INVALID_TITLE", "Invalid title");
   const dir = artifactDir(project, id, options);
   return serialize(`${project}/${id}`, async () => {
     const existing = versionsOf(project, id, options);
@@ -151,8 +152,11 @@ export function writeMockPin(project, id, version, spec, options) {
   if (!Number.isInteger(version) || version < 1) fail("INVALID_VERSION", "Version must be a positive integer");
   if (!versionsOf(project, id, options).some(v => v.version === version)) fail("MOCK_NOT_FOUND", "Unknown mock artifact or version");
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("INVALID_CONTENT", "Pin spec must be an object");
+  // Size cap first: never walk an oversized object with the validator.
   const text = JSON.stringify(spec, null, 2);
   if (Buffer.byteLength(text, "utf8") > MAX_PIN_BYTES) fail("MOCK_TOO_LARGE", "Pin spec too large");
+  const check = validateWireframeSpec(spec);
+  if (!check.ok) fail("INVALID_SPEC", `Pin spec is not a valid wireframeSpec: ${check.errors.slice(0, 5).join("; ")}`);
   const file = path.join(dir, `pin-v${version}.json`);
   refuseSymlinks([file]);
   // @Dra M3b fix L3: never write through the pin path. Exclusive-create a temp file in the verified dir ("wx" fails on any

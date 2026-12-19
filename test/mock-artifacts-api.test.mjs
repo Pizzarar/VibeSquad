@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { pinMockAsSpec } from "../src/mockPin.ts";
 
 const home = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "vs-mock-api-"));
 process.env.VIBESQUAD_HOME = home;
@@ -43,7 +44,7 @@ test("create, add version, list, get, pin round trip (owner)", async () => {
   assert.match(g1.data.html, /one/);
   const gl = await req(owner, `/${id}?project=game`);
   assert.match(gl.data.html, /two/);
-  const p = await req(owner, `/${id}/pin`, { project: "game", version: 1, spec: { version: 1, screen: "login" } });
+  const p = await req(owner, `/${id}/pin`, { project: "game", version: 1, spec: pinMockAsSpec({ artifactId: id, version: 1, title: "login" }) });
   assert.equal(p.status, 201);
   assert.ok(existsSync(p.data.file));
   assert.equal(JSON.parse(readFileSync(p.data.file, "utf8")).screen, "login");
@@ -56,7 +57,7 @@ test("errors: bad project, unknown id, bad version, bad pin, wrong method", asyn
   const c = await req(owner, "", { project: "game", html: html("x") });
   const id = c.data.artifactId;
   assert.equal((await req(owner, `/${id}?project=game&version=abc`)).status, 400);
-  assert.equal((await req(owner, `/${id}/pin`, { project: "game", version: 9, spec: {} })).status, 404);
+  assert.equal((await req(owner, `/${id}/pin`, { project: "game", version: 9, spec: pinMockAsSpec({ artifactId: id }) })).status, 404);
   assert.equal((await req(owner, `/${id}/pin`, { project: "game", version: 1, spec: "x" })).status, 400);
   assert.equal((await req(owner, "", { project: "game", html: "" })).status, 400);
 });
@@ -93,4 +94,31 @@ test("L2: a declared Content-Length over 600 KiB is 413 before the body is read"
   // a normal-size owner post still passes the pre-check
   const ok = await req(owner, "", { project: "game", html: html("fits") });
   assert.equal(ok.status, 201);
+});
+test("create/list/get keep the title (not stripped as an internal body key)", async () => {
+  const c = await req(owner, "", { project: "game", html: html("t"), title: "Settings" });
+  assert.equal(c.data.title, "Settings");
+  const l = await req(owner, `/${c.data.artifactId}/versions?project=game`);
+  assert.equal(l.data.versions[0].title, "Settings");
+  const g = await req(owner, `/${c.data.artifactId}?project=game`);
+  assert.equal(g.data.title, "Settings");
+  assert.equal((await req(owner, "", { project: "game", html: html("t"), title: "x".repeat(201) })).status, 400);
+  assert.equal((await req(owner, "", { project: "game", html: html("t"), title: 5 })).status, 400);
+});
+test("pin rejects an invalid wireframe spec with 422 INVALID_SPEC", async () => {
+  const c = await req(owner, "", { project: "game", html: html("p") });
+  const id = c.data.artifactId;
+  const bad = await req(owner, `/${id}/pin`, { project: "game", version: 1, spec: { version: 1, screen: "login" } });
+  assert.equal(bad.status, 422); assert.equal(bad.data.error, "INVALID_SPEC"); assert.match(bad.data.message, /root|sourceFiles/);
+  const ok = await req(owner, `/${id}/pin`, { project: "game", version: 1, spec: pinMockAsSpec({ artifactId: id, version: 1, title: "Login" }) });
+  assert.equal(ok.status, 201);
+});
+test("title containing NUL is rejected at HTTP level", async () => {
+  assert.equal((await req(owner, "", { project: "game", html: html("n"), title: "bad\u0000title" })).status, 400);
+});
+test("pin: oversized spec is refused 413 (size check precedes validation)", async () => {
+  const c = await req(owner, "", { project: "game", html: html("big") });
+  const spec = { ...pinMockAsSpec({ artifactId: c.data.artifactId, version: 1, title: "B" }), pad: "x".repeat(70 * 1024) };
+  const r = await req(owner, `/${c.data.artifactId}/pin`, { project: "game", version: 1, spec });
+  assert.equal(r.status, 413); assert.equal(r.data.error, "MOCK_TOO_LARGE");
 });

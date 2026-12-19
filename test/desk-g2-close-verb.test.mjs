@@ -278,3 +278,30 @@ test("G2: the delivered answer prompt names the decision id", () => {
   const prompt = buildAnswerPrompt({ id: ID0, squad: "sq", lane: "art", askerId: AG.asker.id, ts: T0, ask: "pure ask", decides: "", lean: "", alts: [] }, { choice: "reply", text: "go" });
   assert.ok(prompt.includes(`Decision ${ID0}`), prompt);
 });
+
+// idea-2947: `vs log decision ["<note>"] --override-caller <id> --override-lane <lane>` emits the typed Review-pin record.
+test("idea-2947: vs log decision --override-caller/--override-lane writes the typed record and prints its ref", async () => {
+  const { parseReviewOverrideAuth } = await import("../server/route-override.mjs");
+  const r = await vs(["log", "decision", "for B delta", "--override-caller", ids.worker, "--override-lane", "art"], { who: ids.lead });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = r.json();
+  assert.equal(entry.text, `review-override-auth caller=${ids.worker} lane=art; for B delta`);
+  assert.deepEqual(parseReviewOverrideAuth(entry.text), { caller: ids.worker, lane: "art", note: "for B delta" });
+  assert.ok(r.stderr.includes(`override-auth-ref: ${entry.ts}`), r.stderr);
+  assert.ok(teamLog().some((e) => e.ts === entry.ts && e.type === "decision" && e.text === entry.text));
+  const bare = await vs(["log", "decision", "--override-caller", ids.worker, "--override-lane", "art"], { who: ids.lead });
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.equal(bare.json().text, `review-override-auth caller=${ids.worker} lane=art`);
+  const before = teamLog().length;
+  for (const args of [
+    ["log", "decision", "--override-caller", ids.worker],
+    ["log", "decision", "x", "--override-lane", "art"],
+    ["log", "decision", "x", "--override-caller", "rn-1;lane=art", "--override-lane", "art"],
+    ["log", "done", "x", "--override-caller", ids.worker, "--override-lane", "art"],
+  ]) {
+    const bad = await vs(args, { who: ids.lead });
+    assert.notEqual(bad.status, 0, args.join(" "));
+    assert.match(bad.stderr, /override-caller|invalid caller id|decision entries only/, bad.stderr);
+  }
+  assert.equal(teamLog().length, before, "a refused emit writes nothing");
+});

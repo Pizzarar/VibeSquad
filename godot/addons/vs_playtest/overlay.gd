@@ -3,6 +3,7 @@ extends Control
 ## begin_pick() -> emits pick_done(ok, point); begin_note() -> emits note_done(ok, text).
 
 signal intent_selected(mode: String)
+signal bucket_selected(bucket: String)
 signal pick_done(ok: bool, point: Vector2)
 signal note_done(ok: bool, text: String)
 signal draft_changed(text: String)
@@ -19,6 +20,8 @@ var _note_panel: PanelContainer
 var _note: LineEdit
 const IntentToggle := preload("res://addons/vs_playtest/intent_toggle.gd")
 var _intent_toggle := IntentToggle.new()
+const BucketToggle := preload("res://addons/vs_playtest/bucket_toggle.gd")
+var _bucket_toggle := BucketToggle.new()
 var _marker: Variant = null # Vector2 marked while the note prompt is up
 
 
@@ -40,6 +43,8 @@ func _init() -> void:
 	col.add_child(row)
 	_intent_toggle.selected.connect(_on_intent_selected)
 	row.add_child(_intent_toggle)
+	_bucket_toggle.selected.connect(_on_bucket_selected)
+	col.add_child(_bucket_toggle)
 	var instructions := Label.new()
 	instructions.text = "Enter: file   ·   Esc: cancel"
 	col.add_child(instructions)
@@ -57,6 +62,16 @@ func _on_intent_selected(intent: String) -> void:
 	_note.grab_focus()
 	_note.edit()
 	intent_selected.emit(intent)
+
+
+func _on_bucket_selected(bucket: String) -> void:
+	_note.grab_focus()
+	_note.edit()
+	bucket_selected.emit(bucket)
+
+
+func set_bucket_display(bucket: String) -> void:
+	_bucket_toggle.display(bucket)
 
 
 func apply_scale(s: float) -> void:
@@ -105,7 +120,9 @@ func begin_note(point: Variant, draft: String = "") -> void:
 	_note_panel.visible = true
 	var vp := get_viewport_rect().size
 	_note_panel.reset_size()
-	_note_panel.position = Vector2((vp.x - _note_panel.custom_minimum_size.x) / 2.0, vp.y - 140 * ui_scale)
+	var h := maxf(_note_panel.size.y, _note_panel.get_combined_minimum_size().y)
+	var y := minf(vp.y - 140 * ui_scale, vp.y - h - 8 * ui_scale) # measured height: the bucket row made the panel taller
+	_note_panel.position = Vector2((vp.x - _note_panel.custom_minimum_size.x) / 2.0, maxf(y, 0.0))
 	visible = true
 	_note.grab_focus()
 	queue_redraw()

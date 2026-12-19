@@ -139,3 +139,111 @@ test('JSON export exposes lifecyclePerDay; review prompt carries the table and t
   const bare = buildUsageReviewPrompt({ totals: { turns: 1 } }, { home: h, promptPath: path.join(h, 'missing.md'), warn: () => {} });
   assert.match(bare, /Lifecycle counts missing/); // no table in the payload -> says so instead of inventing one
 });
+
+// ---- usa-132 (idea-2917): only real Squads count; fixture teams and vs-test-tmp refs are excluded
+const fixtureHome = (registry) => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'logs'), { recursive: true });
+  const iso = (ms) => new Date(ms).toISOString();
+  const mk = (n, extra = {}) => Array.from({ length: n }, (_, i) => ({ ts: iso(at(1, i + 1)), agent: `a${i}`, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], ...extra }));
+  const same = mk(4);
+  fs.mkdirSync(path.join(h, 'teams', 'realteam'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 't'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 'zz-walk'), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams', 'realteam', 'log.jsonl'), same.map(line).join(''));
+  fs.writeFileSync(path.join(h, 'teams', 't', 'log.jsonl'), same.map((e) => ({ ...e, agent: 'f' + e.agent })).map(line).join('')); // identical entries in a test team
+  fs.writeFileSync(path.join(h, 'teams', 'zz-walk', 'log.jsonl'), same.map((e) => ({ ...e, agent: 'z' + e.agent })).map(line).join(''));
+  // a row inside the real team whose refs point into vs-test-tmp
+  fs.appendFileSync(path.join(h, 'teams', 'realteam', 'log.jsonl'), line({ ts: iso(at(1, 9)), agent: 'tmpref', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['/home/x/.cache/vs-test-tmp/foo/packet.md'] }));
+  fs.writeFileSync(path.join(h, 'logs', 't--l.jsonl'), same.map((e) => ({ ...e, agent: 'm' + e.agent })).map(line).join(''));
+  if (registry !== null) fs.writeFileSync(path.join(h, 'teams.json'), registry); // registry is never an allowlist: any content, same counts
+  return h;
+};
+const registries = { none: null, 'lists other team (realteam deleted/renamed)': JSON.stringify({ teams: [{ id: 'other' }] }), empty: JSON.stringify({ teams: [] }), 'bare array': '[]', malformed: '{nope' };
+for (const [name, registry] of Object.entries(registries)) {
+  test(`usa-132: fixture teams + vs-test-tmp refs are not counted (registry: ${name})`, () => {
+    const h = fixtureHome(registry);
+    clearUsageCache();
+    const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW });
+    const total = u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0);
+    assert.equal(total, 4); // only realteam's 4; t / zz-walk / t-- mirror and the vs-test-tmp-ref row are excluded
+  });
+}
+
+test('usa-132 r3: real teams named pinned/plugins count; team-log rows use file owner, not the row team stamp', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  const iso = (ms) => new Date(ms).toISOString();
+  const mk = (agent, extra = {}) => ({ ts: iso(at(1, 1)), agent, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], ...extra });
+  for (const t of ['pinned', 'plugins', 'site']) fs.mkdirSync(path.join(h, 'teams', t), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams', 'pinned', 'log.jsonl'), line(mk('p1')));
+  fs.writeFileSync(path.join(h, 'teams', 'plugins', 'log.jsonl'), line(mk('p2')));
+  fs.writeFileSync(path.join(h, 'teams', 'site', 'log.jsonl'), line(mk('s1', { team: 't' })));
+  clearUsageCache();
+  const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW });
+  assert.equal(u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0), 3);
+});
+
+const sumHandoffs = (h, opts = {}) => {
+  clearUsageCache();
+  const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW, ...opts });
+  return u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0);
+};
+
+test('usa-132 r4: registered quickstart counts; unregistered t excluded; pinned/plugins count', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  const iso = (ms) => new Date(ms).toISOString();
+  const mk = (agent) => ({ ts: iso(at(1, 1)), agent, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'] });
+  for (const t of ['quickstart', 't', 'pinned', 'plugins']) {
+    fs.mkdirSync(path.join(h, 'teams', t), { recursive: true });
+    fs.writeFileSync(path.join(h, 'teams', t, 'log.jsonl'), line(mk('a-' + t)));
+  }
+  fs.writeFileSync(path.join(h, 'teams.json'), JSON.stringify({ teams: [{ id: 'quickstart' }] }));
+  assert.equal(sumHandoffs(h), 3); // quickstart (registered) + pinned + plugins; t excluded
+});
+
+test('usa-132 r4: team-log row stamped team:t is owned by its directory (pooled=1, site=1, t=0)', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 'site'), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams', 'site', 'log.jsonl'), line({ ts: new Date(at(1, 1)).toISOString(), agent: 's1', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], team: 't' }));
+  assert.equal(sumHandoffs(h), 1);
+  assert.equal(sumHandoffs(h, { squad: 'site' }), 1);
+  assert.equal(sumHandoffs(h, { squad: 't' }), 0);
+});
+
+test('usa-132 r4: vs-test-tmp excluded only as a whole path segment', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 'real'), { recursive: true });
+  const mk = (agent, ref) => line({ ts: new Date(at(1, 1)).toISOString(), agent, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: [ref] });
+  fs.writeFileSync(path.join(h, 'teams', 'real', 'log.jsonl'),
+    mk('doc', 'docs/PLAN_vs-test-tmp-migration.md') + mk('fx', '/home/x/.cache/vs-test-tmp/x') + mk('win', 'C:\\u\\vs-test-tmp\\x'));
+  assert.equal(sumHandoffs(h), 1); // only the doc-name ref survives
+});
+
+test('usa-132 r5: mirror file owner is the filename, not the row team stamp (fixture t: pooled=0, site=0)', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 't'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'logs'), { recursive: true });
+  const row = line({ ts: new Date(at(1, 1)).toISOString(), agent: 'same', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], team: 'site' });
+  fs.writeFileSync(path.join(h, 'teams', 't', 'log.jsonl'), row);
+  fs.writeFileSync(path.join(h, 'logs', 't--l.jsonl'), row);
+  assert.equal(sumHandoffs(h), 0);
+  assert.equal(sumHandoffs(h, { squad: 'site' }), 0);
+  assert.equal(sumHandoffs(h, { squad: 't' }), 0);
+});
+
+test('usa-132 r5: site handoff stamped t in a site mirror counts only under site when t is registered', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams.json'), JSON.stringify({ teams: [{ id: 't' }, { id: 'site' }] }));
+  fs.writeFileSync(path.join(h, 'logs', 'site--l.jsonl'), line({ ts: new Date(at(1, 1)).toISOString(), agent: 's1', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], team: 't' }));
+  assert.equal(sumHandoffs(h), 1);
+  assert.equal(sumHandoffs(h, { squad: 'site' }), 1);
+  assert.equal(sumHandoffs(h, { squad: 't' }), 0);
+});

@@ -67,3 +67,5 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 
 - Implemented Studio graph navigation — Thanks to React Flow by xyflow
 - Implemented Studio graph layout — Thanks to Dagre by Chris Pettitt
+
+- Implemented E4 mechanical worker prefix arm — Thanks to the harness-efficiency conference slate by Carbon (Gemini app pass)

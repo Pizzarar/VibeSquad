@@ -6,7 +6,7 @@ import test from "node:test";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, compactSpendFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
-import { compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
+import { COMPACT_COUNT_LABEL, compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
 import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
 
 test("compact commands honor a new provider's registry capability", () => {
@@ -754,3 +754,25 @@ test("K2a fix: a Buddy busy skip defers (no restart) and its turn_ended alone re
   w.stop();
 });
 
+
+// idea-2912 r3 (L1): only an attempt that provably never compacted is rolled back. A /compact stopped at the hard cap or timed out
+// (turn / queue) may still be running and compact after run() returns: it keeps its count and vs.compacted-at, so the next
+// crossing cannot re-arm a second /compact on top of it (loop prevention). No rollback write, no `uncounted`.
+for (const [what, opts, fresh, outcome, reason, { queued = false, compactorOpts = {} } = {}] of [
+  ["stopped at the hard cap", { hardCap: 300_000 }, (n) => (n === 1 ? { status: "idle" } : { status: "running", usedTokens: 305_000 }), "failed", "hard-cap"],
+  ["timed out (turn)", {}, (n) => ({ status: n === 1 ? "idle" : "running", usedTokens: 160_000 }), "timeout", "turn"],
+  // idea-2915 L3: a /compact still waiting in the runner queue can start (and compact) after run() gives up on it: counted too.
+  ["timed out (queue)", {}, undefined, "timeout", "queue", { queued: true, compactorOpts: { queueTimeoutMs: 120 } }],
+]) {
+  test(`idea-2912 r3: an armed /compact ${what} stays counted (no rollback)`, async () => {
+    const a = K(`rn-l1-${reason}`);
+    const { c, labelWrites } = scripted(a, { onSend: () => ({ ok: true, queued }), fresh, events: DIRECT_LOG, opts: compactorOpts });
+    const res = await c.run(a, { focus: "x", cap: 200_000, armed: true, labels: { [COMPACT_COUNT_LABEL]: "1" }, ...opts });
+    assert.equal(res.outcome, outcome);
+    assert.equal(res.reason, reason);
+    assert.equal(res.uncounted, undefined);
+    assert.equal(labelWrites.length, 1, "the attempt's label write only: no rollback");
+    assert.ok(labelWrites[0][COMPACTED_AT_LABEL], "the attempt keeps its compacted stamp");
+    assert.equal(a.labels[COMPACT_COUNT_LABEL], "1", "the count the caller passed is not rolled back");
+  });
+}

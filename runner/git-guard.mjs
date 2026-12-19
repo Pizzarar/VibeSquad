@@ -1052,6 +1052,20 @@ function readOnlyGlobalRefusal(globalWords) {
   return null;
 }
 
+// idea-2913: git's env-carried config (GIT_CONFIG_COUNT + KEY_<n>/VALUE_<n>, GIT_CONFIG_PARAMETERS). Grok's agent shell can
+// hand every command an ambient set, which made a Review's plain `git log` refused. The shim's plan now unsets the
+// ambient set instead (git never sees it, so nothing is injected); a command's own `GIT_CONFIG_*=... git` prefix is
+// still refused by layer 1 (source-guard), which judges prefixes on top of withoutEnvGitConfig(env).
+const ENV_GIT_CONFIG = /^GIT_CONFIG_(COUNT|PARAMETERS|KEY_[0-9]+|VALUE_[0-9]+)$/;
+/** The ambient env-config names in `env` (exact case: the names git reads). */
+export const envGitConfigNames = (env) => Object.keys(env ?? {}).filter((k) => ENV_GIT_CONFIG.test(k) && env[k] !== undefined);
+/** `env` without git's env-carried config (the read-only plan unsets it before git runs). */
+export function withoutEnvGitConfig(env) {
+  const out = { ...(env ?? {}) };
+  for (const k of envGitConfigNames(env)) delete out[k];
+  return out;
+}
+
 /** The GIT_* env var a read-only git may not run with, as a label, else null. */
 function readOnlyEnvRefusal(env) {
   for (const [k, v] of Object.entries(env ?? {})) {
@@ -1157,12 +1171,15 @@ const CONFIG_SCOPE_GLOBALS = new Set(['-C', '-c', '--git-dir', '--work-tree', '-
  */
 export function readOnlyGitPlan(argv, { cwd = process.cwd(), env = process.env, git = 'git', lookup, configNames } = {}) {
   const words = (argv ?? []).map(String);
+  // idea-2913: ambient env-config is unset by the plan, so it is judged (and git config listed) without it.
+  const envConfig = envGitConfigNames(env);
+  env = withoutEnvGitConfig(env);
   const label = readOnlyGitWrite(words, { cwd, env, git, lookup });
   if (label) return { label };
   const runEnv = { ...env };
   for (const k of READ_ONLY_GIT_ENV_UNSET) delete runEnv[k];
   Object.assign(runEnv, READ_ONLY_GIT_ENV_SET);
-  const envPlan = `unset ${READ_ONLY_GIT_ENV_UNSET.join(' ')}; export ${Object.entries(READ_ONLY_GIT_ENV_SET).map(([k, v]) => `${k}=${v}`).join(' ')}`;
+  const envPlan = `unset ${[...READ_ONLY_GIT_ENV_UNSET, ...envConfig].join(' ')}; export ${Object.entries(READ_ONLY_GIT_ENV_SET).map(([k, v]) => `${k}=${v}`).join(' ')}`;
   const at = resolveHost(cwd);
   const g = parseGitArgv(words.map((text) => ({ text, dynamic: false, quoted: true })), at,
     { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null });

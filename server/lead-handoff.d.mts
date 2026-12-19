@@ -56,6 +56,7 @@ export function synthesizeHandoffPacket(opts: {
   logEntries: any[];
   summaryPath: string;
   summaryContent: string;
+  summarySection: { v: number; sha256: string; start: number; end: number } | null;
   openWorkers: any[];
 };
 export function buildSuccessorPrompt(opts: {
@@ -72,6 +73,9 @@ export function buildSuccessorPrompt(opts: {
   latestPlan: string;
   openWorkers?: any[];
   steer?: string;
+  leadBoot?: string;
+  summarySection?: { sha256: string; start: number; end: number } | null;
+  summaryFullPath?: string;
   alreadyRetired?: boolean;
 }): string;
 export function resolveLeadProfile(

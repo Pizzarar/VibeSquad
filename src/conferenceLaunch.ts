@@ -45,20 +45,23 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
   return { title: title || "Conference", seats, docs, ...(pitch ? { pitch } : {}) };
 }
 
-/** Keep the original live seat objects and requested order, including repeats. */
-export function resolveConferenceSeats<T extends { label: string; model: string; available?: boolean }>(
+/** Keep the original live seat objects and requested order, including repeats. A seat whose availability check is still
+ * running (`pending`) is neither resolved nor unavailable: the caller holds the launch until it has a verdict. */
+export function resolveConferenceSeats<T extends { label: string; model: string; available?: boolean; pending?: boolean }>(
   names: readonly string[], seats: readonly T[],
 ) {
   const resolved: T[] = [];
   const unknown: string[] = [];
   const unavailable: string[] = [];
+  const pending: string[] = [];
   for (const name of names) {
     const key = name.trim().toLowerCase();
     const seat = seats.find(s => s.label.toLowerCase() === key)
       ?? seats.find(s => s.model.toLowerCase() === key);
     if (!seat) unknown.push(name);
+    else if (seat.pending === true) pending.push(name);
     else if (seat.available === false) unavailable.push(name);
     else resolved.push(seat);
   }
-  return { resolved, unknown, unavailable };
+  return { resolved, unknown, unavailable, pending };
 }

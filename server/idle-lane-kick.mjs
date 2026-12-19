@@ -14,7 +14,7 @@ import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolv
 import { isHubLane } from "./lane-pure.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { watchesPath } from "./watch-sets.mjs";
-import { findOpenWorkersForLead, laneChipsContext } from "./lead-handoff.mjs";
+import { CAPPED_HANDOFF_LABEL, findOpenWorkersForLead, laneChipsContext } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
 import { modelRows } from "./provider-registry.mjs";
@@ -342,6 +342,12 @@ export function createIdleLaneKick({
       if (hub && !resume) continue;
       const target = (lead ?? lane.agents.find((x) => x.role === "brainstorm" || x.role === "buddy"))?.a;
       if (!target) continue;
+      // idea-2910: a capped lead already handed to its successor (handoff-capped) is waiting on that failover: a kick would only
+      // hit its quota wall. The episode is left alone, so the successor (once it is the lane's lead) is kicked as usual.
+      // r2 (H1): only while that successor is live (a live lead stamped vs.handoff-from=<it>). A stamp with no successor is a
+      // stranded lead: it is kicked and escalated like any idle lead (its next evaluation clears the orphaned stamp and retries).
+      if (lead && target === lead.a && target.labels?.[CAPPED_HANDOFF_LABEL] === "1" &&
+          agents.some((a) => a.id !== target.id && !a.archivedAt && a.labels?.["vs.handoff-from"] === target.id && effectiveAgentRole(a) === "lead")) continue;
       // A lead or Buddy still turning means the lane is not idle: the episode is over.
       if (lane.agents.some(({ a, role }) => role !== "worker" && BUSY.has(String(a.status ?? "").toLowerCase()))) {
         episode.delete(k);

@@ -263,15 +263,24 @@ export async function repoSquads({ cwd = process.cwd(), git = defaultGit, teams 
 }
 
 /** Resolve the reviewed tip, requiring a proper ancestor when the verdict names a range.
- * Used by both vs verdict and the recorded-verdict fallback. */
+ * Used by both vs verdict and the recorded-verdict fallback.
+ * idea-2946 M1 (rn-3fa14ffe113a): `hash` (and `base`) must be a hex commit id (7-64) that the resolved commit starts with, so
+ * a ref whose name looks like hex (`git branch deadbeefdead <other>`) never stands in for the commit the verdict named. */
+const HEX_ID_RE = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/;
 export function resolveInRepo({ cwd = process.cwd(), git = defaultGit } = {}) {
-  const commit = hash => git(["rev-parse", "--verify", "--quiet", `${hash}^{commit}`], cwd).trim();
+  const commit = (hash) => {
+    const id = String(hash ?? "").trim().toLowerCase();
+    if (!HEX_ID_RE.test(id)) return "";
+    const sha = git(["rev-parse", "--verify", "--quiet", `${id}^{commit}`], cwd).trim().toLowerCase();
+    return sha.startsWith(id) ? sha : "";
+  };
   return (hash, base) => {
     try {
       const tip = commit(hash);
+      if (!tip) return "";
       if (base) {
         const from = commit(base);
-        if (!from.startsWith(base) || from === tip) return "";
+        if (!from || from === tip) return "";
         git(["merge-base", "--is-ancestor", from, tip], cwd);
       }
       return tip;

@@ -9,6 +9,7 @@ import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
+import { fileRiffHit, sanitizeBucket, sanitizeBuildId } from "./riff-hit.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -86,7 +87,7 @@ import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
-import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
+import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
@@ -2119,11 +2120,13 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
   const send = r => sendJson(res, r.status, r.status < 400 ? { ok: true, ...r.body } : { ok: false, ...r.body });
   try {
     const q = new URL(req.url, "http://x").searchParams;
-    const body = read ? {} : sanitizeBody(await readBody(req, MOCK_BODY_BYTES));
+    const raw = read ? {} : await readBody(req, MOCK_BODY_BYTES);
+    const body = sanitizeBody(raw);
     const project = read ? q.get("project") : body.project;
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
     const o = { homeDir: opts.homeDir };
-    const meta = { title: body.title, createdBy: "owner" };
+    // sanitizeBody strips `title` (an internal lane key), so take the mock title from the raw body; addVersion validates it.
+    const meta = { title: raw?.title, createdBy: "owner" };
     // @Dra M3b fix2 L1: the owner closing the request (tab closed, fetch aborted) cancels the riff: the seat is cancelled and
     // archived, and nothing is saved. `close` on the response before it ended = the connection went away.
     const ctl = new AbortController();
@@ -2131,7 +2134,7 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     res.once("close", onClose);
     req.once("aborted", onClose);
     const seat = { ...o, signal: ctl.signal, dispatch: opts.mockDispatch ?? (mockSeatDispatch ??= createSeatDispatch({ home: opts.homeDir || vsHome() })) };
-    if (route === "/from-spec" && !read) return send(await mockRoutes.createFromSpecHandler(project, { spec: body.spec, title: body.title }, seat));
+    if (route === "/from-spec" && !read) return send(await mockRoutes.createFromSpecHandler(project, { spec: body.spec, title: raw?.title }, seat));
     if (!route && !read) return send(await mockRoutes.createMockHandler(project, { ...meta, html: body.html }, o));
     if (!m) return sendJson(res, 404, { ok: false, error: "not found" });
     const id = decodeURIComponent(m[1]);
@@ -3202,7 +3205,7 @@ export const TESTER_TELEMETRY_MAX_BYTES = 65536;
 export const TESTER_LOG_LINES_MAX = 200;
 const TESTER_TELEMETRY_MAX_DEPTH = 16;
 const TESTER_RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode"]);
+const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode", "bucket", "buildId"]);
 
 /** A forward-compat telemetry value as clean JSON: prototype keys dropped at every depth, control chars out, no non-finite numbers. */
 function cleanTelemetryJson(v, depth = 0) {
@@ -3263,6 +3266,10 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
     if (lines.length) out.logLines = lines;
   }
   if (t.intent === "note" || t.intent === "apply") out.intent = t.intent;
+  const bucket = sanitizeBucket(t.bucket);
+  if (bucket) out.bucket = bucket;
+  const buildId = sanitizeBuildId(t.buildId);
+  if (buildId) out.buildId = buildId;
   if (str(t.lastFocusedNode)) {
     const path = clipTelemetry(t.lastFocusedNode, 300).slice(0, 300);
     if (path) out.lastFocusedNode = path;
@@ -3297,6 +3304,8 @@ function testerReportMarkdown(caller, text, tel) {
   if (tel.state) facts.push(`- State: ${tel.state}`);
   if (tel.buildHash) facts.push(`- Build: ${tel.buildHash}`);
   if (tel.versionId) facts.push(`- Version: ${tel.versionId}`);
+  if (tel.bucket) facts.push(`- Bucket: ${tel.bucket}`);
+  if (tel.buildId) facts.push(`- BuildId: ${tel.buildId}`);
   if (tel.seed) facts.push(`- Seed: ${tel.seed}`);
   if (tel.engine) facts.push(`- Engine: ${tel.engine}`);
   if (tel.platform) facts.push(`- Platform: ${tel.platform}`);
@@ -3490,7 +3499,8 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
     const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
     if (versionId) telemetry.versionId = versionId;
-    if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient }));
+    else delete telemetry.versionId; // only a server-resolved ready version may supply the hit sha
+    if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, submittedVersionId: submittedTelemetry.versionId }));
     // Idempotent resend: scoped to (caller.id, teamId, clientReportId), so one tester can never probe another's ids.
     // PTO-B1: the owner's key has another shape (4 items), so it can never collide with a tester device's key; PTO-B1b: it
     // carries the owner principal, so the local owner and each owner device dedupe only their own retries.
@@ -3498,6 +3508,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     for (let pending = testerReportsInFlight.get(key); pending; pending = testerReportsInFlight.get(key)) await pending.catch(() => {});
     const prior = findTesterReport(caller, team.id, clientReportId);
     if (prior) {
+      // resend reconcile deferred until @sch TS7b persists meta.reportId
       if (prior.intent === "note") {
         // Reconcile a retry if the card was persisted before its thread append completed.
         await appendTesterNote(caller, prior);
@@ -3506,7 +3517,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
       const threadAgentId = prior.deliveredTo ?? (await testerIntakeAgentFor(backend, team))?.id ?? null;
       return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: Boolean(prior.deliveredAt), intent: "apply", laneId: prior.laneId ?? laneId, threadAgentId, deduplicated: true });
     }
-    const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId });
+    const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId, submittedVersionId: submittedTelemetry.versionId });
     testerReportsInFlight.set(key, run);
     try {
       return sendJson(res, 200, await run);
@@ -3519,7 +3530,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
 }
 
 /** Park, attach and deliver one validated tester report; resolves to the POST /tester/report answer body. */
-async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null }) {
+async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null, submittedVersionId = null }) {
   const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry), rootDir, telemetry, clientReportId);
   const out = { ok: true, cardId: card.id, laneId, intent: card.intent };
   if (shot) {
@@ -3531,6 +3542,9 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
       out.screenshotError = redactTester(e?.message ?? e);
     }
   }
+  // Riff-and-Return R1: also an open preview hit (sha from versionId->commit, else buildHash; none when unknown). Never fails the
+  // report; the screenshot is referenced only once its attachment succeeded.
+  await fileRiffHit({ home: process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), project: String(team.id).toLowerCase(), text, tel: telemetry, card, shot: out.screenshotAttached ? shot : null, submittedVersionId });
   if (card.intent === "note") {
     await appendTesterNote(caller, card);
     return { ...out, delivered: false, threadAgentId: null };
@@ -3689,6 +3703,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   };
   const verifyAgent = opts.verifyAgent ?? ((c) => (opts.backend ?? sharedRunnerBackend()).verifyAgent(c));
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
+  // idea-2923 round 4 M1: start the guest CLI version probes now (async, bounded, never throws), so the first seat list
+  // already has a verdict instead of `pending` seats.
+  void warmGuestSeats(opts.councilCapOpts ?? {});
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);

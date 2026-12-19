@@ -9,7 +9,7 @@ import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
-import { reviewOverrideGrant } from "../server/route-override.mjs";
+import { formatReviewOverrideAuth, parseReviewOverrideAuth, reviewOverrideAuthMatches, reviewOverrideGrant } from "../server/route-override.mjs";
 
 const home = process.env.VIBESQUAD_HOME;
 const team = "vibesquad";
@@ -148,6 +148,102 @@ test("decision must be fresh, independent and explicitly scoped to this caller a
     logDecision(hub.id, directive.replace(lane, "elsewhere")),
     logDecision(hub.id, directive, new Date(Date.now() - 15 * 60_000).toISOString()),
     logDecision("owner", directive, new Date(Date.now() + 60_000).toISOString()),
+  ]) {
+    await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: ref }), refused);
+    assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+  }
+  assert.equal(posts.length, 0);
+});
+
+// idea-2947: the decision is a typed record; a trailing annotation after ";", " -- " or a newline is ignored.
+test("typed record parser: annotations ignored, malformed heads refused", () => {
+  const ok = { caller: "rn-1234", lane: "bug-chaser" };
+  for (const [text, note] of [
+    ["review-override-auth caller=rn-1234 lane=bug-chaser", ""],
+    ["review-override-auth caller=rn-1234 lane=bug-chaser; for B delta", "for B delta"],
+    ["review-override-auth caller=rn-1234 lane=bug-chaser;for B delta", "for B delta"],
+    ["review-override-auth caller=rn-1234 lane=bug-chaser -- owner ok 2:10 PM ET", "owner ok 2:10 PM ET"],
+    ["review-override-auth caller=rn-1234 lane=bug-chaser\nsecond line", "second line"],
+    ["review-override-auth caller=rn-1234 lane=bug-chaser\r\nsecond line", "second line"],
+    ["  review-override-auth  lane=bug-chaser caller=rn-1234 ; x", "x"],
+  ]) assert.deepEqual(parseReviewOverrideAuth(text), { ...ok, note }, text);
+  for (const text of [
+    // caller/lane only inside the annotation
+    "review-override-auth; caller=rn-1234 lane=bug-chaser",
+    "review-override-auth caller=rn-1234 -- lane=bug-chaser",
+    "review-override-auth lane=bug-chaser\ncaller=rn-1234",
+    // duplicate or conflicting fields
+    "review-override-auth caller=rn-1234 caller=rn-1234 lane=bug-chaser",
+    "review-override-auth caller=rn-1234 lane=bug-chaser lane=other",
+    "review-override-auth caller=rn-1234 caller=rn-9 lane=bug-chaser",
+    // lookalike leading tokens and leading prose
+    "review-override-authx caller=rn-1234 lane=bug-chaser",
+    "Review-override-auth caller=rn-1234 lane=bug-chaser",
+    "review-override-auth: caller=rn-1234 lane=bug-chaser",
+    "review_override_auth caller=rn-1234 lane=bug-chaser",
+    "review-override-аuth caller=rn-1234 lane=bug-chaser",
+    "Example: review-override-auth caller=rn-1234 lane=bug-chaser",
+    // unknown keys, extra prose without a separator, malformed values
+    "review-override-auth caller=rn-1234 lane=bug-chaser scope=all",
+    "review-override-auth caller=rn-1234 lane=bug-chaser for B delta",
+    "review-override-auth caller=rn-1234 lane=bug-chaser, for B delta",
+    "review-override-auth caller= lane=bug-chaser",
+    "review-override-auth caller=rn-1234 lane=bug-chaser=x",
+    "review-override-auth caller=\"rn-1234\" lane=bug-chaser",
+    "review-override-auth caller=rn-1234",
+    "review-override-auth",
+    "",
+  ]) assert.equal(parseReviewOverrideAuth(text), null, text);
+  for (const bad of [undefined, null, 42, {}]) assert.equal(parseReviewOverrideAuth(bad), null);
+  // Exact id equality, never a prefix match in either direction.
+  const rec = "review-override-auth caller=rn-1234 lane=bug-chaser; note";
+  assert.equal(reviewOverrideAuthMatches(rec, "rn-1234", "bug-chaser"), true);
+  assert.equal(reviewOverrideAuthMatches(rec, "rn-12345", "bug-chaser"), false);
+  assert.equal(reviewOverrideAuthMatches(rec, "rn-123", "bug-chaser"), false);
+  assert.equal(reviewOverrideAuthMatches(rec, "rn-1234", "bug"), false);
+  assert.equal(reviewOverrideAuthMatches(rec, "rn-1234", "bug-chaser-2"), false);
+  assert.equal(reviewOverrideAuthMatches(rec, "rn-1234", ""), false);
+  assert.equal(reviewOverrideAuthMatches(rec, "", "bug-chaser"), false);
+  // The emitter round-trips and refuses ids the parser would refuse.
+  assert.equal(formatReviewOverrideAuth({ ...ok, note: " for B delta " }), "review-override-auth caller=rn-1234 lane=bug-chaser; for B delta");
+  assert.equal(formatReviewOverrideAuth(ok), "review-override-auth caller=rn-1234 lane=bug-chaser");
+  assert.deepEqual(parseReviewOverrideAuth(formatReviewOverrideAuth({ ...ok, note: "a; b -- c" })), { ...ok, note: "a; b -- c" });
+  for (const bad of [{ lane: "x" }, { caller: "rn-1", lane: "a b" }, { caller: "rn-1;x", lane: "y" }, { caller: "rn-1" }]) {
+    assert.throws(() => formatReviewOverrideAuth(bad), /invalid (caller|lane) id/);
+  }
+});
+
+test("an annotated record from the owner authorizes the pin", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent, implementer));
+  for (const sep of ["; ", " -- ", "\n"]) {
+    const ref = logDecision("owner", directive + sep + "for B delta caller=rn-other lane=elsewhere");
+    await spawn({ provider, overrideReason: reason, overrideAuthRef: ref });
+    assert.match(audit().at(-1).text, /review-override-authorized review-override=authorized caller=rn-w auth=decision/);
+    assert.equal(audit().at(-1).reviewOverride.ref, ref);
+  }
+  assert.equal(posts.length, 3);
+});
+
+test("annotated records still need a well-formed head, authority, freshness and the exact caller and lane", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  const peer = { id: "rn-feature", labels: { team, lane, role: "lead" } };
+  setPaseo(roster(hubAgent, peer, implementer));
+  const note = "; for B delta";
+  for (const ref of [
+    logDecision("owner", `review-override-auth; caller=${worker.id} lane=${lane}`),
+    logDecision("owner", `review-override-auth caller=${worker.id} -- lane=${lane}`),
+    logDecision("owner", `review-override-auth caller=${worker.id} caller=${worker.id} lane=${lane}${note}`),
+    logDecision("owner", `review-override-auth caller=${worker.id} lane=${lane} lane=elsewhere${note}`),
+    logDecision("owner", `review-override-auth caller=${worker.id}x lane=${lane}${note}`),
+    logDecision("owner", `review-override-auth caller=rn lane=${lane}${note}`),
+    logDecision("owner", `review-override-auth caller=${worker.id} lane=${lane}-2${note}`),
+    logDecision("owner", `review-override-authorize caller=${worker.id} lane=${lane}${note}`),
+    logDecision("owner", `review-override-auth caller=${worker.id} lane=elsewhere${note}`),
+    logDecision(peer.id, directive + note),
+    logDecision(worker.id, directive + note),
+    logDecision("owner", directive + note, new Date(Date.now() - 15 * 60_000).toISOString()),
+    logDecision("owner", directive + note, undefined, "metric"),
   ]) {
     await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: ref }), refused);
     assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);

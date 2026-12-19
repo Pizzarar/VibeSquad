@@ -483,6 +483,7 @@ func _test_capture_flow() -> void:
 	on.set_team_id("sample")
 	on.grab_fn = func() -> Image: return null # headless dummy renderer has no viewport image
 	check(on._dock.intent == "apply" and on._dock._intent_toggle.apply.button_pressed, "intent: Apply is the dock default")
+	check(on._dock.bucket == "change" and on._dock._bucket_toggle.buttons["change"].button_pressed, "bucket: change is the default")
 	var apply_color: Color = on._dock._intent_toggle.apply.modulate
 	# cancel path resets the guard
 	on.start_capture()
@@ -524,6 +525,13 @@ func _test_capture_flow() -> void:
 	check(on._dock.intent == "note", "intent: clicking Note selects it")
 	check(root.gui_get_focus_owner() == on._overlay._note, "capture: toggle click returns focus to the note")
 	check(on._overlay._note.text == "boom" and on._overlay._note.caret_column == 3, "capture: toggle click preserves text and caret")
+	_click_control(on._overlay._bucket_toggle.buttons["next"])
+	check(on._dock.bucket == "next" and on._dock._bucket_toggle.buttons["next"].button_pressed and on._dock.intent == "note", "bucket: F3 click selects next in both toggles, intent untouched")
+	check(root.gui_get_focus_owner() == on._overlay._note and on._overlay._note.text == "boom", "bucket: click keeps note focus and text")
+	check(on.dock_state_store.load_state("sample")["bucket"] == "next", "bucket: persisted per team")
+	on._input(_key_event(KEY_TAB))
+	check(on._dock.bucket == "next" and on._dock.intent == "apply", "bucket: Tab still only switches intent")
+	on._input(_key_event(KEY_TAB))
 	on.set_review_position({"sessionRef": "session:park", "objectRef": "evidence:idea-23"})
 	victim.free() # freed mid-note
 	var enter := _key_event(KEY_ENTER)
@@ -537,12 +545,26 @@ func _test_capture_flow() -> void:
 	check(str(tel.get("cursorNode", "")) == "/root/Victim" and tel.get("clickedPoint") == {"x": 50.0, "y": 50.0}, "capture: cursorNode snapshotted at click time (%s)" % str(tel.get("cursorNode", "")))
 	check(tel.get("lastFocusedNode") == "/root/Victim", "capture: last focused node uses the clicked path")
 	check(mock.calls.size() == 1 and mock.calls[0]["body"].get("intent") == "note", "intent: capture sends the selected mode")
+	check(tel.get("bucket") == "next", "bucket: telemetry.bucket sent")
+	check(not tel.has("buildId"), "bucket: buildId omitted when VS_BUILD_ID is empty")
+	OS.set_environment("VS_BUILD_ID", "b-123")
+	check(on._telemetry("", null).get("buildId") == "b-123" and Payload.clean_telemetry(on._telemetry("", null)).get("buildId") == "b-123", "bucket: VS_BUILD_ID env sent as telemetry.buildId")
+	OS.unset_environment("VS_BUILD_ID")
+	check(DockState.sanitize({"bucket": "bogus"})["bucket"] == "change", "bucket: invalid value falls back to change")
 	check(tel.get("state") == {"hp": 3} and tel.get("seed") == "s1", "capture: telemetry snapshot includes state/seed")
 	check(on._capturing == false, "capture: success resets _capturing")
 	check(tel.get("reviewPosition") == {"sessionRef": "session:park", "objectRef": "evidence:idea-23"}, "capture: report forwards review refs")
 	var saved: Dictionary = on.dock_state_store.load_state("sample")
 	check(saved["draft"] == "" and saved["recentEvidenceCardIds"] == ["idea-77"], "capture: successful note clears its draft and records its card")
 	check(_describe_freed(on), "capture: _describe_node(null / non-Node) is safe and empty")
+	root.size = Vector2i(960, 540)
+	on._overlay.apply_scale(1.0)
+	on._overlay.begin_note(null, "")
+	await process_frame
+	await process_frame
+	var note_bottom: float = on._overlay._note.get_global_rect().end.y
+	check(note_bottom <= 540.0, "composer: note field bottom %s within 960x540 viewport" % note_bottom)
+	on._overlay.hide_all()
 	on.queue_free()
 	await process_frame
 	DirAccess.remove_absolute(dir.path_join("state_sample.json"))

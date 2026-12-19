@@ -1,3 +1,4 @@
+import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
@@ -16,7 +17,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 
 import fs from "node:fs";
 import { createInterface } from "node:readline";
-import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
+import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideAuthMatches, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -52,7 +53,7 @@ import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
-import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
+import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
@@ -573,6 +574,8 @@ export const EVERYONE_LAYER = [
   "- Attribution (Community Accolades): Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project name and publisher in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
 ].join("\n");
 
+const CORE_WORKER_RULES = coreWorkerRules(EVERYONE_LAYER);
+
 export const WORKER_PACK = [
   "Role: worker.",
   "- Never run `vs log` writes. Put your result (PASS/FAIL, what changed, refs) in your final message; a digest agent logs it for the lead.",
@@ -580,6 +583,8 @@ export const WORKER_PACK = [
   "- Report blockers to your lead in your final message. Do not edit lead-only docs or spawn successors.",
   "- Run your tests, builds and audits in the FOREGROUND (a plain Bash call; raise `timeout` if needed). Never use `run_in_background` or Monitor for them, and never end your turn while one is still running: your final message is the report and goes out as DONE, so a turn ended on a running job reaches your lead with no verdict. If a run is too long, split it or run fewer files.",
 ].join("\n");
+
+const PROMISE_FENCE_RULE = "- Offer a named proposal for one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
 
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",
@@ -590,6 +595,7 @@ export const BRAINSTORM_PACK = [
   "- At >=80k tokens, update the brief now. At the hard limit VS retires you; the next click on the pin starts a fresh Brainstorm from the brief.",
   "- If the user raises something that belongs to another Team, send it directly: `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"` or `send` to that lane's Buddy, then tell the owner in one line. Only when the target lane is unclear, fall back to a fenced block: line 1 `vs:send-to <lane-id>`, then the idea text (VS shows a one-click Send button). Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes. Unrelated loose ideas: `vs inbox add \"<idea>\"` (or the UI's `Park in Inbox`) and reply \"parked N ideas → Inbox\".",
   "- \"I just thought of X\" / \"spin up a Brainstorm for X\" is a new-pin request: run `vs pin new \"<short name>\" --brief \"<X in 1-3 lines>\"` (same Squad by default). It refuses when X overlaps an existing Team and names it: offer that Team instead. For work in flight that isn't a Team yet, check `vs who brainstorm` / `vs log --since-me` first. `vs pin new` starts no agent: clicking the new pin opens it with a Spin Up button, or once the owner confirms, the hub Buddy or the Overlord starts its first Buddy with `restart_buddy` (MCP) / `vs buddy restart --lane <lane>`.",
+  PROMISE_FENCE_RULE,
   "- Offer a preloaded Conference Room with a fenced ```vs:conference block. Use separate lines for title: Architecture sync and seats: Fable 5.2 -> gemini-4-carbon -> gpt-6.3-astra (exact seat labels or models, last seat finalizes).",
   "  Optional lines: docs: docs/plan.md, notes.txt (Squad-relative Markdown or text) then pitch: | and indented opening text. The owner launches and reviews before sending.",
   "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
@@ -645,14 +651,15 @@ type LeadThresholds = { flagTokens?: number; autoHandoffTokens?: number; hardCap
 export function leadFallbackPack(thresholds?: LeadThresholds): string {
   return [
     "Role: lead.",
+    PROMISE_FENCE_RULE,
     "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
     "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
-    "- Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
+    "- " + STAKES_RULE,
     "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
     "- " + leadContextNote(thresholds) + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
-    "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project creator in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
-    "- \"Spin up a buddy (for X)\" / \"spin up another buddy\" / \"get me a buddy for X\": spawn a new Buddy (role=brainstorm, title = the lane name, or lane name · <topic X> for a topic Buddy) in a new feature lane (lane=<slug from X>) under the same Squad (team=<product>). First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if X overlaps an existing Buddy, say so and suggest using that Buddy instead. Otherwise spawn the new Buddy with a 2-3 line context brief (its Lead comes later at plan handoff). To restart an EXISTING lane's Buddy instead (fresh context, same lane), run `vs buddy restart --lane <code> [--reason \"<why>\"]`; never archive it by hand. If a pinned lane has no Buddy yet, `vs buddy restart --lane <code>` starts its first one (one per lane); do not hand-spawn it.",
-    "- Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).",
+    "- " + PRIOR_ART_CHECK_RULE,
+    "- " + SPIN_UP_BUDDY_RULE,
+    "- " + JSON_WRITE_RULE,
     "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks at the same time by default; say why in one line when you don't.",
     "- Full-suite slot: run `npm test -- --queue` in the FOREGROUND. It waits FIFO for the machine-wide slot; you no longer ask the Overlord to hand slots out. Workers run only their own test files, never the full suite.",
     "- Waiting on several items (workers, reviewers, your suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn. You get one ping. Use no `vs wait` loops and no heartbeats for multi-item waits. A single short wait may still use `vs wait <id> --timeout <s>`.",
@@ -1390,14 +1397,15 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
   return !conflict && winner?.id === issuer;
 }
 
-// Match the exact ISO timestamp and entire directive. A quoted example, a refs
-// array or a decision for a different caller or target lane grants nothing.
+// Match the exact ISO timestamp and a typed review-override-auth record (idea-2947,
+// route-override.mjs parseReviewOverrideAuth): a trailing "; note" is ignored, but a
+// quoted example, a refs array, a malformed head or a record for a different caller
+// or target lane grants nothing.
 async function independentDecision(paseo: Paseo, team: string, lane: string, ref: string, caller: string): Promise<boolean> {
   if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
   const issued = Date.parse(ref);
   if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > Date.now() ||
       Date.now() - issued >= REVIEW_DECISION_TTL_MS) return false;
-  const directive = `review-override-auth caller=${caller} lane=${lane}`;
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -1405,7 +1413,7 @@ async function independentDecision(paseo: Paseo, team: string, lane: string, ref
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
-          row.agent && row.agent !== caller && row.text === directive) {
+          row.agent && row.agent !== caller && reviewOverrideAuthMatches(row.text, caller, lane)) {
         return await reviewDecisionIssuer(paseo, team, row.agent) && Date.now() - issued < REVIEW_DECISION_TTL_MS;
       }
     }
@@ -1722,13 +1730,15 @@ export function snapshotIntoBrief(
  */
 export function dedupeNotesAgainst(notes: string, prefix: string): string {
   const tags = new Set([...prefix.matchAll(/^- (R[\d/R]+)\b/gm)].map((m) => m[1]));
-  const lines = prefix.split("\n").map((l) => l.trim());
+  // E2 (@per): the list marker is not part of the rule ("- rule" in the pack equals "rule" in a profile note).
+  const bare = (l: string) => l.trim().replace(/^[-*]\s+/, "");
+  const lines = new Set(prefix.split("\n").map(bare));
   return notes
     .split(/\r?\n/)
     .filter((l) => {
       const t = l.trim();
       if (!t) return true;
-      if (lines.includes(t)) return false;
+      if (lines.has(bare(t))) return false;
       const m = t.match(/^[-*]\s*\**(R[\d/R]+)\b/);
       return !(m && tags.has(m[1]));
     })
@@ -1752,9 +1762,9 @@ export function firstDispatchMetricText(
 
 const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narrative/`. Scaffold it with `vs story new`. Run `vs story lint` before reporting done. Keep the work open if it introduces new `error` findings. Use the CLI to query story data when needed.";
 
-export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, studioEnabled = false): string {
+export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, studioEnabled = false, workerPrefixArm = ""): string {
   return [
-    EVERYONE_LAYER,
+    role === "worker" && workerPrefixArm === "core" ? CORE_WORKER_RULES : EVERYONE_LAYER,
     rolePack(role, cwd, vibeMode, isHub, fromLane),
     studioEnabled && STORYBOOK_DUTIES,
   ].filter(Boolean).join("\n\n");
@@ -4094,14 +4104,68 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const isHubLead = role === "lead" && Boolean(explicitLane) && isHubCwd(spawnTeam, explicitLane);
         st.team = spawnTeamId;
         st.lane = explicitLane;
+        const workerPrefixMode = process.env.VS_WORKER_PREFIX_ARM;
+        // E4 owner trial: sticky labels, checked FIRST. A trial-labelled request never enters formal assignment.
+        const trialLabeled = [reqLabels[WORKER_PREFIX_TRIAL_LABEL], config.labels?.[WORKER_PREFIX_TRIAL_LABEL]].some((v) => v !== undefined);
+        const prefixUnit = trialLabeled ? "" : workerPrefixUnit({
+          mode: workerPrefixMode, role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
+          team: spawnTeamId, lane: crunchLane,
+          workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
+        });
+        const renderedArm = rawSysPrompt.includes(EVERYONE_LAYER) ? "full"
+          : rawSysPrompt.includes(CORE_WORKER_RULES) ? "core" : "";
+        let workerPrefixArm = prefixUnit ? renderedArm : "";
+        if (prefixUnit && paseoApi && !renderedArm) {
+          try {
+            const roster = await workerRoster(paseoApi, true);
+            workerPrefixArm = decideWorkerPrefix(workerPrefixMode, prefixUnit, roster.values());
+          } catch (err) {
+            log(`worker prefix roster unavailable: ${err}`);
+          }
+        }
+        // Owner trial: FRESH spawns only (prompt not composed yet). Carried requests are hands-off.
+        const trialUnit = !renderedArm && !workerPrefixArm && !prefixUnit && readWorkerPrefixTrial() ? workerPrefixTrialUnit({
+          role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
+          team: spawnTeamId, lane: crunchLane,
+          workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
+        }) : "";
+        if (trialUnit && !trialLabeled) {
+          const trialLabels = { [WORKER_PREFIX_TRIAL_LABEL]: WORKER_PREFIX_TRIAL_VALUE, [WORKER_PREFIX_TRIAL_UNIT_LABEL]: trialUnit };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...trialLabels };
+          if (config.labels) next.labels = { ...(next.labels ?? config.labels), ...trialLabels };
+          changed = true;
+        }
+        // Re-evaluate carried labels on retries, including when the experiment is disabled.
+        if (!workerPrefixArm && [WORKER_PREFIX_LABEL, WORKER_PREFIX_UNIT_LABEL]
+          .some((label) => reqLabels[label] !== undefined || config.labels?.[label] !== undefined)) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels) };
+          delete nextReqLabels[WORKER_PREFIX_LABEL];
+          delete nextReqLabels[WORKER_PREFIX_UNIT_LABEL];
+          if (config.labels) {
+            next.labels = { ...(next.labels ?? config.labels) };
+            delete next.labels[WORKER_PREFIX_LABEL];
+            delete next.labels[WORKER_PREFIX_UNIT_LABEL];
+          }
+          changed = true;
+        }
+        if (workerPrefixArm) {
+          const armLabels = { [WORKER_PREFIX_LABEL]: workerPrefixArm, [WORKER_PREFIX_UNIT_LABEL]: prefixUnit };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...armLabels };
+          if (config.labels) next.labels = { ...(next.labels ?? config.labels), ...armLabels };
+          changed = true;
+        }
         const prefix = injectedPrefix(
-          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true,
+          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, workerPrefixArm || (trialUnit ? "core" : ""),
         );
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
         let bootPluginChars = 0;
         let bootBriefChars = 0;
         let bootArtifactChars = 0;
-        if (prefix && !rawSysPrompt.includes(EVERYONE_LAYER)) {
+        if (renderedArm === "core" && !workerPrefixArm && !trialLabeled) {
+          next.systemPrompt = rawSysPrompt.replace(CORE_WORKER_RULES, () => EVERYONE_LAYER);
+          changed = true;
+        }
+        if (prefix && !renderedArm) {
           bootPluginChars = prefix.length;
           // idea-562: the git snapshot is only injected here, so it is only taken here.
           const gitState = await inspectGitSpawnState(cwd, { timeoutMs: deps.gitSpawnTimeoutMs });
@@ -4500,7 +4564,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
@@ -5428,14 +5492,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     // Runner returns the whole roster without pageInfo. Cursor hosts need every page before
     // any archive can change page boundaries, or a Director's Painter can be ruled out.
-    async function workerRoster(paseo: Paseo) {
+    async function workerRoster(paseo: Paseo, includeArchived = false) {
       const agents = new Map<string, AgentSnap>();
       const cursors = new Set<string>();
       let cursor: string | undefined;
       const maxPages = 50;
       for (let page = 0; page < maxPages; page++) {
         const { entries, pageInfo } = await paseo.agents.list({
-          includeBackground: true, filter: { includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) },
+          includeBackground: true, filter: { includeBackground: true, ...(includeArchived ? { includeArchived } : {}) }, page: { limit: 200, ...(cursor ? { cursor } : {}) },
         });
         for (const { agent } of entries) {
           if (agent?.id) agents.set(agent.id, { ...agent, labels: agent.labels ?? {} });

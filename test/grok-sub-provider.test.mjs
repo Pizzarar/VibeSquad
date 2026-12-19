@@ -1,12 +1,15 @@
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { ACP_PROVIDERS, createAcpAdapter } from '../runner/adapters/acp.mjs';
+// Namespace read: READ_ONLY_DENY_NOTE is new in idea-2913, so on an older adapter only its tests fail, not the file.
+import * as acp from '../runner/adapters/acp.mjs';
 import { inspectFirstRunStatus } from '../server/first-run.mjs';
 import { budgetPool } from '../server/provider-budget.mjs';
 import { ROLE_TABLE } from '../server/role-route.mjs';
@@ -102,13 +105,16 @@ test('unified Grok login discovery checks presence without decoding the CLI sess
 });
 
 // Scripted ACP peer using a private fake home, without CLI resolution or network access.
-function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {}, platform = 'linux' } = {}) {
+// runLog (idea-2913): the peer acts like Grok and runs an execute request's command (sh -c in its cwd, with the env the
+// adapter spawned it with) only when the answer selects an allow_* option, appending the command to runLog first.
+function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {}, platform = 'linux', runLog } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'vs-grok-peer-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = writeGrokLogin(home);
   const events = [];
   const messages = [];
   const calls = [];
+  const askedTools = new Map();
   const spawnImpl = (file, args, opts) => {
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
@@ -119,7 +125,16 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
     child.stdin.on('data', chunk => {
       const m = JSON.parse(String(chunk));
       messages.push(m);
-      if (!m.method) return;
+      if (!m.method) {
+        const asked = runLog && askedTools.get(m.id);
+        const picked = asked && m.result?.outcome?.outcome === 'selected' && asked.options.find(o => o.optionId === m.result.outcome.optionId);
+        const command = asked?.toolCall?.kind === 'execute' && asked.toolCall.rawInput?.command;
+        if (picked && String(picked.kind).startsWith('allow') && typeof command === 'string') {
+          appendFileSync(runLog, `${command}\n`);
+          spawnSync('sh', ['-c', command], { cwd: home, env: opts.env, encoding: 'utf8' });
+        }
+        return;
+      }
       const { id } = m;
       if (m.method === 'session/new') {
         const modes = mode && { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: mode }] };
@@ -143,11 +158,13 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
         for (const [i, toolCall] of tools.entries()) {
           // A tool entry may carry its own request shape: { __request: { sessionId?, options? }, toolCall }.
           const own = toolCall?.__request;
-          reply({ id: 99 + i, method: 'session/request_permission', params: {
+          const params = {
             sessionId: own && Object.hasOwn(own, 'sessionId') ? own.sessionId : 'fixture',
             toolCall: own ? own.toolCall : toolCall,
             options: own?.options ?? [{ optionId: 'yes', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }],
-          } });
+          };
+          askedTools.set(99 + i, params);
+          reply({ id: 99 + i, method: 'session/request_permission', params });
         }
         return reply({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 30 } } });
       }
@@ -398,11 +415,12 @@ test('1219C-G sol M1: Grok Review grants only allow_once, and only for its own s
   const tools = [
     read, // control: allow_once offered, own session
     { __request: { toolCall: read, options: [{ optionId: 'always', kind: 'allow_always' }] } },
-    { __request: { toolCall: read, options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'no', kind: 'reject_once' }] } },
     { __request: { toolCall: read, options: [] } },
     { __request: { toolCall: read, sessionId: 'another' } },
     { __request: { toolCall: read, sessionId: undefined } },
     { __request: { toolCall: read, sessionId: null } },
+    // idea-2913: with no allow_once on offer the request is refused, and a reject_once option makes that a reject, not a cancel.
+    { __request: { toolCall: read, options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'no', kind: 'reject_once' }] } },
   ];
   const { start, messages, events } = fixture(t, { roleModes: null, tools });
   const handle = start(review);
@@ -413,8 +431,144 @@ test('1219C-G sol M1: Grok Review grants only allow_once, and only for its own s
   const answers = messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
   assert.equal(answers.length, tools.length);
   assert.deepEqual(answers[0], { outcome: 'selected', optionId: 'once' });
-  for (const a of answers.slice(1)) assert.deepEqual(a, { outcome: 'cancelled' });
+  for (const a of answers.slice(1, -1)) assert.deepEqual(a, { outcome: 'cancelled' });
+  assert.deepEqual(answers.at(-1), { outcome: 'selected', optionId: 'no' });
+  assert.match(messages.filter(m => !m.method && m.result?.outcome).at(-1).result._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+  assert.equal(events.filter(e => e.type === 'permission' && e.phase === 'resolved').at(-1)?.outcome, 'rejected');
   assert.equal(events.filter(e => e.type === 'warning' && /another session/.test(e.message)).length, 3);
+});
+
+// idea-2913: the option set Grok sends with every request. A refused call has to answer reject_once: ACP "cancelled"
+// cancels the prompt turn, so one off-allowlist command (`vs who lead`, `unset ...; git log`) ended the Review NO-VERDICT.
+const GROK_OPTIONS = [
+  { optionId: 'aa', kind: 'allow_always', name: 'Always allow' }, { optionId: 'ao', kind: 'allow_once', name: 'Allow' },
+  { optionId: 'ro', kind: 'reject_once', name: 'Reject' }, { optionId: 'ra', kind: 'reject_always', name: 'Always reject' },
+];
+const grokAsk = (command, options = GROK_OPTIONS) => ({ __request: {
+  toolCall: { kind: 'execute', title: 'run_terminal_command', rawInput: { command } }, options } });
+
+test('idea-2913: a refused Grok Review command answers reject_once, the turn goes on, and the command never runs', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vs-grok-2913-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const vsMarker = join(dir, 'vs-ran');
+  const fsmonitorHits = join(dir, 'fsmonitor-hits');
+  writeFileSync(join(bin, 'vs'), `#!/bin/sh\ntouch '${vsMarker}'\n`, { mode: 0o755 });
+  const helper = join(bin, 'fsmonitor');
+  writeFileSync(helper, `#!/bin/sh\necho "$*" >> '${fsmonitorHits}'\nexit 1\n`, { mode: 0o755 });
+  // Grok's agent shell hands every command an ambient env-config set; this one would run a helper on `git status`.
+  const ambient = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: helper };
+  const runLog = join(dir, 'ran');
+  const refused = ['vs who lead', 'unset GIT_CONFIG_COUNT; git log', `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=${helper} git status`];
+  const allowed = ['git log --oneline -1', 'git status --short'];
+  const tools = [...refused.map(c => grokAsk(c)), ...allowed.map(c => grokAsk(c)),
+    { __request: { toolCall: { kind: 'read', title: 'read_file', rawInput: { path: 'README.md' } }, options: GROK_OPTIONS } }];
+  const { start, messages, events, home } = fixture(t, { roleModes: null, tools, runLog, env: { PATH: `${bin}:${base.PATH}`, ...ambient } });
+  for (const args of [['init', '-q'], ['commit', '-q', '--allow-empty', '-m', 'base']]) {
+    const r = git(home, args, { ...process.env, ...GIT_ID });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  // Control: outside the read-only shim the ambient set does run the helper, so the absent hits below mean something.
+  assert.equal(git(home, ['status', '--short'], { ...process.env, ...ambient }).status, 0);
+  assert.ok(existsSync(fsmonitorHits), 'control: ambient core.fsmonitor runs without the read-only shim');
+  rmSync(fsmonitorHits);
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.equal(replies.length, tools.length, 'every request in the turn is answered');
+  for (const r of replies.slice(0, refused.length)) {
+    assert.deepEqual(r.result.outcome, { outcome: 'selected', optionId: 'ro' });
+    assert.match(r.result._meta?.['vibesquad/denyReason'] ?? '', /vs review read-only|read-only/i);
+  }
+  for (const r of replies.slice(refused.length)) assert.deepEqual(r.result, { outcome: { outcome: 'selected', optionId: 'ao' } });
+  assert.ok(!replies.some(r => ['ra', 'aa'].includes(r.result.outcome.optionId)), 'never reject_always or allow_always');
+  assert.equal(events.find(e => e.type === 'turn_done')?.stopReason, 'end_turn');
+  const resolved = events.filter(e => e.type === 'permission' && e.phase === 'resolved').map(e => e.outcome);
+  assert.deepEqual(resolved, [...Array(refused.length).fill('rejected'), ...Array(tools.length - refused.length).fill('selected')]);
+  // The peer ran only the allowed commands; the refused ones never ran.
+  assert.deepEqual(readFileSync(runLog, 'utf8').trim().split('\n'), allowed);
+  assert.equal(existsSync(vsMarker), false, '`vs who lead` never ran');
+  assert.equal(existsSync(fsmonitorHits), false, 'no env-config helper ran');
+  // The first prompt tells the model that a rejection is the runner's allowlist, not a person.
+  const note = acp.READ_ONLY_DENY_NOTE;
+  assert.equal(typeof note, 'string');
+  const prompt = messages.find(m => m.method === 'session/prompt').params.prompt.map(b => b.text ?? '').join('');
+  assert.ok(prompt.includes(note), 'first prompt carries READ_ONLY_DENY_NOTE');
+  assert.match(note, /not a person/);
+});
+
+test('idea-2913: a deny never picks reject_always and is still cancelled with no reject_once on offer', async t => {
+  const command = 'vs who lead';
+  const tools = [
+    grokAsk(command, [{ optionId: 'ra', kind: 'reject_always' }, { optionId: 'ro', kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: 'ra', kind: 'reject_always' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: 'ao', kind: 'allow_once' }, { optionId: 'aa', kind: 'allow_always' }]),
+    grokAsk(command, []),
+    grokAsk('git status', GROK_OPTIONS),
+  ];
+  const { start, messages, events } = fixture(t, { roleModes: null, tools });
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const answers = messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
+  assert.deepEqual(answers, [
+    { outcome: 'selected', optionId: 'ro' }, { outcome: 'cancelled' }, { outcome: 'cancelled' }, { outcome: 'cancelled' },
+    { outcome: 'selected', optionId: 'ao' },
+  ]);
+  assert.equal(events.find(e => e.type === 'turn_done')?.stopReason, 'end_turn');
+});
+
+// idea-2916 L2 (Grok rn-84ef4d0aef4e): a deny answers reject_once only by an id that names that option alone: a non-empty
+// string no other option carries. An id shared with allow_once (the provider would read it as the allow), a missing, null,
+// empty or non-string id is answered cancelled. Only `kind` counts: an option named "Reject" whose kind is allow is never picked.
+test('idea-2916 L2: a deny picks reject_once only by a unique non-empty string optionId, else cancelled', async t => {
+  const command = 'vs who lead';
+  const tools = [
+    grokAsk(command, [{ optionId: 'x', kind: 'allow_once' }, { optionId: 'x', kind: 'reject_once' }]),
+    grokAsk(command, [{ optionId: 'x', kind: 'reject_once' }, { optionId: 'x', kind: 'allow_always' }]),
+    grokAsk(command, [{ kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: null, kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: '', kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: 7, kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: 'rej', kind: 'allow_once', name: 'Reject' }, { optionId: 'ra', kind: 'reject_always', name: 'Reject' }]),
+    // A colliding first reject_once does not hide a clean one after it.
+    grokAsk(command, [{ optionId: 'x', kind: 'allow_once' }, { optionId: 'x', kind: 'reject_once' }, { optionId: 'ro', kind: 'reject_once' }]),
+    grokAsk('git status', GROK_OPTIONS),
+  ];
+  const { start, messages, events } = fixture(t, { roleModes: null, tools });
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const answers = messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
+  const cancelled = { outcome: 'cancelled' };
+  assert.deepEqual(answers, [
+    cancelled, cancelled, cancelled, cancelled, cancelled, cancelled, cancelled,
+    { outcome: 'selected', optionId: 'ro' }, { outcome: 'selected', optionId: 'ao' },
+  ]);
+  assert.equal(events.find(e => e.type === 'turn_done')?.stopReason, 'end_turn');
+});
+
+test('idea-2913: strict ask mode gets no READ_ONLY_DENY_NOTE', async t => {
+  const { start, messages } = fixture(t, { tools: [grokAsk('vs who lead')] });
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(messages.find(m => m.method === 'session/set_mode')?.params.modeId, 'ask');
+  const prompt = messages.find(m => m.method === 'session/prompt').params.prompt.map(b => b.text ?? '').join('');
+  assert.ok(prompt.includes('review'));
+  assert.doesNotMatch(prompt, /VibeSquad read-only worker/);
+  // Strict mode denies every request; with reject_once on offer that is a reject too.
+  assert.deepEqual(messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome), [{ outcome: 'selected', optionId: 'ro' }]);
 });
 
 test('Grok Review on win32 stays in the strict ask path (no git shim there)', async t => {

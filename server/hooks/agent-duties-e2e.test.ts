@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
+import { writeWorkerPrefixTrial } from "../exp-worker-prefix.mjs";
 import {
   createPlugin,
   getWatchAgent,
@@ -293,8 +294,14 @@ function harness(
     sweepStaleDigests: (stop as any).sweepStaleDigests as (now?: number) => Promise<string[]>,
     sweepDoneWorkers: (stop as any).sweepDoneWorkers as (now?: number) => Promise<string[]>,
     sweepDoneWorkersReport: (stop as any).sweepDoneWorkersReport as (o?: { apply?: boolean; now?: number }) => Promise<any>,
-    async beforeCreate(req: any) {
-      return (await before.get("agent.create")!({ request: req })) ?? req;
+    async beforeCreate(req: any, abortDispatch = false) {
+      const settlements: Array<() => Promise<void>> = [];
+      const context = abortDispatch
+        ? { onDispatch: (settle: () => Promise<void>) => settlements.push(settle) }
+        : {};
+      const result = await before.get("agent.create")!({ request: req, ...context });
+      for (const settle of settlements) await settle();
+      return result ?? req;
     },
     beforeSend(payload: any) {
       return before.get("send_agent_prompt")!(payload);
@@ -2893,3 +2900,206 @@ test(
 async function agentsBusy(agents: Map<string, any>, id: string, status: string) {
   agents.get(id).status = status;
 }
+
+
+// E4 owner switch: the trial is decided for FRESH spawns only; carried (already composed) requests are hands-off.
+const E4_COHORT = ["vs.worker_prefix", "vs.worker_prefix_unit"];
+const E4_TRIAL = ["vs.worker_prefix_trial", "vs.worker_prefix_trial_unit"];
+async function e4Env(t: any, fn: (c: any) => Promise<void>) {
+  await withEnv(async ({ briefRoot }) => {
+    const agents = new Map<string, any>();
+    const h = harness(agents, { briefRoot });
+    const spawn = (req: any) => h.beforeCreate(req, true);
+    const oldMode = process.env.VS_WORKER_PREFIX_ARM;
+    let nowIso = "2026-12-19T00:00:00Z";
+    t.mock.method(Date, "now", () => Date.parse(nowIso));
+    const request = (branch = "e4x", brief = "Unit brief") => ({
+      config: { cwd: CWD, provider: "antigravity-cli", profile: "Implement - Sonnet", systemPrompt: brief, labels: { branch } },
+      env: { VS_ROLE: "worker", VS_LANE: "feat-alpha", VS_STAKES: "mechanical" },
+    });
+    try {
+      (h.stop as any).setPaseo({ agents: { list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }) } });
+      delete process.env.VS_WORKER_PREFIX_ARM;
+      writeWorkerPrefixTrial(false);
+      await fn({ spawn, request, agents, briefRoot, setNow: (v: string) => { nowIso = v; }, setMode: (m?: string) => { if (m === undefined) delete process.env.VS_WORKER_PREFIX_ARM; else process.env.VS_WORKER_PREFIX_ARM = m; } });
+    } finally {
+      writeWorkerPrefixTrial(false);
+      if (oldMode === undefined) delete process.env.VS_WORKER_PREFIX_ARM;
+      else process.env.VS_WORKER_PREFIX_ARM = oldMode;
+      h.stop?.();
+    }
+  })();
+}
+const e4Labels = (out: any, keys: string[]) => [out.labels, out.config.labels].map((l) => keys.map((k) => l?.[k]));
+
+test("E4 owner switch: fresh ON renders core with sticky trial labels (both locations), fresh OFF is byte-identical full", (t) =>
+  e4Env(t, async ({ spawn, request }) => {
+    const off = await spawn(request());
+    assert.ok(off.config.systemPrompt.includes(EVERYONE_LAYER));
+    for (const v of e4Labels(off, [...E4_COHORT, ...E4_TRIAL]).flat()) assert.equal(v, undefined);
+    writeWorkerPrefixTrial(true);
+    const on = await spawn(request());
+    assert.ok(!on.config.systemPrompt.includes(EVERYONE_LAYER));
+    assert.ok(on.config.systemPrompt.includes("- R2/R7 (Git state)"));
+    assert.equal(on.labels["vs.worker_prefix_trial"], "owner");
+    assert.equal(on.config.labels["vs.worker_prefix_trial"], "owner");
+    assert.ok(on.labels["vs.worker_prefix_trial_unit"]);
+    for (const v of e4Labels(on, E4_COHORT).flat()) assert.equal(v, undefined);
+    // ineligible spawns stay full and unlabeled with the switch ON
+    const normal = await spawn({ ...request(), env: { ...request().env, VS_STAKES: "normal" } });
+    assert.ok(normal.config.systemPrompt.includes(EVERYONE_LAYER));
+    for (const v of e4Labels(normal, E4_TRIAL).flat()) assert.equal(v, undefined);
+    // OFF again: a NEW spawn is full and byte-identical to the first one
+    writeWorkerPrefixTrial(false);
+    assert.equal((await spawn(request())).config.systemPrompt, off.config.systemPrompt);
+  }),
+);
+
+test("E4 owner switch: carried trial retries ON->OFF->retry x3 are hands-off at and after the date gate, any formal mode", (t) =>
+  e4Env(t, async ({ spawn, request, agents, setNow, setMode }) => {
+    for (const formal of ["full", "core", "alternate", undefined]) {
+      for (const loc of ["req", "cfg"] as const) {
+        for (const date of ["2026-12-19T00:00:00Z", "2027-01-02T00:00:00Z"]) {
+          setMode(undefined); setNow("2026-12-19T00:00:00Z"); writeWorkerPrefixTrial(true);
+          const trialReq: any = await spawn(request("e4r"));
+          const ownLabels = { ...trialReq.config.labels };
+          const carried: any = loc === "req"
+            ? { ...request("e4r"), labels: { ...trialReq.labels }, config: { ...request("e4r").config, systemPrompt: trialReq.config.systemPrompt } }
+            : { ...request("e4r"), config: { ...request("e4r").config, systemPrompt: trialReq.config.systemPrompt, labels: { ...ownLabels } } };
+          setMode(formal); setNow(date);
+          let cur = carried;
+          for (const sw of [true, false, false, true]) {
+            writeWorkerPrefixTrial(sw);
+            const out = await spawn(cur);
+            const tag = `${formal}/${loc}/${date}/${sw}`;
+            assert.equal(out.config.systemPrompt, trialReq.config.systemPrompt, `${tag} bytes`);
+            const where = loc === "req" ? out.labels : out.config.labels;
+            assert.equal(where["vs.worker_prefix_trial"], "owner", tag);
+            for (const v of e4Labels(out, E4_COHORT).flat()) assert.equal(v, undefined, tag);
+            agents.set("t", { id: "t", labels: { ...(out.labels ?? {}), ...(out.config.labels ?? {}) } });
+            cur = out;
+          }
+          // roster stays clean: a later same-unit formal assignment equals the clean-roster one
+          writeWorkerPrefixTrial(false); setMode(formal ?? "alternate"); setNow("2027-01-02T00:00:00Z");
+          const withTrial = await spawn(request("e4r"));
+          agents.delete("t");
+          const clean = await spawn(request("e4r"));
+          assert.deepEqual(e4Labels(withTrial, E4_COHORT), e4Labels(clean, E4_COHORT), `${formal}/${loc}/${date} roster`);
+        }
+      }
+    }
+  }),
+);
+
+test("E4 owner switch: carried formal core request with switch ON and formal unset is never relabeled as a trial", (t) =>
+  e4Env(t, async ({ spawn, request, setNow, setMode }) => {
+    setNow("2027-01-02T00:00:00Z"); setMode("core");
+    const formalCore: any = await spawn(request("e4f"));
+    assert.equal(formalCore.labels["vs.worker_prefix"], "core");
+    setMode(undefined);
+    writeWorkerPrefixTrial(false);
+    const baseOut = await spawn(formalCore);
+    writeWorkerPrefixTrial(true);
+    const onOut = await spawn(formalCore);
+    assert.equal(onOut.config.systemPrompt, baseOut.config.systemPrompt);
+    assert.deepEqual(onOut.labels, baseOut.labels);
+    assert.deepEqual(onOut.config.labels, baseOut.config.labels);
+    for (const v of e4Labels(onOut, E4_TRIAL).flat()) assert.equal(v, undefined);
+  }),
+);
+
+test("E4 owner switch: a lane SPEC line starting '- R3' is retained in every path", (t) =>
+  e4Env(t, async ({ spawn, request, briefRoot, setNow, setMode }) => {
+    mkdirSync(join(briefRoot, "docs", "lanes", "feat-alpha"), { recursive: true });
+    writeFileSync(join(briefRoot, "docs", "lanes", "feat-alpha", "SPEC.md"), "# Spec\n- R3 lane-only instruction\nrest\n");
+    const has = (o: any) => assert.ok(o.config.systemPrompt.includes("- R3 lane-only instruction"));
+    has(await spawn(request()));
+    writeWorkerPrefixTrial(true);
+    const on = await spawn(request());
+    has(on);
+    has(await spawn(on)); // carried trial
+    writeWorkerPrefixTrial(false);
+    has(await spawn(on)); // carried trial after OFF
+    setNow("2027-01-02T00:00:00Z"); setMode("core");
+    const formal = await spawn(request("e4s"));
+    has(formal);
+    setMode(undefined);
+    has(await spawn(formal)); // carried formal core, formal unset
+    has(await spawn({ ...formal, config: { ...formal.config, systemPrompt: `${formal.config.systemPrompt}\nretry` } })); // uncached retry
+  }),
+);
+
+test("E4 worker prefix labels and prompt survive re-entry and roster rework", (t) =>
+  withEnv(async ({ briefRoot }) => {
+    const agents = new Map<string, any>();
+    const h = harness(agents, { briefRoot });
+    const spawn = (req: any) => h.beforeCreate(req, true);
+    const oldMode = process.env.VS_WORKER_PREFIX_ARM;
+    t.mock.method(Date, "now", () => Date.parse("2027-01-02T00:00:00Z"));
+    const arm = "vs.worker_prefix";
+    const unit = "vs.worker_prefix_unit";
+    const request = {
+      config: { cwd: CWD, provider: "antigravity-cli", profile: "Implement - Sonnet", systemPrompt: "Unit brief", labels: { branch: "e4" } },
+      env: { VS_ROLE: "worker", VS_LANE: "feat-alpha", VS_STAKES: "mechanical" },
+    };
+    const assertUnarmed = (out: any) => {
+      for (const labels of [out.labels, out.config.labels]) {
+        assert.equal(labels?.[arm], undefined);
+        assert.equal(labels?.[unit], undefined);
+      }
+      assert.ok(out.config.systemPrompt.includes(EVERYONE_LAYER));
+    };
+
+    try {
+      (h.stop as any).setPaseo({
+        agents: { list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }) },
+      });
+      process.env.VS_WORKER_PREFIX_ARM = "core";
+      const core = await spawn(request);
+      assert.equal(core.labels?.[arm], "core");
+      assert.equal(core.labels[unit], JSON.stringify(["vibesquad", "feat-alpha", "branch", "e4"]));
+      assert.equal(core.config.labels[arm], core.labels[arm]);
+      assert.equal(core.config.labels[unit], core.labels[unit]);
+      assert.ok(core.config.systemPrompt.includes("- R2/R7 (Git state)"));
+      assert.ok(core.config.systemPrompt.includes("- R8 (Worktrees & Lanes)"));
+      assert.ok(!core.config.systemPrompt.includes(EVERYONE_LAYER));
+      const reentry = await spawn(core);
+      assert.equal(reentry.labels[arm], "core");
+      assert.equal(reentry.config.systemPrompt, core.config.systemPrompt);
+
+      agents.set("prior", { id: "prior", archivedAt: "2027-01-01", labels: core.labels });
+      process.env.VS_WORKER_PREFIX_ARM = "full";
+      const rework = await spawn(request);
+      assert.equal(rework.labels[arm], "core");
+      assert.equal(rework.labels[unit], core.labels[unit]);
+      assert.ok(!rework.config.systemPrompt.includes(EVERYONE_LAYER));
+
+      const full = await spawn({ ...request, config: { ...request.config, labels: { branch: "e4-full" } } });
+      assert.equal(full.labels[arm], "full");
+      assert.ok(full.config.systemPrompt.includes(EVERYONE_LAYER));
+      const fullReentry = await spawn(full);
+      assert.equal(fullReentry.labels[arm], "full");
+      assert.equal(fullReentry.config.systemPrompt, full.config.systemPrompt);
+
+      const carried = () => ({
+        ...request,
+        labels: { branch: "e4", [arm]: "core", [unit]: core.labels[unit] },
+        config: { ...request.config, labels: { [arm]: "core", [unit]: core.labels[unit] } },
+      });
+      const review = carried();
+      assertUnarmed(await spawn({
+        ...review,
+        config: { ...review.config, profile: "Review", provider: undefined },
+        env: { ...request.env, VS_WRITER_FAMILY: "claude" },
+      }));
+      assertUnarmed(await spawn({ ...carried(), env: { ...request.env, VS_STAKES: "normal" } }));
+      delete process.env.VS_WORKER_PREFIX_ARM;
+      assertUnarmed(await spawn(carried()));
+      assertUnarmed(await spawn(core));
+    } finally {
+      if (oldMode === undefined) delete process.env.VS_WORKER_PREFIX_ARM;
+      else process.env.VS_WORKER_PREFIX_ARM = oldMode;
+      h.stop?.();
+    }
+  })(),
+);

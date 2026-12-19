@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { getEvidence, registerEvidence } from "../server/evidence.mjs";
+import { pinMockAsSpec } from "../src/mockPin.ts";
 import {
   MAX_MOCK_BYTES, addMockVersion, createMock, getMock, isValidMockId, listMockVersions, writeMockPin,
 } from "../server/mock-artifacts.mjs";
@@ -146,13 +147,13 @@ test("L3: a symlinked pin is refused and the pin write never follows a symlink",
   const dir = path.join(homeDir, "scratch", project, "mock-artifacts", v1.artifactId);
   const pin = path.join(dir, "pin-v1.json");
   symlinkSync(target, pin);
-  assert.throws(() => writeMockPin(project, v1.artifactId, 1, { screen: "x" }, opts), e => e.code === "INVALID_STORE_PATH");
+  assert.throws(() => writeMockPin(project, v1.artifactId, 1, pinMockAsSpec({ artifactId: v1.artifactId, version: 1, title: "X" }), opts), e => e.code === "INVALID_STORE_PATH");
   assert.equal(readFileSync(target, "utf8"), "ORIGINAL");
   // a normal pin rewrites in place (temp + rename) and leaves no temp files behind
   rmSync(pin);
-  writeMockPin(project, v1.artifactId, 1, { screen: "a" }, opts);
-  const r = writeMockPin(project, v1.artifactId, 1, { screen: "b" }, opts);
-  assert.equal(JSON.parse(readFileSync(r.file, "utf8")).screen, "b");
+  writeMockPin(project, v1.artifactId, 1, pinMockAsSpec({ artifactId: v1.artifactId, version: 1, title: "A" }), opts);
+  const r = writeMockPin(project, v1.artifactId, 1, pinMockAsSpec({ artifactId: v1.artifactId, version: 1, title: "B" }), opts);
+  assert.equal(JSON.parse(readFileSync(r.file, "utf8")).root.text, "B");
   assert.equal(lstatSync(r.file).isSymbolicLink(), false);
   assert.deepEqual(readdirSync(dir).filter(f => f.endsWith(".tmp")), []);
   assert.equal(readFileSync(target, "utf8"), "ORIGINAL");

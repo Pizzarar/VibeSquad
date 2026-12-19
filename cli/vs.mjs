@@ -39,9 +39,10 @@ import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
+import { formatReviewOverrideAuth } from "../server/route-override.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
-import { reviewCoversTip } from "../server/review-equivalence.mjs";
+import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
 import { resolveTeam as resolveRegistryTeam } from "../server/registry-resolve.mjs";
@@ -355,6 +356,8 @@ export function parseArgs(argv) {
     "stakesReason",
     "overrideReason",
     "overrideAuthRef",
+    "overrideCaller",
+    "overrideLane",
     "cwd",
     "prompt",
     "promptFile",
@@ -680,6 +683,7 @@ Usage:
   vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
+  vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a Review-pin authorization record (owner or Squad Overlord): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp (valid 15 minutes)
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
   vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
@@ -756,7 +760,7 @@ Usage:
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
-    Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>"
+    Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>, or by hand as vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>[; <note>]" (text after the first ";", " -- " or newline is an annotation, ignored for matching)
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
@@ -784,6 +788,7 @@ Usage:
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
+  vs worker-prefix-trial on|off|status   owner shell only: E4 core worker prefix for mechanical Implement spawns now (bypasses the 2027-01-02 date gate only; default off; trial label vs.worker_prefix_trial=owner, never the formal cohort labels)
   vs review-waiver list [--json]   owner only, pending and reserved grants
   vs review-waiver revoke <grant-id>   owner only, use the ID from list
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
@@ -824,7 +829,16 @@ async function commandLog(flags) {
 
   if (!flags._.length) throw new Error(`log needs a type. Types: ${LOG_TYPES.join(", ")}`);
   const rawType = flags._[0];
-  const textRaw = flags._.slice(1).join(" ");
+  let textRaw = flags._.slice(1).join(" ");
+  // idea-2947: emit the typed Review-pin authorization record; the positional text becomes its annotation.
+  const overrideAuth = flags.overrideCaller !== undefined || flags.overrideLane !== undefined;
+  if (overrideAuth) {
+    if (rawType !== "decision") throw new Error("--override-caller/--override-lane apply to decision entries only");
+    if (typeof flags.overrideCaller !== "string" || typeof flags.overrideLane !== "string") {
+      throw new Error('usage: vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>');
+    }
+    textRaw = formatReviewOverrideAuth({ caller: flags.overrideCaller, lane: flags.overrideLane, note: textRaw });
+  }
 
   if (!LOG_TYPE_SET.has(rawType)) {
     throw new Error(`unknown log type "${rawType}". Allowed: ${LOG_TYPES.join(", ")}`);
@@ -892,6 +906,7 @@ async function commandLog(flags) {
     ...(closes ? { closes } : {}),
   });
   process.stdout.write(JSON.stringify(entry) + "\n");
+  if (overrideAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (the caller passes --override-auth-ref ${entry.ts} within 15 minutes)\n`);
   if (entry?.decisionId) process.stderr.write(`decision id: ${entry.decisionId} (no longer needed? vs log decision "<why>" --closes ${entry.decisionId})\n`);
   if (entry?.close) {
     const c = entry.close;
@@ -2677,6 +2692,23 @@ export function loadPromptInput(verb, flags, readStdin = () => fs.readFileSync(0
   return flags;
 }
 
+export async function commandWorkerPrefixTrial(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
+  assertOwnerShell("vs worker-prefix-trial");
+  const action = String(flags._[0] ?? "");
+  if (!["on", "off", "status"].includes(action)) throw new Error("Use vs worker-prefix-trial on|off|status");
+  const write = action !== "status";
+  const data = JSON.stringify({ enabled: action === "on" });
+  const res = await request("/__vibesquad/runner/worker-prefix-trial", {
+    port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
+    method: write ? "POST" : "GET",
+    ...(write ? { headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) }, body: data } : {}),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`worker-prefix-trial refused (${res.status}): ${body.error ?? "check the server version"}`);
+  out(`worker prefix owner trial: ${body.enabled ? "ON (new mechanical Implement spawns get the core prefix)" : "OFF (full prompt)"}\n`);
+  return 0;
+}
+
 export async function commandReviewWaiver(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
   assertOwnerShell("vs review-waiver");
   const list = flags._[0] === "list";
@@ -2879,13 +2911,24 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
   // idea-2834: a review of an earlier commit still covers the tip after a fast-forward or a clean upstream merge, by the same
   // rule as the hooks (server/review-equivalence.mjs reviewCoversTip). Upstream is origin's master/main only (already gated),
   // never a flag, the verdict or the local master.
+  // idea-2946: below Tier A, a review also holds for a cherry-pick/rebase of the reviewed change onto a newer base
+  // (reviewPatchEquivalent). A tierA-* reviewer never takes that path, and verifyReview refuses it for an elevated tip.
   const { resolveInRepo } = await import("../server/push-guard.mjs");
+  const tierA = String(agent?.labels?.stakes ?? "").startsWith("tierA-");
   const covers = (sha, base) => {
     if (!tip) return { ok: false, reason: "" };
     const reviewed = resolveInRepo({ cwd })(sha, base || undefined);
     if (!reviewed) return { ok: false, reason: "ambiguous SHA or invalid base..tip range" };
     const upstream = ["refs/remotes/origin/master", "refs/remotes/origin/main"].map((r) => gitRevParse(r, cwd)).find(Boolean) ?? "";
-    return reviewCoversTip({ reviewed, candidate: tip, base, upstream, cwd });
+    const direct = reviewCoversTip({ reviewed, candidate: tip, base, upstream, cwd });
+    if (direct.ok || tierA) return direct;
+    // idea-2946 M1: the carry-forward names a commit that is not an ancestor of the tip, so it needs a 12+ hex id (a 7-char
+    // prefix is easy to collide with an unrelated object).
+    if (!/^(?:[0-9a-f]{12,40}|[0-9a-f]{64})$/.test(String(sha).toLowerCase()) || (base && !/^(?:[0-9a-f]{12,40}|[0-9a-f]{64})$/.test(String(base).toLowerCase()))) {
+      return { ...direct, reason: `${direct.reason}; a patch-equivalent carry-forward needs a 12+ hex SHA` };
+    }
+    const equivalent = reviewPatchEquivalent({ reviewed, candidate: tip, base, upstream, cwd });
+    return equivalent.ok ? equivalent : { ...direct, reason: `${direct.reason}; ${equivalent.reason}` };
   };
   const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha, covers });
   const finish = (code, reason) => {
@@ -4688,6 +4731,7 @@ export const KNOWN_VERBS = [
   "inspect",
   "verdict",
   "review-waiver",
+  "worker-prefix-trial",
   "stop",
   "archive",
   "mcp",
@@ -5058,6 +5102,7 @@ export function main(argv) {
     if (command === "lesson" || command === "lessons") return commandLesson(flags);
     if (command === "wait") return commandWait(flags);
     if (command === "review-waiver") return commandReviewWaiver(flags);
+    if (command === "worker-prefix-trial") return commandWorkerPrefixTrial(flags);
     if (command === "verdict") return commandVerdict(flags);
     if (command === "storybook") return commandStorybook(flags);
     if (command === "push-guard") return commandPushGuard(flags);
