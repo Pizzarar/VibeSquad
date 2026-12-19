@@ -9,6 +9,8 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import MockStation from "./MockStation";
 import { mockProjectFromSearch } from "./mockStationLogic";
+import { wireframeStation } from "./stations/wireframe";
+import { wireframeProjectFromSearch, wireframeScreenFromSearch } from "./wireframeStationLogic";
 import { RootErrorBoundary } from "./RootErrorBoundary";
 import { start } from "./paseo";
 import { startComposerQueueFlusher } from "./composerQueueWire";
@@ -32,6 +34,8 @@ const cast = q.has("cast");
 const five = q.has("five-leads");
 // ?mock[=<project>] opens the mock station (M3b1 seam; replaced by the tab-kind registry mount later).
 const mock = q.has("mock");
+// ?wireframe[=<project>][&screen=<id>] opens the Wireframe station body (@Dra U2 seam; deleted when D-6 registers the descriptor).
+const wireframe = q.has("wireframe");
 // The remote build (APK, or the browser client a relay host serves) starts no local client: it pairs first. LAN/Meshnet
 // opens the PC's own UI (RemotePairScreen, unchanged); a relay session runs <App /> here over the E2EE channel.
 const remote = isRemote();
@@ -310,6 +314,8 @@ createRoot(document.getElementById("root")!).render(
       <RemoteRoot />
     ) : mock ? (
       <MockStation project={mockProjectFromSearch(location.search)} />
+    ) : wireframe ? (
+      <div style={{ height: "100vh", display: "flex", flexDirection: "column" }}><wireframeStation.Body project={wireframeProjectFromSearch(location.search)} screenId={wireframeScreenFromSearch(location.search)} /></div>
     ) : five ? (
       <FiveLeads />
     ) : cast ? (

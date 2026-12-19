@@ -39,6 +39,8 @@ const BOX_FIELDS = new Set(["title", "kind", "x", "y", "w", "h", "intent", "stee
 const TOP_FIELDS = new Set(["screen", "grid", "boxes"]);
 const KEBAB = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/** JSON.stringify for messages; deep or cyclic values must not make the validator throw. */
+const show = (v: unknown): string => { try { const s = JSON.stringify(v); return s === undefined ? String(v) : s.length > 60 ? s.slice(0, 57) + "..." : s; } catch { return typeof v; } };
 const isInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v);
 
 /** Accepts a parsed object or a JSON string. Never throws. Overlapping boxes are allowed (the mock flags them, it does not forbid them). */
@@ -67,14 +69,14 @@ export function validateWireframeGrid(json: unknown): GridValidationResult {
     if (!isObj(b)) { errors.push(`${at}: must be an object`); return; }
     for (const k of Object.keys(b)) if (!BOX_FIELDS.has(k)) errors.push(`${at}: unknown field "${k}"`);
     if (typeof b.title !== "string" || !b.title.trim()) errors.push(`${at}.title: must be a non-empty string`);
-    if (typeof b.kind !== "string" || !KINDS.includes(b.kind)) errors.push(`${at}.kind: unknown kind ${JSON.stringify(b.kind)}`);
+    if (typeof b.kind !== "string" || !KINDS.includes(b.kind)) errors.push(`${at}.kind: unknown kind ${show(b.kind)}`);
     if (typeof b.intent !== "string") errors.push(`${at}.intent: must be a string`);
     if (b.screenId !== undefined && (typeof b.screenId !== "string" || !KEBAB.test(b.screenId))) errors.push(`${at}.screenId: must be a kebab-case string`);
     if (!Array.isArray(b.steer)) errors.push(`${at}.steer: must be an array`);
     else {
       const seen = new Set<unknown>();
       for (const t of b.steer) {
-        if (typeof t !== "string" || !STEERS.includes(t)) errors.push(`${at}.steer: unknown tag ${JSON.stringify(t)}`);
+        if (typeof t !== "string" || !STEERS.includes(t)) errors.push(`${at}.steer: unknown tag ${show(t)}`);
         else if (seen.has(t)) errors.push(`${at}.steer: duplicate tag "${t}"`);
         seen.add(t);
       }
