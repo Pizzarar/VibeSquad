@@ -1,0 +1,6 @@
+#!/bin/sh
+# VibeSquad syntax gate (idea-2854): git runs no pre-merge hook for a fast-forward, so a fast-forward of master/main is
+# checked here (node --check on the changed .mjs/.js/.cjs) and undone with `git reset --keep ORIG_HEAD` on failure.
+# $1 is git's squash flag. See server/push-guard.mjs checkFastForwardSyntax.
+here=$(cd "$(dirname "$0")" && pwd) || exit 1
+exec node "$here/../server/push-guard.mjs" post-merge "${1:-0}"
