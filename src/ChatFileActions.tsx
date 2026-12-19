@@ -8,7 +8,7 @@ import { teamForAgent } from "./teams";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
 import { vsReadFile } from "./vsFiles";
 import { showPinToast } from "./PinIdeas";
-import { CWD_ATTR, FILE_ATTR, isAttachableRel } from "./literalPath";
+import { CWD_ATTR, FILE_ATTR, isAttachableRel, isHiddenRel } from "./literalPath";
 import {
   attachToRoom, captureGuard, decodeDocText, guardDrift, MAX_DOC_BYTES, readForDownload, roomOptions, safeDocName, tokenReason, type ActionGuard, type AttachContext,
 } from "./chatFileActionsLogic";
@@ -220,6 +220,7 @@ export function fileActionItems(agentId: string, el: Element | null): CtxItem[] 
   const cwd = hit?.getAttribute(CWD_ATTR) ?? "";
   const pane = hit?.closest(PANE_SEL) ?? null;
   if (!hit || !rel || !cwd || !pane) return [];
+  if (isHiddenRel(rel)) return []; // the guarded read refuses hidden paths and Attach excludes them: no menu, preview link still works
   const msg = hit.closest("[data-vs-msg]")?.getAttribute("data-vs-msg") ?? "";
   const live = liveCtx(agentId);
   const mk = (needsPermission: boolean): Req => ({

@@ -408,7 +408,7 @@ test("r7-1: `-Guide.md` and `.hidden.md` are looked up; hit links to the nested 
   extraText = "Try `-Guide.md` and `.hidden.md` and `-Miss.md` and `-Amb.md` and `Zed.md` end.";
   resolveHits = { "-Guide.md": "docs/notes/-Guide.md", ".hidden.md": "docs/.hidden.md", "Zed.md": "docs/z/Zed.md" }; // -Miss.md: null; -Amb.md: null (server answers null for ambiguity)
   try {
-    await openChat(t, async ({ page, timeline, state }) => {
+    await openChat(t, async ({ page, timeline, menu, state }) => {
       await settled(page, state, ["-Guide.md", ".hidden.md", "-Miss.md", "-Amb.md", "Zed.md"], /^Zed\.md$/);
       assert.deepEqual([...new Set(state.resolves)].sort(), ["-Amb.md", "-Guide.md", "-Miss.md", ".hidden.md", "Zed.md"]);
       const link = (n) => timeline.locator(".tl-assistant .tl-file-link", { hasText: n });
@@ -417,6 +417,18 @@ test("r7-1: `-Guide.md` and `.hidden.md` are looked up; hit links to the nested 
       assert.equal(await link(/^-Miss\.md$/).count(), 0);
       assert.equal(await link(/^-Amb\.md$/).count(), 0);
       assert.equal(await timeline.locator(".tl-assistant [data-vs-file='-Guide.md']").count(), 0);
+      // r8: hidden paths get no Download/Attach (the guarded read and Conference both refuse them); -Guide.md and a normal file keep both.
+      const labelsOf = async (l) => { await l.focus(); await page.keyboard.press("ContextMenu"); const r = await menuLabels(menu).catch(() => []); await page.keyboard.press("Escape"); return r; };
+      const hid = await labelsOf(link(/^\.hidden\.md$/).first());
+      assert.ok(!hid.includes("Download") && !hid.some((x) => /^Attach to Conference room/.test(x)), `hidden: ${hid}`);
+      for (const n of [/^-Guide\.md$/, /^Zed\.md$/]) {
+        const ls = await labelsOf(link(n).first());
+        assert.ok(ls.includes("Download") && ls.some((x) => /^Attach to Conference room/.test(x)), `${n}: ${ls}`);
+      }
+      await link(/^\.hidden\.md$/).first().click();
+      const t0 = Date.now();
+      while (!state.reads.some((r) => r.path === "docs/.hidden.md") && Date.now() - t0 < 10_000) await page.waitForTimeout(50);
+      assert.ok(state.reads.some((r) => r.path === "docs/.hidden.md"), JSON.stringify(state.reads));
     });
   } finally { extraText = ""; resolveHits = {}; }
 });
