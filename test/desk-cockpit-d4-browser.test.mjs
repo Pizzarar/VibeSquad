@@ -11,6 +11,8 @@ test("Try monitor tags a playable build and retries a failed send without duplic
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const submissions = [];
     let answer;
+    let onSubmission;
+    const nextSubmission = () => new Promise(resolve => { onSubmission = resolve; });
     let buildAvailable = true;
     const routeHandlers = [
       ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
@@ -21,7 +23,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
       ["**/d4-test-preview", route => route.fulfill({ contentType: "text/html", body: "<button>Real frame control</button>" })],
       ["**/__vibesquad/tester/report", async route => {
         submissions.push(route.request().postDataJSON());
-        const status = await new Promise(resolve => { answer = resolve; });
+        const status = await new Promise(resolve => { answer = resolve; onSubmission(); });
         await route.fulfill({ status, json: status === 200 ? { ok: true, cardId: "ib-test", delivered: false } : { ok: false } });
       }],
     ];
@@ -40,11 +42,13 @@ test("Try monitor tags a playable build and retries a failed send without duplic
 
     const send = monitor.getByRole("button", { name: "Send hit" });
     const sending = monitor.getByRole("button", { name: "Sending…" });
+    const first = nextSubmission();
     await send.click();
+    await first;
     await sending.waitFor();
     assert.equal(await sending.isDisabled(), true);
     await input.evaluate(node => node.form.requestSubmit());
-    await monitor.getByRole("button", { name: "Refresh" }).isDisabled().then(disabled => assert.equal(disabled, true));
+    assert.equal(await monitor.getByRole("button", { name: "Refresh" }).isDisabled(), true);
     assert.equal(submissions.length, 1);
     assert.equal(submissions[0].telemetry.versionId, "pv_d4test");
     assert.deepEqual(submissions[0].telemetry.clickedPoint, { x: 40, y: 60 });
@@ -53,7 +57,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     assert.equal(await input.inputValue(), "Button jumps");
     assert.equal(await monitor.locator(".shell-v2-try-marker").count(), 1);
 
-    const retry = page.waitForRequest("**/__vibesquad/tester/report");
+    const retry = nextSubmission();
     await send.click();
     await retry;
     await sending.waitFor();

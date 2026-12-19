@@ -62,9 +62,12 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-try-picker {
   height: 100%;
   cursor: crosshair;
   background: transparent;
-  border: 2px dashed var(--focus);
-  outline-offset: -4px;
+  border: 0;
+  outline: 2px dashed var(--focus);
+  outline-offset: -2px;
 }
+
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-try-picker:focus-visible { outline-offset: -4px; }
 
 .shell-v2-try-marker {
   position: absolute;
