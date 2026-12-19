@@ -11,6 +11,7 @@ import {
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import "./boringShellV2.css";
+import { ShellV2RightStack } from "./ShellV2RightStack";
 
 const subscribeShell = (notify: () => void) => {
   window.addEventListener(SHELL_EVENT, notify);
@@ -326,5 +327,6 @@ export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel
     <ShellV2PromiseTrack key={project?.id ?? ""} owner={owner} project={project} projectIds={projectIds}
       feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
       laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />
+    <ShellV2RightStack key={project?.id} projectId={project?.id ?? null} onOpenLane={onOpenLane} />
   </>);
 }

@@ -1,0 +1,111 @@
+html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+html[data-vibe="boring"] .shell-v2-right-stack {
+  grid-area: 4 / 1;
+  min-width: 0;
+  min-height: 0;
+  padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+  padding-block-end: env(safe-area-inset-bottom);
+  background: var(--surface-0);
+  border-block-start: 1px solid var(--border);
+  overflow: auto;
+  max-height: 42dvh;
+  overflow-wrap: anywhere;
+}
+.shell-v2-right-toggle {
+  width: 100%;
+  min-height: 36px;
+}
+.shell-v2-right-panels {
+  display: grid;
+  gap: 8px;
+  padding-block: 8px;
+}
+.shell-v2-right-panels > section {
+  min-width: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.shell-v2-right-panels > section > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.shell-v2-right-panels h2 {
+  margin: 0;
+  font-size: inherit;
+}
+.shell-v2-right-count {
+  margin-inline-start: 3px;
+  padding: 1px 5px;
+  border-radius: 8px;
+  color: var(--st-attn);
+  background: var(--st-attn-bg);
+}
+.shell-v2-right-panels > section > p,
+.shell-v2-right-decision {
+  margin: 0;
+  padding: 8px;
+}
+.shell-v2-right-panels > section > ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 34dvh;
+  overflow: auto;
+}
+.shell-v2-right-decision + .shell-v2-right-decision {
+  border-top: 1px solid var(--border);
+}
+.shell-v2-right-decision summary {
+  cursor: pointer;
+}
+.shell-v2-right-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.shell-v2-right-actions .boring-decision-choice {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.shell-v2-right-error {
+  color: var(--st-err);
+}
+.shell-v2-right-chat {
+  display: flex;
+  height: 320px;
+  min-width: 0;
+  overflow: hidden;
+}
+.shell-v2-right-chat > .drawer {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+@media (min-width: 1600px) {
+  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
+    grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr) clamp(18rem, 19vw, 24rem);
+  }
+  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) > .shell-v2-frame {
+    grid-area: 2 / 1 / 3 / -1;
+  }
+  html[data-vibe="boring"] .shell-v2-right-stack {
+    grid-area: 3 / 2;
+    max-height: none;
+    border-block-start: 0;
+    border-inline-start: 1px solid var(--border);
+  }
+  .shell-v2-right-toggle {
+    display: none;
+  }
+}
