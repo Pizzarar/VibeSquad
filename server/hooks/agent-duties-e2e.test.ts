@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
+import { writeWorkerPrefixTrial } from "../exp-worker-prefix.mjs";
 import {
   createPlugin,
   getWatchAgent,
@@ -2900,6 +2901,52 @@ async function agentsBusy(agents: Map<string, any>, id: string, status: string) 
   agents.get(id).status = status;
 }
 
+
+test("E4 owner switch: trial core before the date gate, trial labels only, off restores full", (t) =>
+  withEnv(async ({ briefRoot }) => {
+    const agents = new Map<string, any>();
+    const h = harness(agents, { briefRoot });
+    const spawn = (req: any) => h.beforeCreate(req, true);
+    const oldMode = process.env.VS_WORKER_PREFIX_ARM;
+    delete process.env.VS_WORKER_PREFIX_ARM;
+    const cohort = ["vs.worker_prefix", "vs.worker_prefix_unit"];
+    const trial = ["vs.worker_prefix_trial", "vs.worker_prefix_trial_unit"];
+    const request = {
+      config: { cwd: CWD, provider: "antigravity-cli", profile: "Implement - Sonnet", systemPrompt: "Unit brief", labels: { branch: "e4t" } },
+      env: { VS_ROLE: "worker", VS_LANE: "feat-alpha", VS_STAKES: "mechanical" },
+    };
+    const clean = (out: any) => {
+      for (const labels of [out.labels, out.config.labels]) for (const k of [...cohort, ...trial]) assert.equal(labels?.[k], undefined, k);
+      assert.ok(out.config.systemPrompt.includes(EVERYONE_LAYER));
+    };
+    try {
+      (h.stop as any).setPaseo({ agents: { list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }) } });
+      clean(await spawn(request)); // switch off (no file): full prompt, no labels
+      writeWorkerPrefixTrial(true);
+      const on = await spawn(request);
+      assert.equal(on.labels["vs.worker_prefix_trial"], "owner");
+      assert.equal(on.config.labels["vs.worker_prefix_trial"], "owner");
+      for (const k of cohort) { assert.equal(on.labels[k], undefined); assert.equal(on.config.labels[k], undefined); }
+      assert.ok(on.config.systemPrompt.includes("- R2/R7 (Git state)"));
+      assert.ok(!on.config.systemPrompt.includes(EVERYONE_LAYER));
+      const reentry = await spawn(on);
+      assert.equal(reentry.config.systemPrompt, on.config.systemPrompt);
+      assert.equal(reentry.labels["vs.worker_prefix_trial"], "owner");
+      // non-mechanical and Review stay full and unlabeled even with the switch on
+      clean(await spawn({ ...request, env: { ...request.env, VS_STAKES: "normal" } }));
+      clean(await spawn({ ...request, config: { ...request.config, profile: "Review", provider: undefined }, env: { ...request.env, VS_WRITER_FAMILY: "claude" } }));
+      // off again: new spawns and carried trial labels go back to the full prompt
+      writeWorkerPrefixTrial(false);
+      clean(await spawn(request));
+      clean(await spawn(on));
+    } finally {
+      writeWorkerPrefixTrial(false);
+      if (oldMode === undefined) delete process.env.VS_WORKER_PREFIX_ARM;
+      else process.env.VS_WORKER_PREFIX_ARM = oldMode;
+      h.stop?.();
+    }
+  })(),
+);
 
 test("E4 worker prefix labels and prompt survive re-entry and roster rework", (t) =>
   withEnv(async ({ briefRoot }) => {

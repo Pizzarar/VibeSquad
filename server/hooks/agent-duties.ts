@@ -1,4 +1,4 @@
-import { WORKER_PREFIX_LABEL, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, workerPrefixUnit } from "../exp-worker-prefix.mjs";
+import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
@@ -4129,14 +4129,39 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (config.labels) next.labels = { ...(next.labels ?? config.labels), ...armLabels };
           changed = true;
         }
+        // Owner-only trial switch: bypasses the date gate only, never enrolls in the formal cohort.
+        const trialUnit = !prefixUnit && readWorkerPrefixTrial() ? workerPrefixTrialUnit({
+          role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
+          team: spawnTeamId, lane: crunchLane,
+          workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
+        }) : "";
+        const renderArm = workerPrefixArm || (trialUnit ? "core" : "");
+        if (!trialUnit && [WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL]
+          .some((label) => reqLabels[label] !== undefined || config.labels?.[label] !== undefined)) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels) };
+          delete nextReqLabels[WORKER_PREFIX_TRIAL_LABEL];
+          delete nextReqLabels[WORKER_PREFIX_TRIAL_UNIT_LABEL];
+          if (config.labels) {
+            next.labels = { ...(next.labels ?? config.labels) };
+            delete next.labels[WORKER_PREFIX_TRIAL_LABEL];
+            delete next.labels[WORKER_PREFIX_TRIAL_UNIT_LABEL];
+          }
+          changed = true;
+        }
+        if (trialUnit) {
+          const trialLabels = { [WORKER_PREFIX_TRIAL_LABEL]: WORKER_PREFIX_TRIAL_VALUE, [WORKER_PREFIX_TRIAL_UNIT_LABEL]: trialUnit };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...trialLabels };
+          if (config.labels) next.labels = { ...(next.labels ?? config.labels), ...trialLabels };
+          changed = true;
+        }
         const prefix = injectedPrefix(
-          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, workerPrefixArm,
+          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, renderArm,
         );
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
         let bootPluginChars = 0;
         let bootBriefChars = 0;
         let bootArtifactChars = 0;
-        if (renderedArm === "core" && !workerPrefixArm) {
+        if (renderedArm === "core" && !renderArm) {
           next.systemPrompt = rawSysPrompt.replace(CORE_WORKER_RULES, () => EVERYONE_LAYER);
           changed = true;
         }
@@ -4539,7 +4564,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
