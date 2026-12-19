@@ -1868,6 +1868,16 @@ test("idea-2950 A: commit-authored runs stay writers; a commit at or after the c
   assert.equal(observedNoChangeSince({ clean: "yes", lastMoveMs: T0 }, T0 + 10 * MIN, []), false);
 });
 
+/** idea-2950 A r2: set the ref / reflog file mtimes the observation reads (kernel clock) to `ms`, as if nothing moved since. */
+function ageRefs(repo, ms) {
+  const g = join(repo, ".git");
+  for (const f of ["HEAD", "logs/HEAD", `refs/heads/${UNIT}`, `logs/refs/heads/${UNIT}`, "refs/stash", "logs/refs/stash", "packed-refs", "refs", "logs/refs"]) {
+    try {
+      utimesSync(join(g, f), ms / 1000, ms / 1000);
+    } catch {}
+  }
+}
+
 test(
   "idea-2950 A: loadWriterEvidence observes the run's worktree: clean = not a writer; an untracked file, a HEAD move or no reflog = writer",
   withRepo(async ({ dir, repo }) => {
@@ -1895,6 +1905,8 @@ test(
       const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home });
       return { ev, writers: ids(writerRunsByEvidence(runs, ev)) };
     };
+    // Refs last touched (kernel clock) right after the claude commit.
+    ageRefs(repo, T0 + 5 * MIN);
     let { ev, writers } = await judge();
     assert.equal(ev.observed["rn-gemini1"]?.clean, true);
     assert.equal(ev.observed["rn-claude1"]?.clean, true); // observed too (its `git commit` call), but its commit makes it a writer
@@ -1911,8 +1923,18 @@ test(
     assert.deepEqual((await judge()).writers, ["rn-claude1", "rn-gemini1"]);
     git(repo, ["checkout", "-q", "--", "a.txt"]);
     assert.deepEqual((await judge()).writers, ["rn-claude1"]);
-    // A HEAD move after its calls (a reset someone ran): its edits may have gone anywhere.
+    // rn-1db3cb58c13a H1: a later commit backdated (git dates T0+1 min, inside claude's lifetime, before gemini's calls) is
+    // still a move: the ref files' kernel mtimes are now, after gemini's calls.
+    const before = git(repo, ["rev-parse", "HEAD"]);
+    commitFile(repo, "b.txt", T0 + MIN);
+    ({ ev, writers } = await judge());
+    assert.ok(ev.observed["rn-gemini1"]?.lastMoveMs > T0 + 25 * MIN);
+    assert.deepEqual(writers, ["rn-claude1", "rn-gemini1"]);
+    git(repo, ["reset", "-q", "--hard", before], T0 + 5 * MIN);
+    ageRefs(repo, T0 + 5 * MIN);
+    // A HEAD move after its calls (a reset someone ran, its reflog entry dated after the calls): writer.
     git(repo, ["reset", "-q", "HEAD"], T0 + 24 * MIN);
+    ageRefs(repo, T0 + 5 * MIN);
     assert.deepEqual((await judge()).writers, ["rn-claude1", "rn-gemini1"]);
     // Missing telemetry: no HEAD reflog -> no observation -> conservative.
     rmSync(join(repo, ".git", "logs", "HEAD"));
@@ -1923,21 +1945,131 @@ test(
 );
 
 test(
-  "idea-2950 A: observation needs the run's cwd to be the logged cwd, a real git status, and a timed stash",
+  "idea-2950 A: observation needs the run's cwd to be the logged cwd, the reviewed branch, a real git status, and a timed stash",
   withRepo(async ({ dir, repo }) => {
     git(repo, ["checkout", "-q", "-b", UNIT], T0 - 30 * MIN);
     const gemAct = { startMs: T0, endMs: T0 + MIN, writeMs: [T0 + 1000], effectMs: [], cwd: repo };
     const run1 = { id: "rn-gemini1", cwd: repo };
     const { observeRunWorktrees } = await import("../server/review-writer-evidence.mjs");
-    assert.equal((await observeRunWorktrees([run1], { "rn-gemini1": gemAct }))["rn-gemini1"]?.clean, true);
+    const observe = (opts = {}, runs = [run1]) => observeRunWorktrees(runs, { "rn-gemini1": gemAct }, { branch: UNIT, ...opts }).then((o) => o["rn-gemini1"]);
+    ageRefs(repo, T0 - 30 * MIN);
+    assert.equal((await observe())?.clean, true);
+    // No branch, or another branch than the worktree's: not the reviewed branch's worktree -> null.
+    assert.equal(await observe({ branch: "" }), null);
+    assert.equal(await observe({ branch: "master" }), null);
     // The agent-list cwd and the runner log's cwd disagree -> null.
-    assert.equal((await observeRunWorktrees([{ ...run1, cwd: dir }], { "rn-gemini1": gemAct }))["rn-gemini1"], null);
-    // A git that prints nothing (not status output) -> null, never "clean".
-    assert.equal((await observeRunWorktrees([run1], { "rn-gemini1": gemAct }, { git: async () => "" }))["rn-gemini1"], null);
-    assert.equal((await observeRunWorktrees([run1], { "rn-gemini1": gemAct }, { git: async () => null }))["rn-gemini1"], null);
+    assert.equal(await observe({}, [{ ...run1, cwd: dir }]), null);
+    // A git that prints nothing (not ls-files / status output) -> null, never "clean".
+    assert.equal(await observe({ git: async () => "" }), null);
+    assert.equal(await observe({ git: async () => null }), null);
     // A stash ref with no reflog cannot be timed -> null.
     writeFileSync(join(repo, ".git", "refs", "stash"), `${git(repo, ["rev-parse", "HEAD"])}\n`);
-    assert.equal((await observeRunWorktrees([run1], { "rn-gemini1": gemAct }))["rn-gemini1"], null);
+    assert.equal(await observe(), null);
+  }),
+);
+
+test(
+  "idea-2950 A r2 (rn-1db3cb58c13a H2): missing, empty, malformed or unreadable history is no observation",
+  withRepo(async ({ repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT], T0 - 30 * MIN);
+    commitFile(repo, "a.txt", T0 - 20 * MIN);
+    const gemAct = { startMs: T0, endMs: T0 + MIN, writeMs: [T0 + 1000], effectMs: [], cwd: repo };
+    const { observeRunWorktrees } = await import("../server/review-writer-evidence.mjs");
+    const observe = async () => {
+      ageRefs(repo, T0 - 20 * MIN);
+      return (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    };
+    const g = (...p) => join(repo, ".git", ...p);
+    const keep = (file, fn) => async () => {
+      const text = readFileSync(file, "utf8");
+      try {
+        await fn(text);
+      } finally {
+        writeFileSync(file, text);
+      }
+    };
+    assert.equal((await observe())?.clean, true);
+    // HEAD reflog: empty, malformed, or ending away from HEAD (a ref file written directly: no reflog entry).
+    await keep(g("logs", "HEAD"), async (text) => {
+      writeFileSync(g("logs", "HEAD"), "");
+      assert.equal(await observe(), null, "empty HEAD reflog");
+      writeFileSync(g("logs", "HEAD"), `${text}garbage line\n`);
+      assert.equal(await observe(), null, "malformed HEAD reflog");
+    })();
+    assert.equal((await observe())?.clean, true);
+    const head = git(repo, ["rev-parse", "HEAD"]);
+    writeFileSync(g("refs", "heads", UNIT), `${git(repo, ["rev-parse", "HEAD~1"])}\n`);
+    git(repo, ["reset", "-q", "--hard"]); // tree back in line with the moved ref
+    assert.equal(git(repo, ["status", "--porcelain"]), "");
+    assert.equal(await observe(), null, "unlogged HEAD / branch move");
+    writeFileSync(g("refs", "heads", UNIT), `${head}\n`);
+    git(repo, ["reset", "-q", "--hard"]);
+    assert.equal((await observe())?.clean, true);
+    // Branch reflog missing or empty.
+    await keep(g("logs", "refs", "heads", UNIT), async () => {
+      writeFileSync(g("logs", "refs", "heads", UNIT), "");
+      assert.equal(await observe(), null, "empty branch reflog");
+      rmSync(g("logs", "refs", "heads", UNIT));
+      assert.equal(await observe(), null, "missing branch reflog");
+    })();
+    assert.equal((await observe())?.clean, true);
+    // Stash: a reflog with no ref, a malformed / unreadable reflog for a ref.
+    writeFileSync(g("logs", "refs", "stash"), "");
+    assert.equal(await observe(), null, "stash reflog without a stash ref");
+    rmSync(g("logs", "refs", "stash"));
+    writeFileSync(join(repo, "a.txt"), "stashed\n");
+    git(repo, ["stash", "push", "-q", "-m", "t"], T0 - 19 * MIN);
+    assert.equal((await observe())?.clean, true, "a timed stash older than the calls");
+    await keep(g("logs", "refs", "stash"), async (text) => {
+      writeFileSync(g("logs", "refs", "stash"), `${text}not a reflog line\n`);
+      assert.equal(await observe(), null, "malformed stash reflog");
+      writeFileSync(g("logs", "refs", "stash"), "");
+      assert.equal(await observe(), null, "empty stash reflog");
+    })();
+    if (process.getuid?.() !== 0) {
+      const { chmodSync } = await import("node:fs");
+      chmodSync(g("logs", "refs", "stash"), 0);
+      try {
+        assert.equal(await observe(), null, "unreadable stash reflog");
+      } finally {
+        chmodSync(g("logs", "refs", "stash"), 0o644);
+      }
+    }
+    // A stash created and cleared after the calls (ref + reflog gone again): the refs/ dir mtimes moved.
+    git(repo, ["stash", "clear"]);
+    ageRefs(repo, T0 - 20 * MIN);
+    const obs = (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    assert.equal(obs?.clean, true);
+    writeFileSync(join(repo, "a.txt"), "stashed again\n");
+    git(repo, ["stash", "push", "-q", "-m", "t2"], T0 - 19 * MIN);
+    git(repo, ["stash", "clear"]);
+    const after = (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    assert.ok(after === null || after.lastMoveMs > T0 + MIN, "a cleared stash is still a move");
+    assert.equal(observedNoChangeSince(after, T0 + 1000), false);
+  }),
+);
+
+test(
+  "idea-2950 A r2 (rn-1db3cb58c13a H3): an assume-unchanged or skip-worktree entry hides edits: no observation",
+  withRepo(async ({ repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT], T0 - 30 * MIN);
+    commitFile(repo, "a.txt", T0 - 20 * MIN);
+    const gemAct = { startMs: T0, endMs: T0 + MIN, writeMs: [T0 + 1000], effectMs: [], cwd: repo };
+    const { observeRunWorktrees } = await import("../server/review-writer-evidence.mjs");
+    const observe = async () => {
+      ageRefs(repo, T0 - 20 * MIN);
+      return (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    };
+    assert.equal((await observe())?.clean, true);
+    for (const flag of ["assume-unchanged", "skip-worktree"]) {
+      git(repo, ["update-index", `--${flag}`, "a.txt"]);
+      writeFileSync(join(repo, "a.txt"), "hidden edit\n");
+      assert.equal(git(repo, ["status", "--porcelain"]), "", `${flag}: git status hides the edit`);
+      assert.equal(await observe(), null, flag);
+      git(repo, ["update-index", `--no-${flag}`, "a.txt"]);
+      git(repo, ["checkout", "-q", "--", "a.txt"]);
+      assert.equal((await observe())?.clean, true);
+    }
   }),
 );
 

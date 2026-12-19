@@ -1,14 +1,15 @@
 // idea-1782 / idea-1785 (@bug): the evidence review-writer.mjs judges writer runs by: the branch's commits from git and each
 // candidate run's activity from its runner log. Both are records the Review caller cannot forge (the runner writes the log;
 // git holds the commits). Read-only: `git log` / `rev-parse` / `merge-base` in the spawn's repo, runner log files, and
-// (idea-2950 A) one `git status` + the HEAD / stash reflog files of each candidate run's worktree (observeRunWorktrees).
+// (idea-2950 A, below Tier A) one `git ls-files -v` + `git status` and the ref / reflog files of each candidate run's
+// worktree (observeRunWorktrees).
 // Anything unreadable returns null (the caller then counts every candidate run, the pre-1782 rule).
 import fs from "node:fs";
 import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
-import { gitDirsFs, readHeadFs } from "./git-refs-fs.mjs";
+import { gitDirsFs, readHeadFs, resolveRefsFs } from "./git-refs-fs.mjs";
 import { REVIEW_RANGE_LABEL_KEYS, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
@@ -457,56 +458,56 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
     const id = String(a?.id ?? "");
     if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
   }
-  const observed = await observeRunWorktrees(runs, activity, { git });
+  const observed = await observeRunWorktrees(runs, activity, { git, branch: b });
   return { commits, activity, observed, range, tip };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// idea-2950 A (gate audit 12-19 row 19): host-observed file changes. A run whose only late tool calls MAY have written (a
-// shell command off the read-only allowlist, a cap-cut ACP command, an unknown tool) is no writer when its worktree shows
-// nothing those calls could have left: `git status` clean (untracked files included) and no HEAD / stash reflog move since
-// (review-writer.mjs observedNoChangeSince also checks the evidence's commit times). Read-only: one `git status` per
-// worktree (fsmonitor off, no optional locks) and the reflog files. Anything unreadable = null (no observation: the calls
-// count). Known limit: a run that copies its uncommitted edits into another worktree and then discards them in its own
-// (checkout -- / rm, no reflog move) is not seen; a structured edit tool aimed outside the cwd was never counted either.
+// idea-2950 A (gate audit 12-19 row 19): host-observed file changes, BELOW TIER A ONLY (resolveWriterFamilies routing;
+// review-risk.mjs / cumulativeWriters never take an observation, rn-1db3cb58c13a scope cut). A run whose only late tool
+// calls MAY have written (a shell command off the read-only allowlist, a cap-cut ACP command, an unknown tool) is no writer
+// when its worktree shows nothing those calls could have left: on the reviewed branch, `git status` clean (untracked files
+// included), no index entry hidden by assume-unchanged / skip-worktree, and no HEAD / branch / stash ref or reflog change
+// since (review-writer.mjs observedNoChangeSince). "Since" is the kernel clock (file mtimes), never a git date: a commit or
+// reflog entry can carry any date (rn-1db3cb58c13a H1). Fail closed (null = no observation, the calls count): no .git of its
+// own, another branch or a detached HEAD, a missing / empty / malformed / unreadable reflog, a reflog whose last entry is not
+// the ref's value (a move with logging off), a stash ref without a reflog or the reverse, any read error.
+// Accepted residuals (below Tier A only): an opaque command that writes outside this worktree (another worktree, a
+// subagent elsewhere) or copies its edits out and discards them here (checkout -- / rm, no ref move); a same-uid process
+// that rewrites mtimes. A structured edit tool aimed outside the cwd was never counted either.
 // ---------------------------------------------------------------------------------------------------------------------
 
-/** Times (ms) of a reflog file's entries: [] for an empty file, null when absent (ENOENT), unreadable, too big or malformed. */
-async function reflogTimes(file) {
+const ABSENT = Symbol("absent");
+
+/**
+ * A reflog file's entries [{ sha, ms }] (sha = the entry's new value), oldest first. ABSENT when the file does not exist
+ * (ENOENT); null when it is unreadable, too big, empty or has a malformed line: missing history proves nothing.
+ */
+async function readReflog(file) {
   let text;
   try {
     if ((await fs.promises.stat(file)).size > MAX_HEAD_REFLOG_BYTES) return null;
     text = await fs.promises.readFile(file, "utf8");
-  } catch {
-    return null;
+  } catch (error) {
+    return error?.code === "ENOENT" ? ABSENT : null;
   }
   const out = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     // "<old> <new> <name> <<email>> <unix seconds> <+-hhmm>\t<message>"
-    const m = /> (\d{1,12}) [+-]\d{4}(?:\t|$)/.exec(line);
+    const m = /^([0-9a-f]{40,64}) ([0-9a-f]{40,64}) .*> (\d{1,12}) [+-]\d{4}(?:\t|$)/.exec(line);
     if (!m) return null;
-    out.push(Number(m[1]) * 1000);
+    out.push({ sha: m[2], ms: Number(m[3]) * 1000 });
   }
-  return out;
+  return out.length ? out : null;
 }
 
-const exists = async (p) => {
+/** mtime (ms, kernel clock) of `file`; ABSENT on ENOENT, null on any other error. */
+async function mtimeMs(file) {
   try {
-    await fs.promises.lstat(p);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-/** True when refs/stash exists in the common dir (loose or packed); null when packed-refs cannot be read. */
-async function stashRefExists(commonDir) {
-  if (await exists(path.join(commonDir, "refs", "stash"))) return true;
-  try {
-    return /^[0-9a-f]{40,64} refs\/stash$/m.test(await fs.promises.readFile(path.join(commonDir, "packed-refs"), "utf8"));
+    return (await fs.promises.lstat(file)).mtimeMs;
   } catch (error) {
-    return error?.code === "ENOENT" ? false : null;
+    return error?.code === "ENOENT" ? ABSENT : null;
   }
 }
 
@@ -519,12 +520,28 @@ function statusIsClean(out) {
 }
 
 /**
- * One worktree's observation: { clean: true, lastMoveMs } (lastMoveMs = newest HEAD / stash reflog time, -Infinity for
- * none), { clean: false } (changes present), or null (cannot observe: no .git here, not git status output, no HEAD reflog,
- * a stash ref without a reflog, anything unreadable). Status is read before the reflogs: a commit landing in between
- * shows as a move.
+ * `git ls-files -v` output: true when no entry is hidden from `git status` (a lowercase tag = assume-unchanged, `S` =
+ * skip-worktree: edits there never show; rn-1db3cb58c13a H3); null when it is not ls-files output.
  */
-export async function observeWorktree(dir, git = defaultGit) {
+function indexShowsAll(out) {
+  if (typeof out !== "string") return null;
+  for (const rec of out.split("\0")) {
+    if (!rec) continue;
+    if (!/^[A-Za-z?] /.test(rec)) return null;
+    if (rec[0] === "S" || /[a-z]/.test(rec[0])) return false;
+  }
+  return true;
+}
+
+/**
+ * One worktree's observation on `branch`: { clean: true, lastMoveMs } (lastMoveMs = newest mtime of HEAD, the branch ref,
+ * refs/stash, their reflogs, packed-refs and the refs/ + logs/refs/ dirs, or of any of those reflogs' entries),
+ * { clean: false } (changes present), or null (cannot observe: see the block comment). Status is read before the refs: a
+ * commit landing in between shows as a move.
+ */
+export async function observeWorktree(dir, git = defaultGit, { branch = "" } = {}) {
+  const b = String(branch ?? "").trim();
+  if (!b || !REF_SAFE_RE.test(b)) return null;
   try {
     await fs.promises.lstat(path.join(dir, ".git")); // its own .git: a removed worktree must not borrow a parent repo
   } catch {
@@ -532,28 +549,53 @@ export async function observeWorktree(dir, git = defaultGit) {
   }
   const dirs = await gitDirsFs(dir);
   if (!dirs) return null;
+  if ((await readHeadFs(dirs))?.branch !== b) return null; // another branch or detached: not the reviewed branch's worktree
+  const shown = indexShowsAll(await git(dir, ["-c", "core.fsmonitor=false", "ls-files", "-v", "-z"]));
+  if (shown !== true) return null;
   const clean = statusIsClean(await git(dir, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z",
     "--untracked-files=all", "--ignore-submodules=none"]));
   if (clean === null) return null;
   if (!clean) return { clean: false };
-  const head = await reflogTimes(path.join(dirs.gitDir, "logs", "HEAD"));
-  if (!head) return null;
-  let stash = await reflogTimes(path.join(dirs.commonDir, "logs", "refs", "stash"));
-  if (!stash) {
-    const ref = await stashRefExists(dirs.commonDir);
-    if (ref !== false) return null; // a stash with no readable reflog, or unreadable refs: cannot time it
-    stash = [];
+  const branchRef = `refs/heads/${b}`;
+  const refs = await resolveRefsFs(dirs, ["HEAD", branchRef, "refs/stash"]);
+  if (!refs || !refs.get("HEAD") || refs.get(branchRef) !== refs.get("HEAD")) return null;
+  const times = [];
+  // Every reflog must end at its ref's value: a ref moved with logging off (core.logAllRefUpdates=false) is unrecorded.
+  const logged = async (file, sha) => {
+    const log = await readReflog(file);
+    if (!Array.isArray(log) || log[log.length - 1].sha !== sha) return false;
+    for (const e of log) times.push(e.ms);
+    return true;
+  };
+  if (!(await logged(path.join(dirs.gitDir, "logs", "HEAD"), refs.get("HEAD")))) return null;
+  if (!(await logged(path.join(dirs.commonDir, "logs", ...branchRef.split("/")), refs.get(branchRef)))) return null;
+  const stashLog = path.join(dirs.commonDir, "logs", "refs", "stash");
+  if (refs.get("refs/stash")) {
+    if (!(await logged(stashLog, refs.get("refs/stash")))) return null;
+  } else if ((await readReflog(stashLog)) !== ABSENT) return null; // a reflog for no ref (or an unreadable one): cannot tell
+  const required = [path.join(dirs.gitDir, "HEAD"), path.join(dirs.gitDir, "logs", "HEAD"),
+    path.join(dirs.commonDir, "logs", ...branchRef.split("/")), path.join(dirs.commonDir, "refs"),
+    path.join(dirs.commonDir, "logs", "refs")];
+  // Loose refs may be packed (absent); the refs/ and logs/refs/ dir mtimes catch a stash ref / reflog created or removed.
+  const optional = [path.join(dirs.commonDir, ...branchRef.split("/")), path.join(dirs.commonDir, "refs", "stash"), stashLog,
+    path.join(dirs.commonDir, "packed-refs")];
+  for (const [file, must] of [...required.map((f) => [f, true]), ...optional.map((f) => [f, false])]) {
+    const t = await mtimeMs(file);
+    if (t === null || (t === ABSENT && must)) return null;
+    if (t !== ABSENT) times.push(t);
   }
-  return { clean: true, lastMoveMs: Math.max(-Infinity, ...head, ...stash) };
+  if (!times.every(Number.isFinite)) return null;
+  return { clean: true, lastMoveMs: Math.max(...times) };
 }
 
 /**
- * idea-2950 A: runId -> observeWorktree of the run's worktree, for each run with a may-write call that is not a structured
- * edit (the only calls an observation can clear). The run's cwd must be absolute and the same dir its runner log judged the
- * calls against (activity.cwd); otherwise null. One observation per worktree.
- * @param {any[]} runs @param {Record<string, any>} activity
+ * idea-2950 A (below Tier A only): runId -> observeWorktree of the run's worktree on `branch` (the reviewed branch), for
+ * each run with a may-write call that is not a structured edit (the only calls an observation can clear). The run's cwd
+ * must be absolute and the same dir its runner log judged the calls against (activity.cwd); otherwise null. One
+ * observation per worktree.
+ * @param {any[]} runs @param {Record<string, any>} activity @param {{ git?: Function, branch?: string }} [opts]
  */
-export async function observeRunWorktrees(runs, activity, { git = defaultGit } = {}) {
+export async function observeRunWorktrees(runs, activity, { git = defaultGit, branch = "" } = {}) {
   const out = {};
   const byDir = new Map();
   for (const a of Array.isArray(runs) ? runs : []) {
@@ -567,7 +609,7 @@ export async function observeRunWorktrees(runs, activity, { git = defaultGit } =
     if (!raw || !logged || !path.isAbsolute(raw) || !path.isAbsolute(logged)) continue;
     const dir = path.resolve(raw);
     if (dir !== path.resolve(logged)) continue;
-    if (!byDir.has(dir)) byDir.set(dir, observeWorktree(dir, git).catch(() => null));
+    if (!byDir.has(dir)) byDir.set(dir, observeWorktree(dir, git, { branch }).catch(() => null));
     out[id] = await byDir.get(dir);
   }
   return out;

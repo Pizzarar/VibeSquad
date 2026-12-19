@@ -393,10 +393,13 @@ export function writerFamiliesOfRun(a) {
 //     left for someone else to commit (fail closed: any edit tool, any shell command not provably read-only).
 //     idea-2950 A (gate audit 12-19 row 19): a structured file edit (Edit / Write / apply_patch, ACP edit / delete / move) in
 //     its cwd always counts. A call that only MAY write (a shell command off the read-only allowlist, a command cut at the
-//     ACP cap, an unknown tool, a subagent) counts unless the host observed that it left nothing: its worktree is clean now
-//     (`git status`, untracked files included), its HEAD and stash reflogs did not move since the call, and no commit in
-//     the evidence is that new (evidence.observed, review-writer-evidence.mjs observeRunWorktrees). No observation (no
-//     worktree, an unreadable reflog, an old-shape activity record) = counts, as before.
+//     ACP cap, an unknown tool, a subagent) counts unless the host observed that it left nothing: its worktree on the
+//     reviewed branch is clean now (`git status`, untracked files included, no assume-unchanged / skip-worktree entry), no
+//     HEAD / branch / stash ref or reflog changed since the call (file mtimes, not git dates), and no commit in the evidence
+//     is dated that new (evidence.observed, review-writer-evidence.mjs observeRunWorktrees). No observation (no worktree,
+//     a missing or unreadable reflog, an old-shape activity record) = counts, as before. BELOW TIER A ONLY: an end-state
+//     snapshot cannot prove an opaque command wrote nothing elsewhere (rn-1db3cb58c13a H1/H3 residuals), so the Tier A
+//     record (cumulativeWriters) never passes `observed`.
 // Fallback to every candidate run (the pre-1782 rule) when the evidence is missing or a non-merge in-scope commit belongs to
 // no candidate run's lifetime (a lead commit, a cherry-pick, a rewritten date): an unexplained commit never shrinks the set.
 // Scope = the reviewed range when the Review spawn names a base (reviewRangeBaseOf) that is an ancestor of the branch tip,
@@ -419,8 +422,8 @@ export const COMMIT_SLACK_AFTER_MS = 10 * 1000;
 /** git commit times are floored to the second: the `git commit` call itself can be logged up to 1 s after its commit time. */
 const COMMIT_TIME_FLOOR_MS = 1000;
 /**
- * idea-2950 A: a reflog move or commit this close before a may-write call (or any time after it) may hold the call's
- * effect: the observation then clears nothing. Reflog and commit times are whole seconds; one host clock (runner + git).
+ * idea-2950 A: a ref / reflog change or commit this close before a may-write call (or any time after it) may hold the
+ * call's effect: the observation then clears nothing. Covers whole-second reflog / commit times and the runner log's lag.
  */
 export const OBSERVED_CHANGE_SLACK_MS = 60 * 1000;
 
@@ -903,8 +906,9 @@ const isoMs = (v) => {
  *             plus (idea-1782) inScope:false entries with `cwds` (pre-fork own commits from the reflogs): they only set the last
  *             own commit of a run whose cwd is listed, never scope a commit in and never count as unexplained;
  *   activity: { [runId]: { startMs, endMs, writeMs, effectMs, cwd } | null } from runActivityFromLog;
- *   observed (optional, idea-2950 A): { [runId]: { clean: true, lastMoveMs } | null } host observation of the run's worktree
- *             (review-writer-evidence.mjs observeRunWorktrees); missing = none (may-write calls count, as before).
+ *   observed (optional, idea-2950 A, below Tier A only): { [runId]: { clean: true, lastMoveMs } | null } host observation
+ *             of the run's worktree (review-writer-evidence.mjs observeRunWorktrees); missing = none (may-write calls
+ *             count, as before). cumulativeWriters (Tier A) never passes it.
  * Returns { runs, fallback } (fallback = the evidence could not explain the scope, so every candidate counts), plus
  * `unexplained: true` when an in-scope commit falls in no candidate's lifetime (a lead's commit, a cherry-pick, a run past
  * the agent list cap): someone unrecorded wrote it (rn-e943b4657995 M1).
@@ -965,10 +969,11 @@ export function writerRunsByEvidence(runs, evidence, unexplainedCommits) {
 }
 
 /**
- * idea-2950 A: true only when `obs` (review-writer-evidence.mjs observeRunWorktrees: { clean: true, lastMoveMs }) shows the
- * run's worktree clean now with no HEAD / stash reflog move, and `commits` hold no commit, at or after `sinceMs` minus
- * OBSERVED_CHANGE_SLACK_MS: whatever the calls from `sinceMs` on did left no change git can see. Anything else (no
- * observation, a dirty tree, an unparsed time) = false.
+ * idea-2950 A (below Tier A only): true only when `obs` (review-writer-evidence.mjs observeRunWorktrees: { clean: true,
+ * lastMoveMs }) shows the run's worktree clean now with no ref / reflog change (kernel mtimes: rn-1db3cb58c13a H1, a git
+ * date can be anything), and `commits` hold no commit dated, at or after `sinceMs` minus OBSERVED_CHANGE_SLACK_MS. The
+ * commit dates only ever add refusals; the mtimes are the ordering. Anything else (no observation, a dirty tree, an
+ * unparsed time) = false.
  */
 export function observedNoChangeSince(obs, sinceMs, commits = []) {
   if (!obs || typeof obs !== "object" || obs.clean !== true) return false;
