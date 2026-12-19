@@ -389,6 +389,7 @@ export function parseArgs(argv) {
     "roles",
     "aliases",
     "dryRun",
+    "stop",
     "noForce",
     "killBackground",
     "teamOnly",
@@ -699,9 +700,10 @@ Usage:
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
   vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
   All scheduler writes accept --idempotency-key <key> and --json.
-  vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
+  vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
     position|park [--object <ref>] [--evidence <evd_id>] [--promise <ref>] [--cursor <text>] [--note <text>] [--context <ref1,ref2>]
     park also accepts --extra-versions <pv1,pv2>. Use resume to return to the saved position.
+    preview <branch> [--stop]: build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
@@ -3980,8 +3982,18 @@ async function commandVersion(flags) {
     case "prune":
       result = await post("/prune", pruneOptions(flags, usage));
       break;
+    case "preview": {
+      // TS2: build + serve a branch on its own port; local (no server route): the live runtime is never touched.
+      if (!id || positionalRef) usage("preview <branch> [--stop]");
+      const bp = await import("../server/branch-preview.mjs");
+      const repoRoot = resolveMainCheckout(ctx.cwd);
+      result = flags.stop ? await bp.stopPreview({ project, ref: id, repoRoot })
+        : await bp.startPreview({ project, ref: id, repoRoot, createdBy: ctx.identity?.agentId ?? null });
+      process.stdout.write((flags.json ? JSON.stringify(result) : result.url ? `${result.url}  ${result.sha.slice(0, 8)}  ${result.versionId}${result.reused ? "  (already running)" : ""}` : result.stopped ? `stopped (port ${result.port} freed)` : "no preview running for that branch") + "\n");
+      return 0;
+    }
     default:
-      usage("<register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune>");
+      usage("<register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview>");
   }
   process.stdout.write((flags.json ? JSON.stringify(result) : formatVersionResult(result)) + "\n");
   return 0;

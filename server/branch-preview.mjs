@@ -5,8 +5,8 @@
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { connect, createServer } from "node:net";
+import { join } from "node:path";
 import { assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
 import { registerVersion } from "./playable-versions.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
@@ -83,7 +83,7 @@ export async function startPreview({ project, ref, repoRoot, root = resolveManag
     const url = `http://127.0.0.1:${port}/`;
     const v = await registerVersion({ project, commit: sha, kind: "worktree", branch: ref, label: `preview ${ref}@${sha.slice(0, 8)}`,
       runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, port, url } }, registerOpts);
-    const rec = { project, ref, branch: ref, sha, port, url, pid: child.pid, versionId: v.versionId, scratch: sc.path, startedAt: new Date().toISOString() };
+    const rec = { project, ref, branch: ref, sha, port, url, pid: child.pid, versionId: v.versionId, scratch: sc.path, repoRoot, startedAt: new Date().toISOString() };
     mkdirSync(stateDir(project, home), { recursive: true });
     writeFileSync(stateFile(project, ref, home), JSON.stringify(rec, null, 2));
     await waitListening(port);
@@ -97,11 +97,9 @@ export async function startPreview({ project, ref, repoRoot, root = resolveManag
 function waitListening(port, tries = 50) {
   return new Promise((ok, no) => {
     const go = (n) => {
-      const s = createServer();
-      s.once("error", () => (n <= 0 ? no(new PreviewError("SERVE_FAILED", "preview server did not bind")) : setTimeout(() => go(n - 1), 100)));
-      // bind success means NOT yet serving; the child holding the port makes this error (EADDRINUSE) = ready.
-      s.listen(port, "127.0.0.1", () => s.close(() => (n <= 0 ? no(new PreviewError("SERVE_FAILED", "preview server did not bind")) : setTimeout(() => go(n - 1), 100))));
-      s.once("error", () => ok());
+      const c = connect({ port, host: "127.0.0.1" });
+      c.once("connect", () => { c.destroy(); ok(); });
+      c.once("error", () => (n <= 0 ? no(new PreviewError("SERVE_FAILED", "preview server did not bind")) : setTimeout(() => go(n - 1), 100)));
     };
     go(tries);
   });
@@ -124,7 +122,7 @@ export async function stopPreview({ project, ref, repoRoot, home, root = resolve
   if (!rec) return { stopped: false };
   if (alive(rec.pid)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
   assertManagedScratchPath(rec.scratch, root);
-  cleanupScratch(repoRoot ?? resolve(rec.scratch, ".."), rec.scratch);
+  cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
   rmSync(stateFile(project, ref, home), { force: true });
   return { stopped: true, port: rec.port, scratch: rec.scratch };
 }
