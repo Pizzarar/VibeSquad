@@ -166,7 +166,8 @@ function dialogueFiles(entities, files, idMap, warnings) {
     // Names and keys never contain the CSV/source line number. With a data_path the key is speaker + path (a text edit keeps
     // the ID); without one it is the normalized text. Exact duplicates get an occurrence index below.
     const base = d.origin !== "csv" ? parts
-      : parts.length ? [d.speakerId, ...parts] : [d.speakerId, normText.replace(/ /g, "_").slice(0, 40) || "bark"];
+      : parts.length ? [d.speakerId, ...parts] : dataPath.length ? [d.speakerId, ...dataPath] // never fall back to text when a path exists
+      : [d.speakerId, normText.replace(/ /g, "_").slice(0, 40) || "bark"];
     const joined = base.join("_");
     const key = d.origin === "csv"
       ? [d.speakerKind, d.speakerId, dataPath.length ? JSON.stringify(dataPath) : `text:${normText}`].join("|")

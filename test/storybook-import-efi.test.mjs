@@ -295,6 +295,11 @@ test("bark IDs ignore line numbers and punctuation edits", () => {
   // with a data_path, a text edit keeps the ID
   const dp = JSON.stringify(["traders", "popper", "lines", "wary"]);
   assert.deepEqual(names([row(7, dp, "He frowns.")]), names([row(9, dp, "He frowns, hard.")]));
+  // a path whose components are all the speaker still names the file from the path, never the text
+  const self = JSON.stringify(["traders", "popper", "popper"]);
+  const one = names([row(7, self, "He frowns.")]), two = names([row(9, self, "He frowns, hard.")]);
+  assert.deepEqual(one, two);
+  assert.doesNotMatch(one[0], /frowns/);
   // exact duplicates stay distinct
   assert.equal(names([row(1, "", "Same."), row(2, "", "Same.")]).length, 2);
 });
