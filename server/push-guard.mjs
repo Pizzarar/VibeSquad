@@ -28,7 +28,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { checkPushedSyntax, checkStagedSyntax, failClosed, formatSyntaxRefusal } from "./syntax-guard.mjs";
+import { checkPushedSyntax, checkStagedSyntax, failClosed, formatSyntaxRefusal, GIT_MAX_BUFFER } from "./syntax-guard.mjs";
 import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, latestRecordedVerdict, newestVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
 
 export const GUARDED_REFS = Object.freeze(["refs/heads/master", "refs/heads/main"]);
@@ -140,8 +140,9 @@ export function formatRefusal(result, { ref = "refs/heads/master" } = {}) {
 
 // ---- git plumbing ----
 
+// idea-2854 review H1: whole-tree listings (syntax gate ls-tree -r / ls-files -s) pass Node's 1 MiB default on this repo.
 function defaultGit(args, cwd) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: GIT_MAX_BUFFER });
 }
 
 /** Pre-push stdin: `<local ref> <local sha> <remote ref> <remote sha>` per line. */
@@ -673,6 +674,49 @@ export async function checkMergeSyntax({ cwd = process.cwd(), git = defaultGit }
   return { ok: syntax.ok, message: formatSyntaxRefusal(syntax, { action: "merge into", ref }), syntax };
 }
 
+/**
+ * idea-2854 review M1: .githooks/post-merge. git runs no pre-merge hook for a fast-forward, so `git merge <unit>` could move
+ * master/main onto an unparseable .mjs. After a fast-forward of master/main, the changed JS in ORIG_HEAD..HEAD (blobs
+ * origin/<branch> already has skipped, so a `git pull` is never blocked) must pass `node --check`; on failure (or any git
+ * error: fail closed) the fast-forward is undone with `git reset --keep ORIG_HEAD`. A merge commit (first parent ORIG_HEAD)
+ * was already gated by pre-merge-commit and is left alone, so `git merge --no-ff --no-verify` stays the one bypass.
+ */
+export async function checkFastForwardSyntax({ squash = "0", cwd = process.cwd(), git = defaultGit } = {}) {
+  if (String(squash) === "1") return { ok: true, message: "" }; // --squash: HEAD did not move
+  let ref = "";
+  try {
+    ref = git(["symbolic-ref", "-q", "HEAD"], cwd).trim();
+  } catch {
+    return { ok: true, message: "" }; // detached HEAD
+  }
+  if (!GUARDED_REFS.includes(ref)) return { ok: true, message: "" };
+  let orig = "";
+  let head = "";
+  const syntax = await failClosed(async () => {
+    orig = git(["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], cwd).trim();
+    head = git(["rev-parse", "--verify", "-q", "HEAD^{commit}"], cwd).trim();
+    if (orig === head) return { ok: true, checked: 0, failures: [] };
+    const parents = git(["rev-list", "--parents", "-n", "1", head], cwd).trim().split(/\s+/).slice(1);
+    if (parents.length >= 2 && parents[0] === orig) return { ok: true, checked: 0, failures: [], mergeCommit: true };
+    return checkPushedSyntax({ localSha: head, exclude: [orig], sharedRef: `refs/remotes/${SHARED_REMOTE}/${ref.slice("refs/heads/".length)}`, cwd, git });
+  }, "syntax gate");
+  if (syntax.ok) return { ok: true, message: "", syntax };
+  let message = formatSyntaxRefusal(syntax, { action: "fast-forward", ref });
+  let undone = false;
+  if (orig) {
+    try {
+      git(["reset", "-q", "--keep", orig], cwd);
+      undone = true;
+      message += `vs syntax gate: fast-forward undone, ${ref} is back at ${orig.slice(0, 8)}. Fix the branch, or merge with --no-ff to see the refusal before it lands.\n`;
+    } catch (err) {
+      message += `vs syntax gate: could NOT undo the fast-forward (${String(err?.message ?? err).split("\n")[0]}). Run: git reset --keep ${orig}\n`;
+    }
+  } else {
+    message += "vs syntax gate: ORIG_HEAD unreadable, could NOT undo the fast-forward. Reset master/main to its pre-merge tip by hand.\n";
+  }
+  return { ok: false, message, syntax, undone };
+}
+
 /** `vs push-guard check`: what the hook would decide for pushing HEAD to <remote>/<branch> now. */
 export async function checkHead({ remote = SHARED_REMOTE, branch = "master", cwd = process.cwd(), env = process.env, git = defaultGit, registry, home } = {}) {
   const localSha = git(["rev-parse", "HEAD"], cwd).trim();
@@ -711,7 +755,7 @@ export function installHooks({ cwd = process.cwd(), git = defaultGit, force = fa
   return { changed: true, hooksPath: HOOKS_PATH, previous: current };
 }
 
-/** The hooks core.hooksPath=.githooks activates in this checkout (idea-883: pre-commit, pre-merge-commit, pre-push). */
+/** The hooks core.hooksPath=.githooks activates in this checkout (idea-883: pre-commit, pre-merge-commit, pre-push; idea-2854: post-merge). */
 export function hookNames({ cwd = process.cwd(), git = defaultGit } = {}) {
   try {
     const top = git(["rev-parse", "--show-toplevel"], cwd).trim();
@@ -772,12 +816,20 @@ export async function main(argv = process.argv.slice(2)) {
     }
     return 0;
   }
+  if (mode === "post-merge") {
+    const res = await checkFastForwardSyntax({ squash: remoteName });
+    if (!res.ok) {
+      process.stderr.write(res.message);
+      return 1;
+    }
+    return 0;
+  }
   if (mode === "check") {
     const res = await checkHead({ remote: remoteName });
     process.stdout.write(res.ok ? `vs push-guard: OK to push HEAD to ${remoteName}/master\n${summarize(res.results)}` : res.message);
     return res.ok ? 0 : 1;
   }
-  process.stderr.write("usage: node server/push-guard.mjs pre-push <remote> <url> | pre-merge-commit | check [remote]\n");
+  process.stderr.write("usage: node server/push-guard.mjs pre-push <remote> <url> | pre-merge-commit | post-merge <squash> | check [remote]\n");
   return 2;
 }
 

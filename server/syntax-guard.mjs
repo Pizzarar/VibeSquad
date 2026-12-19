@@ -4,20 +4,33 @@
 // a template-literal help line), so `vs` itself would not load. This module runs `node --check` on every .mjs/.js/.cjs
 // file a guarded push (or a merge into master/main) changes, reading the content git will actually publish (the pushed
 // commit's blob, or the staged merge result), never the working tree. Deleted files are skipped; renames are checked under
-// their new path; symlinks and submodules are skipped. It runs from .githooks/pre-push (server/push-guard.mjs checkPush)
-// and .githooks/pre-merge-commit / pre-commit-during-merge (push-guard main), so `vs push-guard check` reports it too.
+// their new path; a symlink is checked as the file it points to in the same snapshot (a target outside it, a submodule, or a
+// changed path the listing lacks is refused). It runs from .githooks/pre-push (server/push-guard.mjs checkPush),
+// .githooks/pre-merge-commit / pre-commit-during-merge, and .githooks/post-merge (a fast-forward of master/main, which no
+// pre-merge hook sees, is checked and undone on failure), so `vs push-guard check` reports it too.
 //
-// No override of its own: a parse error has no "reviewed anyway" case. The only bypass is git's own --no-verify, the
-// same as every other hook in .githooks. Any git failure fails closed.
+// No override of its own: a parse error has no "reviewed anyway" case. The only bypass is git's own --no-verify (for a
+// fast-forward: `git merge --no-ff --no-verify`), the same as every other hook in .githooks. Any git failure fails closed.
 import { execFileSync, spawn } from "node:child_process";
 import path from "node:path";
 
 export const JS_FILE = /\.(?:mjs|cjs|js)$/i;
 const CONCURRENCY = 8;
 const CHECK_TIMEOUT_MS = 20_000;
+const MAX_LINK_HOPS = 8;
+// Whole-tree listings (`ls-tree -r`, `ls-files -s`) of a ~10k-file repo are ~1 MiB, Node's default execFileSync cap; every git
+// runner that feeds this module must raise it (push-guard's defaultGit uses this constant too).
+export const GIT_MAX_BUFFER = 256 * 1024 * 1024;
 
 function defaultGit(args, cwd) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: GIT_MAX_BUFFER });
+}
+
+/** The worktree root, so every listing is full-tree and root-relative even when run from a subdirectory. */
+function topLevel(cwd, git) {
+  const top = String(git(["rev-parse", "--show-toplevel"], cwd) ?? "").trim();
+  if (!top) throw new Error("git rev-parse --show-toplevel: empty");
+  return top;
 }
 
 const splitZ = (out) => String(out ?? "").split("\0").filter(Boolean);
@@ -28,7 +41,7 @@ const splitZ = (out) => String(out ?? "").split("\0").filter(Boolean);
  * union over every commit in the range, merges diffed against their first parent.
  */
 export function pushedJsPaths({ localSha, exclude = [], cwd = process.cwd(), git = defaultGit }) {
-  const opts = ["--name-only", "-z", "--no-renames", "--diff-filter=d"];
+  const opts = ["--name-only", "-z", "--no-renames", "--no-relative", "--diff-filter=d"];
   const shas = exclude.filter((e) => !e.startsWith("-"));
   const out = shas.length === 1 && shas.length === exclude.length
     ? git(["diff", ...opts, `${shas[0]}...${localSha}`, "--"], cwd)
@@ -38,10 +51,16 @@ export function pushedJsPaths({ localSha, exclude = [], cwd = process.cwd(), git
 
 /** Paths of .mjs/.js/.cjs files the staged merge result adds or changes against HEAD (pre-merge-commit / pre-commit). */
 export function stagedJsPaths({ cwd = process.cwd(), git = defaultGit } = {}) {
-  return [...new Set(splitZ(git(["diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d", "HEAD", "--"], cwd)).filter((p) => JS_FILE.test(p)))];
+  return [...new Set(splitZ(git(["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-relative", "--diff-filter=d", "HEAD", "--"], cwd)).filter((p) => JS_FILE.test(p)))];
 }
 
-/** `git ls-tree -r -z <commit>` / `git ls-files -s -z` -> Map(path -> { mode, sha }) for regular files (stage 0 only). */
+const isRegular = (e) => /^100(?:644|755)$/.test(e?.mode ?? "");
+const isLink = (e) => e?.mode === "120000";
+
+/**
+ * `git ls-tree -r -z <commit>` / `git ls-files -s -z` -> Map(path -> { mode, sha }), every mode (regular 100644/100755,
+ * symlink 120000, submodule 160000); stage 0 only for the index (a conflicted path has no stage 0 and so is absent).
+ */
 export function parseEntries(out, { staged = false } = {}) {
   const map = new Map();
   for (const rec of splitZ(out)) {
@@ -51,7 +70,6 @@ export function parseEntries(out, { staged = false } = {}) {
     const p = rec.slice(tab + 1);
     const [mode, sha] = staged ? [f[0], f[1]] : [f[0], f[2]];
     if (staged && f[2] !== "0") continue;
-    if (!/^100(?:644|755)$/.test(mode)) continue; // symlink 120000, submodule 160000: nothing to parse
     map.set(p, { mode, sha });
   }
   return map;
@@ -81,7 +99,7 @@ function nearestPackage(file, entries) {
   let dir = path.posix.dirname(file);
   for (;;) {
     const pkg = dir === "." ? "package.json" : `${dir}/package.json`;
-    if (entries.has(pkg)) return pkg;
+    if (isRegular(entries.get(pkg))) return pkg;
     if (dir === "." || dir === "/" || !dir) return null;
     dir = path.posix.dirname(dir);
   }
@@ -125,16 +143,50 @@ async function pool(items, limit, fn) {
 }
 
 /**
+ * Each changed path -> the regular file node would actually load: itself, or (symlink) its target in the same snapshot,
+ * followed up to MAX_LINK_HOPS. Returns { targets: Map(path -> target path), failures } where anything that can't be
+ * resolved to a regular file in the snapshot (missing from the listing, submodule, symlink loop or target outside it) is
+ * a failure: fail closed, never a silent skip.
+ */
+function resolveTargets(paths, entries, { cwd, git }) {
+  const targets = new Map();
+  const failures = [];
+  const linkText = new Map();
+  let pending = paths.map((p) => ({ path: p, at: p, hops: 0 }));
+  while (pending.length) {
+    const links = pending.filter((x) => isLink(entries.get(x.at)) && !linkText.has(entries.get(x.at).sha));
+    if (links.length) for (const [sha, buf] of readBlobs(links.map((x) => entries.get(x.at).sha), { cwd, git })) linkText.set(sha, buf.toString("utf8"));
+    const next = [];
+    for (const x of pending) {
+      const e = entries.get(x.at);
+      if (isRegular(e)) { targets.set(x.path, x.at); continue; }
+      const fail = (why) => failures.push({ path: x.path, line: null, message: `${why} (fail closed)` });
+      if (!e) { fail(x.at === x.path ? "changed but missing from the snapshot listing" : `symlink target ${x.at} is not in the snapshot`); continue; }
+      if (!isLink(e)) { fail(`not a regular file (mode ${e.mode})`); continue; }
+      if (x.hops >= MAX_LINK_HOPS) { fail(`symlink chain longer than ${MAX_LINK_HOPS}`); continue; }
+      const raw = linkText.get(e.sha);
+      const to = path.posix.normalize(path.posix.join(path.posix.dirname(x.at), raw));
+      if (path.posix.isAbsolute(raw) || to === ".." || to.startsWith("../")) { fail(`symlink points outside the repo (${raw})`); continue; }
+      next.push({ path: x.path, at: to, hops: x.hops + 1 });
+    }
+    pending = next;
+  }
+  return { targets, failures };
+}
+
+/**
  * `node --check` each of `paths` as stored in `entries` (Map from parseEntries). .mjs = module, .cjs = commonjs, .js = the
- * nearest package.json "type" in the same snapshot (none: commonjs, else module, like Node's detection).
- * Returns { checked, failures: [{ path, line, message }] }.
+ * nearest package.json "type" in the same snapshot; with no "type" it must parse as CommonJS (the portable reading: Node
+ * before 22.7 and every `require()` loader read it that way; add "type": "module" or rename to .mjs). A symlink is checked as
+ * its target (Node loads the realpath, so the target's extension decides). Returns { checked, failures: [{ path, line, message }] }.
  */
 export async function checkEntries({ paths, entries, cwd = process.cwd(), git = defaultGit, check = nodeCheck }) {
-  const files = paths.filter((p) => entries.has(p));
-  if (!files.length) return { checked: 0, failures: [] };
-  const pkgOf = new Map(files.filter((f) => /\.js$/i.test(f)).map((f) => [f, nearestPackage(f, entries)]));
+  if (!paths.length) return { checked: 0, failures: [] };
+  const { targets, failures } = resolveTargets(paths, entries, { cwd, git });
+  const files = paths.filter((p) => targets.has(p));
+  const pkgOf = new Map(files.map((f) => targets.get(f)).filter((t) => /\.js$/i.test(t)).map((t) => [t, nearestPackage(t, entries)]));
   const pkgPaths = new Set([...pkgOf.values()].filter(Boolean));
-  const blobs = readBlobs([...files, ...pkgPaths].map((p) => entries.get(p).sha), { cwd, git });
+  const blobs = readBlobs([...files.map((f) => targets.get(f)), ...pkgPaths].map((p) => entries.get(p).sha), { cwd, git });
   const types = new Map();
   const pkgType = (pkg) => {
     if (!types.has(pkg)) {
@@ -148,40 +200,49 @@ export async function checkEntries({ paths, entries, cwd = process.cwd(), git = 
     return types.get(pkg);
   };
   const results = await pool(files, CONCURRENCY, async (f) => {
-    const src = blobs.get(entries.get(f).sha);
-    const ext = path.posix.extname(f).toLowerCase();
-    const pkg = pkgOf.get(f);
+    const t = targets.get(f);
+    const src = blobs.get(entries.get(t).sha);
+    const ext = path.posix.extname(t).toLowerCase();
+    const pkg = pkgOf.get(t);
     const kind = ext === ".mjs" ? "module" : ext === ".cjs" ? "commonjs" : pkg ? pkgType(pkg) : "";
-    let r = await check(src, kind || "commonjs");
-    if (!r.ok && !kind) {
-      const m = await check(src, "module");
-      if (m.ok) r = m;
-    }
-    return r.ok ? null : { path: f, ...parseCheckError(r.text) };
+    const r = await check(src, kind || "commonjs");
+    if (r.ok) return null;
+    const err = parseCheckError(r.text);
+    const via = t === f ? "" : ` (symlink to ${t})`;
+    const hint = kind ? "" : ' (no package.json "type": checked as CommonJS; add "type": "module" or rename to .mjs)';
+    return { path: f, line: err.line, message: `${err.message}${via}${hint}` };
   });
-  return { checked: files.length, failures: results.filter(Boolean) };
+  return { checked: files.length, failures: [...failures, ...results.filter(Boolean)] };
 }
 
 /** The syntax gate for one guarded push update: changed JS files in the pushed commit. */
-export async function checkPushedSyntax({ localSha, exclude, cwd = process.cwd(), git = defaultGit, check = nodeCheck }) {
-  const paths = pushedJsPaths({ localSha, exclude, cwd, git });
+export async function checkPushedSyntax({ localSha, exclude, sharedRef = "", cwd = process.cwd(), git = defaultGit, check = nodeCheck }) {
+  const top = topLevel(cwd, git);
+  let paths = pushedJsPaths({ localSha, exclude, cwd: top, git });
   if (!paths.length) return { ok: true, checked: 0, failures: [] };
-  const entries = parseEntries(git(["ls-tree", "-r", "-z", localSha], cwd));
-  const res = await checkEntries({ paths, entries, cwd, git, check });
+  const entries = parseEntries(git(["ls-tree", "-r", "-z", "--full-tree", localSha], top));
+  if (sharedRef) paths = skipShared(paths, entries, sharedRef, { cwd: top, git });
+  const res = await checkEntries({ paths, entries, cwd: top, git, check });
   return { ok: !res.failures.length, ...res };
+}
+
+/** Drops paths whose blob (and mode) `sharedRef` (e.g. refs/remotes/origin/master) already has: not this update's to fix. */
+function skipShared(paths, entries, sharedRef, { cwd, git }) {
+  let shared = new Map();
+  try {
+    shared = parseEntries(git(["ls-tree", "-r", "-z", "--full-tree", sharedRef], cwd));
+  } catch { /* no tracking ref: check every change */ }
+  return paths.filter((p) => !(entries.has(p) && shared.get(p)?.sha === entries.get(p).sha && shared.get(p)?.mode === entries.get(p).mode));
 }
 
 /** The syntax gate for a merge in progress (staged result). Blobs already on origin/<branch> at that path are skipped. */
 export async function checkStagedSyntax({ branch = "master", remote = "origin", cwd = process.cwd(), git = defaultGit, check = nodeCheck } = {}) {
-  let paths = stagedJsPaths({ cwd, git });
+  const top = topLevel(cwd, git);
+  let paths = stagedJsPaths({ cwd: top, git });
   if (!paths.length) return { ok: true, checked: 0, failures: [] };
-  const entries = parseEntries(git(["ls-files", "-s", "-z"], cwd), { staged: true });
-  let shared = new Map();
-  try {
-    shared = parseEntries(git(["ls-tree", "-r", "-z", `refs/remotes/${remote}/${branch}`], cwd));
-  } catch { /* no origin tracking ref: check every staged change */ }
-  paths = paths.filter((p) => !(entries.has(p) && shared.get(p)?.sha === entries.get(p).sha));
-  const res = await checkEntries({ paths, entries, cwd, git, check });
+  const entries = parseEntries(git(["ls-files", "-s", "-z", "--full-name"], top), { staged: true });
+  paths = skipShared(paths, entries, `refs/remotes/${remote}/${branch}`, { cwd: top, git });
+  const res = await checkEntries({ paths, entries, cwd: top, git, check });
   return { ok: !res.failures.length, ...res };
 }
 

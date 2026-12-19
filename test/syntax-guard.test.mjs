@@ -3,12 +3,14 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { checkPushedSyntax, checkStagedSyntax, formatSyntaxRefusal, nodeCheck, parseCheckError, parseEntries, pushedJsPaths } from "../server/syntax-guard.mjs";
+import { checkFastForwardSyntax, checkMergeSyntax, checkPush } from "../server/push-guard.mjs";
+import { checkEntries, checkPushedSyntax, checkStagedSyntax, failClosed, formatSyntaxRefusal, nodeCheck, parseCheckError, parseEntries, pushedJsPaths } from "../server/syntax-guard.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const HOOKS = join(ROOT, ".githooks").replace(/\\/g, "/");
@@ -40,8 +42,8 @@ function env(extra = {}) {
     ...extra,
   };
 }
-function run(cwd, args) {
-  const r = spawnSync("git", args, { cwd, env: env(), encoding: "utf8" });
+function run(cwd, args, extra = {}) {
+  const r = spawnSync("git", args, { cwd, env: env(extra), encoding: "utf8" });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 function ok(cwd, args) {
@@ -90,9 +92,10 @@ describe("syntax-guard: pure helpers", () => {
     assert.deepEqual(parseCheckError(""), { line: null, message: "parse failed" });
   });
 
-  test("parseEntries keeps regular files only (no symlinks/submodules), stage 0 for the index", () => {
+  test("parseEntries keeps every mode (symlinks/submodules are resolved or refused later), stage 0 for the index", () => {
     const tree = ["100644 blob aaa\ta b.mjs", "120000 blob bbb\tlink.mjs", "160000 commit ccc\tsub", "100755 blob ddd\tbin/x.js"].join("\0");
-    assert.deepEqual([...parseEntries(tree).keys()], ["a b.mjs", "bin/x.js"]);
+    assert.deepEqual([...parseEntries(tree).keys()], ["a b.mjs", "link.mjs", "sub", "bin/x.js"]);
+    assert.equal(parseEntries(tree).get("link.mjs").mode, "120000");
     const idx = ["100644 aaa 0\tok.mjs", "100644 bbb 2\tconflict.mjs"].join("\0");
     assert.deepEqual([...parseEntries(idx, { staged: true }).keys()], ["ok.mjs"]);
   });
@@ -235,5 +238,199 @@ describe("syntax-guard: the hooks", () => {
     ok(work, ["merge", "--no-ff", "--no-commit", "origin/master"]);
     assert.deepEqual(await checkStagedSyntax({ cwd: work }), { ok: true, checked: 0, failures: [] });
     ok(work, ["merge", "--abort"]);
+  });
+});
+
+// ---- idea-2854 review rn-19fd6412d9b2 (grok FAIL 0/1/2/2) regressions ----
+
+describe("syntax-guard review fixes", () => {
+  test("H1: a >1 MiB whole-tree listing (push-guard's injected git) still checks instead of failing closed on maxBuffer", async () => {
+    const { work, origin } = freshRepo();
+    // ~5000 index entries with ~200-char paths, all one blob: `ls-tree -r -z` is ~1.3 MiB, past Node's 1 MiB default.
+    const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: work, input: "x\n", encoding: "utf8" }).trim();
+    const pad = "p".repeat(180);
+    const lines = Array.from({ length: 5200 }, (_, i) => `100644 ${blob}\tbulk/${pad}/${String(i).padStart(5, "0")}.png\n`).join("");
+    execFileSync("git", ["update-index", "--index-info"], { cwd: work, input: lines, env: env() });
+    ok(work, ["commit", "-q", "-m", "bulk assets"]);
+    const listing = execFileSync("git", ["ls-tree", "-r", "-z", "HEAD"], { cwd: work, maxBuffer: 64 * 1024 * 1024 });
+    assert.ok(listing.length > 1024 * 1024, `fixture listing must pass 1 MiB (got ${listing.length})`);
+    write(work, "cli/vs.mjs", GOOD);
+    const good = commitAll(work, "good change");
+    const r = run(work, ["push", "origin", "master"]);
+    assert.equal(r.code, 0, r.err);
+    assert.doesNotMatch(r.err, /maxBuffer|fail closed/);
+    assert.equal(tipOf(origin), good);
+    write(work, "cli/vs.mjs", BROKEN);
+    commitAll(work, "broken change");
+    const r2 = run(work, ["push", "origin", "master"]);
+    assert.notEqual(r2.code, 0);
+    assert.match(r2.err, /cli\/vs\.mjs:2 {2}SyntaxError/);
+    // the staged (merge) listing too: ls-files -s of the same tree
+    ok(work, ["reset", "-q", "--hard", "HEAD~1"]);
+    ok(work, ["checkout", "-q", "-b", "feat-big"]);
+    write(work, "server/z.mjs", BROKEN);
+    commitAll(work, "bad");
+    ok(work, ["checkout", "-q", "master"]);
+    ok(work, ["merge", "--no-ff", "--no-commit", "--no-verify", "feat-big"]);
+    const m = await checkMergeSyntax({ cwd: work });
+    assert.equal(m.ok, false);
+    assert.deepEqual(m.syntax.failures.map((f) => f.path), ["server/z.mjs"]);
+    ok(work, ["merge", "--abort"]);
+  });
+
+  test("M1: a fast-forward of master onto a broken .mjs is refused and undone by post-merge; good ff, pull of origin, and a --no-verify merge commit stay", () => {
+    const { work, origin } = freshRepo();
+    const head = ok(work, ["rev-parse", "HEAD"]);
+    ok(work, ["checkout", "-q", "-b", "feat-ff-bad"]);
+    write(work, "server/x.mjs", BROKEN);
+    commitAll(work, "bad");
+    ok(work, ["checkout", "-q", "master"]);
+    const r = run(work, ["merge", "--ff-only", "feat-ff-bad"]);
+    assert.match(r.err, /vs syntax gate \(idea-2854\): refusing to fast-forward refs\/heads\/master/);
+    assert.match(r.err, /server\/x\.mjs:2 {2}SyntaxError/);
+    assert.match(r.err, /fast-forward undone/);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), head, "master is back at its pre-merge tip");
+    assert.equal(ok(work, ["status", "--porcelain"]), "", "worktree and index match the old tip");
+
+    ok(work, ["checkout", "-q", "-b", "feat-ff-good", head]);
+    write(work, "server/y.mjs", GOOD);
+    const good = commitAll(work, "good");
+    ok(work, ["checkout", "-q", "master"]);
+    const g = run(work, ["merge", "--ff-only", "feat-ff-good"]);
+    assert.equal(g.code, 0, g.err);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), good);
+
+    // The lead's explicit bypass: a real merge commit with --no-verify is pre-merge-commit's call, post-merge leaves it.
+    const mc = run(work, ["merge", "--no-ff", "--no-verify", "-m", "Merge feat-ff-bad (@alp x)", "feat-ff-bad"]);
+    assert.equal(mc.code, 0, mc.err);
+    assert.doesNotMatch(mc.err, /fast-forward undone/);
+    assert.equal(ok(work, ["rev-parse", "HEAD^1"]), good);
+
+    // A broken blob already on origin/master is not this pull's to fix: the ff of `git pull` is kept.
+    const other = join(dirname(work), "other");
+    ok(dirname(work), ["clone", "-q", "--template=", origin, other]);
+    write(other, "legacy/bad.mjs", BROKEN);
+    commitAll(other, "broken on origin");
+    ok(other, ["push", "-q", "--no-verify", "origin", "master"]);
+    ok(work, ["reset", "-q", "--hard", good]);
+    ok(work, ["push", "-q", "--no-verify", "--force", "origin", "master"]); // origin = good (+ other's commit dropped)
+    ok(other, ["fetch", "-q", "origin"]);
+    ok(other, ["reset", "-q", "--hard", "origin/master"]);
+    write(other, "legacy/bad.mjs", BROKEN);
+    const brokenTip = commitAll(other, "broken on origin again");
+    ok(other, ["push", "-q", "--no-verify", "origin", "master"]);
+    const p = run(work, ["pull", "-q", "--ff-only", "origin", "master"]);
+    assert.equal(p.code, 0, p.err);
+    assert.doesNotMatch(p.err, /fast-forward undone/);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), brokenTip);
+  });
+
+  test("M1: post-merge ignores --squash, unit branches and a git error fails closed (refuses, names the error)", async () => {
+    const { work } = freshRepo({ hooks: false });
+    assert.deepEqual(await checkFastForwardSyntax({ squash: "1", cwd: work }), { ok: true, message: "" });
+    ok(work, ["checkout", "-q", "-b", "unit-x"]);
+    assert.equal((await checkFastForwardSyntax({ cwd: work })).ok, true);
+    ok(work, ["checkout", "-q", "master"]);
+    const git = (args, cwd) => {
+      if (args[0] === "symbolic-ref") return "refs/heads/master\n";
+      throw new Error("fatal: boom");
+    };
+    const r = await checkFastForwardSyntax({ cwd: work, git });
+    assert.equal(r.ok, false);
+    assert.match(r.message, /could not check[\s\S]*boom \(fail closed\)/);
+    assert.match(r.message, /ORIG_HEAD unreadable, could NOT undo/);
+  });
+
+  test("M2: a .js under a package.json with no \"type\" must parse as CommonJS; ESM syntax there is refused with a hint", async () => {
+    const { work } = freshRepo({ hooks: false });
+    const base = ok(work, ["rev-parse", "HEAD"]);
+    write(work, "plain/package.json", JSON.stringify({ name: "plain" }));
+    write(work, "plain/esm.js", "export const x = 1;\n");
+    write(work, "plain/cjs.js", "module.exports = { x: 1 };\n");
+    const tip = commitAll(work, "typeless");
+    const r = await checkPushedSyntax({ localSha: tip, exclude: [base], cwd: work });
+    assert.equal(r.checked, 2);
+    assert.deepEqual(r.failures.map((f) => f.path), ["plain/esm.js"]);
+    assert.match(r.failures[0].message, /no package\.json "type": checked as CommonJS/);
+  });
+
+  test("L2: a symlinked .mjs is checked as its in-repo target; outside-repo targets, submodules and listing gaps fail closed", async () => {
+    const { work } = freshRepo({ hooks: false });
+    const base = ok(work, ["rev-parse", "HEAD"]);
+    write(work, "src/real-bad.txt", BROKEN);
+    write(work, "src/real-good.mjs", GOOD);
+    symlinkSync("real-bad.txt", join(work, "src/bad-link.mjs"));
+    symlinkSync("real-good.mjs", join(work, "src/good-link.mjs"));
+    symlinkSync("/etc/hostname", join(work, "src/out-link.mjs"));
+    const tip = commitAll(work, "links");
+    const r = await checkPushedSyntax({ localSha: tip, exclude: [base], cwd: work });
+    const by = Object.fromEntries(r.failures.map((f) => [f.path, f.message]));
+    assert.deepEqual(Object.keys(by).sort(), ["src/bad-link.mjs", "src/out-link.mjs"]);
+    assert.match(by["src/bad-link.mjs"], /SyntaxError[\s\S]*symlink to src\/real-bad\.txt/);
+    assert.match(by["src/out-link.mjs"], /symlink points outside the repo[\s\S]*fail closed/);
+
+    const entries = new Map([["sub.js", { mode: "160000", sha: "c".repeat(40) }]]);
+    const r2 = await checkEntries({ paths: ["sub.js", "gone.mjs"], entries, cwd: work });
+    assert.deepEqual(r2.failures.map((f) => [f.path, /fail closed/.test(f.message)]), [["sub.js", true], ["gone.mjs", true]]);
+  });
+
+  test("L2: run from a subdirectory (vs push-guard check), listings stay full-tree and root-relative", async () => {
+    const { work } = freshRepo({ hooks: false });
+    const base = ok(work, ["rev-parse", "HEAD"]);
+    write(work, "cli/vs.mjs", BROKEN);
+    const tip = commitAll(work, "broken");
+    const r = await checkPushedSyntax({ localSha: tip, exclude: [base], cwd: join(work, "legacy") });
+    assert.deepEqual(r.failures.map((f) => f.path), ["cli/vs.mjs"]);
+  });
+
+  test("L1: refs/heads/main is gated; vs.verdictOverride does not waive syntax; odd names (quote, leading dash) are named", () => {
+    const { work, origin } = freshRepo();
+    const name = `-x "q" it.mjs`;
+    write(work, `odd/${name}`, BROKEN);
+    const tip = commitAll(work, "odd name");
+    const r = run(work, ["-c", `vs.verdictOverride=${tip}`, "push", "origin", "HEAD:refs/heads/main"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.err, /refusing to push refs\/heads\/main/);
+    assert.ok(r.err.includes(`odd/${name}:2`), r.err);
+    assert.equal(run(origin, ["rev-parse", "--verify", "-q", "refs/heads/main"]).code, 1, "main was not created");
+    const r2 = run(work, ["push", "origin", "master"], { VS_VERDICT_OVERRIDE: tip });
+    assert.notEqual(r2.code, 0);
+    assert.match(r2.err, /vs syntax gate/);
+  });
+
+  test("L1: a conflicted merge whose resolution does not parse is refused at the final git commit (pre-commit)", () => {
+    const { work } = freshRepo();
+    ok(work, ["checkout", "-q", "-b", "feat-c"]);
+    write(work, "cli/vs.mjs", "export const ok = 2;\n");
+    commitAll(work, "theirs");
+    ok(work, ["checkout", "-q", "master"]);
+    write(work, "cli/vs.mjs", "export const ok = 3;\n");
+    const head = commitAll(work, "ours");
+    assert.notEqual(run(work, ["merge", "-m", "Merge feat-c (@alp c)", "feat-c"]).code, 0, "conflict expected");
+    write(work, "cli/vs.mjs", BROKEN);
+    ok(work, ["add", "cli/vs.mjs"]);
+    const c = run(work, ["commit", "-q", "--no-edit"]);
+    assert.notEqual(c.code, 0);
+    assert.match(c.err, /refusing to merge into refs\/heads\/master[\s\S]*cli\/vs\.mjs:2/);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), head);
+    write(work, "cli/vs.mjs", "export const ok = 4;\n");
+    ok(work, ["add", "cli/vs.mjs"]);
+    assert.equal(run(work, ["commit", "-q", "--no-edit"]).code, 0);
+    assert.match(readFileSync(join(work, "cli/vs.mjs"), "utf8"), /ok = 4/);
+  });
+
+  test("L1: git errors and a missing node binary fail closed", async () => {
+    const { work } = freshRepo({ hooks: false });
+    const res = await checkPush({
+      updates: [{ localRef: "refs/heads/master", localSha: "a".repeat(40), remoteRef: "refs/heads/master", remoteSha: "b".repeat(40) }],
+      cwd: work,
+      git: () => { throw new Error("fatal: not a git repository"); },
+    });
+    assert.equal(res.ok, false);
+    const viaGate = await failClosed(() => checkStagedSyntax({ cwd: work, git: () => { throw new Error("fatal: index locked"); } }), "syntax gate");
+    assert.deepEqual([viaGate.ok, /index locked \(fail closed\)/.test(viaGate.error)], [false, true]);
+    const m = await nodeCheck(Buffer.from(GOOD), "module", { nodeBin: join(tmp, "no-such-node") });
+    assert.equal(m.ok, false);
+    assert.match(m.text, /cannot run node --check/);
   });
 });
