@@ -46,6 +46,7 @@ export const GUEST_REPLY_RULES = [
 ].join("\n");
 export const GUEST_PREAMBLE = `You are a guest reviewer. Answer the owner's question directly. No actions.\n${GUEST_REPLY_RULES}`;
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
+export const GROK_WIN32_REASON = "unavailable: grok guest seat is POSIX-only until Windows process-tree tracking exists";
 
 // A local model's own transport and proof take precedence over its hosting provider.
 function guestEntry({ provider, model }, { providers = PROVIDERS, localRoutes } = {}) {
@@ -85,6 +86,8 @@ export function guestSeats(capOpts = {}) {
       if (isModelHardDisabled(provider, row.id, opts)) seat.reason = "disabled";
       // The owner's pick is explicit, so an unread grok-sub usage meter does not block; a cap, a disable or a known-full pool does.
       else if (seatCapped(spawnFamily(provider, row.id), acp, opts)) seat.reason = "capped";
+      // Fail closed: taskkill /T cannot find descendants once the guest leader exited (exit 128), so the throwaway-cwd teardown is unprovable on win32.
+      else if (acp && route.oneShotGuest?.cli === "grok" && (opts.platform ?? process.platform) === "win32") seat.reason = GROK_WIN32_REASON;
       else if (tools === null) {
         seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
       } else seat.available = true;

@@ -399,3 +399,15 @@ test("cleanup: abort + teardown share ONE tree kill; unconfirmed kill leaves the
   assert.ok(readdirSync(root).some((d) => d.startsWith("vs-guest-acp-")), "dir left in place");
 });
 
+
+test("win32: the grok guest seat is unavailable (fail closed, platform injected, global untouched)", async () => {
+  const find = (opts) => council.guestSeats(opts).find((s) => s.model === SEAT.model);
+  const win = find({ ...base, platform: "win32" });
+  assert.equal(win.available, false);
+  assert.equal(win.reason, council.GROK_WIN32_REASON);
+  assert.match(win.reason, /POSIX-only/);
+  assert.equal(find({ ...base, platform: "linux" }).available, true);
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: () => { throw new Error("must not spawn"); }, capOpts: { ...base, platform: "win32" }, timeoutMs: 3000 });
+  assert.equal(r.ok, false);
+  assert.equal(r.dispatched, false);
+});

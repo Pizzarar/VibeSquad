@@ -3,6 +3,8 @@
 // mcpServers [], a fresh empty throwaway cwd, hard timeout + killTree. No MCP, no client fs/terminal capabilities.
 // Read scope is NOT confined (canary: docs/lanes/model-agnostic-ops/GROK_GUEST_PROBE_1218.md, outside-cwd read_file works
 // without a permission request; write / shell are only model restraint). The owner accepted that for read-only roles 12-18.
+// POSIX-only: on win32 `taskkill /T` returns 128 once the leader exited and descendants cannot be identified, so the seat is
+// unavailable there (guestSeats, GROK_WIN32_REASON) until Windows process-tree tracking exists; an unconfirmed kill keeps the dir.
 // Returns the plain answer text (parseGuestOutput plain form). Implemented Grok guest seat — Thanks to Paseo by Mohamed
 // Boudra (ACP spawn pattern).
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
