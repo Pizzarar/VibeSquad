@@ -228,3 +228,70 @@ test('idea-2837 M1: a tail window that starts after the owner input but holds th
   assert.deepEqual(got, full(ev, 60));
   assert.ok(got.entries.every((e) => e.turnOwner === 'owner'));
 });
+
+for (const [name, cut] of [
+  ['cancel', (add) => add('cancel')],
+  ['error', (add) => add('error', { message: 'prompt failed' })],
+  ['status idle', (add) => add('status', { status: 'idle' })],
+  ['status lost', (add) => add('status', { status: 'lost' })],
+]) {
+  test(`idea-2837 M: an owner turn ended by ${name} (no turn_done) does not hand "owner" to the next agent-only turn`, () => {
+    const { ev, add } = mk();
+    add('input', { text: 'owner q', owner: true });
+    add('output', { text: 'partial' });
+    cut(add);
+    add('input', { text: 'ping', senderId: 'hub36' });
+    add('output', { text: 'ack' });
+    add('turn_done');
+    assert.deepEqual(owners(ev).filter(([t]) => t === 'partial' || t === 'ack'), [['partial', 'owner'], ['ack', 'hub36']]);
+  });
+}
+
+test('idea-2837 M: tail pages agree with the full rebuild when owner turns end by cancel / error / idle instead of turn_done', async () => {
+  const { ev, add } = mk();
+  const cuts = [() => add('cancel'), () => add('error', { message: 'x' }), () => add('status', { status: 'idle' })];
+  for (let t = 0; t < 60; t++) {
+    add('input', { text: `owner${t}`, owner: true });
+    add('input', { text: `relay${t}`, senderId: 'hub36', steerOnly: true });
+    add('output', { text: `reply${t}` });
+    cuts[t % 3]();
+    add('input', { text: `ping${t}`, senderId: 'hub36' }); add('output', { text: `ack${t}` }); add('turn_done');
+  }
+  const fullOwner = new Map(toTimeline(ev).map((e) => [e.seqStart, e.turnOwner]));
+  let cur = null;
+  for (let page = 0; page < 10; page++) {
+    const b = backendFor(ev);
+    const got = await b.fetchAgentTimeline('a', cur ? { direction: 'before', cursor: cur, limit: 60 } : { direction: 'tail', limit: 60 });
+    assert.deepEqual(got, full(ev, 60, cur), `page ${page}`);
+    for (const e of got.entries) assert.equal(e.turnOwner, fullOwner.get(e.seqStart), `page ${page} seq ${e.seqStart}`);
+    if (!got.hasOlder) break;
+    cur = got.startCursor;
+  }
+});
+
+test('idea-2837 L: a long log whose recent turns end by error/idle (no turn_done) still pages without reading the whole log', async () => {
+  const { ev, add } = mk();
+  for (let t = 0; t < 400; t++) { add('input', { text: `q${t}`, senderId: 'hub36' }); add('output', { text: `a${t}` }); add('tool', { phase: 'call', id: `c${t}`, name: 'x' }); add('status', { status: 'idle' }); }
+  const b = backendFor(ev);
+  const got = await b.fetchAgentTimeline('a', { direction: 'tail', limit: 60 });
+  assert.deepEqual(got, full(ev, 60));
+  assert.ok(b.rawRead < ev.length, `read ${b.rawRead} of ${ev.length}`);
+});
+
+test('idea-2837 L: paged recovery treats inputs-consumed without upTo as consume-all, like the full rebuild', async () => {
+  const { ev, add } = mk();
+  add('input', { text: 'old', senderId: 'hub36' }); add('output', { text: 'old reply' }); add('turn_done');
+  add('input', { text: 'busy', senderId: 'hub36' });
+  add('input', { text: 'owner q', owner: true, ownTurn: true }); // queued before the window
+  add('turn_done');
+  const n = ev.length;
+  while (ev.length < n + 450) { add('input', { text: `p${ev.length}`, senderId: 'hub36' }); add('output', { text: 'x' }); add('turn_done'); }
+  add('inputs-consumed', {}); // fail/drop marker with no upTo: consumes the owner input
+  add('input', { text: 'relay', senderId: 'hub36', steerOnly: true });
+  add('output', { text: 'reply' }); add('turn_done');
+  const b = backendFor(ev);
+  const got = await b.fetchAgentTimeline('a', { direction: 'tail', limit: 60 });
+  assert.deepEqual(got, full(ev, 60));
+  const fullOwner = new Map(toTimeline(ev).map((e) => [e.seqStart, e.turnOwner]));
+  for (const e of got.entries) assert.equal(e.turnOwner, fullOwner.get(e.seqStart));
+});
