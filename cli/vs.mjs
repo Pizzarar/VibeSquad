@@ -37,12 +37,13 @@ import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYo
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
-import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
+import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
+import { resolveTeam as resolveRegistryTeam } from "../server/registry-resolve.mjs";
 import {
   UNASSIGNED_TEAM_ID,
   effectiveAgentRole as resolveEffectiveAgentRole,
@@ -178,16 +179,26 @@ function safeSegment(value) {
   return String(value || "").replace(/[^A-Za-z0-9_-]+/g, "_");
 }
 
+// CLI sugar that ends in a registry row: an exact id first (VS_TEAM and labels carry ids), then the registry resolver
+// (case-insensitive id; an ambiguous id never guesses), then a display name. An id always beats another Squad's name.
 function findTeamDef(value) {
   if (!value) return null;
-  const needle = String(value).toLowerCase();
-  return TEAM_DEFS.find((t) => String(t.id).toLowerCase() === needle || String(t.name).toLowerCase() === needle) ?? null;
+  const raw = String(value);
+  const exact = TEAM_DEFS.find((t) => String(t.id) === raw);
+  if (exact) return exact;
+  const hit = resolveRegistryTeam(TEAM_DEFS, raw);
+  if (hit.kind === "found") return hit.team;
+  if (hit.kind === "ambiguous") return null;
+  const needle = raw.toLowerCase();
+  return TEAM_DEFS.find((t) => String(t.name).toLowerCase() === needle) ?? null;
 }
+
+const teamFromDef = (def) => ({ id: safeSegment(def.id), name: def.name ?? def.id, lanes: def.lanes ?? [], paths: def.paths ?? [], known: true });
 
 function resolveTeam(value) {
   const raw = String(value ?? "").trim() || "VibeSquad";
   const def = findTeamDef(raw);
-  if (def) return { id: safeSegment(def.id), name: def.name ?? def.id, lanes: def.lanes ?? [], paths: def.paths ?? [], known: true };
+  if (def) return teamFromDef(def);
   return { id: safeSegment(raw.toLowerCase()), name: raw, lanes: [], paths: [], known: false };
 }
 
@@ -508,8 +519,9 @@ export function resolveIdentity(flags = {}, { recordWins = false } = {}) {
 
   let team = resolveTeam(teamRaw);
   if (!teamRaw) {
+    // The path match IS the Squad; re-resolving its display name could land on another Squad.
     const byPath = teamByPath(cwd);
-    if (byPath) team = resolveTeam(byPath.name);
+    if (byPath) team = teamFromDef(byPath);
   }
 
   let lane = laneHit ? laneHit.lane.id : laneRaw;
@@ -552,6 +564,8 @@ export function resolveIdentity(flags = {}, { recordWins = false } = {}) {
     role,
     ord,
     team,
+    // The unresolved team id this identity came from (flag/env, --lane owner or runner label; "" = cwd/default).
+    teamRaw,
     lane,
     teamDir: path.join(BASE_DIR, "teams", team.id),
   };
@@ -684,6 +698,12 @@ Usage:
       [--evidence <evd_id,evidence:evd_id>] [--context <ref>]
     list [--object <ref>] [--version <pv_id>] [--kind <k>] [--status <s>]
     summary --object <ref> | revoke <judgmentId> | scope <judgmentId> <local|broad>
+  vs controller revert-all [--team <id>] [--revision <rev>] [--json]   owner: every lane of the Squad (default: yours) back to
+    classic in one registry write (project default classic, lane overrides cleared); idle leads re-prime from their latest
+    checkpoint. A repeat reverts 0 lanes.
+  vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]   owner: the Squad's project default
+    controller in one registry write. Lanes without their own controller (and new lanes) follow it; a lane override still
+    wins and is listed. Lanes that become classic re-prime like revert-all. Other Squads stay as they are.
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
   vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--publish-state in-flight|published|failed] [--json]
@@ -953,7 +973,7 @@ function laneMembers(agents, team) {
     const labels = a.labels ?? {};
     if (labels.team) return resolveTeam(labels.team).id === team.id;
     const byPath = teamByPath(a.cwd);
-    return byPath ? resolveTeam(byPath.name).id === team.id : false;
+    return byPath ? safeSegment(byPath.id) === team.id : false;
   });
 }
 
@@ -2293,7 +2313,8 @@ export async function assertPinAdminCaller(verb, squadId, teams, env = process.e
     who = { role: String(rec.role ?? "").trim().toLowerCase(), team: { id: rec.team ?? "" }, lane: rec.lane ?? "" };
   }
   const want = String(squadId ?? "").toLowerCase();
-  const team = teams.find((t) => String(t.id).toLowerCase() === String(who.team?.id ?? "").toLowerCase());
+  const teamHit = resolveRegistryTeam(teams, who.team?.id); // an ambiguous Squad id authorizes nothing
+  const team = teamHit.kind === "found" ? teamHit.team : null;
   const lane = team ? findLaneInRegistry(who.lane, teams, team.id)?.lane : null;
   const roleOk = who.role === "lead" || (allowHubBuddy && who.role === "brainstorm");
   if (!roleOk || !team || !lane || !isHubLane(team, lane) || String(team.id).toLowerCase() !== want) {
@@ -4421,6 +4442,81 @@ function dispatchLines(w) {
   return [`  ${state}  vs scheduler work reset-dispatch ${w.workId} --attempt ${last.id}`];
 }
 
+/**
+ * One Chat W2-1: `vs controller revert-all [--team <id>] [--revision <rev>] [--json]`. Owner verb: every lane of the team
+ * (default: the caller's team) ends effectively classic in one registry write on the server (W2-2: team default -> classic,
+ * lane overrides cleared), which re-primes each idle lead. Idempotent: a repeat reverts 0 lanes and writes nothing.
+ * One Chat W2-2: `vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]` sets the team's
+ * project default in one write; lanes with their own override keep it (listed); new lanes inherit the default.
+ */
+/**
+ * Strict Squad lookup for owner controller verbs (live registry): exact id, then case-insensitive id, then a display-name
+ * match only when it is unique. Ambiguity throws with the candidates; no match passes the raw id through (server 404s).
+ */
+function resolveControllerTeamId(value) {
+  const raw = String(value ?? "").trim();
+  const teams = loadTeamsFile().teams.filter(t => t && typeof t.id === "string");
+  const label = (rows) => rows.map(t => `${t.id}${t.name ? ` ("${t.name}")` : ""}`).join(", ");
+  // CLI sugar: an exact id wins outright (a faulted registry is then refused by the server, 409 REGISTRY_AMBIGUOUS).
+  const exact = teams.find(t => t.id === raw);
+  if (exact) return exact.id;
+  const hit = resolveRegistryTeam(teams, raw);
+  if (hit.kind === "found") return hit.team.id;
+  if (hit.kind === "ambiguous") {
+    throw new Error(`--team ${raw} matches several Squads by id: ${label(teams.filter(t => hit.ids.includes(t.id)))}; pass the exact Squad id`);
+  }
+  const byName = teams.filter(t => typeof t.name === "string" && t.name.trim().toLowerCase() === raw.toLowerCase());
+  if (byName.length > 1) throw new Error(`--team ${raw} matches several Squads by name: ${label(byName)}; pass the exact Squad id`);
+  return byName[0]?.id ?? raw;
+}
+
+const CONTROLLER_USAGE = "usage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]\n" +
+  "       vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]";
+export async function commandController(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
+  const [action, value, extra] = flags._;
+  const setProject = action === "set-project";
+  if (setProject ? (!["classic", "one-chat"].includes(value) || extra) : (action !== "revert-all" || value)) {
+    throw new Error(CONTROLLER_USAGE);
+  }
+  assertOwnerShell(`vs controller ${action}`, ctx.env);
+  // An explicit --team must name a Squad (`--team=` / bare `--team` is an error, never "my Squad"); the implicit Squad
+  // (VS_TEAM / --lane owner / runner label: all ids) goes through the same exact-id-first lookup.
+  if (flags.team !== undefined && (typeof flags.team !== "string" || !flags.team.trim())) {
+    throw new Error("--team needs a Squad id\n" + CONTROLLER_USAGE);
+  }
+  const identity = flags.team === undefined ? resolveIdentity({}) : null;
+  const teamId = identity
+    ? (identity.teamRaw ? resolveControllerTeamId(identity.teamRaw) : identity.team.id)
+    : resolveControllerTeamId(flags.team);
+  let revision = {};
+  if (flags.revision !== undefined) {
+    // An empty or bare `--revision` must never silently drop the stale-write guard.
+    const rev = typeof flags.revision === "string" ? flags.revision.trim() : "";
+    if (!/^(?:[0-9a-f]{40}|none)$/i.test(rev)) {
+      throw new Error(`--revision needs a teams.json revision (40-char hex sha1 or "none"), got ${JSON.stringify(flags.revision)}`);
+    }
+    revision = { revision: rev.toLowerCase() };
+  }
+  if (setProject) {
+    const result = await patchToVsServer(ctx, "/api/teams", { op: "setProjectController", teamId, controller: value, ...revision });
+    const changed = Array.isArray(result.changed) ? result.changed : [];
+    const overrides = Array.isArray(result.overrides) ? result.overrides : [];
+    const id = result.teamId ?? teamId;
+    if (flags.json) out(JSON.stringify({ teamId: id, controller: value, changed, overrides, revision: result.revision }) + "\n");
+    else out(`${id}: project default ${value}; ${changed.length} lane(s) changed${changed.length ? `: ${changed.join(", ")}` : ""}` +
+      (overrides.length ? `; kept own override: ${overrides.join(", ")}` : "") + "\n");
+    return 0;
+  }
+  const body = { op: "revertAllControllers", teamId, ...revision };
+  const result = await patchToVsServer(ctx, "/api/teams", body);
+  const reverted = Array.isArray(result.reverted) ? result.reverted : [];
+  if (flags.json) out(JSON.stringify({ teamId: result.teamId ?? teamId, reverted, revision: result.revision }) + "\n");
+  else out(reverted.length
+    ? `${result.teamId ?? teamId}: ${reverted.length} lane(s) back to classic: ${reverted.join(", ")}\n`
+    : `${result.teamId ?? teamId}: no one-chat lanes; nothing to revert\n`);
+  return 0;
+}
+
 export async function commandScheduler(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
   assertOwnerShell("vs scheduler", ctx.env);
   const [action = "status", target, value, extra] = flags._;
@@ -4522,6 +4618,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
 
 export const KNOWN_VERBS = [
   "scheduler",
+  "controller",
   "art",
   "whoami",
   "who",
@@ -4905,6 +5002,7 @@ export function main(argv) {
     if (command === "evidence") return commandEvidence(flags);
     if (command === "judgment") return commandJudgment(flags);
     if (command === "scheduler") return commandScheduler(flags);
+    if (command === "controller") return commandController(flags);
     if (command === "version") {
       if (flags.apply && argv.some(arg => arg.startsWith("--apply="))) throw new Error("use --apply without a value, or omit it for a dry run");
       return commandVersion(flags);
