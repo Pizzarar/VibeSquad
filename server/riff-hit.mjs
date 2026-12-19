@@ -1,7 +1,7 @@
 // Riff-and-Return R1 (@pto, docs/lanes/playtest-overlay/PLAN_RIFF_RETURN_1219.md): a filed tester report also files an open
 // TS7 preview hit (server/preview-hits.mjs addHit). The `meta` block follows docs/PLAN_ONE_CHAT_TRY_SHIP.md "Shared hit format";
 // addHit ignores it until TS7b (@sch) lands, so it is passed through and starts persisting then. Never throws.
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { addHit } from "./preview-hits.mjs";
 import { checkRef } from "./preview-safe.mjs";
@@ -60,12 +60,19 @@ export function buildHitMeta({ reportId, tel, screenshotRef = null }) {
 export async function fileRiffHit({ home, project, text, tel, card, shot }) {
   try {
     const found = tel.versionId ? await versionCommit(home, project, tel.versionId) : null;
-    const sha = found?.commit ?? (SHA.test(tel.buildHash ?? "") ? tel.buildHash : null);
+    const hasHash = SHA.test(tel.buildHash ?? "");
+    // A submitted version whose commit disagrees with the report's buildHash would attribute the hit to another build.
+    if (found && hasHash && !(found.commit.toLowerCase().startsWith(tel.buildHash.toLowerCase()) || tel.buildHash.toLowerCase().startsWith(found.commit.toLowerCase()))) return { skipped: "sha-mismatch" };
+    const sha = found?.commit ?? (hasHash ? tel.buildHash : null);
     if (!sha) return { skipped: "no-sha" };
+    // Idempotent by card id: a resend retries only when no hit was recorded for this card.
+    const marker = join(home, "riff-hits", `${project}.${String(card.id).replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
+    if (await readFile(marker, "utf8").then(() => true, () => false)) return { skipped: "exists" };
     let ref = found?.branch ?? "master";
     try { checkRef(ref); } catch { ref = "master"; }
     const meta = buildHitMeta({ reportId: card.id, tel, screenshotRef: shot ? `inbox:${card.id}` : null });
     const hit = await addHitImpl({ project, ref, sha, text: String(text).slice(0, 4000), repro: null, home, meta });
+    try { await mkdir(join(home, "riff-hits"), { recursive: true }); await writeFile(marker, JSON.stringify({ hitId: hit?.id ?? null })); } catch { /* a lost marker only allows one more retry */ }
     return { hit };
   } catch (e) {
     return { error: String(e?.message ?? e).slice(0, 200) };

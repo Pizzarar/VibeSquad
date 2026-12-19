@@ -109,7 +109,10 @@ describe("R1: review fixes", () => {
     riff._setRiffAddHit();
     const r = await report({ versionId: VID, scene: "s-m1", bucket: "keep" });
     const { listHits } = await import("../server/preview-hits.mjs");
-    const h = listHits("efi", { home: HOME }).find((x) => x.meta?.reportId === r.json().cardId || (x.text.includes("door sticks") && x.meta));
+    const all = listHits("efi", { home: HOME });
+    const stored = all.find((x) => x.text.includes("door sticks") && x.sha === "abc1234def5678");
+    assert.ok(stored, "the hit must exist before the meta check");
+    const h = all.find((x) => x.meta?.reportId === r.json().cardId);
     if (!h) return t.skip("PENDING TS7b (@sch): preview-hits addHit does not persist meta yet; the injected-addHit test pins the exact shape");
     assert.deepEqual(h.meta, { origin: "tester-report", reportId: r.json().cardId, versionId: VID, scene: "s-m1", bucket: "keep", bookmark: { scene: "s-m1" } });
   });
@@ -130,13 +133,45 @@ describe("R1: review fixes", () => {
     for (const bad of ["a\nb", "ghp_abc def", "x".repeat(121), "a/b", "tok=1;", 5]) assert.deepEqual(m(bad), { scene: "s" }, String(bad));
   });
 
-  test("L1: screenshotRef only after a successful attachment", async () => {
+  test("L2: screenshotRef only after a successful attachment (valid + storage failure)", async () => {
+    const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     calls.length = 0; spy();
-    const r = await report({ versionId: VID, scene: "s-l1" }, { screenshotBase64: "not-valid-image", screenshotMime: "image/png" });
-    if (r.status === 200) {
-      const attached = r.json().screenshotAttached;
-      assert.equal(calls[0].meta.screenshotRef !== undefined, attached === true);
-    }
+    const ok = await report({ versionId: VID, scene: "s-l1ok" }, { screenshotBase64: PNG, screenshotMime: "image/png" });
+    assert.equal(ok.status, 200, ok.body);
+    assert.equal(ok.json().screenshotAttached, true, ok.body);
+    assert.equal(calls[0].meta.screenshotRef, `inbox:${ok.json().cardId}`);
+    // storage failure: the inbox media dir is blocked by a plain file, so attachInboxMedia's mkdir throws
+    const dir = inbox.getInboxMediaDir();
+    rmSync(dir, { recursive: true, force: true }); writeFileSync(dir, "blocked");
+    try {
+      const bad = await report({ versionId: VID, scene: "s-l1bad" }, { screenshotBase64: PNG, screenshotMime: "image/png" });
+      assert.equal(bad.status, 200, bad.body);
+      assert.equal(bad.json().screenshotAttached, false, bad.body);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1].meta.screenshotRef, undefined);
+    } finally { rmSync(dir, { force: true }); }
+  });
+
+  test("M1b: hash that matches no build + a submitted version with another commit -> no attribution to that version", async () => {
+    calls.length = 0; spy();
+    const r = await report({ versionId: VID, buildHash: "0123456789", scene: "s-m1b" });
+    assert.equal(r.status, 200, r.body);
+    assert.ok(calls.every((c) => c.sha !== "abc1234def5678"));
+    assert.equal(await (await import("../server/playtest-version-lookup.mjs")).resolveVersionIdByCommit(HOME, "efi", "0123456789", VID), null);
+    assert.equal(await (await import("../server/playtest-version-lookup.mjs")).resolveVersionIdByCommit(HOME, "efi", "abc1234", VID), VID);
+  });
+
+  test("M2b: resend with the same clientReportId retries a hit lost to a store failure; a later resend does not duplicate", async () => {
+    calls.length = 0; spy(true);
+    const body = { versionId: VID, scene: "s-m2b" };
+    const first = await report(body, { clientReportId: "crid-m2b-0001" });
+    assert.equal(first.status, 200, first.body); assert.equal(calls.length, 1);
+    spy(); // store recovered
+    const again = await report(body, { clientReportId: "crid-m2b-0001" });
+    assert.equal(again.json().deduplicated, true); assert.equal(calls.length, 2);
+    assert.equal(calls[1].meta.reportId, first.json().cardId);
+    await report(body, { clientReportId: "crid-m2b-0001" });
+    assert.equal(calls.length, 2);
   });
 });
 

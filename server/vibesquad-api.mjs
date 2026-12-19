@@ -3495,6 +3495,8 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     for (let pending = testerReportsInFlight.get(key); pending; pending = testerReportsInFlight.get(key)) await pending.catch(() => {});
     const prior = findTesterReport(caller, team.id, clientReportId);
     if (prior) {
+      // Reconcile a hit lost to a transient store failure on the first attempt (idempotent by card id; never fails the resend).
+      await fileRiffHit({ home, project: String(team.id).toLowerCase(), text, tel: telemetry, card: prior, shot: null });
       if (prior.intent === "note") {
         // Reconcile a retry if the card was persisted before its thread append completed.
         await appendTesterNote(caller, prior);
