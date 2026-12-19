@@ -5,7 +5,7 @@ import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { PROVIDERS } from '../server/provider-registry.mjs';
-import { classifyGit, findViolation, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+import { classifyGit, findViolation, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -202,6 +202,10 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
   switch (cmd) {
     case 'git': {
       if (check === checkSource) return gitRefusal(args, msysToWin(cwd), env, true);
+      if (check.gitWrite) {
+        const label = readOnlyGitWrite(args, { cwd, env });
+        if (label) return readOnlyGitRefusalText(label);
+      }
       // R17 guards checkouts. Explicit file targets can point outside one.
       const { g } = classifyGit(args.map(text => ({ text })), cwd, {});
       const targets = [];
@@ -333,4 +337,27 @@ export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, 
 
 export function workerToolRefusal(tool, cwd = process.cwd(), env = process.env) {
   return sourceToolRefusal(tool, cwd, env, recordChecker(env));
+}
+
+const REVIEW_WRITE_TOOL = /^(edit|delete|move|write|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_replace|str_replace|create_file|delete_file)$/i;
+
+// idea-2839: the ACP permission answer for a readOnlyWorker run (Grok Review/Pre-check in default mode). Shell reads and
+// tests run; file edit tools, shell writes into any git checkout (redirects, rm, mv, sed -i ...) and every git write are
+// denied, on top of the worker record guard. Writes outside a checkout (test temp under ~/.cache, /dev/null) stay allowed.
+// Only what reaches session/request_permission is judged: the VS_GIT_READ_ONLY git shim covers git run without asking.
+export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env) {
+  const records = workerToolRefusal(tool, cwd, env);
+  if (records) return records;
+  const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
+  const title = typeof tool?.title === 'string' ? tool.title : '';
+  if (REVIEW_WRITE_TOOL.test(String(name ?? '')) || REVIEW_WRITE_TOOL.test(title)) {
+    return 'vs review read-only: Review and Pre-check workers cannot edit files. Put the finding in your report instead.';
+  }
+  const inRecords = recordChecker(env);
+  const check = (at, targets) => inRecords(at, targets) ?? (targets.some((target) => {
+    if (typeof target !== 'string' || !target || target === '/dev/null') return false;
+    return repoKind(physical(path.resolve(msysToWin(at), msysToWin(target)))).kind !== 'none';
+  }) ? 'vs review read-only: Review and Pre-check workers cannot write inside a checkout. Put the finding in your report instead.' : null);
+  check.gitWrite = true;
+  return sourceToolRefusal(tool, cwd, env, check);
 }

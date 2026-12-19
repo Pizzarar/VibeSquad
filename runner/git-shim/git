@@ -52,6 +52,12 @@ if [ -n "$fast" ]; then
     esac
   done
 fi
+# idea-2839: read-only workers (VS_GIT_READ_ONLY=1) send every subcommand that has a write form to the check.
+if [ -n "$fast" ] && [ "${VS_GIT_READ_ONLY:-}" = 1 ]; then
+  case $sub in
+    branch|tag|push|remote|config|worktree|gc|init|clone|add|rm|mv|notes|submodule|bisect|reflog|symbolic-ref|hash-object|mergetool) fast= ;;
+  esac
+fi
 [ -n "$fast" ] && exec "$real" "$@"
 
 # VS_GIT_REAL: the real git for the check's alias lookups (set here, so the caller's env cannot point it elsewhere).

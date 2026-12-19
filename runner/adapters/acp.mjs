@@ -16,8 +16,8 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
-import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
-import { usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { physical, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
@@ -291,7 +291,8 @@ export function stripProviderEnv(provider, env) {
   if (keys) for (const key of Object.keys(env)) if (keys.includes(key.toUpperCase())) delete env[key];
 }
 
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null } = {}) {
+// roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const readOnly = PROVIDERS[id]?.readOnlyWorker;
@@ -309,14 +310,19 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
+      // strictMode: a readOnlyModes mode (grok ask) is confirmed before any prompt and denies every ACP permission.
+      // Other readOnlyWorker modes (grok default for Review/Pre-check, idea-2839) keep the shell; reviewToolRefusal and
+      // the VS_GIT_READ_ONLY git shim deny file and git writes.
+      let strictMode = false;
       if (readOnly) {
         const profile = String(meta.profile ?? meta.labels?.profile ?? '').trim().toLowerCase();
-        const modes = PROVIDERS[id].roleModes;
+        const modes = roleModes ?? PROVIDERS[id].roleModes;
         if (!isWorkerAgent(meta) || !Object.hasOwn(modes, profile)) {
           throw new Error(`${id} requires a Review or Pre-check worker`);
         }
         meta = { ...meta, acpMode: modes[profile] };
-        env = { ...(env ?? process.env), VS_ROLE: 'worker' };
+        strictMode = (PROVIDERS[id].readOnlyModes ?? []).includes(meta.acpMode);
+        env = { ...(env ?? process.env), VS_ROLE: 'worker', [GIT_READ_ONLY_ENV]: '1' };
         stripProviderEnv(id, env);
       }
       if (grok) {
@@ -474,7 +480,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const u = m.params?.update ?? {};
           switch (u.sessionUpdate) {
             case 'current_mode_update':
-              if (!readOnly || !sessionId || m.params.sessionId !== sessionId) break;
+              if (!strictMode || !sessionId || m.params.sessionId !== sessionId) break;
               reportedMode = u.currentModeId;
               wakeModeCheck?.();
               if (sessionReady && !stopped && reportedMode !== meta.acpMode) {
@@ -525,8 +531,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            // Deny every request for read-only workers, including missing or unknown tool kinds.
-            const why = readOnly ? 'Read-only worker cannot grant ACP tool permissions'
+            // A strict read-only mode denies every request, including missing or unknown tool kinds.
+            const why = strictMode ? 'Read-only worker cannot grant ACP tool permissions'
+              : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode);
@@ -711,13 +718,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const modes = (s.modes?.availableModes ?? []).map((m) => m.id);
         let mode = reportedMode ?? s.modes?.currentModeId;
         // Never send a prompt in the default mode when a mandatory mode is absent or rejected.
-        if (readOnly && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
+        if (strictMode && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
         if (meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
         if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
           try {
             reportedMode = undefined;
             const state = await request('session/set_mode', { sessionId, modeId: meta.acpMode });
-            if (readOnly) {
+            if (strictMode) {
               // Require positive confirmation. current_mode_update can arrive
               // on either side of an empty RPC acknowledgement.
               const current = state?.modes?.currentModeId ?? state?.currentModeId;
@@ -737,7 +744,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             }
             mode = meta.acpMode;
           } catch (e) {
-            if (readOnly) throw e;
+            if (strictMode) throw e;
             emit('stderr', { line: `set_mode ${meta.acpMode} failed: ${e.message}` });
           }
         }

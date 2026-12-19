@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { ACP_PROVIDERS, createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { inspectFirstRunStatus } from '../server/first-run.mjs';
 import { budgetPool } from '../server/provider-budget.mjs';
@@ -12,6 +13,7 @@ import { ROLE_TABLE } from '../server/role-route.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { matchProviderProcess } from '../runner/health-diag.mjs';
 import { workerRecords } from '../runner/source-guard.mjs';
+import { applyGitShim, readOnlyGitWrite } from '../runner/git-guard.mjs';
 import { writeGrokLogin } from './helpers/grok-login.mjs';
 import {
   GROK_SUB_POOL, GROK_SUB_PREFIX, PROVIDERS, ROUTE_POOLS, ROLE_PROVIDER_CHAINS,
@@ -23,6 +25,13 @@ const base = {
   GROK_API_KEY: 'metered', GROK_TOKEN: 'other', VS_GROK_SUB_TOKEN: 'usage', GroK_Token: 'mixed',
 };
 const review = { role: 'worker', profile: 'Review' };
+// The strict readOnlyModes path (confirmed ask, every permission denied) for a role that maps to ask.
+const ASK = { review: 'ask', 'pre-check': 'ask' };
+const FIXTURE_TOOLS = [
+  { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'echo test > out.txt' } },
+  { kind: 'edit', title: 'ApplyPatchInput' }, { kind: 'write', title: 'write_file' },
+  { kind: 'unknown', title: 'future_tool' }, {},
+];
 
 test('Grok Build is an isolated plan account with automatic Review', () => {
   const p = PROVIDERS.grok;
@@ -90,7 +99,7 @@ test('unified Grok login discovery checks presence without decoding the CLI sess
 });
 
 // Scripted ACP peer using a private fake home, without CLI resolution or network access.
-function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7' } = {}) {
+function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {} } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'vs-grok-peer-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = writeGrokLogin(home);
@@ -128,11 +137,7 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
         return reply({ id, result: {} });
       }
       if (m.method === 'session/prompt') {
-        for (const [i, toolCall] of [
-          { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'echo test > out.txt' } },
-          { kind: 'edit', title: 'ApplyPatchInput' }, { kind: 'write', title: 'write_file' },
-          { kind: 'unknown', title: 'future_tool' }, {},
-        ].entries()) {
+        for (const [i, toolCall] of tools.entries()) {
           reply({ id: 99 + i, method: 'session/request_permission', params: {
             toolCall, options: [{ optionId: 'yes', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }],
           } });
@@ -143,9 +148,9 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
     });
     return child;
   };
-  const adapter = createAcpAdapter({ provider: 'grok', spawnImpl, resolved: { file: 'grok', args: [] } });
+  const adapter = createAcpAdapter({ provider: 'grok', spawnImpl, resolved: { file: 'grok', args: [] }, roleModes });
   const start = (meta, model) => adapter.start({
-    cwd: home, env: { ...base, HOME: home, USERPROFILE: home }, meta, model,
+    cwd: home, env: { ...base, HOME: home, USERPROFILE: home, ...extraEnv }, meta, model,
     emit(type, data) { events.push({ type, ...data }); }, onExit() {},
   });
   return { start, calls, messages, events, file, home };
@@ -174,7 +179,7 @@ test('Grok refuses unscoped and write-capable roles before spawn', t => {
 });
 
 for (const meta of [review, { labels: { role: 'worker', profile: 'Pre-check' } }]) {
-  test(`Grok ${meta.profile ?? meta.labels.profile} forces ask before prompt and cancels permission requests`, async t => {
+  test(`Grok ${meta.profile ?? meta.labels.profile} in a readOnlyModes role forces ask before prompt and cancels permission requests`, async t => {
     const { start, calls, messages } = fixture(t);
     const handle = start({ ...meta, acpMode: 'default', permissionMode: 'auto' });
     t.after(() => handle.kill());
@@ -295,5 +300,111 @@ test('Auto defaults and unadvertised Grok models cannot receive prompts', async 
     handle.send('must stay local');
     await assert.rejects(handle.ready, /advertised Grok model/);
     assert.ok(!messages.some(m => m.method === 'session/prompt'));
+  }
+});
+
+// idea-2839 (1219C-G): Review/Pre-check run Grok's default mode (shell on) under the owner's 12-18 posture.
+const git = (cwd, args, env = process.env) => spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+const GIT_ID = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
+
+test('Grok Review and Pre-check resolve to default mode with no ask lock', async t => {
+  assert.deepEqual(PROVIDERS.grok.roleModes, { review: 'default', 'pre-check': 'default' });
+  assert.deepEqual(PROVIDERS.grok.readOnlyModes, ['ask']);
+  assert.equal(ROLE_TABLE.review.modes[GROK_SUB_POOL].modeId, 'default');
+  for (const meta of [review, { labels: { role: 'worker', profile: 'Pre-check' } }]) {
+    const { start, messages, events, calls } = fixture(t, { roleModes: null, tools: [] });
+    const handle = start({ ...meta, acpMode: 'ask' });
+    t.after(() => handle.kill());
+    handle.send('review');
+    await handle.ready;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!messages.some(m => m.method === 'session/set_mode'), 'already in default: no set_mode');
+    assert.ok(messages.some(m => m.method === 'session/prompt'));
+    assert.deepEqual(events.find(e => e.type === 'session')?.modes, ['default']);
+    assert.deepEqual(messages[1].params.mcpServers, []);
+    assert.equal(calls[0].opts.env.VS_GIT_READ_ONLY, '1');
+    assert.equal(calls[0].opts.env.VS_ROLE, 'worker');
+  }
+});
+
+test('Grok Review in default mode allows reads and tests, denies edits, checkout writes and git writes', async t => {
+  const tools = [
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'npm test -- test/x.test.mjs' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git status && git log --oneline -3 && git diff HEAD~1' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'npx tsc --noEmit 2>/dev/null' } },
+    { kind: 'read', title: 'read_file', rawInput: { path: 'README.md' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git commit -am fix' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'cd sub && git -C .. add -A' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git push origin HEAD' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'echo test > out.txt' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'rm -rf server' } },
+    { kind: 'edit', title: 'ApplyPatchInput' },
+    { kind: 'write', title: 'write_file', rawInput: { path: 'x.js' } },
+  ];
+  const allowed = 4;
+  const { start, messages, events, home } = fixture(t, { roleModes: null, tools });
+  assert.equal(git(home, ['init', '-q']).status, 0);
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const answers = messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
+  assert.equal(answers.length, tools.length);
+  assert.deepEqual(answers.slice(0, allowed), Array(allowed).fill({ outcome: 'selected', optionId: 'once' }));
+  assert.deepEqual(answers.slice(allowed), Array(tools.length - allowed).fill({ outcome: 'cancelled' }));
+  const warnings = events.filter(e => e.type === 'warning').map(e => e.message);
+  assert.ok(warnings.some(w => /refused `git commit`/.test(w)), warnings.join('\n'));
+  assert.ok(warnings.some(w => /cannot edit files/.test(w)));
+  assert.ok(warnings.some(w => /cannot write inside a checkout/.test(w)));
+});
+
+test('a git commit from Grok Review is refused by the worker git shim, even in a linked worktree', async t => {
+  const { start, calls, home } = fixture(t, { roleModes: null, tools: [] });
+  const main = join(home, 'repo');
+  const wt = join(home, 'wt');
+  for (const args of [['init', '-q', main], ['-C', main, 'commit', '-q', '--allow-empty', '-m', 'base'], ['-C', main, 'worktree', 'add', '-q', wt]]) {
+    const r = git(home, args, { ...process.env, ...GIT_ID });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  // The runner's agentEnv puts the worker shim first on PATH; the adapter adds VS_GIT_READ_ONLY for Review.
+  const handle = start(review);
+  t.after(() => handle.kill());
+  await handle.ready;
+  const env = { ...applyGitShim({ ...calls[0].opts.env }, { worker: true }), ...GIT_ID };
+  assert.equal(env.VS_GIT_READ_ONLY, '1');
+  const commit = git(wt, ['commit', '--allow-empty', '-m', 'review edit'], env);
+  assert.equal(commit.status, 128);
+  assert.match(commit.stderr, /vs review read-only: refused `git commit`/);
+  for (const args of [['add', '-A'], ['branch', 'x'], ['tag', 'v1'], ['stash'], ['push', 'origin', 'HEAD']]) {
+    const r = git(wt, args, env);
+    assert.equal(r.status, 128, args.join(' '));
+    assert.match(r.stderr, /vs review read-only/, args.join(' '));
+  }
+  for (const args of [['status', '--short'], ['log', '--oneline'], ['branch', '--show-current'], ['diff', 'HEAD'], ['config', 'user.name']]) {
+    assert.ok([0, 1].includes(git(wt, args, env).status), args.join(' '));
+    assert.doesNotMatch(git(wt, args, env).stderr, /vs review read-only/, args.join(' '));
+  }
+  assert.equal(git(wt, ['log', '--oneline'], env).stdout.trim().split('\n').length, 1);
+  // Control: the same worker without the read-only flag may commit in its linked worktree (R17 only guards main).
+  const writer = { ...env };
+  delete writer.VS_GIT_READ_ONLY;
+  assert.equal(git(wt, ['commit', '-q', '--allow-empty', '-m', 'writer'], writer).status, 0);
+});
+
+test('readOnlyGitWrite labels git writes and passes reads', () => {
+  const lookup = () => null;
+  const label = argv => readOnlyGitWrite(argv, { cwd: tmpdir(), env: {}, lookup });
+  for (const argv of [['commit', '-m', 'x'], ['add', '.'], ['push'], ['reset', '--hard'], ['stash'], ['branch', 'new'],
+    ['branch', '-D', 'old'], ['tag', 'v1'], ['tag', '-d', 'v1'], ['config', 'user.name', 'x'], ['config', '--unset', 'x'],
+    ['worktree', 'add', 'x'], ['remote', 'add', 'o', 'u'], ['notes', 'add'], ['symbolic-ref', 'HEAD', 'refs/heads/x'],
+    ['hash-object', '-w', 'f'], ['-C', 'x', 'merge', 'y'], ['rebase', 'main'], ['cherry-pick', 'a']]) {
+    assert.ok(label(argv), argv.join(' '));
+  }
+  for (const argv of [['status'], ['log', '-3'], ['diff', 'a..b'], ['show', 'HEAD'], ['branch'], ['branch', '-a'],
+    ['branch', '--contains', 'abc'], ['branch', '--show-current'], ['tag', '-l', 'v*'], ['tag'], ['config', 'user.name'],
+    ['config', '--get', 'x'], ['worktree', 'list'], ['remote', '-v'], ['stash', 'list'], ['fetch', 'origin'],
+    ['merge-base', 'a', 'b'], ['rev-parse', 'HEAD'], ['commit', '--help'], ['symbolic-ref', 'HEAD']]) {
+    assert.equal(label(argv), null, argv.join(' '));
   }
 });

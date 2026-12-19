@@ -90,7 +90,7 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
     const spawnImpl = fakeSpawn((m, child) => {
       if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
       if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S',
-        modes: readOnly ? { currentModeId: 'ask', availableModes: [{ id: 'ask' }] } : undefined,
+        modes: readOnly ? { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] } : undefined,
         models: { currentModelId: 'm-medium', availableModels: [{ modelId: 'm-medium' }, { modelId: target }] } } });
       if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
       if (m.method === 'session/prompt') {
@@ -107,9 +107,8 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
     const probe = provider === 'codex' && process.platform !== 'win32' ? ['_codex/hooks/list'] : [];
     assert.deepEqual(child.written.map((m) => m.method ?? 'response'), ['initialize', ...probe, 'session/new', 'session/set_model', 'session/prompt', 'response']);
     assert.equal(child.written.at(-3).params.modelId, target);
-    assert.deepEqual(child.written.at(-1).result, readOnly
-      ? { outcome: { outcome: 'cancelled' } }
-      : { outcome: { outcome: 'selected', optionId: 'yes' } });
+    // Grok Review runs default mode (idea-2839): a request with no write in it is answered like any worker's.
+    assert.deepEqual(child.written.at(-1).result, { outcome: { outcome: 'selected', optionId: 'yes' } });
     assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, target);
     runner.cancel(id);
     await tick();

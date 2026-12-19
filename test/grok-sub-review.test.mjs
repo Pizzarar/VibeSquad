@@ -31,7 +31,7 @@ test("Grok shadow reviews require a normal explicit pick and cannot grant other 
   }
   for (const writer of ["claude", "codex"]) {
     const result = roleSpawnProfile("Review", { writerFamilies: [writer], override });
-    assert.deepEqual([result.route.provider, result.profile.model, result.profile.modeId], [sub, override.model, "ask"]);
+    assert.deepEqual([result.route.provider, result.profile.model, result.profile.modeId], [sub, override.model, "default"]);
   }
   for (const stakes of [...tierA, "mechanical"]) {
     for (const model of ["grok-4.5", "grok-4.6", "grok-sub/grok-4.20"]) {
@@ -59,7 +59,7 @@ for (const stakes of ["normal", ...tierA]) {
     for (const writer of ["claude", "codex", "gemini"]) {
       const { profile, route } = review([writer]);
       assert.deepEqual([route?.provider, route?.model, route?.effort], [sub, active.routeId, effort], writer);
-      assert.deepEqual([profile?.provider, profile?.model, profile?.modeId], ["grok", active.routeId, "ask"], writer);
+      assert.deepEqual([profile?.provider, profile?.model, profile?.modeId], ["grok", active.routeId, "default"], writer);
     }
     const grokWriter = reviewFamilyOf("opencode", "xai/grok-4.7");
     assert.equal(grokWriter, reviewFamilyOf("grok", active.routeId));
@@ -93,7 +93,7 @@ test("an independent Grok rung skips Grok writers and spills to the next family 
     assert.deepEqual(pools(writer, []), [sub, next]);
     const { route, profile } = review(writer, []);
     assert.deepEqual([route.provider, route.model, route.effort], [sub, active.routeId, "medium"]);
-    assert.deepEqual([profile.provider, profile.model, profile.modeId], ["grok", active.routeId, "ask"]);
+    assert.deepEqual([profile.provider, profile.model, profile.modeId], ["grok", active.routeId, "default"]);
     assert.deepEqual(pools(writer, [sub]), [next]);
     assert.equal(review(writer, [sub]).route.provider, next);
     assert.deepEqual(pools(writer, [sub, next]), []);

@@ -1,7 +1,7 @@
 // The worker git shim's check (idea-888): runner/git-shim/git runs `node git-guard-check.mjs <git argv>` in git's cwd and
 // env for argv that may be a write. Exit 0 = run the real git; exit 77 = refused (the reason is on stderr). Any other exit
 // (an import error, a crash) is refused by the shim too, so a broken check never lets a write through.
-import { gitArgvViolation, gitGuardRefusalText, isWorkerAgent } from './git-guard.mjs';
+import { GIT_READ_ONLY_ENV, gitArgvViolation, gitGuardRefusalText, isWorkerAgent, readOnlyGitRefusalText, readOnlyGitWrite } from './git-guard.mjs';
 
 // VS_GIT_REAL: the real git the shim found (alias lookups must not depend on PATH order); the shim always sets it.
 const git = process.env.VS_GIT_REAL || 'git';
@@ -10,10 +10,15 @@ delete env.VS_GIT_REAL; // judge (and look aliases up in) the env the real git w
 // The pre-commit hook also runs outside the shims. Workers never finish
 // merges in main, even when calling Git directly.
 const hook = process.argv[2] === '--pre-commit';
-const v = gitArgvViolation(hook ? ['commit'] : process.argv.slice(2), {
+// idea-2839: a read-only worker (Grok Review/Pre-check, ACP adapter sets VS_GIT_READ_ONLY=1) gets no git write in any repo.
+const readOnly = env[GIT_READ_ONLY_ENV] === '1' && readOnlyGitWrite(hook ? ['commit'] : process.argv.slice(2), { cwd: process.cwd(), env, git });
+const v = readOnly ? null : gitArgvViolation(hook ? ['commit'] : process.argv.slice(2), {
   cwd: process.cwd(), env, git, allowMergeCommit: hook && !isWorkerAgent({}, env),
 });
-if (v) {
+if (readOnly) {
+  process.stderr.write(`${readOnlyGitRefusalText(readOnly)}\n`);
+  process.exitCode = 77;
+} else if (v) {
   process.stderr.write(`${gitGuardRefusalText(v)}\n`);
   process.exitCode = 77;
 }

@@ -314,6 +314,9 @@ export const MODEL_FAMILIES = deepFreeze({
  * contextFiles: project files loaded by the CLI. contextFamily overrides the route for context display and lookup.
  * nativeFolders: the CLI resolves @folder mentions itself.
  * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
+ * readOnlyWorker: worker-only adapter (roleModes keys = the only roles it takes; no coordinator seat, no VS MCP); its
+ * workers deny file writes and git writes (runner/source-guard.mjs reviewToolRefusal, VS_GIT_READ_ONLY git shim).
+ * readOnlyModes: modes that must be confirmed before the first prompt and that deny every ACP permission request.
  * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
  * for this family; legacyTurnCap keeps old queue overrides readable.
  * id is attached from the registry key. oneShotToolsOff records proof for the exact oneShotGuest
@@ -718,10 +721,12 @@ const providerEntries = {
     subAccounts: [
       { id: GROK_SUB_POOL, prefix: GROK_SUB_PREFIX, label: "Grok Build", billing: "plan", pool: GROK_SUB_POOL, limitProvider: GROK_SUB_POOL },
     ],
-    // Unified 2.0.21 offers default, plan and ask. Deny all ACP permissions even in ask.
+    // Unified 2.0.21 offers default, plan and ask. Review/Pre-check run default (shell on) under the owner's 12-18
+    // posture (idea-2839); readOnlyModes (ask) still fail closed: confirmed mode, every ACP permission denied.
     readOnlyWorker: true,
-    roleModes: { review: "ask", "pre-check": "ask" },
-    modes: [["ask", "Ask", ""]],
+    roleModes: { review: "default", "pre-check": "default" },
+    readOnlyModes: ["ask"],
+    modes: [["default", "Default", ""], ["ask", "Ask", ""]],
     models: [
       grokSubRow("grok-4.7", "active", {
         privacyDecision: "Owner, Dec 18, 2026, 4:05 PM ET (idea-2815, via Hub34). Approved automatic Grok Build Review with unverified privacy and no ZDR guarantee.",

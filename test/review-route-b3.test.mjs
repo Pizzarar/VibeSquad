@@ -523,7 +523,7 @@ test("the spawn hook dispatches Grok Build when all other automatic Review peers
       const out = await create({}, { profile: "Review", stakes }, { authorized: false });
       assert.ifError(out.refused);
       const { provider, model, modeId, thinkingOptionId } = out.config;
-      assert.deepEqual([provider, model, modeId, thinkingOptionId], ["grok", "grok-4.7", "ask", effort], stakes);
+      assert.deepEqual([provider, model, modeId, thinkingOptionId], ["grok", "grok-4.7", "default", effort], stakes);
     }
   }, caps, usage);
 });

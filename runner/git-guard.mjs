@@ -792,6 +792,66 @@ export function gitGuardRefusalText(v) {
     'Read-only git (status, diff, log, show), `git checkout -b`, `git clean -n` and `git stash list` are fine here.';
 }
 
+// ---- read-only workers (idea-2839) ----
+
+/** Env flag the ACP adapter sets for readOnlyWorker runs (Grok Review/Pre-check): the PATH shim then refuses every git write. */
+export const GIT_READ_ONLY_ENV = 'VS_GIT_READ_ONLY';
+// Writes classifyGit's destructive labels do not cover. Subcommands with read forms are judged by readOnlyGitWrite below.
+const READ_ONLY_GIT_WRITES = new Set(['add', 'rm', 'mv', 'push', 'apply', 'init', 'clone', 'gc', 'prune', 'repack',
+  'pack-refs', 'update-index', 'read-tree', 'write-tree', 'checkout-index', 'replace', 'filter-branch', 'merge-file',
+  'mergetool', 'submodule', 'bisect', 'fast-import', 'maintenance', 'sparse-checkout', 'lfs']);
+const READ_ONLY_GIT_FORMS = {
+  worktree: ['list'], remote: ['', 'show', 'get-url', '-v', '--verbose'], notes: ['', 'list', 'show'],
+  reflog: ['', 'show', 'exists'], stash: ['list', 'show'],
+};
+const LISTING_VALUE_OPTS = new Set(['--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--color', '--abbrev', '--column']);
+function listsOnly(args, { mutate, list }) {
+  if (args.some((a) => (/^-[A-Za-z]+$/.test(a) && [...a.slice(1)].some((c) => mutate.short.includes(c))) ||
+    mutate.long.some((n) => longIs(a, n)))) return false;
+  const pos = [];
+  for (let k = 0; k < args.length; k++) {
+    if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
+    if (LISTING_VALUE_OPTS.has(args[k])) { k++; continue; }
+    if (!args[k].startsWith('-')) pos.push(args[k]);
+  }
+  return !pos.length || args.some((a) => list.includes(a.split('=')[0]));
+}
+
+/**
+ * A read-only worker's git classifier: a short label when `git <argv>` may write anything (work tree, index, refs, config,
+ * remotes), else null. Unlike the R17 gate this holds in every repo, linked worktrees included. Aliases resolve as git does.
+ */
+export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env, git = 'git', lookup } = {}) {
+  const words = (argv ?? []).map((w) => (typeof w === 'object' ? w : { text: String(w), dynamic: false, quoted: true }));
+  const at = resolveHost(cwd);
+  lookup ??= (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env, git });
+  const { label, g, unsafeAlias } = classifyGit(words, at, { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null }, { lookup });
+  if (label || unsafeAlias) return label || `git ${g.sub}`;
+  if (g.subDynamic) return 'git <dynamic subcommand>';
+  const { sub, args } = g;
+  if (args[0] === '-h' || args[0] === '--help') return null;
+  if (READ_ONLY_GIT_WRITES.has(sub)) return `git ${sub}`;
+  if (Object.hasOwn(READ_ONLY_GIT_FORMS, sub)) return READ_ONLY_GIT_FORMS[sub].includes(args[0] ?? '') ? null : `git ${sub} ${args[0] ?? ''}`.trim();
+  const ok = {
+    branch: () => listsOnly(args, { mutate: { short: 'dDmMcCfu', long: ['delete', 'move', 'copy', 'force', 'set-upstream-to', 'unset-upstream', 'edit-description', 'track', 'create-reflog'] },
+      list: ['-l', '--list', '-a', '--all', '-r', '--remotes', '--show-current', ...LISTING_VALUE_OPTS] }),
+    tag: () => listsOnly(args, { mutate: { short: 'dasuFmfe', long: ['delete', 'annotate', 'sign', 'local-user', 'force', 'message', 'file', 'edit'] },
+      list: ['-l', '--list', '-v', '--verify', ...LISTING_VALUE_OPTS] }),
+    config: () => !args.some((a) => /^--(unset|unset-all|add|replace-all|rename-section|remove-section|edit)$/.test(a) || a === '-e') &&
+      (args.some((a) => /^--(get|get-all|get-regexp|get-urlmatch|list)$/.test(a) || a === '-l') ||
+      ['get', 'list'].includes(args[0]) || args.filter((a) => !a.startsWith('-')).length === 1),
+    'symbolic-ref': () => !args.some((a) => a === '-d' || longIs(a, 'delete')) && args.filter((a) => !a.startsWith('-')).length < 2,
+    'hash-object': () => !args.includes('-w'),
+  }[sub];
+  return ok && !ok() ? `git ${sub}` : null;
+}
+
+/** Refusal text for a read-only worker's git write (`label` from readOnlyGitWrite). */
+export function readOnlyGitRefusalText(label) {
+  return `vs review read-only: refused \`${label}\`. Review and Pre-check workers never write files or git state ` +
+    '(no commits, staging, branch, tag, stash or push). Put the finding in your report instead.';
+}
+
 /** Pure hook decision: refusal text for a worker's Bash/PowerShell call, else null. */
 export function gitGuardDecision(input, { env = process.env } = {}) {
   const tool = input?.tool_name;
