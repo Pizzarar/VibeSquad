@@ -416,11 +416,11 @@ export function classifyItem(item, set, ctx) {
     const o = ctx.agents.get(item.ref);
     // Reports count after registration and, when the runner told us, after the agent's latest turn started (a fix round
     // after an older report is not done yet).
-    // idea-2860: an archived agent never starts another turn, so a done digest filed before the watch was armed (or before
-    // the stall ping) is still its report: only the agent's own latest turn start bounds it, not the registration time.
-    // The relaxed floor needs proof the last turn COMPLETED (finalText comes from completedTurnText for an archived agent):
-    // otherwise a previous turn's digest would mark an archive that died mid-way through a later turn as done.
-    const floor = Math.max(o?.archived && o.finalText ? 0 : created, o?.turnStartedAt ?? 0);
+    // idea-2860: an archived agent never starts another turn, and its finalText is the reply of its last COMPLETED turn
+    // (completedTurnText). That reply, not a digest older than the watch, is the report: a digest cannot be bound to a turn
+    // when turnStartedAt is unknown, so one filed before the watch could belong to an earlier turn. Only digests after
+    // registration (floor) count; the archived final-message branch below needs no activity timestamp.
+    const floor = Math.max(created, o?.turnStartedAt ?? 0);
     const reps = (ctx.reports.get(item.ref) ?? []).filter((r) => timeOf(r.ts) >= floor);
     const done = reps.filter((r) => r.type === "done").at(-1);
     const doneAt = done ? timeOf(done.ts) : -Infinity;
@@ -452,7 +452,7 @@ export function classifyItem(item, set, ctx) {
     }
     // Bug A (11-13): a turn that ended with a non-empty final assistant message is a report, in any round (also after a
     // re-prompt). `finalText` is read from the timeline for an idle agent and cleared when a new turn starts.
-    if (!busy && (o.archived || o.status !== "closed") && o.status !== "error" && o.finalText && Math.max(o.activeAt ?? -Infinity, o.progressAtMs ?? -Infinity) >= floor) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: o.finalText, ...fin };
+    if (!busy && (o.archived || o.status !== "closed") && o.status !== "error" && o.finalText && (o.archived || Math.max(o.activeAt ?? -Infinity, o.progressAtMs ?? -Infinity) >= floor)) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: o.finalText, ...fin };
     if (o.archived) return { phase: "archived", state: "stalled", reason: "archived" };
     if (o.lossPendingAt !== undefined) {
       const ps = since("recovering", o.lossPendingAt);

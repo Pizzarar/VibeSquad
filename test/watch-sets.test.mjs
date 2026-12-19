@@ -3734,14 +3734,14 @@ async function archivedLogRun(logEntries, finalMsg = "closing report") {
 }
 
 test("idea-2860: an archived reviewer whose done digest predates the watch is done with that verdict", async () => {
-  const r = await archivedLogRun([{ type: "done", agent: "rn-rev", text: "PASS 0/1/3 abc1234" }]);
+  const r = await archivedLogRun([{ type: "done", agent: "rn-rev", text: "PASS 0/1/3 abc1234" }], "PASS 0/1/3 abc1234");
   assert.equal(r.item.state, "done", JSON.stringify(r.item));
   assert.ok(!r.pings.some((p) => /STALLED|stalled/.test(p.text)), JSON.stringify(r.pings));
   assert.match(JSON.stringify(r.pings), /PASS 0\/1\/3/);
 });
 
 test("idea-2860: an archived agent with no digest anywhere is still reported stalled (archived)", async () => {
-  const r = await archivedLogRun([{ type: "done", agent: "rn-other", text: "PASS 0/0/0 zzz" }]);
+  const r = await archivedLogRun([{ type: "done", agent: "rn-other", text: "PASS 0/0/0 zzz" }], "");
   assert.equal(r.item.state, "stalled", JSON.stringify(r.item));
   assert.equal(r.item.reason, "archived");
 });
@@ -3751,4 +3751,13 @@ test("idea-2860 review H1: a previous turn's digest does not finish an archive w
   const r = await archivedLogRun([{ type: "done", agent: "rn-rev", text: "PASS 0/1/3 oldturn" }], "");
   assert.equal(r.item.state, "stalled", JSON.stringify(r.item));
   assert.equal(r.item.reason, "archived");
+});
+
+test("idea-2860 review2: with two completed turns, the archive's last reply wins over an older turn's digest", async () => {
+  // Turn 1 filed a PASS digest before the watch; turn 2 completed with FAIL and no digest. turnStartedAt is unknown.
+  const r = await archivedLogRun([{ type: "done", agent: "rn-rev", text: "PASS 0/0/0 turn1" }], "FAIL 0/1/0/0 turn2");
+  assert.equal(r.item.state, "done", JSON.stringify(r.item));
+  const all = JSON.stringify(r.pings);
+  assert.match(all, /FAIL 0\/1\/0\/0/);
+  assert.doesNotMatch(all, /PASS 0\/0\/0 turn1/);
 });
