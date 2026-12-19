@@ -263,3 +263,19 @@ test("binding: offset-only edit to a duplicate heading/body inside a worker titl
   // Recomputing nothing else but swapping the nonce also fails.
   assert.equal(render(r.content, "clipped", "x".repeat(5000), { ...s, rev: "other" }), full);
 });
+
+test("malformed sidecar field values (object with null conversion, array, null, nested) never throw: full render", () => {
+  const r = sr("OLD-BODY line\nsecond");
+  const s = r.summarySection;
+  const evil = () => Object.assign(Object.create(null), { x: 1 });
+  const vals = [evil(), [evil()], [[evil()]], null, { a: { b: evil() } }, [], {}, [null]];
+  const full = render(r.content, "full", "x".repeat(5000));
+  for (const k of ["start", "end", "sha256", "sectionSha256", "rev", "bind"]) {
+    for (const v of vals) {
+      const b = { ...s, [k]: v };
+      let out;
+      assert.doesNotThrow(() => { out = render(r.content, "clipped", "x".repeat(5000), b); }, `${k}`);
+      assert.equal(out, full, k);
+    }
+  }
+});

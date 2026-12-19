@@ -785,14 +785,20 @@ export function readSummarySection(packetPath) {
  * metadata whose hash matches the exact packet text is trusted; any other packet (legacy, manual, edited) is opaque and returned whole.
  */
 function validSummaryBoundary(packet, sec) {
+  try { return validSummaryBoundaryUnsafe(packet, sec); } catch { return null; }
+}
+
+function validSummaryBoundaryUnsafe(packet, sec) {
   if (!sec || typeof sec !== "object" || Array.isArray(sec)) return null;
   const keys = Object.keys(sec).sort().join(",");
   if (keys !== "bind,end,rev,sectionSha256,sha256,start,v" || sec.v !== 1) return null;
-  if (typeof sec.rev !== "string" || !sec.rev || typeof sec.bind !== "string" || sec.bind !== bindSummary(sec)) return null;
   const { start, end } = sec;
+  if (typeof sec.rev !== "string" || !sec.rev || typeof sec.bind !== "string") return null;
+  if (typeof sec.sha256 !== "string" || typeof sec.sectionSha256 !== "string") return null;
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > packet.length) return null;
-  if (typeof sec.sha256 !== "string" || sec.sha256 !== packetSha(packet)) return null;
-  if (typeof sec.sectionSha256 !== "string" || sec.sectionSha256 !== packetSha(packet.slice(start, end))) return null;
+  if (sec.bind !== bindSummary(sec)) return null;
+  if (sec.sha256 !== packetSha(packet)) return null;
+  if (sec.sectionSha256 !== packetSha(packet.slice(start, end))) return null;
   // Structural boundaries synthesis wrote: the summary heading right before the section, a line break (or the end) right after.
   if (!/(^|\n)## Lane Brainstorm Summary \([^\n]*\)\n\n$/.test(packet.slice(0, start))) return null;
   if (end < packet.length && packet[end] !== "\n") return null;
