@@ -1665,7 +1665,6 @@ type PendingSend = {
 export function WorkspaceTitle({ id, children }: { id: string; children: React.ReactNode }) {
   return (
     <header className="shell-v2-column-header">
-      <span className="shell-v2-slot-chrome" data-weird-slot="chrome" aria-hidden="true" />
       <h2 id={id}>{children}</h2>
     </header>
   );

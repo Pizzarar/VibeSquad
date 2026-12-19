@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { fetchReturnDigest } from "./returnDigest";
 import { selectTryBuild, sendTryHit, tagTryPoint, TryHitError, TRY_HIT_TEXT_LIMIT, type TryBuild, type TryTag } from "./shellV2TryMonitorLogic";
 import "./shellV2TryMonitor.css";
@@ -16,13 +16,13 @@ export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
         dialog.current?.showModal();
       }}>Try</button>
       <dialog ref={dialog} className="shell-v2-try-dialog" aria-label="Try monitor" onClose={() => setOpen(false)}>
-        {open && <TryPanel {...{ projectId, close }} />}
+        {open && <ShellV2TryPanel {...{ projectId, close }} />}
       </dialog>
     </>
   );
 }
 
-function TryPanel({ projectId, close }: { projectId: string | null; close: () => void }) {
+export function ShellV2TryPanel({ projectId, close, children, reportHits = true }: { projectId: string | null; close?: () => void; children?: ReactNode; reportHits?: boolean }) {
   const [build, setBuild] = useState<TryBuild | null>(null);
   const [loading, setLoading] = useState(Boolean(projectId));
   const [error, setError] = useState(false);
@@ -52,7 +52,7 @@ function TryPanel({ projectId, close }: { projectId: string | null; close: () =>
   return (
     <section className="shell-v2-try" aria-label="Try monitor" data-testid="shell-v2-try-monitor">
       {projectId && build ? (
-        <TryPreview key={JSON.stringify([build.versionId, build.href])} {...{ projectId, build, refresh, revision, loading, error, close }} />
+        <TryPreview key={JSON.stringify([build.versionId, build.href])} {...{ projectId, build, refresh, revision, loading, error, close, reportHits }} />
       ) : (
         <header className="shell-v2-try-header">
           <h2>Try</h2>
@@ -61,15 +61,16 @@ function TryPanel({ projectId, close }: { projectId: string | null; close: () =>
               : error ? "Could not check for a playable build." : "No registered web preview for this project."}
           </span>
           {projectId && !loading && <button type="button" onClick={refresh}>{error ? "Retry" : "Refresh"}</button>}
-          <button type="button" onClick={close}>Close Try</button>
+          {close && <button type="button" onClick={close}>Close Try</button>}
         </header>
       )}
+      {children}
     </section>
   );
 }
 
-function TryPreview({ projectId, build, refresh, revision, loading, error, close }: {
-  projectId: string; build: TryBuild; refresh: () => void; revision: number; loading: boolean; error: boolean; close: () => void;
+function TryPreview({ projectId, build, refresh, revision, loading, error, close, reportHits }: {
+  projectId: string; build: TryBuild; refresh: () => void; revision: number; loading: boolean; error: boolean; close?: () => void; reportHits: boolean;
 }) {
   const [phone, setPhone] = useState(false);
   const [tagging, setTagging] = useState(false);
@@ -128,7 +129,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
           <button type="button" aria-pressed={!phone} disabled={sending} onClick={() => { if (phone) setTag(null); setPhone(false); }}>Desktop</button>
           <button type="button" aria-pressed={phone} disabled={sending} onClick={() => { if (!phone) setTag(null); setPhone(true); }}>Phone</button>
         </div>
-        <button type="button" onClick={close}>Close Try</button>
+        {close && <button type="button" onClick={close}>Close Try</button>}
       </header>
       {error && <p className="shell-v2-try-feedback" role="alert">Could not refresh playable results. Showing the last build.</p>}
       <div className="shell-v2-try-stage">
@@ -141,7 +142,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
           {tag && <span className="shell-v2-try-marker" style={{ left: `${x}%`, top: `${y}%` }} aria-hidden="true" />}
         </div>
       </div>
-      <form className="shell-v2-try-hitbar" onSubmit={submit}>
+      {reportHits && <form className="shell-v2-try-hitbar" onSubmit={submit}>
         <button type="button" aria-pressed={tagging} disabled={loading || sending} onClick={() => setTagging(value => !value)}>
           {tagging ? "Cancel tag" : "Tag a spot"}
         </button>
@@ -155,7 +156,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
         <input ref={input} aria-label="Tell Bugs what's wrong here" placeholder="Tell Bugs what's wrong here"
           maxLength={TRY_HIT_TEXT_LIMIT} value={text} disabled={sending} onChange={event => setText(event.target.value)} />
         <button type="submit" disabled={sending || loading || tagging || !text.trim()}>{sending ? "Sending…" : "Send hit"}</button>
-      </form>
+      </form>}
       {feedback && <p className="shell-v2-try-feedback" role={feedback.failed ? "alert" : "status"}>{feedback.text}</p>}
     </>
   );

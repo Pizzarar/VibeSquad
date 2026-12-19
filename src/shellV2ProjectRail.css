@@ -1,5 +1,4 @@
 html[data-vibe="boring"] .shell-v2-project-rail {
-  grid-area: 1 / 1 / -1 / 2;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -7,8 +6,7 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   min-height: 0;
   overflow: auto;
   scrollbar-width: thin;
-  padding-block: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-bottom));
-  margin-inline-start: env(safe-area-inset-left);
+  padding-block: 8px;
 }
 .shell-v2-rail-logo {
   display: grid;
@@ -88,33 +86,3 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   white-space: nowrap;
 }
 .shell-v2-rail-state { color: var(--muted); font-weight: 500; }
-
-@media (width <= 600px) {
-  html[data-vibe="boring"] .shell-v2-project-rail { display: none; }
-}
-
-@media (width > 600px) {
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail) {
-    grid-template-columns: calc(78px + env(safe-area-inset-left)) 310px minmax(0, 1fr);
-  }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail) >
-    :is(.boring-station-bar, .shell-v2-frame, .shell-v2-right-stack) { grid-column: 2 / -1; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail) > .shell-v2-track { grid-column: 2; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail) > .boring-main { grid-column: 3; }
-}
-
-@media (600px < width <= 64rem) {
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail) {
-    grid-template-columns: calc(78px + env(safe-area-inset-left)) minmax(0, 1fr);
-  }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail) >
-    :is(.shell-v2-track, .boring-main) { grid-column: 2; }
-}
-
-@media (min-width: 1600px) {
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail):has(> .shell-v2-right-stack) {
-    grid-template-columns: calc(78px + env(safe-area-inset-left)) 310px minmax(0, 1fr) clamp(18rem, 19vw, 24rem);
-  }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-project-rail) >
-    .shell-v2-right-stack { grid-column: 4; }
-}

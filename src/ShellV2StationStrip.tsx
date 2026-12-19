@@ -10,9 +10,10 @@ import "./shellV2Stations.css";
 
 const readActiveTab = () => activeTabId(getPanes());
 
-export function ShellV2StationStrip({ project, owner }: {
+export function ShellV2StationStrip({ project, owner, compact = false }: {
   project: { id: string; name: string } | null;
   owner: boolean;
+  compact?: boolean;
 }) {
   const strip = useRef<HTMLDivElement>(null);
   const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
@@ -35,12 +36,12 @@ export function ShellV2StationStrip({ project, owner }: {
     const app = strip.current?.closest(".boring-app");
     const main = app?.querySelector(":scope > .boring-main");
     if (!app || !main) return;
-    const place = () => setHost(main.querySelector(":scope > .shell-v2-workspace") ?? main);
+    const place = () => setHost(main.querySelector(".shell-v2-cockpit-center, :scope > .shell-v2-workspace") ?? main);
     place();
     const observer = new MutationObserver(place);
     observer.observe(main, { childList: true });
     return () => observer.disconnect();
-  }, [open]);
+  }, [open, compact]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -50,14 +51,14 @@ export function ShellV2StationStrip({ project, owner }: {
       event.preventDefault();
       event.stopImmediatePropagation();
       setSelection({ id: "try", routeId });
-      focusTab("try");
+      if (compact) strip.current?.parentElement?.querySelector("summary")?.focus();
+      else focusTab("try");
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, routeId, focusTab]);
+  }, [open, routeId, focusTab, compact]);
 
-  return <>
-    <div ref={strip} className="shell-v2-station-strip" role="group" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
+  const controls = <div ref={strip} className="shell-v2-station-strip" role="group" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
       onKeyDown={event => {
         const index = stationTabs.findIndex(item => `station-tab-${item.id}` === (event.target as HTMLElement).id);
         if (index < 0) return;
@@ -72,13 +73,22 @@ export function ShellV2StationStrip({ project, owner }: {
         const next = item.id !== "try" && !stations.some(entry => entry.id === item.id);
         return <button type="button" key={item.id} id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
           aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine}
-          onClick={() => setSelection({ id: item.id, routeId })}>
+          onClick={event => {
+            setSelection({ id: item.id, routeId });
+            const disclosure = event.currentTarget.closest("details");
+            if (compact && disclosure) {
+              disclosure.querySelector("summary")?.focus();
+              disclosure.open = false;
+            }
+          }}>
           <img src={bustUrl(item.role)} alt="" width={20} height={20} />
           {item.label}
           {next && <i aria-hidden="true" />}
         </button>;
       })}
-    </div>
+    </div>;
+  return <>
+    {compact ? <details className="shell-v2-cockpit-stations"><summary>Stations</summary>{controls}</details> : controls}
     {open && host?.isConnected && createPortal(
       <ShellV2StationFrame key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
         project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner}

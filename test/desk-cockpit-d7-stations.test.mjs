@@ -47,6 +47,7 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { tim
     });
 
     const strip = page.getByTestId("shell-v2-station-strip");
+    await page.locator(".shell-v2-cockpit-stations summary").click();
     await strip.waitFor();
     const panel = page.getByTestId("shell-v2-station-panel");
 
@@ -69,10 +70,12 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { tim
     await galleryBody.getByText("Art rules", { exact: true }).waitFor();
 
     // Usage: Live in D-6 frame
+    await page.locator(".shell-v2-cockpit-stations summary").click();
     await strip.getByRole("button", { name: "Usage", exact: true }).click();
     await panel.getByText("Live", { exact: true }).waitFor();
 
     // Inbox: Live in D-6 frame
+    await page.locator(".shell-v2-cockpit-stations summary").click();
     await strip.getByRole("button", { name: "Inbox", exact: true }).click();
     await panel.getByText("Live", { exact: true }).waitFor();
   });

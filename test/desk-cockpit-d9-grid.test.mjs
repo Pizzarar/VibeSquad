@@ -1,0 +1,99 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+test("D-9 project cockpit embeds Try above the Inspector and fits desktop, tablet, and phone", { skip, timeout: 90_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const project = "vibesquad";
+    const work = [
+      { workId: "preview", state: "done", nextAction: "Preview port" },
+      { workId: "track", state: "done", nextAction: "Promise cards" },
+      { workId: "undo", state: "blocked", nextAction: "Undo toast", spend: { usd: 1.9, tokens: 9600 },
+        spendingLimit: { maxUsd: 3 }, promiseRef: "Undo after marking a preview good" },
+      { workId: "phone", state: "active", nextAction: "Phone layout" },
+    ].map(item => ({ ...item, project, lane: "vibesquad" }));
+    const proposal = { laneId: "vibesquad", authorizationState: "none", proposal: {
+      id: "d9-proposal", title: "Auto-rollback guard", status: "open", revision: 1,
+      promise: { kind: "deliver", direction: "Check rollback after marking a preview good", spendingLimit: { maxUsd: 3.5 } },
+    } };
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
+      contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work, projects: {
+          [project]: { waveNumber: 3, kickoffCount: 3, today: { landed: 14, hitsFixed: 2, decided: 4 },
+            spendingLimit: { maxUsd: 25 }, agentSpend: [{ agent: "Preview worker", usd: 1.9 }] },
+        } } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [proposal], ...proposal } })],
+        ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [{ projectId: project,
+          playable: [{ kind: "version", versionId: "pv_d9fixture", status: "ready", label: "Wave 3 preview", href: baseUrl + "/d9-preview" }],
+        }] } })],
+        ["**/d9-preview", route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
+          <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>body{font:16px system-ui;background:#f3f0fb;color:#211938;margin:24px} article{background:white;padding:20px;border-radius:8px;border:1px solid #d8d1e9} button{padding:8px 16px}</style>
+          <h1>Wave 3 · Try-first loop</h1><article><h2>Undo after marking a preview good</h2>
+          <p>Mark the preview good, then use Undo to restore its prior state.</p>
+          <button onclick="this.textContent=this.textContent==='Mark good'?'Undo':'Mark good'">Mark good</button></article>` })],
+        ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [{
+          id: "d9-hit", teamId: project, intent: "apply", source: "owner-playtest", text: "[Owner playtest]\nUndo timer jumps",
+          createdAt: "2026-12-19T22:00:00Z", telemetry: { versionId: "pv_d9fixture" },
+        }] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [{
+          id: "d9-decision", squad: project, lane: "desk", kind: "yesno", ask: "Ship wave 3 after the phone smoke check?",
+          alts: ["Yes, ship", "No, wait"], lean: "Yes, ship", ts: Date.now(),
+        }] } })],
+      ],
+    });
+    const grid = page.getByTestId("shell-v2-cockpit-grid");
+    const inspector = grid.getByTestId("shell-v2-inspector");
+    const stage = grid.getByTestId("shell-v2-try-monitor");
+    const selected = inspector.getByTestId("shell-v2-selected-card");
+    await selected.waitFor();
+    assert.equal(await selected.getAttribute("data-work-id"), "undo");
+    const columns = await grid.locator(":scope > *").evaluateAll(nodes =>
+      nodes.map(node => [node.className, node.getBoundingClientRect().left, node.getBoundingClientRect().right]));
+    assert.deepEqual(columns.map(([name]) => name), ["shell-v2-rail-slot", "shell-v2-track", "shell-v2-cockpit-center", "shell-v2-right-stack"]);
+    for (let i = 1; i < columns.length; i++) assert.ok(columns[i - 1][2] <= columns[i][1]);
+    assert.equal(await page.locator(".boring-station-bar:visible").count(), 0);
+    assert.equal(await stage.locator("xpath=ancestor::dialog").count(), 0);
+    assert.ok((await inspector.boundingBox()).y > (await stage.boundingBox()).y);
+    await stage.frameLocator("iframe").getByRole("button", { name: "Mark good" }).click();
+    await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
+    await stage.getByRole("button", { name: "Approve", exact: true }).waitFor();
+    await stage.getByText("Your hits (1)").waitFor();
+    const shots = process.env.VS_TEST_D9_SHOTS;
+    if (shots) {
+      const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
+      if (await dismissLan.isVisible()) await dismissLan.click();
+      await page.screenshot({ path: join(shots, "cockpit-1920.png"), animations: "disabled" });
+    }
+    await stage.getByText("Your hits (1)").click();
+    await stage.getByText("Undo timer jumps").waitFor();
+    await stage.getByRole("button", { name: "Not now" }).click();
+    assert.equal(await stage.getByRole("button", { name: "Approve", exact: true }).count(), 0);
+    await grid.getByRole("button", { name: /^Undo toast ·/ }).click();
+    await inspector.getByText("Select a card on the Promise track.").waitFor();
+    for (const [width, height] of [[1280, 800], [700, 844]]) {
+      await page.setViewportSize({ width, height });
+      await page.addStyleTag({ content: ".shell-v2-cockpit-grid { padding-inline: 12px; }" });
+      await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
+      assert.ok(await grid.evaluate(node => node.scrollWidth <= node.clientWidth));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await page.getByText("Navigate", { exact: true }).click();
+    await page.getByRole("button", { name: "Usage", exact: true }).click();
+    await page.getByTestId("boring-station-bar").waitFor();
+    assert.equal(await grid.count(), 0);
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  });
+});

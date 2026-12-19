@@ -48,8 +48,8 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const selected = id("shell-v2-selected-card");
           await selected.waitFor();
           assert.equal(await selected.getAttribute("data-work-id"), "alpha");
-          assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 3);
-          assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 1);
+          assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 0);
+          assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 0);
           assert.equal(await selected.getByRole("button", { name: "Keep", exact: true }).isDisabled(), true);
           assert.equal(await selected.getByRole("button", { name: "Reject", exact: true }).isDisabled(), true);
           await id("shell-v2-promise-slot").filter({ hasText: "Review the first pass" }).click();

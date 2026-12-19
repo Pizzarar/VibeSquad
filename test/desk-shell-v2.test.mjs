@@ -85,9 +85,7 @@ test("weird-layer slot sizes match the @art contract and plain mode hides conten
   }
   const frame = ["BoringShellV2", "ShellV2PromiseTrack"].map(name =>
     readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8")).join("\n");
-  for (const slot of ["mascot", "chrome", "stamp"]) assert.ok(frame.includes(`data-weird-slot="${slot}"`), slot);
-  // Controls never live inside a slot: every slot element is an empty, self-closing span.
-  for (const tag of frame.match(/<[a-z]+[^>]*data-weird-slot[^>]*>/g)) assert.match(tag, /^<span [^>]*\/>$/, tag);
+  for (const slot of ["mascot", "chrome", "stamp"]) assert.ok(!frame.includes(`data-weird-slot="${slot}"`), slot);
 });
 
 test("spend sums the project's recorded work spend against its cap", () => {

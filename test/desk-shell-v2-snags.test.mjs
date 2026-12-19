@@ -45,9 +45,10 @@ test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, ski
       };
       await checkTrack();
       await card.getByRole("button", { name: "VibeSquad", exact: true }).click();
-      await id("boring-project-view").waitFor();
+      await id("shell-v2-cockpit-grid").waitFor();
       await checkTrack();
-      await station.getByRole("button", { name: "Go to Home" }).click();
+      await page.getByText("Navigate", { exact: true }).click();
+      await page.locator(".shell-v2-cockpit-menu").getByRole("button", { name: "Home", exact: true }).click();
     });
     await t.test("project card hides temporary lanes before counting overflow", async () => {
       const overflow = card.getByRole("button", { name: /^▸ \d+ more$/ });
