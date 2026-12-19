@@ -1,7 +1,7 @@
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // header (mascot slot, project, one-tap Hold, Back to Classic) and the full-width Promise track between
 // the station bar and the workspace. Flipping it reads and writes one localStorage key and nothing else.
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import type { StudioLaneStages } from "./laneStage";
 import {
   applyPlain, holdTargets, parseSchedulerStatus, PLAIN_EVENT, promiseTrack, readShell, revertConfirmText, revertLabel, revertNote,
@@ -203,6 +203,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   const trigger = useRef<HTMLButtonElement | null>(null);
   const cancel = useRef<HTMLButtonElement | null>(null);
   const refocus = useRef(false);
+  const effectId = `shell-v2-revert-effect-${useId()}`;
   useEffect(() => { if (confirming) cancel.current?.focus(); }, [confirming]);
   const dismiss = useRef<HTMLButtonElement | null>(null);
   // Busy disables the focused trigger, which drops focus to BODY: put it back once the write settles. When the revert
@@ -229,7 +230,8 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
         if (result.revision) applyControllerRevert(project.id, result.revision);
         setNote({ text: revertNote(result), error: false });
       } else setNote({ text: `Revert failed: ${result.error}`, error: true });
-      await refreshTeams();
+      // Best effort: a failed re-read keeps the note above (e.g. "changed, check the latest") and sends nothing.
+      try { await refreshTeams(); } catch { /* the note already says what happened */ }
     } finally {
       setBusy(false);
     }
@@ -246,8 +248,19 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
         {busy ? "Reverting…" : revertLabel(count)}
       </button>
       {confirming && (
-        <div className="shell-v2-lift" role="alertdialog" aria-label={`Revert ${project.name} to the classic controller`} data-testid="shell-v2-revert-confirm">
-          <span>{revertConfirmText(project.name, confirming.count)}</span>
+        <div className="shell-v2-lift" role="alertdialog" aria-modal="true" aria-label={`Revert ${project.name} to the classic controller`}
+          aria-describedby={effectId} data-testid="shell-v2-revert-confirm"
+          onKeyDown={event => {
+            // Focus trap: Tab / Shift+Tab cycle between the dialog's own buttons.
+            if (event.key !== "Tab") return;
+            const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+            if (!items.length) return;
+            const at = items.indexOf(document.activeElement as HTMLButtonElement);
+            const next = event.shiftKey ? (at <= 0 ? items.length - 1 : at - 1) : (at < 0 || at === items.length - 1 ? 0 : at + 1);
+            event.preventDefault();
+            items[next].focus();
+          }}>
+          <span id={effectId} data-testid="shell-v2-revert-effect">{revertConfirmText(project.name, confirming.count)}</span>
           <button type="button" data-testid="shell-v2-revert-yes" onClick={() => void run()}>Revert to classic</button>
           <button type="button" ref={cancel} data-testid="shell-v2-revert-no" onClick={close}>Keep as is</button>
         </div>
