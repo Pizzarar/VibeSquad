@@ -2115,11 +2115,13 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
   const send = r => sendJson(res, r.status, r.status < 400 ? { ok: true, ...r.body } : { ok: false, ...r.body });
   try {
     const q = new URL(req.url, "http://x").searchParams;
-    const body = read ? {} : sanitizeBody(await readBody(req, MOCK_BODY_BYTES));
+    const raw = read ? {} : await readBody(req, MOCK_BODY_BYTES);
+    const body = sanitizeBody(raw);
     const project = read ? q.get("project") : body.project;
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
     const o = { homeDir: opts.homeDir };
-    const meta = { title: body.title, createdBy: "owner" };
+    // sanitizeBody strips `title` (an internal lane key), so take the mock title from the raw body; addVersion validates it.
+    const meta = { title: raw?.title, createdBy: "owner" };
     if (!route && !read) return send(await mockRoutes.createMockHandler(project, { ...meta, html: body.html }, o));
     if (!m) return sendJson(res, 404, { ok: false, error: "not found" });
     const id = decodeURIComponent(m[1]);

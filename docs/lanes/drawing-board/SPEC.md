@@ -22,3 +22,8 @@ Resolved 12-19. NOT `src/Timeline.tsx` (that is the chat timeline).
 - Pin parent-dir race (L2): `writeMockPin` writes a temp file then renames inside the artifact dir. A local process running as the same OS user can swap the parent directory between check and rename. Same-uid local only; accepted, not fixed. Owner-only API, scratch root outside the repo.
 - WebRTC in a mock's nested srcdoc frame is not blocked by CSP in Chromium 159 (idea-2891, needs a browser-level policy); e2e marks it `t.todo`.
 - The riff seat (M3b2) is NOT in this unit; it ships as its own unit with a recorded writer run.
+## Riff seat unit (PARKED 12-19, gated on idea-2891)
+- Branch `mock-seat-rebuild` @ `5d896a39` (4 fresh claude commits on 3d45b5ba). Station + API (M3b1) are live; the seat is not shipped.
+- Gate: idea-2891 browser-level egress policy. Sol rn-4a763b165e79 H2: the station auto-runs seat-generated scripts while the sandbox can still egress, so private spec text can leave.
+- Restart list (Sol FAIL 2/3/0): H1 stale older runner admits seats (seat capability check on the receiving runner: mock-seat.mjs:60, runner-client.mjs:310, runner-supervisor.mjs:207); H2 egress; M1 seat error text in cap record/`vs cap list` (runner-backend.mjs:999, 2275); M2 stranded seat + swallowed archive failure (runner-backend.mjs:1341, mock-seat.mjs:58/81); M3 abort race saves a version (mock-artifacts-routes.mjs:263, evidence.mjs:80).
+- Prior history: m3b2 branch dfc94bb7 had four review rounds; every round found new non-owner readers, so restart with a reader census as the first deliverable.
