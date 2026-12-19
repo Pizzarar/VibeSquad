@@ -2,6 +2,7 @@
 // header (mascot slot, project, one-tap Hold, Back to Classic) and the full-width Promise track between
 // the station bar and the workspace. Flipping it reads and writes one localStorage key and nothing else.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { ShellV2StationStrip } from "./ShellV2StationStrip";
 import type { StudioLaneStages } from "./laneStage";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import {
@@ -372,6 +373,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
         {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} />}
         <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
       </header>
+      <ShellV2StationStrip project={project} owner={owner} />
       <div className="shell-v2-track" data-testid="shell-v2-track" data-empty={empty || undefined} data-compact-error={(workspace && loadError) || undefined}>
         <span className="shell-v2-slot-chrome" data-weird-slot="chrome" aria-hidden="true" />
         <div className="shell-v2-track-row">
