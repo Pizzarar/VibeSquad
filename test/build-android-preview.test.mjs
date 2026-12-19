@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
-import { ANDROID_TARGETS, assertPreviewOutDir, parseBuildArgs, planBuild } from "../server/build-android.mjs";
+import { ANDROID_TARGETS, assertPreviewOutDir, buildAndroidApk, findDebugApk, parseBuildArgs, planBuild, previewFallback } from "../server/build-android.mjs";
 
 const base = process.env.TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
 mkdirSync(base, { recursive: true });
@@ -96,5 +96,90 @@ describe("planBuild: preview", () => {
   });
   test("a deeper dir under a unit is accepted", () => {
     assert.equal(assertPreviewOutDir(join(OUT, "deep"), { scratchRoot, osTmp: "/tmp" }), join(OUT, "deep"));
+  });
+});
+
+describe("previewFallback", () => {
+  test("per-ABI debug task, jniLibs dir and debug .so", () => {
+    const a = previewFallback("aarch64", "/r");
+    assert.equal(a.task, "assembleArm64Debug -x rustBuildArm64Debug");
+    assert.equal(a.jniDir, "/r/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a");
+    assert.equal(a.builtSo, "/r/src-tauri/target/aarch64-linux-android/debug/libvibesquad_desktop_lib.so");
+    const x = previewFallback("x86_64", "/r");
+    assert.equal(x.task, "assembleX86_64Debug -x rustBuildX86_64Debug");
+    assert.equal(x.jniDir, "/r/src-tauri/gen/android/app/src/main/jniLibs/x86_64");
+    assert.equal(x.builtSo, "/r/src-tauri/target/x86_64-linux-android/debug/libvibesquad_desktop_lib.so");
+    assert.throws(() => previewFallback("arm", "/r"), /no preview fallback/);
+  });
+});
+
+const apkRootOf = (root) => join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk");
+const put = (p, body = "x") => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, body); };
+const fakeRoot = (name) => { const r = join(work, name); mkdirSync(join(r, "src-tauri", "gen", "android"), { recursive: true }); return r; };
+
+describe("findDebugApk", () => {
+  test("picks newest signed debug APK, skips -unsigned, ignores release, null when none", () => {
+    const r = fakeRoot("fd1");
+    assert.equal(findDebugApk(r), null);
+    put(join(apkRootOf(r), "universal", "release", "rel.apk"));
+    assert.equal(findDebugApk(r), null);
+    put(join(apkRootOf(r), "universal", "debug", "app-universal-debug-unsigned.apk"));
+    assert.equal(findDebugApk(r), null);
+    put(join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"));
+    assert.equal(findDebugApk(r), join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"));
+  });
+});
+
+describe("buildAndroidApk preview (stubbed exec)", () => {
+  const stub = (r, { failTauri = false } = {}) => {
+    const calls = [];
+    const exec = (cmd, args) => {
+      calls.push([cmd, args]);
+      const i = args.indexOf("--target");
+      if (args.includes("build") && i > -1) {
+        if (failTauri) throw new Error("symlink");
+        put(join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"), `apk-${args[i + 1]}`);
+      }
+    };
+    return { calls, exec };
+  };
+  test("writes only under --out, never dist-desktop, never touches release dirs; both = two APKs", () => {
+    const r = fakeRoot("fd2");
+    put(join(apkRootOf(r), "universal", "release", "keep.apk"), "release");
+    const { calls, exec } = stub(r);
+    const out = join(OUT, "bb");
+    const res = buildAndroidApk({ rootDir: r, exec, preview: true, target: "both", outDir: out, scratchRoot, env: {} });
+    assert.deepEqual(res.apkPaths, [join(out, "VibeSquad-preview-x86_64.apk"), join(out, "VibeSquad-preview-aarch64.apk")]);
+    assert.equal(readFileSync(res.apkPaths[0], "utf8"), "apk-x86_64");
+    assert.equal(readFileSync(res.apkPaths[1], "utf8"), "apk-aarch64"); // no stale pick from the first ABI
+    assert.equal(readFileSync(join(apkRootOf(r), "universal", "release", "keep.apk"), "utf8"), "release");
+    assert.equal(existsSync(join(r, "dist-desktop")), false);
+    assert.equal(calls.filter(([, a]) => a.includes("--debug")).length, 2);
+  });
+  test("non-Windows tauri failure propagates; Windows with built .so runs the debug gradle task", () => {
+    const r = fakeRoot("fd3");
+    const out = join(OUT, "cc");
+    assert.throws(() => buildAndroidApk({ rootDir: r, exec: stub(r, { failTauri: true }).exec, preview: true, target: "x86_64", outDir: out, scratchRoot, env: {}, platform: "linux" }), /symlink/);
+    const fb = previewFallback("x86_64", r);
+    put(fb.builtSo, "so");
+    const calls = [];
+    const exec = (cmd, args) => {
+      calls.push([cmd, args]);
+      if (args.includes("--target")) throw new Error("symlink");
+      if (cmd === "cmd.exe") put(join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"), "gradle");
+    };
+    const res = buildAndroidApk({ rootDir: r, exec, preview: true, target: "x86_64", outDir: out, scratchRoot, env: {}, platform: "win32" });
+    assert.equal(readFileSync(join(fb.jniDir, "libvibesquad_desktop_lib.so"), "utf8"), "so");
+    assert.ok(calls.some(([c, a]) => c === "cmd.exe" && a[3].includes("assembleX86_64Debug")));
+    assert.equal(readFileSync(res.apkPaths[0], "utf8"), "gradle");
+    assert.equal(existsSync(join(r, "dist-desktop")), false);
+  });
+  test("out dir that escapes via symlink is refused before any write", () => {
+    const r = fakeRoot("fd4");
+    const outside = join(work, "outside2");
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(scratchRoot, "proj", "unit", "lnk2"));
+    const { exec } = stub(r);
+    assert.throws(() => buildAndroidApk({ rootDir: r, exec, preview: true, outDir: join(scratchRoot, "proj", "unit", "lnk2", "o"), scratchRoot, env: {} }), /must be inside/);
   });
 });

@@ -431,6 +431,20 @@ export function planBuild(argv = [], { rootDir = resolve(import.meta.dirname, ".
   };
 }
 
+/** Windows symlink-failure recovery for a preview ABI: where the built .so goes and which Gradle task assembles it (debug flavor). */
+export function previewFallback(abi, rootDir) {
+  const f = {
+    aarch64: { triple: ANDROID_TARGETS.aarch64, jni: "arm64-v8a", flavor: "Arm64" },
+    x86_64: { triple: ANDROID_TARGETS.x86_64, jni: "x86_64", flavor: "X86_64" },
+  }[abi];
+  if (!f) throw new Error(`no preview fallback for ABI ${abi}`);
+  return {
+    builtSo: join(rootDir, "src-tauri", "target", f.triple, "debug", "libvibesquad_desktop_lib.so"),
+    jniDir: join(rootDir, "src-tauri", "gen", "android", "app", "src", "main", "jniLibs", f.jni),
+    task: `assemble${f.flavor}Debug -x rustBuild${f.flavor}Debug`,
+  };
+}
+
 /** Newest debug APK under gradle's outputs/apk/<flavor>/debug (preview builds), or null. */
 export function findDebugApk(rootDir) {
   const out = join(rootDir, "src-tauri", "gen", "android", "app", "build", "outputs", "apk");
@@ -466,6 +480,7 @@ export function buildAndroidApk({
   target = undefined,
   outDir = undefined,
   scratchRoot = undefined,
+  platform = process.platform,
   debugKeystorePath = DEBUG_KEYSTORE_PATH,
 } = {}) {
   // --debug is an alias of --sideload: a compact (stripped arm64) release build signed with the Android debug keystore.
@@ -507,16 +522,27 @@ export function buildAndroidApk({
 
   if (plan.mode === "preview") {
     // Preview: debug-signed by Gradle, one APK per ABI copied to the caller's scratch dir. Never touches dist-desktop/.
+    assertPreviewOutDir(plan.outDir, { scratchRoot }); // re-check the realpath right before writing (TOCTOU vs plan time)
     mkdirSync(plan.outDir, { recursive: true });
     const apkRoot = join(genAndroidDir, "app", "build", "outputs", "apk");
     const apks = [];
     plan.steps.forEach((step, i) => {
       console.log(`[build:android] preview ${i + 1}/${plan.steps.length} Building debug APK (${step.abi})...`);
       for (const f of existsSync(apkRoot) ? readdirSync(apkRoot) : []) rmSync(join(apkRoot, f, "debug"), { recursive: true, force: true });
-      runNode(step.args.slice(0));
+      try {
+        runNode(step.args.slice(0));
+      } catch (err) {
+        const fb = previewFallback(step.abi, rootDir);
+        if (platform !== "win32" || !existsSync(fb.builtSo)) throw err;
+        console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs and running Gradle (debug, ${step.abi})...`);
+        mkdirSync(fb.jniDir, { recursive: true });
+        copyFileSync(fb.builtSo, join(fb.jniDir, "libvibesquad_desktop_lib.so"));
+        run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat ${fb.task}`], { cwd: genAndroidDir });
+      }
       const built = findDebugApk(rootDir);
       if (!built) throw new Error(`No built debug APK found under ${apkRoot} for ${step.abi}`);
       const dest = plan.outputs[i];
+      assertPreviewOutDir(plan.outDir, { scratchRoot });
       copyFileSync(built, dest);
       apks.push(dest);
     });
