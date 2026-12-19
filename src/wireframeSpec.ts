@@ -25,7 +25,7 @@ export type Anchor = {
 export type Layout = {
   gap?: number;
   padding?: number | [number, number] | [number, number, number, number];
-  align?: "start" | "center" | "end" | "stretch";
+  align?: "start" | "center" | "end" | "stretch" | "baseline";
   justify?: "start" | "center" | "end" | "between";
   wrap?: boolean;
   overflow?: "visible" | "hidden" | "auto";
