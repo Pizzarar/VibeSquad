@@ -2,11 +2,11 @@
 // Covers the clear-patch matcher, the retired/archived sweep, the archive-path clear and the live lead's nudge.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_FLAG_REASONS, tokenFlagClearPatch } from "../server/token-flag.mjs";
-import { SOFT_FLAG_NUDGE, SOFT_FLAG_REASON, createLeadHandoffCoordinator, sweepStaleTokenFlags } from "../server/lead-handoff.mjs";
+import { SOFT_FLAG_NUDGE, SOFT_FLAG_REASON, createLeadHandoffCoordinator, scheduleTokenFlagSweep, sweepStaleTokenFlags } from "../server/lead-handoff.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "../server/user-settings.mjs";
 
@@ -151,4 +151,112 @@ test("a live lead at 100k still gets its nudge, with no owner needs-you; an olde
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- Review rn-7cbaa6555924 H/M: transferred token-flag snapshots and the boot retry ----
+
+const snapshot = (ask, extra = {}) => ({ ask, rawText: ask, ts: Date.now() - 60_000, decides: "", lean: "", alts: [], kind: "", structured: false, labelAgentId: "rn-old", ...extra });
+const TOKEN_ID = "nl-aaaaaaaaaaaaaaaaaaaa";
+const TOKEN150_ID = "nl-bbbbbbbbbbbbbbbbbbbb";
+const OWNER_ID = "nl-cccccccccccccccccccc";
+const LOG_ID = "ny-dddddddddddddddddddd";
+
+function ownersHome(t) {
+  const home = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "tf2821-owners-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const write = (squad, owners) => {
+    mkdirSync(join(home, "teams", squad), { recursive: true });
+    const file = join(home, "teams", squad, "decision-owners.json");
+    writeFileSync(file, typeof owners === "string" ? owners : JSON.stringify(owners));
+    return file;
+  };
+  return { home, write };
+}
+
+test("transferDecisions skips a token-flag label item and still moves an owner card", async (t) => {
+  const { transferDecisions } = await import("../server/decisions.mjs");
+  const { home } = ownersHome(t);
+  const item = (id, ask) => ({ id, source: "label", squad: "site", lane: "site-polish", askerId: "rn-old", ...snapshot(ask) });
+  await transferDecisions({ teamId: "site", laneId: "site-polish", homeDir: home, to: "rn-new",
+    items: [item(TOKEN_ID, SOFT_FLAG_REASON), item(OWNER_ID, "pick a schema")] });
+  const stored = JSON.parse(readFileSync(join(home, "teams", "site", "decision-owners.json"), "utf8"));
+  assert.deepEqual(Object.keys(stored), [OWNER_ID]);
+  assert.equal(stored[OWNER_ID].askerId, "rn-new");
+});
+
+test("sweep drops already transferred token-flag snapshots, keeps every other card, is idempotent, and logs counts", async (t) => {
+  const { collectOpenDecisions, dropTokenFlagTransfers } = await import("../server/decisions.mjs");
+  const { home, write } = ownersHome(t);
+  const rec = (label) => ({ lane: "site-polish", askerId: "rn-new", transferredAt: Date.now() - 1000, ...(label ? { label } : {}) });
+  const site = write("site", {
+    [TOKEN_ID]: rec(snapshot(SOFT_FLAG_REASON)),
+    [TOKEN150_ID]: rec(snapshot(LEGACY_150K)),
+    [OWNER_ID]: rec(snapshot("pick a schema")),
+    [LOG_ID]: rec(),
+  });
+  const bad = write("broken", "{bad");
+  const warn = t.mock.method(console, "warn", () => {});
+  // Even before the sweep runs, the Desk never replays a token-flag snapshot.
+  const teams = [{ id: "site", name: "Site" }];
+  const open = await collectOpenDecisions({ teams, agents: [], homeDir: home, closedIds: new Set() });
+  assert.deepEqual(open.map((i) => i.ask), ["pick a schema"]);
+
+  const logs = [];
+  const deps = {
+    listAgents: async () => [],
+    setLabels: async () => { throw new Error("no label writes expected"); },
+    dropTransfers: () => dropTokenFlagTransfers({ homeDir: home }),
+    log: (text) => logs.push(text),
+  };
+  const res = await sweepStaleTokenFlags(deps);
+  assert.equal(res.dropped, 2);
+  assert.deepEqual(res.droppedIds.sort(), [TOKEN_ID, TOKEN150_ID]);
+  assert.equal(res.failed, 0, "an invalid owners file is reported, not retried");
+  assert.match(logs[0], /dropped 2 transferred token-flag card\(s\), 1 invalid decision-owners file\(s\) left alone$/);
+  const kept = JSON.parse(readFileSync(site, "utf8"));
+  assert.deepEqual(Object.keys(kept).sort(), [OWNER_ID, LOG_ID]);
+  assert.equal(kept[OWNER_ID].label.ask, "pick a schema");
+  assert.equal(readFileSync(bad, "utf8"), "{bad", "an unreadable file is never rewritten");
+  assert.ok(warn.mock.calls.some((c) => String(c.arguments[0]).includes("broken")));
+
+  const again = await sweepStaleTokenFlags(deps);
+  assert.equal(again.dropped, 0);
+  assert.match(logs[1], /dropped 0 /);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(site, "utf8"))).sort(), [OWNER_ID, LOG_ID]);
+});
+
+test("sweep counts a failed transfer-file pass as failed so the boot retry runs again", async () => {
+  const logs = [];
+  const res = await sweepStaleTokenFlags({
+    listAgents: async () => [],
+    setLabels: async () => {},
+    dropTransfers: async () => { throw new Error("lock timeout"); },
+    log: (text) => logs.push(text),
+  });
+  assert.equal(res.failed, 1);
+  assert.match(logs[0], /1 failed/);
+});
+
+test("scheduleTokenFlagSweep retries a partial failure (failed > 0) and a throw, within the bounded attempts", async () => {
+  const timers = [];
+  const setTimer = (fn, ms) => { timers.push(ms); queueMicrotask(fn); };
+  // Partial failure, then a throw, then success: three attempts.
+  const results = [{ cleared: 3, failed: 1 }, new Error("runner down"), { cleared: 1, failed: 0 }];
+  let calls = 0;
+  const ok = await scheduleTokenFlagSweep(async () => {
+    const r = results[calls++];
+    if (r instanceof Error) throw r;
+    return r;
+  }, { setTimer, firstDelayMs: 20, retryDelayMs: 60, warn: () => assert.fail("no give-up warning expected") });
+  assert.deepEqual({ ok: ok.ok, tries: ok.tries, failed: ok.result.failed }, { ok: true, tries: 3, failed: 0 });
+  assert.deepEqual(timers, [20, 60, 60]);
+
+  // A persistent partial failure gives up after maxTries with a warning.
+  const warns = [];
+  let n = 0;
+  const gaveUp = await scheduleTokenFlagSweep(async () => { n += 1; return { failed: 2 }; },
+    { setTimer: (fn) => queueMicrotask(fn), maxTries: 5, warn: (text) => warns.push(text) });
+  assert.equal(n, 5);
+  assert.deepEqual({ ok: gaveUp.ok, tries: gaveUp.tries }, { ok: false, tries: 5 });
+  assert.match(warns[0], /gave up after 5 tries: 2 failed/);
 });
