@@ -620,7 +620,7 @@ if (isMain) {
         const runner = sharedRunnerBackend();
         return sweepStaleTokenFlags({
           listAgents: () => runner.listAgents({ filter: { includeArchived: true } }),
-          setLabels: (id, labels) => runner.updateAgent(id, { labels }),
+          clearLabelsIf: (id, op) => runner.updateLabelsIf(id, op), // compare-and-clear: a newer owner ask survives
           dropTransfers: () => import("./decisions.mjs").then(({ dropTokenFlagTransfers }) => dropTokenFlagTransfers()),
           log: (text) => {
             console.info(`[vibesquad] ${text}`);

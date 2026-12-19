@@ -5,13 +5,28 @@ import test from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TOKEN_FLAG_REASONS, tokenFlagClearPatch } from "../server/token-flag.mjs";
+import { TOKEN_FLAG_REASONS, tokenFlagClearOps, tokenFlagClearPatch } from "../server/token-flag.mjs";
+import { LogStore } from "../runner/log.mjs";
+import { Runner } from "../runner/runner.mjs";
 import { SOFT_FLAG_NUDGE, SOFT_FLAG_REASON, createLeadHandoffCoordinator, scheduleTokenFlagSweep, sweepStaleTokenFlags } from "../server/lead-handoff.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "../server/user-settings.mjs";
 
 const LEGACY_150K = "Lead at 150k+ tokens: wrap up and hand off at a good stopping point";
 const CLEAR = { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" };
+
+/** In-memory stand-in for the runner's labels-if (Runner.updateLabelsIf semantics): trimmed current value must be listed. */
+function casLabels(agents, writes = []) {
+  return async (id, { labels, ifLabels }) => {
+    const a = agents.get(id);
+    for (const [k, allowed] of Object.entries(ifLabels)) {
+      if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+    }
+    writes.push({ id, patch: labels });
+    a.labels = { ...a.labels, ...labels };
+    return { applied: true };
+  };
+}
 
 test("tokenFlagClearPatch matches only exact token-flag reasons (current, legacy 150k, legacy key)", () => {
   assert.deepEqual(TOKEN_FLAG_REASONS, [SOFT_FLAG_REASON, LEGACY_150K]);
@@ -47,11 +62,7 @@ test("sweepStaleTokenFlags clears only token-flag labels on retired/archived age
   const logs = [];
   const deps = {
     listAgents: async () => [...agents.values()].map((a) => ({ agent: a })), // the { agent } wrapper shape is accepted too
-    setLabels: async (id, patch) => {
-      writes.push({ id, patch });
-      const a = agents.get(id);
-      a.labels = { ...a.labels, ...patch };
-    },
+    clearLabelsIf: casLabels(agents, writes),
     log: (t) => logs.push(t),
   };
   const res = await sweepStaleTokenFlags(deps);
@@ -75,7 +86,7 @@ test("sweepStaleTokenFlags counts a failed write and keeps going", async () => {
   const logs = [];
   const res = await sweepStaleTokenFlags({
     listAgents: async () => roster(),
-    setLabels: async (id) => { if (id === "old-flag") throw new Error("runner 500"); },
+    clearLabelsIf: async (id) => { if (id === "old-flag") throw new Error("runner 500"); return { applied: true }; },
     log: (t) => logs.push(t),
   });
   assert.equal(res.cleared, 3);
@@ -83,15 +94,16 @@ test("sweepStaleTokenFlags counts a failed write and keeps going", async () => {
   assert.match(logs[0], /cleared 3 .*1 failed/);
 });
 
-test("archiveAgent clears a token-flag needs-you after the archive, and leaves other needs-you alone", async () => {
+test("archiveAgent compare-and-clears a token-flag needs-you after the archive, and leaves other needs-you alone", async () => {
   const run = async (labels) => {
     const calls = [];
     const fake = {
       fetchAgent: async (id) => ({ agent: { id, labels: { lane: "bug-chaser", ...labels } } }),
-      rc: { request: async (method, path) => { calls.push(["rc", method, path]); return {}; } },
+      rc: { request: async (method, path, body) => { calls.push(["rc", method, path, ...(path.endsWith("/labels-if") ? [body] : [])]); return path.endsWith("/labels-if") ? { ok: true, applied: true } : {}; } },
       deleteHeartbeat: async () => {},
       refreshLaneWhosHere: async () => {},
-      updateAgent: async (id, body, opts) => { calls.push(["update", id, body, opts]); },
+      updateAgent: async () => { throw new Error("archive never writes labels unconditionally"); },
+      updateLabelsIf: RunnerBackend.prototype.updateLabelsIf,
     };
     const out = await RunnerBackend.prototype.archiveAgent.call(fake, "rn-old", { caller: { id: "rn-lead" } });
     assert.ok(out.archivedAt);
@@ -99,18 +111,116 @@ test("archiveAgent clears a token-flag needs-you after the archive, and leaves o
   };
   const flagged = await run({ role: "former-lead", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON });
   assert.deepEqual(flagged[0], ["rc", "POST", "/agents/rn-old/archive"]);
-  assert.deepEqual(flagged[1], ["update", "rn-old", { labels: CLEAR }, undefined], "a server-side write after the archive");
+  assert.deepEqual(flagged[1], ["rc", "POST", "/agents/rn-old/labels-if", {
+    labels: CLEAR,
+    ifLabels: { "needs-you": TOKEN_FLAG_REASONS, "needs-you-reason": ["", ...TOKEN_FLAG_REASONS] },
+  }], "a server-side compare-and-clear after the archive (no caller)");
   const owner = await run({ role: "former-lead", "needs-you": "pick a schema" });
-  assert.equal(owner.some((c) => c[0] === "update"), false);
-  // A failed clear never fails the archive.
+  assert.equal(owner.some((c) => c[2].endsWith("/labels-if")), false);
+  // A failed clear (e.g. an older runner without the route: 404) never fails the archive.
   const fake = {
     fetchAgent: async (id) => ({ agent: { id, labels: { "needs-you": LEGACY_150K } } }),
-    rc: { request: async () => ({}) },
+    rc: { request: async (m, path) => { if (path.endsWith("/labels-if")) throw new Error("404 not found"); return {}; } },
     deleteHeartbeat: async () => {},
     refreshLaneWhosHere: async () => {},
-    updateAgent: async () => { throw new Error("boom"); },
+    updateLabelsIf: RunnerBackend.prototype.updateLabelsIf,
   };
-  assert.ok((await RunnerBackend.prototype.archiveAgent.call(fake, "rn-x")).archivedAt);
+  const warn = console.warn;
+  console.warn = () => {};
+  try { assert.ok((await RunnerBackend.prototype.archiveAgent.call(fake, "rn-x")).archivedAt); } finally { console.warn = warn; }
+});
+
+// ---- Review rn-995ea5c48980 HIGH: compare-and-clear against the runner's live labels (an owner ask set after the snapshot) ----
+
+function realRunner(t, agents) {
+  const root = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "tf2821-runner-"));
+  const dir = join(root, "agents");
+  const seed = new LogStore(dir);
+  for (const [id, labels] of Object.entries(agents)) {
+    seed.append(id, "created", { provider: "claude", model: "m", cwd: root, meta: { title: id, labels } });
+    seed.append(id, "status", { status: "idle" });
+  }
+  const runner = new Runner({ dir, adapters: {}, maxLive: 4 });
+  t.after(() => { runner.closeRosterWatch?.(); rmSync(root, { recursive: true, force: true }); });
+  const labelsOf = (id) => runner._fold(id).meta.labels;
+  return { runner, labelsOf };
+}
+const FLAG_LABELS = { team: "vibesquad", lane: "bug-chaser", ord: "1", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" };
+
+test("Runner.updateLabelsIf applies only while every listed label still matches (trimmed), in one step", (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-a": { ...FLAG_LABELS, "needs-you": `  ${SOFT_FLAG_REASON} ` } });
+  const [op] = tokenFlagClearOps(FLAG_LABELS);
+  assert.deepEqual(runner.updateLabelsIf("rn-a", op), { applied: true });
+  assert.equal(labelsOf("rn-a")["needs-you"], "");
+  assert.equal(labelsOf("rn-a").lane, "bug-chaser", "other labels untouched");
+  runner.updateMeta("rn-a", { labels: { "needs-you": "pick a schema", "needs-you-reason": "pick a schema" } });
+  assert.deepEqual(runner.updateLabelsIf("rn-a", op), { applied: false });
+  assert.equal(labelsOf("rn-a")["needs-you"], "pick a schema");
+  assert.throws(() => runner.updateLabelsIf("rn-a", { labels: { x: "" } }), /ifLabels/);
+  assert.throws(() => runner.updateLabelsIf("rn-a", { labels: {}, ifLabels: { x: [""] } }), /labels required/);
+  assert.throws(() => runner.updateLabelsIf("rn-nope", op), /no such agent/);
+});
+
+test("archive race: an owner ask set between the snapshot and the clear survives", async (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-old": { ...FLAG_LABELS, role: "former-lead" } });
+  const fake = {
+    // The snapshot archiveAgent reads carries the token flag ...
+    fetchAgent: async (id) => ({ agent: { id, labels: { ...labelsOf(id) } } }),
+    rc: {
+      request: async (method, path, body) => {
+        if (path.endsWith("/archive")) {
+          runner.archive("rn-old");
+          // ... and the owner sets a new ask while the archive is in flight.
+          runner.updateMeta("rn-old", { labels: { "needs-you": "pick a schema", "needs-you-reason": "pick a schema", "needs-you-at": "2026-12-19T00:00:00Z" } });
+          return {};
+        }
+        if (path.endsWith("/labels-if")) return { ok: true, ...runner.updateLabelsIf("rn-old", body) };
+        throw new Error(`unexpected ${path}`);
+      },
+    },
+    deleteHeartbeat: async () => {},
+    refreshLaneWhosHere: async () => {},
+    updateLabelsIf: RunnerBackend.prototype.updateLabelsIf,
+  };
+  await RunnerBackend.prototype.archiveAgent.call(fake, "rn-old");
+  assert.equal(labelsOf("rn-old")["needs-you"], "pick a schema");
+  assert.equal(labelsOf("rn-old")["needs-you-reason"], "pick a schema");
+  assert.equal(labelsOf("rn-old")["needs-you-at"], "2026-12-19T00:00:00Z");
+  // Without the race the same path clears the flag.
+  const { runner: r2, labelsOf: l2 } = realRunner(t, { "rn-old": { ...FLAG_LABELS, role: "former-lead" } });
+  fake.fetchAgent = async (id) => ({ agent: { id, labels: { ...l2(id) } } });
+  fake.rc.request = async (m, path, body) => (path.endsWith("/labels-if") ? { ok: true, ...r2.updateLabelsIf("rn-old", body) } : (r2.archive("rn-old"), {}));
+  await RunnerBackend.prototype.archiveAgent.call(fake, "rn-old");
+  assert.equal(l2("rn-old")["needs-you"], "");
+});
+
+test("sweep race: an owner ask set after the listing (unarchived lead) survives; the others still clear", async (t) => {
+  const { runner, labelsOf } = realRunner(t, {
+    "rn-old": { ...FLAG_LABELS, role: "former-lead" },
+    "rn-old2": { ...FLAG_LABELS, role: "former-lead" },
+    "rn-legacy": { team: "vibesquad", lane: "bug-chaser", ord: "1", role: "former-lead", [LEGACY_NEEDS_LABEL]: LEGACY_150K },
+  });
+  runner.archive("rn-old");
+  const snapshotList = ["rn-old", "rn-old2", "rn-legacy"].map((id) => ({ id, status: "idle", archivedAt: id === "rn-old" ? "2026-12-19T00:00:00Z" : null, labels: { ...labelsOf(id) } }));
+  const logs = [];
+  const res = await sweepStaleTokenFlags({
+    listAgents: async () => {
+      // After the listing is taken: rn-old is unarchived and the owner sets an ask on it.
+      await runner.unarchive("rn-old");
+      runner.updateMeta("rn-old", { labels: { "needs-you": "pick a schema", "needs-you-reason": "pick a schema" } });
+      return snapshotList;
+    },
+    clearLabelsIf: async (id, op) => runner.updateLabelsIf(id, op),
+    log: (text) => logs.push(text),
+  });
+  assert.equal(labelsOf("rn-old")["needs-you"], "pick a schema");
+  assert.equal(labelsOf("rn-old")["needs-you-reason"], "pick a schema");
+  assert.equal(labelsOf("rn-old2")["needs-you"], "");
+  assert.equal(labelsOf("rn-legacy")[LEGACY_NEEDS_LABEL], "");
+  assert.deepEqual(res.ids.sort(), ["rn-legacy", "rn-old2"]);
+  assert.equal(res.skipped, 1);
+  assert.equal(res.failed, 0, "a changed label is skipped, not retried");
+  assert.match(logs[0], /cleared 2 .*1 changed since listed and left alone/);
 });
 
 test("a live lead at 100k still gets its nudge, with no owner needs-you; an older build's flag on it is cleared", async () => {
@@ -204,7 +314,7 @@ test("sweep drops already transferred token-flag snapshots, keeps every other ca
   const logs = [];
   const deps = {
     listAgents: async () => [],
-    setLabels: async () => { throw new Error("no label writes expected"); },
+    clearLabelsIf: async () => { throw new Error("no label writes expected"); },
     dropTransfers: () => dropTokenFlagTransfers({ homeDir: home }),
     log: (text) => logs.push(text),
   };
@@ -229,7 +339,7 @@ test("sweep counts a failed transfer-file pass as failed so the boot retry runs 
   const logs = [];
   const res = await sweepStaleTokenFlags({
     listAgents: async () => [],
-    setLabels: async () => {},
+    clearLabelsIf: async () => ({ applied: true }),
     dropTransfers: async () => { throw new Error("lock timeout"); },
     log: (text) => logs.push(text),
   });
@@ -259,4 +369,24 @@ test("scheduleTokenFlagSweep retries a partial failure (failed > 0) and a throw,
   assert.equal(n, 5);
   assert.deepEqual({ ok: gaveUp.ok, tries: gaveUp.tries }, { ok: false, tries: 5 });
   assert.match(warns[0], /gave up after 5 tries: 2 failed/);
+});
+
+// ---- Review rn-995ea5c48980 MEDIUM: a closed resumable lead's stale flag never shows on the Desk ----
+
+test("openDecisions drops a token-flag label on a closed resumable lead, keeps its labels and every other label card", async () => {
+  const { openDecisions } = await import("../server/decisions.mjs");
+  const teams = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "bug-chaser" }, { id: "ui" }] }];
+  const at = "2026-12-19T00:00:00.000Z";
+  const now = Date.parse(at) + 60_000;
+  const resumable = {
+    id: "rn-lead", status: "closed", resumable: true, provider: "claude", updatedAt: at,
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "1", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": at },
+  };
+  const legacy = { ...resumable, id: "rn-lead-b", labels: { ...resumable.labels, lane: "ui", "needs-you": "1", "needs-you-reason": ` ${LEGACY_150K} ` } };
+  const legacyKey = { ...resumable, id: "rn-lead-c", labels: { team: "vibesquad", lane: "ui", role: "lead", ord: "2", [LEGACY_NEEDS_LABEL]: LEGACY_150K } };
+  const owner = { ...resumable, id: "rn-lead-d", labels: { ...resumable.labels, lane: "ui", ord: "3", "needs-you": "pick a schema", "needs-you-reason": "pick a schema" } };
+  const before = structuredClone(resumable.labels);
+  const items = openDecisions({ squads: [{ id: "vibesquad", entries: [] }], agents: [resumable, legacy, legacyKey, owner], teams, now });
+  assert.deepEqual(items.map((i) => [i.askerId, i.ask]), [["rn-lead-d", "pick a schema"]]);
+  assert.deepEqual(resumable.labels, before, "the resumable lead's labels are left untouched");
 });

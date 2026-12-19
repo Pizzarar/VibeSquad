@@ -1570,7 +1570,9 @@ for (const retireImmediately of [false, true]) {
     const ask = { ts: new Date().toISOString(), lane: old.labels.lane, agent: old.id, type: "needs-you", text: "pick a schema" };
     writeFileSync(join(dirname(owners), "log.jsonl"), JSON.stringify(ask) + "\n");
     const before = await collect();
-    assert.deepEqual(before.map((i) => i.ask).sort(), [SOFT_FLAG_REASON, "pick a schema"].sort(), "both cards open on the live lead");
+    // rn-995ea5c48980 M: the Desk never derives a card from the flag label (the label itself stays until retire clears it).
+    assert.deepEqual(before.map((i) => i.ask), ["pick a schema"], "only the owner card is open on the live lead");
+    assert.equal(old.labels["needs-you"], SOFT_FLAG_REASON);
     const res = await coordinator.triggerSelfHandoff(old, { retireImmediately });
     const successorId = res.successorId;
     assert.doesNotMatch(agents.get(successorId).prompt, /Lead at 100k\+ tokens/, "the successor is not handed the token flag");

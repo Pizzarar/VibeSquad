@@ -2446,6 +2446,24 @@ export class Runner {
     return patch.model ? this._withBudget(id, patch.model, apply) : apply();
   }
 
+  /**
+   * idea-2821 compare-and-set on labels: append `labels` only when, for every key in `ifLabels`, the current label value
+   * (trimmed; absent reads as "") is one of the listed strings. The check and the append are one synchronous step, so no other
+   * write can land between them. Returns { applied }.
+   */
+  updateLabelsIf(id, { labels, ifLabels } = {}) {
+    if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
+    const isMap = (v) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0;
+    if (!isMap(labels)) throw new Error('labels required');
+    if (!isMap(ifLabels) || !Object.values(ifLabels).every(Array.isArray)) throw new Error('ifLabels must map label keys to lists');
+    const cur = this._fold(id)?.meta?.labels ?? {};
+    for (const [k, allowed] of Object.entries(ifLabels)) {
+      if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };
+    }
+    this.store.append(id, 'meta', { patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) } });
+    return { applied: true };
+  }
+
   // Only metered models need an asynchronous usage fold. Keep ordinary runner
   // operations synchronous and read live state again after that fold settles.
   _withBudget(id, model, apply) {

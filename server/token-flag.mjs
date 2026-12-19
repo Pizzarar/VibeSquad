@@ -46,3 +46,28 @@ export function tokenFlagClearPatch(agentOrLabels) {
   return Object.keys(patch).length ? patch : null;
 }
 
+/**
+ * Compare-and-clear requests for a token-flag needs-you, one per label group (current keys, legacy keys), or [] when the
+ * snapshot carries none. Each is `{ labels, ifLabels }` for RunnerBackend.updateLabelsIf: the runner clears a group only if, at
+ * write time, its needs-you is still exact token-flag text (and its reason empty or token-flag text), so an owner ask set after
+ * the snapshot survives.
+ */
+export function tokenFlagClearOps(agentOrLabels) {
+  const patch = tokenFlagClearPatch(agentOrLabels);
+  if (!patch) return [];
+  const reasons = [...TOKEN_FLAG_REASONS];
+  const ops = [];
+  if ("needs-you" in patch) {
+    ops.push({
+      labels: { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" },
+      ifLabels: { "needs-you": reasons, "needs-you-reason": ["", ...reasons] },
+    });
+  }
+  if (LEGACY_NEEDS_LABEL in patch) {
+    ops.push({
+      labels: { [LEGACY_NEEDS_LABEL]: "", [LEGACY_NEEDS_REASON]: "" },
+      ifLabels: { [LEGACY_NEEDS_LABEL]: reasons, [LEGACY_NEEDS_REASON]: ["", ...reasons] },
+    });
+  }
+  return ops;
+}

@@ -39,7 +39,7 @@ import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createC
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
-import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearPatch } from "./token-flag.mjs";
+import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
 import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
@@ -67,26 +67,35 @@ export const SOFT_FLAG_NUDGE =
   "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
 /**
  * idea-2821 one-shot (idempotent) sweep: clear token-flag needs-you labels on retired or archived agents. Never touches a live
- * agent or another needs-you. deps: { listAgents (must include archived), setLabels(id, patch), log(text), dropTransfers? }.
- * dropTransfers (decisions.mjs dropTokenFlagTransfers) removes token-flag snapshots older builds moved into decision-owners.json.
- * Returns { cleared, ids, failed, dropped, droppedIds }; `failed` counts label writes and transfer-file writes that failed.
+ * agent or another needs-you. deps: { listAgents (must include archived), clearLabelsIf(id, { labels, ifLabels }) -> { applied }
+ * (RunnerBackend.updateLabelsIf: compare-and-clear in one runner step, so an owner ask set after the listing survives),
+ * log(text), dropTransfers? }. dropTransfers (decisions.mjs dropTokenFlagTransfers) removes token-flag snapshots older builds
+ * moved into decision-owners.json. Returns { cleared, ids, skipped, failed, dropped, droppedIds }: `skipped` counts agents whose
+ * label changed after the listing (left alone); `failed` counts label writes and transfer-file writes that failed.
  */
-export async function sweepStaleTokenFlags({ listAgents, setLabels, log, dropTransfers } = {}) {
+export async function sweepStaleTokenFlags({ listAgents, clearLabelsIf, log, dropTransfers } = {}) {
   const all = (await listAgents()) ?? [];
   const ids = [];
   let failed = 0;
+  let skipped = 0;
   for (const raw of all) {
     const a = raw?.agent ?? raw;
     if (!a?.id || !isRetiredAgent(a)) continue;
-    const patch = tokenFlagClearPatch(a);
-    if (!patch) continue;
-    try {
-      await setLabels(a.id, patch);
-      ids.push(a.id);
-    } catch (e) {
-      failed += 1;
-      console.warn(`[vibesquad] token-flag sweep ${a.id}: ${e?.message ?? e}`);
+    const ops = tokenFlagClearOps(a);
+    if (!ops.length) continue;
+    let applied = false;
+    let threw = false;
+    for (const op of ops) {
+      try {
+        if ((await clearLabelsIf(a.id, op))?.applied) applied = true;
+      } catch (e) {
+        threw = true;
+        console.warn(`[vibesquad] token-flag sweep ${a.id}: ${e?.message ?? e}`);
+      }
     }
+    if (applied) ids.push(a.id);
+    if (threw) failed += 1;
+    else if (!applied) skipped += 1;
   }
   let dropped = 0;
   let droppedIds = [];
@@ -104,11 +113,12 @@ export async function sweepStaleTokenFlags({ listAgents, setLabels, log, dropTra
     }
   }
   const text = `token-flag sweep: cleared ${ids.length} stale token-flag needs-you label(s) on retired/archived agents` +
+    (skipped ? `, ${skipped} changed since listed and left alone` : "") +
     (dropTransfers ? `, dropped ${dropped} transferred token-flag card(s)` : "") +
     (invalid ? `, ${invalid} invalid decision-owners file(s) left alone` : "") +
     (failed ? `, ${failed} failed` : "");
   try { (log ?? console.info)(text); } catch { /* logging never blocks the sweep */ }
-  return { cleared: ids.length, ids, failed, dropped, droppedIds };
+  return { cleared: ids.length, ids, skipped, failed, dropped, droppedIds };
 }
 
 /**

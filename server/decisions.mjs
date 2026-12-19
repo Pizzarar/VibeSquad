@@ -38,7 +38,7 @@ import { validateOwnerAction } from "./owner-actions.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
-import { isTokenFlagItem } from "./token-flag.mjs";
+import { isTokenFlagItem, isTokenFlagText } from "./token-flag.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
@@ -245,6 +245,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     if (!a?.id || !isLiveAgent(a)) continue;
     const ny = labelNeedsYou(a, now);
     if (!ny) continue;
+    // idea-2821: a token-flag label is a lead nudge, never an owner card. The token watcher skips closed agents, so a closed
+    // resumable lead can still carry an older build's flag: drop it here, leaving the agent's labels as they are.
+    if (isTokenFlagText(ny.reason)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.isOrphan || !who.teamId) continue;
     const info = squadInfo.get(String(who.teamId).toLowerCase());

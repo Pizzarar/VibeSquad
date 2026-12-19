@@ -28,7 +28,7 @@ import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
-import { tokenFlagClearPatch } from "../token-flag.mjs";
+import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
 
@@ -1633,9 +1633,12 @@ export class RunnerBackend {
     const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
     const lane = agent?.labels?.lane;
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, {}, asCaller(opts));
-    // idea-2821: an archived agent keeps no token-flag needs-you card. Server-side write (no caller): best effort, never blocks.
-    const flagClear = tokenFlagClearPatch(agent);
-    if (flagClear) await this.updateAgent(id, { labels: flagClear }).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
+    // idea-2821: an archived agent keeps no token-flag needs-you card. Server-side compare-and-clear (no caller): the runner
+    // clears only if the label is still token-flag text when it writes, so an owner ask set since the snapshot above survives.
+    // Best effort, never blocks the archive.
+    for (const op of tokenFlagClearOps(agent)) {
+      await this.updateLabelsIf(id, op).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
+    }
     await this.deleteHeartbeat(id).catch(() => {}); // an archived agent's self-heartbeats would otherwise fire at it forever
     await this.refreshLaneWhosHere(lane);
     return { archivedAt: new Date().toISOString() };
@@ -1646,6 +1649,16 @@ export class RunnerBackend {
     await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts)));
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
+  }
+
+  /**
+   * idea-2821 compare-and-set (server-side cleanup only, no caller): the runner applies `labels` only if each `ifLabels[key]`
+   * list holds that label's current trimmed value, in the same step as the write. Resolves { applied }. A runner without the
+   * route answers 404 and nothing is written.
+   */
+  async updateLabelsIf(id, { labels, ifLabels } = {}) {
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, { labels, ifLabels });
+    return { applied: r?.applied === true };
   }
 
   /** opts.caller: an agent caller may not set protected keys (role/lane/team/ord/profile, digestFor, vs.parent, ...): 403 before any request. */
