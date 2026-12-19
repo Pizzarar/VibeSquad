@@ -776,31 +776,46 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatc
   }
 }
 
+/** Wait for `promise` or for `signal` to abort, whichever is first. Never rejects (the caller re-checks the signal). */
+function untilAborted(promise, signal) {
+  if (signal.aborted) return Promise.resolve();
+  let onAbort;
+  const aborted = new Promise(resolve => { onAbort = resolve; signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([Promise.resolve(promise).catch(() => {}), aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
 /** Revalidate a seat before every run. Only registry data can select a transport, argv or URL.
  * Success returns raw text and its parserKind for parseGuestOutput. */
-export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId } = {}) {
+export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId, startedAt } = {}) {
   const started = Date.now();
-  await warmGuestSeat(guest, capOpts);
-  const seat = findSeat(guest, baseHome && !capOpts?.baseHome ? { ...capOpts, baseHome } : capOpts);
-  if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
-  prompt = String(prompt ?? "");
-  const entry = guestEntry(seat, capOpts);
-  // idea-2700: images run only on the seat's proven image transport. Never drop them silently.
-  let imageSpec = null;
-  if (images != null && !(Array.isArray(images) && images.length === 0)) {
-    imageSpec = getGuestImageSpec(entry, seat.model);
-    if (!imageSpec) return { ok: false, dispatched: false, imagesRefused: true, error: NO_IMAGES_REASON, ms: 0 };
-    try { images = loadGuestImages(images); }
-    catch (e) { return { ok: false, dispatched: false, imagesRefused: true, error: e.message, ms: 0 }; }
-  } else images = null;
-  const refusal = imageSpec ? null : guestPromptRefusal(seat, prompt, capOpts);
-  if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
+  // idea-2923 round 5 M1: the deadline covers the cold version probe too. It starts before the seat is warmed (at
+  // `startedAt` when a caller already waited on its own warm-up), and a stop or deadline during the warm-up returns
+  // before images are read or the guest is staged.
   const timer = new AbortController();
   const stop = signal ? AbortSignal.any([timer.signal, signal]) : timer.signal;
-  const timeout = setTimeout(() => timer.abort(), timeoutMs);
+  const left = (Number.isFinite(startedAt) ? startedAt : started) + timeoutMs - started;
+  let timeout;
+  if (left > 0) timeout = setTimeout(() => timer.abort(), left);
+  else timer.abort();
   let meter, dispatched = false;
   const onDispatch = () => { dispatched = true; };
   try {
+    await untilAborted(warmGuestSeat(guest, capOpts), stop);
+    stop.throwIfAborted();
+    const seat = findSeat(guest, baseHome && !capOpts?.baseHome ? { ...capOpts, baseHome } : capOpts);
+    if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
+    prompt = String(prompt ?? "");
+    const entry = guestEntry(seat, capOpts);
+    // idea-2700: images run only on the seat's proven image transport. Never drop them silently.
+    let imageSpec = null;
+    if (images != null && !(Array.isArray(images) && images.length === 0)) {
+      imageSpec = getGuestImageSpec(entry, seat.model);
+      if (!imageSpec) return { ok: false, dispatched: false, imagesRefused: true, error: NO_IMAGES_REASON, ms: 0 };
+      try { images = loadGuestImages(images); }
+      catch (e) { return { ok: false, dispatched: false, imagesRefused: true, error: e.message, ms: 0 }; }
+    } else images = null;
+    const refusal = imageSpec ? null : guestPromptRefusal(seat, prompt, capOpts);
+    if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
     stop.throwIfAborted();
     const pool = budgetPool(seat.provider, seat.model);
     const kind = entry.oneShotGuest.kind;
@@ -931,6 +946,7 @@ export function createCouncilAsk(opts = {}) {
     const bot = riffBotOf(agents.find((a) => a?.id === agentId), teams);
     if (!bot) return fail(403, "council ask: agentId is not this Squad's RiffBot");
     if (typeof input?.packet !== "string" || !input.packet.trim()) return fail(400, "packet (string) is required");
+    const askStartedAt = Date.now(); // the guest deadline (runGuestSeat startedAt) covers this warm-up too
     await warmGuestSeat(input?.guest, opts.capOpts);
     const seat = findSeat(input?.guest, opts.capOpts);
     if (!seat) return fail(400, "council ask: unknown guest seat (not in the provider registry)");
@@ -948,7 +964,7 @@ export function createCouncilAsk(opts = {}) {
         const run = opts.runGuest ?? guestRunFor(seat);
         res = await run({
           prompt: buildGuestPrompt(packet, question), spawnImpl: opts.spawnImpl, fetchImpl: opts.fetchImpl,
-          timeoutMs: opts.timeoutMs ?? GUEST_TIMEOUT_MS, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
+          timeoutMs: opts.timeoutMs ?? GUEST_TIMEOUT_MS, startedAt: askStartedAt, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
         });
       } catch (e) {
         res = { ok: false, error: String(e?.message ?? e) };

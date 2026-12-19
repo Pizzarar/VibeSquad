@@ -1358,3 +1358,46 @@ test("round 4 M3: a timed-out version probe destroys its stdout/stderr pipes", a
   await assert.rejects(big, /output too large/);
   assert.equal(child.stdout.destroyed, true);
 });
+
+// idea-2923 round 5 M1: the guest deadline starts before the cold version probe. A probe slower than timeoutMs ends the run
+// as timed out, with no guest spawned, both for a direct runGuestSeat and for a Council Ask (whose own warm-up counts).
+test("round 5 M1: a tiny timeoutMs with a slow cold probe times out and never spawns the guest", posixOnly, async () => {
+  const done = JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Answer" } }) + "\n" + JSON.stringify({ type: "turn.completed", usage: {} }) + "\n";
+  behave = (c) => { c.stdout.emit("data", done); c.emit("exit", 0); };
+  const dir = tmp("vs-codex-r5-");
+  stubScript(dir, "codex", PROBED, `${sleepBin4()} 0.3\n`);
+  const opts = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliEnv: { PATH: dir } };
+  const sol = { provider: "codex", model: "gpt-6.2-sol" };
+
+  council.clearGuestCliVersionCache();
+  spawns = [];
+  const t0 = performance.now();
+  const r = await council.runGuestSeat(sol, { capOpts: opts, spawnImpl: fakeSpawn, prompt: "x", timeoutMs: 75 });
+  assert.ok(performance.now() - t0 < 250, "the run ended at its deadline, not after the probe");
+  assert.deepEqual({ ok: r.ok, dispatched: r.dispatched, timedOut: r.timedOut, error: r.error }, { ok: false, dispatched: false, timedOut: true, error: "timed out after 75ms" });
+  // The probe finishes in the background; even then nothing was spawned for the timed-out run.
+  await council.warmGuestSeat(sol, opts);
+  assert.equal(spawns.length, 0, "the guest never spawned");
+
+  // A stop during the warm-up: not dispatched, not a timeout.
+  council.clearGuestCliVersionCache();
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 30);
+  const stopped = await council.runGuestSeat(sol, { capOpts: opts, spawnImpl: fakeSpawn, prompt: "x", timeoutMs: 5000, signal: stop.signal });
+  assert.deepEqual({ ok: stopped.ok, dispatched: stopped.dispatched, timedOut: stopped.timedOut }, { ok: false, dispatched: false, timedOut: false });
+  await council.warmGuestSeat(sol, opts);
+  assert.equal(spawns.length, 0);
+
+  // Council Ask: its own warm-up (before the seat check) counts against the same deadline.
+  council.clearGuestCliVersionCache();
+  const svc = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 75, capOpts: opts, baseHome: HOME });
+  const asked = await svc.ask({ agentId: "rn-riffbot", guest: sol, packet: "p" }, { agents: AGENTS, teams: TEAMS });
+  assert.equal(asked.body.ask.status, "timeout");
+  assert.equal(spawns.length, 0, "the ask never spawned the guest");
+
+  // Warm cache and a normal deadline: the same seat dispatches (the test is not vacuous).
+  const ok = await council.runGuestSeat(sol, { capOpts: opts, spawnImpl: fakeSpawn, prompt: "x", timeoutMs: 2000 });
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(spawns.length, 1);
+  council.clearGuestCliVersionCache();
+});
