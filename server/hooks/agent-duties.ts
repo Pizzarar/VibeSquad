@@ -580,6 +580,8 @@ export const WORKER_PACK = [
   "- Run your tests, builds and audits in the FOREGROUND (a plain Bash call; raise `timeout` if needed). Never use `run_in_background` or Monitor for them, and never end your turn while one is still running: your final message is the report and goes out as DONE, so a turn ended on a running job reaches your lead with no verdict. If a run is too long, split it or run fewer files.",
 ].join("\n");
 
+const PROMISE_FENCE_RULE = "- Offer a named proposal for one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
+
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",
   "- Read `docs/brainstorm/<lane>.md` before anything else. After every decision update it as a short diff (<5k tokens; sections: Who's here / Done when / Decided / Open / In flight). Keep `## Done when`; never edit `## Who's here` (VS writes it). The brief is the handoff: don't write dated docs/BRAINSTORM_HANDOFF_*.md files.",
@@ -589,6 +591,7 @@ export const BRAINSTORM_PACK = [
   "- At >=80k tokens, update the brief now. At the hard limit VS retires you; the next click on the pin starts a fresh Brainstorm from the brief.",
   "- If the user raises something that belongs to another Team, send it directly: `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"` or `send` to that lane's Buddy, then tell the owner in one line. Only when the target lane is unclear, fall back to a fenced block: line 1 `vs:send-to <lane-id>`, then the idea text (VS shows a one-click Send button). Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes. Unrelated loose ideas: `vs inbox add \"<idea>\"` (or the UI's `Park in Inbox`) and reply \"parked N ideas → Inbox\".",
   "- \"I just thought of X\" / \"spin up a Brainstorm for X\" is a new-pin request: run `vs pin new \"<short name>\" --brief \"<X in 1-3 lines>\"` (same Squad by default). It refuses when X overlaps an existing Team and names it: offer that Team instead. For work in flight that isn't a Team yet, check `vs who brainstorm` / `vs log --since-me` first. `vs pin new` starts no agent: clicking the new pin opens it with a Spin Up button, or once the owner confirms, the hub Buddy or the Overlord starts its first Buddy with `restart_buddy` (MCP) / `vs buddy restart --lane <lane>`.",
+  PROMISE_FENCE_RULE,
   "- Offer a preloaded Conference Room with a fenced ```vs:conference block. Use separate lines for title: Architecture sync and seats: Fable 5.2 -> gemini-4-carbon -> gpt-6.3-astra (exact seat labels or models, last seat finalizes).",
   "  Optional lines: docs: docs/plan.md, notes.txt (Squad-relative Markdown or text) then pitch: | and indented opening text. The owner launches and reviews before sending.",
   "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
@@ -644,6 +647,7 @@ type LeadThresholds = { flagTokens?: number; autoHandoffTokens?: number; hardCap
 export function leadFallbackPack(thresholds?: LeadThresholds): string {
   return [
     "Role: lead.",
+    PROMISE_FENCE_RULE,
     "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
     "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
     "- Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",

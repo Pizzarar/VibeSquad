@@ -6671,6 +6671,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .dc-actions .btn { min-height: 44px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .dc-primary { font-weight: 700; }
 .dc-err { color: var(--bad, #e5534b); font-size: 12px; }
+.dc-note { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 /* On the phone the pinned card is the control; older inline copies shrink to their summary. */
 .phone-cockpit .decision-card.inline .dc-actions { display: none; }
 

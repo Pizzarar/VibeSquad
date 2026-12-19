@@ -7,13 +7,16 @@ import { openContextAnswer } from "./chatContext";
 import { messageSource } from "./contextChipLogic";
 import { openBuddy } from "./phoneCockpitLogic";
 import { createSendLock, tryAcquire } from "./sendGuard";
+import { ChatProposalApplyCard, focusApplyControl } from "./ChatProposalApplyCard";
+import { applyProposalIn, decisionApplyProposal } from "./proposalChatLogic";
+import { findPinForAgent } from "./PinIdeas";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 
 // E2: one-tap Overlord escalation. "pin" sits above the Overlord chat on the phone; "inline" replaces the raw fence in the Timeline.
 // Both share one dismissal id, so acting on either hides both (and on every device, via the dismissed-cards store).
 
-type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline"; answered?: boolean };
+type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline"; answered?: boolean; /** false when another card in the timeline already shows this proposal (no two live cards). */ applyCard?: boolean };
 
 export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAnswerId?: string }>({ hasHeader: false });
 
@@ -24,7 +27,7 @@ async function sendAndClear(agentId: string, text: string): Promise<void> {
   if (agent && ownerNeedsYouOf(agent)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
 }
 
-export function DecisionCard({ agentId, offer, variant = "pin", answered = false }: Props) {
+export function DecisionCard({ agentId, offer, variant = "pin", answered = false, applyCard = true }: Props) {
   const { hasHeader, pinnedAnswerId } = useContext(ChatDecisionContext);
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion);
   const [hidden, setHidden] = useState(() => isDecisionDismissed(offer.id));
@@ -36,11 +39,29 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
     setHidden(isDecisionDismissed(offer.id));
     setOpen(false);
     setErr("");
+    setMissing("");
   }, [offer.id, dv]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
+  const [notNow, setNotNow] = useState(false); // UX R6 m1: "Not now" hid the card; an Apply option brings it back
+  const [focusTick, setFocusTick] = useState(0);
+  const decisionRef = useRef<HTMLElement>(null);
   const agent = getPaseoState().agents.get(agentId);
   const isAnswer = offer.kind === "answer";
+  // idea-2697: an "Apply prop-xxxx" option gets the real Apply control, not just a reply. Inline only: the pin above the chat mirrors the same offer, and two live cards would race two 8s windows.
+  const applyId = isAnswer || variant !== "inline" || !applyCard ? null : decisionApplyProposal(offer);
+  const [missing, setMissing] = useState(""); // rework 4 M1: an Apply option with no card on the page says so, never a dead tap
+  const pendingFocus = useRef<(() => void) | undefined>(undefined);
+  // M2: an Apply option never replies or dismisses; it brings the real Apply control for the SAME proposal into view (focusApplyControl).
+  const revealApply = (id: string) => {
+    pendingFocus.current?.();
+    const stop = focusApplyControl(id, decisionRef.current?.closest(".drawer, .phone-cockpit") ?? document);
+    pendingFocus.current = stop ?? undefined;
+    setMissing(stop ? "" : id);
+  };
+  useEffect(() => { if (focusTick && applyId) revealApply(applyId); }, [focusTick]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => pendingFocus.current?.(), []);
+  // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
   if (variant === "inline" && isAnswer && (answered || hidden || pinnedAnswerId === offer.id)) {
     return <div className="dc-question-source">
       <p className="dc-summary">{offer.summary}</p>
@@ -49,7 +70,14 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   }
   if (hidden) return null;
   const compactPin = isAnswer && variant === "pin";
-
+  const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
+  const showApply = (id: string) => { if (id === applyId && notNow) { setNotNow(false); setFocusTick(t => t + 1); } else revealApply(id); };
+  const onOption = (text: string, send: () => void) => {
+    const id = applyProposalIn(text);
+    if (!id) { send(); return; }
+    if (variant === "pin") setOpen(false);
+    showApply(id);
+  };
   const act = async (text: string) => {
     if (!tryAcquire(lock.current)) return;
     setBusy(true);
@@ -80,7 +108,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const replyMyself = () => document.querySelector<HTMLTextAreaElement>(".composer-row textarea")?.focus();
 
   return (
-    <section className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
+    <section ref={decisionRef} className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
       {agent && !hasHeader && <AgentContextChip agent={agent} />}
       <p className="dc-summary" data-testid="decision-summary" title={compactPin ? offer.summary : undefined}>{offer.summary}</p>
       {!compactPin && offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
@@ -91,7 +119,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
             <button type="button" className="btn ghost small" onClick={() => { dismissDecision(offer.id); setHidden(true); }}>Dismiss</button>
           </>
         ) : <>
-          <button type="button" className="btn dc-primary" data-testid="decision-do" disabled={busy} onClick={() => void act(approvalText(offer))}>
+          <button type="button" className="btn dc-primary" data-testid="decision-do" disabled={busy} onClick={() => onOption(offer.action, () => void act(approvalText(offer)))}>
             ✓ Do obvious fix: {offer.action}
           </button>
           {offer.riffLane && (
@@ -105,7 +133,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
           {open && (
             <div className="dc-alts" data-testid="decision-alts">
               {offer.alternatives.map((a) => (
-                <button key={a} type="button" className="btn dc-alt" disabled={busy} onClick={() => void act(alternativeText(a))}>
+                <button key={a} type="button" className="btn dc-alt" disabled={busy} onClick={() => onOption(a, () => void act(alternativeText(a)))}>
                   {a}
                 </button>
               ))}
@@ -119,6 +147,8 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
           )}
         </>}
       </div>
+      {applyId && applyTeam && !notNow && <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>}
+      {missing && <div className="dc-note" role="status" data-testid="decision-apply-missing">No Apply card for {missing} on screen. Open it from its Apply chip or from Proposals.</div>}
       {err && <div className="dc-err" role="alert">{err}</div>}
     </section>
   );
