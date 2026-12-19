@@ -7,7 +7,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { openUrlPosix } from "./open-url.mjs";
 import { startLoopLagMonitor } from "../runner/loop-lag.mjs";
-import { sharedSchedules } from "./schedules.mjs";
+import { sharedSchedules, vsHome } from "./schedules.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import {
@@ -628,6 +628,12 @@ if (isMain) {
           },
         });
       })).catch((err) => console.warn("token-flag sweep not started:", err?.message ?? err));
+    }
+    // @Dra seat fix M2: archive (= scrub) mock seats a crash or restart stranded mid-riff, so their owner-only transcript
+    // does not sit raw in the runner log until the next riff. Retried while the runner comes up.
+    if (process.env.VS_SEAT_RECOVERY !== "0" && !underTestRunner()) {
+      import("./mock-seat.mjs").then(({ scheduleSeatRecovery }) => scheduleSeatRecovery({ backend: sharedRunnerBackend(), home: vsHome() }))
+        .catch((err) => console.warn("mock seat recovery not started:", err?.message ?? err));
     }
     if (process.env.VS_DISK_ALARM !== "0") { try { const da = startDiskAlarm({ rootDir }); server.once("close", () => da.stop()); } catch (err) { console.warn("disk alarm not started:", err?.message ?? err); } }
     if (process.env.VS_IDLE_KICK !== "0") { try { const ik = startIdleLaneKick({ runner: sharedRunnerBackend(), rootDir }); server.once("close", () => ik.stop()); } catch (err) { console.warn("idle lane kick not started:", err?.message ?? err); } }

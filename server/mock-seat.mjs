@@ -80,15 +80,16 @@ async function scrubSeat(b, home, id) {
   return true;
 }
 
-/** Retry every seat pending scrub, then archive unarchived seats nobody holds. Never throws; returns the ids it scrubbed. */
-export async function recoverStrandedSeats({ backend, home } = {}) {
+/** One recovery pass: { done (ids scrubbed), listed (the roster sweep ran), pending (ledger ids this process does not hold) }. */
+async function recoveryPass({ backend, home } = {}) {
   const done = [];
+  let listed = false;
   try {
     const b = backend ?? (await import("./backend/index.mjs")).sharedRunnerBackend();
     for (const id of readSeatLedger(home)) if (!inFlight.has(id) && (await scrubSeat(b, home, id))) done.push(id);
     if (creating === 0 && typeof b.listAgents === "function") {
       let agents = [];
-      try { agents = (await b.listAgents()) ?? []; } catch { /* runner down: the ledger pass above is all we can do */ }
+      try { agents = (await b.listAgents()) ?? []; listed = true; } catch { /* runner down: the ledger pass above is all we can do */ }
       for (const a of agents) {
         if (!a?.id || a.archivedAt || inFlight.has(a.id) || !isSeatTranscript(a) || done.includes(a.id)) continue;
         try { ledgerAdd(home, a.id); } catch { /* still archive it now */ }
@@ -96,7 +97,39 @@ export async function recoverStrandedSeats({ backend, home } = {}) {
       }
     }
   } catch (e) { console.warn(`[vibesquad] mock seat recovery: ${e?.message ?? e}`); }
-  return done;
+  const pending = [...readSeatLedger(home)].filter((id) => !inFlight.has(id)).length;
+  return { done, listed, pending };
+}
+
+/** Retry every seat pending scrub, then archive unarchived seats nobody holds. Never throws; returns the ids it scrubbed. */
+export async function recoverStrandedSeats(opts = {}) {
+  return (await recoveryPass(opts)).done;
+}
+
+/**
+ * @Dra seat fix M2: the server-start recovery (serve.mjs). A seat stranded by a crash or a restart mid-riff would otherwise
+ * keep its raw transcript until the next dispatch, which may never come. Runs after `firstDelayMs` and retries every
+ * `retryDelayMs` (up to `maxTries` attempts in all) until a pass has read the roster and left nothing pending scrub. Never
+ * throws; resolves { ok, tries, scrubbed }.
+ */
+export function scheduleSeatRecovery({
+  backend, home, firstDelayMs = 20_000, retryDelayMs = 60_000, maxTries = 5,
+  setTimer = (fn, ms) => setTimeout(fn, ms).unref?.(), warn = (text) => console.warn(text),
+} = {}) {
+  return new Promise((resolve) => {
+    let tries = 0;
+    const scrubbed = [];
+    const attempt = async () => {
+      tries += 1;
+      const r = await recoveryPass({ backend, home });
+      scrubbed.push(...r.done);
+      if (r.listed && r.pending === 0) return resolve({ ok: true, tries, scrubbed });
+      if (tries < maxTries) return void setTimer(attempt, retryDelayMs);
+      warn(`[vibesquad] mock seat recovery gave up after ${tries} tries: ${r.listed ? `${r.pending} seat(s) still pending scrub` : "runner roster unreadable"}`);
+      resolve({ ok: false, tries, scrubbed });
+    };
+    setTimer(attempt, firstDelayMs);
+  });
 }
 
 /** Default dispatcher over a runner backend. `backend` is lazy so importing this module stays light. */

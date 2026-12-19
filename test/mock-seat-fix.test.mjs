@@ -193,6 +193,41 @@ test("M2: recovery archives an unarchived seat nobody holds; non-seats, archived
   // a runner that is down never throws out of recovery
   assert.deepEqual(await recoverStrandedSeats({ backend: { archiveAgent: async () => { throw new Error("down"); }, listAgents: async () => { throw new Error("down"); } }, home }), []);
 });
+test("M2 boot: serve.mjs schedules seat recovery at start; it retries while the runner is down or a seat stays unscrubbed", async () => {
+  const { scheduleSeatRecovery } = await import("../server/mock-seat.mjs");
+  const src = (await import("node:fs")).readFileSync(new URL("../server/serve.mjs", import.meta.url), "utf8");
+  assert.match(src, /scheduleSeatRecovery\(/, "serve.mjs never runs the stranded-seat recovery at boot");
+  const home = tmp();
+  const timers = [];
+  const setTimer = (fn, ms) => timers.push({ fn, ms });
+  const tick = async () => { const t = timers.shift(); assert.ok(t, "a retry was scheduled"); await t.fn(); };
+  let up = false;
+  let archiveOk = false;
+  const archived = [];
+  const b = {
+    listAgents: async () => { if (!up) throw new Error("runner down"); return [{ id: "rn-boot", labels: { ...SEAT_LABELS } }]; },
+    archiveAgent: async (id) => { if (!archiveOk) throw new Error("archive failed"); archived.push(id); },
+  };
+  const warns = [];
+  const p = scheduleSeatRecovery({ backend: b, home, setTimer, firstDelayMs: 7, retryDelayMs: 9, maxTries: 4, warn: (t) => warns.push(t) });
+  assert.equal(timers[0].ms, 7);
+  await tick(); // runner down: nothing listed, so not done
+  assert.equal(timers[0]?.ms, 9, "retried after a down runner");
+  up = true;
+  await tick(); // listed, archive fails: the seat stays in the ledger
+  assert.deepEqual([...readSeatLedger(home)], ["rn-boot"]);
+  archiveOk = true;
+  await tick();
+  const r = await p;
+  assert.equal(r.ok, true); assert.equal(r.tries, 3); assert.deepEqual(archived, ["rn-boot"]);
+  assert.deepEqual([...readSeatLedger(home)], []);
+  assert.equal(timers.length, 0, "no retry after success");
+  // null/boundary: a runner that stays down gives up after maxTries with one warning, never throws
+  const t2 = [];
+  const p2 = scheduleSeatRecovery({ backend: { listAgents: async () => { throw new Error("down"); }, archiveAgent: async () => {} }, home: tmp(), setTimer: (fn) => t2.push(fn), maxTries: 2, warn: (t) => warns.push(t) });
+  await t2.shift()(); await t2.shift()();
+  assert.equal((await p2).ok, false); assert.equal(t2.length, 0); assert.equal(warns.length, 1);
+});
 
 // ---- M3: abort at the commit boundary
 
