@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS } from "../server/provider-registry.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   addInboxCards,
@@ -575,7 +575,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS,
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
     renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
-    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE,
+    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
@@ -1060,5 +1060,23 @@ test("src/profiles.ts art prompt bodies match server/profiles.mjs", async () => 
     assert.ok(match, "Could not find " + key + " in src/profiles.ts");
     const tsLines = new Function("return " + match[1] + ";")();
     assert.equal(tsLines.join("\n"), server[key], key);
+  }
+});
+
+test("G1: security review line covers every tierA-security risk category (credentials, provider routing, external release)", () => {
+  for (const word of ["auth", "credentials", "secrets", "crypto", "relay", "remote-proxy", "file paths", "provider routing", "release", "signing", "publish"]) {
+    assert.ok(SECURITY_REVIEW_LINE.includes(word), word);
+  }
+});
+test("G1: writer block is in every Implement body verbatim; security line only in Review bodies", () => {
+  const byName = (n) => DEFAULT_PACK_PROFILES.find((p) => p.name === n).notes;
+  assert.equal(WRITER_BLOCK.split("\n").length, 6);
+  for (const n of ["Implement - Sonnet", "Implement - Opus"]) {
+    assert.ok(byName(n).includes(WRITER_BLOCK), n);
+    assert.ok(!byName(n).includes(SECURITY_REVIEW_LINE), n);
+  }
+  for (const n of ["Review - Sonnet", "Review - Gemini"]) {
+    assert.ok(byName(n).includes(SECURITY_REVIEW_LINE), n);
+    assert.ok(!byName(n).includes(WRITER_BLOCK), n);
   }
 });
