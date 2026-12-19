@@ -283,6 +283,38 @@ test("the watch accepts Studio inventories beyond 8192 entries", async () => {
   assert.ok(index.files.includes("studio/assets/8191.txt"));
 });
 
+test("a 15.5k-directory Studio refreshes same-size edits and new files within 3 seconds", async () => {
+  const { call, studio } = fixture("wide");
+  const assets = path.join(studio, "assets");
+  fs.mkdirSync(assets);
+  for (let i = 0; i < 15500; i++) fs.mkdirSync(path.join(assets, "d" + i));
+  let { seq, truncated } = await call("index");
+  assert.equal(truncated, false);
+  const quest = path.join(studio, "narrative/quests/collect_shells.yaml");
+  const source = fs.readFileSync(quest, "utf8");
+  for (const [edit, title] of [[source.replace("Sea Glass", "SEA GLASS"), "Collect SEA GLASS"], [source, "Collect Sea Glass"]]) {
+    const waiting = call("index?since=" + seq);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const start = performance.now();
+    fs.writeFileSync(quest, edit);
+    const update = await waiting;
+    assert.ok(performance.now() - start < 3000, "edit-to-refresh " + (performance.now() - start));
+    assert.equal(update.changed, true);
+    assert.notEqual(update.seq, seq);
+    assert.equal(update.truncated, false);
+    assert.equal(update.index.symbols["quest.collect_shells"].data.title, title);
+    seq = update.seq;
+  }
+  const waiting = call("index?since=" + seq);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const start = performance.now();
+  fs.writeFileSync(path.join(assets, "d7", "added.txt"), "x");
+  const update = await waiting;
+  assert.ok(performance.now() - start < 3000, "creation-to-refresh " + (performance.now() - start));
+  assert.ok(update.index.files.includes("studio/assets/d7/added.txt"));
+  assert.notEqual(update.seq, seq);
+});
+
 test("watch refuses excessive nesting before invoking the loader", async () => {
   const { call, studio } = fixture("depth");
   fs.mkdirSync(path.join(studio, "nested/".repeat(35)), { recursive: true });

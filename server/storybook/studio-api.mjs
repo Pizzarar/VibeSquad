@@ -17,26 +17,60 @@ const fail = (status, message) => { throw Object.assign(new Error(message), { st
 // Git's numstat misses same-length edits to dirty files. Sample metadata only,
 // including untracked files, replacements and creation of the studio directory.
 // Bound the watch independently of the loader and never descend through links.
+// Metadata calls run with bounded concurrency; each directory digest combines its
+// children in name order, so the result never depends on completion order.
+const SIGNATURE_IO = 32;
+// Scans and the loader share the filesystem threadpool; a scan during a build
+// slows the build several times over. Hold the last value while a build for the
+// root runs: a mid-build edit differs from it, so the next scan still reports it.
+const building = new Map();
+const lastSignature = new Map();
+const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 async function signature(root) {
-  const hash = createHash("sha256");
+  if (building.get(root) && lastSignature.has(root)) return lastSignature.get(root);
+  const value = await scan(root);
+  lastSignature.set(root, value);
+  if (lastSignature.size > 64) lastSignature.delete(lastSignature.keys().next().value);
+  return value;
+}
+
+async function scan(root) {
   let remaining = MAX_WATCH_ENTRIES;
+  let active = 0;
+  const queue = [];
+  const slot = async (task) => {
+    while (active >= SIGNATURE_IO) await new Promise((resolve) => queue.push(resolve));
+    active++;
+    try { return await task(); } finally { active--; queue.shift()?.(); }
+  };
+  const take = () => { if (--remaining < 0) fail(413, "studio watch limit exceeded"); };
   async function visit(file, depth) {
-    if (--remaining < 0 || depth > 32) fail(413, "studio watch limit exceeded");
+    if (depth > 32) fail(413, "studio watch limit exceeded");
     try {
-      const stat = await fs.promises.lstat(file, { bigint: true });
-      hash.update(JSON.stringify([file, String(stat.ino), String(stat.ctimeNs), String(stat.mtimeNs), String(stat.size)]));
-      if (!stat.isDirectory()) return;
-      const dir = await fs.promises.opendir(file);
-      for await (const entry of dir) await visit(path.join(file, entry.name), depth + 1);
+      const stat = await slot(() => fs.promises.lstat(file, { bigint: true }));
+      const self = [file, String(stat.ino), String(stat.ctimeNs), String(stat.mtimeNs), String(stat.size)];
+      if (!stat.isDirectory()) return digest(self);
+      // One readdir is far cheaper than opendir+iterate+close per directory. At most
+      // SIGNATURE_IO listings are buffered at once, and the entry budget is charged
+      // before any child is visited.
+      const names = await slot(() => fs.promises.readdir(file));
+      for (let i = 0; i < names.length; i++) take();
+      names.sort();
+      const children = [];
+      // Chunks keep pending promises bounded for very wide directories.
+      for (let i = 0; i < names.length; i += 256) {
+        children.push(...await Promise.all(names.slice(i, i + 256).map((name) => visit(path.join(file, name), depth + 1))));
+      }
+      return digest([self, children]);
     } catch (error) {
       // Let the loader report unreadable subtrees and keep watching siblings.
       if (!["EACCES", "EPERM"].includes(error.code)) throw error;
-      hash.update(JSON.stringify([file, error.code]));
+      return digest([file, error.code]);
     }
   }
   try {
-    await visit(root, 0);
-    return hash.digest("hex");
+    take();
+    return await visit(root, 0);
   } catch (error) {
     if (error.code === "ENOENT") return "missing";
     throw error;
@@ -57,10 +91,16 @@ async function snapshot(repo, key, seq) {
     if (!oldest) fail(503, "studio busy");
     snapshots.delete(oldest[0]);
   }
+  const root = path.join(repo, "studio");
+  building.set(root, (building.get(root) ?? 0) + 1);
   const promise = (async () => {
-    const index = await studioAdapter.load({ repo, squad: key });
-    const findings = await runChecks(index, studioAdapter);
-    return { index, findings };
+    try {
+      const index = await studioAdapter.load({ repo, squad: key });
+      const findings = await runChecks(index, studioAdapter);
+      return { index, findings };
+    } finally {
+      if (building.get(root) > 1) building.set(root, building.get(root) - 1); else building.delete(root);
+    }
   })();
   snapshots.delete(id);
   const entry = { seq, promise, building: true };
