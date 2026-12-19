@@ -64,7 +64,7 @@ function fixture(project) {
 test("Studio routes require owner proof, including on loopback", async () => {
   const { call, studio } = fixture("guard");
   const { findings } = await call("findings");
-  for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "status", "dismiss"]) {
+  for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path?to=quest.light_beacon%23lit", "status", "dismiss"]) {
     const body = route === "dismiss" ? { id: findings[0].id, reason: "test" } : undefined;
     for (const headers of [{}, tester, agent]) await call(route, 403, headers, body);
     await call(route, 200, owner, body);
@@ -326,7 +326,16 @@ test("node, findings, path and index share a cursor and cache", async () => {
   const step = await call("node?id=quest.collect_shells%23search");
   assert.equal(step.node.data.text, "Search the beach.");
   assert.equal(step.node.location.pointer, "/steps/0");
-  assert.deepEqual(await call("path"), { project: "cards", supported: false, steps: [] });
+  const walk = await call("path?to=quest.light_beacon%23lit&flags=has_oil%3Dtrue");
+  assert.equal(walk.project, "cards");
+  assert.equal(walk.seq, graph.seq);
+  assert.equal(walk.found, true);
+  assert.deepEqual(walk.start, { id: "dlg.arrival#start", node: "dlg.arrival#start", source: "gameStart" });
+  assert.deepEqual(walk.steps.map(s => s.kind), ["choice", "outcome"]);
+  assert.deepEqual(walk.needs, { "beacon.has_oil": true });
+  const locked = await call("path?to=quest.light_beacon%23lit");
+  assert.equal(locked.found, false);
+  assert.deepEqual(locked.blockers, [{ kind: "flag", flag: "beacon.has_oil", ref: "has_oil", need: true, have: false }]);
   const cache = path.join(process.env.VIBESQUAD_HOME, "cache/cards/story-index.json");
   for (const finding of lint.findings) {
     assert.equal(finding.domain, "narrative");
@@ -360,6 +369,7 @@ test("a truncated story reports partial results, blocks graph actions and recove
   const diagnostic = lint.findings.find(f => f.rule === "NAR010" && f.message.includes(notice));
   assert.ok(diagnostic);
   assert.equal((await call("node?id=dlg.arrival%23aside", 409)).error, notice);
+  assert.equal((await call("path?to=quest.light_beacon%23lit", 409)).error, notice);
   assert.equal((await call("dismiss", 409, owner, { id: diagnostic.id, reason: "test" })).error, notice);
   assert.ok(!fs.existsSync(path.join(studio, "findings/dismissed", diagnostic.id + ".yaml")));
 
@@ -369,6 +379,35 @@ test("a truncated story reports partial results, blocks graph actions and recove
   assert.equal(update.truncated, false);
   assert.ok(update.index.symbols["dlg.arrival#aside"]);
   await call("node?id=dlg.arrival%23aside");
+});
+
+test("path validates its query and maps model errors to 400 with the CLI code", async () => {
+  const { call } = fixture("walks");
+  const bad = [
+    ["path", "invalid path target"],
+    ["path?to=", "invalid path target"],
+    ["path?to=Quest.Bad", "invalid path target"],
+    ["path?to=" + "a.".padEnd(513, "b"), "invalid path target"],
+    ["path?to=quest.light_beacon&to=quest.repair_lens", "specify to at most once"],
+    ["path?to=quest.light_beacon&from=nope", "invalid path start"],
+    ["path?to=quest.light_beacon&flags=" + "x".repeat(2049), "flag preset too long (max 2048 characters)"],
+  ];
+  for (const [route, error] of bad) assert.deepEqual(await call(route, 400), { error });
+  const model = [
+    ["path?to=dlg.log%23missing", "missing-target", /Unknown path target dlg\.log#missing\. It is referenced by dlg\.workshop#start/],
+    ["path?to=quest.light_beacon&flags=has_oil%3Dyes", "bad-flag-value", /Flag beacon\.has_oil is bool/],
+    ["path?to=quest.light_beacon&flags=nope%3Dtrue", "unknown-flag", /Unknown flag nope\./],
+    ["path?to=quest.light_beacon&from=npc.ada", "bad-start", /Cannot start at npc\.ada/],
+    ["path?to=beacon.has_oil", "bad-target", /Cannot walk to beacon\.has_oil/],
+  ];
+  for (const [route, code, message] of model) {
+    const body = await call(route, 400);
+    assert.equal(body.code, code, route);
+    assert.match(body.error, message);
+  }
+  // A preset exactly at the cap still parses (and fails on its content, not its length).
+  const atCap = await call("path?to=quest.light_beacon&flags=" + "x".repeat(2048), 400);
+  assert.equal(atCap.code, "bad-flag-preset");
 });
 
 test("a dismissal limit reports a diagnostic without blocking the story graph", async () => {

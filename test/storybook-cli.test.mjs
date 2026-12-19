@@ -38,9 +38,13 @@ test("vs story dispatches from the public CLI and lists the commands", async t =
   const help = call("story", "--help", "--json");
   assert.equal(help.status, 0, help.stderr);
   assert.equal(JSON.parse(help.stdout).usage.length, 9);
-  const stub = call("story", "path", "--to", "quest.beacon", "--flags", "mill.ready=true", "--json");
-  assert.equal(stub.status, 0, stub.stderr);
-  assert.deepEqual(JSON.parse(stub.stdout), { project: path.basename(repo).toLowerCase(), supported: false, steps: [] });
+  // `path` runs the shared path model (test/storybook-path.test.mjs): an empty checkout has no such target.
+  const missing = call("story", "path", "--to", "quest.beacon", "--json");
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.deepEqual(JSON.parse(missing.stdout), { error: "Unknown path target quest.beacon.", code: "missing-target" });
+  const preset = call("story", "path", "--to", "quest.beacon", "--flags", "mill.ready=true", "--json");
+  assert.equal(preset.status, 1, preset.stderr);
+  assert.equal(JSON.parse(preset.stdout).code, "unknown-flag");
 });
 
 test("init, all scaffolds, flag namespace edits, and a repeatable Godot build", async t => {

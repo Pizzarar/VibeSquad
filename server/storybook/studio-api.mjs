@@ -6,6 +6,7 @@ import { gitWatch } from "../git-watch.mjs";
 import { MAX_ENTRIES, studioAdapter } from "./adapters/studio.mjs";
 import { initStudio } from "../../cli/story.mjs";
 import { runChecks } from "./checks/index.mjs";
+import { findPath, PathError } from "./path.mjs";
 
 export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss|send-to-lane|status|init)\/?$/;
 const snapshots = new Map();
@@ -204,6 +205,23 @@ async function snapshot(repo, key, seq) {
 const FINDING_ID = /^[0-9a-f]{40}$/;
 const NODE_ID = /^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*(?:#[a-z][a-z0-9_-]*)?$/;
 
+const MAX_FLAG_PRESET = 2048;
+// GET /path?to=<id>[&from=<id>][&flags=k=v,...]: one value each, IDs in the node grammar, a bounded preset.
+function pathQuery(query) {
+  const single = (name) => {
+    const values = query.getAll(name);
+    if (values.length > 1) fail(400, `specify ${name} at most once`);
+    return values[0];
+  };
+  const to = single("to");
+  const from = single("from");
+  const flags = single("flags");
+  if (typeof to !== "string" || to.length > 512 || !NODE_ID.test(to)) fail(400, "invalid path target");
+  if (from !== undefined && (from.length > 512 || !NODE_ID.test(from))) fail(400, "invalid path start");
+  if (flags !== undefined && flags.length > MAX_FLAG_PRESET) fail(400, `flag preset too long (max ${MAX_FLAG_PRESET} characters)`);
+  return { to, from, flags };
+}
+
 function handoff(body) {
   const { laneId, nodeId, findingId } = body ?? {};
   if (typeof laneId !== "string" || !laneId.trim() || laneId.length > 256) fail(400, "laneId required");
@@ -314,6 +332,7 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
   if (action === "findings" && id !== null && (query.getAll("id").length !== 1 || !FINDING_ID.test(id))) {
     fail(400, "invalid finding id");
   }
+  const walk = action === "path" ? pathQuery(query) : null;
   const input = action === "dismiss" ? dismissal(await read()) : null;
   const send = action === "send-to-lane" ? handoff(await read()) : null;
   const project = await resolve();
@@ -350,8 +369,6 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
       throw initError(error, directoryStatus);
     }
   }
-  if (action === "path") return { project: key, supported: false, steps: [] };
-
   // No debounce: the scoped poll bumps at most once per completed scan, so there is no event burst to coalesce.
   const { seq, changed } = await gitWatch(root, since, { signature, signal, debounceMs: 0 });
   if (signal.aborted) return;
@@ -369,6 +386,15 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
   // A partial load retains diagnostics and records but has no reference graph.
   // Neither lookups nor dismissals can rely on the resulting finding set.
   if (truncated) fail(409, index.errors[0].message);
+  if (walk) {
+    // The same model backs `vs story path` and the Studio simulator's Jump to.
+    try {
+      return { project: key, seq, ...findPath(index, walk) };
+    } catch (error) {
+      if (error instanceof PathError) throw Object.assign(exposed(400, error.message), { pathCode: error.code });
+      throw error;
+    }
+  }
   if (send) {
     const finding = send.findingId ? findings.find(f => f.id === send.findingId) : null;
     if (send.findingId && !finding) fail(404, "unknown finding");
