@@ -6,7 +6,7 @@ import path from 'node:path';
 import { homedir } from 'node:os';
 import { PROVIDERS } from '../server/provider-registry.mjs';
 import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
-import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, withoutEnvGitConfig, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -628,7 +628,8 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const why = check(at, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
       if (why) return why;
     } else if (cmd === 'git' && (check === checkSource || check.gitWrite)) {
-      const gitEnv = { ...env };
+      // idea-2913: a read-only worker's ambient GIT_CONFIG_* is unset by the shim's plan; only its own prefixes are judged.
+      const gitEnv = check.gitWrite ? withoutEnvGitConfig(env) : { ...env };
       for (const key of ['GIT_WORK_TREE', 'GIT_DIR']) {
         if (typeof segEnv[key] === 'string') gitEnv[key] = segEnv[key];
         else delete gitEnv[key];
