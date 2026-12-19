@@ -1,9 +1,18 @@
-.shell-v2-try {
-  min-width: 0;
-  margin: 4px max(8px, env(safe-area-inset-right)) 6px max(8px, env(safe-area-inset-left));
+html[data-vibe="boring"] .shell-v2-try-dialog {
+  box-sizing: border-box;
+  width: min(1000px, calc(100% - max(12px, env(safe-area-inset-left)) - max(12px, env(safe-area-inset-right))));
+  max-height: calc(100dvh - max(12px, env(safe-area-inset-top)) - max(12px, env(safe-area-inset-bottom)));
+  padding: 0;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface-1);
+  color: var(--text-1);
+}
+
+.shell-v2-try-dialog::backdrop { background: rgb(0 0 0 / 52%); }
+
+.shell-v2-try {
+  min-width: 0;
   font-size: var(--t-small);
 }
 
@@ -46,7 +55,7 @@
 .shell-v2-try-viewport {
   position: relative;
   width: 100%;
-  height: clamp(100px, 30dvh, 340px);
+  height: clamp(120px, 52dvh, 560px);
   overflow: hidden;
   border-radius: 4px;
   background: var(--surface-2);

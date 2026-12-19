@@ -6,6 +6,23 @@ import "./shellV2TryMonitor.css";
 const PRESETS = ["Looks wrong", "Doesn't click", "Too slow"];
 
 export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
+  function close() { dialog.current?.close(); }
+  return (
+    <>
+      <button type="button" aria-haspopup="dialog" onClick={() => {
+        setOpen(true);
+        dialog.current?.showModal();
+      }}>Try</button>
+      <dialog ref={dialog} className="shell-v2-try-dialog" aria-label="Try monitor" onClose={() => setOpen(false)}>
+        {open && <TryPanel {...{ projectId, close }} />}
+      </dialog>
+    </>
+  );
+}
+
+function TryPanel({ projectId, close }: { projectId: string | null; close: () => void }) {
   const [build, setBuild] = useState<TryBuild | null>(null);
   const [loading, setLoading] = useState(Boolean(projectId));
   const [error, setError] = useState(false);
@@ -35,7 +52,7 @@ export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
   return (
     <section className="shell-v2-try" aria-label="Try monitor" data-testid="shell-v2-try-monitor">
       {projectId && build ? (
-        <TryPreview key={JSON.stringify([build.versionId, build.href])} {...{ projectId, build, refresh, revision, loading, error }} />
+        <TryPreview key={JSON.stringify([build.versionId, build.href])} {...{ projectId, build, refresh, revision, loading, error, close }} />
       ) : (
         <header className="shell-v2-try-header">
           <h2>Try</h2>
@@ -44,14 +61,15 @@ export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
               : error ? "Could not check for a playable build." : "No registered web preview for this project."}
           </span>
           {projectId && !loading && <button type="button" onClick={refresh}>{error ? "Retry" : "Refresh"}</button>}
+          <button type="button" onClick={close}>Close Try</button>
         </header>
       )}
     </section>
   );
 }
 
-function TryPreview({ projectId, build, refresh, revision, loading, error }: {
-  projectId: string; build: TryBuild; refresh: () => void; revision: number; loading: boolean; error: boolean;
+function TryPreview({ projectId, build, refresh, revision, loading, error, close }: {
+  projectId: string; build: TryBuild; refresh: () => void; revision: number; loading: boolean; error: boolean; close: () => void;
 }) {
   const [phone, setPhone] = useState(false);
   const [tagging, setTagging] = useState(false);
@@ -110,6 +128,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error }: {
           <button type="button" aria-pressed={!phone} disabled={sending} onClick={() => { if (phone) setTag(null); setPhone(false); }}>Desktop</button>
           <button type="button" aria-pressed={phone} disabled={sending} onClick={() => { if (!phone) setTag(null); setPhone(true); }}>Phone</button>
         </div>
+        <button type="button" onClick={close}>Close Try</button>
       </header>
       {error && <p className="shell-v2-try-feedback" role="alert">Could not refresh playable results. Showing the last build.</p>}
       <div className="shell-v2-try-stage">
