@@ -26,7 +26,8 @@ import { AgentTitleEdit } from "./QuickWinsUi";
 import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
 import { Avatar, TokenMeter, providerSpec } from "./pixel";
 import { AgentActions, StatusDot, ago, shortPath, useTick } from "./ui";
-import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, needsYouBadge, useUserName } from "./userName";
+import { needsYouBadge, useUserName } from "./userName";
+import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { AGENT_TYPE_LABEL, isHubLaneId, kindOf, leadLadderFor, leadVariant } from "./teams";
 import type { AgentType, Member } from "./teams";
 import { agentDisplayName } from "./identity";
@@ -49,14 +50,15 @@ const REQUEST_REPORT_PROMPT =
 export function NeedsYouControls({ agent }: { agent: PaseoAgent }) {
   const [reason, setReason, clearReason] = useDraft(`${agent.id}:reason`);
   const [busy, setBusy] = useState(false);
-  const labels = (agent.labels ?? {}) as Record<string, string>;
   const userName = useUserName();
-  const needsValue = labels["needs-you"] || labels[LEGACY_NEEDS_LABEL];
+  // idea-2821: the shared owner needs-you reader. An older build's lead token flag left on the agent is no owner request:
+  // no badge, no Clear/Snooze (those would also be unpinned label writes over a flag only the runner compare may clear).
+  const ny = ownerNeedsYouOf(agent);
   const unread = isMarkedUnread(agent.id);
-  const hasNeedsLabel = !!needsValue && needsValue !== "cleared";
+  const hasNeedsLabel = !!ny;
   const flagged = hasNeedsLabel || unread;
-  const until = Date.parse(labels["needs-you-until"] || labels[LEGACY_NEEDS_UNTIL] || "");
-  const snoozed = hasNeedsLabel && !Number.isNaN(until) && until > Date.now();
+  const until = ny?.untilMs ?? NaN;
+  const snoozed = !!ny?.snoozed;
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -73,7 +75,7 @@ export function NeedsYouControls({ agent }: { agent: PaseoAgent }) {
       <div className="you-bar">
         <span className="you-tag">{snoozed ? "SNOOZED" : unread && !hasNeedsLabel ? "UNREAD" : needsYouBadge(userName)}</span>
         <span className="you-reason">
-          {labels["needs-you-reason"] || labels[LEGACY_NEEDS_REASON] || (hasNeedsLabel ? needsValue : "marked unread")}
+          {ny ? ny.reason : "marked unread"}
           {snoozed && (
             <span className="muted">
               {" "}
@@ -706,9 +708,7 @@ export function DrawerHeader({
   }, [agent.id]);
 
   const agentLabels = (agent.labels ?? {}) as Record<string, string>;
-  const needsYouFlagged =
-    (!!agentLabels["needs-you"] && agentLabels["needs-you"] !== "cleared") ||
-    (!!agentLabels[LEGACY_NEEDS_LABEL] && agentLabels[LEGACY_NEEDS_LABEL] !== "cleared");
+  const needsYouFlagged = !!ownerNeedsYouOf(agentLabels);
   const isUnreadOrAttention =
     isMarkedUnread(agent.id) ||
     needsYouFlagged ||

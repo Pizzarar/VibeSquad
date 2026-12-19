@@ -35,10 +35,11 @@ import { linesFromEnd } from "./log-tail.mjs";
 import { isLiveAgent, isRetiredAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
 import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
 import { validateOwnerAction } from "./owner-actions.mjs";
-import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
+import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
-import { isTokenFlagItem, isTokenFlagText } from "./token-flag.mjs";
+import { isTokenFlagItem } from "./token-flag.mjs";
+import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
@@ -112,15 +113,13 @@ export function labelItemId(agentId, at, reason) {
   return `nl-${sha(["label", agentId, at, reason])}`;
 }
 
+// idea-2821: the shared owner needs-you reader (token-flag-text.mjs ownerNeedsYouOf): no label, cleared, snoozed or a lead
+// token flag -> null. The token watcher skips closed agents, so a closed resumable lead can still carry an older build's flag:
+// it is dropped here, leaving the agent's labels as they are.
 function labelNeedsYou(agent, now) {
-  const l = agent?.labels ?? {};
-  const value = String(l["needs-you"] || l[LEGACY_NEEDS_LABEL] || "").trim();
-  if (!value || value === "cleared") return null;
-  const until = tsOf(l["needs-you-until"] || l[LEGACY_NEEDS_UNTIL]);
-  if (Number.isFinite(until) && until > now) return null; // snoozed
-  const reason = norm(l["needs-you-reason"] || l[LEGACY_NEEDS_REASON] || value);
-  const at = String(l["needs-you-at"] ?? "").trim();
-  return { reason, at };
+  const ny = ownerNeedsYouOf(agent?.labels, now);
+  if (!ny || ny.snoozed) return null;
+  return { reason: norm(ny.reason), at: ny.at };
 }
 
 /** G2: an item some `closes` entry at or after its ask closes, written by an agent mayCloseItem allows. */
@@ -243,11 +242,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
   // Agent labels: live agents only (the same set the Needs you badge counts), resolved to a registry Squad / lane.
   for (const a of agents ?? []) {
     if (!a?.id || !isLiveAgent(a)) continue;
-    const ny = labelNeedsYou(a, now);
+    const ny = labelNeedsYou(a, now); // never a token flag (idea-2821)
     if (!ny) continue;
-    // idea-2821: a token-flag label is a lead nudge, never an owner card. The token watcher skips closed agents, so a closed
-    // resumable lead can still carry an older build's flag: drop it here, leaving the agent's labels as they are.
-    if (isTokenFlagText(ny.reason)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.isOrphan || !who.teamId) continue;
     const info = squadInfo.get(String(who.teamId).toLowerCase());
