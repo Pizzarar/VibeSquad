@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { listPreviews, previewStatus, startPreview, stopPreview } from "../server/branch-preview.mjs";
+import { listPreviews, previewSlug, previewStatus, startPreview, stopPreview } from "../server/branch-preview.mjs";
 import { HitError, addHit, checkRepro, listHits, verifyHit, verifyOpenHits } from "../server/preview-hits.mjs";
 import { SCRATCH_KEEP_MARKER } from "../server/managed-scratch.mjs";
 
@@ -88,10 +88,150 @@ test("timeout keeps the hit open", async (t) => {
 
 test("unsafe repro is refused", async (t) => {
   const f = fixture(t);
-  for (const bad of ["node check.mjs", ["sh", "-c", "x"], ["node", "../x.mjs"], ["node", "/etc/passwd"], ["node", "~/x"], ["node", "-e", "1"], ["git", "push"], [], ["node", ""], ["node", "a\0b"], ["node", "--require=/tmp/x"]]) {
+  for (const bad of ["node check.mjs", ["sh", "-c", "x"], ["node", "../x.mjs"], ["node", "/etc/passwd"], ["node", "~/x"], ["node", "-e", "1"], ["git", "push"], [], ["node", ""], ["node", "a\0b"], ["node", "--require=/tmp/x"], ["npx", "x"], ["python3", "x.py"], ["git", "status"], ["node", "--import", "x.mjs"], ["node", "-r", "x"], ["node", "--loader=x"], ["npm", "--prefix", "/x", "test"], ["npm", "test", "--userconfig=x"], ["npm", "run", "-x"], ["npm", "-C", "x", "test"]]) {
     assert.throws(() => checkRepro(bad), { code: "UNSAFE_REPRO" }, JSON.stringify(bad));
     await assert.rejects(addHit({ project: "demo", ref: "feat/x", sha: "abc1234", text: "t", repro: bad, home: f.home }), HitError);
   }
   assert.equal(listHits("demo", { home: f.home }).length, 0);
   assert.deepEqual(checkRepro(["node", "check.mjs"]), ["node", "check.mjs"]);
+});
+
+test("repro timeout kills the whole process group (real child + grandchild, not injected)", async (t) => {
+  const f = fixture(t);
+  const p = await start(f);
+  t.after(() => stop(f));
+  const marker = join(f.base, "grandchild.pid");
+  writeFileSync(join(f.repo, "slow.mjs"), `import {spawn} from 'node:child_process'; import {writeFileSync} from 'node:fs';
+const g = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio:'ignore'}); writeFileSync(${JSON.stringify(marker)}, String(g.pid)); setInterval(()=>{},1000);`);
+  git(f.repo, "add", "-A"); git(f.repo, "commit", "-q", "-m", "slow");
+  const h = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "slow", repro: ["node", "slow.mjs"], home: f.home });
+  const v = await verifyHit({ project: "demo", repoRoot: f.repo, root: f.root, home: f.home, id: h.id, timeoutMs: 1500 });
+  assert.equal(v.status, "open");
+  assert.equal(v.lastVerify.timedOut, true);
+  const gpid = Number(readFileSync(marker, "utf8"));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.throws(() => process.kill(gpid, 0), { code: "ESRCH" }, "grandchild must be dead");
+});
+
+test("repro env is scrubbed (no tokens, HOME/TMPDIR inside scratch)", async (t) => {
+  const f = fixture(t);
+  const p = await start(f);
+  t.after(() => stop(f));
+  const out = join(f.base, "env.json");
+  writeFileSync(join(f.repo, "env.mjs"), `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(out)}, JSON.stringify({e: process.env, cwd: process.cwd()}));`);
+  git(f.repo, "add", "-A"); git(f.repo, "commit", "-q", "-m", "env");
+  process.env.VIBESQUAD_SECRET = "s3"; process.env.ANTHROPIC_API_KEY = "k";
+  t.after(() => { delete process.env.VIBESQUAD_SECRET; delete process.env.ANTHROPIC_API_KEY; });
+  const h = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "e", repro: ["node", "env.mjs"], home: f.home });
+  await verifyHit({ project: "demo", repoRoot: f.repo, root: f.root, home: f.home, id: h.id });
+  const { e, cwd } = JSON.parse(readFileSync(out, "utf8"));
+  assert.equal(e.VIBESQUAD_SECRET, undefined); assert.equal(e.ANTHROPIC_API_KEY, undefined);
+  assert.ok(e.HOME.startsWith(cwd), `HOME ${e.HOME} inside ${cwd}`); assert.ok(e.TMPDIR.startsWith(cwd));
+});
+
+test("node script that symlinks outside the worktree is refused", async (t) => {
+  const f = fixture(t);
+  const p = await start(f);
+  t.after(() => stop(f));
+  writeFileSync(join(f.base, "outside.mjs"), "process.exit(0)");
+  symlinkSync(join(f.base, "outside.mjs"), join(f.repo, "link.mjs"));
+  git(f.repo, "add", "-A"); git(f.repo, "commit", "-q", "-m", "link");
+  const h = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "l", repro: ["node", "link.mjs"], home: f.home });
+  await assert.rejects(verifyHit({ project: "demo", repoRoot: f.repo, root: f.root, home: f.home, id: h.id }), { code: "UNSAFE_REPRO" });
+  assert.equal(listHits("demo", { status: "open", home: f.home }).length, 1);
+});
+
+test("hit with a bad ref is refused", async (t) => {
+  const f = fixture(t);
+  await assert.rejects(addHit({ project: "demo", ref: "--x", sha: "abc1234", text: "t", home: f.home }), { code: "BAD_REF" });
+});
+
+test("pin persists across stop; ordinary start serves the SAME sha; only refresh advances", async (t) => {
+  const f = fixture(t);
+  const pin = git(f.repo, "rev-parse", "HEAD");
+  const p = await start(f);
+  commit(f.repo, "b.txt", "2", "two");
+  const tip = git(f.repo, "rev-parse", "HEAD");
+  await stop(f);
+  assert.equal(previewStatus({ project: "demo", ref: "feat/x", home: f.home, repoRoot: f.repo }).pinnedSha, pin);
+  assert.equal(previewStatus({ project: "demo", ref: "feat/x", home: f.home, repoRoot: f.repo }).running, false);
+  const again = await start(f);
+  t.after(() => stop(f));
+  assert.equal(again.pinnedSha, pin);
+  assert.equal(again.versionId, p.versionId);
+  assert.equal(git(again.scratch, "rev-parse", "HEAD"), pin);
+  const r = await start(f, { refresh: true });
+  assert.equal(r.pinnedSha, tip);
+});
+
+test("failed refresh leaves no record pointing at removed scratch; old pin kept", async (t) => {
+  const f = fixture(t);
+  const pin = git(f.repo, "rev-parse", "HEAD");
+  await start(f);
+  commit(f.repo, "b.txt", "2", "two");
+  await assert.rejects(start(f, { refresh: true, build: async () => { throw new Error("boom"); } }), /boom/);
+  assert.equal(listPreviews("demo", { home: f.home }).length, 0);
+  const st = previewStatus({ project: "demo", ref: "feat/x", home: f.home, repoRoot: f.repo });
+  assert.equal(st.pinnedSha, pin);
+  assert.equal(st.running, false);
+  assert.equal(git(f.repo, "worktree", "list").split("\n").length, 1);
+  const ok = await start(f);
+  t.after(() => stop(f));
+  assert.equal(ok.pinnedSha, pin);
+});
+
+test("slug is collision-free for distinct refs", () => {
+  assert.notEqual(previewSlug("feat/x"), previewSlug("feat-x"));
+  assert.notEqual(previewSlug("a/b"), previewSlug("a_b"));
+});
+
+test("stop refuses to signal a pid that is not our preview server", async (t) => {
+  const f = fixture(t);
+  const p = await start(f);
+  const { spawn } = await import("node:child_process");
+  const other = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+  t.after(() => { try { other.kill("SIGKILL"); } catch {} stop(f); });
+  const file = join(f.home, "branch-previews", "demo", previewSlug("feat/x") + ".json");
+  const rec = JSON.parse(readFileSync(file, "utf8"));
+  const real = rec.pid;
+  writeFileSync(file, JSON.stringify({ ...rec, pid: other.pid }));
+  await stop(f);
+  assert.doesNotThrow(() => process.kill(other.pid, 0), "unrelated pid must survive stop");
+  try { process.kill(real, "SIGTERM"); } catch {}
+});
+
+test("static server: symlink in dist pointing outside is refused; dist file is served", async (t) => {
+  const f = fixture(t);
+  const dist = join(f.base, "dist"); mkdirSync(dist);
+  writeFileSync(join(dist, "index.html"), "<h1>ok</h1>");
+  writeFileSync(join(f.base, "secret.txt"), "SECRET");
+  symlinkSync(join(f.base, "secret.txt"), join(dist, "leak.txt"));
+  symlinkSync(f.base, join(dist, "up"), "dir");
+  const { resolveInside } = await import("../server/branch-preview-serve.mjs");
+  assert.ok(resolveInside(dist, "/index.html"));
+  assert.equal(resolveInside(dist, "/leak.txt"), null);
+  assert.equal(resolveInside(dist, "/up/secret.txt"), null);
+  assert.equal(resolveInside(dist, "/../secret.txt"), null);
+});
+
+test("resolved count: fix before the pin does not count; after counts; after refresh past the fix stops", async (t) => {
+  const f = fixture(t);
+  // fix commit BEFORE the pin
+  const before = commit(f.repo, "fixed.txt", "ok", "early fix");
+  const p = await start(f);
+  t.after(() => stop(f));
+  const early = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "early", repro: ["node", "check.mjs"], home: f.home });
+  await verifyHit({ project: "demo", repoRoot: f.repo, root: f.root, home: f.home, id: early.id }); // resolves at current tip == pin
+  assert.equal(previewStatus({ project: "demo", ref: "feat/x", home: f.home }).resolved, 0);
+  // later fix after the pin
+  commit(f.repo, "later.txt", "1", "later");
+  writeFileSync(join(f.repo, "check2.mjs"), "import {existsSync} from 'node:fs'; process.exit(existsSync('later.txt') ? 0 : 1);\n");
+  git(f.repo, "add", "-A"); git(f.repo, "commit", "-q", "-m", "add check2");
+  // hit whose repro passes only on a later commit: record it open, then fix
+  const h = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "needs later", repro: ["node", "check2.mjs"], home: f.home });
+  await verifyHit({ project: "demo", repoRoot: f.repo, root: f.root, home: f.home, id: h.id });
+  assert.equal(previewStatus({ project: "demo", ref: "feat/x", home: f.home }).resolved, 1);
+  const r = await start(f, { refresh: true });
+  assert.equal(r.resolved, 0);
+  assert.ok(before);
 });

@@ -2,17 +2,20 @@
 // SHA it was found on; `verifyHit` re-runs its repro on the branch HEAD in a managed scratch worktree and auto-closes it when
 // the repro passes. Store: <vibesquadHome>/preview-hits/<project>.json (never in the repo).
 // The repro is an argv ARRAY run without a shell, so hit text can never inject a command. Allowed commands are a short list,
-// args may not be absolute paths or contain `..`, cwd is the scratch worktree, the run has a timeout and a scrubbed env.
+// args may not be absolute paths or contain `..`, cwd is the scratch worktree, the run has a timeout, a scrubbed env and its
+// own process group (killed whole on timeout). Verifying runs the branch's OWN code (a repro script / npm script): same trust as
+// running that branch's tests, which is why the allowlist is only `node <script in the worktree>` and `npm test|run <script>`.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { join, sep } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { readFileSync } from "node:fs";
 import { createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
+import { checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
-export const REPRO_COMMANDS = Object.freeze(["node", "npm", "npx", "python3", "git"]);
+export const REPRO_COMMANDS = Object.freeze(["node", "npm"]);
 export const REPRO_TIMEOUT_MS = 120_000;
 
 export class HitError extends Error {
@@ -29,8 +32,13 @@ export function checkRepro(repro) {
   for (const a of repro.slice(1)) {
     if (/^(\/|[A-Za-z]:[\\/]|\\\\|~)/.test(a) || a.split(/[\\/]+/).includes("..") || a.includes("=/") && /^-/.test(a) && /=(\/|~)/.test(a)) bad(`path escapes the worktree: ${a}`);
   }
-  if (repro[0] === "git" && !["status", "log", "diff", "show", "ls-files", "grep", "rev-parse"].includes(repro[1])) bad("git is read-only here");
-  if (repro[0] === "node" && repro.some((a) => a === "-e" || a === "--eval" || a === "-p" || a === "--print")) bad("no inline eval; use a file in the repo");
+  if (repro[0] === "node") {
+    if (repro.length < 2 || repro[1].startsWith("-")) bad("node needs a script path first (no flags such as -e/-p/--require/--import/--loader)");
+  } else if (repro[0] === "npm") {
+    const okTest = repro.length === 2 && repro[1] === "test";
+    const okRun = repro.length === 3 && repro[1] === "run" && /^[A-Za-z0-9][A-Za-z0-9:_-]{0,60}$/.test(repro[2]);
+    if (!okTest && !okRun) bad("npm only as `npm test` or `npm run <script>` (no flags)");
+  }
   return [...repro];
 }
 
@@ -55,6 +63,7 @@ export function listHits(project, { ref, status, home } = {}) {
 
 /** Record a hit against the preview SHA it was seen on. `repro` is an argv array or null. */
 export async function addHit({ project, ref, sha, text, repro = null, home }) {
+  checkRef(ref);
   if (!/^[0-9a-f]{7,40}$/i.test(sha ?? "")) throw new HitError("BAD_SHA", "hit needs the preview sha it was found on");
   if (typeof text !== "string" || !text.trim() || text.length > 4000) throw new HitError("BAD_TEXT", "hit text required (max 4000 chars)");
   const clean = checkRepro(repro);
@@ -64,18 +73,25 @@ export async function addHit({ project, ref, sha, text, repro = null, home }) {
   return hit;
 }
 
-/** Hits resolved on a commit other than the pinned SHA (= fixed since the owner's pin) for this preview ref. */
-export function resolvedSince(project, ref, pinnedSha, { home } = {}) {
-  return listHits(project, { ref, status: "resolved", home }).filter((h) => h.resolvedSha && h.resolvedSha !== pinnedSha).length;
+const git = (cwd, ...a) => spawnSync("git", a, { cwd, encoding: "utf8" });
+const isAncestor = (repoRoot, a, b) => git(repoRoot, "merge-base", "--is-ancestor", a, b).status === 0;
+
+/**
+ * M for the badge: resolved hits of this ref whose resolvedSha is reachable from the branch tip but is NOT the pin or one of
+ * its ancestors (a fix that landed before the pin is already in the owner's build; a fix after --refresh is too).
+ */
+export function resolvedSince(project, ref, pinnedSha, { home, repoRoot, tip } = {}) {
+  if (!repoRoot || !tip || !pinnedSha) return 0;
+  return listHits(project, { ref, status: "resolved", home })
+    .filter((h) => h.resolvedSha && isAncestor(repoRoot, h.resolvedSha, tip) && !isAncestor(repoRoot, h.resolvedSha, pinnedSha)).length;
 }
 
-const defaultRun = (argv, cwd, timeoutMs) => {
-  const r = spawnSync(argv[0], argv.slice(1), { cwd, timeout: timeoutMs, stdio: "ignore", shell: false,
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, CI: "1" } });
-  return { code: r.status, timedOut: r.error?.code === "ETIMEDOUT", signal: r.signal };
-};
+const insideReal = (root, p) => { try { const r = realpathSync(root), q = realpathSync(p); return q === r || q.startsWith(r + sep); } catch { return false; } };
 
-const git = (cwd, ...a) => spawnSync("git", a, { cwd, encoding: "utf8" });
+const defaultRun = (argv, cwd, timeoutMs, runDir) => {
+  const env = scrubbedEnv(runDir ?? join(cwd, ".vs-run"));
+  return runGrouped(argv, { cwd, env, timeoutMs });
+};
 
 /**
  * Re-run hit `id`'s repro on the CURRENT tip of its ref (scratch worktree, detached). Exit 0 = the problem no longer
@@ -86,6 +102,7 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
   if (!hit) throw new HitError("NO_HIT", `unknown hit ${id}`);
   if (!hit.repro) throw new HitError("NO_REPRO", "hit has no repro to verify");
   const argv = checkRepro(hit.repro); // re-validate: the store file is not trusted
+  checkRef(hit.ref);
   const tip = git(repoRoot, "rev-parse", "--verify", "--quiet", `${hit.ref}^{commit}`);
   if (tip.status !== 0) throw new HitError("BAD_REF", `ref ${hit.ref} no longer resolves`);
   const sha = tip.stdout.trim();
@@ -97,7 +114,9 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
     if (wt.status !== 0) throw new HitError("WORKTREE_FAILED", wt.stderr.trim());
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    result = await run(argv, sc.path, timeoutMs);
+    const script = argv[0] === "node" ? join(sc.path, argv[1]) : null;
+    if (script && existsSync(script) && !insideReal(sc.path, script)) throw new HitError("UNSAFE_REPRO", "unsafe repro: script resolves outside the worktree");
+    result = script && !existsSync(script) ? { code: 1, timedOut: false } : await run(argv, sc.path, timeoutMs, join(sc.path, ".vs-run"));
   } finally {
     rmSync(join(sc.path, "node_modules"), { force: true });
     git(repoRoot, "worktree", "remove", "--force", sc.path);

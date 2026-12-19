@@ -1,18 +1,21 @@
 // TS2 (docs/PLAN_ONE_CHAT_TRY_SHIP.md): static server for ONE built branch dist, spawned detached by branch-preview.mjs.
 // Usage: node branch-preview-serve.mjs <distDir> <port>. Binds 127.0.0.1 only; never reads ~/.vibesquad.
 import { createServer } from "node:http";
-import { createReadStream, readFileSync, statSync } from "node:fs";
+import { createReadStream, readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
   ".webp": "image/webp", ".ico": "image/x-icon", ".woff2": "font/woff2", ".woff": "font/woff", ".map": "application/json", ".txt": "text/plain" };
 
+/** Realpath containment of BOTH the dist root and the requested file: a symlink inside dist that points outside is refused. */
 export function resolveInside(dir, urlPath) {
-  let p;
-  try { p = normalize(join(dir, decodeURIComponent(urlPath))); } catch { return null; }
-  if (p !== dir && !p.startsWith(dir + sep)) return null;
-  try { return statSync(p).isFile() ? p : null; } catch { return null; }
+  let p, root, real;
+  try { root = realpathSync(dir); p = normalize(join(root, decodeURIComponent(urlPath))); } catch { return null; }
+  if (p !== root && !p.startsWith(root + sep)) return null;
+  try { real = realpathSync(p); } catch { return null; }
+  if (real !== root && !real.startsWith(root + sep)) return null;
+  try { return statSync(real).isFile() ? real : null; } catch { return null; }
 }
 
 /** `cfg` = { project, ref, repoRoot, pinnedSha, home }: enables GET /__preview.json (pinned sha, tip sha, behind, resolved). */
@@ -40,5 +43,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
   const [dist, port, cfgPath] = process.argv.slice(2);
   let cfg = null;
   try { cfg = cfgPath ? JSON.parse(readFileSync(cfgPath, "utf8")) : null; } catch { /* serve without the badge */ }
-  createPreviewServer(dist, cfg).listen(Number(port), "127.0.0.1", () => console.log(`preview ${dist} on ${port}`));
+  const srv = createPreviewServer(dist, cfg);
+  srv.once("error", (e) => { console.error(`preview server failed: ${e.message}`); process.exit(1); });
+  srv.listen(Number(port), "127.0.0.1", () => console.log(`preview ${dist} on ${port}`));
 }

@@ -710,7 +710,7 @@ Usage:
   vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
     position|park [--object <ref>] [--evidence <evd_id>] [--promise <ref>] [--cursor <text>] [--note <text>] [--context <ref1,ref2>]
     park also accepts --extra-versions <pv1,pv2>. Use resume to return to the saved position.
-    preview <branch> [--stop|--refresh|--status|--hit "<text>" [--repro-json '["node","x"]']|--verify]: pinned preview (advances only on --refresh; badge N commits behind, M hits resolved); build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA
+    preview <branch> [--stop|--refresh|--status|--hit "<text>" [--repro-json '["node","x"]']|--verify]: pinned preview (advances only on --refresh; badge N commits behind, M hits resolved); build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA. NOTE: building a branch runs that branch's own vite config (same trust as running its tests); the build env is scrubbed (no VIBESQUAD_*/tokens, HOME/TMPDIR in the scratch) and sync-runtime is never run. Hit repros are limited to `node <script in the branch>` or `npm test|run <script>`
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
