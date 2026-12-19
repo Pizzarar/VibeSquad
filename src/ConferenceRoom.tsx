@@ -1,8 +1,9 @@
 import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, consumePendingConferencePitch, MAX_LINEUP, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, consumePendingConferencePitch, imageRefusal, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { partitionFiles } from "./attachments";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -106,6 +107,8 @@ function ReplySummary({ reply }: { reply: Reply }) {
       <GuestFace family={reply.seat.family} size={20} />
       <strong className="conf-preview">{reply.seat.label}</strong>
       <SearchBadge toolsAllowed={reply.toolsAllowed ?? reply.seat.toolsAllowed} />
+      {reply.images && "skipped" in reply.images && reply.images.skipped > 0 &&
+        <span className="conf-img-badge" data-testid="conf-images-not-sent" title="This seat can't read images, so it only got the text and the file names.">🖼 not sent</span>}
       <span className="conf-preview conf-seat-excerpt">{preview || replyLabels[reply.status]}</span>
     </>
   );
@@ -139,6 +142,23 @@ function ReplyCard({ reply, open, onToggle }: { reply: Reply; open: boolean; onT
   );
 }
 
+function ImageStrip({ roomId, images, testId, onRemove }: {
+  roomId: string; images: RoomImage[]; testId: string; onRemove?: (image: RoomImage) => void;
+}) {
+  return (
+    <ul className="conf-thumbs" aria-label="Attached images">
+      {images.map(image => (
+        <li key={image.id} data-testid={testId}>
+          <a href={roomImageUrl(roomId, image.id)} target="_blank" rel="noreferrer" title={image.name}>
+            <img src={roomImageUrl(roomId, image.id)} alt={image.name} loading="lazy" />
+          </a>
+          {onRemove && <button type="button" className="conf-thumb-x" aria-label={`Remove ${image.name}`} onClick={() => onRemove(image)}>×</button>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Thinking({ startedAt }: { startedAt: string }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -151,8 +171,8 @@ function Thinking({ startedAt }: { startedAt: string }) {
   </span>;
 }
 
-function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
-  round: Round; number: number; current: boolean; thinking?: Seat;
+function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat }: {
+  roomId: string; round: Round; number: number; current: boolean; thinking?: Seat;
   openSeat?: number; onSeat: (seatIndex: number | undefined) => void;
 }) {
   const id = useId();
@@ -178,7 +198,9 @@ function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
         </button>
       </h3>
       <div id={id}>
-        {open && <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p></article>}
+        {open && <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p>
+          {!!round.images?.length && <ImageStrip roomId={roomId} images={round.images} testId="conf-round-image" />}
+        </article>}
         {round.replies.map(reply => open ? (
           <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex}
             onToggle={() => onSeat(openSeat === reply.seatIndex ? undefined : reply.seatIndex)} />
@@ -349,6 +371,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [stopping, setStopping] = useState(false);
   const [message, setMessage] = useState("");
   const [pitchError, setPitchError] = useState("");
+  const [imageError, setImageError] = useState("");
+  const [imgBusy, setImgBusy] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const imgLock = useRef(false);
+  const imagePicker = useRef<HTMLInputElement>(null);
   const [slateError, setSlateError] = useState("");
   const pitchErrorId = useId();
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
@@ -534,6 +561,59 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     finally { setPitching(false); lock.current = false; }
   }
 
+  async function addImages(files: File[]) {
+    if (!files.length || locked || imgLock.current) return;
+    imgLock.current = true;
+    setImgBusy(true);
+    setImageError("");
+    const { images, text, tooLarge } = partitionFiles(files);
+    const problems = [...text, ...tooLarge].map(() => "Only images can be attached here. Use a PNG, JPEG or WebP image.");
+    let count = room?.pendingImages?.length ?? 0;
+    try {
+      for (const file of images) {
+        const refusal = imageRefusal(file);
+        if (refusal) { problems.push(refusal); continue; }
+        if (count >= MAX_ROOM_IMAGES) { problems.push(`Up to ${MAX_ROOM_IMAGES} images per pitch. Remove one to add another.`); break; }
+        try {
+          const { room } = await conference.addImage(id, file);
+          roomGen.current += 1;
+          setRoom(room);
+          count = room.pendingImages?.length ?? count + 1;
+        } catch (error) { problems.push(errorText(error)); }
+      }
+    } finally {
+      setImageError([...new Set(problems)].join(" "));
+      setImgBusy(false);
+      imgLock.current = false;
+    }
+  }
+
+  async function removeImage(image: RoomImage) {
+    if (locked || imgBusy) return;
+    setImgBusy(true);
+    setImageError("");
+    try {
+      const { room } = await conference.removeImage(id, image.id);
+      roomGen.current += 1;
+      setRoom(room);
+    } catch (error) { setImageError(errorText(error)); }
+    finally { setImgBusy(false); }
+  }
+
+  function pasteImages(event: ClipboardEvent<HTMLElement>) {
+    const files = Array.from(event.clipboardData?.items ?? []).filter(i => i.kind === "file").map(i => i.getAsFile()).filter((f): f is File => !!f);
+    if (!files.length) return;
+    event.preventDefault();
+    void addImages(files);
+  }
+
+  function dropImages(event: DragEvent<HTMLElement>) {
+    setDragOver(false);
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    void addImages(Array.from(event.dataTransfer.files));
+  }
+
   async function stop() {
     setStopping(true);
     setError("");
@@ -582,6 +662,9 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     }
   }
 
+  const pending = room.pendingImages ?? [];
+  const blind = pending.length && seats.length
+    ? lineup.filter(seat => seats.find(t => t.provider === seat.provider && t.model === seat.model)?.images !== true).length : 0;
   const thinking = running && latest ? lineup[latest.replies.length] : undefined;
   return (
     <>
@@ -661,7 +744,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
           <section ref={relay} className="conf-panel conf-relay" aria-label="Relay chat">
             <h2>Relay Chat</h2>
             {room.rounds.map((round, index) => (
-              <RoundCard key={round.roundId} round={round} number={index + 1} current={round === latest}
+              <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
                 thinking={round === latest ? thinking : undefined}
                 openSeat={openReply && openReply.latestId === latest?.roundId && openReply.roundId === round.roundId ? openReply.seatIndex : undefined}
                 onSeat={seatIndex => setOpenReply(seatIndex === undefined ? undefined : { latestId: latest?.roundId, roundId: round.roundId, seatIndex })} />
@@ -671,10 +754,21 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               setShowJump(false);
               scrollToLatest();
             }}>Jump to latest ↓</button>}
-            <form onSubmit={e => { e.preventDefault(); void pitch(); }}>
+            <form className={dragOver ? "conf-pitch-form conf-drag" : "conf-pitch-form"} data-testid="conf-pitch-form"
+              onSubmit={e => { e.preventDefault(); void pitch(); }}
+              onPaste={pasteImages}
+              onDragOver={e => { if (!locked && e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragOver(true); } }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={dropImages}>
               <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
+              {!!pending.length && <ImageStrip roomId={id} images={pending} testId="conf-pending-image" onRemove={locked ? undefined : image => void removeImage(image)} />}
+              {blind > 0 && <p className="conf-hint" data-testid="conf-images-hint">{blind} of {lineup.length} seats can't see images. They'll get the text and the file names only.</p>}
+              {imageError && <p className="conf-warning" role="alert" data-testid="conf-image-error">{imageError}</p>}
               {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
-              <button className="conf-primary" disabled={locked || !lineup.length || !message.trim()}>Pitch</button>
+              <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden data-testid="conf-image-input" aria-label="Add images"
+                onChange={e => { void addImages(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
+              <button type="button" className="conf-add-image" disabled={locked || imgBusy || !lineup.length} onClick={() => imagePicker.current?.click()}>🖼 Add image{pending.length ? ` (${pending.length}/${MAX_ROOM_IMAGES})` : ""}</button>
+              <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch</button>
               {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
             </form>
           </section>

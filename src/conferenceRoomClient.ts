@@ -4,7 +4,13 @@ export type Seat = {
   family: string;
   label: string;
   toolsAllowed?: string[];
+  /** Tray seats only: true when the seat has a proven image transport. */
+  images?: boolean;
 };
+
+export type RoomImage = { id: string; name: string; mime: string; bytes: number; sha256?: string };
+/** Set by the server relay: images this seat got, or why it did not. */
+export type ReplyImages = { sent: number } | { sent?: 0; skipped: number; reason: string };
 
 export type TraySeat = Seat & { available: boolean; reason?: string };
 type Usage = { inputTokens: number; outputTokens: number; costUsd: number | null };
@@ -16,6 +22,7 @@ export type Reply = {
   text: string;
   error?: string;
   usage: Usage;
+  images?: ReplyImages;
 };
 export type Round = {
   roundId: string;
@@ -24,6 +31,7 @@ export type Round = {
   owner: string;
   status: "running" | "done" | "stopped";
   replies: Reply[];
+  images?: RoomImage[];
 };
 export type RoomDoc = {
   id: string;
@@ -47,11 +55,27 @@ type RoomFields = {
   slateFlagged: boolean;
   archived: boolean;
 };
-export type Room = RoomFields & { rounds: Round[] };
+export type Room = RoomFields & { rounds: Round[]; pendingImages?: RoomImage[] };
 export type RoomSummary = RoomFields & { roundCount: number; status?: Round["status"] };
 export type RoomEdit = Partial<Pick<RoomFields, "title" | "lineup" | "finalizer" | "slate" | "archived">>;
 
 export const MAX_LINEUP = 8;
+export const MAX_ROOM_IMAGES = 4;
+export const MAX_IMAGE_BYTES = 3.75 * 1024 * 1024;
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+
+/** Plain-language refusal for a file the server would reject, or null when it looks fine. */
+export function imageRefusal(file: { name: string; type: string; size: number }): string | null {
+  if (!IMAGE_TYPES.includes(file.type)) {
+    const what = /svg/.test(file.type) || /\.svg$/i.test(file.name) ? "SVG" : /gif/.test(file.type) || /\.gif$/i.test(file.name) ? "GIF" : "That file type";
+    return `${what} isn't supported. Use a PNG, JPEG or WebP image.`;
+  }
+  if (file.size > MAX_IMAGE_BYTES) return `${file.name || "Image"} is too large (3.75 MB max).`;
+  return null;
+}
+
+export const roomImageUrl = (roomId: string, imageId: string) =>
+  `/__vibesquad/conference/rooms/${encodeURIComponent(roomId)}/attachments/${encodeURIComponent(imageId)}`;
 
 export function summarizeUsage(rounds: Round[]) {
   let tokens = 0;
@@ -118,7 +142,18 @@ export function consumePendingConferencePitch(roomId: string) {
   return pitch;
 }
 
+async function uploadImage(id: string, file: File) {
+  const response = await fetch(`${roomPath(id)}/attachments?name=${encodeURIComponent(file.name || "image")}`, {
+    method: "POST", cache: "no-store", body: file, headers: { "Content-Type": file.type },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.ok) throw new Error(data.error || `Image upload failed (${response.status})`);
+  return data as { room: Room; image: RoomImage };
+}
+
 export const conference = {
+  addImage: uploadImage,
+  removeImage: (id: string, imageId: string) => request<{ room: Room }>(`${roomPath(id)}/attachments/${encodeURIComponent(imageId)}`, "DELETE"),
   seats: (signal?: AbortSignal) => request<{ seats: TraySeat[] }>("/__vibesquad/council/seats", "GET", undefined, signal),
   list: (squad: string, signal: AbortSignal) => request<{ rooms: RoomSummary[] }>(`${roomsPath}?squad=${encodeURIComponent(squad)}`, "GET", undefined, signal),
   get: (id: string, signal?: AbortSignal) => request<{ room: Room }>(roomPath(id), "GET", undefined, signal),
