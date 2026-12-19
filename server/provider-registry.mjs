@@ -209,10 +209,15 @@ export function getAllowedGuestTools(entry, model) {
   return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
 }
 
-/** Fail closed: taskkill /T cannot find descendants once the grok guest leader exited, so teardown is unprovable on win32. Platform is injected, never read from a mutated global. */
+/** Fail closed: taskkill /T cannot find descendants once the grok guest leader exited, so teardown is unprovable on win32.
+ * A version-bound CLI seat (codex, idea-2923 round 4 M3) is blocked on win32 too: its `--version` probe cannot guarantee
+ * the probe's process tree is gone there, so it is never probed and the seat stays unavailable. The server runs on Linux.
+ * Platform is injected, never read from a mutated global. */
 export function guestPlatformBlocked(entry, platform = process.platform) {
+  if (platform !== "win32") return false;
   const spec = entry?.oneShotGuest;
-  return spec?.kind === "acp" && spec.cli === "grok" && platform === "win32";
+  if (spec?.kind === "acp" && spec.cli === "grok") return true;
+  return spec?.kind === "cli" && Array.isArray(entry?.oneShotToolsOff?.cliVersions) && entry.oneShotToolsOff.cliVersions.length > 0;
 }
 
 /** Reasoning effort pinned on Conference/council guest seats (idea-2751). */

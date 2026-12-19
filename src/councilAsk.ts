@@ -2,7 +2,7 @@
 // (server/council-ask.mjs: GET seats, GET asks, POST ask). Guest text is untrusted model output: nothing here interprets it.
 import { useCallback, useEffect, useState } from "react";
 
-export type CouncilSeat = { provider: string; model: string; family: string; label: string; available: boolean; toolsAllowed?: string[]; reason?: string };
+export type CouncilSeat = { provider: string; model: string; family: string; label: string; available: boolean; toolsAllowed?: string[]; reason?: string; pending?: boolean };
 export const WEB_SEARCH_LABEL = "web-search on";
 export const hasWebSearch = (toolsAllowed?: string[]) => toolsAllowed?.includes("search_web") ?? false;
 
@@ -30,8 +30,8 @@ export const estimateTokens = (chars: number): number => Math.ceil(chars / 4);
 
 const jsonOrNull = async (r: Response): Promise<any> => { try { return await r.json(); } catch { return null; } };
 
-export async function fetchCouncilSeats(): Promise<CouncilSeatsReply> {
-  const r = await fetch("/__vibesquad/council/seats");
+export async function fetchCouncilSeats(signal?: AbortSignal): Promise<CouncilSeatsReply> {
+  const r = await fetch("/__vibesquad/council/seats", { signal });
   const j = await jsonOrNull(r);
   if (!r.ok || !j?.ok || !Array.isArray(j.seats)) throw new Error(j?.error || `couldn't load guest seats (${r.status})`);
   return {
@@ -99,6 +99,7 @@ export function packetMeter(packet: string, limits: CouncilLimits): Meter {
 export function sendBlocker(o: { seat: CouncilSeat | null; packet: string; question: string; limits: CouncilLimits; busy: boolean }): string | null {
   if (o.busy) return "An ask is running";
   if (!o.seat) return "Pick a guest";
+  if (o.seat.pending) return `Checking seats… (${o.seat.label})`;
   if (!o.seat.available) return `${o.seat.label} is not available${o.seat.reason ? ` (${o.seat.reason})` : ""}`;
   if (!o.question.trim()) return "Write the question";
   if (o.question.length > o.limits.maxQuestionChars) return `Question is over ${o.limits.maxQuestionChars} chars`;

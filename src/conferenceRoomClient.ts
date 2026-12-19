@@ -12,7 +12,8 @@ export type RoomImage = { id: string; name: string; mime: string; bytes: number;
 /** Set by the server relay: images this seat got, or why it did not. */
 export type ReplyImages = { sent: number } | { sent?: 0; skipped: number; reason: string };
 
-export type TraySeat = Seat & { available: boolean; reason?: string };
+// pending: the seat's CLI version check is still running (not a verdict); re-fetch until it clears (src/seatWatch.ts).
+export type TraySeat = Seat & { available: boolean; reason?: string; pending?: boolean };
 type Usage = { inputTokens: number; outputTokens: number; costUsd: number | null };
 export type Reply = {
   seatIndex: number;

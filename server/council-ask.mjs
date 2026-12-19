@@ -1,6 +1,8 @@
 // Conference Ask2 B1 (docs/PLAN_CONFERENCE_ASK2_1213.md, tierA-security): the owner asks ONE guest model a question from the
 // Squad's RiffBot. One read-only run, only proven tools, no persistent session; the guest's text is untrusted model output.
-//   GET  /__vibesquad/council/seats               seat list: { provider, model, family, label, available, toolsAllowed, reason? }
+//   GET  /__vibesquad/council/seats               seat list: { provider, model, family, label, available, toolsAllowed, reason?, pending? }
+//                                                 (pending: true = the seat's CLI version check is still running, not a verdict;
+//                                                 clients re-fetch until no seat is pending)
 //   GET  /__vibesquad/council/asks?agentId=<id>   stored ask records of that RiffBot (newest last)
 //   POST /__vibesquad/council/ask                 { agentId, guest: { provider, model }, packet, question?, lane? }
 // Owner-only (the handlers re-check ctx.owner; the routes are a gated read / a non-allow-listed write in vibesquad-api.mjs, so
@@ -49,6 +51,7 @@ export const GUEST_PREAMBLE = `You are a guest reviewer. Answer the owner's ques
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
 export const UNPROBED_MODEL_REASON = "unavailable: this model was not covered by the tools-off probe (re-probe to add it)";
 export const GROK_WIN32_REASON = "unavailable: this guest seat is POSIX-only until Windows process-tree tracking exists";
+export const CLI_PROBE_WIN32_REASON = "unavailable: on Windows the CLI version probe cannot guarantee its process tree is torn down, so this tools-off seat runs on Linux/macOS only";
 // idea-2700: images per run. Same caps as the attachment store (≤ 5 MB as base64, the Claude per-image limit).
 export const MAX_GUEST_IMAGES = 4;
 export const MAX_GUEST_IMAGE_BYTES = 3.75 * 1024 * 1024;
@@ -79,6 +82,10 @@ const AGENT_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
 // descendant holding the pipe open cannot stall it) and it resolves as unreadable. Sync callers (the seat list, findSeat)
 // never wait: a cold or expired verdict reads "pending" while the probe runs. Dispatch paths await it (warmGuestSeat,
 // guestCliVerdictAsync).
+// idea-2923 round 4 M1: "pending" is its own state in the seat list (seat.pending, never a verdict). The server warms the
+// probes at start and the seat-list handler waits briefly for them, so pending is short; the clients re-fetch while any
+// seat is pending and hold a launch or send on a pending seat. M3: on win32 a version-bound CLI seat stays unavailable
+// (guestPlatformBlocked): taskkill cannot prove the probe's process tree is gone, so it is never probed there.
 // Residual (accepted, idea-2923 round 3 M1): the final identity re-check runs immediately before the spawn, but the OS opens
 // the executable a moment later; a process that swaps the user's own installed CLI inside that window already runs as the
 // owner, so no immutable-exec copy is made.
@@ -119,10 +126,11 @@ export function guestCliVersionToken(out) {
 
 /**
  * Run `<file> <args>` without a shell and resolve its stdout (at most 64 KiB), or reject. stdin/stderr are ignored. A hard
- * deadline SIGKILLs the whole process tree (POSIX: the probe leads its own process group) and rejects, so a CLI that ignores
- * SIGTERM, hangs, or leaves a descendant holding stdout open can never hold the probe past `timeoutMs`.
+ * deadline SIGKILLs the whole process tree (POSIX: the probe leads its own process group), destroys the probe's pipes and
+ * rejects, so a CLI that ignores SIGTERM, hangs, or leaves a descendant holding stdout open can never hold the probe past
+ * `timeoutMs`. spawnImpl: tests only.
  */
-export function guestCliVersionProbe(file, args, { cwd, env, timeoutMs = GUEST_CLI_PROBE_TIMEOUT_MS, platform = process.platform } = {}) {
+export function guestCliVersionProbe(file, args, { cwd, env, timeoutMs = GUEST_CLI_PROBE_TIMEOUT_MS, platform = process.platform, spawnImpl = spawn } = {}) {
   return new Promise((resolve, reject) => {
     let child, timer, settled = false, bytes = 0;
     const chunks = [];
@@ -132,10 +140,16 @@ export function guestCliVersionProbe(file, args, { cwd, env, timeoutMs = GUEST_C
       clearTimeout(timer);
       if (err) reject(err); else resolve(out);
     };
-    // Only a still-running probe is killed (by its live pid), never a pid that already closed and may be reused.
-    const abandon = err => { if (settled) return; if (child?.pid) killPidTree(child.pid, { platform }); settle(err); };
+    // Only a still-running probe is killed (by its live pid), never a pid that already closed and may be reused. Its pipes
+    // are destroyed too (round 4 M3): a descendant that escaped the kill cannot keep our end open.
+    const abandon = err => {
+      if (settled) return;
+      if (child?.pid) killPidTree(child.pid, { platform });
+      for (const pipe of [child?.stdout, child?.stderr]) try { pipe?.destroy(); } catch { /* already closed */ }
+      settle(err);
+    };
     try {
-      child = spawn(file, args, { cwd, env, shell: false, windowsHide: true, detached: platform !== "win32", stdio: ["ignore", "pipe", "ignore"] });
+      child = spawnImpl(file, args, { cwd, env, shell: false, windowsHide: true, detached: platform !== "win32", stdio: ["ignore", "pipe", "ignore"] });
     } catch (e) { return settle(e); }
     timer = setTimeout(() => abandon(new Error("version probe timed out")), timeoutMs);
     child.once("error", e => settle(e));
@@ -232,7 +246,7 @@ function guestCliCheck(route, opts, verify) {
   const cmd = spec.cli ?? route.cli;
   const finish = v => {
     const head = (GUEST_CLI_FAIL_REASONS[v.reason] ?? GUEST_CLI_FAIL_REASONS.unreadable)(cmd);
-    if (v.reason) return { versions, reason: `${head} (the tools-off proof covers ${versions.join(", ")})` };
+    if (v.reason) return { versions, reason: `${head} (the tools-off proof covers ${versions.join(", ")})`, ...(v.reason === "pending" && { pending: true }) };
     if (!versions.includes(v.version)) return { versions, reason: `unavailable: ${v.version} is not the tools-off-probed version (${versions.join(", ")}); re-probe it (${route.oneShotToolsOff.transcriptRef})` };
     return { versions, file: v.file, id: v.id };
   };
@@ -256,7 +270,8 @@ export const guestCliVerdict = (route, opts = {}) => guestCliCheck(route, opts, 
 export const guestCliVerdictAsync = async (route, opts = {}) =>
   guestCliCheck(route, opts, async (cmd, o, finish) => finish(await verifyGuestCli(cmd, o)));
 
-/** Await the version probes every version-bound seat needs (one per route), so a following guestSeats/findSeat is fresh. */
+/** Await the version probes every version-bound seat needs (one per route), so a following guestSeats/findSeat is fresh.
+ * A route blocked on this platform is never probed (round 4 M3). */
 export async function warmGuestSeats(capOpts = {}) {
   const routes = new Set();
   try {
@@ -264,7 +279,7 @@ export async function warmGuestSeats(capOpts = {}) {
       for (const row of entry.models) {
         if (row.status !== "active" && row.status !== "trial") continue;
         const route = guestEntry({ provider, model: row.id }, capOpts);
-        if (guestCliVersions(route)) routes.add(route);
+        if (guestCliVersions(route) && !guestPlatformBlocked(route, capOpts.platform ?? process.platform)) routes.add(route);
       }
     }
     await Promise.all([...routes].map(route => guestCliVerdictAsync(route, capOpts)));
@@ -279,11 +294,11 @@ export async function warmGuestSeat(guest, capOpts = {}) {
     const providers = capOpts.providers ?? PROVIDERS;
     if (!provider || !model || !Object.hasOwn(providers, provider)) return;
     const row = providers[provider].models.find(m => m.id.toLowerCase() === model);
-    if (row) await guestCliVerdictAsync(guestEntry({ provider, model: row.id }, capOpts), capOpts);
+    if (!row) return;
+    const route = guestEntry({ provider, model: row.id }, capOpts);
+    if (!guestPlatformBlocked(route, capOpts.platform ?? process.platform)) await guestCliVerdictAsync(route, capOpts);
   } catch { /* the sync check that follows reports the reason */ }
 }
-
-const guestCliVersionReason = (route, opts) => guestCliVerdict(route, opts).reason;
 
 // A persistent/manual cap outranks any usage reading (a healthy 5% sample must not hide it); only acp seats take
 // live usage (explicit opts.usageProviders, else the live quota); legacy CLI/HTTP seats always get an empty list.
@@ -305,7 +320,7 @@ export function guestSeats(capOpts = {}) {
       const seat = { provider, model: row.id, family: row.family, label: row.label || row.id, available: false };
       const route = guestEntry(seat, opts);
       const tools = getAllowedGuestTools(route, row.id);
-      let versionReason;
+      let version;
       // An acp seat reads live quota (the Review row / failover source) unless the caller injects readings.
       const acp = route.oneShotGuest?.kind === "acp";
       seat.toolsAllowed = tools ?? [];
@@ -319,13 +334,34 @@ export function guestSeats(capOpts = {}) {
       // Model eligibility first: an out-of-scope model keeps its own reason; the platform reason is only for eligible seats.
       else if (tools === null) {
         seat.reason = route.oneShotGuestReason ?? (guestModelUnprobed(route, row.id) ? UNPROBED_MODEL_REASON : NO_TOOLS_REASON);
-      } else if ((versionReason = guestCliVersionReason(route, opts))) seat.reason = versionReason;
-      else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) seat.reason = GROK_WIN32_REASON;
-      else seat.available = true;
+      } else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) {
+        // Before the version check: a seat blocked on this platform never starts a probe (round 4 M3).
+        seat.reason = route.oneShotGuest?.kind === "acp" ? GROK_WIN32_REASON : CLI_PROBE_WIN32_REASON;
+      } else if ((version = guestCliVerdict(route, opts)).reason) {
+        seat.reason = version.reason;
+        // Not a verdict yet: the probe is running. Clients re-fetch and hold launch/send while any requested seat is pending.
+        if (version.pending) seat.pending = true;
+      } else seat.available = true;
       out.push(seat);
     }
   }
   return out;
+}
+
+/** How long the seat list waits for running version probes before it answers with `pending` seats (round 4 M1). */
+export const GUEST_SEAT_LIST_WAIT_MS = 1500;
+
+/**
+ * The seat list for the API: guestSeats, but when a seat is pending (its version probe is running) wait up to `waitMs` for
+ * the probes, then list again. A seat still pending after that stays `pending: true`; the client re-fetches.
+ */
+export async function listGuestSeats(capOpts = {}, { waitMs = GUEST_SEAT_LIST_WAIT_MS } = {}) {
+  const seats = guestSeats(capOpts);
+  if (!seats.some(s => s.pending) || !(waitMs > 0)) return seats;
+  let timer;
+  await Promise.race([warmGuestSeats(capOpts), new Promise(r => { timer = setTimeout(r, waitMs); timer.unref?.(); })]);
+  clearTimeout(timer);
+  return guestSeats(capOpts);
 }
 
 /** The seat exactly matching `guest` ({ provider, model }) from the registry, or null (arbitrary model strings never run). */
@@ -645,6 +681,9 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
   // idea-2923 M1: a version-bound route is resolved and verified here, per dispatch, before anything is staged; the
   // verified realpath is what spawns (re-checked unchanged right before the spawn), never a fresh PATH lookup.
   const gate = await guestCliVerdictAsync(entry, capOpts ?? {});
+  // Round 4 M2: a stop or the run deadline can fire while the probe is awaited. An abort listener added later never fires
+  // for an already-aborted signal, so re-check here and again right before the spawn: a cancelled run never launches.
+  signal.throwIfAborted();
   if (gate.reason) throw new Error(gate.reason);
   const base = entry.oneShotGuest;
   // Only the proven image spec swaps argv; command, auth files and env stay the text transport's.
@@ -664,6 +703,7 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
     copyGuestAuth(spec, home);
     writeGuestModelCatalog(spec, home, model);
     if (gate.file && !guestCliUnchanged(gate.file, gate.id)) throw new Error(`unavailable: \`${cmd}\` changed after its version was verified; retry`);
+    signal.throwIfAborted();
     child = spawnNoShell(cmd, args, {
       cwd, env: guestEnv(spec, home),
       ...(gate.file ? { resolved: { file: gate.file, args: [] } } : spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
@@ -675,6 +715,7 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
       let stderrBytes = 0;
       abort = () => { reject(signal.reason); killTree(child); };
       signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) return abort(); // never wait on a run whose stop already fired
       child.stdout?.on("data", chunk => {
         if (!out.append(chunk)) reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
       });
@@ -962,7 +1003,8 @@ const forbidden = (ctx, res) => ctx.sendJson(res, 403, { ok: false, error: "forb
 export async function handleCouncilSeats(req, res, ctx) {
   if (!ctx.owner) return forbidden(ctx, res);
   if (req.method !== "GET") return ctx.sendJson(res, 405, { ok: false, error: "method not allowed" });
-  return ctx.sendJson(res, 200, { ok: true, seats: guestSeats(ctx.capOpts), preamble: GUEST_PREAMBLE, limits: { maxPacketChars: MAX_PACKET_CHARS, maxOutputChars: MAX_OUTPUT_CHARS } });
+  const seats = await listGuestSeats(ctx.capOpts, { waitMs: ctx.seatWaitMs });
+  return ctx.sendJson(res, 200, { ok: true, seats, preamble: GUEST_PREAMBLE, limits: { maxPacketChars: MAX_PACKET_CHARS, maxOutputChars: MAX_OUTPUT_CHARS } });
 }
 
 export async function handleCouncilAsks(req, res, ctx) {
