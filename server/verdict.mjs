@@ -70,6 +70,8 @@ const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("m
 const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + kvPrefix(EMPH_MARK) + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
   `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
+/** idea-2838: the head of a numeric PASS (3 or 4 counts), with or without a target, for contradictoryPass. */
+const NUMERIC_PASS_HEAD_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "PASS[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?)(?![\\d/])");
 /** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
 const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
 /** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold,
@@ -171,6 +173,9 @@ export function parseVerdictLine(line) {
     // idea-2408: C/H/M/L folds critical into high, so every consumer (gate, digest tag) sees the canonical H/M/L shape.
     const [high, medium, low] = counts.length === 4 ? [counts[0] + counts[1], counts[2], counts[3]] : counts;
     if (![high, medium, low].every(Number.isSafeInteger)) return null;
+    // idea-2838: a PASS that reports a critical or high finding contradicts itself and is not a verdict (as the key=value
+    // form, idea-2827); scanVerdicts makes it block the whole message.
+    if (verdict === "PASS" && high > 0) return null;
     return { verdict, high, medium, low, severity: null, hash, ...(range && { base: range[0] }) };
   }
   if (range || target.startsWith("plan:")) return null;
@@ -212,9 +217,16 @@ function verdictHead(line) {
   return parseKvVerdictLine(s) ? KV_PARSE_RE.exec(s)[0] : null;
 }
 
-/** idea-2827: a key=value PASS that reports crit or major findings (with or without a target). */
-function contradictoryKvPass(line) {
-  const m = KV_HEAD_RE.exec(String(line ?? ""));
+/** idea-2827/2838: a PASS that reports crit/critical or major/high findings (with or without a target): the key=value form,
+ * or the numeric H/M/L or C/H/M/L form (C + H > 0). */
+function contradictoryPass(line) {
+  const s = String(line ?? "");
+  const n = NUMERIC_PASS_HEAD_RE.exec(s);
+  if (n) {
+    const counts = n[1].split("/").map(Number);
+    return (counts.length === 4 ? counts[0] + counts[1] : counts[0]) > 0;
+  }
+  const m = KV_HEAD_RE.exec(s);
   const counts = m && m[1].toUpperCase() === "PASS" && kvCounts(m[2]);
   return Boolean(counts && (counts.crit || counts.major));
 }
@@ -277,8 +289,9 @@ function scanVerdicts(text) {
       entries.push({ line: raw.trimEnd(), verdict });
       if (verdict.verdict === "FAIL") firstFail ??= raw.trim();
     }
-    // idea-2827: a key=value FAIL without the colon, or a PASS reporting crit/major findings, blocks like a malformed FAIL.
-    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryKvPass(raw)) {
+    // idea-2827/2838: a key=value FAIL without the colon, or a PASS (either form) reporting crit/high findings, blocks like a
+    // malformed FAIL.
+    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryPass(raw)) {
       malformedFail = true;
       firstFail ??= raw.trim();
     }

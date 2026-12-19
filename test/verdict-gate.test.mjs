@@ -504,7 +504,8 @@ test("idea-2408 parseVerdictLine: a 4-count C/H/M/L line folds critical into hig
   assert.deepEqual(parseVerdictLine("PASS 0/0/0/2 ea5e2799"), { verdict: "PASS", high: 0, medium: 0, low: 2, severity: null, hash: "ea5e2799" });
   assert.deepEqual(parseVerdictLine("FAIL 0/1/1/2 abc1234"), { verdict: "FAIL", high: 1, medium: 1, low: 2, severity: null, hash: "abc1234" });
   assert.deepEqual(parseVerdictLine("FAIL 2/1/0/3 abc1234"), { verdict: "FAIL", high: 3, medium: 0, low: 3, severity: null, hash: "abc1234" }, "C>0 folds into H");
-  assert.deepEqual(parseVerdictLine("PASS 1/0/0/0 abc1234"), { verdict: "PASS", high: 1, medium: 0, low: 0, severity: null, hash: "abc1234" }, "a PASS with C>0 stays PASS (H=1)");
+  // idea-2838: a PASS reporting a critical (or high) finding contradicts itself: not a verdict, as the key=value form.
+  assert.equal(parseVerdictLine("PASS 1/0/0/0 abc1234"), null, "a PASS with C>0 is not a verdict");
   assert.deepEqual(parseVerdictLine("**VERDICT:** PASS 0/0/0/2 9c961780"), { verdict: "PASS", high: 0, medium: 0, low: 2, severity: null, hash: "9c961780" }, "prefix + bold");
   assert.deepEqual(parseVerdictLine("PASS 0/0/0/1 docs:docs/lanes/x/SPEC.md"), { verdict: "PASS", high: 0, medium: 0, low: 1, severity: null, hash: "docs:docs/lanes/x/SPEC.md" }, "docs target");
   assert.equal(parseVerdictLine("PASS 0/2 abc1234"), null, "2-count stays unparsed");
@@ -526,8 +527,8 @@ test("idea-2408 evaluateVerdictGate: 4-count PASS on the tip passes, FAIL fails 
   assert.equal(gate("PASS 0/0/0/2 9c961780\nFAIL 0/1/0/0 9c961780").code, GATE_EXIT.fail, "fail closed across forms");
   const stale = gate("PASS 0/0/0/2 ea5e2799", { branch: "unit-x" });
   assert.equal(stale.code, GATE_EXIT.staleHash);
-  // A 4-count PASS with C+H>0 behaves exactly as a 3-count PASS with H>0 does: both pass the gate on the tip.
-  assert.equal(gate("PASS 1/0/0/0 9c961780").code, gate("PASS 1/0/0 9c961780").code);
+  // idea-2838: a 4-count PASS with C+H>0 behaves exactly as a 3-count PASS with H>0 does: neither passes (fail closed).
+  assert.equal(gate("PASS 1/0/0/0 9c961780").code, GATE_EXIT.noVerdict);
   assert.equal(gate("PASS 1/0/0/0 9c961780").reason, gate("PASS 1/0/0 9c961780").reason);
   assert.equal(gate("PASS 0/0/0/0/2 9c961780").code, GATE_EXIT.noVerdict, "5-count is not a verdict");
 });
@@ -1141,6 +1142,29 @@ test("idea-2827 evaluateVerdictGate: key=value PASS on the tip passes; FAIL, cri
   assert.equal(gate("VERDICT FAIL crit=0 major=1 minor=0 9c961780\nPASS 0/0/0 9c961780").code, GATE_EXIT.fail);
   const notReviewer = { id: "rn-i", labels: { profile: "Implement" } };
   assert.equal(evaluateVerdictGate({ agent: notReviewer, lastMessage: "PASS crit=0 major=0 minor=0 9c961780", tip }).code, GATE_EXIT.notReviewer);
+});
+
+test("idea-2838: a numeric PASS reporting crit/high findings fails closed like the key=value form", () => {
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  const rev = { id: "rn-r", title: "Review - Haiku", labels: { profile: "Review - Haiku" } };
+  const gate = (msg) => evaluateVerdictGate({ agent: rev, lastMessage: msg, tip });
+  for (const line of ["PASS 1/0/0/0 9c961780", "PASS 0/1/0/0 9c961780", "PASS 1/0/0 9c961780", "VERDICT: PASS 2/0/1 9c961780", "**PASS 0/3/0/0 9c961780**"]) {
+    assert.equal(parseVerdictLine(line.replace(/\*\*/g, "")), null, line);
+    assert.equal(gate(line).code, GATE_EXIT.noVerdict, line);
+    // a contradictory PASS blocks the whole message, even beside a clean line, and reads as a failure
+    assert.equal(gate(`PASS 0/0/0 9c961780\n${line}`).code, GATE_EXIT.noVerdict, line);
+    assert.equal(reportsFailure(line), true, line);
+    assert.equal(attestedVerdict({ worker: rev, workerText: line }), null, line);
+  }
+  // tipless contradictory PASS also blocks a clean line
+  assert.equal(gate("PASS 0/0/0 9c961780\nPASS 1/0/0").code, GATE_EXIT.noVerdict);
+  // medium/low findings still pass; FAIL with highs is still a FAIL
+  assert.equal(gate("PASS 0/0/2/3 9c961780").code, GATE_EXIT.pass);
+  assert.equal(gate("PASS 0/2/3 9c961780").code, GATE_EXIT.pass);
+  assert.equal(gate("FAIL 1/0/0/0 9c961780").code, GATE_EXIT.fail);
+  assert.equal(reportsFailure("PASS 0/0/1 9c961780"), false);
+  // a recorded log entry carrying such a line is not a recorded PASS
+  assert.equal(latestRecordedVerdict([{ type: "done", verdict: { reviewer: "rn-r", line: "PASS 1/0/0/0 9c961780" } }], tip), null);
 });
 
 test("idea-2827: repeats count once, equal numeric lines agree, and different counts or targets conflict", () => {
