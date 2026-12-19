@@ -14,7 +14,7 @@ mkdirSync(tmpRoot, { recursive: true });
 const dir = mkdtempSync(path.join(tmpRoot, "wf-station-"));
 const src = (n) => fileURLToPath(new URL(`../src/${n}`, import.meta.url));
 const reactUrl = JSON.stringify(import.meta.resolve("react"));
-const NAMES = ["wireframeGrid", "wireframeSamples", "wireframeStationLogic", "WireframeCanvas", "WireframeStation", "stations/wireframe", "mockStationLogic", "stations/wireframeMockTab"];
+const NAMES = ["wireframeGrid", "wireframeSamples", "wireframeStationLogic", "wireframeDiff", "WireframeCanvas", "WireframeStation", "stations/wireframe", "mockStationLogic", "stations/wireframeMockTab"];
 const compile = (rel) => {
   const ext = ["WireframeCanvas", "WireframeStation"].includes(rel) ? "tsx" : "ts";
   let code = transformSync(`${rel}.${ext}`, readFileSync(src(`${rel}.${ext}`), "utf8"), { lang: ext, jsx: { runtime: "classic" } }).code;
@@ -212,7 +212,7 @@ test("descriptor + tab ids round trip", () => {
 
 // ---- render (server-render, as the repo's other component tests do; no DOM library is installed) ----
 const html = (p) => renderToStaticMarkup(React.createElement(Body, { project: "t", ...p }));
-test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, inspector, disabled diff", () => {
+test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, inspector, live diff + Blueprint buttons", () => {
   const h = html({ screenId: "settings" });
   assert.match(h, /data-testid="wireframe-station"/); assert.match(h, /Desktop frame · 24 × 16/);
   assert.equal((h.match(/class="wf-stamp"/g) || []).length, 12);
@@ -221,7 +221,8 @@ test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, insp
   assert.match(h, /Delete Provider limits/); assert.match(h, /class="wf-rh"/);
   assert.match(h, /<em>Hero focus<\/em>/);
   assert.match(h, /Selected box/); assert.equal((h.match(/class="wf-pre/g) || []).length, 8);
-  assert.match(h, /data-testid="wf-diff"[^>]*disabled|disabled=""[^>]*data-testid="wf-diff"/);
+  assert.match(h, /<button[^>]*aria-pressed="false"[^>]*data-testid="wf-diff"/); assert.doesNotMatch(h, /data-testid="wf-diff"[^>]*disabled/);
+  assert.match(h, /data-testid="wf-blueprint"/); assert.doesNotMatch(h, /data-testid="wf-diff-note"/);
   assert.match(h, /Empty space \d+%/); assert.match(h, /Riffs from the chat land here/);
   assert.doesNotMatch(h, /wf-pkt/); assert.doesNotMatch(h, /data-testid="wf-brief"/);
   for (const k of G.GRID_KINDS) assert.match(h, new RegExp(`<option value="${k}"`));

@@ -26,6 +26,8 @@ const place = (r: Rect, cols: number, rows: number): CSSProperties => ({ left: p
 export type CanvasProps = {
   cols: number; rows: number; boxes: readonly Box[]; selId: string | null; readOnly: boolean;
   overlaps: ReadonlySet<string>; pockets: readonly Rect[];
+  /** Diff vs built (U3): box id -> what differs in the build. */
+  diffs?: ReadonlyMap<string, string>;
   onSelect: (id: string) => void; onDelete: (id: string) => void;
   onRect: (id: string, r: Rect, verb: "Moved" | "Resized") => void;
   onDraw: (r: Rect) => void; onDrop: (kind: GridKind, x: number, y: number) => void;
@@ -134,7 +136,7 @@ export default function WireframeCanvas(p: CanvasProps) {
           return (
             <div
               key={b.id} data-box={b.id} title={`Box: ${b.title}`}
-              className={`wf-box${on ? " on" : ""}${p.overlaps.has(b.id) ? " ovl" : ""}${drag?.id === b.id ? " live" : ""}`}
+              className={`wf-box${on ? " on" : ""}${p.overlaps.has(b.id) ? " ovl" : ""}${p.diffs?.has(b.id) ? " dif" : ""}${drag?.id === b.id ? " live" : ""}`}
               style={{ ...place(b, cols, rows), "--kc": `var(--wf-${a[4]})` } as CSSProperties}
               {...(readOnly ? {} : { role: "button", tabIndex: 0, "aria-label": `Box ${b.title}`, "aria-pressed": on, onKeyDown: (e: RKey<HTMLDivElement>) => boxKey(e, src), onFocus: () => p.onSelect(b.id) })}
             >
@@ -147,6 +149,7 @@ export default function WireframeCanvas(p: CanvasProps) {
                 {b.intent ? <span className="wf-note">{b.intent}</span> : null}
                 {b.steer.length ? <span className="wf-tags">{b.steer.map((t) => <em key={t}>{t}</em>)}</span> : null}
               </div>
+              {p.diffs?.has(b.id) ? <span className="wf-diff" data-testid="wf-diff-note">≠ {p.diffs.get(b.id)}</span> : null}
               {!readOnly && <span className="wf-rh" aria-hidden="true" />}
             </div>
           );

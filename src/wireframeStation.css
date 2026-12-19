@@ -78,6 +78,9 @@
 .wf-box:hover { border-color: var(--wf-tx3); border-left-color: var(--kc); }
 .wf-box.on { border-color: var(--wf-mint); border-left-color: var(--kc); box-shadow: 0 0 0 1px var(--wf-mint); z-index: 3; }
 .wf-box.ovl { border-color: var(--wf-coral); border-left-color: var(--wf-coral); }
+.wf-box.dif { border-color: var(--wf-coral); }
+.wf-btn.danger { border-color: var(--wf-coral); color: var(--wf-coral); }
+.wf-diff { position: absolute; right: 4px; bottom: 4px; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 3px; background: var(--wf-coral); color: var(--bg, #111); max-width: calc(100% - 8px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wf-box.live { z-index: 4; opacity: .92; }
 .wf-bh { display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px 2px 3px; font-size: 12px; flex: none; background: linear-gradient(var(--wf-p3), transparent); }
 .wf-bh b { flex: 1 1 auto; font-weight: 650; }
