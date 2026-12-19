@@ -1,3 +1,4 @@
+import { notifyBugsHits } from "./shellV2BugsHits.ts";
 import type { ReturnDigest } from "./returnDigest";
 
 export type TryBuild = { versionId: string; label: string; href: string };
@@ -55,5 +56,6 @@ export async function sendTryHit({ projectId, build, text, tag, clientReportId }
   if (!response.ok || result?.ok !== true || typeof result.cardId !== "string" || !result.cardId) {
     throw new TryHitError("Could not confirm the hit. Send again to retry.");
   }
+  notifyBugsHits(projectId);
   return { cardId: result.cardId, delivered: result.delivered === true };
 }
