@@ -207,6 +207,7 @@ export type UsageData = {
   floor?: Floor;
   savings?: Savings;
   byWorkflow?: WorkflowRow[];
+  cheapPool?: CheapPool | null;
   squad?: string | null;
   squads?: string[];
   autonomy?: Autonomy;
@@ -637,6 +638,41 @@ export function efficiencySummary(cohorts: { recent: { firstTryPassRate?: number
   if (cohorts) parts.push(`1st-try PASS ${pctText(cohorts.recent.firstTryPassRate)}`);
   if (floor) parts.push(`clean ${pctText(floor.cleanShare)} (${usdText(floor.cleanCostPerUnit)}/unit)`);
   return parts.join(" · ");
+}
+
+/** usa-127: cheapPool export block (server/providers-catalog.mjs buildCheapPool). Every number may be null = unknown, never 0. */
+export type CheapPoolWeek = { week: string; partial?: boolean; coverage?: { daysMissingPoolSplit?: number } | null; pricing?: string | null; runs?: number | null; tokens?: number | null; actualUsd?: number | null; claudeEquivUsd?: number | null; gptEquivUsd?: number | null; savedUsd?: number | null; firstTryPassRate?: number | null; reviewedUnits?: number | null; n?: number | null; smallSample?: boolean };
+export type CheapPool = { scope?: { activity?: string; passRate?: string } | null; pools?: string[]; baseline?: string; weeks?: CheapPoolWeek[]; poolLimits?: { pool: string; window: string; usedPct: number }[]; note?: string };
+export type CheapPoolRow = { week: string; partial: boolean; pricing: string; runs: string; tokens: string; claudeEquiv: string; gptEquiv: string; passRate: string; smallSample: boolean; gaps: number };
+
+/** One display row per ISO week, newest first. Null/undefined renders as an em dash, never 0. */
+export function cheapPoolRows(cp: CheapPool | null | undefined): CheapPoolRow[] {
+  const num = (v: number | null | undefined, f: (n: number) => string) => (v === null || v === undefined || !Number.isFinite(v) ? "—" : f(v));
+  return (cp?.weeks ?? []).map((w) => ({
+    week: w.week,
+    partial: !!w.partial,
+    pricing: w.pricing ?? "—",
+    runs: num(w.runs, (n) => String(Math.round(n))),
+    tokens: tokText(w.tokens),
+    claudeEquiv: usdText(w.claudeEquivUsd),
+    gptEquiv: usdText(w.gptEquivUsd),
+    passRate: pctText(w.firstTryPassRate),
+    smallSample: w.firstTryPassRate !== null && w.firstTryPassRate !== undefined && (w.smallSample === true || (w.n ?? 0) < 5) && (w.n ?? 0) > 0,
+    gaps: w.coverage?.daysMissingPoolSplit ?? 0,
+  })).reverse();
+}
+
+export function cheapPoolLimitsText(cp: CheapPool | null | undefined): string {
+  const l = cp?.poolLimits ?? [];
+  return l.length ? l.map((x) => `${x.pool} ${x.window} ${Math.round(x.usedPct)}%`).join(" · ") : "";
+}
+
+/** Collapsed-header summary: newest week with data. */
+export function cheapPoolSummary(cp: CheapPool | null | undefined): string {
+  const rows = cheapPoolRows(cp);
+  if (!rows.length) return "no data";
+  const r = rows.find((x) => x.runs !== "—") ?? rows[0];
+  return `${r.week}: ${r.runs} runs · Claude-equiv ${r.claudeEquiv}`;
 }
 
 /** Persistence key for a collapsible dashboard section. */

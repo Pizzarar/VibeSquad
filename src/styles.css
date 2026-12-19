@@ -7391,3 +7391,10 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 .phone-actions dd { margin: 0 0 6px; min-width: 0; }
 .phone-actions code { overflow-wrap: anywhere; }
 .phone-actions:has(.boring-proposals-waiting) .phone-actions-empty { display: none; }  /* "Just authorized" cards still on screen: not an empty Decide */
+
+/* usa-127 cheap-pool section */
+.usage-cheap-pool > summary { cursor: pointer; }
+.usage-cheap-pool-table { width: 100%; }
+.usage-cheap-pool-note { display: block; font-weight: 400; white-space: normal; line-height: 1.3; }
+.usage-cheap-pool-table + *, .usage-cheap-pool .usage-table-wrap + * { margin-top: 4px; }
+@media (max-width: 480px) { .usage-cheap-pool-table th, .usage-cheap-pool-table td { padding: 5px 6px; } .usage-cheap-pool-table th[scope="row"] { max-width: 120px; } }
