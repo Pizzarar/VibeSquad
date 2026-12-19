@@ -7,6 +7,7 @@ import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file
 import { loadRegistry, resolveTeam as resolveRegistryTeam } from "./registry-resolve.mjs";
 export { DEFAULT_FOLDERS, foldersOf, isTeamAsleep, readTeamsConfig, asleepTeamIds } from "./teams-file.mjs";
 import { isHubLane, BUG_LANE_FALLBACK_IDS, AUDIT_LANE_FALLBACK_IDS, laneKindOf, findBugLane, findAuditLane, isHiddenLane, cleanLaneCode, laneCodeCandidates, laneCodesForTeam, freezeLaneCodes } from "./lane-pure.mjs";
+export { isThrowawayLane } from "./lane-pure.mjs";
 export { isHubLane, BUG_LANE_FALLBACK_IDS, AUDIT_LANE_FALLBACK_IDS, laneKindOf, findBugLane, findAuditLane, isHiddenLane, cleanLaneCode, laneCodeCandidates, laneCodesForTeam, freezeLaneCodes };
 
 // import.meta.url is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
@@ -76,16 +77,6 @@ export function isRetiredRole(roleValue) {
   const r = String(roleValue ?? "").trim().toLowerCase();
   if (!r) return false;
   return r.startsWith("former-") || r === "old-lead" || r === "retired" || r === "old";
-}
-
-/**
- * Throwaway/temporary lane slugs (`*-tmp`, `*-scratch`, `tmp-*`, `scratch-*`, `walk-*`).
- * These keep their own lane label instead of being folded into the cwd lane.
- */
-export function isThrowawayLane(laneValue) {
-  const l = String(laneValue ?? "").trim().toLowerCase();
-  if (!l) return false;
-  return /(^|[-_])(tmp|temp|scratch)$/.test(l) || /^(tmp|temp|scratch|walk)[-_]/.test(l);
 }
 
 /**

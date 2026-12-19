@@ -378,7 +378,6 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
           <h2 className="shell-v2-track-title">Promise track</h2>
           {empty ? (
             <div className="shell-v2-track-empty">
-              <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />
               <span data-testid="shell-v2-track-empty">
                 {!owner ? "Promise progress is shown to the owner."
                   : loadError ? "Could not load Promise progress."

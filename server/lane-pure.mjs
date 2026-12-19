@@ -2,6 +2,16 @@
 // Keep it that way: server/file-lock.mjs and server/teams-file.mjs must never reach src/ (test/client-bundle-guard.test.mjs).
 import { takenLaneIds, uniqueLaneId } from "./pin-ideas.mjs";
 
+/**
+ * Throwaway/temporary lane slugs (`*-tmp`, `*-scratch`, `tmp-*`, `scratch-*`, `walk-*`).
+ * These keep their own lane label instead of being folded into the cwd lane.
+ */
+export function isThrowawayLane(laneValue) {
+  const l = String(laneValue ?? "").trim().toLowerCase();
+  if (!l) return false;
+  return /(^|[-_])(tmp|temp|scratch)$/.test(l) || /^(tmp|temp|scratch|walk)[-_]/.test(l);
+}
+
 /** Mirror of isHubLane in src/teams.ts: explicit `hub: true`, else the lane whose id is the Squad id when no lane is flagged. */
 export function isHubLane(team, lane) {
   if (lane?.hub === true) return true;

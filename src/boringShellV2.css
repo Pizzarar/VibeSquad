@@ -154,8 +154,6 @@ html[data-vibe="boring"] .shell-v2-segment-fold {
   font-size: var(--t-small);
   white-space: nowrap;
 }
-html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-row { align-items: flex-end; }
-html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-title { padding-block-end: 4px; }
 html[data-vibe="boring"] .shell-v2-track-empty { display: grid; justify-items: start; gap: 4px; min-width: 0; padding-block: 4px; color: var(--text-2); }
 
 /* Card picker: every unresolved card by name and state, reachable even when the segments are clipped. */
@@ -271,15 +269,12 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
 }
 
 /* U4 desktop workspace */
-html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-row { align-items: center; }
-html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-title { padding-block-end: 0; }
 html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-empty {
   display: flex;
   align-items: center;
   gap: 8px;
   padding-block: 0;
 }
-html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-slot-vignette { display: none; }
 
 html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) { overflow-y: auto; }
 html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) > * { flex-shrink: 0; }

@@ -168,12 +168,13 @@ for (const theme of ["dark", "light"]) {
         await page.evaluate(() => { localStorage.removeItem("vs.plain"); window.dispatchEvent(new Event("vs:plain-changed")); document.querySelector("#art-probe").remove(); });
         await page.waitForFunction(() => !("plain" in document.documentElement.dataset));
 
-        // Empty track: the vignette box sits above the empty-state text.
+        // Empty track: keep the text inline with the track title.
         status = { projects: {}, work: [] };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
         await id("shell-v2-track-empty").waitFor();
         assert.match(await id("shell-v2-track-empty").innerText(), /^No scheduled work in VibeSquad yet · \+1 exploring$/);
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-vignette")), [160, 120]);
+        const [, emptyTrackHeight] = await box(id("shell-v2-track"));
+        assert.ok(emptyTrackHeight <= 52, `Empty Promise track is ${emptyTrackHeight}px tall`);
         assert.equal(await id("boring-spend-usd").innerText(), "$0");
         await shot("v2-empty");
 
