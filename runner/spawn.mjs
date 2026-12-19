@@ -133,8 +133,8 @@ export function killPidTree(pid, { platform = process.platform, spawnImpl = spaw
 }
 
 // killPidTree, resolved once the tree kill finished, with a distinct result: 'closed' (confirmed gone), 'timeout' (not
-// confirmed within timeoutMs) or 'failed' (refused / kill or taskkill failed). Windows: taskkill exit 0 (or 128 = already gone)
-// is closed. POSIX: signal the group (killPidTree), then poll until the group and the leader are gone, bounded by timeoutMs.
+// confirmed within timeoutMs) or 'failed' (refused / kill or taskkill failed). Windows: taskkill exit 0 is closed; any non-zero exit
+// (including 128, leader not found: descendants unknown) is 'failed', not confirmed. POSIX: signal the group (killPidTree), then poll until the group and the leader are gone, bounded by timeoutMs.
 // posix.aliveImpl(pid) overrides the liveness probe (tests).
 export function killPidTreeWait(pid, { timeoutMs = 5000, pollMs = 25, ...opts } = {}) {
   const win = (opts.platform ?? process.platform) === 'win32';
@@ -142,7 +142,7 @@ export function killPidTreeWait(pid, { timeoutMs = 5000, pollMs = 25, ...opts } 
     let settled = false;
     const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
     const timer = setTimeout(() => finish('timeout'), timeoutMs);
-    const onDone = win ? (code) => finish(code === 0 || code === 128 ? 'closed' : 'failed') : undefined;
+    const onDone = win ? (code) => finish(code === 0 ? 'closed' : 'failed') : undefined;
     let sync;
     try { sync = killPidTree(pid, { ...opts, onDone }); } catch { sync = false; }
     if (!sync) return finish('failed');

@@ -73,7 +73,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     if (child.pid) onDispatch?.();
     else child.once("spawn", () => onDispatch?.());
     return await new Promise((resolve, reject) => {
-      let sessionId, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode, latestMode;
+      let sessionId, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode, latestMode, modeSeq = 0;
       const pending = new Map();
       const fail = (e) => { if (!done) { done = true; reject(e); } };
       abort = () => { fail(signal.reason ?? new Error("aborted")); killTree(child); };
@@ -83,7 +83,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         const id = nextId++;
         const timer = setTimeout(() => { pending.delete(id); rej(new Error(`${method} timed out`)); }, ms);
         timer.unref?.();
-        pending.set(id, { res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } });
+        pending.set(id, { seq: modeSeq, res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } });
         write({ id, method, params });
       });
       const onLine = (line) => {
@@ -100,11 +100,15 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         } else if (m.method === "session/update") {
           const u = m.params?.update;
           if (u?.sessionUpdate === "current_mode_update") {
-            if (!sessionId || m.params?.sessionId !== sessionId) return; reportedMode = u.currentModeId; latestMode = u.currentModeId; wakeMode?.(); }
+            if (!sessionId || m.params?.sessionId !== sessionId) return; reportedMode = u.currentModeId; latestMode = u.currentModeId; modeSeq++; wakeMode?.(); }
           else if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
           else if (u?.sessionUpdate === "tool_call") log("tool-call", { id: String(u.toolCallId ?? ""), tool: typeof u.title === "string" ? u.title.slice(0, 200) : null, kind: u.kind ?? null });
         } else if (m.id !== undefined && pending.has(m.id)) {
           const p = pending.get(m.id); pending.delete(m.id);
+          // Mode state is updated strictly in stdout receive order (replies and notifications alike), with a sequence number.
+          const rm = m.error ? undefined : replyMode(m.result);
+          // A reply issued before a newer mode notification is stale: it can't overwrite that notification (a reply's mode only counts if no notification arrived since its request was sent).
+          if (rm && (m.result?.sessionId == null || m.result.sessionId === sessionId) && (p.seq === modeSeq || rm !== (spec.mode ?? "ask"))) { latestMode = rm; modeSeq++; }
           if (m.error) p.rej(new Error(String(m.error.message ?? "ACP error"))); else p.res(m.result ?? {});
         }
       };
@@ -149,13 +153,10 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           }
           if (done) return;
           if (!modeConfirmed({ mode, reported: reportedMode, state, sessionId })) throw new Error(`guest ACP did not confirm mode ${mode}`);
-          latestMode = mode;
         }
         if (s.models?.currentModelId !== modelId) {
           if (!(s.models?.availableModels ?? []).some((x) => x.modelId === modelId)) throw new Error(`guest ACP model ${modelId} unavailable`);
-          const sm = await request("session/set_model", { sessionId, modelId });
-          const smMode = replyMode(sm);
-          if (smMode) latestMode = smMode;
+          await request("session/set_model", { sessionId, modelId });
         }
         // Last step before the prompt: the latest mode known for our session (any update or reply) must still be `mode`.
         if (done) return;

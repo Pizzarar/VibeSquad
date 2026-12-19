@@ -11,7 +11,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   if (m.method === "initialize") out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
   else if (m.method === "session/new") {
     note({ cwd: process.cwd(), paramsCwd: m.params.cwd, mcpServers: m.params.mcpServers });
-    out({ id: m.id, result: { sessionId, modes: { availableModes: [{ id: "default" }, { id: "ask" }] }, models: { currentModelId: mode === "modeflip" ? "other" : "grok-4.7", availableModels: [{ modelId: "grok-4.7" }, { modelId: "other" }] } } });
+    out({ id: m.id, result: { sessionId, modes: { availableModes: [{ id: "default" }, { id: "ask" }] }, models: { currentModelId: mode === "modeflip" || mode === "modeorder" ? "other" : "grok-4.7", availableModels: [{ modelId: "grok-4.7" }, { modelId: "other" }] } } });
   } else if (m.method === "session/set_mode") {
     note({ mode: m.params.modeId });
     if (mode === "wrongmode") out({ id: m.id, result: { modes: { currentModeId: "default" } } });
@@ -20,7 +20,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     else if (mode === "nomode") out({ id: m.id, result: {} });
     else { out({ id: m.id, result: {} }); out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: m.params.modeId } } }); }
   }
-  else if (m.method === "session/set_model") out({ id: m.id, result: mode === "modeflip" ? { modes: { currentModeId: "default" } } : {} });
+  else if (m.method === "session/set_model") {
+    if (mode === "modeorder") { out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "default" } } }); out({ id: m.id, result: { modes: { currentModeId: "ask" } } }); }
+    else out({ id: m.id, result: mode === "modeflip" ? { modes: { currentModeId: "default" } } : {} });
+  }
   else if (m.method === "session/prompt") {
     promptId = m.id;
     note({ prompted: true });

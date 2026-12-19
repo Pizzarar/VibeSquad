@@ -240,6 +240,14 @@ test("M1c: ask confirmed, then set_model reports default => no prompt is sent", 
   assert.equal(facts(out).some((f) => f.prompted), false, "prompt must not be sent");
 });
 
+test("M1d: default notification then a set_model reply still saying ask => no prompt (receive order)", async () => {
+  const out = path.join(work, "m1d.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("modeorder", out), capOpts: base, timeoutMs: 8000 });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /before prompt, not ask/);
+  assert.equal(facts(out).some((f) => f.prompted), false);
+});
+
 test("M4c: killPidTreeWait reports closed | timeout | failed (posix poll + win32 taskkill)", async () => {
   const { killPidTreeWait } = await import("../runner/spawn.mjs");
   const { EventEmitter } = await import("node:events");
@@ -254,6 +262,7 @@ test("M4c: killPidTreeWait reports closed | timeout | failed (posix poll + win32
   const tk = (code, err) => () => { const k = new EventEmitter(); k.unref = () => {}; setTimeout(() => err ? k.emit("error", new Error("x")) : k.emit("close", code), 10); return k; };
   assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(0) }), "closed");
   assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(1) }), "failed");
+  assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(128) }), "failed", "taskkill 128 (leader not found) is not confirmed closure");
   assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(0, true), killImpl: () => {} }), "failed");
   assert.equal(await killPidTreeWait(4242, { platform: "win32", timeoutMs: 100, spawnImpl: () => { const k = new EventEmitter(); k.unref = () => {}; return k; } }), "timeout");
 });
