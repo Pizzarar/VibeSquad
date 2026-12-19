@@ -2,9 +2,9 @@
 // @Dra M3b2: pasted HTML is stored as-is (fallback); any other text goes to a seat (spec -> v1, instruction -> next version).
 import { useCallback, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
-import type { MockVersion } from "./mockArtifactView";
+import { resolveSelected, type MockVersion } from "./mockArtifactView";
 import { addMockVersion, createMock, createMockFromSpec, getMock, listMockVersions, pinMock, riffMock } from "./mockApi";
-import { looksLikeHtml } from "./mockStationLogic";
+import { approveRun, looksLikeHtml, scriptsAllowed } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
 export default function MockStation({ project }: { project: string }) {
@@ -15,6 +15,8 @@ export default function MockStation({ project }: { project: string }) {
   const [error, setError] = useState<string | null>(null);
   const [spec, setSpec] = useState<string>("");
   const [note, setNote] = useState<string | null>(null);
+  // @Dra seat fix H2: versions the owner chose to run ("Run it"). Seat versions render script-less until approved here.
+  const [approved, setApproved] = useState<ReadonlySet<string>>(() => new Set());
 
   const run = useCallback(async (fn: () => Promise<void>) => {
     setBusy(true); setError(null); setNote(null);
@@ -57,11 +59,16 @@ export default function MockStation({ project }: { project: string }) {
     setNote(`Pinned v${version} as layout spec: ${r.file}`);
   });
 
+  const current = resolveSelected(versions, selected); // the version the pane shows
+  const allowed = scriptsAllowed(current, artifactId, approved);
+  const onRunScripts = (version: number) => { if (artifactId) setApproved(a => approveRun(a, artifactId, version)); };
+
   return (
     <div className="mock-station" data-testid="mock-station" style={{ padding: 12 }}>
       <h2>Mock station <small>({project})</small></h2>
       <MockArtifactPane versions={versions} selectedVersion={selected} busy={busy} error={error}
-        onCreate={onCreate} onRiff={onRiff} onPin={onPin} onSelect={onSelect} />
+        onCreate={onCreate} onRiff={onRiff} onPin={onPin} onSelect={onSelect}
+        scriptsAllowed={allowed} onRunScripts={onRunScripts} />
       {note ? <div role="status" data-testid="mock-note">{note}</div> : null}
     </div>
   );

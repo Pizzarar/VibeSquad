@@ -125,7 +125,7 @@ test("seat dispatcher: reads last reply, archives the seat, uses a worker label"
   const b = fakeBackend();
   assert.equal(await createSeatDispatch({ backend: b, home })("PROMPT", { label: "demo/x" }), "reply");
   const c = b.calls.find(x => x[0] === "create")[1];
-  assert.equal(c.initialPrompt, "PROMPT"); assert.equal(c.labels.role, "worker");
+  assert.equal(c.seatPrompt, "PROMPT"); assert.equal(c.initialPrompt, undefined); assert.equal(c.labels.role, "worker");
   assert.ok(b.calls.some(x => x[0] === "archive"));
 });
 test("seat dispatcher: timeout cancels and archives; exit is SEAT_FAILED; start failure SEAT_UNAVAILABLE", async () => {

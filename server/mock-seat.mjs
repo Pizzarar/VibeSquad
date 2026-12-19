@@ -6,10 +6,10 @@
 // --permission-mode dontAsk, and the runner gives it no VS_AGENT_TOKEN (runner/adapters/claude.mjs isTextOnlyAgent,
 // runner/runner.mjs agentEnv). Only Claude has that mode, so the seat is pinned to the Claude Implement rung; a provider
 // without it refuses the agent (runner.mjs requireTextOnlySupport) instead of starting it with tools.
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { TEXT_ONLY_LABEL } from "../runner/adapters/claude.mjs";
-import { SEAT_OWNER_READ } from "../runner/seat-transcript.mjs";
+import { SEAT_OWNER_READ, isSeatTranscript } from "../runner/seat-transcript.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
 import { readRoutingModes } from "./provider-failover.mjs";
@@ -45,6 +45,60 @@ export function seatSpawnConfig(providerOptions) {
 
 const abortError = () => new SeatError("SEAT_TIMEOUT", "Seat was cancelled");
 
+// @Dra seat fix M2: seats pending scrub. A seat's raw transcript (owner HTML / spec + reply) lives in the runner log until the
+// archive rewrites it, so every seat this server starts must end archived even when the request around it fails. The id is
+// written to a ledger the moment the runner returns it (RunnerBackend.createAgent onCreated, before any follow-up read that
+// can fail) and leaves the ledger only after an archive (= scrub) succeeds. recoverStrandedSeats() retries the ledger and
+// archives any unarchived seat on the roster that no dispatch of this process holds (a create whose answer never arrived);
+// it runs before every dispatch and once at server start (serve.mjs).
+const inFlight = new Set(); // seat ids a dispatch of this process still owns
+let creating = 0; // creates whose id is not known yet: the roster sweep waits for them
+const ledgerFile = (home) => path.join(home, "mock-seats", "pending-scrub.json");
+export function readSeatLedger(home) {
+  try {
+    const ids = JSON.parse(readFileSync(ledgerFile(home), "utf8"))?.ids;
+    return new Set(Array.isArray(ids) ? ids.filter((x) => typeof x === "string" && x) : []);
+  } catch { return new Set(); }
+}
+function writeSeatLedger(home, ids) {
+  const f = ledgerFile(home);
+  mkdirSync(path.dirname(f), { recursive: true });
+  const tmp = `${f}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ ids: [...ids] }), { mode: 0o600 });
+  renameSync(tmp, f);
+}
+const ledgerAdd = (home, id) => { const s = readSeatLedger(home); s.add(id); writeSeatLedger(home, s); };
+const ledgerDrop = (home, id) => { const s = readSeatLedger(home); if (s.delete(id)) writeSeatLedger(home, s); };
+const gone = (e) => e?.status === 404 || /no such agent/i.test(String(e?.message ?? e));
+
+/** Archive (and so scrub) one seat; true when it is archived or no longer exists. Drops it from the ledger then. */
+async function scrubSeat(b, home, id) {
+  try { await b.archiveAgent(id); } catch (e) {
+    if (!gone(e)) { console.warn(`[vibesquad] mock seat ${id}: archive failed, kept for retry (${e?.code ?? "error"})`); return false; }
+  }
+  try { ledgerDrop(home, id); } catch { /* ledger unwritable: the next pass archives it again (idempotent) */ }
+  return true;
+}
+
+/** Retry every seat pending scrub, then archive unarchived seats nobody holds. Never throws; returns the ids it scrubbed. */
+export async function recoverStrandedSeats({ backend, home } = {}) {
+  const done = [];
+  try {
+    const b = backend ?? (await import("./backend/index.mjs")).sharedRunnerBackend();
+    for (const id of readSeatLedger(home)) if (!inFlight.has(id) && (await scrubSeat(b, home, id))) done.push(id);
+    if (creating === 0 && typeof b.listAgents === "function") {
+      let agents = [];
+      try { agents = (await b.listAgents()) ?? []; } catch { /* runner down: the ledger pass above is all we can do */ }
+      for (const a of agents) {
+        if (!a?.id || a.archivedAt || inFlight.has(a.id) || !isSeatTranscript(a) || done.includes(a.id)) continue;
+        try { ledgerAdd(home, a.id); } catch { /* still archive it now */ }
+        if (await scrubSeat(b, home, a.id)) done.push(a.id);
+      }
+    }
+  } catch (e) { console.warn(`[vibesquad] mock seat recovery: ${e?.message ?? e}`); }
+  return done;
+}
+
 /** Default dispatcher over a runner backend. `backend` is lazy so importing this module stays light. */
 export function createSeatDispatch({ backend, home, timeoutMs = SEAT_TIMEOUT_MS, providerOptions = {} } = {}) {
   return async function dispatch(prompt, { label = "mock", signal } = {}) {
@@ -52,14 +106,27 @@ export function createSeatDispatch({ backend, home, timeoutMs = SEAT_TIMEOUT_MS,
     const b = backend ?? (await import("./backend/index.mjs")).sharedRunnerBackend();
     const config = seatSpawnConfig(providerOptions);
     if (!config) throw new SeatError("SEAT_UNAVAILABLE", "No enabled Claude Implement rung for a text-only mock seat");
+    await recoverStrandedSeats({ backend: b, home });
     // Scratch cwd: the seat has no tools, so it never touches it; the CLI still needs a working directory.
     const cwd = path.join(home, "mock-seats", String(label).replace(/[^a-z0-9_-]/gi, "_").slice(0, 64));
     mkdirSync(cwd, { recursive: true });
+    let id;
+    const admit = (sid) => {
+      if (!sid || id) return;
+      id = sid;
+      inFlight.add(sid);
+      try { ledgerAdd(home, sid); } catch (e) { console.warn(`[vibesquad] mock seat ${sid}: ledger write failed (${e?.code ?? "error"})`); }
+    };
     let agent;
+    creating += 1;
     try {
-      agent = await b.createAgent({ config: { ...config, cwd, title: "Mock seat" }, initialPrompt: prompt, labels: { ...SEAT_LABELS } });
-    } catch (e) { throw new SeatError("SEAT_UNAVAILABLE", `Seat could not start: ${e?.message ?? e}`); }
-    const id = agent?.id;
+      // H1: the prompt rides in seatPrompt, admitted only by a runner with the seat security capability (RunnerBackend.createAgent).
+      agent = await b.createAgent({ config: { ...config, cwd, title: "Mock seat" }, seatPrompt: prompt, onCreated: admit, labels: { ...SEAT_LABELS } });
+      admit(agent?.id);
+    } catch (e) {
+      if (id) { await scrubSeat(b, home, id); inFlight.delete(id); } // started, then a follow-up read failed: archive it now
+      throw new SeatError("SEAT_UNAVAILABLE", `Seat could not start: ${e?.message ?? e}`);
+    } finally { creating -= 1; }
     if (!id) throw new SeatError("SEAT_UNAVAILABLE", "Seat did not return an id");
     const cancel = async () => { try { await b.cancelAgent?.(id); } catch { /* archive below still stops it */ } };
     let onAbort;
@@ -74,13 +141,16 @@ export function createSeatDispatch({ backend, home, timeoutMs = SEAT_TIMEOUT_MS,
       try { done = await Promise.race([b.waitForFinish(id, timeoutMs), aborted]); }
       catch (e) { await cancel(); throw e; }
       if (done.status === "timeout") { await cancel(); throw new SeatError("SEAT_TIMEOUT", `Seat did not finish in ${Math.round(timeoutMs / 1000)}s`); }
-      if (done.status !== "idle") throw new SeatError("SEAT_FAILED", done.error || "Seat exited without a reply");
+      // M1: a fixed message: the seat's own error text is owner-only transcript and must not reach cap records or metrics.
+      if (done.status !== "idle") throw new SeatError("SEAT_FAILED", "Seat exited without a reply");
       if (signal?.aborted) { await cancel(); throw abortError(); }
       // @Dra M3b fix5 H1: the owner read: RunnerBackend.fetchAgentTimeline stubs a seat for every caller without SEAT_OWNER_READ.
       return lastAssistantText(await b.fetchAgentTimeline(id, { direction: "tail", limit: 400, seatOwner: SEAT_OWNER_READ }), Infinity);
     } finally {
       if (onAbort) signal?.removeEventListener("abort", onAbort);
-      try { await b.archiveAgent?.(id); } catch {}
+      // M2: one immediate retry; a seat still unscrubbed stays in the ledger for the next dispatch / server start.
+      if (!(await scrubSeat(b, home, id))) await scrubSeat(b, home, id);
+      inFlight.delete(id);
     }
   };
 }

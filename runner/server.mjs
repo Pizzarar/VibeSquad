@@ -23,7 +23,8 @@ import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
-import { isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
+import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
+import { isTextOnlyAgent } from './adapters/claude.mjs';
 import { createChildLedger, sweepOrphans } from './children.mjs';
 import { setChildLedger } from './spawn.mjs';
 import { createDevServerReaper } from './reap.mjs';
@@ -185,7 +186,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const procs = await getHealthProcs();
         const diag = buildHealthLiveDiag(runner, { heldAgents, heldWork, procs });
         // drain: { since, until, reason } while a `vs restart` refuses new background work (ideas 198 + 186), else null.
-        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, critical, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, ...loopLagStats() });
+        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, critical, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, seatSecurity: SEAT_SECURITY, ...loopLagStats() });
       }
       if (req.method === 'GET' && parts[0] === 'write-seq' && parts.length === 1) return json(res, 200, { boot: writes.boot, seq: writes.seq });
       if (parts[0] === 'drain' && parts.length === 1 && (req.method === 'POST' || req.method === 'DELETE')) {
@@ -278,13 +279,24 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
             return forbid(res, `${caller.id}: spawn via the VS server (POST /__vibesquad/runner/spawn); the runner refuses an agent-only POST /agents`);
           }
           const b = await readBody(req);
+          // @Dra seat fix H1: a mock seat's prompt arrives as `seatPrompt` (seat-transcript.mjs SEAT_SECURITY). Taken only for a
+          // text-only seat record from the admin (never an agent caller, never next to a plain prompt); the answer echoes the
+          // capability so the server knows this runner, not a stale one, holds the prompt.
+          let seat = false;
+          if (b && Object.prototype.hasOwnProperty.call(b, SEAT_PROMPT_FIELD)) {
+            if (isAgent || typeof b[SEAT_PROMPT_FIELD] !== 'string' || !b[SEAT_PROMPT_FIELD] || b.prompt
+              || !isSeatTranscript(b.meta) || !isTextOnlyAgent(b.meta ?? {})) return json(res, 400, { error: 'seatPrompt needs an admin text-only seat create with no prompt' });
+            b.prompt = b[SEAT_PROMPT_FIELD];
+            delete b[SEAT_PROMPT_FIELD];
+            seat = true;
+          }
           // An agent spawn gets the caller's team + parent stamped and its role checked (never silently downgraded): see spawnMetaForAgent.
           if (isAgent) b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
           const model = b.meta?.model ?? b.model;
           const pool = budgetPool(b.provider, model);
           if (pool) await checkPoolBudget(pool, runner.budgetHome, model);
           const nid = runner.create(b);
-          return json(res, 201, { id: nid, ...runner.queuePosition(nid) }); // over a turn cap it queues and answers at once
+          return json(res, 201, { id: nid, ...runner.queuePosition(nid), ...(seat ? { seatSecurity: SEAT_SECURITY } : {}) }); // over a turn cap it queues and answers at once
         }
         if (req.method === 'GET') {
           if (url.searchParams.get('full') !== '1') return json(res, 200, { ids: runner.list() });

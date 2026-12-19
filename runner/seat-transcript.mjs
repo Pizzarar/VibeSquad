@@ -24,6 +24,15 @@ const labelOf = (rec, k) => rec?.labels?.[k] ?? rec?.meta?.labels?.[k];
 // request body or query can forge it; in-process code is trusted.
 export const SEAT_OWNER_READ = Symbol('vs.seat-owner-read');
 
+// @Dra seat fix H1: the seat security capability. A runner advertises it on /health (`seatSecurity`) and echoes it on the
+// POST /agents answer that took a `seatPrompt`. The prompt rides in `seatPrompt`, a field an older runner does not know, so a
+// stale runner (kept alive by the supervisor while busy) creates at most an idle, prompt-less agent and answers without the
+// echo; the server then archives that agent and refuses the seat (503 SEAT_UNAVAILABLE). Bump when a seat guarantee changes
+// (text-only spawn, owner-only timeline, scrub on archive): an older runner then fails closed instead of running the seat.
+export const SEAT_SECURITY = 1;
+export const SEAT_PROMPT_FIELD = 'seatPrompt';
+export const hasSeatSecurity = (v) => Number.isInteger(v?.seatSecurity) && v.seatSecurity >= SEAT_SECURITY;
+
 /** True when a record carries real labels (a fetch-failure placeholder has only `backend`): its seat test is then authoritative. */
 export function seatLabelsKnown(rec) {
   const labels = rec?.labels ?? rec?.meta?.labels;

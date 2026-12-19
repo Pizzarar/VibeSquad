@@ -56,7 +56,7 @@ function checkHtml(html) {
 
 const toSummary = e => ({
   artifactId: e.meta.artifactId, version: e.meta.version, evidenceId: e.evidenceId, bytes: e.meta.bytes,
-  sha256: e.meta.sha256, title: e.meta.title ?? null, createdAt: e.createdAt, file: e.uri,
+  sha256: e.meta.sha256, title: e.meta.title ?? null, createdAt: e.createdAt, createdBy: e.createdBy ?? null, file: e.uri,
 });
 
 // Only rows whose uri is exactly the computed <artifactDir>/vN.html are trusted.
@@ -76,11 +76,17 @@ function serialize(key, fn) {
   return next;
 }
 
-async function addVersion(project, id, html, { title = null, createdBy = null } = {}, options) {
+// @Dra seat fix M3: `cancelled` (seat riffs only): () => true once the owner's request closed. Checked before the HTML is
+// staged and again at the evidence commit boundary (inside the store lock, which a riff can wait on); an abort there commits
+// no row and removes the staged file, so a closed request never saves a version.
+const cancelledError = () => new MockArtifactError("SEAT_CANCELLED", "Request closed; nothing saved");
+async function addVersion(project, id, html, { title = null, createdBy = null, cancelled = null } = {}, options) {
   const bytes = checkHtml(html);
   if (title !== null && (typeof title !== "string" || title.length > 200 || title.includes("\0"))) fail("INVALID_TITLE", "Invalid title");
   const dir = artifactDir(project, id, options);
+  const isCancelled = () => typeof cancelled === "function" && cancelled() === true;
   return serialize(`${project}/${id}`, async () => {
+    if (isCancelled()) throw cancelledError();
     const existing = versionsOf(project, id, options);
     let version = (existing.at(-1)?.version ?? 0) + 1;
     const dirExisted = lstatSync(dir, { throwIfNoEntry: false }) !== undefined;
@@ -106,7 +112,7 @@ async function addVersion(project, id, html, { title = null, createdBy = null } 
         project, kind: "playable", domain: "interaction", objectRef: `mock:${id}`, uri: file,
         summary: `Mock ${id} v${version}`, createdBy,
         meta: { mockArtifact: true, artifactId: id, version, bytes, sha256, title },
-      }, options);
+      }, cancelled === null ? options : { ...options, beforeCommit: () => { if (isCancelled()) throw cancelledError(); } });
       return toSummary(rec);
     } catch (err) {
       rmSync(file, { force: true });

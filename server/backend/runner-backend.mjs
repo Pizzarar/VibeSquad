@@ -31,7 +31,7 @@ import { effectiveAgentRole } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
-import { SEAT_OWNER_READ, isSeatTranscript, redactSeatTimeline } from "../../runner/seat-transcript.mjs";
+import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -39,6 +39,8 @@ const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", 
 const ROSTER_EVENTS = new Set(["created", "status", "meta", "exit", "archive", "unarchive", "usage", "permission", "session", "park-held", "park-forced", "park-held-dead", "bg-stopped", "bg-wake"]);
 
 const FIRST_CLASS = ["squad", "team", "lane", "role", "ord", "profile"];
+export const SEAT_CAP_DIAGNOSTIC = "mock seat fault (owner-only text withheld)";
+const seatUnavailable = (message) => Object.assign(new Error(message), { code: "SEAT_UNAVAILABLE", status: 503 });
 const ENV_FOR = { lane: "VS_LANE", team: "VS_TEAM", role: "VS_ROLE", profile: "VS_PROFILE" };
 const CLAUDE_PERMISSION_MODES = new Set(["default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"]);
 const STATUS = { starting: "initializing", queued: "initializing", running: "running", idle: "idle", parked: "idle", exited: "closed", lost: "closed", unknown: "idle" };
@@ -981,7 +983,7 @@ export function agyClaudePoolHoldMs(now, pool = () => liveQuotaUsage({ now }), t
   } catch { return 0; }
 }
 
-export function capProviderOnUpstreamExit(provider, e, { cwd, agentId, strikes = balanceStrikes, pool, cap = setProviderCapped, readCaps = cap === setProviderCapped ? () => readLiveCapDoc().capped : null, log = logRunnerMetric, now = Date.now(), exists = fs.existsSync } = {}) {
+export function capProviderOnUpstreamExit(provider, e, { cwd, agentId, seat = false, strikes = balanceStrikes, pool, cap = setProviderCapped, readCaps = cap === setProviderCapped ? () => readLiveCapDoc().capped : null, log = logRunnerMetric, now = Date.now(), exists = fs.existsSync } = {}) {
   const fault = provider ? providerFaultOf(e, { cwd, exists, family: normalizeProviderFamily(provider) }) : null;
   if (!fault || fault.kind === "region" || fault.kind === "transient-rate-limit") return null;
   const family = normalizeProviderFamily(provider);
@@ -996,7 +998,10 @@ export function capProviderOnUpstreamExit(provider, e, { cwd, agentId, strikes =
   const faultTtl = baseTtlMs - ageMs;
   if (faultTtl <= 0) return null; // a restart catch-up replaying an old event must not re-cap a provider that has since recovered
   const ttlMs = family === AGY_CLAUDE_FAMILY ? Math.max(faultTtl, agyClaudePoolHoldMs(now, pool)) : faultTtl;
-  const reason = `${fault.reasonPrefix ?? FAULT_REASON[fault.kind]}${confirmed ? "" : " (unconfirmed)"}: ${String(fault.msg || "agent exited").slice(0, 160)}`;
+  // @Dra seat fix M1: a mock seat's failure text is owner-only transcript (runner/seat-transcript.mjs). The cap keeps the
+  // classification and the reset; the record, the metric and `vs cap list` get a fixed diagnostic instead of the text.
+  const detail = seat ? SEAT_CAP_DIAGNOSTIC : String(fault.msg || "agent exited").slice(0, 160);
+  const reason = `${fault.reasonPrefix ?? FAULT_REASON[fault.kind]}${confirmed ? "" : " (unconfirmed)"}: ${detail}`;
   try {
     // Fast path only (skips a lock round-trip); the authoritative keep-longer check is inside setProviderCapped's lock.
     const have = readCaps?.()?.[family];
@@ -1235,10 +1240,19 @@ export class RunnerBackend {
     return (underTestRunner() ? null : agentCallerFromEnv(process.env)) ?? own ?? null;
   }
 
-  async createAgent({ config = {}, initialPrompt, prompt, labels = {}, env = {}, caller } = {}) {
+  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller } = {}) {
+    // @Dra seat fix H1: a mock seat (server/mock-seat.mjs) passes its prompt as `seatPrompt`. It is admitted only on a runner
+    // that advertises the seat security capability (runner/seat-transcript.mjs SEAT_SECURITY): checked on /health first, then
+    // on the create answer of the runner that actually took the prompt (a stale runner never sees it: older code does not
+    // know the field). Fail closed: 503 SEAT_UNAVAILABLE.
+    const seat = seatPrompt !== undefined;
+    if (seat && (typeof seatPrompt !== "string" || !seatPrompt || initialPrompt || prompt || caller !== undefined)) {
+      throw Object.assign(new Error("seatPrompt is an in-process owner seat create with no other prompt"), { code: "SEAT_UNAVAILABLE", status: 503 });
+    }
     // idea-1214: in an agent process (MCP sidecar, vs CLI in an agent shell) the spawn goes to the VS server, which runs the
     // hook below itself and is the only agent spawn the runner accepts. Never the runner directly, never a local fallback.
     const self = this.selfAgentCaller();
+    if (self && seat) throw Object.assign(new Error("a mock seat starts only in the VS server"), { code: "SEAT_UNAVAILABLE", status: 503 });
     if (self) {
       const body = { config, ...(initialPrompt ? { initialPrompt } : {}), ...(prompt ? { prompt } : {}), labels, env };
       return this.spawnViaServer(body, caller || self, { env: this.rc?.env ?? {} });
@@ -1260,6 +1274,11 @@ export class RunnerBackend {
     let dispatchToken;
     try {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
+      if (seat) {
+        let health = null;
+        try { health = await this.rc.request("GET", "/health", undefined, { restartWait: false }); } catch { /* refused below */ }
+        if (!hasSeatSecurity(health)) throw seatUnavailable("the live runner has no seat security capability (older build): restart the runner");
+      }
       // before("agent.create"): the plugin's prompt layering + spawn guard, in-process so every spawn path (UI, MCP, vs CLI) gets it.
       config = { ...config };
       // The hook falls back to config.labels and can merge both sources. Strip
@@ -1339,16 +1358,26 @@ export class RunnerBackend {
       try { prefix = host ? "" : await this.buildPrefix(meta.role || "", config.cwd); } finally { mark("pfx"); }
       const systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
       let id;
+      let created;
       try {
-        id = (await retryWorktreeCleanup(() => this.rc.request("POST", "/agents", {
+        created = await retryWorktreeCleanup(() => this.rc.request("POST", "/agents", {
           provider: config.provider,
           model: config.model,
           cwd: config.cwd,
-          prompt: initialPrompt || prompt || undefined,
+          ...(seat ? { [SEAT_PROMPT_FIELD]: seatPrompt } : { prompt: initialPrompt || prompt || undefined }),
           systemPrompt,
           meta,
-        }, as))).id;
+        }, as));
+        id = created?.id;
       } finally { mark("post"); }
+      // @Dra seat fix M2: the caller learns the id before any follow-up read can fail, so it can always archive what it started.
+      if (id && onCreated) { try { onCreated(id); } catch { /* the caller's bookkeeping never fails the spawn */ } }
+      if (seat && !hasSeatSecurity(created)) {
+        // The runner that took the request is older than its /health said (swapped between the two calls): it created an
+        // idle agent and never saw the prompt. Archive it and refuse.
+        if (id) { try { await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, {}, {}); } catch { /* dispatcher ledger retries */ } }
+        throw seatUnavailable("the runner that took the seat has no seat security capability (older build)");
+      }
       if (settleDispatch) {
         const settle = settleDispatch;
         settleDispatch = undefined;
@@ -2226,7 +2255,7 @@ export class RunnerBackend {
     const exitFault = e.type === "exit" ? providerFaultOf(e, { cwd: agent.cwd, family: normalizeProviderFamily(pool) }) : null;
     const exitQuota = exitFault?.classification === "confirmed-quota-exhausted" && faultMatchesFamily(exitFault, normalizeProviderFamily(pool));
     // Cap before publishing a task boundary so the next route sees it.
-    if (exitQuota) capProviderOnUpstreamExit(pool, e, { cwd: agent.cwd, agentId: id });
+    if (exitQuota) capProviderOnUpstreamExit(pool, e, { cwd: agent.cwd, agentId: id, seat: isSeatTranscript(agent) });
     if (exitQuota && failedError) {
       t.quotaExhausted ??= quotaBoundaryState(agent, exitFault.resetParsed ? (e.ts ?? Date.now()) + exitFault.ttlMs : null);
     }
@@ -2251,10 +2280,10 @@ export class RunnerBackend {
       if (fam === OPENCODE_GO_POOL) noteGoRunEnded();
       if (fam === GROK_SUB_POOL) void noteGrokRunEnded();
       // A generic upstream flag following a classified error cannot override it.
-      if (!rateLimited && !quotaExhausted && !exitQuota) capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id });
+      if (!rateLimited && !quotaExhausted && !exitQuota) capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id, seat: isSeatTranscript(agent) });
       // flash-gone r2: a model-unavailable start (acp guard) fails over THIS spawn only (upstream_exit respawn), logged once; no provider cap above.
       const modelUnavailable = e.modelUnavailable === true || MODEL_UNAVAILABLE_RE.test(e.error ?? "");
-      if (modelUnavailable && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
+      if (modelUnavailable && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${isSeatTranscript(agent) ? SEAT_CAP_DIAGNOSTIC : String(e.error ?? "").slice(0, 200)}`);
       if (!regionBlocked && !quotaExhausted && !exitQuota && !rateLimited && (e.upstream === true || modelUnavailable || exitFault?.kind === "binary-missing") && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts });
       } else if (!lifecycle) {
@@ -2279,7 +2308,7 @@ export class RunnerBackend {
       if (t && markQuotaTurn(t, fault.msg)) {
         t.quotaExhausted = quotaBoundaryState(agent, fault.resetParsed ? (e.ts ?? Date.now()) + fault.ttlMs : null);
       }
-      capProviderOnUpstreamExit(family, e, { cwd: agent?.cwd, agentId: id });
+      capProviderOnUpstreamExit(family, e, { cwd: agent?.cwd, agentId: id, seat: isSeatTranscript(agent) });
     } catch { /* best effort: the notice is still in the agent's output */ }
   }
 
@@ -2287,7 +2316,7 @@ export class RunnerBackend {
   async capOnProviderError(id, e) {
     try {
       const agent = this.live.known.get(id) ?? (await bounded(this.fetchAgent(id))).agent;
-      capProviderOnUpstreamExit(capFamilyOf(agent), e, { cwd: agent?.cwd, agentId: id });
+      capProviderOnUpstreamExit(capFamilyOf(agent), e, { cwd: agent?.cwd, agentId: id, seat: isSeatTranscript(agent) });
     } catch { /* best effort: the error event already carries the reason */ }
   }
 

@@ -1,5 +1,6 @@
 // @Dra M3a: pure helpers for MockArtifactPane (tested without a DOM).
-export type MockVersion = { version: number; title?: string | null; createdAt?: string; html?: string };
+/** createdBy: "owner" (pasted) or "seat" (model-written); the station gates script execution on it (mockStationLogic). */
+export type MockVersion = { version: number; title?: string | null; createdAt?: string; createdBy?: string | null; html?: string };
 
 export function previousVersion(versions: MockVersion[], selected: number | null): number | null {
   const sorted = versions.map(v => v.version).sort((a, b) => a - b);

@@ -6,7 +6,7 @@ import {
 
 const STATUS = {
   MOCK_NOT_FOUND: 404, MOCK_TOO_LARGE: 413, INVALID_CONTENT: 400, BINARY_CONTENT: 400, INVALID_TITLE: 400,
-  INVALID_PROJECT: 400, INVALID_MOCK_ID: 400, INVALID_VERSION: 400, NOT_HTML: 422, INVALID_SPEC: 422,
+  INVALID_PROJECT: 400, INVALID_MOCK_ID: 400, INVALID_VERSION: 400, NOT_HTML: 422, INVALID_SPEC: 422, SEAT_CANCELLED: 499,
 };
 const ok = (body, status = 200) => ({ status, body });
 const err = (e) => {
@@ -261,10 +261,13 @@ async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruct
       return { status: RIFF_STATUS[e?.code] ?? 502, body: { error: e?.code ?? "SEAT_FAILED", message: String(e?.message ?? e) } };
     } finally { clearTimeout(timer); }
     // A reply that raced the caller's abort is dropped: a closed request never saves a version.
-    if (signal?.aborted || ctl.signal.aborted) return { status: 499, body: { error: "SEAT_CANCELLED", message: "Request closed; nothing saved" } };
+    const closed = () => Boolean(signal?.aborted || ctl.signal.aborted);
+    if (closed()) return { status: 499, body: { error: "SEAT_CANCELLED", message: "Request closed; nothing saved" } };
     const x = extractHtml(reply);
     if (!x.ok) return { status: x.error === "MOCK_TOO_LARGE" ? 413 : 422, body: { error: x.error, message: x.message } };
-    const meta = { title: title ?? null, createdBy: "seat" };
+    // @Dra seat fix M3: the save can wait on the artifact chain and the evidence lock; `cancelled` is re-checked at the commit
+    // boundary there (mock-artifacts.mjs addVersion), so a close during that wait still saves nothing.
+    const meta = { title: title ?? null, createdBy: "seat", cancelled: closed };
     return id === null
       ? ok(await createMock(project, x.html, meta, options), 201)
       : ok(await addMockVersion(project, id, x.html, meta, options), 201);
