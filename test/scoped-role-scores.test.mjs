@@ -32,7 +32,7 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
   assert.deepEqual(proposals.filter(archived), [["gpt-6.3-astra", "review", "73", "web", "0", "2026-12-11"]]);
   const activeProposals = proposals.filter(proposal => !archived(proposal));
   const pairs = modelRows().flatMap(row => {
-    if (row.scoreSource?.startsWith("docs/lanes/usage/MODEL_RESEARCH_1218.md#")) return [];
+    if (/^docs\/lanes\/usage\/MODEL_RESEARCH_1218B?\.md#L/.test(row.scoreSource ?? "")) return [];
     if (row.id === GROK_SUB_PREFIX + "grok-4.7") return []; // Activated after the 1216 scorecard without a score.
     const supported = ROLE_KEYS.filter(key => row.status === "active" &&
       row.bestRoles.some(b => b.role === "*" || b.role === key));
@@ -73,6 +73,23 @@ test("1218 xAI web priors match exactly the ten researched cells without measure
     assert.equal(row.scoreSource, path + "#L" + (47 + proposals.findIndex(([model]) => model === id)));
     assert.deepEqual(effectiveRoleScore(row, role, normal),
       { score: Number(score), basis, n: Number(n), asOf, scoreSource: row.scoreSource }, id + "/" + role);
+  }
+});
+
+test("1218B Helium has the four researched web priors", () => {
+  const path = "docs/lanes/usage/MODEL_RESEARCH_1218B.md";
+  const lines = readFileSync(new URL("../" + path, import.meta.url), "utf8").split(/\r?\n/);
+  const row = registryRow("gemini-helium-medium");
+  assert.equal(row.status, "active");
+  assert.equal(row.scoreSource, path + "#L32");
+  assert.equal(row.measuredScores, undefined);
+  assert.equal(registryRow("gemini-4-hydrogen-low").status, "active");
+  assert.equal(registryRow("gemini-4-hydrogen-low").replacedBy, undefined);
+  const proposals = lines.slice(31, 35).map(cells);
+  assert.equal(Object.keys(row.roleScores).length, proposals.length);
+  for (const [id, key, score, basis, n, asOf] of proposals) {
+    assert.equal(row.id, id);
+    assert.deepEqual(row.roleScores[key], { score: Number(score), basis, n: Number(n), asOf });
   }
 });
 
@@ -147,7 +164,7 @@ test("rung, walk, spill and UI agree on the qualified cell and on cross-tier fal
     assert.equal(resolveRoute({ role, stakes, lookup }).model, "gpt-6.3-astra");
     assert.equal(resolveRoute({ role, stakes, lookup, caps: ["codex"] }).model, neon);
   }
-  assert.equal(resolveRoute({ role, stakes: "mechanical" }).model, "gemini-4-hydrogen-low");
+  assert.equal(resolveRoute({ role, stakes: "mechanical" }).model, "gemini-helium-medium");
 });
 
 test("scoped evidence requires a valid measurement, distinct anchor and web baseline", () => {

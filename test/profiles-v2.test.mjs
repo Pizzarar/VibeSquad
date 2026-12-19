@@ -33,7 +33,10 @@ const FIXTURE_DATA = JSON.parse(FIXTURE_BYTES.toString("utf8"));
 const USER_PROFILES = FIXTURE_DATA.profiles;
 // The routing oracle reads the file as the server sees it after the N1 load-time migration (gemini-4-argon -> gemini-4-neon,
 // server/profiles.mjs migrateRetiredProfileModels); the raw fixture stays the v2-migration input.
-const LIVE_PROFILES = USER_PROFILES.map((p) => ({ ...p, model: migrateModelId(p.model) }));
+const LIVE_PROFILES = USER_PROFILES.map(p => {
+  const model = migrateModelId(p.model);
+  return { ...p, model, thinkingOptionId: model === "gemini-helium-medium" ? "medium" : p.thinkingOptionId };
+});
 
 const C = "claude";
 const A = "antigravity-cli";

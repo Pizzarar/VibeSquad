@@ -681,6 +681,25 @@ test("every current default note is recorded in profile-note-history.json", () =
   assert.equal(isKnownDefaultNote("A user's own custom note"), false);
 });
 
+test("stored cheap defaults move to Helium while custom Hydrogen profiles stay pinned", () => {
+  const env = makeTempEnv();
+  try {
+    const old = PACK.filter(p => p.model === GEMINI_CHEAP_MODEL)
+      .map(p => ({ ...p, model: "gemini-4-hydrogen-low", thinkingOptionId: "low" }));
+    assert.equal(old.length, 2);
+    const custom = { ...old[0], id: "custom-hydrogen", name: "Hydrogen check" };
+    mkdirSync(join(env.dir, ".vibesquad"), { recursive: true });
+    writeFileSync(env.profilesPath, JSON.stringify({ profiles: [...old, custom] }));
+    const want = [[GEMINI_CHEAP_MODEL, "medium"], [GEMINI_CHEAP_MODEL, "medium"], [custom.model, "low"]];
+    const loaded = loadProfilesDirect(env.profilesPath, { paseoProfiles: [] }).profiles;
+    assert.deepEqual(loaded.map(p => [p.model, p.thinkingOptionId]), want);
+    const saved = JSON.parse(readFileSync(env.profilesPath, "utf8")).profiles;
+    assert.deepEqual(saved.map(p => [p.model, p.thinkingOptionId]), want);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test("stale default note is upgraded on load and persisted; user-edited note is preserved; canonical set unchanged", () => {
   const env = makeTempEnv();
   try {

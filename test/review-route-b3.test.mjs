@@ -444,7 +444,7 @@ test("B3 hook final check: a pinned reviewer of unresolved family that may be th
 test("B3 hook: Gemini Neon writer can use Hydrogen as the other line with Claude and Codex capped", async () => {
   await withHook(GEM_NEON, async ({ create }) => {
     const out = await create({ provider: "antigravity-cli" }, { profile: "Review" });
-    assert.equal(out.config.model, "gemini-4-hydrogen-low");
+    assert.equal(out.config.model, "gemini-helium-medium");
     assert.match(out.labels[CLAUDE_CROSS_LABEL], /reviewer=flash mode=cross/);
   });
 });

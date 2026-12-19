@@ -219,12 +219,12 @@ test("invalidWriterTokens keeps unknown and empty label tokens; legacy writer sp
 });
 
 // r2 (rn-919b2d98d937 M1): the same-family fallback is conditional on an eligible line, and the text says so.
-test("Hydrogen restores a separate cheap Gemini line for a Neon writer", () => {
+test("Helium supplies a separate cheap Gemini line for a Neon writer", () => {
   assert.deepEqual(runnableReviewLines("gemini"), ["neon", "flash"]);
   assert.deepEqual(unrunnableReviewLines("gemini"), []);
   const neon = { models: ["neon"], records: [["neon"]], modelsKnown: true };
   const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: neon }, caps: capsOf(["claude", goFamily, "minimax", "codex", "grok"]) });
-  assert.equal(r.profile.model, "gemini-4-hydrogen-low");
+  assert.equal(r.profile.model, "gemini-helium-medium");
   assert.equal(r.route.crossLine.mode, "cross");
   const rule = renderReviewRule();
   assert.match(rule, /only if one of its model lines is eligible/);

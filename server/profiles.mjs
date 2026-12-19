@@ -29,7 +29,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { migrateModelId } from "./model-ids.mjs";
 import { DEFAULT_TIER_LADDER, rungModels, routingMode, providerModeKey, modeRow, PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS,
   ROUTE_POOLS, TIERS, customProviders, familyLabel, getAllowedGuestTools, localRouteOf, modelRows,
-  providerSwitchIds, registryModeCeiling,
+  providerSwitchIds, registryModeCeiling, modelRowByKey,
 } from "./provider-registry.mjs";
 
 export {
@@ -672,6 +672,21 @@ export function migrateRetiredProfileModels(profiles) {
   return changed;
 }
 
+// Upgrade the shipped Flash profile selection while leaving custom Hydrogen pins available.
+function upgradeCheapDefaults(profiles) {
+  const cheap = modelRowByKey("GEMINI_CHEAP_MODEL");
+  let changed = false;
+  for (const profile of profiles) {
+    if (profile.model !== cheap.fallbackId || profile.thinkingOptionId !== "low" || !isKnownDefaultNote(profile.notes)) continue;
+    const def = DEFAULT_PACK_PROFILES.find(p => p.id === profile.id && p.provider === profile.provider && p.model === cheap.routeId);
+    if (!def) continue;
+    profile.model = def.model;
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
 export function loadProfiles(profilesPath, options = {}) {
   const targetPath = getProfilesPath(profilesPath);
   const paseoInfo =
@@ -698,6 +713,7 @@ export function loadProfiles(profilesPath, options = {}) {
       providerOverrides = normalizeProviderOverrides(parsed);
       if (profiles.length > 0) {
         let dirty = upgradeStaleDefaultNotes(profiles);
+        if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
         const normalizedPaseo = paseoInfo.agentProfiles.map(normalizeProfile).filter(Boolean);
@@ -745,6 +761,7 @@ export function loadProfiles(profilesPath, options = {}) {
   // when autoSeed === false and autoImportPaseo !== true, surface them as paseo-unimported.
   if (paseoInfo.agentProfiles.length > 0) {
     const imported = importPaseoProfiles(paseoInfo.agentProfiles);
+    upgradeCheapDefaults(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {
       const mergedProfiles = [...imported.profiles];
       if (options.mergeDefaultPack !== false) {

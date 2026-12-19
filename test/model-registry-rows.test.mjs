@@ -69,7 +69,7 @@ test("model-ids.mjs constants read the registry with promoted values", () => {
       QWEN_MID_MODEL: ids.QWEN_MID_MODEL, QWEN_LOCAL_MODEL: ids.QWEN_LOCAL_MODEL, LLAMA_MID_MODEL: ids.LLAMA_MID_MODEL, LLAMA_LOCAL_MODEL: ids.LLAMA_LOCAL_MODEL,
     },
     {
-      GEMINI_TOP_MODEL: "gemini-4-neon", GEMINI_CARBON_MODEL: "gemini-4-carbon", GEMINI_CHEAP_MODEL: "gemini-4-hydrogen-low",
+      GEMINI_TOP_MODEL: "gemini-4-neon", GEMINI_CARBON_MODEL: "gemini-4-carbon", GEMINI_CHEAP_MODEL: "gemini-helium-medium",
       DEEPSEEK_TOP_MODEL: "deepseek/deepseek-v4-pro", DEEPSEEK_CHEAP_MODEL: "deepseek/deepseek-flash",
       AGY_CLAUDE_TOP_MODEL: "claude-opus-5-5-high", AGY_CLAUDE_MID_MODEL: "claude-sonnet-5-5-medium",
       QWEN_MID_MODEL: "qwen/qwen3-coder-plus", QWEN_LOCAL_MODEL: "ollama/qwen3-coder:30b", LLAMA_MID_MODEL: "meta-llama/llama-4-maverick", LLAMA_LOCAL_MODEL: "ollama/llama3.3:70b",

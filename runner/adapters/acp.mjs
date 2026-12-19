@@ -14,7 +14,8 @@ import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
-import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders } from '../../server/provider-registry.mjs';
+import { readCappedProviders } from '../../server/provider-failover.mjs';
+import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -650,12 +651,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
             emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
           }
-          const modelRow = registryRow(model);
-          const fallbackId = modelRow?.routeId === model && modelRow.provider === (PROVIDER_ALIASES[provider] ?? provider)
-            ? modelRow.fallbackId : undefined;
-          if (!pinOnResume && !id && fallbackId && advertised.some((m) => (m?.modelId ?? m?.id) === fallbackId)) {
-            id = fallbackId;
-            emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
+          if (!pinOnResume && !id) {
+            const fallbacks = catalogFallbacks(PROVIDER_ALIASES[provider] ?? provider, model);
+            if (fallbacks.length) {
+              const caps = isCheapModelCap(model) ? readCappedProviders({ useDiskCaps: true }) : {};
+              id = fallbacks.find(fallback => offeredIds.includes(fallback) && !caps[fallback]);
+            }
+            if (id) emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
           }
           if (!id && !advertised.length) {
             if (viaConfig || s.models || current === model) id = model;

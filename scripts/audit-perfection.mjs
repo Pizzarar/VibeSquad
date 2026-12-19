@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, fork, spawn } from 'node:child_process';
 import { killTree } from '../runner/spawn.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards, buildConciseTitle } from '../server/inbox.mjs';
-import { canonicalFamily, crossLineProviderOf, lineageOfModel, poolOfRun } from '../server/provider-registry.mjs';
+import { canonicalFamily, catalogFallbacks, crossLineProviderOf, lineageOfModel, poolOfRun, registryRow } from '../server/provider-registry.mjs';
 import { buildCatalog, probeModelLists } from '../server/providers-catalog.mjs';
 import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server/stakes-ladder.mjs';
 import { migrateModelId } from '../server/model-ids.mjs';
@@ -134,7 +134,7 @@ async function defaultReadCatalog({ home, probeLists = probeModelLists, loadCata
 }
 
 /**
- * Diff each provider's model catalog against the models named on the ladder (defaults + stored overrides).
+ * Diff each provider's model catalog against the ladder (defaults + stored overrides) and its registered fallbacks.
  * Effort variants (e.g. gemini-4-neon-high -> gemini-4-neon) and retired aliases are normalized before comparing.
  * Cross-provider model entries (e.g. claude-* or gpt-* served through antigravity-cli) and orchestrator wrappers are skipped.
  * If the catalog cannot be read (provider offline / error), logs a warning and returns [] without throwing.
@@ -169,8 +169,14 @@ export async function newModelFindings({ baseHome, catalog, readCatalog = defaul
     let set = ladderModels.get(fam);
     if (!set) { set = new Set(); ladderModels.set(fam, set); }
     for (const rung of Object.values(rungs)) {
-      const norm = normalizeLadderModelId(rung?.model);
-      if (norm) set.add(norm.toLowerCase());
+      const model = migrateModelId(rung?.model);
+      if (typeof model !== 'string') continue;
+      const row = registryRow(model);
+      const route = row?.id === model ? row.routeId ?? model : model;
+      for (const id of [model, ...catalogFallbacks(fam, route)]) {
+        const norm = normalizeLadderModelId(id);
+        if (norm) set.add(norm.toLowerCase());
+      }
     }
   }
 

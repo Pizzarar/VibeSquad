@@ -1,4 +1,4 @@
-// idea-1707: engine callers spawn by ROLE, not by legacy profile name. (1) the converted role spawn prefers Go Flash and preserves
+// idea-1707: engine callers spawn by ROLE, not by legacy profile name. (1) the converted role spawn prefers Helium and preserves
 // the old fallback routes; (2) a ratchet: legacy names do not appear in engine source outside the allow-list.
 import "./setup/hermetic.mjs";
 import { test } from "node:test";
@@ -15,30 +15,25 @@ const pick = (r) => ({ provider: r.provider, model: r.model, effort: r.effort, m
 const CAP_SETS = [[], ["antigravity-cli"], ["claude"], ["antigravity-cli", "claude"]];
 const CODEX_FALLBACK = { provider: "codex", model: "gpt-6.2-sol", effort: "low", modeId: "default" };
 
-// Go leads the role walk. Stored names keep their original provider preference.
-test("pre-check prefers Go Flash, then Hydrogen, Codex and Haiku", () => {
+test("pre-check prefers Helium, then Go Flash, Codex and Haiku on pool caps", () => {
   for (const stakes of ["normal", "mechanical"]) {
-    for (const caps of CAP_SETS) {
-      const route = (extra) => resolveRoute({ role: "pre-check", stakes, caps: [...caps, ...extra] });
-      assert.deepEqual(pick(route([])), {
-        provider: "opencode-go", model: "opencode-go/deepseek-v4.1-flash", modeId: "plan", effort: "low", role: "pre-check",
-      });
-      const old = resolveRoute({ role: "Pre-check - Flash", stakes, caps });
-      const fallback = route(["opencode-go"]);
-      assert.equal(fallback.capped, false, `${stakes} ${caps}`);
-      if (old.provider === "antigravity-cli" && !old.capped) {
-        assert.deepEqual(pick(fallback), pick(old), `${stakes} ${caps}`);
-      } else {
-        assert.deepEqual(pick(fallback), { ...CODEX_FALLBACK, role: "pre-check" });
-        const last = route(["opencode-go", "codex"]);
-        assert.equal(last.capped, old.capped);
-        if (!old.capped) assert.deepEqual(pick(last), pick(old));
-      }
-    }
+    const route = caps => resolveRoute({ role: "pre-check", stakes, caps, advertisedModels: {} });
+    const old = resolveRoute({ role: "Pre-check - Flash", stakes, advertisedModels: {} });
+    assert.deepEqual(pick(route([])), pick(old));
+    assert.deepEqual(pick(route([])), {
+      provider: "antigravity-cli", model: "gemini-helium-medium", modeId: "default", effort: "medium", role: "pre-check",
+    });
+    assert.deepEqual(pick(route(["antigravity-cli"])), {
+      provider: "opencode-go", model: "opencode-go/deepseek-v4.1-flash", modeId: "plan", effort: "low", role: "pre-check",
+    });
+    assert.deepEqual(pick(route(["antigravity-cli", "opencode-go"])), { ...CODEX_FALLBACK, role: "pre-check" });
+    const last = ["antigravity-cli", "opencode-go", "codex"];
+    assert.equal(route(last).model, "claude-haiku-5-5");
+    assert.equal(route([...last, "claude"]).capped, true);
   }
 });
 
-test("pre-check Haiku override falls back to Go or Codex before refusing when every pool is capped", () => {
+test("pre-check Haiku override follows Helium, Go and Codex before refusing when every pool is capped", () => {
   for (const stakes of ["normal", "mechanical"]) {
     for (const base of CAP_SETS) {
       for (const caps of [base, [...base, "opencode-go"]]) {
@@ -49,7 +44,7 @@ test("pre-check Haiku override falls back to Go or Codex before refusing when ev
         const { profile, refusal } = spawn(caps);
         assert.equal(refusal, undefined, `${stakes} ${caps}`);
         let expected = { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId };
-        if (caps.includes("claude") && !caps.includes("opencode-go")) {
+        if (caps.includes("claude") && caps.includes("antigravity-cli") && !caps.includes("opencode-go")) {
           expected = { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "low", modeId: "plan" };
         } else if (old.capped) {
           expected = CODEX_FALLBACK;
