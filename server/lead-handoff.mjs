@@ -97,7 +97,8 @@ export async function sweepStaleTokenFlags({ listAgents, clearLabelsIf, log, dro
     const a = raw?.agent ?? raw;
     if (!a?.id || !isRetiredAgent(a)) continue;
     const pre = stillRetiredPrecondition(a);
-    const ops = tokenFlagClearOps(a).map((op) => ({ ...op, ...pre, ifLabels: { ...op.ifLabels, ...pre.ifLabels } }));
+    // A closed agent with no saved session has no pin: it still gets its stamped flags cleared, never an unstamped one.
+    const ops = tokenFlagClearOps(a, { retiredPin: pre });
     if (!ops.length) continue;
     let applied = false;
     let threw = false;
@@ -968,11 +969,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
   // idea-2821: every token-flag clear is a runner compare-and-clear (deps.clearLabelsIf = RunnerBackend.updateLabelsIf): a group is
   // cleared only if, at write time, it still holds token-flag text, so an owner ask set after `snapshot` was read survives.
-  // opts.always tries both groups whatever the snapshot shows (retire paths). Best effort: never throws. Returns the applied labels.
-  const clearTokenFlag = async (agentId, snapshot, { always = false, what = "token-flag clear" } = {}) => {
+  // opts.always tries both groups whatever the snapshot shows (retire paths). opts.ifRole (retire paths: the retired role just
+  // written) also pins the role at write time, so an agent re-adopted as lead since (role restored, flag re-raised) keeps its flag.
+  // Best effort: never throws. Returns the applied labels.
+  const clearTokenFlag = async (agentId, snapshot, { always = false, ifRole, what = "token-flag clear" } = {}) => {
     const applied = {};
     if (typeof deps.clearLabelsIf !== "function") return applied;
-    for (const op of tokenFlagClearOps(snapshot, { always })) {
+    for (const op of tokenFlagClearOps(snapshot, { always, ...(ifRole ? { retiredPin: { ifLabels: { role: [ifRole] } } } : {}) })) {
       try {
         if ((await deps.clearLabelsIf(agentId, op))?.applied) Object.assign(applied, op.labels);
       } catch (e) {
@@ -1063,8 +1066,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         // Best-effort: stop the dead successor from being adopted again or counted as a lead.
         if (succ && String(succ.labels?.role ?? "") === "lead") {
           // Only the keys this changes (labels merge): a fetched snapshot never rewrites a needs-you set since.
-          await setLabels(succ.id, { role: "former-lead", "vs.handoff-from": "" }).catch(() => {});
-          await clearTokenFlag(succ.id, succ, { always: true, what: "evicted successor token-flag clear" });
+          const retired = await setLabels(succ.id, { role: "former-lead", "vs.handoff-from": "" }).then(() => true, () => false);
+          // Only after the role write landed, and only while the role is still the one written.
+          if (retired) await clearTokenFlag(succ.id, succ, { always: true, ifRole: "former-lead", what: "evicted successor token-flag clear" });
         }
         return null;
       }
@@ -1099,7 +1103,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // ask set on the old lead meanwhile survives (labels merge per key).
     await setLabels(rec.oldLeadId, withoutNeedsYouLabels(labels), rec.oldTitle);
     // idea-2821: a retired lead keeps no token-flag needs-you (it would sit on the Desk forever as an "(old)" card).
-    await clearTokenFlag(rec.oldLeadId, labels, { always: true, what: "retire token-flag clear" });
+    await clearTokenFlag(rec.oldLeadId, labels, { always: true, ifRole: "former-lead", what: "retire token-flag clear" });
     if (!items.length) return;
     try {
       const { transferDecisions } = await import("./decisions.mjs");
@@ -1538,7 +1542,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     };
     await deleteHeartbeat(old.id);
     await setLabels(old.id, nextLabels, oldTitle);
-    await clearTokenFlag(old.id, old, { always: true, what: "retire token-flag clear" });
+    await clearTokenFlag(old.id, old, { always: true, ifRole: "former-lead", what: "retire token-flag clear" });
     return { id: old.id, oldTitle: old.title ?? "", newTitle: oldTitle, ord: oldOrd };
   }
 

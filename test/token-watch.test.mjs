@@ -233,7 +233,9 @@ test("Root cause: a lead whose handoff-flagged/needs-you were pre-set by the bro
   await tick();
   assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
   assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
-  assert.equal(r.agents.get("rn-lead").labels["needs-you"], "", "idea-2821: the legacy 150k token-flag needs-you is cleared on a live lead");
+  // idea-2821 rn-08e4ba642d0b: an unstamped flag (no needs-you-at) on a live lead is left for the retire / sweep clear (a
+  // re-raise would look identical); the Desk never shows it meanwhile.
+  assert.equal(r.agents.get("rn-lead").labels["needs-you"], "Lead at 150k+ tokens: wrap up and hand off at a good stopping point");
   w.stop();
 });
 

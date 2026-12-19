@@ -2451,6 +2451,9 @@ export class Runner {
    * (trimmed; absent reads as "") is one of the listed strings. The check and the append are one synchronous step, so no other
    * write can land between them. `ifArchived` (optional boolean) also requires the agent's archived state to match at write time
    * (the token-flag sweep of an archived agent never clears one that was unarchived since it listed). Returns { applied }.
+   * The compare reads the labels the server projects (toAgent): a non-empty first-class meta field (role, lane, ...) wins over a
+   * stale nested `labels.<key>`, so a role written as meta.role (the normal path) is the role checked. `labels` may not write a
+   * first-class key (it would land in the shadowed nested copy).
    */
   updateLabelsIf(id, { labels, ifLabels, ifArchived } = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
@@ -2458,9 +2461,11 @@ export class Runner {
     if (!isMap(labels)) throw new Error('labels required');
     if (!isMap(ifLabels) || !Object.values(ifLabels).every(Array.isArray)) throw new Error('ifLabels must map label keys to lists');
     if (ifArchived !== undefined && typeof ifArchived !== 'boolean') throw new Error('ifArchived must be a boolean');
+    const firstClass = Object.keys(labels).filter((k) => FIRST_CLASS_LABELS.includes(k));
+    if (firstClass.length) throw new Error(`labels-if may not write ${firstClass.join(', ')}`);
     const fold = this._fold(id);
     if (ifArchived !== undefined && Boolean(fold?.archivedAt) !== ifArchived) return { applied: false };
-    const cur = fold?.meta?.labels ?? {};
+    const cur = projectedLabels(fold?.meta);
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };
     }
@@ -3101,6 +3106,15 @@ function queueMaxAgeFromEnv(env = process.env) {
   const raw = env.VS_RUNNER_QUEUE_MAX_AGE_MS;
   const n = Number(raw);
   return raw !== undefined && raw !== '' && Number.isFinite(n) && n >= 0 ? n : 24 * 60 * 60 * 1000;
+}
+
+// Labels as the server sees them (server/backend/runner-backend.mjs toAgent FIRST_CLASS): a non-empty first-class meta field
+// overrides the nested label of the same key.
+const FIRST_CLASS_LABELS = ['squad', 'team', 'lane', 'role', 'ord', 'profile'];
+function projectedLabels(meta) {
+  const out = { ...(meta?.labels ?? {}) };
+  for (const k of FIRST_CLASS_LABELS) if (meta?.[k] !== undefined && meta[k] !== null && meta[k] !== '') out[k] = String(meta[k]);
+  return out;
 }
 
 // Same rule as server/identity.mjs isRetiredRole (former-*, old-lead, retired, old), applied to a log's folded meta (role + labels.role).

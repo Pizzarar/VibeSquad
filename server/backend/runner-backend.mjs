@@ -1636,8 +1636,8 @@ export class RunnerBackend {
     // idea-2821: an archived agent keeps no token-flag needs-you card. Server-side compare-and-clear (no caller): the runner
     // clears only if the label is still token-flag text when it writes, so an owner ask set since the snapshot above survives,
     // and only while the agent is still archived (an unarchive since keeps its labels). Best effort, never blocks the archive.
-    for (const op of tokenFlagClearOps(agent)) {
-      await this.updateLabelsIf(id, { ...op, ifArchived: true }).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
+    for (const op of tokenFlagClearOps(agent, { retiredPin: { ifArchived: true } })) {
+      await this.updateLabelsIf(id, op).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
     }
     await this.deleteHeartbeat(id).catch(() => {}); // an archived agent's self-heartbeats would otherwise fire at it forever
     await this.refreshLaneWhosHere(lane);

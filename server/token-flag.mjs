@@ -83,18 +83,29 @@ export function tokenFlagClearPatch(agentOrLabels) {
  * `needs-you-at` (the instance stamp; absent reads as ""). A flag cleared and re-raised after the snapshot, an owner ask, clear
  * or anything else written since, makes the compare fail and the runner writes nothing.
  *
- * opts.always (retire / evict paths only, run right after VS's own retire write): ops for every token-flag shape of both groups,
- * whatever the snapshot shows, with no instance pin. The agent is leaving the live set, so any token-flag instance on it is stale
- * (the Desk never shows it; the boot sweep would clear it anyway); an owner ask is never token-flag text, so it still survives.
+ * Unstamped instances (no `needs-you-at`: older builds, legacy keys): a clear and an identical re-raise look the same, so the
+ * instance pin cannot tell them apart. Those groups get an op only when opts.retiredPin is given (see below); a live agent keeps
+ * an unstamped flag until it retires (the Desk never shows a token flag, so it costs nothing meanwhile).
+ *
+ * opts.retiredPin: the runner-side precondition that the agent is still retired at write time, merged into every op: either
+ * `{ ifLabels: { role: [<retired role>] } }` or `{ ifArchived: true }`. On a retired or archived agent any token-flag instance is
+ * stale, so a re-raise there may be cleared too; an agent re-adopted or unarchived since fails the pin and keeps its labels.
+ * A pin that is neither (e.g. `{}`) counts as none.
+ *
+ * opts.always (retire / evict paths only, run right after VS's own retire write; give retiredPin with the role just written):
+ * ops for every token-flag shape of both groups, whatever the snapshot shows, with no instance pin. The agent is leaving the
+ * live set, so any token-flag instance on it is stale; an owner ask is never token-flag text, so it still survives.
  */
-export function tokenFlagClearOps(agentOrLabels, { always = false } = {}) {
+export function tokenFlagClearOps(agentOrLabels, { always = false, retiredPin } = {}) {
+  const pin = retiredPinOf(retiredPin);
+  const withPin = (op) => (pin ? { ...op, ...pin, ifLabels: { ...op.ifLabels, ...pin.ifLabels } } : op);
   const reasons = [...TOKEN_FLAG_REASONS];
   const ops = [];
   if (always) {
     for (const g of GROUPS) {
       const labels = Object.fromEntries(g.clear.map((k) => [k, ""]));
-      ops.push({ labels, ifLabels: { [g.value]: reasons, [g.reason]: ["", ...reasons] } });
-      ops.push({ labels: { ...labels }, ifLabels: { [g.value]: [...TOKEN_FLAG_MARKERS], [g.reason]: reasons } });
+      ops.push(withPin({ labels, ifLabels: { [g.value]: reasons, [g.reason]: ["", ...reasons] } }));
+      ops.push(withPin({ labels: { ...labels }, ifLabels: { [g.value]: [...TOKEN_FLAG_MARKERS], [g.reason]: reasons } }));
     }
     return ops;
   }
@@ -102,10 +113,24 @@ export function tokenFlagClearOps(agentOrLabels, { always = false } = {}) {
   const at = trimmed(l["needs-you-at"]);
   for (const g of GROUPS) {
     if (!isTokenFlagGroup(l[g.value], l[g.reason])) continue;
-    ops.push({
+    if (!at && !pin) continue; // unstamped: only a retired-state pin makes a re-raise since harmless to clear
+    ops.push(withPin({
       labels: Object.fromEntries(g.clear.map((k) => [k, ""])),
       ifLabels: { [g.value]: [trimmed(l[g.value])], [g.reason]: [trimmed(l[g.reason])], "needs-you-at": [at] },
-    });
+    }));
   }
   return ops;
 }
+
+/** A usable retired-state pin ({ ifLabels: { role: [retired role] } } or { ifArchived: true }), normalized; else null. */
+function retiredPinOf(p) {
+  const role = p?.ifLabels?.role;
+  if (Array.isArray(role) && role.length === 1 && isRetiredRoleText(role[0])) return { ifLabels: { role: [trimmed(role[0])] } };
+  if (p?.ifArchived === true) return { ifArchived: true };
+  return null;
+}
+// Same rule as server/identity.mjs isRetiredRole (kept local: this is a leaf module).
+const isRetiredRoleText = (v) => {
+  const r = trimmed(v).toLowerCase();
+  return r.startsWith("former-") || r === "old-lead" || r === "retired" || r === "old";
+};

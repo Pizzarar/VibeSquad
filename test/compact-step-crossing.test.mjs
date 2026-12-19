@@ -450,7 +450,7 @@ test("lead: an ok compaction clears the stale 100k soft flag (needs-you trio, ha
 
 test("lead: re-arm clears the soft flag too, but never an owner-facing needs-you that is not the soft flag's", async () => {
   const { r, w } = setup("ok");
-  r.agents.set("rn-l", lead("rn-l", { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1", "handoff-nudged": "1", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON }));
+  r.agents.set("rn-l", lead("rn-l", { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1", "handoff-nudged": "1", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" }));
   r.agents.set("rn-m", lead("rn-m", { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1", "handoff-nudged": "1", "needs-you": "pick a schema", ord: "2" }));
   await step(r, "rn-l", 40_000, () => r.agents.get("rn-l").labels["handoff-nudged"] === "");
   await step(r, "rn-m", 40_000, () => r.agents.get("rn-m").labels["handoff-nudged"] === "");

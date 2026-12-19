@@ -1606,7 +1606,7 @@ const OWNER_ASK = { "needs-you": "pick a schema", "needs-you-reason": "pick a sc
 const askOf = (labels) => [labels["needs-you"], labels["needs-you-reason"], labels["needs-you-at"]];
 
 /** The decision fixture with the old lead carrying a token flag, a roster that lists snapshots (copies), and a race hook. */
-async function tokenFlagRaceFixture(t, { onList, onCreate, onGet } = {}) {
+async function tokenFlagRaceFixture(t, { onList, onCreate, onGet, onSetLabels } = {}) {
   const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
   const ref = {};
   const fx = await decisionTakeoverFixture(t, {
@@ -1621,6 +1621,12 @@ async function tokenFlagRaceFixture(t, { onList, onCreate, onGet } = {}) {
       const snap = a ? { ...a, labels: { ...a.labels } } : null;
       await onGet?.(ref, id);
       return snap;
+    },
+    // onSetLabels(ref, id, labels) runs before the write (throw = a failed write); its return value runs after it.
+    setLabels: async (id, labels) => {
+      const after = await onSetLabels?.(ref, id, labels);
+      Object.assign(ref.agents.get(id).labels, labels);
+      await after?.();
     },
     createAgent: async ({ labels, prompt }) => {
       await onCreate?.(ref);
@@ -1692,6 +1698,65 @@ for (const race of [false, true]) {
     assert.equal(succ.labels.role, "former-lead");
     assert.deepEqual(askOf(succ.labels), race ? askOf(OWNER_ASK) : ["", "", ""]);
     assert.equal(old.labels.role, "lead", "the old lead stays pending on the new successor");
+  });
+}
+
+// ---- rn-08e4ba642d0b L: retire / evict clears pin the retired role; a failed eviction role write skips the clear ----
+
+const NEWER_FLAG = (reason) => ({ role: "lead", "needs-you": reason, "needs-you-reason": reason, "needs-you-at": "2026-12-19T05:00:00.000Z" });
+
+for (const mode of ["evict-race", "evict-role-write-fails"]) {
+  test(`rn-08e4ba642d0b L: a dead pending successor's eviction clear (${mode})`, async (t) => {
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    let armedFor = null;
+    const { coordinator, agents, snapshot } = await tokenFlagRaceFixture(t, {
+      onSetLabels: (ref, id, labels) => {
+        if (id !== armedFor || labels.role !== "former-lead") return undefined;
+        armedFor = null;
+        if (mode === "evict-role-write-fails") throw new Error("runner 500");
+        // Landed; then, before the clear: re-adopted as lead with a newer flag stamp.
+        return () => Object.assign(ref.agents.get(id).labels, NEWER_FLAG(SOFT_FLAG_REASON));
+      },
+    });
+    const first = await coordinator.triggerSelfHandoff(snapshot());
+    const succ = agents.get(first.successorId);
+    succ.status = "closed";
+    Object.assign(succ.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00.000Z" });
+    armedFor = succ.id;
+    const retry = await coordinator.triggerSelfHandoff(snapshot());
+    assert.notEqual(retry.successorId, first.successorId);
+    assert.equal(armedFor, null, "the hook fired");
+    assert.equal(succ.labels.role, "lead");
+    const want = mode === "evict-race" ? askOf(NEWER_FLAG(SOFT_FLAG_REASON)) : [SOFT_FLAG_REASON, SOFT_FLAG_REASON, "2026-12-01T00:00:00.000Z"];
+    assert.deepEqual(askOf(succ.labels), want, "no clear erased the flag");
+  });
+}
+
+for (const path of ["immediate-retire", "confirm-takeover", "force-retire"]) {
+  test(`rn-08e4ba642d0b L: a retire clear (${path}) never erases a newer flag on a lead re-adopted between the retire write and the clear`, async (t) => {
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    let armed = false;
+    const { coordinator, old, snapshot } = await tokenFlagRaceFixture(t, {
+      onSetLabels: (ref, id, labels) => {
+        if (!armed || id !== ref.old.id || labels.role !== "former-lead") return undefined;
+        armed = false;
+        return () => Object.assign(ref.old.labels, NEWER_FLAG(SOFT_FLAG_REASON));
+      },
+    });
+    if (path === "immediate-retire") {
+      armed = true;
+      assert.equal((await coordinator.triggerSelfHandoff(snapshot(), { retireImmediately: true })).retiredImmediately, true);
+    } else if (path === "confirm-takeover") {
+      const { successorId } = await coordinator.triggerSelfHandoff(snapshot());
+      armed = true;
+      assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+    } else {
+      armed = true;
+      assert.deepEqual((await coordinator.retireStaleLeads({ teamId: "site", laneId: "site-polish", force: true })).retired.map((r) => r.id), [old.id]);
+    }
+    assert.equal(armed, false, "the race fired");
+    assert.equal(old.labels.role, "lead");
+    assert.deepEqual(askOf(old.labels), askOf(NEWER_FLAG(SOFT_FLAG_REASON)));
   });
 }
 

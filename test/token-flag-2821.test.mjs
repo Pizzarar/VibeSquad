@@ -9,7 +9,7 @@ import { TOKEN_FLAG_REASONS, tokenFlagClearOps, tokenFlagClearPatch } from "../s
 import { LogStore } from "../runner/log.mjs";
 import { Runner } from "../runner/runner.mjs";
 import { SOFT_FLAG_NUDGE, SOFT_FLAG_REASON, createLeadHandoffCoordinator, scheduleTokenFlagSweep, sweepStaleTokenFlags } from "../server/lead-handoff.mjs";
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "../server/user-settings.mjs";
 
 const LEGACY_150K = "Lead at 150k+ tokens: wrap up and hand off at a good stopping point";
@@ -49,7 +49,9 @@ function roster() {
     lead("old-flag", { role: "former-lead", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" }),
     lead("old-flag150", { role: "former-lead", "needs-you": LEGACY_150K }),
     lead("archived-flag", { role: "lead", "needs-you": SOFT_FLAG_REASON }, { archivedAt: "2026-12-02T00:00:00Z", status: "closed" }),
-    lead("dead-flag", { role: "lead", [LEGACY_NEEDS_LABEL]: LEGACY_150K }, { status: "closed", resumable: false }),
+    // Closed with no session: no runner-side retired pin exists, so only a stamped flag is cleared (rn-08e4ba642d0b low).
+    lead("dead-flag", { role: "lead", "needs-you-at": "2026-12-01T00:00:00Z", [LEGACY_NEEDS_LABEL]: LEGACY_150K }, { status: "closed", resumable: false }),
+    lead("dead-unstamped", { role: "lead", [LEGACY_NEEDS_LABEL]: LEGACY_150K }, { status: "closed", resumable: false }),
     lead("old-owner-ask", { role: "former-lead", "needs-you": "pick a schema", "needs-you-reason": "pick a schema" }),
     lead("live-flag", { role: "lead", "needs-you": SOFT_FLAG_REASON }, { status: "running" }),
     lead("lost-resumable-flag", { role: "lead", "needs-you": SOFT_FLAG_REASON }, { status: "closed", resumable: true }),
@@ -74,7 +76,7 @@ test("sweepStaleTokenFlags clears only token-flag labels on retired/archived age
   assert.deepEqual(writes.find((w) => w.id === "old-flag").patch, CLEAR);
   assert.deepEqual(writes.find((w) => w.id === "dead-flag").patch, { [LEGACY_NEEDS_LABEL]: "", [LEGACY_NEEDS_REASON]: "" });
   // Untouched: a non-token needs-you on a retired lead, live / resumable leads (their own evaluateLead clears them), clean agents.
-  for (const id of ["old-owner-ask", "live-flag", "lost-resumable-flag", "old-clean"]) assert.equal(writes.some((w) => w.id === id), false, id);
+  for (const id of ["old-owner-ask", "live-flag", "lost-resumable-flag", "old-clean", "dead-unstamped"]) assert.equal(writes.some((w) => w.id === id), false, id);
   assert.equal(agents.get("old-owner-ask").labels["needs-you"], "pick a schema");
   // Second run: nothing left.
   const again = await sweepStaleTokenFlags(deps);
@@ -230,7 +232,7 @@ test("a live lead at 100k still gets its nudge, with no owner needs-you; an olde
   try {
     const lead = {
       id: "rn-lead", status: "running", provider: "claude", model: "claude-opus-5-5",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", "needs-you": LEGACY_150K, "needs-you-reason": LEGACY_150K },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", "needs-you": LEGACY_150K, "needs-you-reason": LEGACY_150K, "needs-you-at": "2026-12-01T00:00:00Z" },
     };
     const owner = { id: "rn-lead2", status: "running", provider: "claude", labels: { team: "vibesquad", lane: "other", role: "lead", ord: "1", "needs-you": "pick a schema" } };
     const agents = new Map([[lead.id, lead], [owner.id, owner]]);
@@ -255,6 +257,7 @@ test("a live lead at 100k still gets its nudge, with no owner needs-you; an olde
     assert.equal(lead.labels["handoff-nudged"], "1");
     assert.equal(lead.labels["needs-you"], "", "the flag never sets an owner needs-you; the older build's one is cleared");
     assert.equal(lead.labels["needs-you-reason"], "");
+    assert.equal(lead.labels["needs-you-at"], "");
     // Once only.
     assert.equal((await coord.evaluateLead(lead, { usedTokens: 130_000, thresholds })).triggered, false);
     assert.equal(sent.length, 1);
@@ -710,4 +713,120 @@ test("rn-cdfd29d5ddee m3: labels-if over HTTP carries ifArchived; archiveAgent's
   assert.deepEqual(askOf(labelsOf("rn-a")), askOf(LEAD_LABELS));
   await backend.archiveAgent("rn-a");
   assert.deepEqual(askOf(labelsOf("rn-a")), ["", "", ""], "archived: the archive path's clear applied");
+});
+
+// ---- rn-08e4ba642d0b: the runner compare reads the projected role; retire clears pin the retired role; unstamped flags ----
+
+/** A real runner whose agents are seeded with full meta (first-class role + nested labels), as the runner stores them. */
+function realRunnerMeta(t, metas) {
+  const root = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "tf2821-meta-"));
+  const dir = join(root, "agents");
+  const seed = new LogStore(dir);
+  for (const [id, meta] of Object.entries(metas)) {
+    seed.append(id, "created", { provider: "claude", model: "m", cwd: root, meta: { title: id, ...meta } });
+    seed.append(id, "status", { status: "idle" });
+  }
+  const runner = new Runner({ dir, adapters: {}, maxLive: 4 });
+  t.after(() => { runner.closeRosterWatch?.(); rmSync(root, { recursive: true, force: true }); });
+  // What the server lists (RunnerBackend toAgent over the runner's folded meta).
+  const listed = (id) => { const f = runner._fold(id); return toAgent({ id, provider: "claude", status: "idle", meta: f.meta, archivedAt: f.archivedAt }); };
+  return { runner, listed, labelsOf: (id) => runner._fold(id).meta.labels };
+}
+
+test("rn-08e4ba642d0b M: labels-if compares the projected role (meta.role over a stale labels.role), as toAgent lists it", async (t) => {
+  const FLAG = { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" };
+  const { runner, listed, labelsOf } = realRunnerMeta(t, {
+    // Retired by the normal role write: the role lives only in meta.role.
+    "rn-meta-only": { role: "former-lead", labels: { team: "vibesquad", lane: "bug-chaser", ...FLAG } },
+    // Retired, nested copy agrees at listing time; re-adopted (meta.role -> lead) after the listing, nested copy left stale.
+    "rn-readopt": { role: "former-lead", labels: { team: "vibesquad", lane: "bug-chaser", role: "former-lead", ...FLAG } },
+  });
+  assert.equal(listed("rn-meta-only").labels.role, "former-lead");
+  const snapshot = ["rn-meta-only", "rn-readopt"].map(listed);
+  const res = await sweepStaleTokenFlags({
+    listAgents: async () => {
+      runner.updateMeta("rn-readopt", { role: "lead" }); // the normal role write (FIRST_CLASS), nested labels.role untouched
+      return snapshot;
+    },
+    clearLabelsIf: async (id, op) => runner.updateLabelsIf(id, op),
+    log: () => {},
+  });
+  assert.equal(labelsOf("rn-readopt").role, "former-lead", "fixture: the nested copy is stale");
+  assert.equal(listed("rn-readopt").labels.role, "lead");
+  assert.deepEqual(res.ids, ["rn-meta-only"], "a meta.role-only former-lead is cleared");
+  assert.equal(res.skipped, 1);
+  assert.deepEqual(askOf(labelsOf("rn-meta-only")), ["", "", ""]);
+  assert.deepEqual(askOf(labelsOf("rn-readopt")), askOf(FLAG), "the re-adopted live lead keeps its flag");
+  // The primitive directly: a role pin reads meta.role; a nested-only role still works when meta.role is unset.
+  const { runner: r2 } = realRunnerMeta(t, { "rn-nested": { labels: { role: "former-lead", ...FLAG } } });
+  assert.deepEqual(r2.updateLabelsIf("rn-nested", { labels: { "needs-you": "" }, ifLabels: { role: ["former-lead"] } }), { applied: true });
+  // labels-if never writes a first-class key (it would land in the shadowed nested copy).
+  assert.throws(() => runner.updateLabelsIf("rn-readopt", { labels: { role: "former-lead" }, ifLabels: { role: ["lead"] } }), /may not write role/);
+});
+
+test("rn-08e4ba642d0b L: a retire clear pins the retired role: re-adopted with a newer flag between the retire write and the clear, the flag survives", async (t) => {
+  const NEWER = { role: "lead", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-19T05:00:00Z" };
+  const agents = new Map();
+  const mk = (id, labels) => agents.set(id, { id, status: "idle", labels: { team: "vibesquad", lane: "bug-chaser", ord: "1", ...labels } });
+  mk("rn-old", { role: "lead", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" });
+  let raceOn = true;
+  let failRole = false;
+  const coord = createLeadHandoffCoordinator({
+    rootDir: process.env.VS_TEST_TMPDIR || tmpdir(), baseHome: process.env.VS_TEST_TMPDIR || tmpdir(),
+    listAgents: async () => [...agents.values()].map((a) => ({ ...a, labels: { ...a.labels } })),
+    getAgent: async (id) => agents.get(id) ?? null,
+    setLabels: async (id, labels) => {
+      if (failRole && labels.role === "former-lead") throw new Error("runner 500");
+      const a = agents.get(id);
+      a.labels = { ...a.labels, ...labels };
+      // Between the retire write and its clear: re-adopted as lead, newer flag stamp.
+      if (raceOn && labels.role === "former-lead") a.labels = { ...a.labels, ...NEWER };
+    },
+    clearLabelsIf: casLabels(agents),
+    sendMessage: async () => {}, createAgent: async () => { throw new Error("no spawn"); }, deleteHeartbeat: async () => {}, appendLog: () => {},
+  });
+  const res = await coord.retireStaleLeads({ teamId: "vibesquad", laneId: "bug-chaser", force: true });
+  assert.deepEqual(res.retired.map((r) => r.id), ["rn-old"]);
+  assert.deepEqual([agents.get("rn-old").labels.role, ...askOf(agents.get("rn-old").labels)], ["lead", ...askOf(NEWER)]);
+  // The pinned ops themselves.
+  for (const op of tokenFlagClearOps({}, { always: true, retiredPin: { ifLabels: { role: ["former-lead"] } } })) assert.deepEqual(op.ifLabels.role, ["former-lead"]);
+});
+
+test("rn-08e4ba642d0b L: an unstamped flag gets a snapshot op only with a retired pin; an identical re-raise on a live lead is never erased", async (t) => {
+  const UNSTAMPED = { "needs-you": "1", "needs-you-reason": SOFT_FLAG_REASON };
+  assert.deepEqual(tokenFlagClearOps(UNSTAMPED), [], "live path: no op for an unstamped marker");
+  assert.deepEqual(tokenFlagClearOps({ [LEGACY_NEEDS_LABEL]: LEGACY_150K }), [], "legacy keys carry no stamp of their own");
+  assert.deepEqual(tokenFlagClearOps(UNSTAMPED, { retiredPin: {} }), [], "an empty pin is no pin");
+  assert.deepEqual(tokenFlagClearOps(UNSTAMPED, { retiredPin: { ifLabels: { role: ["lead"] } } }), [], "a live role is no retired pin");
+  const [pinned] = tokenFlagClearOps(UNSTAMPED, { retiredPin: { ifLabels: { role: ["former-lead"] } } });
+  assert.deepEqual(pinned.ifLabels, { "needs-you": ["1"], "needs-you-reason": [SOFT_FLAG_REASON], "needs-you-at": [""], role: ["former-lead"] });
+  assert.equal(tokenFlagClearOps(UNSTAMPED, { retiredPin: { ifArchived: true } })[0].ifArchived, true);
+  // A stamped flag still clears on a live lead (instance pin).
+  assert.equal(tokenFlagClearOps({ ...UNSTAMPED, "needs-you-at": "2026-12-01T00:00:00Z" }).length, 1);
+
+  // Live lead, real runner: the evaluation reads the unstamped marker; it is cleared and re-raised identically before the
+  // leftover clear would land. Nothing is written, so the re-raised flag survives.
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "1", ...UNSTAMPED } });
+  const { coord, cas } = raceCoordinator(t, runner);
+  const snap = leadSnapshot(labelsOf);
+  runner.updateMeta("rn-lead", { labels: { "needs-you": "", "needs-you-reason": "" } });
+  runner.updateMeta("rn-lead", { labels: UNSTAMPED });
+  await coord.evaluateLead(snap, { usedTokens: 50_000, thresholds: THRESHOLDS });
+  assert.deepEqual(cas, [], "no compare-and-clear attempted for an unstamped live flag");
+  assert.equal(labelsOf("rn-lead")["needs-you"], "1");
+
+  // Retired lead: the sweep clears it under the role pin; re-adopted after the listing, it keeps it.
+  const { runner: r2, labelsOf: l2 } = realRunner(t, {
+    "rn-old": { role: "former-lead", ...UNSTAMPED },
+    "rn-back": { role: "former-lead", ...UNSTAMPED },
+  });
+  const listed = ["rn-old", "rn-back"].map((id) => ({ id, status: "idle", labels: { ...l2(id) } }));
+  const res = await sweepStaleTokenFlags({
+    listAgents: async () => { r2.updateMeta("rn-back", { labels: { role: "lead" } }); return listed; },
+    clearLabelsIf: async (id, o) => r2.updateLabelsIf(id, o),
+    log: () => {},
+  });
+  assert.deepEqual(res.ids, ["rn-old"]);
+  assert.equal(l2("rn-old")["needs-you"], "");
+  assert.equal(l2("rn-back")["needs-you"], "1");
 });
