@@ -7,7 +7,8 @@ import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { canonicalFamily } from "./provider-registry.mjs";
 import { FINDING_CATEGORIES } from "./review-rule.mjs";
 import { coalesceReplies } from "./reply-coalesce.mjs";
-const BOLD = "(?:\\*\\*|__)?";
+const BOLD_MARK = "(?:\\*\\*|__)";
+const BOLD = BOLD_MARK + "?";
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
 export const VERDICT_PREFIX_SRC = `${BOLD}[ \\t]*(?:VERDICT[ \\t]*:[ \\t]*${BOLD}[ \\t]*)?`;
 // Consume the entire target. Never read the base of a malformed range as a reviewed tip.
@@ -48,11 +49,13 @@ const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
 const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*" + BOLD + "[ \\t]*$");
 const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
 // idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks. Only a
-// verdict-shaped tail counts: a count key (`crit=`, `major:`, `minor 1`), a number, a letter severity before a sha, a sha or
-// plan: target, or nothing at all. Prose such as `Verdict FAIL is not warranted` or `verdict fail-closed` is not an attempt.
-const KV_FAIL_TAIL = `(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})[ \\t]*[=:\\d]|\\d|[HhMmLl][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b|plan:`;
-const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_PREFIX_SRC + ci("fail") +
-  `(?:(?:[ \\t]*[,:][ \\t]*|[ \\t]+)(?:${KV_FAIL_TAIL})|[ \\t]*${BOLD}[ \\t]*[.!]?[ \\t]*$)`);
+// verdict-shaped tail counts: any key=value / key: shaped token, recognized or not (`crit=`, `high=1`, `severity: major`,
+// `plan:`), so a count clause is a FAIL attempt before its keys are validated (rn-41e0d915d4a8 M1); a known count key before a
+// number (`minor 1`), a number, a letter severity before a sha, a sha, or nothing at all. The clause may follow bold, a comma,
+// colon, semicolon, en/em dash, ` - ` or `(`. Prose such as `Verdict FAIL is not warranted` or `verdict fail-closed` is not an attempt.
+const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})[ \\t]*\\d|\\d|[HhMmLl][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b`;
+const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_PREFIX_SRC + ci("fail") + `(?![A-Za-z0-9_-])(?:${BOLD_MARK})?` +
+  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${BOLD_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${BOLD_MARK}[ \\t]*)?(?:[.!][ \\t]*)?$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
 /** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
 const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*" + BOLD + "[ \\t]*$");

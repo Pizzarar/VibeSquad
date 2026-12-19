@@ -1189,6 +1189,30 @@ test("idea-2827: prose starting with 'Verdict FAIL' is not a FAIL attempt; garbl
   ]) assert.equal(gate(`PASS 0/0/0 9c961780\n${garbled}`).code, GATE_EXIT.noVerdict, garbled);
 });
 
+// idea-2827 fix round (rn-41e0d915d4a8 M1): the whole count clause is a FAIL attempt before its keys are validated, so a
+// colonless FAIL whose first key is unknown (`high=`, `severity:`) still blocks a separate PASS in either order.
+test("idea-2827: a colonless FAIL with an unknown first count key still blocks a PASS elsewhere", () => {
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  const rev = { id: "rn-r", title: "Review - Haiku", labels: { profile: "Review - Haiku" } };
+  for (const fail of [
+    "VERDICT FAIL high=1 medium=0 low=0 9c961780", "VERDICT FAIL nit=1 crit=1 major=0 minor=0 9c961780",
+    "verdict fail, blockers=2", "Verdict FAIL severity: major", "VERDICT FAIL; H=1 M=0 L=0", "VERDICT FAIL — crit=1 major=0 minor=0",
+    "VERDICT FAIL (crit=1, major=0, minor=0)", "VERDICT FAIL - high=1", "**VERDICT FAIL** high=1", "VERDICT FAIL **foo=1**",
+    "**Verdict:** FAIL bar=1", "VERDICT FAIL plan:" + "d".repeat(64),
+  ]) {
+    for (const msg of [`PASS 0/0/0 9c961780\n${fail}`, `${fail}\nNotes\nVERDICT PASS crit=0 major=0 minor=0 9c961780`]) {
+      assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: msg, tip }).code, GATE_EXIT.noVerdict, msg);
+      assert.equal(reviewVerdict(msg), null, msg);
+      assert.equal(attestedVerdict({ worker: rev, workerText: msg }), null, msg);
+      assert.equal(runnerRecordVerdict({ agent: rev, lastMessage: msg, tip }), null, msg);
+      assert.equal(digestVerdictText({ workerText: msg, reviewer: true }).noVerdict, true, msg);
+    }
+  }
+  for (const prose of ["Verdict FAIL is not warranted here.", "verdict fail-closed is the right default", "Verdict failure modes: none"]) {
+    assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: `PASS 0/0/0 9c961780\n${prose}`, tip }).code, GATE_EXIT.pass, prose);
+  }
+});
+
 // idea-2827 fix round (rn-75f2ed0cadc1 M2): a key=value plan verdict folds before the plan: key, so it agrees with the equal
 // numeric plan line exactly as it does on a commit tip; different counts or plan hashes still conflict.
 test("idea-2827: key=value and numeric plan: verdicts with equal counts agree; different ones conflict", () => {
