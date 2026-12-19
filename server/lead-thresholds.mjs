@@ -1,0 +1,23 @@
+// idea-2880: the lead context thresholds and the lead note's context sentence, in one leaf module (no imports) so the server
+// (lead-handoff.mjs, teams-file.mjs, profiles.mjs), the plugin (hooks/agent-duties.ts) and the browser (src/teams.ts,
+// src/profiles.ts) read the same numbers. The flag default matches the installed registry (leadFlagTokens 150k, the value the
+// EXP17 compaction data covers). Change a number here, never in prose: the note text is rendered from these.
+
+export const LEAD_FLAG_DEFAULT = 150_000;
+export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
+export const LEAD_HARD_CAP_DEFAULT = 300_000;
+
+/** 150000 -> "150k" (whole thousands; 1500 -> "1.5k"). */
+export function kTokens(n) {
+  const k = Number(n) / 1000;
+  return `${Number.isInteger(k) ? k : Number(k.toFixed(1))}k`;
+}
+
+/**
+ * The lead's context rule, rendered from the thresholds (default: the code defaults above, which the registry matches).
+ * Compact-first (idea-2880): at the flag VS compacts the lead in place; a lead hands off only when VS asks (a failed
+ * compaction, its life cap, or a provider without compaction sends the wrap-up nudge) or its work is wedged.
+ */
+export function leadContextNote({ flagTokens = LEAD_FLAG_DEFAULT, autoHandoffTokens = LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens = LEAD_HARD_CAP_DEFAULT } = {}) {
+  return `Context management: at the lead flag (~${kTokens(flagTokens)}, leadFlagTokens) VS compacts you in place; keep working. Hand off only when VS asks (its wrap-up nudge) or your work is wedged; VS auto-hands off at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
+}

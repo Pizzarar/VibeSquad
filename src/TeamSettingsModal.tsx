@@ -949,10 +949,10 @@ export function TeamSettingsModal({
             </Field>
           </div>
           <div className="row2">
-            <Field label="Lead soft flag tokens (amber · wrap up)">
+            <Field label="Lead flag tokens (amber · compact first; wrap-up only if that fails)">
               <input
                 type="number"
-                aria-label="Lead soft flag tokens (amber · wrap up)"
+                aria-label="Lead flag tokens (amber · compact first; wrap-up only if that fails)"
                 data-testid="lead-flag-tokens"
                 value={t.leadFlagTokens ?? LEAD_FLAG_DEFAULT}
                 onChange={(e) => patch(i, { leadFlagTokens: Number(e.target.value) || LEAD_FLAG_DEFAULT })}

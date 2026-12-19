@@ -1,6 +1,7 @@
 import { PREAMBLE } from "../server/conference-room.mjs";
 import { findProfileOrFallback } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
+import { leadContextNote } from "../server/lead-thresholds.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -576,6 +577,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
     renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
     MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
+    leadContextNote,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
@@ -1110,5 +1112,24 @@ test("a stored Review note with the older hand-worded verdict line upgrades to t
     assert.match(JSON.parse(readFileSync(env.profilesPath, "utf8")).profiles.find((p) => p.name === "Review - Sonnet").notes, /Never FAIL for lows only/);
   } finally {
     env.cleanup();
+  }
+});
+
+// idea-2880: the lead note's context sentence is rendered from the thresholds (no hand-typed number) and is compact-first.
+test("idea-2880: lead notes render leadContextNote() from the thresholds (compact-first, default flag 150k)", async () => {
+  const { LEAD_FLAG_DEFAULT, kTokens } = await import("../server/lead-thresholds.mjs");
+  assert.equal(LEAD_FLAG_DEFAULT, 150_000);
+  assert.equal(kTokens(150_000), "150k");
+  assert.equal(kTokens(1500), "1.5k");
+  const note = leadContextNote();
+  assert.match(note, /~150k, leadFlagTokens\) VS compacts you in place/);
+  assert.match(note, /250k, hard cap 300k\.$/);
+  assert.doesNotMatch(note, /stop dispatching and write a handoff/, "no self-handoff at the flag");
+  assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*at 260k, hard cap 300k/, "custom thresholds render");
+  const leads = PACK.filter((p) => p.role === "lead");
+  assert.ok(leads.length > 0);
+  for (const p of leads) {
+    assert.ok(p.notes.includes(note), `${p.name}: lead note carries the rendered context sentence`);
+    assert.doesNotMatch(p.notes, /~100k/, `${p.name}: no stale 100k`);
   }
 });
