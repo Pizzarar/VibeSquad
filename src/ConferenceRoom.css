@@ -305,7 +305,14 @@ html[data-theme="dark"] .conference {
 .conference-launch button.btn { min-height: 44px; max-width: 100%; white-space: normal; }
 
 /* idea-2700 I5: images in the pitch composer */
-.conf-pitch-form { display: grid; gap: 6px; border-radius: 8px; }
+/* .conference form is flex; the composer stacks textarea, thumbs and hints, with its buttons on one wrapping row. */
+.conference .conf-pitch-form { display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; gap: 6px; border-radius: 8px; }
+.conf-pitch-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.conf-drop-cue { flex: 1 1 12em; }
+.conf-img-note {
+  margin: 0 0 8px; padding: 6px 8px; border-radius: 6px; font-size: 13px;
+  background: var(--conf-warning-bg); color: var(--conf-warning-ink);
+}
 .conf-pitch-form.conf-drag { outline: 2px dashed var(--conf-accent); outline-offset: 2px; }
 .conf-thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; padding: 0; list-style: none; }
 .conf-thumbs li { position: relative; }
@@ -321,6 +328,8 @@ html[data-theme="dark"] .conference {
   background: var(--conf-warning-bg); color: var(--conf-warning-ink); white-space: nowrap;
 }
 @media (max-width: 680px) {
+  /* Phone: a 44px remove target under the thumbnail, never overlapping the thumbnail's open link. */
+  .conf-thumbs li { display: grid; justify-items: center; gap: 4px; }
   .conf-thumbs img { width: 56px; height: 56px; }
-  .conference .conf-thumb-x { min-width: 28px; min-height: 28px; width: 28px; height: 28px; }
+  .conference .conf-thumb-x { position: static; min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; }
 }
