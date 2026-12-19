@@ -2,7 +2,7 @@ import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, COORDIN
 // @ts-expect-error The shared JS module has no declarations.
 import { ANTIGRAVITY_PROVIDER_ID, DEFAULT_TIER_LADDER, modelIdByKey, PROVIDERS, ROLE_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import { useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { setProviderOverrides } from "./pixel";
@@ -296,7 +296,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + renderReviewRule(),
+      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + WRITER_BLOCK + "\n" + renderReviewRule(),
     ),
     brief: defaultBriefFor("Implement - Sonnet", "worker"),
   },
@@ -311,7 +311,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + renderReviewRule(),
+      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + WRITER_BLOCK + "\n" + renderReviewRule(),
     ),
     brief: defaultBriefFor("Implement - Opus", "worker"),
   },
@@ -374,7 +374,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      `Claude-family reviewer (Review with provider=${PROVIDERS.claude.id}). ` + reviewerDutyText(PROVIDERS.claude.family) + "\nRead-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\n" + VERDICT_LINE_NOTE + "\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
+      `Claude-family reviewer (Review with provider=${PROVIDERS.claude.id}). ` + reviewerDutyText(PROVIDERS.claude.family) + "\nRead-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\n" + VERDICT_LINE_NOTE + "\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL." + "\n" + SECURITY_REVIEW_LINE,
     ),
     brief: REVIEW_BRIEF,
   },
@@ -390,7 +390,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     thinkingOptionId: "medium",
     featureValues: { approvalPolicy: "skip" },
     notes: note(
-      reviewerDutyText(PROVIDERS[ANTIGRAVITY_PROVIDER_ID].family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. Context budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn. " + VERDICT_LINE_NOTE + " Cause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
+      reviewerDutyText(PROVIDERS[ANTIGRAVITY_PROVIDER_ID].family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. Context budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn. " + VERDICT_LINE_NOTE + " Cause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL." + " " + SECURITY_REVIEW_LINE,
     ),
     brief: REVIEW_BRIEF,
   },

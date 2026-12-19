@@ -164,6 +164,17 @@ export function renderReviewRule() {
   ].join(" ");
 }
 
+/** G1 (PLAN_REVIEW_GUARDS_1218): writer checklist pasted into every Implement body; the security line goes in Review bodies. */
+export const WRITER_BLOCK = [
+  "Before coding a bug fix, reproduce it with a failing test (or name the manual repro if non-automatable).",
+  "For new behavior, test both the intended path and the likeliest null, boundary, or error/catch failure path.",
+  "When changing a default, limit, duration, command, or contract, search the old value and name; update invalidated tests, comments, and docs.",
+  "If touching UI: run ui:clicks / ui-overlap where supported; check 1920x1080 and 320px widths, safe-area insets, and cold ?focus load.",
+  "If mutating state: check double-submit, remount, failed-save rollback, and TOCTOU.",
+  "Run affected suites green, check git diff --stat matches scope, and record the failing->passing test command in done.",
+].join("\n");
+export const SECURITY_REVIEW_LINE = "At stakes=tierA-security: check fail-closed routes, no default-allow branch, path/symlink traversal, and HTTP origin/topic binding.";
+
 export const FINDING_CATEGORIES = Object.freeze(["validation", "docs-scope", "ui", "weak-test", "race-state", "security", "other"]);
 export const VERDICT_LINE_NOTE =
   "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict. " +
