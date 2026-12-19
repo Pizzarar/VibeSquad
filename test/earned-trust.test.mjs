@@ -248,7 +248,9 @@ test("independence, missing writer evidence, high findings and contradictory att
   ]));
   const s = await f.read();
   assert.ok(s.records.slice(10).every(r => !r.clean));
-  assert.equal(s.records[10].high, 1);
+  // idea-2838: a PASS that reports a critical finding is not a verdict at all (fail closed), so the unit is never clean.
+  assert.equal(s.records[10].verdict, null);
+  assert.ok(s.records[10].excludedReasons.includes("missing-verdict"));
   assert.ok(s.records[11].excludedReasons.includes("not-independent"));
   assert.ok(s.records[12].excludedReasons.includes("missing-original-writer"));
   assert.deepEqual(s.records[13].writerFamilies, ["claude", "codex"]);

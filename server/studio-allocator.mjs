@@ -5,7 +5,8 @@ import { directionOf, laneControllerOf } from "./teams-file.mjs";
 import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
 import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
-import { checkpoint, emit, fail, findWork, mutate, projectInfo, readSchedulerState, same, teams } from "./studio-scheduler.mjs";
+import { checkpoint, emit, fail, findWork, mutate, projectInfo, projectPause, readSchedulerState, same, teams } from "./studio-scheduler.mjs";
+import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 
 export const AUTONOMY_LIVE = true;
 export const DEFAULT_DELIVER_SLOTS = 3;
@@ -63,8 +64,10 @@ function authorization(w, opts, cfg) {
   const stale = { code: "PROMISE_STALE" };
   try {
     const id = w.promiseRef.slice("proposal:".length);
-    const team = cfg.teams?.find(t => same(t.id, w.project));
-    const lane = team?.lanes?.find(l => same(l.id, w.lane))?.id ?? w.lane;
+    const hit = resolveTeam(cfg, w.project);
+    const team = hit.kind === "found" ? hit.team : null;
+    const l = team ? resolveLane(cfg, team.id, w.lane) : null;
+    const lane = l?.kind === "found" ? l.lane.id : w.lane;
     const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
     const result = check(team?.id ?? w.project, lane, id, opts.rootDir, opts.baseDir);
     if (result?.authorized !== true) return result?.reason === "authorization_stale" ? stale : denied;
@@ -84,12 +87,11 @@ function authorization(w, opts, cfg) {
 
 // Direction lives only in the team registry. A caller-supplied kind is never
 // proof of an authorized experiment, nor can spawn labels mark maintenance.
-function projectPolicy(cfg, project, pending) {
-  const team = cfg.teams?.find(t => same(t.id, project));
-  const { autonomy, hold, priority } = directionOf(team);
-  // Slots reconcile before this transaction mirrors the new posture to teams.json.
-  const posture = pending?.fresh && pending.mirror ? pending.posture : team?.posture;
-  return { team, autonomy, paused: hold != null || priority === "park" || posture === "park" };
+// Pausing is not decided here: every reader asks projectPause (W2-2 R5).
+function projectPolicy(cfg, project) {
+  const hit = resolveTeam(cfg, project);
+  const team = hit.kind === "found" ? hit.team : null;
+  return { team, autonomy: directionOf(team).autonomy };
 }
 
 function autonomyRefusal({ team, autonomy }, w, auth) {
@@ -122,7 +124,7 @@ export function checkActiveCapacity(state, w, opts, cfg) {
   if (!fits(active, w, config)) fail("studio capacity exhausted", 409);
   if (overBudget(state, config, w.project, w)) refuseSpendCap();
   const policy = projectPolicy(cfg, w.project);
-  if (policy.paused) fail("project cannot wake", 409);
+  if (projectPause(state, cfg, w.project).paused) fail("project cannot wake", 409);
   if (policy.autonomy || opts.manageSlots || state.slots || opts.authorizePromiseFn) {
     const auth = authorization(w, opts, cfg);
     const code = auth.code ?? autonomyRefusal(policy, w, auth);
@@ -140,7 +142,13 @@ function release(state, w, event, opts) {
   // A work-level hold and a sibling stop can share this transaction.
   // Preserve the original hold when upgrading it to a batch.
   if (job.release && !job.effects) {
-    if (!job.workId || job.workId === w.workId) return;
+    if (!job.workId) {
+      // A project hold/park releases only its frozen scope, so a stop in the same transaction joins that scope.
+      if (Array.isArray(job.workIds) && !job.workIds.includes(w.workId)) job.workIds.push(w.workId);
+      if (Array.isArray(job.lanes) && w.lane && !job.lanes.includes(w.lane.toLowerCase())) job.lanes.push(w.lane.toLowerCase());
+      return;
+    }
+    if (job.workId === w.workId) return;
     job.effects = [{ id: job.id, project: job.project, workId: job.workId, event: job.event }];
   }
   job.release = true;
@@ -159,10 +167,12 @@ function stop(state, w, ts, reason, opts, summary = "", evidenceRefs = []) {
   emit(state, reason, ts, w.project, w);
 }
 
+// The ONE eligibility rule for a slot: allocation (reconcileSlots), slot pressure (hasStudioSlotPressure, which drives
+// warm-lead release in restart-coord) and the spawn gate judge a candidate here.
 function eligible(state, w, cfg, config, opts, { incumbent = false, readOnly = false } = {}) {
-  const policy = projectPolicy(cfg, w.project, state.pending[w.project.toLowerCase()]);
+  const policy = projectPolicy(cfg, w.project);
+  if (projectPause(state, cfg, w.project).paused) return { code: "PROJECT_PAUSED" };
   const p = projectInfo(w.project, state, cfg);
-  if (policy.paused || p.asleep || p.held || p.posture === "park") return { code: "PROJECT_PAUSED" };
   const auth = authorization(w, opts, cfg);
   if (overBudget(state, config, w.project, w, auth.promise)) return { code: "SPEND_CAP" };
   if (auth.code) return auth;
@@ -176,36 +186,59 @@ function eligible(state, w, cfg, config, opts, { incumbent = false, readOnly = f
     deadline: Math.min(...[auth.promise?.deadlineAt, w.deadlineAt].filter(Boolean).map(Date.parse)) };
 }
 
+// A project with an earlier (already committed) job still pending is frozen for allocation until it drains: its
+// incumbents keep their slots and its queued work is not a candidate. Shared by reconcileSlots and slot pressure.
+function drainPending(state, w) {
+  const key = w.project.toLowerCase();
+  const job = Object.hasOwn(state.pending ?? {}, key) && state.pending[key];
+  return Boolean(job && !job.fresh);
+}
+
 // Read-only: a queue in another pool, or work that still couldn't run in
 // this slot (including the per-project Deliver cap), isn't pressure here.
+// A faulted registry grants nothing, so it is never pressure either.
 export function hasStudioSlotPressure(state, incumbent, opts = {}) {
   const config = limits(state);
   const work = Object.values(state.work);
   const peers = work.filter(w => w.state === "active" && w.kind === incumbent.kind);
   if (peers.length < config[incumbent.kind + "Slots"]) return false;
   const remaining = peers.filter(w => w.workId !== incumbent.workId);
-  const cfg = teams(opts);
+  const cfg = loadRegistry(teams(opts));
+  if (cfg.faulted) return false;
   return work.some(w => w.state === "queued" && w.kind === incumbent.kind &&
-    !state.pending?.[w.project.toLowerCase()] && fits(remaining, w, config) &&
+    !drainPending(state, w) && fits(remaining, w, config) &&
     !eligible(state, w, cfg, config, opts).code);
 }
 
 // Retain all valid incumbents except the single work item checkpointing
 // in this transaction. Old checkpoints never confer permission to preempt.
-export function reconcileSlots(state, cfg, ts, opts, boundary = null) {
+// `scope` (a project id, set by project/work lifecycle ops) limits demotion and release to that project: another
+// project's active work stays an incumbent as-is, never re-judged, queued or released here. Its queued work may still
+// take a slot the op freed (the slot transfer); if not granted it is not written. `before` (workIds active before the
+// op ran; defaults to state.slots) bounds that transfer: another Squad is granted at most as many slots per pool as the
+// scoped project vacated there NET of its own refills, so an op that freed nothing grants nothing outside its Squad.
+// A faulted registry (case-colliding ids) grants nothing and changes nothing: incumbents keep running.
+export function reconcileSlots(state, cfg, ts, opts, boundary = null, scope = null, before = null) {
+  cfg = loadRegistry(cfg);
+  if (cfg.faulted) return;
   const config = limits(state);
   const active = [], waiting = [], denied = [];
   const now = Date.parse(ts);
   for (const w of Object.values(state.work)) {
     if (!["active", "queued"].includes(w.state)) continue;
-    const key = w.project.toLowerCase();
-    const pending = Object.hasOwn(state.pending, key) && state.pending[key];
-    if (pending && !pending.fresh) {
+    const outside = scope != null && !same(w.project, scope);
+    if (outside && w.state === "active") {
+      active.push(w);
+      continue;
+    }
+    if (drainPending(state, w)) {
       if (w.state === "active") active.push(w);
       continue;
     }
     const retaining = w.state === "active" && w.workId !== boundary;
     const decision = eligible(state, w, cfg, config, opts, { incumbent: retaining });
+    // Another Squad's queued work is only a candidate for a slot this op freed. Not granted = not written.
+    if (outside && decision.code) continue;
     if (decision.code) {
       denied.push({ workId: w.workId, code: decision.code });
       if (decision.code === "PROMISE_STALE" && w.authRevision != null) w.staleAuthRevision = w.authRevision;
@@ -222,7 +255,18 @@ export function reconcileSlots(state, cfg, ts, opts, boundary = null) {
     if (w.state === "active" && decision.revision != null) w.authRevision = decision.revision;
   }
   // A capacity reduction cannot silently evict an editor.
-  if (active.some((w, i) => !fits(active.slice(0, i), w, config))) fail("capacity below active slots", 409);
+  // A scoped lifecycle op only removes or queues its own work, so another project's over-cap incumbents are not its call.
+  if (active.some((w, i) => (scope == null || same(w.project, scope)) && !fits(active.slice(0, i), w, config)))
+    fail("capacity below active slots", 409);
+  const outsideOf = w => scope != null && !same(w.project, scope);
+  // Slots the scoped project vacated per pool: its pre-op actives that are not retained incumbents.
+  const vacated = {};
+  if (scope != null) {
+    for (const id of before ?? state.slots ?? []) {
+      const w = state.work[id];
+      if (w && same(w.project, scope) && !active.includes(w)) vacated[w.kind] = (vacated[w.kind] ?? 0) + 1;
+    }
+  }
   const incumbent = waiting.find(entry => entry.w.workId === boundary && entry.w.state === "active");
   const priority = entry => {
     const competing = incumbent && entry.w.kind === incumbent.w.kind;
@@ -232,9 +276,29 @@ export function reconcileSlots(state, cfg, ts, opts, boundary = null) {
   };
   waiting.sort((a, b) => priority(b) - priority(a) || a.deadline - b.deadline ||
     Number(b === incumbent) - Number(a === incumbent) || a.w.createdAt.localeCompare(b.w.createdAt));
+  // Pick grants in priority order. Another Squad's grants per pool are bounded by the NET slots the scoped project
+  // freed there (vacated minus its own refills), whatever order they were picked in. A pick that breaks the bound is
+  // dropped (lowest priority first) and the pass re-run.
+  const plan = excluded => {
+    const taken = [...active], picks = [];
+    for (const entry of waiting) {
+      if (excluded.has(entry) || (outsideOf(entry.w) && !(vacated[entry.w.kind] > 0)) || !fits(taken, entry.w, config)) continue;
+      taken.push(entry.w);
+      picks.push(entry);
+    }
+    return picks;
+  };
+  const excluded = new Set();
+  let picks = plan(excluded);
+  for (let victim; scope != null; picks = plan(excluded)) {
+    const count = (kind, out) => picks.filter(e => e.w.kind === kind && outsideOf(e.w) === out).length;
+    victim = picks.findLast(e => outsideOf(e.w) &&
+      count(e.w.kind, true) > Math.max(0, (vacated[e.w.kind] ?? 0) - count(e.w.kind, false)));
+    if (!victim) break;
+    excluded.add(victim);
+  }
   const grants = [];
-  for (const { w, revision } of waiting) {
-    if (!fits(active, w, config)) continue;
+  for (const { w, revision } of picks) {
     active.push(w);
     if (revision != null) w.authRevision = revision;
     delete w.staleAuthRevision;
@@ -260,7 +324,11 @@ export function reconcileSlots(state, cfg, ts, opts, boundary = null) {
     release(state, old, "displaced", opts);
   }
   state.slots = active.map(w => w.workId);
-  state.denied = denied;
+  // A scoped op re-judges only its own project, so another project's denials stand as they were (unless just granted).
+  state.denied = scope == null ? denied : [...(state.denied ?? []).filter(d => {
+    const w = state.work[d.workId];
+    return w && !same(w.project, scope) && w.state !== "active";
+  }), ...denied];
 }
 
 function snapshot(state) {
@@ -370,7 +438,8 @@ export function studioHubCaller(opts) {
   if (!callerLane) return false;
   const registry = opts.callerTeams ?? teams(opts).teams ?? [];
   const squad = callerTeam ?? team;
-  const hit = findLaneInRegistry(callerLane, squad ? registry.filter(t => same(t.id, squad)) : registry);
+  const own = squad ? resolveTeam(registry, squad) : null;
+  const hit = findLaneInRegistry(callerLane, own ? (own.kind === "found" ? [own.team] : []) : registry);
   return !!hit && isHubLane(hit.team, hit.lane);
 }
 
@@ -414,16 +483,23 @@ export function checkStudioSpawnGate(opts = {}) {
     if (readOnly && !opts.action && !opts.promiseRef &&
         ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
+    // Whole-registry fault (W2-2 rebuild note §2, I4): a case collision makes resolveTeam "ambiguous", so projectPause
+    // and direction can't be read for the colliding Squad. Fail closed before the idea and unmanaged-grant allows: grant
+    // nothing that can write. Read-only roles stay allowed (they can't write; the fault freezes allocation, not reading).
+    const fault = !readOnly && registryFault(cfg);
+    if (fault) return { ...refuse(fault.code), error: fault.error, collisions: fault.collisions };
     const team = opts.team || opts.callerTeam;
     const policy = projectPolicy(cfg, team);
-    if (policy.paused) return refuse("PROJECT_PAUSED");
+    // One pause rule (projectPause). A corrupt state file still lets the registry's own pause reasons refuse.
+    let state = null;
+    try { state = readSchedulerState(opts); } catch { /* refused below as STUDIO_STATE_INVALID */ }
+    if (team && projectPause(record(state?.projects) ? state : { projects: {} }, cfg, team).paused) return refuse("PROJECT_PAUSED");
     // Legacy lanes kick by lane alone. With direction set, bind a TASKS or
     // inbox item to its own work rather than a sibling's eligible slot.
     const kickItem = role === "kick" && policy.autonomy ? opts.kickItem : null;
     const { workId, kind, promiseRef } = kickItem ?? opts;
     if (!requiresPromise && kind === "idea" && !workId && !promiseRef && !policy.autonomy) return allow;
-    const state = readSchedulerState(opts);
-    if (!record(state.projects) || !record(state.work) || !record(state.pending) ||
+    if (!state || !record(state.projects) || !record(state.work) || !record(state.pending) ||
         (state.slots !== undefined && !Array.isArray(state.slots))) return refuse("STUDIO_STATE_INVALID");
     for (const [id, w] of Object.entries(state.work)) {
       if (w?.workId !== id || !["deliver", "explore"].includes(w.kind) || typeof w.lane !== "string" ||
@@ -442,10 +518,6 @@ export function checkStudioSpawnGate(opts = {}) {
       return { ...allow, ...(w && { workId: w.workId }), ...(maxTier && { maxTier }) };
     };
     if (overBudget(state, config, team)) return refuse("SPEND_CAP");
-    if (team && /^[\w-]+$/.test(team)) {
-      const p = projectInfo(team, state, cfg);
-      if (p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
-    }
     if (policy.autonomy === "leave") return refuse("AUTONOMY_LEAVE");
     const governed = policy.autonomy != null && !readOnly;
     const all = Object.values(state.work);

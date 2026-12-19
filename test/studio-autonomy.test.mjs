@@ -170,10 +170,14 @@ test("health refuses deadline-only work and Explore even on a maintenance lane",
 for (const [name, direction, team] of [
   ["Hold", { hold: { at: now, by: "owner" } }],
   ["Park priority", { priority: "park" }],
-  ["Park posture", {}, { posture: "park" }],
+  // W2-2 R3: a teams.json `posture` is a read-only legacy seed, honored only while state.json has no posture for the
+  // project (here: set before the scheduler first writes it). Resume is the only way out of a scheduler park.
+  ["Park posture (legacy seed)", {}, { posture: "park" }],
 ]) {
   test(`unset autonomy respects ${name} for spawns, grants and idle kicks`, async () => {
+    const seeded = team?.posture != null;
     const opts = setup(null);
+    if (seeded) setMode(opts, null, direction, team);
     const { workId } = await createWork(bug, opts);
     setMode(opts, null, direction, team);
     assert.equal(gate(opts).code, "PROJECT_PAUSED");
@@ -188,6 +192,10 @@ for (const [name, direction, team] of [
     await k.tick();
     assert.deepEqual(k.sent, []);
     setMode(opts, null);
+    if (seeded) {
+      assert.equal(gate(opts).code, "PROJECT_PAUSED", "the seed is in state.json now; clearing teams.json does not resume");
+      await resumeProject({ project }, opts);
+    }
     // Legacy ideas still bypass the empty managed slot list once unpaused.
     assert.equal(gate(opts, { kind: "idea" }).allowed, true);
     await k.tick();

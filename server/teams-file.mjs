@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
+import { canonicalRegistryText, spliceTeamRows } from "./json-splice.mjs";
+import { loadRegistry, registryFault, registryIdCollisions, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 import { AUTONOMY_MODES } from "./studio-autonomy-policy.mjs";
 import { isForbiddenRealHome, isForbiddenRepoTeams } from "./test-guard.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
@@ -35,11 +37,36 @@ export function foldersOf(data) {
 
 const lc = (v) => String(v ?? "").trim().toLowerCase();
 
-// A controller owns one lane, even when the team shares a direction across lanes.
+const uniq = ids => [...new Set(ids)];
+
+// One Chat W2-2: a team may carry a project default `controller`; a lane's own `controller` overrides it. Effective
+// controller = lane override, else team default, else "classic". New registry lanes (no field) inherit the default.
+// Registries without a team field behave exactly as before (lane-only). A lane the registry does not list stays classic.
+const CONTROLLERS = ["classic", "one-chat"];
+export function effectiveLaneController(team, lane) {
+  if (CONTROLLERS.includes(lane?.controller)) return lane.controller;
+  return team?.controller === "one-chat" ? "one-chat" : "classic";
+}
+
+// W2-2 rebuild R1: every Squad/lane lookup here goes through server/registry-resolve.mjs (re-exported for callers).
+export { registryIdCollisions };
+
+// A controller owns one lane, even when the team shares a direction across lanes. `cfg` is a parsed registry or a
+// Registry from loadRegistry. Fail closed: a faulted registry (case-colliding ids anywhere), a missing or an ambiguous
+// Squad/lane all read classic.
 export function laneControllerOf(teamId, laneId, cfg) {
-  const team = cfg?.teams?.find(t => lc(t?.id) === lc(teamId));
-  const lane = Array.isArray(team?.lanes) && team.lanes.find(l => lc(l?.id) === lc(laneId));
-  return lane?.controller === "one-chat" ? "one-chat" : "classic";
+  const reg = loadRegistry(cfg);
+  if (reg.faulted) return "classic";
+  const hit = resolveLane(reg, teamId, laneId);
+  return hit.kind === "found" ? effectiveLaneController(hit.team, hit.lane) : "classic";
+}
+
+/** The team's project default controller ("classic" when unset, unknown, ambiguous, or the registry is faulted). */
+export function projectControllerOf(teamId, cfg) {
+  const reg = loadRegistry(cfg);
+  if (reg.faulted) return "classic";
+  const hit = resolveTeam(reg, teamId);
+  return hit.kind === "found" && hit.team.controller === "one-chat" ? "one-chat" : "classic";
 }
 
 // Capture even a short pilot that starts and ends between two idle ticks.
@@ -49,14 +76,24 @@ export function onClassicRestored(fn) {
   return () => classicListeners.delete(fn);
 }
 
+// Fires once per Squad/lane whose EFFECTIVE controller (lane override or team default), read through the same resolver
+// as laneControllerOf, went one-chat -> classic in this write. Never for a one-chat flip, an unchanged lane, or a lane/team the write removed. A faulted
+// `before` registry read classic everywhere (laneControllerOf), so it restores nothing.
 function notifyClassicRestored(file, before, after) {
-  if (!classicListeners.size || !Array.isArray(before)) return;
+  if (!classicListeners.size || !Array.isArray(before) || !Array.isArray(after)) return;
+  const was = loadRegistry(before);
+  const now = loadRegistry(after);
+  if (was.faulted) return;
+  const fired = new Set();
   for (const team of before) {
-    if (!Array.isArray(team?.lanes)) continue;
+    if (!Array.isArray(team?.lanes) || typeof team.id !== "string") continue;
     for (const lane of team.lanes) {
-      if (lane?.controller !== "one-chat") continue;
-      const current = after.find(t => t.id === team.id)?.lanes?.find(l => l.id === lane.id);
-      if (!current || current.controller === "one-chat") continue;
+      if (typeof lane?.id !== "string") continue;
+      const key = `${lc(team.id)}\u0000${lc(lane.id)}`;
+      if (fired.has(key)) continue;
+      fired.add(key);
+      if (laneControllerOf(team.id, lane.id, was) !== "one-chat") continue;
+      if (resolveLane(now, team.id, lane.id).kind !== "found" || laneControllerOf(team.id, lane.id, now) === "one-chat") continue;
       for (const fn of classicListeners) {
         try { fn(file, team.id, lane.id); }
         catch (err) { console.warn("[vibesquad] Classic resume listener failed", err); }
@@ -66,13 +103,16 @@ function notifyClassicRestored(file, before, after) {
 }
 
 /**
- * True when a team sits in an asleep folder. `teamOrId` is a team object or an id looked up (case-insensitive) in `cfg.teams`.
- * No folder, an unknown folder or an unknown team: awake (false), so a typo never silences a Squad.
+ * True when a team sits in an asleep folder. `teamOrId` is a team object or an id resolved (case-insensitive) in `cfg`.
+ * No folder, an unknown folder or an unknown/ambiguous team: awake (false), so a typo never silences a Squad (grants on
+ * a faulted registry are refused at the registryFault boundary instead).
  */
 export function isTeamAsleep(teamOrId, cfg = {}) {
-  const team = typeof teamOrId === "string"
-    ? (Array.isArray(cfg?.teams) ? cfg.teams.find((t) => lc(t?.id) === lc(teamOrId) && lc(teamOrId)) : null)
-    : teamOrId;
+  let team = teamOrId;
+  if (typeof teamOrId === "string") {
+    const hit = resolveTeam(cfg, teamOrId);
+    team = hit.kind === "found" ? hit.team : null;
+  }
   const name = typeof team?.folder === "string" ? team.folder : "";
   if (!name) return false;
   const folder = foldersOf(cfg).find((f) => f?.name === name);
@@ -233,7 +273,9 @@ export function validateTeamsBody(teams) {
   for (const t of teams) {
     if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("each team must be an object");
     if (typeof t.id !== "string" || !TEAM_ID.test(t.id)) throw new Error("bad team id");
-    if (t.controller !== undefined) throw new Error("controller belongs on a lane");
+    if (t.controller !== undefined && !CONTROLLERS.includes(t.controller)) {
+      throw new Error(`team ${t.id}: controller must be classic or one-chat`);
+    }
     if (t.direction !== undefined) validateDirection(t.direction);
     checkPaths(t, `team ${t.id}`);
     if (t.folder !== undefined && (typeof t.folder !== "string" || !t.folder.trim() || t.folder !== t.folder.trim() || t.folder.length > MAX_FOLDER_NAME)) {
@@ -254,11 +296,17 @@ export function validateTeamsBody(teams) {
     for (const l of t.lanes) {
       if (!l || typeof l !== "object" || Array.isArray(l)) throw new Error(`team ${t.id}: each lane must be an object`);
       if (typeof l.id !== "string" || !TEAM_ID.test(l.id)) throw new Error(`team ${t.id}: bad lane id`);
-      if (l.controller !== undefined && !["classic", "one-chat"].includes(l.controller)) {
+      if (l.controller !== undefined && !CONTROLLERS.includes(l.controller)) {
         throw new Error(`lane ${l.id}: controller must be classic or one-chat`);
       }
       checkPaths(l, `lane ${l.id}`);
     }
+  }
+  // W2-2: `site` + `SITE` (or lanes `art` + `ART` in one Squad) would fault the whole registry (registry-resolve.mjs).
+  // Refused on every write, so only a legacy or hand-edited file can be ambiguous; the error names the collision.
+  const collisions = registryIdCollisions(teams);
+  if (collisions.length) {
+    throw Object.assign(new Error(`duplicate id (case-insensitive): ${collisions.join("; ")}`), { code: "AMBIGUOUS_ID" });
   }
 }
 
@@ -280,50 +328,139 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
 /**
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
- * | setTeamPosture {teamId, posture} | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
- * | setLaneController {teamId, laneId, controller}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
- * (400 bad op, 404 unknown folder/team, 409 duplicate name or stale revision).
+ * | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
+ * | setLaneController {teamId, laneId, controller} | setProjectController {teamId, controller}
+ * | revertAllControllers {teamId}; optional `revision` is checked like a PUT.
+ * Returns `{ status, file, prevTeams, body }` (400 bad op or malformed revision, 404 unknown folder/team, 409 duplicate
+ * name, stale revision, or REGISTRY_AMBIGUOUS when the registry on disk has case-colliding ids).
+ * setProjectController (One Chat W2-2): sets the team's default controller in ONE write; lane overrides still win. The
+ * restore listener fires only for lanes whose EFFECTIVE controller becomes classic (a one-chat flip fires none).
+ * body.changed = lanes whose effective controller moved, body.overrides = lanes pinned against the new default.
+ * revertAllControllers (One Chat W2-1, W2-2): team default -> "classic" and every lane override cleared in ONE write, so
+ * every lane is effectively classic; the listener fires once per lane that was effectively one-chat. body.reverted lists
+ * those lane ids, body.cleared the lanes whose override was removed; nothing to change = no write.
  */
 export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverride) {
   if (!op || typeof op !== "object" || Array.isArray(op)) return { status: 400, body: { error: "body must be an object" } };
   const file = fileOverride ?? resolveTeamsWritePath(rootDir);
   return withFileLock(file, (lock) => {
     const { cur, readPath, currentRevision } = readCurrentRegistry(rootDir, fileOverride);
+    // A present revision is a stale-write guard: it is a 40-hex content hash (or "none" for a missing file). Anything
+    // else (null, empty, a number, a malformed string) is a 400, never "no guard". Only a well-formed revision that no
+    // longer matches is stale (409).
+    if (op.revision !== undefined && !isRevisionString(op.revision)) {
+      return { status: 400, file: readPath, prevTeams: cur.teams, body: { error: "revision must be a teams.json revision string" } };
+    }
     if (typeof op.revision === "string" && op.revision !== currentRevision) {
       return { status: 409, file: readPath, prevTeams: cur.teams, body: { error: "teams.json changed", ...cur, folders: foldersOf(cur), revision: currentRevision } };
     }
-    const teams = Array.isArray(cur.teams) ? cur.teams : [];
-    let r;
-    if (op.op === "setLaneController") {
-      if (op.controller === undefined) return { status: 400, body: { error: "controller is required" } };
-      const team = teams.find(t => t.id === op.teamId);
-      const lane = team?.lanes?.find(l => l.id === op.laneId);
-      if (!lane) return { status: 404, body: { error: "unknown team or lane" } };
-      const lanes = team.lanes.map(l => l === lane ? { ...l, controller: op.controller } : l);
-      r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
-    } else if (op.op === "setDirection") {
-      if (op.direction === undefined) return { status: 400, body: { error: "direction is required" } };
-      if (!teams.some(t => t.id === op.teamId)) return { status: 404, body: { error: "unknown team" } };
-      r = { teams: teams.map(t => t.id === op.teamId ? { ...t, direction: op.direction } : t), folders: foldersOf(cur) };
-    } else {
-      r = applyFolderOp(op, teams, foldersOf(cur));
+    const r = planTeamsPatch(op, cur);
+    if (r.error) {
+      return { status: r.status, file: readPath, prevTeams: cur.teams,
+        body: { error: r.error, ...(r.code && { code: r.code }), ...(r.collisions && { collisions: r.collisions }) } };
     }
-    if (r.error) return { status: r.status, file: readPath, prevTeams: cur.teams, body: { error: r.error } };
-    try {
-      validateTeamsBody(r.teams);
-      validateFoldersBody(r.folders);
-    } catch (e) {
-      return { status: 400, file: readPath, prevTeams: cur.teams, body: { error: String(e?.message ?? e) } };
-    }
-    return commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders });
+    // Idempotent controller ops: no write, no revision bump, no listener.
+    if (r.noop) return { status: 200, file: readPath, prevTeams: cur.teams, body: { ...r.noop, revision: currentRevision } };
+    // W2-2 R6 (I5): a PATCH keeps the exact bytes of every row it does not touch (server/json-splice.mjs contract).
+    let raw;
+    try { raw = path.resolve(readPath) === path.resolve(file) ? fs.readFileSync(readPath, "utf8") : undefined; } catch { raw = undefined; }
+    const result = commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders, raw });
+    if (r.extra) result.body = { ...result.body, ...r.extra };
+    return result;
   });
 }
+
+/**
+ * Pure: the outcome of one PATCH op on a parsed registry `cur` (`{ teams, folders, ... }`), WITHOUT the revision check
+ * or the write. `{ teams, folders, extra? }` = the validated result to commit; `{ noop }` = nothing to write (body
+ * fields); `{ status, error, code?, collisions? }` = refused. The registry is resolved ONCE here: a faulted registry
+ * refuses every op with 409 REGISTRY_AMBIGUOUS before any other logic, and every Squad/lane lookup goes through it.
+ */
+export function planTeamsPatch(op, cur) {
+  if (!op || typeof op !== "object" || Array.isArray(op)) return { status: 400, error: "body must be an object" };
+  const reg = loadRegistry(cur);
+  const fault = registryFault(reg);
+  if (fault) return fault;
+  const { teams } = reg;
+  const findTeam = (teamId) => {
+    if (typeof teamId !== "string" || !teamId) return { status: 400, error: "teamId is required" };
+    const hit = resolveTeam(reg, teamId);
+    return hit.kind === "found" ? { team: hit.team } : { status: 404, error: "unknown team" };
+  };
+  let r;
+  if (op.op === "setLaneController") {
+    // Sets an explicit lane override. To make lanes follow the project default again, revertAllControllers clears them.
+    if (op.controller === undefined) return { status: 400, error: "controller is required" };
+    const hit = resolveLane(reg, op.teamId, op.laneId);
+    if (hit.kind !== "found") return { status: 404, error: "unknown team or lane" };
+    const { team, lane } = hit;
+    const lanes = team.lanes.map(l => l === lane ? { ...l, controller: op.controller } : l);
+    r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
+  } else if (op.op === "setProjectController") {
+    if (typeof op.teamId !== "string" || !op.teamId) return { status: 400, error: "teamId is required" };
+    if (!CONTROLLERS.includes(op.controller)) return { status: 400, error: "controller must be classic or one-chat" };
+    const found = findTeam(op.teamId);
+    if (!found.team) return found;
+    const { team } = found;
+    const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+    const nextTeam = { ...team, controller: op.controller };
+    // Lanes whose own override differs from the new default keep it (override beats default); listed so the caller sees them.
+    const overrides = uniq(lanes.filter(l => CONTROLLERS.includes(l?.controller) && l.controller !== op.controller).map(l => l.id));
+    if ((team.controller ?? "classic") === op.controller) {
+      // Idempotent: same default means no write, no revision bump, no listener.
+      return { noop: { ok: true, teamId: team.id, controller: op.controller, changed: [], overrides } };
+    }
+    const changed = uniq(lanes.filter(l => effectiveLaneController(nextTeam, l) !== effectiveLaneController(team, l)).map(l => l.id));
+    r = { teams: teams.map(t => t === team ? nextTeam : t), folders: foldersOf(cur),
+      extra: { teamId: team.id, controller: op.controller, changed, overrides } };
+  } else if (op.op === "revertAllControllers") {
+    const found = findTeam(op.teamId);
+    if (!found.team) return found;
+    const { team } = found;
+    const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+    // W2-2: every lane ends effectively classic: team default -> "classic" and every lane override cleared, ONE write.
+    // reverted = exactly the lanes whose effective controller goes one-chat -> classic; cleared = overrides removed.
+    // Lane ids are unique per Squad (validation, R1), so each lane is listed once.
+    const reverted = uniq(lanes.filter(l => effectiveLaneController(team, l) === "one-chat").map(l => l.id));
+    const cleared = uniq(lanes.filter(l => l?.controller !== undefined).map(l => l.id));
+    if (!cleared.length && (team.controller === undefined || team.controller === "classic")) {
+      // Idempotent: nothing to revert means no write, so a repeat tap never bumps the revision or re-fires listeners.
+      return { noop: { ok: true, teamId: team.id, reverted, cleared } };
+    }
+    const next = lanes.map(l => {
+      if (l?.controller === undefined) return l;
+      const { controller: _drop, ...rest } = l;
+      return rest;
+    });
+    r = { teams: teams.map(t => t === team ? { ...t, controller: "classic", lanes: next } : t), folders: foldersOf(cur),
+      extra: { teamId: team.id, reverted, cleared } };
+  } else if (op.op === "setDirection") {
+    if (op.direction === undefined) return { status: 400, error: "direction is required" };
+    const hit = resolveTeam(reg, op.teamId);
+    if (hit.kind !== "found") return { status: 404, error: "unknown team" };
+    r = { teams: teams.map(t => t === hit.team ? { ...t, direction: op.direction } : t), folders: foldersOf(cur) };
+  } else {
+    r = applyFolderOp(op, teams, foldersOf(cur));
+  }
+  if (r.error) return r;
+  try {
+    validateTeamsBody(r.teams);
+    validateFoldersBody(r.folders);
+  } catch (e) {
+    return { status: e?.code === "AMBIGUOUS_ID" ? 409 : 400, error: String(e?.message ?? e) };
+  }
+  return r;
+}
+
+const isRevisionString = v => typeof v === "string" && (/^[0-9a-f]{40}$/.test(v) || v === "none");
 
 /** Pure: the `{ teams, folders }` after one PATCH op, or `{ status, error }`. Never mutates its inputs. */
 export function applyFolderOp(op, teams, folders) {
   const name = typeof op.name === "string" ? op.name.trim() : "";
   const has = (n) => folders.some((f) => f.name === n);
   const bad = (status, error) => ({ status, error });
+  // Called directly (not via planTeamsPatch) on an ambiguous id: refuse like the registry boundary, never guess a row.
+  const ambiguous = (hit) => ({ ...registryFault(teams), error: `teamId ${op.teamId} matches several Squads by case (${hit.ids.join(", ")})` });
   switch (op.op) {
     case "createFolder": {
       if (!name) return bad(400, "name is required");
@@ -355,26 +492,16 @@ export function applyFolderOp(op, teams, folders) {
       if (!has(name)) return bad(404, `no folder ${name}`);
       return { teams, folders: folders.map((f) => (f.name === name ? { ...f, asleep: op.asleep } : f)) };
     }
-    case "setTeamPosture": {
-      if (typeof op.teamId !== "string" || !op.teamId) return bad(400, "teamId is required");
-      if (!["push", "maintain", "park"].includes(op.posture)) return bad(400, "invalid posture");
-      const idx = teams.findIndex(t => lc(t?.id) === lc(op.teamId));
-      if (idx < 0) return bad(404, "unknown team");
-      const next = teams.slice();
-      next[idx] = { ...teams[idx], posture: op.posture };
-      return { teams: next, folders };
-    }
     case "setTeamFolder": {
       const teamId = typeof op.teamId === "string" ? op.teamId : "";
       if (!teamId) return bad(400, "teamId is required");
       if (op.folder !== null && op.folder !== undefined && typeof op.folder !== "string") return bad(400, "folder must be a string or null");
       const folder = typeof op.folder === "string" ? op.folder.trim() : "";
-      const idx = teams.findIndex((t) => lc(t?.id) === lc(teamId));
-      if (idx < 0) return bad(404, `no team ${teamId}`);
+      const hit = resolveTeam(teams, teamId);
+      if (hit.kind === "ambiguous") return ambiguous(hit);
+      if (hit.kind !== "found") return bad(404, `no team ${teamId}`);
       if (folder && !has(folder)) return bad(404, `no folder ${folder}`);
-      const next = teams.slice();
-      next[idx] = folder ? { ...teams[idx], folder } : withoutFolder(teams[idx]);
-      return { teams: next, folders };
+      return { teams: teams.map(t => (t === hit.team ? (folder ? { ...t, folder } : withoutFolder(t)) : t)), folders };
     }
     default:
       return bad(400, "unknown op");
@@ -428,7 +555,8 @@ function teamsRegistryWrite(parsed, rootDir) {
 }
 
 /** Writes `cur` + the new teams (+ folders when given; else the file's own are kept) atomically under the held lock. */
-function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
+function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw }) {
+  const curById = new Map((Array.isArray(cur.teams) ? cur.teams : []).map(t => [t?.id, t]));
   const firstTeam = teams[0] ?? null;
   const leadFlagTokens =
     typeof parsed.leadFlagTokens === "number"
@@ -459,11 +587,14 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
     teams: teams.map(team => {
       const freeze = team.direction?.releaseFreeze;
       if (freeze?.release === undefined) return team;
+      // Normalize only a direction this write supplies: a PATCH that leaves a team's direction object untouched (other
+      // Squads, or a controller op on this one) keeps its bytes as they are (One Chat W2-1 review).
+      if (curById.get(team.id)?.direction === team.direction) return team;
       return { ...team, direction: { ...team.direction, releaseFreeze: { ...freeze, release: freeze.release.trim() } } };
     }),
     ...(folders !== undefined ? { folders } : {}),
   };
-  writeRegistryAtomic(lock, file, next);
+  writeRegistryAtomic(lock, file, next, raw === undefined ? undefined : spliceTeamRows(raw, Array.isArray(cur.teams) ? cur.teams : [], next));
   notifyClassicRestored(file, cur.teams, next.teams);
   return {
     status: 200,
@@ -481,12 +612,13 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
   };
 }
 
-function writeRegistryAtomic(lock, file, next) {
+function writeRegistryAtomic(lock, file, next, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // Unique per write, so two PUTs in this process never share a temp file.
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${++teamsTmpSeq}`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", "utf8");
+    // PUT: canonical whole file. PATCH passes `text` (json-splice) so untouched rows keep their bytes.
+    fs.writeFileSync(tmp, text ?? canonicalRegistryText(next), "utf8");
     // idea-234 (L4 parity with file-lock updateJsonFile): a holder reaped as stale must not rename its stale view over
     // the newer writer's teams.json. Checked last, right before the rename; the catch below drops the temp file.
     lock.assertOwned();
@@ -508,10 +640,13 @@ export function withKeepBuildingTeam(rootDir, teamId, enabled, prepareExemption)
     const result = readJsonFileWithBom(resolveTeamsFilePath(rootDir), { rewriteBom: false });
     if (!result.ok || !Array.isArray(result.data?.teams)) throw new Error("Unreadable teams registry");
     const registry = result.data;
-    const matches = registry.teams.filter(t => lc(t?.id) === lc(teamId));
-    if (!matches.length) return { status: 404, body: { error: "Unknown Squad" } };
-    if (matches.length !== 1 || matches[0].id !== teamId) return { status: 409, body: { error: "Check the Squad id" } };
-    const team = matches[0];
+    const fault = registryFault(registry);
+    if (fault) return { status: 409, body: { error: fault.error, code: fault.code, collisions: fault.collisions } };
+    const hit = resolveTeam(registry, teamId);
+    if (hit.kind !== "found") return { status: 404, body: { error: "Unknown Squad" } };
+    // Keep-building takes the exact id the UI sent (a case variant is a stale or hand-typed id).
+    if (hit.team.id !== teamId) return { status: 409, body: { error: "Check the Squad id" } };
+    const team = hit.team;
     const saveExemption = prepareExemption();
     const seed = enabled && team.direction?.autonomy == null;
     if (seed) {

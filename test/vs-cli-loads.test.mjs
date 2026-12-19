@@ -12,11 +12,14 @@ const VS = join(ROOT, "cli", "vs.mjs");
 
 test("cli/vs.mjs passes node --check", () => {
   const r = spawnSync(process.execPath, ["--check", VS], { encoding: "utf8", timeout: 30000 });
+  assert.ifError(r.error);
   assert.equal(r.status, 0, r.stderr);
 });
 
-test("vs --help loads and exits 0", () => {
+test("vs --help loads, exits 0 and documents branch previews", () => {
   const r = spawnSync(process.execPath, [VS, "--help"], { encoding: "utf8", timeout: 30000 });
+  assert.ifError(r.error);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /\bvs\b/);
+  assert.match(r.stdout, /^    preview <branch> .*pinned preview.*Hit repros are limited to node <script in the branch> or npm test\|run <script>$/m);
 });

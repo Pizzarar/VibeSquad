@@ -4,13 +4,14 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { assertKeepDirSafe, realRegistryPaths, registryFingerprints } from "./studio-scenario-guard.mjs";
 
-const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|pilot|all]
+const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|pilot|routing|all]
        [--mode fake-clock|live] [--duration-min <minutes>] [--json]
        [--keep-dir <path>]
 
 Live mode uses wall-clock pacing and isolated fixture state, with simulated runner
-and restart commands. "all" excludes the opt-in pilot. Defaults are 60, 180 and 60 minutes by scenario. "pilot" is the One Chat W1 @mod dry run
+and restart commands. "all" excludes the opt-in pilot and routing. Defaults are 60, 180 and 60 minutes by scenario. "pilot" is the One Chat W1 @mod dry run
 (flip to one-chat, forced Reject back to classic at 50%, fixture registry only; 60 minutes).
+"routing" is the One Chat routing flip-gate (dispatch decisions, typed verdicts, retry cap, merge gate, revert-all; fixture only; prints ROUTING GATE: GREEN|RED).
 --duration-min overrides the wall-clock duration per selected scenario.
 --keep-dir preserves each scenario's fixture homeDir in the given empty directory
 (for --scenario all, one subdirectory per scenario).`;
@@ -29,7 +30,7 @@ async function main() {
     return;
   }
   const { scenario, mode, json, "duration-min": durationArg, "keep-dir": keepDirArg } = values;
-  if (!["1h", "3h", "lifecycle", "pilot", "all"].includes(scenario)) throw new Error("Invalid --scenario");
+  if (!["1h", "3h", "lifecycle", "pilot", "routing", "all"].includes(scenario)) throw new Error("Invalid --scenario");
   if (!["fake-clock", "live"].includes(mode)) throw new Error("Invalid --mode");
   if (keepDirArg !== undefined && keepDirArg.trim() === "") throw new Error("--keep-dir must not be empty");
   // Capture the operator's real registry config before hermetic.mjs replaces it, and fingerprint it before any setup.
@@ -56,7 +57,7 @@ async function main() {
   const log = console.log;
   if (json) console.log = console.error;
   try {
-    for (const name of scenario === "all" ? scenarioNames.filter(n => n !== "pilot") : [scenario]) {
+    for (const name of scenario === "all" ? scenarioNames.filter(n => n !== "pilot" && n !== "routing") : [scenario]) {
       const liveMs = mode === "live" ? (durationArg === undefined ? (name === "3h" ? 180 : 60) : duration) * 60_000 : undefined;
       try {
         const keepDir = keepRoot === undefined ? undefined
@@ -75,6 +76,7 @@ async function main() {
   else {
     for (const r of results) {
       if (r.status === "FAIL") console.error(`FAIL ${r.scenario} — ${r.error}`);
+      else if (r.table) console.log(r.table);
       else console.log(`PASS ${r.scenario} — promises ${r.promisesAccounted}/${r.promisesStarted}, ` +
         `peak Deliver/Explore ${r.peakDeliver}/${r.peakExplore}, slot checks ${r.slotChecks}, leaks ${r.leakedSlots}, ` +
         `spend checks ${r.spendCapChecks}, overruns ${r.spendCapOverruns}, handoffs ${r.handoffs}, ` +

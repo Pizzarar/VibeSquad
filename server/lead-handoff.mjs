@@ -46,7 +46,8 @@ import { roleSpawnConfig } from "./spawn-route.mjs";
 import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
-import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
+import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
+import { loadRegistry } from "./registry-resolve.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
@@ -511,10 +512,14 @@ export function pilotLaneChipsFor(agent, agents = [], { rootDir = REPO_ROOT, bas
   } catch { return ""; }
 }
 
-/** Local, no runner I/O: true when any lane in the teams registry is a one-chat pilot (else no agent can be a pilot lead). */
+/**
+ * Local, no runner I/O: true when any lane in the teams registry is effectively one-chat (own override or W2-2 team
+ * default), read through laneControllerOf; a faulted registry reads classic everywhere, so it has none.
+ */
 export function hasPilotLanes({ rootDir = REPO_ROOT } = {}) {
   try {
-    return (loadTeamsRegistry(rootDir) ?? []).some((t) => (t?.lanes ?? []).some((l) => l?.controller === "one-chat"));
+    const reg = loadRegistry(loadTeamsRegistry(rootDir) ?? []);
+    return reg.teams.some((t) => (t?.lanes ?? []).some((l) => laneControllerOf(t?.id, l?.id, reg) === "one-chat"));
   } catch { return false; }
 }
 

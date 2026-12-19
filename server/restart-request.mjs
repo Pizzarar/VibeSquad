@@ -46,7 +46,8 @@ import { writeFileAtomic } from "./brief-write.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { hasStudioSlotPressure } from "./studio-allocator.mjs";
-import { isWorkWakeBlocked, wakeState } from "./studio-scheduler.mjs";
+import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
+import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
 import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -1365,6 +1366,8 @@ export function createRestartRequestLoop({
   teams = () => loadTeamsRegistry(),
   // B11a: lowercased ids of asleep Squads, read each tick (mtime-cached).
   asleepTeams = () => asleepTeamIds(readTeamsConfig()),
+  // W2-2 I6: the registry projectPause reads (direction hold/park, asleep folder) for scheduler projects.
+  pauseRegistry = () => loadRegistry(readTeamsConfig()),
   now = () => Date.now(),
   tickMs = TICK_MS,
   log = () => {},
@@ -1432,8 +1435,12 @@ export function createRestartRequestLoop({
     let asleep = null;
     let verdicts = null;
     try { asleep = new Set(asleepTeams()); } catch { asleep = new Set(); }
-    for (const [id, p] of Object.entries(wakeState({ homeDir: vsHomeOf(home) }).projects)) {
-      if (p.held || p.posture === "park") asleep.add(id);
+    let pauseReg = null;
+    try { pauseReg = pauseRegistry(); } catch { pauseReg = null; } // unreadable registry: the scheduler's own facts still count
+    const wake = wakeState({ homeDir: vsHomeOf(home) });
+    const ids = [...Object.keys(wake.projects), ...(pauseReg?.teams ?? []).map(t => t?.id).filter(id => typeof id === "string")];
+    for (const id of new Set(ids.map(id => id.toLowerCase()))) {
+      if (projectPause(wake, pauseReg, id).paused) asleep.add(id);
     }
     const scanAt = now();
     if (open && due) {

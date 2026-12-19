@@ -1,0 +1,147 @@
+// idea-2834 (1219A C2): does a review of commit R still cover candidate tip C after a merge or a fast-forward?
+//
+// The verdict gate compared the verdict's SHA prefix with the candidate tip, so a clean `Merge origin/master into <unit>`
+// (a new SHA) read as "hash mismatch (stale review)" and Hubs overrode by hand-matching hunks (onechat-b8 rn-1309adbfb2ec
+// 4d26bf54 -> cbb56405; mod-grok-review-row2 rn-86f0bec596e2 58b79666 -> 9fcf45f3, 12-18). reviewCoversTip is the one rule
+// `vs verdict` (cli/vs.mjs) and the hooks (server/push-guard.mjs) share. It fails closed: anything it cannot prove is stale.
+//
+// Path "tree": R is an ancestor of C and both resolve to the same tree (fast-forward, no-op merge).
+// Path "unit-diff": C = R plus merges of upstream only. `upstream` must be a trusted integration commit the caller chose
+// (origin's master for `vs verdict`, the master side of the merge for the hooks), never a ref from the verdict or a flag:
+//   1. reviewed base B = the unique merge-base(R, upstream), B != R; a range verdict's own base must be B or below it (the
+//      reviewed range covers the whole unit), and B must sit under the candidate's base N (upstream only moved forward);
+//   2. candidate base N = the unique merge-base(C, upstream), N != C;
+//   3. every commit C has that neither R nor upstream has is a merge (no new unit commit), at most MAX_TRANSITION_COMMITS;
+//   4. the canonical unit diff B..R equals N..C byte for byte (canonicalUnitDiff: modes, binary blob ids, renames as
+//      delete+add, hunk bodies with context; only hunk positions are dropped);
+//   5. replaying B..R onto N with git's own merge (`merge-tree --write-tree --merge-base B N R`) is clean and gives C's tree,
+//      which pins every hunk to its place.
+// Tier A scope and writer checks (server/review-risk.mjs verifyReview) are not touched: they still run against C.
+import { execFileSync } from "node:child_process";
+
+export const MAX_TRANSITION_COMMITS = 64;
+const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function defaultGit(args, cwd) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+}
+
+/** Plumbing patch flags, fixed so user config (renames, algorithm, prefixes, color) cannot change the canonical form. */
+const PATCH_ARGS = ["diff-tree", "-r", "-p", "--no-renames", "--full-index", "--binary", "-U3", "--diff-algorithm=myers", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
+
+/**
+ * The canonical form of a `diff-tree -p` patch for comparing one unit's change on two bases: every line kept byte for byte
+ * except (a) a hunk header's start lines and function context (`@@ -12,3 +14,4 @@ fn` -> `@@ -,3 +,4 @@`), since upstream
+ * lines above a hunk move it, and (b) a text file's `index <old>..<new>` blob ids (its hunks carry the content). A binary
+ * file keeps its blob ids: a binary delta read on another base could mean other bytes. Pure.
+ */
+export function canonicalUnitDiff(patch) {
+  const files = String(patch ?? "").split(/(?=^diff --git )/m);
+  return files.map((file) => {
+    const binary = /^(?:GIT binary patch|Binary files )/m.test(file);
+    return file.split("\n").map((line) => {
+      if (line.startsWith("@@ ")) {
+        const m = /^@@ -\d+(,\d+)? \+\d+(,\d+)? @@/.exec(line);
+        return m ? `@@ -${m[1] ?? ""} +${m[2] ?? ""} @@` : line;
+      }
+      if (!binary && line.startsWith("index ")) return line.replace(/^index [0-9a-f]+\.\.[0-9a-f]+/, "index");
+      return line;
+    }).join("\n");
+  }).join("");
+}
+
+/**
+ * Does a review of `reviewed` (full sha; optional range `base`, a sha or prefix the verdict named) cover `candidate` (full
+ * sha)? `upstream`: the trusted integration commit (see the header). Returns { ok, path: "same"|"tree"|"unit-diff"|null,
+ * reason }. Any git error, ambiguity or limit is { ok: false } (stale).
+ */
+export function reviewCoversTip({ reviewed, candidate, base = "", upstream = "", cwd = process.cwd(), git = defaultGit } = {}) {
+  const stale = (reason) => ({ ok: false, path: null, reason });
+  const run = (args) => git(args, cwd);
+  const ok = (args) => {
+    try {
+      run(args);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const commit = (rev) => {
+    try {
+      return run(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]).trim().toLowerCase();
+    } catch {
+      return "";
+    }
+  };
+  const R = String(reviewed ?? "").trim().toLowerCase();
+  const C = String(candidate ?? "").trim().toLowerCase();
+  if (!FULL_SHA_RE.test(R) || !FULL_SHA_RE.test(C) || commit(R) !== R || commit(C) !== C) return stale("reviewed or candidate commit does not resolve");
+  if (R === C) return { ok: true, path: "same", reason: "" };
+  if (!ok(["merge-base", "--is-ancestor", R, C])) return stale(`reviewed ${R.slice(0, 8)} is not an ancestor of ${C.slice(0, 8)}`);
+  try {
+    if (run(["rev-parse", `${R}^{tree}`]).trim() === run(["rev-parse", `${C}^{tree}`]).trim()) return { ok: true, path: "tree", reason: "" };
+    const U = String(upstream ?? "").trim().toLowerCase();
+    if (!FULL_SHA_RE.test(U) || commit(U) !== U) return stale("trees differ and no verified upstream to account for it");
+    const onlyBase = (a, b) => {
+      let out = "";
+      try {
+        out = run(["merge-base", "--all", a, b]).trim();
+      } catch {
+        return "";
+      }
+      const all = out.split(/\s+/).filter(Boolean);
+      return all.length === 1 ? all[0].toLowerCase() : "";
+    };
+    const B = onlyBase(R, U);
+    const N = onlyBase(C, U);
+    if (!B || !N) return stale("no unique merge base with upstream");
+    if (B === R || N === C) return stale("the reviewed or candidate commit is already upstream");
+    const b0 = String(base ?? "").trim().toLowerCase();
+    if (b0) {
+      const from = commit(b0);
+      if (!from || !from.startsWith(b0) || !ok(["merge-base", "--is-ancestor", from, B])) return stale("the reviewed range does not cover the whole unit");
+    }
+    if (!ok(["merge-base", "--is-ancestor", B, N])) return stale("the candidate is merged onto an older upstream than the review");
+    const extra = run(["rev-list", "--parents", `--max-count=${MAX_TRANSITION_COMMITS + 1}`, C, `^${R}`, `^${U}`]).split("\n").filter(Boolean);
+    if (extra.length > MAX_TRANSITION_COMMITS) return stale("too many commits between the reviewed commit and the candidate");
+    const single = extra.find((l) => l.trim().split(/\s+/).length < 3);
+    if (single) return stale(`commit ${single.slice(0, 8)} after the review is not an upstream merge`);
+    const reviewedDiff = canonicalUnitDiff(run([...PATCH_ARGS, B, R]));
+    const candidateDiff = canonicalUnitDiff(run([...PATCH_ARGS, N, C]));
+    if (!reviewedDiff || reviewedDiff !== candidateDiff) return stale("the unit diff changed since the review");
+    let replay = "";
+    try {
+      replay = run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", B, N, R]).split("\n")[0].trim();
+    } catch {
+      return stale("the reviewed change does not replay cleanly onto the candidate's upstream");
+    }
+    if (!replay || replay !== run(["rev-parse", `${C}^{tree}`]).trim()) return stale("the candidate tree is not the reviewed change on its upstream");
+    return { ok: true, path: "unit-diff", reason: "" };
+  } catch (err) {
+    return stale(`git: ${String(err?.message ?? err).split("\n")[0]}`);
+  }
+}
+
+/**
+ * The commits a review may name for candidate `tip` (full sha) merged onto `upstream`: tip's first-parent chain outside
+ * upstream, newest first, after tip itself, through the first non-merge commit (a reviewed commit is below the upstream merges
+ * a writer or Hub made afterwards). At most `max`. Candidates only: reviewCoversTip decides. [] on any git error.
+ */
+export function reviewAliases({ tip, upstream, cwd = process.cwd(), git = defaultGit, max = 16 } = {}) {
+  const t = String(tip ?? "").toLowerCase();
+  const u = String(upstream ?? "").toLowerCase();
+  if (!FULL_SHA_RE.test(t) || !FULL_SHA_RE.test(u)) return [];
+  let lines = [];
+  try {
+    lines = git(["rev-list", "--first-parent", "--parents", `--max-count=${max + 1}`, t, `^${u}`], cwd).split("\n").filter(Boolean);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const [i, line] of lines.entries()) {
+    const [sha, ...parents] = line.trim().split(/\s+/);
+    if (i > 0) out.push(sha.toLowerCase());
+    if (i > 0 && parents.length < 2) break;
+  }
+  return out.slice(0, max);
+}

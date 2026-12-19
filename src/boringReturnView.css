@@ -55,6 +55,13 @@ html[data-vibe="boring"] .return-badges span {
 html[data-vibe="boring"] .return-badges .return-badge-attention { background: var(--st-attn-bg); color: var(--st-attn); }
 html[data-vibe="boring"] .return-badges .return-badge-error { background: var(--st-err-bg); color: var(--st-err); }
 
+html[data-vibe="boring"] .return-registry-fault {
+  padding: 8px 12px;
+  border-radius: 7px;
+  background: var(--st-err-bg);
+  color: var(--st-err);
+}
+
 html[data-vibe="boring"] .return-project {
   padding: 0;
   border: 0;

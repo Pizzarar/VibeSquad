@@ -43,12 +43,13 @@ const waiverItem = { id: "ny-00000000000000000903", kind: "action", source: "log
 
 async function openPhone(theme, width, height, items, setup, { demo = true } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}","app.vibe":"boring"})); }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   const live = [...items];
   await page.route("**/__vibesquad/decisions", (route) => route.fulfill({ json: { ok: true, items: live, count: live.length, agentsOk: true, generatedAt: new Date().toISOString() } }));
   if (setup) page.__proposals = await setup(page);
+  else await page.route("**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } }));
   await page.goto(`${baseUrl}/${demo ? "?demo=" : ""}`, { waitUntil: "domcontentloaded" });
   await page.getByTestId("phone-cockpit").waitFor({ timeout: 20_000 });
   return { context, page, live };
@@ -87,12 +88,17 @@ test("phone-actions skip guard: browser must be available (a SKIP is not a pass)
   if (unavailable && process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${unavailable}`);
 });
 
-for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light", width: 390, height: 844 }, { theme: "dark", width: 600, height: 900 }, { theme: "light", width: 600, height: 900 }]) {
+for (const cfg of [
+  { theme: "dark", width: 360, height: 740 }, { theme: "light", width: 360, height: 740 },
+  { theme: "dark", width: 390, height: 844 }, { theme: "light", width: 390, height: 844 },
+  { theme: "dark", width: 600, height: 900 }, { theme: "light", width: 600, height: 900 },
+]) {
   const tag = `${cfg.theme}-${cfg.width}x${cfg.height}`;
   test(`phone Decide approves a sweep card through the hash-bound route ${tag}`, { timeout: 120_000 }, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const { context, page, live } = await openPhone(cfg.theme, cfg.width, cfg.height, [sweepItem, catchItem]);
     try {
+      if (cfg.width === 360) await page.emulateMedia({ reducedMotion: "reduce" });
       const preview = {
         cardId: sweepItem.id, verb: "sweep-apply", project: "VibeSquad", previewHash: H1,
         targets: [{ path: "/managed/VibeSquad/scratch/a-" + "long".repeat(14), kind: "scratch", bytes: 4096, owner: "desk" }, { path: "/managed/VibeSquad/worktrees/b", kind: "worktree", bytes: 1024 }],
@@ -126,7 +132,41 @@ for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light",
       await confirm.waitFor();
       await confirm.scrollIntoViewIfNeeded();
       await page.screenshot({ path: path.join(SHOTS, `confirm-${tag}.png`) });
-      await confirm.click();
+      const diff = card.getByRole("region", { name: "Review permanent deletion" });
+      assert.match(await diff.textContent(), /Before.*2 directories on disk.*After.*permanently deleted/);
+      assert.match(await diff.getByRole("list", { name: "Directories to delete" }).textContent(), /worktrees\/b/);
+      assert.deepEqual(runs, [], "opening the diff does not write");
+      await diff.getByRole("button", { name: "Cancel", exact: true }).press("Escape");
+      await diff.waitFor({ state: "hidden" });
+      assert.equal(await approve.evaluate((button) => button === document.activeElement), true);
+      await approve.press("Enter");
+      if (cfg.width === 360) {
+        const track = diff.getByTestId("phone-action-slide");
+        await track.scrollIntoViewIfNeeded();
+        const handle = track.locator(".phone-action-slide-handle");
+        const box = await handle.boundingBox();
+        assert.ok(box.width >= 44 && box.height >= 44);
+        const travel = (await track.boundingBox()).width - box.width - 2;
+        const x = Math.round(box.x + box.width / 2);
+        const y = Math.round(box.y + box.height / 2);
+        const cdp = await context.newCDPSession(page);
+        const touch = (type, dx = 0) => cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: type === "touchStart" || type === "touchMove" ? [{ x: x + Math.round(dx), y }] : [],
+        });
+        await touch("touchStart");
+        await touch("touchMove", travel * 0.5);
+        await touch("touchEnd");
+        await touch("touchStart");
+        await touch("touchMove", travel);
+        await touch("touchCancel");
+        assert.deepEqual(runs, [], "short and canceled gestures do not write");
+        await touch("touchStart");
+        await touch("touchMove", travel);
+        await touch("touchEnd");
+      } else {
+        await confirm.press("Enter");
+      }
       await page.getByTestId("phone-action-result").waitFor();
       assert.deepEqual(runs, [{ cardId: sweepItem.id, verb: "sweep-apply", previewHash: H1 }], "run carries cardId, verb and the previewed hash only");
       assert.match(await page.getByTestId("phone-action-result").textContent(), /1 deleted · 1 kept/);
@@ -259,7 +299,9 @@ test("phone Decide approves a review-waiver card at 390x844 through the hash-bou
     await approve.waitFor();
     assert.ok((await approve.boundingBox()).height >= 44, "approve is a 44px+ touch target");
     await approve.click();
-    await card.getByRole("button", { name: "Confirm waiver" }).click();
+    const diff = card.getByRole("region", { name: "Review waiver grant" });
+    assert.match(await diff.textContent(), /Before.*Cross-family review required.*After.*desk-phone-actions.*1 use.*expires 1 hour/);
+    await diff.getByRole("button", { name: "Confirm waiver" }).press("Enter");
     await page.getByTestId("phone-action-result").waitFor();
     assert.deepEqual(runs, [{ cardId: waiverItem.id, verb: "review-waiver", previewHash: H3 }]);
   } finally { await context.close(); }
