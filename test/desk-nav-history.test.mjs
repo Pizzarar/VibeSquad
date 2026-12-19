@@ -354,7 +354,9 @@ test("U2: load arms the pop; the URL sync waits for BoringApp to land the latest
   assert.match(app, /if \(popActive\.current && !popDisarm\.current\) armPop\(\);/, "the load's landing is ended by the first input, like a pop");
   assert.match(app, /if \(vibe === "boring" && landed !== undefined && landed < popGen\.current\) return;/, "no write before BoringApp landed the latest pop");
   assert.match(app, /boringScreen, boringLanded\]\);/, "the landing re-runs the sync");
-  assert.match(app, /if \(popActive\.current && \(readStorybookProject\(location\.search\) \|\| readDarkroomProject\(location\.search\) \|\| readBlueprintProject\(location\.search\)\)\) return;\s+closeBlueprint\("replace"\);\s+closeDarkroom\("replace"\);\s+closeStorybook\("replace"\);/, "sbNav protects popped Storybook, Darkroom, and Blueprint entries before closing stations");
+  // B6: a Studio finding link (?squad=…&ws=storybook&node=…) is a Storybook entry too, so the guard parses it like StorybookView.
+  assert.match(app, /if \(popActive\.current && \(storybookProjectFromSearch\(location\.search\) \|\| readDarkroomProject\(location\.search\) \|\| readBlueprintProject\(location\.search\)\)\) return;\s+closeBlueprint\("replace"\);\s+closeDarkroom\("replace"\);\s+closeStorybook\("replace"\);/, "sbNav protects popped Storybook, Darkroom, and Blueprint entries before closing stations");
+  assert.match(app, /import \{ storybookProjectFromSearch \} from "\.\/storybook\/studioGraphModel";/, "the guard shares StorybookView's ?sb= / Studio-link parser");
   assert.match(src, /setLandedGen\(navGen\);\n    pendingUrl0\.current = null;/, "BoringApp marks the pop landed with that landing's state (also when nothing routes)");
   assert.ok(src.indexOf("setBoringLandedGen(landedGen)") > src.indexOf("setBoringScreenKeys({ team: screenTeam"), "landed is published after the shown agent / screen keys");
   // Safety (B1's settle-gate lesson): the gate opens on its own. Off outside Normal and while BoringApp is unmounted (undefined), and a

@@ -478,6 +478,7 @@ export const EXTRA_SETTINGS: { id: string; section: HomeSection; label: string; 
   { id: "teams", section: "team", label: "Teams and lanes" },
   { id: "path-matchers", section: "team", label: "Path matchers" },
   { id: "crunch-mode", section: "team", label: "Crunch all lanes (per-Squad auto-pilot)", keywords: ["crunch", "vibe", "auto", "lean", "autopilot", "lanes"] },
+  { id: "storybook-studio", section: "team", label: "Storybook Studio (per-Squad, replaces the EFI view)", keywords: ["storybook", "studio", "story", "narrative", "efi", "quest", "dialogue"] },
   { id: "token-thresholds", section: "team", label: "Token thresholds" },
   { id: "runner-providers", section: "runner", label: "Models & Providers", keywords: ["runner", "routing", "manual", "off"] },
   { id: "profiles", section: "profiles", label: "Agent profiles" },
@@ -530,7 +531,7 @@ export function flashSettingTarget(root: { querySelector(sel: string): unknown }
   if (!el) return false;
   if (el.getAttribute("role") === "tab" && el.getAttribute("aria-selected") !== "true") el.click();
   el.scrollIntoView?.({ block: "center" });
-  (el as FlashEl & { querySelector?: (s: string) => { focus?: (o?: { preventScroll?: boolean }) => void } | null }).querySelector?.("[data-crunch-check]")?.focus?.({ preventScroll: true }); // UX R26c n2: Crunch row focuses its checkbox
+  (el as FlashEl & { querySelector?: (s: string) => { focus?: (o?: { preventScroll?: boolean }) => void } | null }).querySelector?.("[data-setting-focus]")?.focus?.({ preventScroll: true }); // UX R26c n2: rows with a checkbox (Crunch, Studio) focus it
   el.setAttribute("data-flash", "");
   setTimeout(() => el.removeAttribute("data-flash"), ms);
   return true;

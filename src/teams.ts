@@ -18,6 +18,7 @@ import {
   topicOf as identityTopicOf,
 } from "./identity.ts";
 import type { PinFields } from "./pins.ts";
+import { DEMO } from "./demoFlag.ts";
 import { isRemote } from "./remoteSession.ts";
 import { mergeTeams } from "./teamsMerge.ts";
 
@@ -86,6 +87,7 @@ export type TeamDef = {
   leadHardCapTokens?: number;
   /** Per-Squad "Crunch mode" (field kept as vibeMode): Buddies and Leads act on their leans. Off when absent. */
   vibeMode?: boolean;
+  studioEnabled?: boolean;
   /** Per-Squad standing lane pointers for header quick-chips (docs/PLAN_PROJECT_CHIPS_WORKFLOWS.md). */
   quickLanes?: { bugs?: string; workflows?: string };
   /** B11a: the project folder this Squad sits in (a `FolderDef.name`); none = unfoldered (always awake). */
@@ -174,6 +176,14 @@ function loadTeams(): TeamDef[] {
 
 // Live binding: importers see the new array after saveTeams(). Components re-render via useTeams().
 export let TEAMS: TeamDef[] = loadTeams();
+// True once TEAMS reflects a revisioned registry (a revisioned cache, or the first GET answering either way).
+// Mode-specific views (Storybook Studio vs EFI) wait for it so a cold load never mounts the wrong one.
+let teamsSettled = (() => {
+  try { const p = JSON.parse(localStorage.getItem("vibesquad.teams") ?? "null");
+    return Boolean(p && !Array.isArray(p) && typeof p.revision === "string" && p.revision !== "unknown" && Array.isArray(p.teams)); } catch { return false; }
+})();
+// Remote (APK) pages settle on the connect-time refresh like local ones; no build skips the gate.
+export const teamsSettledNow = (): boolean => teamsSettled || typeof window === "undefined";
 let teamsVersion = 0;
 const teamListeners = new Set<() => void>();
 const notifyTeams = () => {
@@ -272,6 +282,8 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
           const data = await r.json().catch(() => null);
           if (typeof data?.revision === "string") teamsRevision = data.revision;
           registryFile = { ...registryFile, teams };
+          // The server accepted this registry, so TEAMS is authoritative now.
+          if (!teamsSettled) { teamsSettled = true; notifyTeams(); }
           return { disk: true };
         }
         if (r.status !== 409) break;
@@ -321,27 +333,50 @@ export async function saveTeamDirection(teamId: string, direction: TeamDirection
 /** Pull the registry from the server; the file wins over the localStorage cache. Returns true if TEAMS changed. */
 export async function refreshTeams(): Promise<boolean> {
   const seq = saveSeq;
+  const settle = () => { if (!teamsSettled) { teamsSettled = true; notifyTeams(); } };
+  // Only a successful registry read settles; a failed first read keeps the loading gate and retries.
+  const unsettled = () => { if (!teamsSettled) scheduleSettleRetry(); return false; };
   try {
     const r = await fetch("/api/teams", { cache: "no-store" });
-    if (!r.ok) return false;
+    // ?demo may be served with no registry route at all (a static dist answers 404): the bundled teams are its registry.
+    // A 5xx / network error still keeps the gate and retries, in ?demo too.
+    if (DEMO && r.status === 404) { settle(); return false; }
+    if (!r.ok) return unsettled();
     const data = await r.json();
-    if (!Array.isArray(data?.teams) || seq !== saveSeq) return false;
+    if (!Array.isArray(data?.teams)) return unsettled();
+    // A local save started meanwhile: its own PUT settles on success; retry the read if it doesn't.
+    if (seq !== saveSeq) return unsettled();
     const foldersChanged = JSON.stringify(foldersOf(registryFile as { folders?: unknown })) !== JSON.stringify(foldersOf(data));
     registryFile = data;
     if (typeof data.revision === "string") teamsRevision = data.revision;
     if (JSON.stringify(data.teams) === JSON.stringify(TEAMS)) {
       cacheTeams(TEAMS);
+      settle();
       // B11b: a folder-only change (rename, Active/Asleep) still has to repaint the sidebar.
       if (foldersChanged) notifyTeams();
       return foldersChanged;
     }
     TEAMS = data.teams;
     cacheTeams(TEAMS);
+    teamsSettled = true;
     notifyTeams();
     return true;
   } catch {
-    return false;
+    return unsettled();
   }
+}
+
+// Retry the first registry read until it lands; mode-specific views stay on "Loading" meanwhile.
+const SETTLE_RETRY_MS = 3_000;
+let settleRetry: ReturnType<typeof setTimeout> | null = null;
+function scheduleSettleRetry(): void {
+  if (settleRetry || typeof window === "undefined") return;
+  settleRetry = setTimeout(() => {
+    settleRetry = null;
+    if (!teamsSettled) void refreshTeams();
+  }, SETTLE_RETRY_MS);
+  // Node (tests with a faked window) must not be kept alive by a retry loop; browsers have no unref.
+  (settleRetry as unknown as { unref?: () => void }).unref?.();
 }
 
 /** Drop the localStorage cache and go back to the last registry file the server sent. */

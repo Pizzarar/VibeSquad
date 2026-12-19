@@ -292,7 +292,7 @@ export function handleStorybookRoute(req, res, deps = {}) {
   const studio = STUDIO_ROUTE.exec(p);
   if (studio) {
     const [, project, action] = studio;
-    const method = ["dismiss", "send-to-lane"].includes(action) ? "POST" : "GET";
+    const method = ["dismiss", "send-to-lane", "init"].includes(action) ? "POST" : "GET";
     if (req.method !== method) {
       res.setHeader("allow", method);
       sendJson(res, 405, { error: "method not allowed" });
@@ -318,7 +318,7 @@ export function handleStorybookRoute(req, res, deps = {}) {
     }).catch(error => {
       if (abort.signal.aborted) return;
       const status = error.status ?? 500;
-      sendJson(res, status, { error: status >= 500 ? "studio unavailable" : error.message });
+      sendJson(res, status, { error: status >= 500 && !error.expose ? "studio unavailable" : error.message });
     });
     return true;
   }

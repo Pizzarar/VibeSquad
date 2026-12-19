@@ -61,10 +61,10 @@ function fixture(project) {
   return { call, studio, repo };
 }
 
-test("all five Studio routes require owner proof, including on loopback", async () => {
+test("Studio routes require owner proof, including on loopback", async () => {
   const { call, studio } = fixture("guard");
   const { findings } = await call("findings");
-  for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "dismiss"]) {
+  for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "status", "dismiss"]) {
     const body = route === "dismiss" ? { id: findings[0].id, reason: "test" } : undefined;
     for (const headers of [{}, tester, agent]) await call(route, 403, headers, body);
     await call(route, 200, owner, body);
@@ -233,6 +233,85 @@ test("Storybook renders bounded and quoted project fields in inbox cards", async
   }
 });
 
+test("Init is owner-only, shares the CLI starter, and keeps existing files", async () => {
+  const { call, studio } = fixture("initgame");
+  fs.rmSync(studio, { recursive: true });
+  assert.deepEqual(await call("status"), { present: false });
+  assert.equal((await call("index")).initialized, false);
+  for (const headers of [{}, tester, agent]) await call("init", 403, headers, {});
+  assert.equal(fs.existsSync(studio), false);
+  await call("init", 405);
+  const result = await call("init", 200, paired, {});
+  assert.equal(result.starter, "generic");
+  assert.ok(result.files.includes("studio/.gdignore"));
+  assert.ok(result.files.some(file => file.startsWith("studio/schemas/entity-types/")));
+  const config = path.join(studio, "studio.yaml");
+  const original = fs.readFileSync(config, "utf8");
+  assert.equal(parse(original).schemaVersion, 1);
+  assert.deepEqual(await call("status"), { present: true });
+  assert.equal((await call("index")).initialized, true);
+  await call("init", 409, owner, {});
+  assert.equal(fs.readFileSync(config, "utf8"), original);
+});
+
+test("Init names starter collisions instead of calling them already initialized", async () => {
+  const { call, studio } = fixture("initclash");
+  fs.rmSync(studio, { recursive: true });
+  fs.mkdirSync(path.join(studio, ".gdignore"), { recursive: true });
+  const clash = await call("init", 409, owner, {});
+  assert.doesNotMatch(clash.error, /already initialized/);
+  assert.match(clash.error, /starter path inside studio\/ is taken/);
+  assert.equal(fs.existsSync(path.join(studio, "studio.yaml")), false);
+  fs.rmSync(path.join(studio, ".gdignore"), { recursive: true });
+  fs.writeFileSync(path.join(studio, "schemas"), "");
+  const file = await call("init", 409, owner, {});
+  assert.equal(file.error, "Could not create Studio: studio/schemas is a file, not a folder. Move it aside, then retry.");
+  fs.rmSync(path.join(studio, "schemas"));
+  await call("init", 200, owner, {});
+  assert.equal((await call("init", 409, owner, {})).error, "Studio is already initialized.");
+});
+
+test("a directory named studio.yaml is not initialized and Init names it", async () => {
+  const { call, studio } = fixture("initdir");
+  fs.rmSync(studio, { recursive: true });
+  fs.mkdirSync(path.join(studio, "studio.yaml"), { recursive: true });
+  assert.equal((await call("index")).initialized, false);
+  const blocked = await call("init", 409, owner, {});
+  assert.equal(blocked.error, "Could not create Studio: studio/studio.yaml is not a regular file. Move it aside, then retry.");
+  fs.rmSync(path.join(studio, "studio.yaml"), { recursive: true });
+  await call("init", 200, owner, {});
+  assert.equal((await call("index")).initialized, true);
+});
+
+test("Init keeps unexpected failures generic and permission failures specific", async () => {
+  const { initError } = await import("../server/storybook/studio-api.mjs");
+  const fresh = () => ({ present: true, initialized: false });
+  const logged = [];
+  const original = console.error;
+  console.error = (...args) => logged.push(args);
+  try {
+    const odd = initError(Object.assign(new Error("EIO: i/o error, open '/host/secret/studio.yaml'"), { code: "EIO" }), fresh);
+    assert.equal(odd.status, 500);
+    assert.equal(odd.expose, true);
+    assert.equal(odd.message, "Could not create studio/ in this Squad's main checkout. Retry; if it keeps failing, check the VibeSquad server log.");
+    assert.equal(logged.length, 1);
+  } finally {
+    console.error = original;
+  }
+  const denied = initError(Object.assign(new Error("EACCES: permission denied, mkdir '/host/x'"), { code: "EACCES" }), fresh);
+  assert.equal(denied.status, 500);
+  assert.match(denied.message, /: permission denied\. Check that the folder is writable, then retry\.$/);
+  assert.doesNotMatch(denied.message, /host/);
+  // A concurrent Init that created studio.yaml first wins: report it as initialized whatever the error was.
+  const raced = initError(Object.assign(new Error("EEXIST"), { code: "EEXIST" }), () => ({ present: true, initialized: true }));
+  assert.deepEqual([raced.status, raced.message], [409, "Studio is already initialized."]);
+  // An unsafe studio/ entry while re-checking falls through to the error's own mapping.
+  const unsafe = initError(new Error("Expected a directory at studio."), () => { throw Object.assign(new Error("unsafe studio directory"), { status: 409 }); });
+  assert.deepEqual([unsafe.status, unsafe.message], [409, "Could not create Studio: studio is a file, not a folder. Move it aside, then retry."]);
+  const api = Object.assign(new Error("unsafe studio directory"), { status: 409 });
+  assert.equal(initError(api, fresh), api);
+});
+
 test("node, findings, path and index share a cursor and cache", async () => {
   const { call } = fixture("cards");
   const [graph, card, lint] = await Promise.all([call("index"), call("node?id=dlg.arrival%23aside"), call("findings")]);
@@ -244,6 +323,9 @@ test("node, findings, path and index share a cursor and cache", async () => {
   assert.deepEqual(graph.index.symbols["dlg.arrival#aside"], card.node);
   assert.deepEqual(graph.findings, lint.findings);
   assert.equal(card.findings[0].rule, "NAR002");
+  const step = await call("node?id=quest.collect_shells%23search");
+  assert.equal(step.node.data.text, "Search the beach.");
+  assert.equal(step.node.location.pointer, "/steps/0");
   assert.deepEqual(await call("path"), { project: "cards", supported: false, steps: [] });
   const cache = path.join(process.env.VIBESQUAD_HOME, "cache/cards/story-index.json");
   for (const finding of lint.findings) {

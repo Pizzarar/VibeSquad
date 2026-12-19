@@ -65,7 +65,8 @@ import { blueprintBackInFlight, closeBlueprint, getBlueprintTarget, readBlueprin
 import { DarkroomHost } from "./DarkroomView";
 import { closeDarkroom, darkroomBackInFlight, getDarkroomTarget, takeDarkroomReplace, useDarkroomTarget } from "./darkroomNavigation";
 import { readDarkroomProject } from "./darkroomLogic";
-import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, readStorybookProject, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
+import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
+import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
 import { isPhoneShell } from "./phoneCockpitLogic";
 import { openPhoneUsage } from "./phoneUsageStore";
@@ -1962,7 +1963,8 @@ export function App() {
     const k = `${activeTeamId}|${sbNavAgent}`;
     if (sbNav.current === k) return;
     sbNav.current = k;
-    if (popActive.current && (readStorybookProject(location.search) || readDarkroomProject(location.search) || readBlueprintProject(location.search))) return;
+    // A cold Studio finding link (?squad=…&ws=storybook&node=…) is a Storybook entry too: parse it like StorybookView does.
+    if (popActive.current && (storybookProjectFromSearch(location.search) || readDarkroomProject(location.search) || readBlueprintProject(location.search))) return;
     closeBlueprint("replace");
     closeDarkroom("replace");
     closeStorybook("replace");

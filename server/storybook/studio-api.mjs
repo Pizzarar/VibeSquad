@@ -4,14 +4,37 @@ import path from "node:path";
 import { addStorybookInboxCard } from "../inbox.mjs";
 import { gitWatch } from "../git-watch.mjs";
 import { MAX_ENTRIES, studioAdapter } from "./adapters/studio.mjs";
+import { initStudio } from "../../cli/story.mjs";
 import { runChecks } from "./checks/index.mjs";
 
-export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss|send-to-lane)\/?$/;
+export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss|send-to-lane|status|init)\/?$/;
 const snapshots = new Map();
 const MAX_SNAPSHOTS = 8;
 // Allow both loader inventories (story and dismissals) plus the root.
 const MAX_WATCH_ENTRIES = 2 * MAX_ENTRIES + 1;
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+const exposed = (status, message) => Object.assign(new Error(message), { status, expose: true });
+const INIT_WRITE_REASONS = { EACCES: "permission denied", EPERM: "permission denied", EROFS: "the checkout is read-only", ENOSPC: "the disk is full" };
+
+// Map the Init failures we can name to accurate messages; anything else stays generic (no host paths) and is logged.
+export function initError(error, directoryStatus) {
+  if (error?.status) return error; // already an API error (e.g. an unsafe studio/ entry)
+  let initialized = false;
+  try { initialized = directoryStatus().initialized; } catch {}
+  // Only a studio.yaml/yml that now exists means a concurrent Init won; a starter-file collision does not.
+  if (initialized) return exposed(409, "Studio is already initialized.");
+  const collision = /^Expected a directory at (studio(?:[\\/][\w.-]+)*)\.$/.exec(error?.message ?? "")?.[1];
+  if (collision) {
+    return exposed(409, `Could not create Studio: ${collision.replaceAll("\\", "/")} is a file, not a folder. Move it aside, then retry.`);
+  }
+  if (error?.code === "EEXIST" || error?.code === "ENOTDIR") {
+    return exposed(409, "Could not create Studio: a starter path inside studio/ is taken by something that is not a file. Move it aside, then retry.");
+  }
+  const reason = INIT_WRITE_REASONS[error?.code];
+  if (reason) return exposed(500, `Could not create studio/ in this Squad's main checkout: ${reason}. Check that the folder is writable, then retry.`);
+  console.error("[storybook] studio init failed:", error);
+  return exposed(500, "Could not create studio/ in this Squad's main checkout. Retry; if it keeps failing, check the VibeSquad server log.");
+}
 
 // Git's numstat misses same-length edits to dirty files. Sample metadata only,
 // including untracked files, replacements and creation of the studio directory.
@@ -300,16 +323,43 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
   if (!main) fail(404, "missing main checkout");
   const repo = await fs.promises.realpath(main);
   const root = path.join(repo, "studio");
+  const directoryStatus = () => {
+    const directory = fs.lstatSync(root, { throwIfNoEntry: false });
+    if (directory && !directory.isDirectory()) fail(409, "unsafe studio directory");
+    const present = Boolean(directory);
+    // Only a regular config file counts: the loader cannot read a directory or link named studio.yaml.
+    const configs = present ? ["studio.yaml", "studio.yml"].map(name =>
+      ({ name, entry: fs.lstatSync(path.join(root, name), { throwIfNoEntry: false }) })).filter(({ entry }) => entry) : [];
+    return {
+      present,
+      initialized: configs.some(({ entry }) => entry.isFile()),
+      blockedConfig: configs.find(({ entry }) => !entry.isFile())?.name ?? null,
+    };
+  };
+  if (action === "status") return { present: directoryStatus().present };
+  if (action === "init") {
+    const status = directoryStatus();
+    if (status.initialized) fail(409, "Studio is already initialized.");
+    if (status.blockedConfig) {
+      throw exposed(409, `Could not create Studio: studio/${status.blockedConfig} is not a regular file. Move it aside, then retry.`);
+    }
+    if (signal.aborted) return;
+    try {
+      return await initStudio(repo);
+    } catch (error) {
+      throw initError(error, directoryStatus);
+    }
+  }
   if (action === "path") return { project: key, supported: false, steps: [] };
 
   // No debounce: the scoped poll bumps at most once per completed scan, so there is no event burst to coalesce.
   const { seq, changed } = await gitWatch(root, since, { signature, signal, debounceMs: 0 });
   if (signal.aborted) return;
-  if (fs.lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) fail(409, "unsafe studio directory");
+  const { initialized } = directoryStatus();
   if (since && !changed) return { seq, changed };
   const { index, findings } = await snapshot(repo, key, seq);
   const { truncated } = index;
-  if (action === "index") return { seq, changed, truncated, index, findings };
+  if (action === "index") return { seq, changed, truncated, initialized, index, findings };
   if (action === "findings") {
     if (id === null) return { seq, truncated, findings };
     const finding = findings.find(f => f.id === id);
