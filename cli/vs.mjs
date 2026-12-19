@@ -43,6 +43,7 @@ import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
+import { resolveTeam as resolveRegistryTeam } from "../server/registry-resolve.mjs";
 import {
   UNASSIGNED_TEAM_ID,
   effectiveAgentRole as resolveEffectiveAgentRole,
@@ -178,16 +179,26 @@ function safeSegment(value) {
   return String(value || "").replace(/[^A-Za-z0-9_-]+/g, "_");
 }
 
+// CLI sugar that ends in a registry row: an exact id first (VS_TEAM and labels carry ids), then the registry resolver
+// (case-insensitive id; an ambiguous id never guesses), then a display name. An id always beats another Squad's name.
 function findTeamDef(value) {
   if (!value) return null;
-  const needle = String(value).toLowerCase();
-  return TEAM_DEFS.find((t) => String(t.id).toLowerCase() === needle || String(t.name).toLowerCase() === needle) ?? null;
+  const raw = String(value);
+  const exact = TEAM_DEFS.find((t) => String(t.id) === raw);
+  if (exact) return exact;
+  const hit = resolveRegistryTeam(TEAM_DEFS, raw);
+  if (hit.kind === "found") return hit.team;
+  if (hit.kind === "ambiguous") return null;
+  const needle = raw.toLowerCase();
+  return TEAM_DEFS.find((t) => String(t.name).toLowerCase() === needle) ?? null;
 }
+
+const teamFromDef = (def) => ({ id: safeSegment(def.id), name: def.name ?? def.id, lanes: def.lanes ?? [], paths: def.paths ?? [], known: true });
 
 function resolveTeam(value) {
   const raw = String(value ?? "").trim() || "VibeSquad";
   const def = findTeamDef(raw);
-  if (def) return { id: safeSegment(def.id), name: def.name ?? def.id, lanes: def.lanes ?? [], paths: def.paths ?? [], known: true };
+  if (def) return teamFromDef(def);
   return { id: safeSegment(raw.toLowerCase()), name: raw, lanes: [], paths: [], known: false };
 }
 
@@ -508,8 +519,9 @@ export function resolveIdentity(flags = {}, { recordWins = false } = {}) {
 
   let team = resolveTeam(teamRaw);
   if (!teamRaw) {
+    // The path match IS the Squad; re-resolving its display name could land on another Squad.
     const byPath = teamByPath(cwd);
-    if (byPath) team = resolveTeam(byPath.name);
+    if (byPath) team = teamFromDef(byPath);
   }
 
   let lane = laneHit ? laneHit.lane.id : laneRaw;
@@ -552,6 +564,8 @@ export function resolveIdentity(flags = {}, { recordWins = false } = {}) {
     role,
     ord,
     team,
+    // The unresolved team id this identity came from (flag/env, --lane owner or runner label; "" = cwd/default).
+    teamRaw,
     lane,
     teamDir: path.join(BASE_DIR, "teams", team.id),
   };
@@ -955,7 +969,7 @@ function laneMembers(agents, team) {
     const labels = a.labels ?? {};
     if (labels.team) return resolveTeam(labels.team).id === team.id;
     const byPath = teamByPath(a.cwd);
-    return byPath ? resolveTeam(byPath.name).id === team.id : false;
+    return byPath ? safeSegment(byPath.id) === team.id : false;
   });
 }
 
@@ -2295,7 +2309,8 @@ export async function assertPinAdminCaller(verb, squadId, teams, env = process.e
     who = { role: String(rec.role ?? "").trim().toLowerCase(), team: { id: rec.team ?? "" }, lane: rec.lane ?? "" };
   }
   const want = String(squadId ?? "").toLowerCase();
-  const team = teams.find((t) => String(t.id).toLowerCase() === String(who.team?.id ?? "").toLowerCase());
+  const teamHit = resolveRegistryTeam(teams, who.team?.id); // an ambiguous Squad id authorizes nothing
+  const team = teamHit.kind === "found" ? teamHit.team : null;
   const lane = team ? findLaneInRegistry(who.lane, teams, team.id)?.lane : null;
   const roleOk = who.role === "lead" || (allowHubBuddy && who.role === "brainstorm");
   if (!roleOk || !team || !lane || !isHubLane(team, lane) || String(team.id).toLowerCase() !== want) {
@@ -4435,25 +4450,33 @@ function dispatchLines(w) {
 function resolveControllerTeamId(value) {
   const raw = String(value ?? "").trim();
   const teams = loadTeamsFile().teams.filter(t => t && typeof t.id === "string");
-  const needle = raw.toLowerCase();
-  const pick = (matches, how) => {
-    if (matches.length === 1) return matches[0].id;
-    if (matches.length > 1) {
-      throw new Error(`--team ${raw} matches several Squads by ${how}: ${matches.map(t => `${t.id}${t.name ? ` ("${t.name}")` : ""}`).join(", ")}; pass the exact Squad id`);
-    }
-    return null;
-  };
-  return teams.find(t => t.id === raw)?.id
-    ?? pick(teams.filter(t => t.id.toLowerCase() === needle), "id")
-    ?? pick(teams.filter(t => typeof t.name === "string" && t.name.trim().toLowerCase() === needle), "name")
-    ?? raw;
+  const label = (rows) => rows.map(t => `${t.id}${t.name ? ` ("${t.name}")` : ""}`).join(", ");
+  // CLI sugar: an exact id wins outright (a faulted registry is then refused by the server, 409 REGISTRY_AMBIGUOUS).
+  const exact = teams.find(t => t.id === raw);
+  if (exact) return exact.id;
+  const hit = resolveRegistryTeam(teams, raw);
+  if (hit.kind === "found") return hit.team.id;
+  if (hit.kind === "ambiguous") {
+    throw new Error(`--team ${raw} matches several Squads by id: ${label(teams.filter(t => hit.ids.includes(t.id)))}; pass the exact Squad id`);
+  }
+  const byName = teams.filter(t => typeof t.name === "string" && t.name.trim().toLowerCase() === raw.toLowerCase());
+  if (byName.length > 1) throw new Error(`--team ${raw} matches several Squads by name: ${label(byName)}; pass the exact Squad id`);
+  return byName[0]?.id ?? raw;
 }
 
 export async function commandController(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
   const [action, extra] = flags._;
   if (action !== "revert-all" || extra) throw new Error("usage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]");
   assertOwnerShell("vs controller revert-all", ctx.env);
-  const teamId = flags.team ? resolveControllerTeamId(flags.team) : resolveIdentity({}).team.id;
+  // An explicit --team must name a Squad (`--team=` / bare `--team` is an error, never "my Squad"); the implicit Squad
+  // (VS_TEAM / --lane owner / runner label: all ids) goes through the same exact-id-first lookup.
+  if (flags.team !== undefined && (typeof flags.team !== "string" || !flags.team.trim())) {
+    throw new Error("--team needs a Squad id\nusage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]");
+  }
+  const identity = flags.team === undefined ? resolveIdentity({}) : null;
+  const teamId = identity
+    ? (identity.teamRaw ? resolveControllerTeamId(identity.teamRaw) : identity.team.id)
+    : resolveControllerTeamId(flags.team);
   let revision = {};
   if (flags.revision !== undefined) {
     // An empty or bare `--revision` must never silently drop the stale-write guard.
