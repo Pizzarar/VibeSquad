@@ -1,8 +1,8 @@
 import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, consumePendingConferencePitch, MAX_LINEUP, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -98,6 +98,12 @@ function UsageLine({ label, rounds }: { label: string; rounds: Round[] }) {
 
 const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: "sentence" });
 
+/** The round's images this seat did not get, or null when it got them (or the round had none). */
+function skippedImages(reply: Reply) {
+  const images = reply.images;
+  return images && "skipped" in images && images.skipped > 0 ? images : null;
+}
+
 function ReplySummary({ reply }: { reply: Reply }) {
   const answer = (reply.status === "ok" ? reply.text : reply.error)?.trim();
   const preview = answer && sentenceSegmenter.segment(answer).containing(0)?.segment.trim();
@@ -106,6 +112,8 @@ function ReplySummary({ reply }: { reply: Reply }) {
       <GuestFace family={reply.seat.family} size={20} />
       <strong className="conf-preview">{reply.seat.label}</strong>
       <SearchBadge toolsAllowed={reply.toolsAllowed ?? reply.seat.toolsAllowed} />
+      {skippedImages(reply) &&
+        <span className="conf-img-badge" data-testid="conf-images-not-sent" title={`Images not sent: ${imageSkipText(skippedImages(reply)!.reason)}.`}>🖼 not sent</span>}
       <span className="conf-preview conf-seat-excerpt">{preview || replyLabels[reply.status]}</span>
     </>
   );
@@ -133,9 +141,28 @@ function ReplyCard({ reply, open, onToggle }: { reply: Reply; open: boolean; onT
         <ReplySummary reply={reply} />
       </button>
       <div id={id} className="conf-answer" hidden={!open}>
+        {open && skippedImages(reply) && <p className="conf-img-note" data-testid="conf-images-not-sent-reason">
+          <strong>Images not sent</strong> · {imageSkipText(skippedImages(reply)!.reason)}.</p>}
         {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
       </div>
     </article>
+  );
+}
+
+function ImageStrip({ roomId, images, testId, onRemove, removeDisabled }: {
+  roomId: string; images: RoomImage[]; testId: string; onRemove?: (image: RoomImage) => void; removeDisabled?: boolean;
+}) {
+  return (
+    <ul className="conf-thumbs" aria-label="Attached images">
+      {images.map(image => (
+        <li key={image.id} data-testid={testId}>
+          <a href={roomImageUrl(roomId, image.id)} target="_blank" rel="noreferrer" title={image.name}>
+            <img src={roomImageUrl(roomId, image.id)} alt={image.name} loading="lazy" />
+          </a>
+          {onRemove && <button type="button" className="conf-thumb-x" aria-label={`Remove ${image.name}`} disabled={removeDisabled} onClick={() => onRemove(image)}>×</button>}
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -151,8 +178,8 @@ function Thinking({ startedAt }: { startedAt: string }) {
   </span>;
 }
 
-function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
-  round: Round; number: number; current: boolean; thinking?: Seat;
+function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat }: {
+  roomId: string; round: Round; number: number; current: boolean; thinking?: Seat;
   openSeat?: number; onSeat: (seatIndex: number | undefined) => void;
 }) {
   const id = useId();
@@ -178,7 +205,9 @@ function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
         </button>
       </h3>
       <div id={id}>
-        {open && <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p></article>}
+        {open && <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p>
+          {!!round.images?.length && <ImageStrip roomId={roomId} images={round.images} testId="conf-round-image" />}
+        </article>}
         {round.replies.map(reply => open ? (
           <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex}
             onToggle={() => onSeat(openSeat === reply.seatIndex ? undefined : reply.seatIndex)} />
@@ -337,6 +366,8 @@ function ContextShelf({ room, locked, mutate }: {
   );
 }
 
+const ROUND_IMAGE_BLOCK = "Wait for the round to finish before changing images.";
+
 function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => void }) {
   const [room, setRoom] = useState<Room | null>(null);
   const roomGen = useRef(0);
@@ -349,6 +380,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [stopping, setStopping] = useState(false);
   const [message, setMessage] = useState("");
   const [pitchError, setPitchError] = useState("");
+  const [imageError, setImageError] = useState("");
+  const [imgBusy, setImgBusy] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const imgLock = useRef(false);
+  const imagePicker = useRef<HTMLInputElement>(null);
   const [slateError, setSlateError] = useState("");
   const pitchErrorId = useId();
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
@@ -459,6 +495,12 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     return () => screen.removeEventListener("scroll", onScroll);
   }, [running]);
 
+  // The "wait for the round" refusal is about a lock that is over once the room unlocks.
+  const unlocked = !(running || pitching || stopping || busy);
+  useEffect(() => {
+    if (unlocked) setImageError(text => text === ROUND_IMAGE_BLOCK ? "" : text);
+  }, [unlocked]);
+
   if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
   const { lineup, finalizer, finalizerPinned } = room;
   const locked = running || pitching || stopping || busy;
@@ -534,6 +576,85 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     finally { setPitching(false); lock.current = false; }
   }
 
+  /** A newer room write landed while an image call was in flight: re-read the server instead of applying a stale reply. */
+  function resyncRoom() {
+    const gen = roomGen.current;
+    conference.get(id).then(({ room }) => { if (gen === roomGen.current) { roomGen.current += 1; setRoom(room); } })
+      .catch(error => setImageError(errorText(error)));
+  }
+
+  /** Why an image add would be refused right now (round running, another image change in flight), or "" when it can go. */
+  const imageBlock = () => locked ? ROUND_IMAGE_BLOCK
+    : imgLock.current ? "Still saving the last image change. Try again in a moment." : "";
+
+  async function addImages(files: File[]) {
+    if (!files.length) return;
+    const blocked = imageBlock();
+    if (blocked) { setImageError(blocked); return; }
+    imgLock.current = true;
+    setImgBusy(true);
+    setImageError("");
+    const images = files.filter(looksLikeImage);
+    const problems = files.length > images.length ? ["Only images can be attached here. Use a PNG, JPEG or WebP image."] : [];
+    let count = room?.pendingImages?.length ?? 0;
+    let stale = false;
+    try {
+      for (const file of images) {
+        const refusal = imageRefusal(file);
+        if (refusal) { problems.push(refusal); continue; }
+        if (count >= MAX_ROOM_IMAGES) { problems.push(`Up to ${MAX_ROOM_IMAGES} images per pitch. Remove one to add another.`); break; }
+        const gen = roomGen.current;
+        try {
+          const { room } = await conference.addImage(id, file);
+          count = room.pendingImages?.length ?? count + 1;
+          // A newer room write (a doc or title change) landed meanwhile: don't regress to this reply, re-read instead.
+          if (gen !== roomGen.current) { stale = true; continue; }
+          roomGen.current += 1;
+          setRoom(room);
+        } catch (error) { problems.push(errorText(error)); }
+      }
+    } finally {
+      if (stale) resyncRoom();
+      setImageError([...new Set(problems)].join(" "));
+      setImgBusy(false);
+      imgLock.current = false;
+    }
+  }
+
+  async function removeImage(image: RoomImage) {
+    const blocked = imageBlock();
+    if (blocked) { setImageError(blocked); return; }
+    imgLock.current = true;
+    setImgBusy(true);
+    setImageError("");
+    const gen = roomGen.current;
+    try {
+      const { room } = await conference.removeImage(id, image.id);
+      if (gen === roomGen.current) {
+        roomGen.current += 1;
+        setRoom(room);
+      } else resyncRoom();
+    } catch (error) { setImageError(errorText(error)); }
+    finally { setImgBusy(false); imgLock.current = false; }
+  }
+
+  function pasteImages(event: ClipboardEvent<HTMLElement>) {
+    const files = Array.from(event.clipboardData?.items ?? []).filter(i => i.kind === "file").map(i => i.getAsFile()).filter((f): f is File => !!f);
+    if (!files.length) return;
+    // Refused now: leave the paste alone (any text still lands) and say why, instead of swallowing it.
+    const blocked = imageBlock();
+    if (blocked) { setImageError(blocked); return; }
+    event.preventDefault();
+    void addImages(files);
+  }
+
+  function dropImages(event: DragEvent<HTMLElement>) {
+    setDragOver(false);
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault(); // never let the browser navigate to a dropped file
+    void addImages(Array.from(event.dataTransfer.files));
+  }
+
   async function stop() {
     setStopping(true);
     setError("");
@@ -582,6 +703,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     }
   }
 
+  const pending = room.pendingImages ?? [];
+  const imagesFull = pending.length >= MAX_ROOM_IMAGES;
+  // Seats the live tray says can't read images: named before Pitch, so nobody is surprised after.
+  const blind = pending.length && seats.length
+    ? lineup.filter(seat => seats.find(t => t.provider === seat.provider && t.model === seat.model)?.images !== true) : [];
   const thinking = running && latest ? lineup[latest.replies.length] : undefined;
   return (
     <>
@@ -661,7 +787,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
           <section ref={relay} className="conf-panel conf-relay" aria-label="Relay chat">
             <h2>Relay Chat</h2>
             {room.rounds.map((round, index) => (
-              <RoundCard key={round.roundId} round={round} number={index + 1} current={round === latest}
+              <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
                 thinking={round === latest ? thinking : undefined}
                 openSeat={openReply && openReply.latestId === latest?.roundId && openReply.roundId === round.roundId ? openReply.seatIndex : undefined}
                 onSeat={seatIndex => setOpenReply(seatIndex === undefined ? undefined : { latestId: latest?.roundId, roundId: round.roundId, seatIndex })} />
@@ -671,11 +797,29 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               setShowJump(false);
               scrollToLatest();
             }}>Jump to latest ↓</button>}
-            <form onSubmit={e => { e.preventDefault(); void pitch(); }}>
+            <form className={dragOver ? "conf-pitch-form conf-drag" : "conf-pitch-form"} data-testid="conf-pitch-form"
+              onSubmit={e => { e.preventDefault(); void pitch(); }}
+              onPaste={pasteImages}
+              onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); if (!locked) setDragOver(true); } }}
+              onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false); }}
+              onDrop={dropImages}>
               <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
+              {!!pending.length && <ImageStrip roomId={id} images={pending} testId="conf-pending-image" removeDisabled={imgBusy} onRemove={locked ? undefined : image => void removeImage(image)} />}
+              {blind.length > 0 && <p className="conf-hint" data-testid="conf-images-hint">
+                Text and file names only (can't see images): <strong>{blind.map(seat => seat.label).join(", ")}</strong>
+                {" "}· {blind.length} of {lineup.length} seats</p>}
+              {imageError && <p className="conf-warning" role="alert" data-testid="conf-image-error">{imageError}</p>}
               {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
-              <button className="conf-primary" disabled={locked || !lineup.length || !message.trim()}>Pitch</button>
-              {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
+              <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden data-testid="conf-image-input" aria-label="Add images"
+                onChange={e => { void addImages(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
+              <div className="conf-pitch-actions">
+                <button type="button" className="conf-add-image" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>🖼 Add image</button>
+                {!!lineup.length && <span className="conf-hint conf-drop-cue" data-testid="conf-drop-cue">
+                  {imagesFull ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Remove one to add another`
+                    : pending.length ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Paste or drop images here` : "Paste or drop images here"}</span>}
+                <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch</button>
+                {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
+              </div>
             </form>
           </section>
           <footer className="conf-usage">
