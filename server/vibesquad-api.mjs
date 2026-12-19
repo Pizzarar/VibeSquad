@@ -651,6 +651,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/preferences" || path === "/__vibesquad/proposals/stages") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
+  if (path === "/__vibesquad/mock-artifacts" || String(path).startsWith("/__vibesquad/mock-artifacts/")) return true; // @Dra M3b fix L1: owner-only mock HTML
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
   if (path.startsWith("/__vibesquad/owner-actions/")) return true;
@@ -3758,7 +3759,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES
-      : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES : MAX_BODY_BYTES;
+      : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES
+      : path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/") ? MOCK_BODY_BYTES : MAX_BODY_BYTES; // @Dra M3b fix L2
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) {
       sendJson(res, 413, { error: "payload too large" });
       return refuseBody(req, bodyLimit); // bounded: never read a declared-oversize body to its end

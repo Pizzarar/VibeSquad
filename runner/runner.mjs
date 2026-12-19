@@ -2,7 +2,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
-import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
+import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
 import { createAcpAdapter, stripProviderEnv, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { providerLimitKind } from './provider-limit.mjs';
 import { LogStore } from './log.mjs';
@@ -101,7 +101,8 @@ export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentD
   if (agentDir) env.VS_RUNNER_AGENT_DIR = path.resolve(agentDir);
   else delete env.VS_RUNNER_AGENT_DIR;
   delete env.VS_PLUGIN_LOG; // a polluted parent must not make an agent's own plugin log to stderr
-  if (typeof token === 'string' && token) env.VS_AGENT_TOKEN = token;
+  // @Dra M3b fix H1: a text-only seat (vs.tools=none) carries no agent credential: it has no tool or MCP to use one with.
+  if (typeof token === 'string' && token && !isTextOnlyAgent(meta)) env.VS_AGENT_TOKEN = token;
   for (const [k, v] of [['VS_TEAM', meta.team], ['VS_LANE', meta.lane], ['VS_ROLE', meta.role ?? meta.labels?.role], ['VS_ORD', meta.ord], ['VS_PROFILE', meta.profile]]) {
     if (v !== undefined && v !== null && v !== '') env[k] = String(v);
     else delete env[k];
@@ -170,7 +171,7 @@ export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-bran
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -960,6 +961,7 @@ export class Runner {
 
   create({ provider, model, cwd, prompt, systemPrompt, meta = {} }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
+    requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
     this._registerWorktreeRun(() => {
       validateCreate({ model, cwd, meta });
@@ -1062,6 +1064,7 @@ export class Runner {
     // a resume re-parks (_failJob) and the log carries the error, not a spawn ENOENT that reads as a provider/binary fault.
     // Not recreated here: the runner does not know whether the worktree is a managed one whose branch still exists.
     this._requireCwd(cwd);
+    requireTextOnlySupport(this.adapters[provider], provider, meta); // fail closed: a resume never starts a text-only agent with tools
     // inflight: OPEN TURNS, not prompts (each adapter emits one idle per finished turn); > 0 means this agent holds a
     // turn slot. A steer into a turn already running merges into it (one idle), so it must not open a second slot.
     this._startGen.set(id, (this._startGen.get(id) ?? 0) + 1); // before the start: a reap armed by an earlier end sees it at once
@@ -3182,6 +3185,11 @@ export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, 
   return patch;
 }
 
+// @Dra M3b fix H1: vs.tools=none is fail-closed. A provider whose adapter has no tool-less mode refuses the agent
+// instead of starting it with its normal tools.
+export function requireTextOnlySupport(adapter, provider, meta) {
+  if (isTextOnlyAgent(meta) && adapter?.textOnly !== true) throw new Error(`${provider} has no text-only (${TEXT_ONLY_LABEL}=none) mode`);
+}
 function pickMeta(meta) {
   const out = {};
   for (const k of META_FIELDS) if (meta[k] !== undefined) out[k] = meta[k];

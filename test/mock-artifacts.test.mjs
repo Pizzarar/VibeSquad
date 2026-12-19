@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { getEvidence, registerEvidence } from "../server/evidence.mjs";
 import {
-  MAX_MOCK_BYTES, addMockVersion, createMock, getMock, isValidMockId, listMockVersions,
+  MAX_MOCK_BYTES, addMockVersion, createMock, getMock, isValidMockId, listMockVersions, writeMockPin,
 } from "../server/mock-artifacts.mjs";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || path.join(homedir(), ".cache", "vs-test-tmp");
@@ -135,4 +135,25 @@ test("leftover vN.html with no evidence row is skipped to next free version", as
   const v = await addMockVersion(project, v1.artifactId, "<p>b</p>", {}, opts);
   assert.equal(v.version, 3);
   assert.equal(getMock(project, v1.artifactId, 3, opts).html, "<p>b</p>");
+});
+
+test("L3: a symlinked pin is refused and the pin write never follows a symlink", async () => {
+  const { project, opts, homeDir } = setup();
+  const outside = mkdtempSync(path.join(tmpRoot, "mock-pin-outside-"));
+  const target = path.join(outside, "victim.json");
+  writeFileSync(target, "ORIGINAL");
+  const v1 = await createMock(project, "<p>a</p>", {}, opts);
+  const dir = path.join(homeDir, "scratch", project, "mock-artifacts", v1.artifactId);
+  const pin = path.join(dir, "pin-v1.json");
+  symlinkSync(target, pin);
+  assert.throws(() => writeMockPin(project, v1.artifactId, 1, { screen: "x" }, opts), e => e.code === "INVALID_STORE_PATH");
+  assert.equal(readFileSync(target, "utf8"), "ORIGINAL");
+  // a normal pin rewrites in place (temp + rename) and leaves no temp files behind
+  rmSync(pin);
+  writeMockPin(project, v1.artifactId, 1, { screen: "a" }, opts);
+  const r = writeMockPin(project, v1.artifactId, 1, { screen: "b" }, opts);
+  assert.equal(JSON.parse(readFileSync(r.file, "utf8")).screen, "b");
+  assert.equal(lstatSync(r.file).isSymbolicLink(), false);
+  assert.deepEqual(readdirSync(dir).filter(f => f.endsWith(".tmp")), []);
+  assert.equal(readFileSync(target, "utf8"), "ORIGINAL");
 });

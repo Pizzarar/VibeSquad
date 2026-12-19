@@ -1,7 +1,7 @@
 // Single-file HTML mock artifacts: versioned, stored in a per-artifact scratch dir,
 // each version registered through the evidence API (server/evidence.mjs).
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { listEvidence, registerEvidence } from "./evidence.mjs";
 import { isValidProjectSlug } from "./playable-store.mjs";
@@ -155,6 +155,17 @@ export function writeMockPin(project, id, version, spec, options) {
   if (Buffer.byteLength(text, "utf8") > MAX_PIN_BYTES) fail("MOCK_TOO_LARGE", "Pin spec too large");
   const file = path.join(dir, `pin-v${version}.json`);
   refuseSymlinks([file]);
-  writeFileSync(file, text, "utf8");
+  // @Dra M3b fix L3: never write through the pin path. Exclusive-create a temp file in the verified dir ("wx" fails on any
+  // existing entry, a planted symlink included), then rename it over the pin: rename replaces a symlink swapped in after the
+  // check instead of following it, so the write cannot land outside the store.
+  refuseSymlinks([dir]);
+  const tmp = path.join(dir, `.pin-v${version}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
+    renameSync(tmp, file);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
   return { file, version };
 }

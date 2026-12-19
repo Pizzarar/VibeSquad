@@ -27,7 +27,13 @@ function maskToolInput(name, input) {
 export const DEFAULT_PERMISSION_MODE = 'auto';
 export const CLAUDE_PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'];
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // claude --effort levels
-export const effectivePermissionMode = (meta = {}) => meta.permissionMode || DEFAULT_PERMISSION_MODE;
+export const effectivePermissionMode = (meta = {}) => (isTextOnlyAgent(meta) ? 'dontAsk' : meta.permissionMode || DEFAULT_PERMISSION_MODE);
+// @Dra M3b fix H1: label vs.tools=none = a text-only seat (mock riffs whose prompt embeds untrusted HTML). The CLI gets
+// `--tools ""` (no built-in tools: init reports tools=[]), --strict-mcp-config with NO --mcp-config (no vibesquad MCP, no
+// extras) and --permission-mode dontAsk; the runner gives it no VS_AGENT_TOKEN (runner.mjs agentEnv). Providers without such
+// a mode refuse to start one (runner.mjs _start: adapter.textOnly).
+export const TEXT_ONLY_LABEL = 'vs.tools';
+export const isTextOnlyAgent = (meta = {}) => meta.labels?.[TEXT_ONLY_LABEL] === 'none';
 
 // K4: runner agents load only the vibesquad MCP (--strict-mcp-config) and none of the synced user plugins
 // (data/engineering/productivity/cowork connectors + skills, ~2.3k tokens/call), turned off via --settings enabledPlugins.
@@ -101,6 +107,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
   const mcpFile = (id) => path.join(promptsDir, `${String(id ?? 'agent').replace(/[^\w.-]/g, '_')}.mcp.json`);
   return {
     name: 'claude',
+    textOnly: true, // supports vs.tools=none (see isTextOnlyAgent)
     canPark: true, // the CLI keeps its transcript on disk, so a killed idle agent can be resumed with --resume <sessionId>
     // A prompt-less resume starts nothing (idea-122): with no pre-input handshake there is nothing a bare process could verify,
     // and the next send's --resume restores the session anyway. The runner marks the agent parked instead.
@@ -112,12 +119,14 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       if (resume) args.push('--resume', String(resume));
       if (model) args.push('--model', model);
       args.push('--permission-mode', effectivePermissionMode(meta));
+      const textOnly = isTextOnlyAgent(meta);
+      if (textOnly) args.push('--tools', '', '--strict-mcp-config');
       if (CLAUDE_EFFORTS.includes(meta.thinkingOptionId)) args.push('--effort', meta.thinkingOptionId);
       const gitGuard = isWorkerAgent(meta, env);
       const sourceGuard = usesSourceGuard(meta, env);
       if (sourceGuard && !env?.VS_ROLE && (meta.role || meta.labels?.role)) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
       args.push('--settings', pluginsOffSettings(os.homedir(), drainFile || gitGuard || sourceGuard ? { hooks: drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard, sourceGuard }) } : {}));
-      if (mcp) {
+      if (mcp && !textOnly) {
         const spec = mcpServerSpec({ env, path: mcpPath });
         // Via a file too: server args/env grow without bound toward the same 32,767-char cap.
         const file = mcpFile(id);
