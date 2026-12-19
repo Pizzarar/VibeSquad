@@ -656,3 +656,35 @@ test("stale work labels and unreadable scheduler data do not suppress context sa
     } finally { watcher.stop(); }
   }
 });
+
+// idea-2911 (rn-e294498aae33): the 12-13 steer-only flag nudge was accepted, then dropped when the lead's turn ended
+// (steer_dropped reason=turn-ended), but handoff-nudged=1 stuck and suppressed the 12-19 crossing. A dropped nudge is not a nudge.
+for (const [what, droppedText, renudged] of [["the flag nudge", SOFT_FLAG_NUDGE, true], ["some other steer", "Report to ★ L2 (rn-x).", false]]) {
+  test(`idea-2911: a steer_dropped of ${what} ${renudged ? "clears handoff-nudged and re-sends the nudge" : "leaves the nudge stamp"}`, async (t) => {
+    const rootDir = makeRoot();
+    const r = makeRunner();
+    r.agents.set("rn-lead", lead("rn-lead"));
+    const log = [];
+    const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
+    t.after(() => w.stop());
+    r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+    await tick();
+    assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true }]);
+    assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+    log.push({ seq: 5, type: "input", text: droppedText, steerOnly: true }, { seq: 6, type: "steer_dropped", reason: "turn-ended", chars: droppedText.length, input: 5 });
+    r.emit({ kind: "timeline", agentId: "rn-lead", seq: 6, type: "steer_dropped" });
+    await tick();
+    await tick();
+    if (renudged) {
+      assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE, SOFT_FLAG_NUDGE], "the dropped nudge goes out again");
+      assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1", "re-stamped by the re-sent nudge");
+    } else {
+      assert.equal(r.sent.length, 1);
+      assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+    }
+    // Later usage at the same crossing: no further nudge either way (the repeat guard holds once the nudge really went out).
+    r.usage("rn-lead", LEAD_FLAG_DEFAULT + 20);
+    await tick();
+    assert.equal(r.sent.length, renudged ? 2 : 1);
+  });
+}

@@ -16,7 +16,7 @@ import {
 } from "./lead-handoff.mjs";
 import { listWatches } from "./watch-sets.mjs";
 import { appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
-import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact } from "./compact-step.mjs";
+import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
 import { COMPACTED_AT, compactBusy, compactNotAttempted, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 import { createWorkerContextGuard, lastAssistantMessage } from "./worker-context-guard.mjs";
 
@@ -57,6 +57,8 @@ export function startTokenWatcher({
   workerGuard,
   baseHome,
   profilesPath,
+  // idea-2911: parsed runner-log events of an agent (oldest first), to tell which steer a steer_dropped event dropped.
+  readEvents = readAgentLogTail,
   noticeRecheckMs = 15_000,
   // B11a: true when the agent's Squad is in an asleep folder. Cheap when nothing sleeps (mtime-cached config, empty set).
   isAsleep = (agent) => {
@@ -286,15 +288,57 @@ export function startTokenWatcher({
   }
 
   const recheck = new Set(); // waiting Buddies whose event landed while their evaluation was busy: re-run on the latest snapshot
+  const nudgeRetry = new Set(); // idea-2911: leads whose flag nudge was dropped while their evaluation was busy
   function runEvaluate(agent, source) {
     busy.add(agent.id);
     evaluate(agent, { source })
       .catch((e) => console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`))
       .finally(() => {
         busy.delete(agent.id);
-        const next = recheck.delete(agent.id) && restartWaiting.has(agent.id) ? live.get(agent.id) : null;
+        const retry = nudgeRetry.delete(agent.id);
+        const next = recheck.delete(agent.id) && (restartWaiting.has(agent.id) || retry) ? live.get(agent.id) : null;
         if (next) runEvaluate(next, "agent");
       });
+  }
+
+  // idea-2911: a steer-only flag nudge the runner accepted can still be dropped when the lead's turn ends before it rides along
+  // (ACP: steer_dropped reason=turn-ended). The handoff-nudged stamp then claims a nudge the lead never saw, and evaluateLead's
+  // repeat guard suppresses every later crossing (rn-e294498aae33: dropped 12-13, the 12-19 crossing stayed silent). A drop of
+  // the nudge clears the stamp (compare-and-clear on "1") and re-evaluates, so the flag stage sends it again (idle: held / woken).
+  // The log names the dropped input (steer_dropped.input = its seq); a drop of some other steer leaves the stamp. A log that
+  // cannot tell counts as the nudge (a stamped lead's duplicate nudge is cheap; a silent stuck lead is not).
+  function droppedNudge(id) {
+    let events;
+    try { events = readEvents(id) ?? []; } catch { return true; }
+    const drop = events.findLast((e) => e?.type === "steer_dropped");
+    if (!drop || !Number.isInteger(drop.input)) return true;
+    const input = events.findLast((e) => e?.type === "input" && e.seq === drop.input);
+    return !input || String(input.text ?? "") === SOFT_FLAG_NUDGE;
+  }
+  async function onSteerDropped(id) {
+    const seen = live.get(id);
+    if (!seen || effectiveAgentRole(seen) !== "lead") return;
+    // The runner's labels now: the stamp is written after the snapshot that triggered the nudge.
+    const fresh = typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null;
+    const agent = fresh ?? seen;
+    if (agent.labels?.["handoff-nudged"] !== "1") return;
+    if (!droppedNudge(id)) return;
+    const clear = { "handoff-nudged": "" };
+    if (typeof runner.updateLabelsIf === "function") {
+      const r = await runner.updateLabelsIf(id, { labels: clear, ifLabels: { "handoff-nudged": ["1"] } });
+      if (r?.applied !== true) return; // re-stamped or cleared since: that write wins
+    } else {
+      await runner.updateAgent(id, { labels: clear });
+    }
+    coord.state?.flagged150?.delete(id);
+    try {
+      const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
+      appendVsLogEntry({ teamId, laneId, agent: id, type: "metric", text: `lead-nudge-dropped agent=${id} -> handoff-nudged cleared, re-nudge` });
+    } catch { /* logging never blocks the re-nudge */ }
+    const next = { ...agent, labels: { ...(agent.labels ?? {}), ...clear } };
+    live.set(id, next);
+    if (busy.has(id)) { nudgeRetry.add(id); recheck.add(id); return; }
+    runEvaluate(next, "agent");
   }
   // The brief turn may never come (nudge dropped, Buddy parked): re-check once briefWaitMs is up.
   const briefTimers = new Map();
@@ -323,6 +367,9 @@ export function startTokenWatcher({
     if (ev.kind === "remove") {
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
+    }
+    if (ev.kind === "timeline" && ev.type === "steer_dropped" && ev.agentId) {
+      onSteerDropped(ev.agentId).catch((e) => console.warn(`[vibesquad] dropped nudge ${ev.agentId}: ${e?.message ?? e}`));
     }
     if (ev.kind === "turn_ended" && ev.agentId) {
       briefPending.delete(ev.agentId);
