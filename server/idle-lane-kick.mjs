@@ -12,6 +12,7 @@ import { liveReplyLead, withReplyLane } from "./owner-replies.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
+import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { watchesPath } from "./watch-sets.mjs";
 import { findOpenWorkersForLead, laneChipsContext } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
@@ -88,9 +89,9 @@ async function tailText(file) {
 const homeOf = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 const seg = (x) => String(x ?? "").replace(/[^A-Za-z0-9._-]/g, "_");
 
-/** Open needs-you: a lane agent carries the needs-you label, or the lane log (tail, last 7d) has a needs-you newer than its newest decision/you. */
+/** Open needs-you: a lane agent carries an owner needs-you label (ownerNeedsYouOf: never a lead token flag), or the lane log (tail, last 7d) has a needs-you newer than its newest decision/you. */
 export async function laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents = [], nowMs = Date.now() }) {
-  if (agents.some((a) => a?.labels?.["needs-you"])) return true;
+  if (agents.some((a) => ownerNeedsYouOf(a, nowMs))) return true;
   const text = await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`));
   let need = 0, answer = 0;
   for (const line of text.split(/\r?\n/)) {

@@ -9,6 +9,18 @@ import { hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudePro
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
 import { workerRepo } from "./helpers/worker-branch.mjs";
+import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
+
+/** idea-2821: the runner's labels-if (Runner.updateLabelsIf) over an in-memory roster: apply only while every listed label matches. */
+const casLabelsOn = (agentOf) => async (id, { labels, ifLabels }) => {
+  const a = agentOf(id);
+  if (!a) throw new Error(`no such agent ${id}`);
+  for (const [k, allowed] of Object.entries(ifLabels)) {
+    if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+  }
+  a.labels = { ...(a.labels ?? {}), ...labels };
+  return { applied: true };
+};
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
@@ -316,7 +328,7 @@ test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, 
     assert.equal(firstFlag.triggered, true);
     assert.equal(firstFlag.stage, "flag-150");
     assert.equal(lead.labels["handoff-flagged"], "1");
-    assert.equal(lead.labels["needs-you"], SOFT_FLAG_REASON);
+    assert.equal(lead.labels["needs-you"], undefined, "idea-2821: the 100k flag never raises an owner needs-you");
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, lead.id);
     assert.equal(messages[0].text, SOFT_FLAG_NUDGE);
@@ -365,8 +377,11 @@ test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, 
     assert.equal(createdAgents.length, 1);
 
     // Step 3: 300k -> Forced handoff fires ONCE
+    lead.labels["needs-you"] = "pick a schema"; // idea-2821: an owner ask (not the token flag) survives retirement
     const r300a = await coordinator.evaluateLead(lead, { usedTokens: 300_000 });
     assert.equal(r300a.triggered, true);
+    assert.equal(lead.labels.role, "former-lead");
+    assert.equal(lead.labels["needs-you"], "pick a schema");
     assert.equal(r300a.stage, "hard-300");
     assert.equal(r300a.trigger, "hard-300");
     // The unconfirmed auto-250 successor is adopted (and the old lead retired now), never joined by a second one.
@@ -558,6 +573,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
           if (name) cur.title = name;
         }
       },
+      clearLabelsIf: casLabelsOn((id) => agents.get(id)),
       sendMessage: async (id, text, opts) => {
         messages.push({ id, text, ...(opts?.steerOnly ? { steerOnly: true } : {}) });
       },
@@ -640,11 +656,19 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
     assert.equal(oldLead.labels.role, "lead");
     assert.equal(coordinator.hasPendingTakeover(succ.id), true);
 
+    // idea-2821: an older build's token-flag needs-you on the old lead (current key + legacy 150k text on the legacy key).
+    Object.assign(oldLead.labels, {
+      "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00.000Z",
+      [LEGACY_NEEDS_LABEL]: "Lead at 150k+ tokens: wrap up and hand off at a good stopping point",
+    });
+
     // 6. Once successor confirms takeover, old lead retires to (old) SITE POLISH ord18 / former-lead
     const confirmed = await coordinator.confirmTakeover(succ.id);
     assert.equal(confirmed.confirmed, true);
     assert.equal(oldLead.title, "(old) Sit18");
     assert.equal(oldLead.labels.role, "former-lead");
+    // idea-2821: retirement clears the token-flag needs-you (no "(old)" card left on the Desk).
+    assert.deepEqual([oldLead.labels["needs-you"], oldLead.labels["needs-you-reason"], oldLead.labels["needs-you-at"], oldLead.labels[LEGACY_NEEDS_LABEL]], ["", "", "", ""]);
     assert.equal(oldLead.labels.ord, "18");
     assert.equal(coordinator.hasPendingTakeover(succ.id), false);
 
@@ -1469,6 +1493,7 @@ async function decisionTakeoverFixture(t, overrides = {}) {
     rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath, listAgents,
     getAgent: async (id) => agents.get(id),
     setLabels: async (id, labels) => Object.assign(agents.get(id).labels, labels),
+    clearLabelsIf: casLabelsOn((id) => agents.get(id)),
     createAgent: async ({ labels, prompt }) => {
       const agent = { id: "rn-next-" + agents.size, status: "idle", labels, prompt };
       agents.set(agent.id, agent);
@@ -1547,6 +1572,193 @@ test("F4b: a failed retirement leaves the predecessor responsible until a succes
   assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
   assert.equal((await collect())[0].askerId, successorId);
 });
+
+for (const retireImmediately of [false, true]) {
+  test(`idea-2821: handoff never moves the old lead's token-flag card to the successor; an owner card still transfers (retireImmediately=${retireImmediately})`, async (t) => {
+    const { logItemId } = await import("../server/decisions.mjs");
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    const { coordinator, agents, old, owners, collect } = await decisionTakeoverFixture(t);
+    // A live lead from an older build still carries the 100k token flag as a needs-you label.
+    Object.assign(old.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": new Date(Date.now() - 60_000).toISOString() });
+    const ask = { ts: new Date().toISOString(), lane: old.labels.lane, agent: old.id, type: "needs-you", text: "pick a schema" };
+    writeFileSync(join(dirname(owners), "log.jsonl"), JSON.stringify(ask) + "\n");
+    const before = await collect();
+    // rn-995ea5c48980 M: the Desk never derives a card from the flag label (the label itself stays until retire clears it).
+    assert.deepEqual(before.map((i) => i.ask), ["pick a schema"], "only the owner card is open on the live lead");
+    assert.equal(old.labels["needs-you"], SOFT_FLAG_REASON);
+    const res = await coordinator.triggerSelfHandoff(old, { retireImmediately });
+    const successorId = res.successorId;
+    assert.doesNotMatch(agents.get(successorId).prompt, /Lead at 100k\+ tokens/, "the successor is not handed the token flag");
+    if (!retireImmediately) assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+    assert.equal(old.labels.role, "former-lead");
+    assert.equal(old.labels["needs-you"], "", "the retired lead's own token flag is cleared");
+    const stored = JSON.parse(readFileSync(owners, "utf8"));
+    assert.deepEqual(Object.keys(stored), [logItemId("site", ask)], "only the owner card moved");
+    assert.equal(stored[logItemId("site", ask)].askerId, successorId);
+    const after = await collect();
+    assert.deepEqual(after.map((i) => [i.ask, i.askerId]), [["pick a schema", successorId]]);
+  });
+}
+
+// ---- rn-a6a3155179e6 M: an owner ask set on the outgoing lead between a handoff's read and its retire write survives ----
+
+const OWNER_ASK = { "needs-you": "pick a schema", "needs-you-reason": "pick a schema", "needs-you-at": "2026-12-19T00:00:00.000Z" };
+const askOf = (labels) => [labels["needs-you"], labels["needs-you-reason"], labels["needs-you-at"]];
+
+/** The decision fixture with the old lead carrying a token flag, a roster that lists snapshots (copies), and a race hook. */
+async function tokenFlagRaceFixture(t, { onList, onCreate, onGet, onSetLabels } = {}) {
+  const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+  const ref = {};
+  const fx = await decisionTakeoverFixture(t, {
+    // A roster listing is a snapshot: the coordinator never sees later writes to the live agent through it.
+    listAgents: async () => {
+      const snap = [...ref.agents.values()].map((a) => ({ ...a, labels: { ...a.labels } }));
+      await onList?.(ref);
+      return snap;
+    },
+    getAgent: async (id) => {
+      const a = ref.agents.get(id);
+      const snap = a ? { ...a, labels: { ...a.labels } } : null;
+      await onGet?.(ref, id);
+      return snap;
+    },
+    // onSetLabels(ref, id, labels) runs before the write (throw = a failed write); its return value runs after it.
+    setLabels: async (id, labels) => {
+      const after = await onSetLabels?.(ref, id, labels);
+      Object.assign(ref.agents.get(id).labels, labels);
+      await after?.();
+    },
+    createAgent: async ({ labels, prompt }) => {
+      await onCreate?.(ref);
+      const agent = { id: "rn-next-" + ref.agents.size, status: "idle", labels, prompt };
+      ref.agents.set(agent.id, agent);
+      return agent;
+    },
+  });
+  ref.agents = fx.agents;
+  ref.old = fx.old;
+  ref.ownerAsk = () => Object.assign(fx.old.labels, OWNER_ASK); // the owner (or the lead itself) sets a real ask on the live lead
+  Object.assign(fx.old.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00.000Z" });
+  return { ...fx, ref, snapshot: () => ({ ...fx.old, labels: { ...fx.old.labels } }) };
+}
+
+test("rn-a6a3155179e6 M: handoff with immediate retire: an owner ask set while the successor spawns survives the retire write", async (t) => {
+  const { coordinator, old, snapshot } = await tokenFlagRaceFixture(t, { onCreate: (ref) => ref.ownerAsk() });
+  const res = await coordinator.triggerSelfHandoff(snapshot(), { retireImmediately: true });
+  assert.equal(res.retiredImmediately, true, JSON.stringify(res.error ?? ""));
+  assert.equal(old.labels.role, "former-lead");
+  assert.deepEqual(askOf(old.labels), askOf(OWNER_ASK), "neither the stale snapshot's flag text nor the clear overwrote the ask");
+});
+
+test("rn-a6a3155179e6 M: confirmTakeover: an owner ask set after its re-read (while predecessor cards load) survives the retire write", async (t) => {
+  let armed = false;
+  const { coordinator, old, snapshot, collect } = await tokenFlagRaceFixture(t, { onList: (ref) => { if (armed) { armed = false; ref.ownerAsk(); } } });
+  const { successorId } = await coordinator.triggerSelfHandoff(snapshot());
+  assert.equal(old.labels.role, "lead");
+  armed = true;
+  assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+  assert.equal(armed, false, "the ask landed inside confirmTakeover");
+  assert.equal(old.labels.role, "former-lead");
+  assert.deepEqual(askOf(old.labels), askOf(OWNER_ASK));
+  // The real owner card still goes to the successor (behaviour unchanged): the logged ask the fixture wrote.
+  assert.ok((await collect()).some((i) => i.ask === "Carry me?" && i.askerId === successorId));
+});
+
+test("rn-a6a3155179e6 M: without a race the same retire still clears the token flag (compare-and-clear applied)", async (t) => {
+  const { coordinator, old, snapshot } = await tokenFlagRaceFixture(t);
+  const res = await coordinator.triggerSelfHandoff(snapshot(), { retireImmediately: true });
+  assert.equal(res.retiredImmediately, true);
+  assert.deepEqual(askOf(old.labels), ["", "", ""]);
+});
+
+test("rn-a6a3155179e6 M: a force retire (retireLeadRecord) from a listed snapshot never overwrites an owner ask set after the listing", async (t) => {
+  let armed = true;
+  const { coordinator, old } = await tokenFlagRaceFixture(t, { onList: (ref) => { if (armed) { armed = false; ref.ownerAsk(); } } });
+  const res = await coordinator.retireStaleLeads({ teamId: "site", laneId: "site-polish", force: true });
+  assert.deepEqual(res.retired.map((r) => r.id), [old.id]);
+  assert.equal(old.labels.role, "former-lead");
+  assert.deepEqual(askOf(old.labels), askOf(OWNER_ASK));
+});
+
+for (const race of [false, true]) {
+  test(`rn-a6a3155179e6 M: a dead pending successor's eviction writes only role keys (owner ask set after its fetch survives: ${race})`, async (t) => {
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    let armedFor = null;
+    const { coordinator, agents, old, snapshot } = await tokenFlagRaceFixture(t, {
+      onGet: (ref, id) => { if (id === armedFor) { armedFor = null; Object.assign(ref.agents.get(id).labels, OWNER_ASK); } },
+    });
+    const first = await coordinator.triggerSelfHandoff(snapshot());
+    const succ = agents.get(first.successorId);
+    succ.status = "closed";
+    Object.assign(succ.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON });
+    if (race) armedFor = succ.id;
+    const retry = await coordinator.triggerSelfHandoff(snapshot());
+    assert.notEqual(retry.successorId, first.successorId);
+    assert.equal(armedFor, null);
+    assert.equal(succ.labels.role, "former-lead");
+    assert.deepEqual(askOf(succ.labels), race ? askOf(OWNER_ASK) : ["", "", ""]);
+    assert.equal(old.labels.role, "lead", "the old lead stays pending on the new successor");
+  });
+}
+
+// ---- rn-08e4ba642d0b L: retire / evict clears pin the retired role; a failed eviction role write skips the clear ----
+
+const NEWER_FLAG = (reason) => ({ role: "lead", "needs-you": reason, "needs-you-reason": reason, "needs-you-at": "2026-12-19T05:00:00.000Z" });
+
+for (const mode of ["evict-race", "evict-role-write-fails"]) {
+  test(`rn-08e4ba642d0b L: a dead pending successor's eviction clear (${mode})`, async (t) => {
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    let armedFor = null;
+    const { coordinator, agents, snapshot } = await tokenFlagRaceFixture(t, {
+      onSetLabels: (ref, id, labels) => {
+        if (id !== armedFor || labels.role !== "former-lead") return undefined;
+        armedFor = null;
+        if (mode === "evict-role-write-fails") throw new Error("runner 500");
+        // Landed; then, before the clear: re-adopted as lead with a newer flag stamp.
+        return () => Object.assign(ref.agents.get(id).labels, NEWER_FLAG(SOFT_FLAG_REASON));
+      },
+    });
+    const first = await coordinator.triggerSelfHandoff(snapshot());
+    const succ = agents.get(first.successorId);
+    succ.status = "closed";
+    Object.assign(succ.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00.000Z" });
+    armedFor = succ.id;
+    const retry = await coordinator.triggerSelfHandoff(snapshot());
+    assert.notEqual(retry.successorId, first.successorId);
+    assert.equal(armedFor, null, "the hook fired");
+    assert.equal(succ.labels.role, "lead");
+    const want = mode === "evict-race" ? askOf(NEWER_FLAG(SOFT_FLAG_REASON)) : [SOFT_FLAG_REASON, SOFT_FLAG_REASON, "2026-12-01T00:00:00.000Z"];
+    assert.deepEqual(askOf(succ.labels), want, "no clear erased the flag");
+  });
+}
+
+for (const path of ["immediate-retire", "confirm-takeover", "force-retire"]) {
+  test(`rn-08e4ba642d0b L: a retire clear (${path}) never erases a newer flag on a lead re-adopted between the retire write and the clear`, async (t) => {
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    let armed = false;
+    const { coordinator, old, snapshot } = await tokenFlagRaceFixture(t, {
+      onSetLabels: (ref, id, labels) => {
+        if (!armed || id !== ref.old.id || labels.role !== "former-lead") return undefined;
+        armed = false;
+        return () => Object.assign(ref.old.labels, NEWER_FLAG(SOFT_FLAG_REASON));
+      },
+    });
+    if (path === "immediate-retire") {
+      armed = true;
+      assert.equal((await coordinator.triggerSelfHandoff(snapshot(), { retireImmediately: true })).retiredImmediately, true);
+    } else if (path === "confirm-takeover") {
+      const { successorId } = await coordinator.triggerSelfHandoff(snapshot());
+      armed = true;
+      assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+    } else {
+      armed = true;
+      assert.deepEqual((await coordinator.retireStaleLeads({ teamId: "site", laneId: "site-polish", force: true })).retired.map((r) => r.id), [old.id]);
+    }
+    assert.equal(armed, false, "the race fired");
+    assert.equal(old.labels.role, "lead");
+    assert.deepEqual(askOf(old.labels), askOf(NEWER_FLAG(SOFT_FLAG_REASON)));
+  });
+}
 
 test("B7: classic lanes keep the prose handoff packet; chips are not used for them", async () => {
   const { usesContextChips } = await import("../server/context-chips.mjs");
@@ -1736,7 +1948,8 @@ test("B7: a thrown adoption send waits for owner chat without replaying on hando
       rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
       listAgents: async () => [...agents.values()],
       getAgent: async (id) => agents.get(id) ?? null,
-      setLabels: async (id, labels) => { agents.get(id).labels = labels; },
+      // Labels merge per key, as in the runner (lead-evaluation and retire writes send only their own keys).
+      setLabels: async (id, labels) => { agents.get(id).labels = { ...agents.get(id).labels, ...labels }; },
       sendMessage: async (...args) => {
         sends.push(args);
         throw new Error("transport down");

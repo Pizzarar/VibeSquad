@@ -25,6 +25,7 @@ import {
   isHubLane,
   isLiveAgent,
   isRetiredAgent,
+  isRetiredRole,
   LEAD_HANDOFF_MIN_TOKENS,
   laneCodeFor,
   loadTeamsRegistry,
@@ -39,6 +40,7 @@ import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createC
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
+import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
 import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
@@ -62,9 +64,118 @@ export const LEAD_HARD_CAP_DEFAULT = 300_000;
 export const STALE_PREDECESSOR_MS =
   Number(process.env.VS_STALE_PREDECESSOR_MS) || 30 * 60 * 1000; // 30 min stuck starting/queued
 
-export const SOFT_FLAG_REASON = "Lead at 100k+ tokens: wrap up and hand off at a good stopping point";
+export { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, tokenFlagClearPatch };
 export const SOFT_FLAG_NUDGE =
   "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
+// The keys a retire write owns (role, ord, handoff-successor). Retire paths build them on top of a label snapshot; only these
+// are sent, so a snapshot read before awaits never reverts a label written since (labels merge per key in the runner).
+const RETIRE_KEYS = ["role", "ord", "handoff-successor"];
+function retireKeys(labels) {
+  const l = labels ?? {};
+  return Object.fromEntries(RETIRE_KEYS.filter((k) => l[k] !== undefined && l[k] !== null && l[k] !== "").map((k) => [k, l[k]]));
+}
+
+/**
+ * The runner-side precondition that keeps a listed agent retired at write time (merged into each clear op): a retired role is
+ * pinned as listed (an unarchive leaves it retired; a re-adopt changes it), else an archived agent must still be archived (an
+ * unarchive since makes it live again), else a closed agent must still be closed for good (rn-1a3f39c65dcf L: a queued or lost
+ * agent listed closed can come back running before the clear lands).
+ */
+function stillRetiredPrecondition(a) {
+  const role = String(a?.labels?.role ?? "").trim();
+  if (isRetiredRole(role)) return { ifLabels: { role: [role] } };
+  if (a?.archivedAt) return { ifArchived: true };
+  return { ifClosed: true };
+}
+
+/**
+ * idea-2821 one-shot (idempotent) sweep: clear token-flag needs-you labels on retired or archived agents. Never touches a live
+ * agent or another needs-you. deps: { listAgents (must include archived), clearLabelsIf(id, { labels, ifLabels }) -> { applied }
+ * (RunnerBackend.updateLabelsIf: compare-and-clear in one runner step, so an owner ask set after the listing survives),
+ * log(text), dropTransfers? }. Each clear also requires the agent to still be retired when the runner writes (role as listed,
+ * or still archived), so an agent unarchived after the listing keeps its labels. dropTransfers (decisions.mjs
+ * dropTokenFlagTransfers) removes token-flag snapshots older builds moved into decision-owners.json. Returns { cleared, ids,
+ * skipped, failed, dropped, droppedIds }: `skipped` counts agents whose label (or retired state) changed after the listing
+ * (left alone); `failed` counts label writes and transfer-file writes that failed.
+ */
+export async function sweepStaleTokenFlags({ listAgents, clearLabelsIf, log, dropTransfers } = {}) {
+  const all = (await listAgents()) ?? [];
+  const ids = [];
+  let failed = 0;
+  let skipped = 0;
+  for (const raw of all) {
+    const a = raw?.agent ?? raw;
+    if (!a?.id || !isRetiredAgent(a)) continue;
+    const pre = stillRetiredPrecondition(a);
+    // Every retired kind has a pin, so unstamped (older build) flags clear too; an agent live again at write time keeps them.
+    const ops = tokenFlagClearOps(a, { retiredPin: pre });
+    if (!ops.length) continue;
+    let applied = false;
+    let threw = false;
+    for (const op of ops) {
+      try {
+        if ((await clearLabelsIf(a.id, op))?.applied) applied = true;
+      } catch (e) {
+        threw = true;
+        console.warn(`[vibesquad] token-flag sweep ${a.id}: ${e?.message ?? e}`);
+      }
+    }
+    if (applied) ids.push(a.id);
+    if (threw) failed += 1;
+    else if (!applied) skipped += 1;
+  }
+  let dropped = 0;
+  let droppedIds = [];
+  let invalid = 0;
+  if (dropTransfers) {
+    try {
+      const t = (await dropTransfers()) ?? {};
+      dropped = Number(t.dropped) || 0;
+      droppedIds = Array.isArray(t.ids) ? t.ids : [];
+      invalid = Number(t.invalid) || 0;
+      failed += Number(t.failed) || 0;
+    } catch (e) {
+      failed += 1;
+      console.warn(`[vibesquad] token-flag sweep transfers: ${e?.message ?? e}`);
+    }
+  }
+  const text = `token-flag sweep: cleared ${ids.length} stale token-flag needs-you label(s) on retired/archived agents` +
+    (skipped ? `, ${skipped} changed since listed and left alone` : "") +
+    (dropTransfers ? `, dropped ${dropped} transferred token-flag card(s)` : "") +
+    (invalid ? `, ${invalid} invalid decision-owners file(s) left alone` : "") +
+    (failed ? `, ${failed} failed` : "");
+  try { (log ?? console.info)(text); } catch { /* logging never blocks the sweep */ }
+  return { cleared: ids.length, ids, skipped, failed, dropped, droppedIds };
+}
+
+/**
+ * idea-2821: run the boot sweep after `firstDelayMs`, retrying every `retryDelayMs` (up to `maxTries` attempts in all) while it
+ * throws OR reports a partial failure (`failed > 0`). Resolves { ok, tries, result?, error? } when it succeeds or gives up.
+ */
+export function scheduleTokenFlagSweep(runSweep, {
+  maxTries = 5,
+  firstDelayMs = 20_000,
+  retryDelayMs = 60_000,
+  setTimer = (fn, ms) => setTimeout(fn, ms).unref?.(),
+  warn = (text) => console.warn(text),
+} = {}) {
+  return new Promise((done) => {
+    let tries = 0;
+    const attempt = async () => {
+      tries += 1;
+      let result;
+      let error;
+      try { result = await runSweep(); } catch (e) { error = e; }
+      const failed = error ? 0 : Number(result?.failed) || 0;
+      if (!error && failed === 0) return done({ ok: true, tries, result });
+      if (tries < maxTries) return void setTimer(attempt, retryDelayMs);
+      warn(`token-flag sweep gave up after ${tries} tries: ${error ? error?.message ?? error : `${failed} failed`}`);
+      done({ ok: false, tries, result, error });
+    };
+    setTimer(attempt, firstDelayMs);
+  });
+}
+
 export const WRITE_HANDOFF_PROMPT =
   "Write handoff now: run 'vs handoff --judgment-file <file>' (or '--judgment -') and finish your turn so VS can auto-handoff. Never edit ~/.vibesquad files by hand.";
 export const TAKEOVER_CONFIRM_INSTRUCTION =
@@ -870,6 +981,70 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
   };
 
+  // idea-2821: every token-flag clear is a runner compare-and-clear (deps.clearLabelsIf = RunnerBackend.updateLabelsIf): a group is
+  // cleared only if, at write time, it still holds token-flag text, so an owner ask set after `snapshot` was read survives.
+  // opts.always tries both groups whatever the snapshot shows (retire paths). opts.ifRole (retire paths: the retired role just
+  // written) also pins the role at write time, so an agent re-adopted as lead since (role restored, flag re-raised) keeps its flag.
+  // Best effort: never throws. Returns the applied labels.
+  let warnedNoClearLabelsIf = false;
+  const clearTokenFlag = async (agentId, snapshot, { always = false, ifRole, what = "token-flag clear" } = {}) => {
+    const applied = {};
+    if (typeof deps.clearLabelsIf !== "function") {
+      // Never an unconditional label write of a needs-you: the flag waits for the archive path / boot sweep.
+      if (!warnedNoClearLabelsIf) console.warn(`[vibesquad] token-flag clear skipped: no clearLabelsIf (runner labels-if) wired for this host`);
+      warnedNoClearLabelsIf = true;
+      return applied;
+    }
+    for (const op of tokenFlagClearOps(snapshot, { always, ...(ifRole ? { retiredPin: { ifLabels: { role: [ifRole] } } } : {}) })) {
+      try {
+        if ((await deps.clearLabelsIf(agentId, op))?.applied) Object.assign(applied, op.labels);
+      } catch (e) {
+        console.warn(`[vibesquad] ${what} ${agentId}: ${e?.message ?? e}`);
+      }
+    }
+    return applied;
+  };
+
+  // idea-2821 (rn-1a3f39c65dcf M): every label write in lead evaluation patches ONLY the keys it owns (never a label snapshot, so
+  // a role, needs-you or stamp written since the read is never reverted) through the runner's labels-if compare, pinned on what
+  // this evaluation read: the role (a lead retired or re-roled since fails it), the archived state, and any stamp in `pin` (the
+  // once-only stamp a stage claims). Returns true when written; false when the compare failed (the caller stops: no nudge, no
+  // successor). Hosts without labels-if (deps.clearLabelsIf unset or answering `unsupported`, or a runner that 404s the route)
+  // fall back to a key-only setLabels: it can still never revert a role, it only loses the write-time re-check (logged once).
+  let warnedNoLabelsIf = false;
+  const noLabelsIf = (what) => {
+    if (!warnedNoLabelsIf) console.warn(`[vibesquad] ${what}: no runner labels-if on this host; key-only write without the role re-check`);
+    warnedNoLabelsIf = true;
+  };
+  const patchLeadLabels = async (lead, patch, { pin = {}, what = "lead label patch" } = {}) => {
+    if (typeof deps.clearLabelsIf !== "function") {
+      noLabelsIf(what);
+      await setLabels(lead.id, patch);
+      return true;
+    }
+    const op = {
+      labels: patch,
+      ifLabels: { role: [String(lead.labels?.role ?? "").trim()], ...pin },
+      ifArchived: Boolean(lead.archivedAt),
+    };
+    let r;
+    try {
+      r = await deps.clearLabelsIf(lead.id, op);
+    } catch (e) {
+      if (e?.status !== 404) throw e;
+      r = { applied: false, unsupported: true };
+    }
+    if (r?.unsupported === true) {
+      noLabelsIf(what);
+      await setLabels(lead.id, patch);
+      return true;
+    }
+    return r?.applied === true;
+  };
+  // The once-only stamp pin: the stage claims its stamp only if it still reads as it did (another coordinator that claimed it
+  // since wins; this one stays quiet).
+  const stampPin = (labels, ...keys) => Object.fromEntries(keys.map((k) => [k, [String(labels[k] ?? "").trim()]]));
+
   // opts.steerOnly (idea-169/214): join the target's open turn or drop; never wakes an idle agent.
   const sendMessage = async (agentId, text, opts) => {
     if (typeof deps.sendMessage === "function") {
@@ -950,7 +1125,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
         evicted?.add(prev.successorId);
         // Best-effort: stop the dead successor from being adopted again or counted as a lead.
         if (succ && String(succ.labels?.role ?? "") === "lead") {
-          await setLabels(succ.id, { ...(succ.labels ?? {}), role: "former-lead", "vs.handoff-from": "" }).catch(() => {});
+          // Only the keys this changes (labels merge): a fetched snapshot never rewrites a needs-you set since.
+          const retired = await setLabels(succ.id, { role: "former-lead", "vs.handoff-from": "" }).then(() => true, () => false);
+          // Only after the role write landed, and only while the role is still the one written.
+          if (retired) await clearTokenFlag(succ.id, succ, { always: true, ifRole: "former-lead", what: "evicted successor token-flag clear" });
         }
         return null;
       }
@@ -976,11 +1154,16 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const agents = roster.map((a) => a?.agent ?? a).filter((a) => a?.id !== oldLead.id);
     agents.push(oldLead);
     const open = await laneDecisions({ teamId, laneId, homeDir: getBaseHome(getBase()), teams, agents });
-    return open.filter((i) => i.askerId === oldLead.id);
+    // idea-2821: the token flag is the old lead's own nudge, never a card the successor inherits (it would replay for 14 days).
+    return open.filter((i) => i.askerId === oldLead.id && !isTokenFlagItem(i));
   }
 
   async function retireAndTransfer(rec, labels, items) {
-    await setLabels(rec.oldLeadId, labels, rec.oldTitle);
+    // The label map is a snapshot read before this write (often before awaits): only the retire keys are sent (labels merge per
+    // key), so nothing set on the old lead meanwhile (an owner ask, a stamp) is reverted.
+    await setLabels(rec.oldLeadId, retireKeys(labels), rec.oldTitle);
+    // idea-2821: a retired lead keeps no token-flag needs-you (it would sit on the Desk forever as an "(old)" card).
+    await clearTokenFlag(rec.oldLeadId, labels, { always: true, ifRole: "former-lead", what: "retire token-flag clear" });
     if (!items.length) return;
     try {
       const { transferDecisions } = await import("./decisions.mjs");
@@ -1412,13 +1595,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
       rootDir,
     });
     const nextLabels = {
-      ...(old.labels ?? {}),
+      // Only the retire keys (labels merge): a stale snapshot never rewrites anything set since (needs-you, stamps).
       role: "former-lead",
       ord: String(oldOrd),
       ...(successorId ? { "handoff-successor": successorId } : {}),
     };
     await deleteHeartbeat(old.id);
     await setLabels(old.id, nextLabels, oldTitle);
+    await clearTokenFlag(old.id, old, { always: true, ifRole: "former-lead", what: "retire token-flag clear" });
     return { id: old.id, oldTitle: old.title ?? "", newTitle: oldTitle, ord: oldOrd };
   }
 
@@ -1780,6 +1964,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     if (isRetiredAgent(lead)) {
       return { stage: "retired", triggered: false };
     }
+    // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
+    if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
 
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
@@ -1813,12 +1999,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
       labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1";
     // After an ok compaction / on re-arm the 100k soft flag is stale: clear it (and its nudge stamp, so the next crossing can
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
-    const softFlagClear = () => {
+    // Returns the stamp patch to write; the needs-you goes through clearTokenFlag (compare-and-clear), never this patch.
+    const softFlagClear = async (what) => {
       flagged150.delete(lead.id);
       const patch = {};
       if (labels["handoff-nudged"]) patch["handoff-nudged"] = "";
       if (labels["handoff-flagged"]) patch["handoff-flagged"] = "";
-      if (labels["needs-you"] === SOFT_FLAG_REASON) Object.assign(patch, { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" });
+      if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels, { what })) };
       return patch;
     };
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
@@ -1827,13 +2014,17 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens]);
       if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
-        const patch = { ...plan.labels, ...softFlagClear() };
+        const patch = { ...plan.labels, ...(await softFlagClear("compact re-arm token-flag clear")) };
         labels = { ...labels, ...patch };
-        await setLabels(lead.id, patch).catch((e) => console.warn(`[vibesquad] compact re-arm ${lead.id}: ${e?.message ?? e}`));
+        const ok = await patchLeadLabels(lead, patch, { what: "compact re-arm" })
+          .catch((e) => { console.warn(`[vibesquad] compact re-arm ${lead.id}: ${e?.message ?? e}`); return true; });
+        if (!ok) return { stage: "changed", triggered: false, usedTokens: used };
       } else if (plan.action === "life-cap") {
         compactCrossing.record(lead.id, plan.cap, plan.count);
         labels = { ...labels, ...plan.labels };
-        await setLabels(lead.id, plan.labels).catch((e) => console.warn(`[vibesquad] compact life-cap ${lead.id}: ${e?.message ?? e}`));
+        const ok = await patchLeadLabels(lead, plan.labels, { what: "compact life-cap" })
+          .catch((e) => { console.warn(`[vibesquad] compact life-cap ${lead.id}: ${e?.message ?? e}`); return true; });
+        if (!ok) return { stage: "changed", triggered: false, usedTokens: used };
         try {
           appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: lifeCapMetric({ kind: "lead", id: lead.id, count: plan.count, cap: plan.cap, used }) });
         } catch { /* logging never blocks the ladder */ }
@@ -1848,10 +2039,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
           labels = { ...labels, ...plan.labels, [COMPACTED_AT]: new Date().toISOString() };
         }
         if (res?.outcome === "ok") {
-          const patch = softFlagClear();
+          const patch = await softFlagClear("compact soft-flag clear");
           if (Object.keys(patch).length) {
             labels = { ...labels, ...patch };
-            await setLabels(lead.id, patch).catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
+            await patchLeadLabels(lead, patch, { what: "compact soft-flag clear" })
+              .catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
           }
           return { stage: "compact", triggered: true, usedTokens: res.after, beforeTokens: used };
         }
@@ -1871,11 +2063,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
         !existsSync(packetPath) ||
         Boolean(options.forceSynthesize) ||
         autoHandedOff250.has(lead.id);
-      await rollbackOnThrow(forced300, lead.id, () => setLabels(lead.id, {
-        ...labels,
-        "handoff-flagged": "1",
-        "handoff-hard-300": "1",
-      }));
+      let claimed = false;
+      await rollbackOnThrow(forced300, lead.id, async () => {
+        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-hard-300": "1" }, { pin: stampPin(labels, "handoff-hard-300"), what: "hard-300 stamp" });
+      });
+      if (!claimed) {
+        forced300.delete(lead.id);
+        return { stage: "changed", triggered: false, usedTokens: rawUsed };
+      }
       const spawned = await spawnSuccessor({
         oldLead: {
           ...lead,
@@ -1911,14 +2106,15 @@ export function createLeadHandoffCoordinator(deps = {}) {
           };
         }
         writePrompted250.add(lead.id);
+        let claimed = false;
         await rollbackOnThrow(writePrompted250, lead.id, async () => {
-          await setLabels(lead.id, {
-            ...labels,
-            "handoff-flagged": "1",
-            "handoff-write-prompted": "1",
-          });
-          await sendMessage(lead.id, WRITE_HANDOFF_PROMPT);
+          claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-write-prompted": "1" }, { pin: stampPin(labels, "handoff-write-prompted"), what: "prompt-250 stamp" });
+          if (claimed) await sendMessage(lead.id, WRITE_HANDOFF_PROMPT);
         });
+        if (!claimed) {
+          writePrompted250.delete(lead.id);
+          return { stage: "changed", triggered: false, usedTokens: used };
+        }
         return {
           stage: "prompt-250",
           triggered: true,
@@ -1928,11 +2124,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
 
       autoHandedOff250.add(lead.id);
-      await rollbackOnThrow(autoHandedOff250, lead.id, () => setLabels(lead.id, {
-        ...labels,
-        "handoff-flagged": "1",
-        "handoff-auto-250": "1",
-      }));
+      let claimed = false;
+      await rollbackOnThrow(autoHandedOff250, lead.id, async () => {
+        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-auto-250": "1" }, { pin: stampPin(labels, "handoff-auto-250"), what: "auto-250 stamp" });
+      });
+      if (!claimed) {
+        autoHandedOff250.delete(lead.id);
+        return { stage: "changed", triggered: false, usedTokens: used };
+      }
       const spawned = await spawnSuccessor({
         oldLead: {
           ...lead,
@@ -1946,6 +2145,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
 
     // Stage 1: >= flagTokens (100k by default), once per lead. The result retains the legacy stage ID.
+    // idea-2821: the flag is a nudge to the lead only (SOFT_FLAG_NUDGE). It never sets needs-you: the owner has nothing to decide,
+    // the 250k auto-handoff follows on its own.
     if (used >= flagTokens) {
       // "handoff-nudged" (not "handoff-flagged") proves the nudge went out: the browser used to pre-set handoff-flagged as a display flag,
       // which silently suppressed the nudge for three leads in a row.
@@ -1953,18 +2154,17 @@ export function createLeadHandoffCoordinator(deps = {}) {
         return { stage: "flag-150", triggered: false, usedTokens: used };
       }
       flagged150.add(lead.id);
-      const nextLabels = {
-        ...labels,
-        "needs-you": SOFT_FLAG_REASON,
-        "needs-you-reason": SOFT_FLAG_REASON,
-        "needs-you-at": new Date().toISOString(),
-        "handoff-flagged": "1",
-        "handoff-nudged": "1",
-      };
+      // Only the two stamp keys, pinned on the role and the nudge stamp as read: a lead retired during the awaits above (or
+      // nudged by another coordinator) gets no write and no nudge.
+      let claimed = false;
       await rollbackOnThrow(flagged150, lead.id, async () => {
-        await setLabels(lead.id, nextLabels);
-        await sendMessage(lead.id, SOFT_FLAG_NUDGE);
+        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-nudged": "1" }, { pin: stampPin(labels, "handoff-nudged"), what: "100k nudge stamp" });
+        if (claimed) await sendMessage(lead.id, SOFT_FLAG_NUDGE);
       });
+      if (!claimed) {
+        flagged150.delete(lead.id);
+        return { stage: "changed", triggered: false, usedTokens: used };
+      }
       return {
         stage: "flag-150",
         triggered: true,
@@ -2052,6 +2252,12 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
         if (connected && client && typeof backend.updateAgent === "function") {
           await backend.updateAgent(agentId, { ...(name ? { name } : {}), labels });
         }
+      },
+      async clearLabelsIf(agentId, op) {
+        if (connected && client && typeof backend.updateLabelsIf === "function") return await backend.updateLabelsIf(agentId, op);
+        // No runner (or no labels-if): nothing written. `unsupported` tells a stage write to fall back to its key-only setLabels
+        // (a no-op here too, as before) instead of reading this as "the lead changed since the read".
+        return { applied: false, unsupported: true };
       },
       async sendMessage(agentId, text, opts) {
         if (connected && client && typeof backend.sendAgentPrompt === "function") {

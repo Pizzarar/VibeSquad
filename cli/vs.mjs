@@ -120,14 +120,13 @@ import {
 } from "../server/managed-scratch.mjs";
 import {
   LEGACY_NEEDS_LABEL,
-  LEGACY_NEEDS_REASON,
-  LEGACY_NEEDS_UNTIL,
   LEGACY_USER_TYPE,
   loadUserSettings,
   parseJsonWithBom,
   readJsonFileWithBom,
   stripBom,
 } from "../server/user-settings.mjs";
+import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 
 const LOG_TYPES = [
   "done",
@@ -1113,11 +1112,10 @@ function buildHandoffPacket(identity, agents, source, judgment) {
     }
   }
 
+  // idea-2821: the shared owner needs-you reader (unsnoozed); an older build's lead token flag is never listed as an owner ask.
   const needsYou = members.filter((a) => {
-    const value = a.labels?.["needs-you"] || a.labels?.[LEGACY_NEEDS_LABEL];
-    if (!value || value === "cleared") return false;
-    const until = Date.parse(a.labels?.["needs-you-until"] || a.labels?.[LEGACY_NEEDS_UNTIL] || "");
-    return Number.isNaN(until) || until <= Date.now();
+    const ny = ownerNeedsYouOf(a);
+    return !!ny && !ny.snoozed;
   });
   const attention = members.filter((a) => a.requiresAttention);
   const perms = members.filter((a) => Array.isArray(a.pendingPermissions) && a.pendingPermissions.length > 0);
@@ -1128,7 +1126,7 @@ function buildHandoffPacket(identity, agents, source, judgment) {
   } else {
     for (const a of perms) lines.push(`  - permission: ${a.name || a.id} (${a.pendingPermissions.length} pending)`);
     for (const a of needsYou) {
-      lines.push(`  - needs-you: ${a.name || a.id} — ${a.labels?.["needs-you-reason"] || a.labels?.[LEGACY_NEEDS_REASON] || a.labels?.["needs-you"] || a.labels?.[LEGACY_NEEDS_LABEL]}`);
+      lines.push(`  - needs-you: ${a.name || a.id} — ${ownerNeedsYouOf(a)?.reason}`);
     }
     for (const a of attention) {
       const alreadyListed = needsYou.includes(a) || perms.includes(a);

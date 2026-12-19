@@ -1317,3 +1317,27 @@ test("idea-1214 test-safety: under a test runner an agent shell's own identity (
     for (const [k, v] of [["VS_AGENT_ID", saved.id], ["VS_AGENT_TOKEN", saved.token], ["VIBESQUAD_PORT", saved.port]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 });
+
+test("idea-2821 labels-if: admin compare-and-set applies only on a match (one runner step); an agent token → 403", async () => {
+  const s = await squad();
+  try {
+    const { ids, runner } = s;
+    runner.updateMeta(ids.lead, { labels: { "needs-you": "flag" } });
+    const op = { labels: { "needs-you": "" }, ifLabels: { "needs-you": ["flag"] } };
+    const forbidden = await s.call(s.as(ids.overlord), "POST", `/agents/${ids.lead}/labels-if`, op);
+    assert.equal(forbidden.status, 403, "admin only, even for the Overlord");
+    assert.equal(runner.status(ids.lead).meta.labels["needs-you"], "flag");
+    runner.updateMeta(ids.lead, { labels: { "needs-you": "pick a schema" } });
+    const miss = await s.call("admin", "POST", `/agents/${ids.lead}/labels-if`, op);
+    assert.deepEqual([miss.status, miss.body], [200, { ok: true, applied: false }]);
+    assert.equal(runner.status(ids.lead).meta.labels["needs-you"], "pick a schema", "a newer value survives");
+    runner.updateMeta(ids.lead, { labels: { "needs-you": "flag" } });
+    const hit = await s.call("admin", "POST", `/agents/${ids.lead}/labels-if`, op);
+    assert.deepEqual([hit.status, hit.body], [200, { ok: true, applied: true }]);
+    assert.equal(runner.status(ids.lead).meta.labels["needs-you"], "");
+    assert.equal((await s.call("admin", "POST", `/agents/${ids.lead}/labels-if`, { labels: { x: "" } })).status, 400);
+    // A missing id is 404 like the other agent routes (rn-a6a3155179e6 L), not a 400 from the thrown "no such agent".
+    const gone = await s.call("admin", "POST", "/agents/rn-nope/labels-if", op);
+    assert.deepEqual([gone.status, gone.body], [404, { error: "no such agent" }]);
+  } finally { await s.stop(); }
+});

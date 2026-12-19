@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import {
-  alternativeText, approvalText, decisionCardId, decisionFromEntries, decisionFromText, hasActiveNeedsYou, parseDecision, parseRiffLane,
+  alternativeText, approvalText, decisionCardId, decisionFromEntries, decisionFromText, parseDecision, parseRiffLane,
 } from "../src/decisionLogic.ts";
+import { SOFT_FLAG_REASON, ownerNeedsYouOf } from "../server/token-flag-text.mjs";
+import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
 
 const FENCE = (body) => "Blocked.\n\n```vs:decision\n" + body + "\n```\n";
 const GOOD = "summary: Merge blocked, 2 tests fail.\ndo: Rebase and rerun the suite\nalt: Merge anyway\nalt: Hold the merge\nvs:riff @and";
@@ -95,11 +97,13 @@ test("reply texts are plain sentences carrying the chosen action", () => {
   assert.match(alternativeText("Hold"), /Hold$/);
 });
 
-test("needs-you is active on the current or legacy label, not once cleared", () => {
-  assert.equal(hasActiveNeedsYou({ "needs-you": "x" }, "legacy"), true);
-  assert.equal(hasActiveNeedsYou({ legacy: "x" }, "legacy"), true);
-  assert.equal(hasActiveNeedsYou({ "needs-you": "cleared", legacy: "cleared" }, "legacy"), false);
-  assert.equal(hasActiveNeedsYou(undefined, "legacy"), false);
+test("needs-you is active on the current or legacy label, not once cleared, never a token flag (DecisionCard's ownerNeedsYouOf)", () => {
+  assert.ok(ownerNeedsYouOf({ "needs-you": "x" }));
+  assert.ok(ownerNeedsYouOf({ [LEGACY_NEEDS_LABEL]: "x" }));
+  assert.equal(ownerNeedsYouOf({ "needs-you": "cleared", [LEGACY_NEEDS_LABEL]: "cleared" }), null);
+  assert.equal(ownerNeedsYouOf(undefined), null);
+  assert.equal(ownerNeedsYouOf({ "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON }), null);
+  assert.match(readFileSync(new URL("../src/DecisionCard.tsx", import.meta.url), "utf8"), /agent && ownerNeedsYouOf\(agent\)\) await clearNeedsYou/);
 });
 
 test("double-tap: the second synchronous acquire is refused until released", async () => {

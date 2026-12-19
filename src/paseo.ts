@@ -10,6 +10,7 @@ import { refreshTeams, retiredLeadTitle } from "./teams";
 import { normalizeProviderUsage, runnerUsageToQuota, type ProviderQuotaView } from "./antigravity";
 import { loadRunnerUsage } from "./paseoProviders";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_UNTIL, LEGACY_NEEDS_REASON } from "./userName";
+import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { DEMO } from "./demoFlag";
 import { demoAgents, demoArchived, demoProviderUsage, demoWorkspaces } from "./demo";
 import { perfRecord, perfSendBegin, perfSendResolved } from "./perf";
@@ -271,12 +272,9 @@ export async function markAgentRead(agent: PaseoAgent): Promise<void> {
   if (agent.status === "error" || agent.requiresAttention) {
     dismissLocal(agent.id, agent.status === "error" ? (agent.lastError ?? "error") : (agent.attentionReason ?? "attention"));
   }
-  if (
-    (agent.labels?.["needs-you"] && agent.labels["needs-you"] !== "cleared") ||
-    (agent.labels?.[LEGACY_NEEDS_LABEL] && agent.labels[LEGACY_NEEDS_LABEL] !== "cleared")
-  ) {
-    await clearNeedsYou(agent, { optimistic: true });
-  }
+  // idea-2821: only an owner needs-you (shared reader). An older build's token flag is never cleared by this unpinned write:
+  // the runner compare-and-clear owns it.
+  if (ownerNeedsYouOf(agent)) await clearNeedsYou(agent, { optimistic: true });
   await clearAgentAttention(agent.id);
 }
 
