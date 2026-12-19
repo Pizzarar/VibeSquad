@@ -140,15 +140,23 @@ const sonnetScores = {
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
 /** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary.
- * transport "images" checks the image transport's own canary (oneShotToolsOff.images) the same way, on top of the main one. */
+ * transport "images" checks the image transport's own canary (oneShotToolsOff.images) the same way, on top of the main one.
+ * A proof that records `args` (and `modelCatalog`) is bound to them: any drift in the transport's argv or generated model
+ * catalog voids the proof until it is re-probed. A transport that writes a model catalog must carry such a bound proof. */
 export function hasValidToolsOffProof(entry, transport) {
-  if (transport === "images") return hasValidToolsOffProof(entry) && isValidProof(entry.oneShotToolsOff.images);
-  return isValidProof(entry?.oneShotToolsOff);
+  if (transport === "images") return hasValidToolsOffProof(entry) && isValidProof(entry.oneShotToolsOff.images, entry.oneShotGuest?.images);
+  return isValidProof(entry?.oneShotToolsOff, entry?.oneShotGuest);
 }
 
-function isValidProof(proof) {
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+function isValidProof(proof, spec) {
   if (!proof || typeof proof !== "object" || Array.isArray(proof)) return false;
   if (!["probedAt", "transcriptRef"].every(key => typeof proof[key] === "string" && proof[key].trim())) return false;
+  if ("args" in proof || spec?.modelCatalog !== undefined) {
+    if (!Array.isArray(proof.args) || !Array.isArray(spec?.args) || !sameJson(proof.args, spec.args)) return false;
+    if (!sameJson(proof.modelCatalog ?? null, spec.modelCatalog ?? null)) return false;
+  }
   if (!("toolsAllowed" in proof)) return true; // Legacy canaries proved zero tools.
   const tools = proof.toolsAllowed;
   return Array.isArray(tools) && (tools.length === 0 || (tools.length === 1 && tools[0] === "search_web"));
@@ -468,12 +476,54 @@ const providerEntries = {
   },
   codex: {
     badge: { match: /codex|openai/i, spec: { key: "codex", name: "Codex", color: "#e2e8f0", dim: "#475569", symbol: "●" } },
-    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "conf-u0-probe/transcript-codex-final.txt" },
-    oneShotGuest: {
-      kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events,
+    // idea-2923: the 12-13 canary missed hidden code-mode calls (codex exec --json does not print them). The proof below is
+    // bound to the exact argv and generated model catalog it was probed with (docs/conf-2700-probe/codex-tools-off.txt):
+    // the session log and the captured Responses request carried no tool definitions. Change either one => re-probe.
+    oneShotToolsOff: {
+      probedAt: "2026-12-19", transcriptRef: "docs/conf-2700-probe/codex-tools-off.txt", toolsAllowed: [],
       args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
         "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
-        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-c", `model_reasoning_effort="${GUEST_EFFORT}"`, "-"],
+        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state",
+        "--disable", "code_mode_host", "--disable", "goals", "--disable", "image_generation", "--disable", "computer_use",
+        "--disable", "plugins", "--disable", "view_image", "--disable", "default_mode_request_user_input",
+        "-c", "mcp_servers={}", "-c", 'model_reasoning_effort="high"', "-c", 'web_search="disabled"',
+        "-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false",
+        "-c", "tools.experimental_request_user_input={enabled=false}", "-c", "tools.update_plan={enabled=false}",
+        "-c", 'model_catalog_json="../home/.codex/vs-guest-models.json"', "-"],
+      modelCatalog: {
+        path: [".codex", "vs-guest-models.json"],
+        entry: {
+          display_name: "Guest seat", supported_reasoning_levels: [{ effort: "high", description: "Guest seat effort" }],
+          shell_type: "disabled", visibility: "list", supported_in_api: true, priority: 0, support_verbosity: false,
+          truncation_policy: { mode: "tokens", limit: 10000 }, experimental_supported_tools: [],
+          base_instructions: "You are a guest answering in a text-only discussion. You have no tools, files, shell, network or sub-agents. Answer from the conversation text alone, in plain text.",
+        },
+      },
+    },
+    oneShotGuest: {
+      kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events,
+      // The server model catalog makes GPT-6 models code-mode-only with multi-agent v2 tools, which no --disable removes.
+      // modelCatalog: runGuestCli writes { models: [{ slug: <model>, ...entry }] } into the guest home, and
+      // model_catalog_json (resolved from the guest cwd, a sibling of home) replaces the server catalog: no tool_mode,
+      // multi_agent_version, apply_patch_tool_type or web_search_tool_type, no experimental tools, shell disabled.
+      args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
+        "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
+        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state",
+        "--disable", "code_mode_host", "--disable", "goals", "--disable", "image_generation", "--disable", "computer_use",
+        "--disable", "plugins", "--disable", "view_image", "--disable", "default_mode_request_user_input",
+        "-c", "mcp_servers={}", "-c", `model_reasoning_effort="${GUEST_EFFORT}"`, "-c", 'web_search="disabled"',
+        "-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false",
+        "-c", "tools.experimental_request_user_input={enabled=false}", "-c", "tools.update_plan={enabled=false}",
+        "-c", 'model_catalog_json="../home/.codex/vs-guest-models.json"', "-"],
+      modelCatalog: {
+        path: [".codex", "vs-guest-models.json"],
+        entry: {
+          display_name: "Guest seat", supported_reasoning_levels: [{ effort: GUEST_EFFORT, description: "Guest seat effort" }],
+          shell_type: "disabled", visibility: "list", supported_in_api: true, priority: 0, support_verbosity: false,
+          truncation_policy: { mode: "tokens", limit: 10000 }, experimental_supported_tools: [],
+          base_instructions: "You are a guest answering in a text-only discussion. You have no tools, files, shell, network or sub-agents. Answer from the conversation text alone, in plain text.",
+        },
+      },
       authCopyFiles: [[".codex", "auth.json"]],
     },
     quotaMatchers: ["chatgpt-plan-limit"],

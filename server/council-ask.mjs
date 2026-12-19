@@ -160,6 +160,8 @@ export function enforceGuestOutputCeiling(text) {
   return text.slice(0, MAX_OUTPUT_CHARS).replace(/[\uD800-\uDBFF]$/, "");
 }
 
+const CODEX_TEXT_ITEMS = new Set(["agent_message", "reasoning", "error"]);
+
 /** Normalize transport output. The one-argument form also accepts raw relay results. */
 export function parseGuestOutput(raw, parserKind) {
   const s = String(raw ?? "");
@@ -192,7 +194,7 @@ export function parseGuestOutput(raw, parserKind) {
   if (!parserKind || parserKind === GUEST_PARSERS.events || parserKind === GUEST_PARSERS.stream) {
     let result, stream = parserKind === GUEST_PARSERS.stream;
     const messages = [];
-    let usage, failed = false, events = false;
+    let usage, failed = false, events = false, toolItem = false;
     for (const line of s.split("\n")) {
       let event;
       try { event = JSON.parse(line); } catch { continue; }
@@ -203,6 +205,10 @@ export function parseGuestOutput(raw, parserKind) {
       if (!event?.type) continue;
       events = true;
       if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") messages.push(event.item.text);
+      // idea-2923: a tools-off codex guest emits only messages, reasoning and notices (an "error" item, e.g. "code-mode host
+      // is disabled", is a notice: never shown, never fatal). Any other item (collab_tool_call, command_execution, ...)
+      // means a tool ran: fail closed and drop the reply.
+      if (/^item\./.test(event.type) && !CODEX_TEXT_ITEMS.has(event.item?.type)) toolItem = true;
       if (event.type === "turn.completed") usage = event.usage;
       if (event.type === "turn.failed" || event.type === "error") failed = true;
     }
@@ -221,8 +227,8 @@ export function parseGuestOutput(raw, parserKind) {
       const inputTokens = n(usage?.input_tokens);
       const cacheReadTokens = Math.min(inputTokens, n(usage?.cached_input_tokens));
       return {
-        text: messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
-        freshInputTokens: inputTokens - cacheReadTokens, outputTokens: n(usage?.output_tokens), isError: failed,
+        text: toolItem ? "" : messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
+        freshInputTokens: inputTokens - cacheReadTokens, outputTokens: n(usage?.output_tokens), isError: failed || toolItem,
       };
     }
   }
@@ -314,6 +320,21 @@ function copyGuestAuth(spec, home) {
   }
 }
 
+// idea-2923: a transport that pins its own model catalog (codex: no code mode, sub-agents or experimental tools) gets it
+// written into the fresh guest home before spawn. The entry comes from the registry; only the slug is the run's model.
+export function writeGuestModelCatalog(spec, home, model) {
+  const catalog = spec.modelCatalog;
+  if (catalog === undefined) return;
+  const parts = catalog?.path;
+  if (!Array.isArray(parts) || !parts.length || !parts.every(p => typeof p === "string" && p && p !== "." && p !== ".." && !/[\\/\0]/.test(p))
+    || !catalog.entry || typeof catalog.entry !== "object" || typeof model !== "string" || !model) {
+    throw new Error("invalid guest model catalog");
+  }
+  const dest = join(home, ...parts);
+  mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+  writeFileSync(dest, JSON.stringify({ models: [{ ...catalog.entry, slug: model }] }), { mode: 0o600, flag: "wx" });
+}
+
 function guestOutputBuffer() {
   let data = Buffer.alloc(0);
   let length = 0;
@@ -370,6 +391,7 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
     mkdirSync(cwd);
     mkdirSync(home, { mode: 0o700 });
     copyGuestAuth(spec, home);
+    writeGuestModelCatalog(spec, home, model);
     child = spawnNoShell(cmd, args, {
       cwd, env: guestEnv(spec, home),
       ...(spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
