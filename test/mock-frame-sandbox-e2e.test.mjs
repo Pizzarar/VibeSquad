@@ -2,6 +2,7 @@
 // (compiled here, rendered with react-dom/server, so the iframe attributes are exactly what React writes) cannot touch
 // the parent, reach the network, or navigate the top window. A local 127.0.0.1 HTTP server records every request and a
 // UDP socket stands in for a STUN server; any request besides the parent page, or any UDP packet, is a leak.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run
 // A SKIP is not a pass: when Playwright/Chromium is unavailable the guard test FAILS unless VS_ALLOW_E2E_SKIP=1.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
