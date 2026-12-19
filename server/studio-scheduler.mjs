@@ -16,7 +16,8 @@ import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
 import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
 import { effectiveAgentRole, isLiveAgent } from "./identity.mjs";
-import { isTeamAsleep, laneControllerOf, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { directionOf, isTeamAsleep, laneControllerOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
@@ -70,16 +71,24 @@ export function findWork(state, workId) {
   return state.work[workId];
 }
 
+// The registry spelling of a work record's Squad and lane (through the one resolver); the record's own ids when the
+// registry has no single match.
+export function registryNames(cfg, w) {
+  const t = resolveTeam(cfg, w.project);
+  const l = t.kind === "found" ? resolveLane(cfg, t.team.id, w.lane) : null;
+  return { team: t.kind === "found" ? t.team.id : w.project, lane: l?.kind === "found" ? l.lane.id : w.lane,
+    row: t.kind === "found" ? t.team : null };
+}
+
 // The proposal is the durable source. Project changes on reads too, so a crash
 // between the artifact write and scheduler reconciliation cannot lose a correction.
 function syncPromise(w, cfg, opts) {
   if (!w.promiseRef || w.state === "done") return;
-  const team = cfg.teams?.find(t => same(t.id, w.project));
-  const lane = team?.lanes?.find(l => same(l.id, w.lane))?.id ?? w.lane;
+  const { team, lane } = registryNames(cfg, w);
   const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
   let result;
   try {
-    result = check(team?.id ?? w.project, lane, promiseId(w), opts.rootDir, opts.baseDir);
+    result = check(team, lane, promiseId(w), opts.rootDir, opts.baseDir);
   } catch {
     return; // Admission independently fails closed on unavailable artifacts.
   }
@@ -161,8 +170,11 @@ export function projectInfo(project, state, cfg) {
   if (typeof project !== "string" || !/^[\w-]+$/.test(project)) fail("invalid project");
   const key = project.toLowerCase();
   if (key === "__proto__") fail("invalid project");
-  const team = cfg.teams?.find(t => same(t.id, project));
+  const hit = resolveTeam(cfg, project);
+  const team = hit.kind === "found" ? hit.team : null;
   const saved = Object.hasOwn(state.projects, key) ? state.projects[key] : {};
+  // Park/posture lives only in state.json (W2-2 R3). A legacy teams.json `posture` is a read-only seed for a project
+  // the scheduler has never written; the scheduler never writes teams.json.
   return {
     project: team?.id ?? project, posture: team?.posture ?? "maintain", held: false,
     parkedAt: null, resumedAt: null, heldAt: null, ...saved, asleep: isTeamAsleep(project, cfg),
@@ -740,7 +752,8 @@ export async function dispatchUnit(workId, input, opts) {
   const { backend, spawnWorker } = opts;
   const cwd = realpathSync.native(input.cwd);
   const work = findWork(readSchedulerState(opts), workId);
-  const team = teams(opts).teams?.find(t => same(t.id, work.project));
+  const hit = resolveTeam(teams(opts), work.project);
+  const team = hit.kind === "found" ? hit.team : null;
   const project = team && laneWorkingDir(team.id, work.lane, opts.rootDir, [team]);
   if (!project) refuseDispatch("OUTSIDE_REPO");
   const projectRoot = realpathSync.native(repoRoot({ cwd: project }));
