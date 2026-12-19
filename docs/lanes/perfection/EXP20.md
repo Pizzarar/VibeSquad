@@ -2,6 +2,8 @@
 
 Plan: docs/PLAN_PER_EXP20_CONTEXT_CAP.md. Read-only; no config, prompt or routing change.
 
+> PROVISIONAL (Dec 19): written before the owner correction that lead compaction is off since Dec 13 (f5aa5b03). The "compaction arm" below is pre-Dec-13 lead data plus Buddy data. A2 before/after (Dec 5-12 vs Dec 13-19) is pending and will supersede this.
+
 ## Verdict: KEEP current caps (flag 150k, handoff 250k, hard 300k). Raise/tier: NOT READABLE. Auto-compact: keep, it is no worse than handoff.
 
 Pre-registered rules applied:
