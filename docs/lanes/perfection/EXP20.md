@@ -4,7 +4,7 @@ Plan: docs/PLAN_PER_EXP20_CONTEXT_CAP.md. Read-only; no config, prompt or routin
 
 ## FINAL (Dec 19, after A2): KEEP caps; compact-first for leads is supported (owner already restored it 1:48 AM ET)
 
-A2 before/after (Dec 5-12 compact-first vs Dec 13-19 handoff-only; window end = snapshot 1:49 AM ET since the restart shipping compact-first has not happened yet; record that restart time when it does):
+A2 before/after (Dec 5-12 compact-first vs Dec 13-19 handoff-only; window end = 2026-12-19T11:42:40Z (idea-2880 live, 66ce4121; 7:42 AM ET)):
 - Handoffs/day 6.0 -> 27.0 (24 on Dec 13). Lead compactions 143 (17.9/day) -> 0.
 - Observed catch-up spend $3.62/day -> $11.98/day; compaction spend was $3.30/day before. Net cost of handoff-only is about +$5/day observed, cost is a tiebreak only.
 - Pooled first-try PASS 73.2% (n=220) before vs 74.3% (n=35) after; 68.5% for inclusive Dec 13-19 (n=73). Fix-after-merge ~0% both. No readable same-model pair (Sonnet leads started Dec 12; after-window Opus n=6-9). No quality difference is demonstrable either way. Confounds: Sonnet lead rollout, 100k nudge, worker mix, merged-only join.
