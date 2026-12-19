@@ -2500,7 +2500,10 @@ export class Runner {
     return this._withBudget(id, config.model, () => this._setConfig(id, config));
   }
 
-  _setConfig(id, { model, modeId, thinkingOptionId }) {
+  // idea-2850: `source` records who asked (ui-picker / profile-enforce / api / a caller agent id); absent = 'unknown'. Pure provenance on
+  // the meta event next to the patch (never inside it): it changes nothing about the config.
+  _setConfig(id, { model, modeId, thinkingOptionId, source }) {
+    source = typeof source === 'string' && source.trim() ? source.trim().slice(0, 80) : 'unknown';
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
     const provider = f.created.provider;
@@ -2518,7 +2521,7 @@ export class Runner {
     if (handle?.setEffort && thinkingOptionId != null && Object.keys(patch).length === 1 && !e.configStale) {
       const revision = e.effortPatchRevision;
       handle.setEffort(thinkingOptionId).then(() => {
-        if (this.live.get(id) === e && e.effortPatchRevision === revision) this.store.append(id, 'meta', { patch });
+        if (this.live.get(id) === e && e.effortPatchRevision === revision) this.store.append(id, 'meta', { patch, source });
       }).catch((error) => {
         if (this.live.get(id) === e) this.store.append(id, 'stderr', { line: `set reasoning effort ${thinkingOptionId} failed: ${error.message}` });
       }).finally(() => {
@@ -2526,7 +2529,7 @@ export class Runner {
       });
       return { appliesFrom: 'next-turn', busy };
     }
-    this.store.append(id, 'meta', { patch });
+    this.store.append(id, 'meta', { patch, source });
     if (handle) {
       if (patch.thinkingOptionId !== undefined) e.effortPatchRevision = (e.effortPatchRevision ?? 0) + 1;
       e.configStale = true;

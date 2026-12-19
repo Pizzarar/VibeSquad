@@ -307,7 +307,7 @@ test('DrawerHeader pickers call the runner config route and say "Applies from th
     assert.ok(src.includes(`${call}.then((r) => setReloadError(configNote(r)))`), `${call} shows the note`);
   }
   const bridge = readFileSync(path.join(ROOT, 'src', 'runnerBridge.ts'), 'utf8');
-  assert.match(bridge, /runnerSetConfig[\s\S]{0,120}post\(id, "config", cfg\)/);
+  assert.match(bridge, /runnerSetConfig[\s\S]{0,200}post\(id, "config", \{ \.\.\.cfg, source: "ui-picker" \}\)/);
 });
 
 // ---- N4-fix1 ----
@@ -380,4 +380,42 @@ test('fix1.3 _resume of an unstarted queued agent uses the folded log spec, not 
   runner._resume(b, stale);
   await tick();
   assert.equal(flag(spawnImpl.calls.at(-1).args, '--model'), 'claude-opus-5-5');
+});
+
+// idea-2850: every post-spawn config change records who asked, next to (not inside) the meta patch.
+test('setConfig records the source on the meta event; absent source defaults to "unknown"', async () => {
+  const { runner, spawnImpl } = claudeRunner();
+  const id = runner.create({ provider: 'claude', model: 'claude-sonnet-5-5', cwd: '.', prompt: 'hi', meta: { permissionMode: 'auto' } });
+  await tick();
+  spawnImpl.calls[0].child.finish();
+  await tick();
+  runner.setConfig(id, { thinkingOptionId: 'high', source: 'ui-picker' });
+  runner.setConfig(id, { thinkingOptionId: 'medium' });
+  runner.setConfig(id, { thinkingOptionId: 'low', source: '   ' });
+  const metas = runner.timeline(id).filter((e) => e.type === 'meta' && e.patch?.thinkingOptionId);
+  assert.deepEqual(metas.map((e) => [e.patch.thinkingOptionId, e.source]), [['high', 'ui-picker'], ['medium', 'unknown'], ['low', 'unknown']]);
+  assert.equal('source' in metas[0].patch, false, 'source never leaks into the patch (the config itself is unchanged)');
+});
+
+test('backend.setAgentConfig forwards source only when given', async () => {
+  const { RunnerBackend } = await import('../server/backend/runner-backend.mjs');
+  const calls = [];
+  const b = Object.create(RunnerBackend.prototype);
+  b.rc = { request: async (m, route, body) => { calls.push(body); return { appliesFrom: 'next-turn' }; } };
+  await b.setAgentConfig('rn-1', { thinkingOptionId: 'high', source: 'profile-enforce' });
+  await b.setAgentConfig('rn-1', { thinkingOptionId: 'high' });
+  assert.deepEqual(calls, [{ thinkingOptionId: 'high', source: 'profile-enforce' }, { thinkingOptionId: 'high' }]);
+});
+
+test('configChangeMetric: one metric line for a Buddy/lead effort change naming the source; none for workers or non-effort changes', async () => {
+  const { configChangeMetric } = await import('../runner/server.mjs');
+  const logs = [];
+  const mk = (role) => ({ status: () => ({ meta: { role, team: 't', lane: 'l' } }) });
+  configChangeMetric(mk('brainstorm'), (e) => logs.push(e), 'rn-1', { thinkingOptionId: 'high' }, 'ui-picker');
+  configChangeMetric(mk('worker'), (e) => logs.push(e), 'rn-2', { thinkingOptionId: 'high' }, 'ui-picker');
+  configChangeMetric(mk('lead'), (e) => logs.push(e), 'rn-3', { model: 'm' }, 'api');
+  configChangeMetric({ status: () => { throw new Error('boom'); } }, (e) => logs.push(e), 'rn-4', { thinkingOptionId: 'x' }, 'api');
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].type, 'metric');
+  assert.match(logs[0].text, /rn-1 \(brainstorm\) thinkingOptionId -> high source=ui-picker/);
 });
