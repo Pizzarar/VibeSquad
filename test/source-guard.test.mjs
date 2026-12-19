@@ -16,7 +16,7 @@ import { gitArgvViolation, isScratchRepo } from '../runner/git-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { codexHookDecision } from '../runner/codex-hook.mjs';
 import { agyHookDecision } from '../runner/agy-hook.mjs';
-import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal } from '../runner/source-guard.mjs';
+import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal, workerToolRefusal } from '../runner/source-guard.mjs';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'vs-source-')));
 const main = join(root, 'main repo');
@@ -241,6 +241,43 @@ test('B1 direct edits, patches, shell composition, destination checkout and merg
     assert.match(sourceToolRefusal(tool, main), /R17/);
     assert.equal(sourceToolRefusal(tool, linked), null);
   }
+});
+
+test('1219C-G grok r5 L1: Implement and Lead keep chmod/ln/link and computed or appended operands in their worktree and scratch', () => {
+  const scratch = join(root, 'scratch-unit');
+  mkdirSync(scratch, { recursive: true });
+  const implement = (command, cwd) => workerToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, { ...base, VS_ROLE: 'worker' });
+  const lead = (command, cwd) => sourceCommandRefusal(command, { cwd, env: { ...base, VS_ROLE: 'lead' } });
+  for (const cwd of [linked, scratch]) {
+    for (const command of ['chmod +x src/a.sh', 'chmod -R u+w src', 'ln src/a src/b', 'ln -sf ../a src/c', 'link src/a src/d', 'cp -l src/a src/e',
+      // The r5 forms a read-only Review refuses stay allowed for literal targets in the worker's own tree.
+      '$(echo chmod) +x src/a.sh', 'echo src/a | xargs rm -f', 'echo src/a | xargs chmod +x', 'find src -name "*.sh" -exec chmod +x {} \\;',
+      'find src -name "*.tmp" -delete', 'eval "$(echo chmod) +x src/a.sh"',
+      // r6: the read allowlist for xargs / find -exec and the stdbuf unwrap are Review-only too.
+      'echo src/a.sh | xargs -I{} sh -c "chmod +x {}"', 'echo of=src/a | xargs dd', 'find src -exec my-tool {} +', 'stdbuf -oL chmod +x src/a.sh']) {
+      assert.equal(implement(command, cwd), null, `implement ${cwd}: ${command}`);
+      assert.equal(lead(command, cwd), null, `lead ${cwd}: ${command}`);
+    }
+  }
+  // The Lead's R17 guard still refuses the literal forms in the main checkout.
+  for (const command of ['chmod +x src/a.sh', 'ln src/a src/b', 'link src/a src/d', 'stdbuf -oL chmod +x src/a.sh']) assert.match(lead(command, main) ?? '', /R17/, command);
+});
+
+test('idea-2897 r12: Implement and Lead keep cwd tracking and relative writes; the Review write allowlist is Review-only', () => {
+  const scratch = join(root, 'scratch-unit');
+  mkdirSync(scratch, { recursive: true });
+  const implement = (command, cwd) => workerToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, { ...base, VS_ROLE: 'worker' });
+  const lead = (command, cwd) => sourceCommandRefusal(command, { cwd, env: { ...base, VS_ROLE: 'lead' } });
+  for (const cwd of [linked, scratch]) {
+    for (const command of ['echo x > out.txt', 'cd src && echo x > a', 'cd /tmp && cd - && echo x > src/a', 'pushd src && pushd && echo x > a',
+      'pushd src && popd +1', 'CDPATH=/tmp cd src && echo x > a', 'HOME=/tmp npm test', 'TMPDIR=/tmp npm test', 'echo x > ~-/a', 'echo x > /tmp/vs-r12']) {
+      assert.equal(implement(command, cwd), null, `implement ${cwd}: ${command}`);
+      assert.equal(lead(command, cwd), null, `lead ${cwd}: ${command}`);
+    }
+  }
+  // The Lead's R17 guard still follows a literal cd into the main checkout.
+  assert.match(lead('cd src && echo x > a', main) ?? '', /R17/);
+  assert.match(lead(`cd "${main}" && echo x > server/x`, linked) ?? '', /R17/);
 });
 
 for (const name of ['write_file', 'edit_file']) test('H1 agy ' + name, () => {

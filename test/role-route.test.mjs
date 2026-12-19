@@ -284,7 +284,7 @@ test("role table: 10 roles, every preferred provider has a ladder and a mode; lo
       if (p === GROK_SUB_POOL) {
         assert.equal(k, "review");
         assert.equal(DEFAULT_TIER_LADDER[p][r.tier].model, "grok-4.7");
-        assert.equal(r.modes[p].modeId, "ask");
+        assert.equal(r.modes[p].modeId, "default");
         continue;
       }
       assert.ok(DEFAULT_TIER_LADDER[p], `${k}/${p} ladder`);

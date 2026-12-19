@@ -19,6 +19,7 @@ import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, disabledRoutePools, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
+import { isGitWriteLongOption } from "../runner/git-guard.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 import { normalizeStakes, stakesTier, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
 
@@ -591,30 +592,29 @@ const GIT_READ_ONLY = new Set([
   "status", "log", "show", "diff", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "blame",
   "describe", "shortlog",
 ]);
-// Long options that write a file or run a command; git accepts any unambiguous prefix (`--outp=x` is --output).
-const GIT_WRITE_LONG = ["output", "ext-diff", "textconv", "filters", "open-files-in-pager", "exec", "upload-pack", "receive-pack"];
 const BRANCH_READ_FLAG_RE = /^(?:-a|-r|-v|-vv|--all|--remotes|--show-current|--sort=.*|--format=.*|--color(?:=.*)?|--no-color|--verbose|--no-abbrev|--abbrev=.*)$/;
 const BRANCH_LIST_FLAG_RE = /^(?:--list|-l|--contains|--no-contains|--merged|--no-merged|--points-at)$/;
 
-/** One git option that writes a file or runs a command (--output and its prefixes, --ext-diff, -O<pager> ...). */
-function gitArgMayWrite(a) {
+/** One git option that writes a file or runs a command (--output and its prefixes, --ext-diff, -O<pager> ...) for `sub`. */
+function gitArgMayWrite(a, sub) {
   if (/^-[^-]*O/.test(a) || a === "-o") return true; // grep -O[<pager>] runs it (diff's -O<orderfile> is over-counted)
-  if (!a.startsWith("--")) return false;
-  const name = a.slice(2).split("=")[0];
-  return GIT_WRITE_LONG.some((d) => d.startsWith(name));
+  // Long options that write a file or run a command, prefixes included: one list with the read-only git gate. `sub` scopes
+  // the exact --text / --filter reads to the subcommands that have them (1219C-G sol H1: `cat-file --text` is --textconv).
+  return isGitWriteLongOption(a, sub);
 }
 
 function gitMayWrite(args) {
   const sub = args[0] ?? "";
-  const dd = args.indexOf("--");
-  const opts = args.slice(1, dd < 0 ? args.length : dd); // after `--`: pathspecs
+  // Every word, `--` included (1219C-G sol H2): git may read a `--` as an option's value and keep parsing options after it.
+  const opts = args.slice(1);
   if (sub === "branch") {
     // Listing only: no args, or read-only flags, with name operands only under a listing flag (--list / --contains ...).
+    // A formatting flag (--format, --sort, -v ...) is not a listing flag: `branch --format=x new` creates a branch.
     const listing = opts.some((a) => BRANCH_LIST_FLAG_RE.test(a));
-    return dd >= 0 || !opts.every((a) => BRANCH_READ_FLAG_RE.test(a) || BRANCH_LIST_FLAG_RE.test(a) || (listing && !a.startsWith("-")));
+    return opts.includes("--") || !opts.every((a) => BRANCH_READ_FLAG_RE.test(a) || BRANCH_LIST_FLAG_RE.test(a) || (listing && !a.startsWith("-")));
   }
   if (!GIT_READ_ONLY.has(sub)) return true; // a global flag, a write, an alias, anything unknown
-  return opts.some(gitArgMayWrite);
+  return opts.some((a) => gitArgMayWrite(a, sub));
 }
 
 /** vs: who, status, verdict, and `vs log` reading the Squad log (`--since-me [--limit N] [--peek]`). */

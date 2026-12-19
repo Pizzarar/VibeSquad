@@ -23,6 +23,8 @@ docs/PLAN_*
 docs/FEATURE_COMPLETE.md
 docs/UPSTREAM_ISSUES.md
 build-stamp.json
+# generated read-only worker git shims (runner/git-guard.mjs readOnlyGitShimDir)
+runner/.read-only-git/
 
 # raw live data dumps from reviewers (personal paths)
 artifacts/**/data/

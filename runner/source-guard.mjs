@@ -5,7 +5,8 @@ import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { PROVIDERS } from '../server/provider-registry.mjs';
-import { classifyGit, findViolation, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
+import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -175,6 +176,25 @@ export function workerRecords(env = process.env) {
     path.join(vs, 'review-waivers')].filter(Boolean) };
 }
 
+// True when `dest` is `p` or inside it.
+function under(p, dest) {
+  const rel = path.relative(p, dest);
+  return !rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
+}
+
+/**
+ * 1219C-G grok r4 H1: what a read-only worker's git runs through, so replacing any of it would turn the helper-off plan
+ * off with PATH unchanged. The code root the runner loaded from (runner/ with git-shim/, the generated .read-only-git/
+ * shims and git-guard-check.mjs, and server/ that the check imports: ~/.vibesquad/runtime live, a checkout in dev), the
+ * node that runs the check, and the `git` file in every PATH dir (the main shim's real-git pick). Literal and real paths.
+ */
+export function readOnlyProtectedPaths(env = process.env, { execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
+  const codeRoot = path.dirname(path.dirname(shimDir));
+  const pathGits = String(env?.PATH ?? '').split(path.delimiter).filter(d => d && path.isAbsolute(d)).map(d => path.join(d, 'git'));
+  return [codeRoot, READ_ONLY_SHIM_ROOT, execPath, ...pathGits].filter(p => typeof p === 'string' && p && path.isAbsolute(p))
+    .flatMap(p => [path.resolve(p), physical(path.resolve(p))]);
+}
+
 function recordChecker(env) {
   let protectedPaths;
   return (cwd, targets) => {
@@ -187,21 +207,25 @@ function recordChecker(env) {
       const name = msysToWin(target);
       const raw = path.isAbsolute(name) ? name : cwd + path.sep + name;
       for (const dest of [path.resolve(raw), physical(raw)]) {
-        if (protectedPaths.some(p => {
-          const rel = path.relative(p, dest);
-          return !rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
-        })) return 'vs rule-gate: workers cannot write routing, provenance or credential records.';
+        if (protectedPaths.some(p => under(p, dest))) return 'vs rule-gate: workers cannot write routing, provenance or credential records.';
       }
     }
     return null;
   };
 }
 
-export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env, check = checkSource } = {}) {
+export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env, check = checkSource, words } = {}) {
   const operands = args.filter(a => !a.startsWith('-'));
   switch (cmd) {
     case 'git': {
       if (check === checkSource) return gitRefusal(args, msysToWin(cwd), env, true);
+      // idea-2897 r11 H1 (read-only Review): a git word computed at run time is refused (readOnlyGitWrite judges literal
+      // words only; `$(echo commit)` / `$(true)` reached it as an empty, non-dynamic subcommand). `words` = the word objects.
+      if (check.dynamic && args.includes(DYNAMIC_TARGET)) return readOnlyGitRefusalText('git <dynamic word>');
+      if (check.gitWrite) {
+        const label = readOnlyGitWrite(check.dynamic && words?.length === args.length ? words : args, { cwd, env });
+        if (label) return readOnlyGitRefusalText(label);
+      }
       // R17 guards checkouts. Explicit file targets can point outside one.
       const { g } = classifyGit(args.map(text => ({ text })), cwd, {});
       const targets = [];
@@ -213,6 +237,13 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       return check(typeof g.dir === 'string' ? g.dir : cwd, targets);
     }
     case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
+      // 1219C-G grok r4 H1: a hard link shares the inode, so a later write through it edits its source. A policy with
+      // `sources` (reviewToolRefusal) judges every operand of a hard-link `ln` / `cp -l` as a write target too.
+      if (check.sources && ((cmd === 'ln' && !args.some(a => a === '--symbolic' || /^-[a-zA-Z]*s/.test(a)))
+        || (cmd === 'cp' && args.some(a => a === '--link' || /^-[a-zA-Z]*l/.test(a))))) {
+        const why = check.sources(cwd, operands);
+        if (why) return why;
+      }
       let target;
       let directories = false;
       for (const [i, arg] of args.entries()) {
@@ -224,6 +255,12 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
           const match = /^-[a-zA-Z]*?t(.*)$/.exec(arg);
           if (match) target = match[1] || args[i + 1];
         }
+      }
+      // idea-2897 r12 (read-only Review): mv removes its sources, so a protected source is named before its new name's
+      // allowlist refusal (the joined names below would be judged first otherwise).
+      if (check.dynamic && cmd === 'mv') {
+        const why = check(cwd, [...operands, target]);
+        if (why) return why;
       }
       // A directory destination implicitly appends each source basename.
       if (check !== checkSource) {
@@ -237,6 +274,25 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       if (cmd === 'mv' || (cmd === 'install' && directories)) return check(cwd, [...operands, target]);
       return check(cwd, [target ?? operands.at(-1)]);
     }
+    case 'find': {
+      // 1219C-G grok r5 H2 (read-only Review only): find's matches are computed at run time. -delete / -fprint* write them,
+      // and -exec / -execdir / -ok / -okdir run a command on each ({} = a computed operand).
+      if (!check.dynamic) return null;
+      if (args.some(a => a === '-delete' || a.startsWith('-fprint') || a.startsWith('-fls'))) return check(cwd, [DYNAMIC_TARGET]);
+      for (const [i, arg] of args.entries()) {
+        if (!['-exec', '-execdir', '-ok', '-okdir'].includes(arg)) continue;
+        const end = args.findIndex((a, j) => j > i && (a === ';' || a === '+'));
+        const word = args[i + 1] ?? '';
+        // 1219C-G grok r6 H1: only a read command may run on the matches (a `{}` in the command word is computed too).
+        const sub = args.slice(i + 2, end < 0 ? undefined : end).map(a => (a.includes('{}') ? DYNAMIC_TARGET : a));
+        const refused = wrappedReadRefusal(word, ['{}'], args.slice(i + 2, end < 0 ? undefined : end));
+        if (refused) return refused;
+        const name = path.basename(word).toLowerCase().replace(/\.exe$/, '');
+        const why = sourceArgvRefusal(name, [...sub, DYNAMIC_TARGET], { cwd, env, check });
+        if (why) return why;
+      }
+      return null;
+    }
     case 'set-content': case 'add-content': case 'out-file': case 'new-item':
       return check(cwd, [operands[0]]);
     case 'sed': case 'perl':
@@ -245,6 +301,7 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
     case 'dd': return check(cwd, args.filter(a => a.startsWith('of=')).map(a => a.slice(3)));
     case 'touch': case 'tee': case 'rm': case 'mkdir': case 'rmdir':
     case 'truncate': case 'unlink': case 'vim': case 'vi': case 'nano':
+    case 'link': case 'chmod': case 'chown': case 'chgrp': case 'shred':
     case 'remove-item': case 'move-item': case 'clear-content': case 'tee-object':
       break;
     default: return null;
@@ -252,8 +309,248 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
   return check(cwd, operands);
 }
 
+const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh'];
+
+/**
+ * 1219C-G grok r6 H1 (read-only Review only): xargs and find -exec feed a command operands computed at run time, and
+ * judging each write form under them never converged (sh -c / eval scripts, dd's of=, sort -o, find -delete). So the
+ * wrapped command must be on this read allowlist: no write, output-file or exec option in any of them. '' = bare xargs
+ * (runs echo). r7 H1: git is not on it (stdin words can be its subcommand or --output=; readOnlyGitWrite judges literal
+ * words only); a Review runs git directly. r7 L1: grep's -O / --open-files-in-pager runs a pager, so it is refused, and
+ * under xargs (stdin words could be options) grep needs a literal `--` first.
+ * `parallel` is not unwrapped: it is off REVIEW_COMMANDS, so a Review refuses it as unlisted (r11 L1).
+ */
+export const WRAPPED_READ_COMMANDS = Object.freeze(['', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'ls', 'stat', 'diff', 'cmp',
+  'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'basename', 'dirname', 'realpath', 'readlink', 'echo', 'true', 'false']);
+
+const GREPS = ['grep', 'egrep', 'fgrep'];
+
+// 1219C-G grok r10: getopt takes a unique prefix of a long option (`--outp=x` is --output=x), so a word whose name is a
+// prefix of a refused name counts (an ambiguous prefix only errors). `exact` = real options that are such a prefix.
+const longPrefixOf = (a, names, exact = []) => {
+  if (!a.startsWith('--') || a.length < 3) return false;
+  const n = a.slice(2).split('=')[0];
+  return !exact.includes(n) && names.some(name => name.startsWith(n));
+};
+// grep: -O / --open-files-in-pager runs a pager (git grep, ugrep); ugrep's --filter / --pager / --view run a program,
+// --save-config writes .ugrep, --config / `---` load one (GNU grep 3.12 has none of them: refused in case grep is ugrep).
+const GREP_REFUSED_LONG = ['open-files-in-pager', 'filter', 'pager', 'view', 'save-config', 'config'];
+// diff: --output=FILE writes (diffutils builds that have it), -l / --paginate runs pr. GNU diff's short options with a value.
+const DIFF_REFUSED_LONG = ['output', 'paginate'];
+// A short bundle holding -l before any of GNU diff's short options that take a value (-C -U -W -F -x -X -S -I -D: the rest is it).
+const DIFF_SHORT_L = /^-[^-CUWFxXSID]*l/;
+
+/**
+ * 1219C-G grok r10 H1: true when a WRAPPED_READ_COMMANDS command's options (the words before a literal `--`) hold one that
+ * writes a file or runs a program, or an option computed at run time. The others on the list have none (audit:
+ * docs/lanes/model-agnostic-ops/SPEC.md Grok row).
+ */
+function readOptionRefused(name, opts) {
+  if (opts.includes(DYNAMIC_TARGET)) return true;
+  if (GREPS.includes(name)) {
+    return opts.some(a => /^-[^-]*O/.test(a) || a.startsWith('---') || longPrefixOf(a, GREP_REFUSED_LONG, ['file']));
+  }
+  if (name === 'diff') {
+    return opts.some(a => longPrefixOf(a, DIFF_REFUSED_LONG) || DIFF_SHORT_L.test(a));
+  }
+  return false;
+}
+const OPTION_CHECKED = [...GREPS, 'diff'];
+
+// The refusal for a command xargs or find -exec would run, or null when it is a read. A path must be a system bin dir
+// (a same-named script elsewhere could do anything), and a word holding a replace string is computed at run time.
+// `args` are the literal words after the command word; `stdin` = xargs (it appends stdin words, or substitutes them).
+function wrappedReadRefusal(word, replace = [], args = [], stdin = false) {
+  const name = path.basename(word).toLowerCase().replace(/\.exe$/, '');
+  const ok = WRAPPED_READ_COMMANDS.includes(name) && !replace.some(r => !r || word.includes(r))
+    && (!word.includes('/') || /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/.test(word));
+  if (!ok) return `vs review read-only: xargs and find -exec may only run read commands (${WRAPPED_READ_COMMANDS.filter(Boolean).join(', ')}); refused \`${word.slice(0, 40)}\`. Run it on literal paths instead.`;
+  if (!OPTION_CHECKED.includes(name)) return null;
+  const end = args.indexOf('--');
+  const opts = end < 0 ? args : args.slice(0, end);
+  if (readOptionRefused(name, opts) || (stdin && opts.some(a => replace.some(r => r && a.includes(r)))) || (stdin && end < 0)) {
+    return `vs review read-only: ${name} under xargs or find -exec may not take an option that runs a program or writes a file (grep -O / --open-files-in-pager, diff -l / --paginate / --output) or one computed at run time; under xargs put a literal \`--\` before the stdin words (\`xargs ${name} -n pat --\`).`;
+  }
+  return null;
+}
+
+/** Stand-in for a shell word computed at run time, for policies that set `check.dynamic` (no NUL: physical() resolves it). */
+export const DYNAMIC_TARGET = '<vs-dynamic-word>';
+
+/**
+ * idea-2900 (1219C-G grok r9): the commands a read-only Review shell may run, judged after the write checks. Nine rounds
+ * of denylisting write forms never converged (time -o, flock/ionice/chrt, nohup.out ...), so anything else is refused.
+ * Each one either has no write or exec option, or has it refused below (grep -O, rg --pre, printf -v, find -delete/-exec,
+ * npm/npx/tsc flags). git runs through the read-only git path. The test runners run repo code: the documented
+ * interpreter residual (docs/lanes/model-agnostic-ops/SPEC.md).
+ */
+export const REVIEW_COMMANDS = Object.freeze([...WRAPPED_READ_COMMANDS.filter(Boolean), 'cd', 'pushd', 'popd', 'pwd', 'printf', 'test', '[', '[[',
+  'which', 'type', 'for', 'git', 'find', 'rg', 'node', 'npm', 'npx', 'tsc']);
+
+// NAME=value prefixes that load code into any command (LD_PRELOAD, BASH_ENV) or a runner's config (rg, npm, node).
+// r10: PATH picks which program a name runs (egrep/fgrep exec `grep` by PATH); NODE_* covers NODE_V8_COVERAGE /
+// NODE_REDIRECT_WARNINGS / NODE_COMPILE_CACHE (write a file or dir) and NODE_PATH (loads modules from elsewhere).
+// r12 H2: CDPATH / HOME / PWD / OLDPWD change where cd (bare cd, cd -, a relative cd) and ~ lead, so they are refused too.
+const REVIEW_ENV_REFUSED = /^(?:LD_\w*|DYLD_\w*|BASH_ENV|ENV|PATH|RIPGREP_CONFIG_PATH|NODE_\w*|npm_config_\w*|CDPATH|HOME|PWD|OLDPWD)$/i;
+// r10: where a command writes its temp, cache and log files (npm logs under $HOME/.npm, tests under TMPDIR): judged as a
+// write target, so `TMPDIR=~/.cache/vs-test-tmp/x npm test` runs and `TMPDIR=src npm test` does not.
+const REVIEW_ENV_CWD = /^(?:CDPATH|HOME|PWD|OLDPWD)$/i;
+const REVIEW_ENV_WRITE_DIR = /^(?:TMPDIR|TMP|TEMP|VS_TEST_TMPDIR|XDG_\w+)$/i;
+
+/** idea-2897 r12: the devices a read-only Review may redirect to, by this exact path. */
+export const REVIEW_WRITE_DEVICES = Object.freeze(['/dev/null', '/dev/stdout', '/dev/stderr']);
+
+// idea-2897 r12 H1/H2 (read-only Review): where a cd / pushd / popd leaves the shell, or DYNAMIC_TARGET when this scan
+// cannot know it: cd - / bare cd ($OLDPWD / $HOME), bare pushd (a stack swap), pushd / popd with any option or +N / -N, a
+// popd past what this command pushed, a dynamic or option-like dir, more than one dir, and a relative dir while CDPATH
+// is set. Write targets no longer depend on it (only allowlisted absolute paths are written); an unknown cwd refuses
+// every write target on top (even an allowlisted one) until a cd to a literal absolute dir.
+function reviewCwd(cmd, args, cwd, stack, env) {
+  if (cmd === 'popd') return args.length ? DYNAMIC_TARGET : stack.pop() ?? DYNAMIC_TARGET;
+  let i = 0;
+  if (cmd !== 'pushd') while (/^-[LPe@]+$/.test(args[i] ?? '')) i++;
+  if (args[i] === '--') i++;
+  const rest = args.slice(i);
+  if (cmd === 'pushd') stack.push(cwd);
+  const dir = rest[0];
+  if (rest.length !== 1 || !dir || dir === DYNAMIC_TARGET || /^[-+]/.test(dir)) return DYNAMIC_TARGET;
+  const name = msysToWin(dir);
+  if (env.CDPATH && !path.isAbsolute(name)) return DYNAMIC_TARGET;
+  if (path.isAbsolute(name)) return path.resolve(name);
+  return String(cwd).includes(DYNAMIC_TARGET) ? DYNAMIC_TARGET : path.resolve(cwd, name);
+}
+const SYSTEM_BIN = /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/;
+
+// 1219C-G grok r10 audit, tsc: an option allowlist. Off it: --init (writes tsconfig.json), -b/--build, -w/--watch,
+// --incremental/--tsBuildInfoFile (write .tsbuildinfo even with --noEmit), --generateTrace/--generateCpuProfile (write),
+// every emit option, and `@file` (a response file of more options). tsc lowercases option names.
+const TSC_FLAGS = new Set(['noemit', 'pretty', 'listfiles', 'listfilesonly', 'extendeddiagnostics', 'diagnostics', 'explainfiles',
+  'traceresolution', 'noerrortruncation', 'skiplibcheck', 'showconfig', 'version', 'v', 'help', 'h', 'all']);
+function tscRefused(args) {
+  if (!args.some(a => /^--?noemit$/i.test(a))) return true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === DYNAMIC_TARGET || a.startsWith('@')) return true;
+    if (!a.startsWith('-')) continue; // a file to check
+    const name = a.replace(/^--?/, '').toLowerCase();
+    if (name === 'p' || name === 'project') {
+      if (args[i + 1] === undefined || args[i + 1] === DYNAMIC_TARGET || args[i + 1].startsWith('@')) return true;
+      i++;
+      continue;
+    }
+    if (!TSC_FLAGS.has(name)) return true;
+    // A boolean flag may take an explicit value: `--noEmit false` turns emit back on.
+    if (['true', 'false'].includes(args[i + 1]?.toLowerCase())) {
+      if (name === 'noemit' && args[i + 1].toLowerCase() === 'false') return true;
+      i++;
+    }
+  }
+  return false;
+}
+
+// 1219C-G grok r10 audit, node --test: an option allowlist (node takes no abbreviations). Off it: --test-reporter-destination
+// (writes a file), a --test-reporter module path (loads code), --import data:/file: URLs, -r/--require/--loader, --watch,
+// --test-update-snapshots (writes), --cpu-prof/--heap-prof/--prof/--redirect-warnings/--report-* (write files),
+// --experimental-test-coverage and the -e/-p eval forms. A test file runs repo code: the interpreter residual.
+const NODE_TEST_FLAGS = new Set(['--test', '--test-only', '--test-force-exit', '--no-warnings', '--trace-warnings',
+  '--enable-source-maps', '--experimental-test-module-mocks']);
+const NODE_TEST_VALUE = new Set(['--test-name-pattern', '--test-skip-pattern', '--test-concurrency', '--test-timeout', '--test-shard',
+  '--test-reporter', '--import', '--experimental-test-isolation']);
+const NODE_REPORTERS = new Set(['spec', 'tap', 'dot', 'junit', 'lcov']);
+function nodeTestRefused(args) {
+  if (!args.includes('--test')) return true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === DYNAMIC_TARGET) return true;
+    if (!a.startsWith('-')) continue; // a test file or glob
+    if (NODE_TEST_FLAGS.has(a)) continue;
+    const eq = a.indexOf('=');
+    const name = eq < 0 ? a : a.slice(0, eq);
+    if (!NODE_TEST_VALUE.has(name)) return true;
+    const value = eq < 0 ? args[++i] : a.slice(eq + 1);
+    if (value === undefined || value === DYNAMIC_TARGET) return true;
+    if (name === '--test-reporter' && !NODE_REPORTERS.has(value)) return true;
+    if (name === '--import' && value.includes(':')) return true;
+  }
+  return false;
+}
+const NPM_QUIET = ['-s', '--silent', '-q', '--quiet'];
+
+// Marks a bare-assignment refusal: sourceCommandRefusal returns it after the rest of the command, so a later statement's
+// more specific refusal (a write into the git path) is the one reported.
+const BARE_ASSIGN = '\u0000bare:';
+
+// The refusal for a read-only Review command off the allowlist (or with a write/exec option), or null.
+function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check, at, env) {
+  const listed = `not on the read-only Review allowlist (${REVIEW_COMMANDS.join(', ')}; no exec wrappers but xargs). Ask your lead if you need it.`;
+  // r11: a wrapper option or value computed at run time (`xargs -n$x ...`) can carry more words or the command itself.
+  if (wrappers.some(w => w.dynamic)) return 'vs review read-only: refused a command wrapper option computed at run time. Spell it out.';
+  // `command -v` / `-V` only looks a name up; xargs runs the read allowlist (wrappedReadRefusal). Every other wrapper is refused.
+  const lookup = wrappers.length === 1 && wrappers[0].name === 'command' && wrappers[0].flags.some(f => /^-[a-zA-Z]*[vV]/.test(f));
+  if (lookup) return null;
+  const wrapper = wrappers.find((w, i) => !(w.name === 'xargs' && i === 0));
+  if (wrapper) return `vs review read-only: \`${wrapper.name}\` is ${listed}`;
+  const bad = assigns.find(n => REVIEW_ENV_REFUSED.test(n));
+  if (bad && REVIEW_ENV_CWD.test(bad)) return `vs review read-only: the ${bad}= prefix changes where cd and ~ lead, so it is refused in a read-only Review.`;
+  if (bad) return `vs review read-only: the ${bad}= prefix picks or loads the code a command runs, so it is refused in a read-only Review.`;
+  for (const n of assigns.filter(k => REVIEW_ENV_WRITE_DIR.test(k))) {
+    const why = check(at, [typeof segEnv[n] === 'string' ? segEnv[n] : DYNAMIC_TARGET]);
+    if (why) return `${why} (${n}= is where the command writes its temp, cache or log files)`;
+  }
+  // r11: a bare NAME=value (no command) stays set for the rest of the shell, so a later $NAME (or IFS splitting, PATH
+  // lookup) is no longer what this scan read from env: refused. Keywords alone (`then`, `{`) run nothing.
+  if (!ws.length) return assigns.length ? `${BARE_ASSIGN}vs review read-only: refused a bare \`${assigns[0]}=\` assignment (it changes later commands this check reads from env). Spell the value out in each command.` : null;
+  const word = ws[0].text;
+  if (!REVIEW_COMMANDS.includes(cmd) || (word.includes('/') && !SYSTEM_BIN.test(word))) return `vs review read-only: \`${word.slice(0, 40) || '""'}\` is ${listed}`;
+  const end = args.indexOf('--');
+  const opts = end < 0 ? args : args.slice(0, end);
+  const refused = `vs review read-only: \`${cmd}\` with these options is refused in a read-only Review (it can run a program or write a file, or an option is computed at run time). Ask your lead if you need it.`;
+  switch (cmd) {
+    case 'grep': case 'egrep': case 'fgrep': case 'diff':
+      return readOptionRefused(cmd, opts)
+        ? `vs review read-only: ${cmd} may not take an option that runs a program or writes a file (grep -O / --open-files-in-pager, ugrep --filter/--pager/--view/--config; diff -l / --paginate / --output) or one computed at run time; put a literal \`--\` before a computed pattern.`
+        : null;
+    case 'test': case '[': case '[[':
+      // bash evaluates an array subscript in `-v name` / `-R name`, and [[ ]] evaluates -eq/-lt/... operands as arithmetic:
+      // `[[ 'a[$(cmd)]' -eq 0 ]]` and `test -v 'a[$(cmd)]'` run cmd (r10 audit, bash 5.3).
+      // r11: a word computed at run time can be -v / -R too (`test $x 'a[$(cmd)]'`), so it is refused here.
+      return args.some(a => a === DYNAMIC_TARGET || a === '-v' || a === '-R' || (cmd === '[[' && /^-(?:eq|ne|lt|le|gt|ge)$/.test(a))) ? refused : null;
+    case 'rg':
+      return opts.some(a => a === DYNAMIC_TARGET || /^--(?:pre|hostname-bin|search-zip)/.test(a) || /^-[^-]*z/.test(a)) ? refused : null;
+    case 'for':
+      // r11: a loop variable named like an env var shadows the value this scan read from env (`for HOME in --pre=x; do rg
+      // $HOME; done`), and IFS / PATH change how later words split or which program runs: refused. Lowercase names run.
+      return typeof args[0] !== 'string' || args[0] === DYNAMIC_TARGET || Object.hasOwn(env, args[0]) || /^[A-Z_][A-Z0-9_]*$/.test(args[0])
+        ? `vs review read-only: \`for ${String(args[0]).slice(0, 40)}\` would shadow an env or shell variable this check reads; use a lowercase loop name.` : null;
+    case 'printf': return args[0] === DYNAMIC_TARGET || /^-v/.test(args[0] ?? '') ? refused : null;
+    case 'find': return args.includes(DYNAMIC_TARGET) ? refused : null;
+    case 'node': return nodeTestRefused(args) ? refused : null;
+    case 'npm': {
+      // r10: every word, `--` and after included (they reach the script: run-tests.mjs passes all but --queue to node --test).
+      const [sub, ...rest] = args;
+      const run = ['run', 'run-script'].includes(sub);
+      const script = run ? rest.shift() : sub;
+      if (!['test', 't', 'tst', 'typecheck'].includes(script) || (script === 'typecheck') !== run) return refused;
+      const dash = rest.indexOf('--');
+      const npmOpts = dash < 0 ? rest : rest.slice(0, dash);
+      const passed = dash < 0 ? [] : rest.slice(dash + 1);
+      if (npmOpts.some(a => a === DYNAMIC_TARGET || (a.startsWith('-') && !NPM_QUIET.includes(a)))) return refused;
+      // typecheck's tsc takes no extra word (`-- --init` writes tsconfig.json, `@file` loads options); tests take files and --queue.
+      if (script === 'typecheck') return rest.some(a => !NPM_QUIET.includes(a)) ? refused : null;
+      return [...npmOpts, ...passed].some(a => a === DYNAMIC_TARGET || a.startsWith('@') || (a.startsWith('-') && !NPM_QUIET.includes(a) && a !== '--queue'))
+        ? refused : null;
+    }
+    case 'npx': return args[0] !== 'tsc' || tscRefused(args.slice(1)) ? refused : null;
+    case 'tsc': return tscRefused(args) ? refused : null;
+    default: return null;
+  }
+}
+
 export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, check = checkSource } = {}) {
-  if (depth > 8 || typeof command !== 'string') return null;
+  // idea-2897 r11 H2: past the nesting cap (or with no text) nothing is judged, so a read-only Review refuses it.
+  if (depth > 8 || typeof command !== 'string') {
+    return check.dynamic ? 'vs review read-only: refused a command nested deeper than this check reads ($(...) / eval / sh -c, 8 levels). Run the inner command directly.' : null;
+  }
   cwd = msysToWin(cwd);
   // Use the git guard's full shell walk for commits. It preserves dynamic
   // directories, exports and nested environments that flattening argv loses.
@@ -261,38 +558,68 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     const v = findViolation(command, { cwd, env, powershell, commitsOnly: true });
     if (v) return gitGuardRefusalText(v);
   }
-  const { tokens } = tokenize(command, { env, powershell, redirects: true });
+  const { tokens, heredocExpands, heredocOdd, unterminated, heredocOpen, comment } = tokenize(command, { env, powershell, redirects: true, strict: !!check.dynamic && !powershell });
+  // idea-2900 r10 (read-only Review only): shell expansions this scan cannot judge run commands: an unquoted heredoc body's
+  // $(...) / ${...}, a heredoc delimiter it cut short, a ${...} with an operator (`${x:-$(cmd)}`), and arithmetic (`$((x))`,
+  // `((x))`, `$[x]`, `${a[x]}`), where x='a[$(cmd)]' runs cmd. Implement and Lead keep the older scan.
+  const unjudged = 'vs review read-only: refused a shell expansion this check cannot judge (an unquoted heredoc with $(...) or ${...}, ${var<op>...}, $((...)), ((...)), $[...]): bash can run a command inside it. Quote the heredoc delimiter, or spell the value out.';
+  if (check.dynamic && !powershell && (heredocExpands || heredocOdd)) return unjudged;
+  // r11 sweep: an open quote / backtick / $( / ${ or heredoc, and a # comment inside a $(...) / eval body (readBalanced does
+  // not know comments, so the body may have been cut short), mean this scan's words are not bash's.
+  if (check.dynamic && !powershell && (unterminated || heredocOpen || (depth > 0 && comment))) {
+    return 'vs review read-only: refused a command this check cannot parse (an unterminated quote, backtick, $(, ${ or heredoc, or a # comment inside $(...)). Close it, or run the inner command directly.';
+  }
   const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1, check });
   const stack = [];
   const subshells = [];
   let words = [];
   let redirect = false;
+  let bare = null; // r11: a bare NAME=value refusal, returned when nothing more specific is found
   for (const token of [...tokens, { type: 'op' }]) {
-    if (token.type === 'output') { redirect = true; continue; }
+    if (check.dynamic && !['word', 'output', 'op'].includes(token.type)) return 'vs review read-only: refused a shell form this check cannot parse.';
+    // idea-2900: a read-only Review skips `2>&1` / `>&-` (a descriptor, not a file); other policies judge it as before.
+    if (token.type === 'output') { redirect = check.dynamic && token.dup ? 'dup' : true; continue; }
+    if (check.dynamic && !powershell && (token.arith || token.paramOp)) return unjudged;
     if (token.type === 'word') {
       for (const sub of token.subs) {
         const why = nested(sub);
         if (why) return why;
       }
-      if (redirect) {
-        const why = check(cwd, [token.text]);
+      if (redirect === 'dup' && !token.dynamic && /^(?:\d+-?|-)$/.test(token.text)) redirect = false;
+      else if (redirect) {
+        const why = check(cwd, [check.dynamic && token.dynamic ? DYNAMIC_TARGET : token.text]);
         if (why) return why;
         redirect = false;
-      } else words.push(token);
+      } else if (!(check.dynamic && !token.quoted && !token.dynamic && token.text === '')) words.push(token);
+      // r11: bash drops an unquoted word that expands to nothing (`git $EMPTY commit` runs `git commit`); so does a Review.
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
-    const { ws, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
+    const unwrapped = unwrapCommand(words, cwd, { env, powershell });
+    const { ws, appended, replace, segDir, segEnv } = unwrapped;
     const at = typeof segDir === 'string' ? segDir : cwd;
-    const args = ws.map(w => w.text);
+    // A policy with `dynamic` (reviewToolRefusal) sees a word computed at run time (`"$(command -v git)"`, `"$shim"`) as
+    // DYNAMIC_TARGET, so it can refuse a write it cannot judge. r11 H1: git's words too (a dynamic git word is refused).
+    const args = ws.map(w => (check.dynamic && w.dynamic ? DYNAMIC_TARGET : w.text));
     words = [];
     redirect = false;
     const cmd = path.basename(args.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
-    if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
+    // 1219C-G grok r5 H1: a command word computed at run time (`$(echo chmod) 755 <shim>`, backticks, an unset `$x`) cannot
+    // be judged, so a read-only Review refuses it, and an eval / sh -c script built at run time too.
+    if (check.dynamic && (ws[0]?.dynamic || (cmd === 'eval' && args.includes(DYNAMIC_TARGET))
+      || (SHELLS.includes(cmd) && shellScript(ws)?.dynamic))) {
+      return 'vs review read-only: refused a command whose name or script is computed at run time ($(...), `...`, an unset $var). Spell the command out.';
+    }
+    if (check.dynamic && appended) {
+      const why = wrappedReadRefusal(ws[0]?.text ?? '', replace, args, true);
+      if (why) return why;
+    }
+    if (check.dynamic && ['cd', 'pushd', 'popd', 'set-location', 'chdir'].includes(cmd)) cwd = reviewCwd(cmd, args, cwd, stack, env);
+    else if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
       if (cmd === 'pushd') stack.push(cwd);
       cwd = path.resolve(cwd, msysToWin(args.at(-1) || env.HOME || cwd));
     } else if (cmd === 'popd') cwd = stack.pop() ?? cwd;
-    else if (cmd === 'eval' || ['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd)) {
+    else if (cmd === 'eval' || SHELLS.includes(cmd)) {
       const script = cmd === 'eval' ? args.slice(args[0] === '--' ? 1 : 0).join(' ') : shellScript(ws)?.text;
       const why = script && nested(script, at);
       if (why) return why;
@@ -300,29 +627,57 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const i = args.findIndex(a => ['-c', '-e', '--eval'].includes(a));
       const why = check(at, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
       if (why) return why;
-    } else if (cmd === 'git' && check === checkSource) {
+    } else if (cmd === 'git' && (check === checkSource || check.gitWrite)) {
       const gitEnv = { ...env };
       for (const key of ['GIT_WORK_TREE', 'GIT_DIR']) {
         if (typeof segEnv[key] === 'string') gitEnv[key] = segEnv[key];
         else delete gitEnv[key];
       }
-      const why = gitRefusal(args, at, gitEnv);
+      // 1219C-G grok r2: a read-only worker's `GIT_CONFIG_COUNT=1 git status` prefix is refused before it runs (the shim
+      // refuses it too): every GIT_* prefix reaches readOnlyGitWrite's env policy, a dynamic value as '<dynamic>'.
+      if (check.gitWrite) {
+        for (const [key, value] of Object.entries(segEnv)) {
+          if (key.toUpperCase().startsWith('GIT_') && !['GIT_WORK_TREE', 'GIT_DIR'].includes(key)) gitEnv[key] = typeof value === 'string' ? value : '<dynamic>';
+        }
+      }
+      const why = check === checkSource ? gitRefusal(args, at, gitEnv) : sourceArgvRefusal(cmd, args, { cwd: at, env: gitEnv, check, words: ws.slice(1) });
       if (why) return why;
     } else {
-      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env, check });
+      // 1219C-G grok r5 H2: xargs appends stdin words (`echo <shim> | xargs rm -f`). A read-only Review runs only the read
+      // allowlist under xargs (above); other policies judge the literal operands only, as before.
+      const argv = check.dynamic && appended ? [...args, DYNAMIC_TARGET] : args;
+      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check });
       if (why) return why;
+    }
+    // idea-2900: past the write checks (their messages are more specific), a read-only Review runs only REVIEW_COMMANDS.
+    if (check.dynamic) {
+      const why = reviewAllowRefusal(cmd, args, ws, unwrapped, check, at, env);
+      if (why?.startsWith(BARE_ASSIGN)) bare ??= why.slice(BARE_ASSIGN.length);
+      else if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
   }
-  return null;
+  return bare;
 }
 
 // Normalize native edit tools and ACP permission requests for both policies.
+// The shell command of an execute/Bash tool call in every shape the ACP tool-call log reads (runner/adapters/acp.mjs
+// tool_call: command, CommandLine, cmd, a bare string rawInput); an argv array is shell-quoted. null when none is readable.
+export function toolCommandText(tool) {
+  const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
+  if (typeof input === 'string') return input.trim() ? input : null;
+  const raw = input?.command ?? input?.CommandLine ?? input?.cmd;
+  if (Array.isArray(raw) && raw.length && raw.every((w) => typeof w === 'string')) {
+    return raw.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`)).join(' ');
+  }
+  return typeof raw === 'string' && raw.trim() ? raw : null;
+}
+
 export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
   const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
   if (name === 'Bash' || name === 'PowerShell' || name === 'execute') {
-    return sourceCommandRefusal(input.command, { cwd, env, powershell: name === 'PowerShell', check });
+    return sourceCommandRefusal(toolCommandText(tool), { cwd, env, powershell: name === 'PowerShell', check });
   }
   if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
   return check(cwd, [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
@@ -333,4 +688,81 @@ export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, 
 
 export function workerToolRefusal(tool, cwd = process.cwd(), env = process.env) {
   return sourceToolRefusal(tool, cwd, env, recordChecker(env));
+}
+
+const REVIEW_WRITE_TOOL = /^(edit|delete|move|write|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_replace|str_replace|create_file|delete_file)$/i;
+
+const READ_ONLY_GATE_ENV = /VS_GIT_(READ_ONLY|GUARD_NODE)/i;
+
+/** ACP tool kinds a readOnlyWorker may be granted (1219C-G review M1). Any other kind, or none, is denied. */
+export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute']);
+
+// idea-2839: the ACP permission answer for a readOnlyWorker run (Grok Review/Pre-check in default mode). Fails closed: only
+// the REVIEW_TOOL_KINDS are granted (a missing tool call or an unknown kind is denied). Shell reads and tests run; file edit
+// tools, shell writes into any git checkout (redirects, rm, mv, sed -i ...) and any git off the read-only allowlist are
+// denied, on top of the worker record guard. Writes outside a checkout (test temp under ~/.cache, /dev/null) stay allowed.
+// Only what reaches session/request_permission is judged: the read-only git shim (applyReadOnlyGitShim) covers git run without asking.
+// `protect` (tests): readOnlyProtectedPaths options ({ execPath, shimDir }); the adapter uses the loaded runner's own.
+export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env, protect = {}) {
+  const kind = tool && typeof tool === 'object' ? (tool.kind ?? tool.tool_name ?? tool.name) : undefined;
+  if (!REVIEW_TOOL_KINDS.includes(kind)) {
+    return `vs review read-only: refused a \`${typeof kind === 'string' && kind ? kind.slice(0, 40) : 'missing'}\` tool request. Review and Pre-check workers may only read, search and run commands.`;
+  }
+  if (kind === 'execute' && !toolCommandText(tool)) {
+    return 'vs review read-only: refused a shell request with no readable command.';
+  }
+  // 1219C-G grok r3 H1 (belt and braces: the generated read-only git shim sets both itself): a command that names the
+  // read-only flag or the check's node (`env -u VS_GIT_READ_ONLY`, `VS_GIT_READ_ONLY=0`, `VS_GIT_GUARD_NODE=x`) is refused.
+  if (kind === 'execute' && READ_ONLY_GATE_ENV.test(toolCommandText(tool))) {
+    return 'vs review read-only: refused a command that changes the read-only git gate env (VS_GIT_READ_ONLY, VS_GIT_GUARD_NODE).';
+  }
+  // Judge it as the kind it declares: a tool_name/name beside the kind cannot steer it off the execute check.
+  tool = { ...tool, tool_name: kind };
+  const records = workerToolRefusal(tool, cwd, env);
+  if (records) return records;
+  const title = typeof tool.title === 'string' ? tool.title : '';
+  if (REVIEW_WRITE_TOOL.test(title)) {
+    return 'vs review read-only: Review and Pre-check workers cannot edit files. Put the finding in your report instead.';
+  }
+  const inRecords = recordChecker(env);
+  // 1219C-G grok r4 H1: the read-only git path (shims, runner code, the check's node, PATH gits) is refused outside a
+  // checkout too, so `printf ... > "$(command -v git)"` cannot swap in an unguarded git.
+  let guarded;
+  const inGitPath = (at, targets) => {
+    guarded ??= readOnlyProtectedPaths(env, protect);
+    for (const target of targets) {
+      if (typeof target !== 'string' || !target) continue;
+      const name = msysToWin(target);
+      const raw = path.isAbsolute(name) ? name : msysToWin(at) + path.sep + name;
+      if ([path.resolve(raw), physical(raw)].some(dest => guarded.some(p => under(p, dest)))) {
+        return 'vs review read-only: Review and Pre-check workers cannot write, link or chmod the read-only git path (git shims, runner code, node, PATH git).';
+      }
+    }
+    return null;
+  };
+  // idea-2897 r12 (the class behind r12 H1/H2: cd -, pushd swaps, CDPATH, eval 'cd ..' or a persistent shell all left the
+  // tracked cwd wrong): a write target is allowed only as a literal absolute path that is one of REVIEW_WRITE_DEVICES, or
+  // that sits (as typed and as resolved through symlinks) under the test temp root ($HOME/.cache/vs-test-tmp) or the
+  // managed scratch root, outside any checkout. A relative target is refused whatever the cwd, so no cwd tracking matters.
+  const home = env.HOME || env.USERPROFILE || homedir();
+  let roots;
+  const allowed = (target) => {
+    const name = msysToWin(target);
+    if (REVIEW_WRITE_DEVICES.includes(name)) return true;
+    if (!path.isAbsolute(name)) return false;
+    roots ??= [testTempRoot(home), resolveManagedScratchRoot(env, home)].flatMap(r => [r, physical(r)]);
+    const dest = path.resolve(name);
+    const real = physical(dest);
+    return [dest, real].every(d => roots.some(r => under(r, d))) && repoKind(real).kind === 'none';
+  };
+  const check = (at, targets) => (targets.some(t => typeof t === 'string' && (t.includes(DYNAMIC_TARGET) || String(at).includes(DYNAMIC_TARGET)))
+    ? 'vs review read-only: refused a write whose target is computed at run time ($(...), `...`, an unset $var), or made after a cd this check cannot follow (cd -, a bare cd, pushd or popd, +N/-N, CDPATH). Use a literal absolute path.'
+    : null) ?? inRecords(at, targets) ?? inGitPath(at, targets) ?? (() => {
+    const bad = targets.find(t => typeof t === 'string' && t && !allowed(t));
+    return bad === undefined ? null : `vs review read-only: Review and Pre-check workers cannot write inside a checkout, and write only to a literal absolute path: ${REVIEW_WRITE_DEVICES.join(', ')}, or under ~/.cache/vs-test-tmp/ or the managed scratch root (refused \`${bad.slice(0, 80)}\`). Put the finding in your report instead.`;
+  })();
+  check.gitWrite = true;
+  check.sources = check;
+  check.dynamic = true;
+  return sourceToolRefusal(tool, cwd, env, check);
 }

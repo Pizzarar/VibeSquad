@@ -811,9 +811,12 @@ test("rn-8226a3cc77fe: git has no global flags and a few read-only subcommands; 
     "git cat-file --filters HEAD:a",
     "git log --output=x",
     "git log --outp=x",
+    "git log -p --textc", // idea-2897 L1: abbreviations of the shared list
+    "git cat-file --filt HEAD:a",
     "git branch new",
     "git branch -D x",
     "git branch -- x",
+    "git log --oneline -5 -- --output=x", // 1219C-G sol H2: `--` may be an option's value, so every word counts
     "grep --unknown x f",
     "grep -X x f",
     "grep --pre=x f",
@@ -831,8 +834,10 @@ test("rn-8226a3cc77fe: git has no global flags and a few read-only subcommands; 
   }
   for (const cmd of [
     "git status --short",
-    "git log --oneline -5 -- --output=x", // after `--`: a pathspec
+    "git log --oneline -5 -- src/a.ts", // after `--`: a pathspec (an option-shaped one is refused, 1219C-G sol H2)
     "git diff --no-ext-diff --no-textconv --stat HEAD~1",
+    "git diff --text HEAD~1", // exact --text (-a), not an abbreviation of --textconv
+    "git rev-list --filter=blob:none HEAD", // exact --filter, not --filters
     "git show HEAD:a.ts",
     "git branch",
     "git branch -a --contains abc",
@@ -1738,4 +1743,33 @@ test("idea-1782 reflog: own-commit entries (inScope:false + cwds) only set a run
   // In-range merges are unchanged: an in-scope merge in a run's lifetime still makes it a writer.
   const inRangeMerge = commit("m", T0 + 8 * MIN, { merge: true });
   assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits: [...base, inRangeMerge], activity })), ["rn-claude1", "rn-gemini1"]);
+});
+
+// rn-8e0f5a3b7e11 (1219C-G sol): the exact --text / --filter reads are scoped to the subcommands that have them, and the
+// whole argv is scanned (git may read `--` as an option's value and keep parsing options).
+test("1219C-G sol H1/H2/H4: cat-file --text is --textconv, options after `--` still count, branch formatting is no list mode", () => {
+  for (const cmd of [
+    "git cat-file --text HEAD:a.js", // git resolves cat-file --text to --textconv
+    "git cat-file --filter=blob:none HEAD:a.js", // an older cat-file reads --filter as --filters
+    "git log --grep -- --output=x",
+    "git diff --no-index -- --ext-diff a b",
+    "git log -- --textconv",
+    "git show --show-signature HEAD",
+    "git log --show-sig -1",
+    "git branch --format=x newbranch",
+    "git branch --sort=refname newbranch",
+    "git branch -v newbranch",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of [
+    "git diff --text HEAD",
+    "git log -p --text -1",
+    "git rev-list --filter=blob:none --objects HEAD",
+    "git branch '--format=%(refname)' --list 'feat*'",
+    "git branch --contains HEAD",
+    "git branch -vv",
+  ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
 });

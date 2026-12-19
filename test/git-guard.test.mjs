@@ -256,7 +256,9 @@ test('R2 #2: GIT_DIR / GIT_WORK_TREE reach bash -c, eval, $(...) and xargs, and 
 });
 
 test('R2 #3: wrappers match by basename, quoted or not', () => {
-  for (const cmd of ['/usr/bin/env git reset --hard', '/usr/bin/timeout 10 git reset --hard', '"env" git reset --hard', "'nice' -n 5 git stash", '/usr/bin/xargs git restore', '/usr/bin/sudo -u x git clean -fd']) {
+  for (const cmd of ['/usr/bin/env git reset --hard', '/usr/bin/timeout 10 git reset --hard', '"env" git reset --hard', "'nice' -n 5 git stash", '/usr/bin/xargs git restore', '/usr/bin/sudo -u x git clean -fd',
+    // 1219C-G grok r6 L1: stdbuf wraps a command too (its -i/-o/-e take a mode).
+    'stdbuf -oL git reset --hard', '/usr/bin/stdbuf -o L -e0 git stash', 'stdbuf --output=L --input 0 git clean -fd']) {
     bad(cmd);
     ok(cmd, WT);
   }

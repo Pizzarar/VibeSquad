@@ -1,5 +1,6 @@
-// Conference guest over ACP (idea-2831, Grok Build `grok agent stdio`). Same ask-mode setup as the Grok Review row
-// (runner/adapters/acp.mjs readOnlyWorker): session/set_mode ask, EVERY session/request_permission answered cancelled,
+// Conference guest over ACP (idea-2831, Grok Build `grok agent stdio`). Its own strict ask-mode setup, the same as the
+// runner's readOnlyModes path (runner/adapters/acp.mjs strictMode; Grok Review/Pre-check run default mode instead since
+// idea-2839, so Windows is the only place they still take it): session/set_mode ask, EVERY session/request_permission answered cancelled,
 // mcpServers [], a fresh empty throwaway cwd, hard timeout + killTree. No MCP, no client fs/terminal capabilities.
 // Read scope is NOT confined (canary: docs/lanes/model-agnostic-ops/GROK_GUEST_PROBE_1218.md, outside-cwd read_file works
 // without a permission request; write / shell are only model restraint). The owner accepted that for read-only roles 12-18.
