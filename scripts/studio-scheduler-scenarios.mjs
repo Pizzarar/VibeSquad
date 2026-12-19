@@ -9,12 +9,14 @@ import {
   recordWorkSpend, setStudioCaps, studioSlots, unblockWork,
 } from "../server/studio-allocator.mjs";
 import {
-  checkpointWork, createWork, getWork, holdHere, listWork, parkProject, readSchedulerState,
+  checkpointWork, createWork, isWorkWakeBlocked, getWork, holdHere, listWork, parkProject, readSchedulerState,
   resumeProject, setProjectPosture, unhold,
 } from "../server/studio-scheduler.mjs";
 import { assertAuthorizedPromise, authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
 import { withFileLock } from "../server/file-lock.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
+import { laneControllerOf, patchTeamsRegistryAsync } from "../server/teams-file.mjs";
+import { assertKeepDirSafe, realRegistryPaths, registryFingerprints } from "./studio-scenario-guard.mjs";
 import { createLeadHandoffCoordinator } from "../server/lead-handoff.mjs";
 import { seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { addInboxCardsAsync, readInboxCards } from "../server/inbox.mjs";
@@ -24,13 +26,20 @@ import { createRestartRequestLoop, requestPath } from "../server/restart-request
 
 const minute = 60_000;
 const lane = "art";
+const pilotProject = "vibesquad";
+const modLane = "model-agnostic-ops";
+const siblingLane = "sibling-classic";
 const tip = "abcd1234";
 const owner = { kind: "owner", id: "owner-1" };
 const iso = ms => new Date(ms).toISOString();
 
 async function fixture(homeDir, scenario, duration, liveMs) {
-  const projects = scenario === "3h" ? ["a", "b", "c", "d", "e"] : ["a", "b"];
-  const teams = projects.map(id => ({ id, posture: "maintain", lanes: [{ id, hub: true }, { id: lane }] }));
+  const pilot = scenario === "pilot";
+  const fixtureLane = pilot ? modLane : lane;
+  const laneId = fixtureLane;
+  const projects = scenario === "3h" ? ["a", "b", "c", "d", "e"] : pilot ? [pilotProject] : ["a", "b"];
+  const teams = projects.map(id => ({ id, posture: "maintain",
+    lanes: [{ id, hub: true }, { id: laneId }, ...(pilot ? [{ id: siblingLane }] : [])] }));
   const durationMs = liveMs ?? duration * minute;
   const unit = durationMs / duration;
   const monotonicStart = performance.now();
@@ -70,21 +79,21 @@ async function fixture(homeDir, scenario, duration, liveMs) {
   };
   const slots = () => studioSlots(opts).slots;
   const work = id => getWork(id, opts);
-  const gate = (project, extra) => checkStudioSpawnGate({ ...opts, team: project, lane, role: "worker", ...extra });
+  const gate = (project, extra) => checkStudioSpawnGate({ ...opts, team: project, lane: laneId, role: "worker", ...extra });
   const checkpoint = (id, input) => checkpointWork(id, input, opts);
-  const add = async (project, name, { kind = "deliver", deadlineAt, maxTokens = 100, ...position } = {}) => {
+  const add = async (project, name, { kind = "deliver", deadlineAt, maxTokens = 100, lane: laneId = fixtureLane, ...position } = {}) => {
     const spendingLimit = { maxUsd: 4, maxTokens };
     const promise = kind === "deliver"
-      ? { kind, direction: "verify build", accountableLead: lane, acceptanceScene: "preview", completionCondition: "verified" }
+      ? { kind, direction: "verify build", accountableLead: laneId, acceptanceScene: "preview", completionCondition: "verified" }
       : { kind, curiosity: "compare layouts", experiment: "compare two previews" };
     const args = [opts.rootDir, opts.baseDir];
-    upsertProposal(project, lane, { id: name, title: name, promise: { ...promise, deadlineAt, spendingLimit } }, owner, ...args);
-    authorizeProposalBuild(project, lane, { proposalId: name, revision: 1 }, owner, ...args);
-    const auth = assertAuthorizedPromise(project, lane, name, ...args);
+    upsertProposal(project, laneId, { id: name, title: name, promise: { ...promise, deadlineAt, spendingLimit } }, owner, ...args);
+    authorizeProposalBuild(project, laneId, { proposalId: name, revision: 1 }, owner, ...args);
+    const auth = assertAuthorizedPromise(project, laneId, name, ...args);
     assert.equal(auth.authorized, true);
     assert.equal(auth.kind, kind);
     const input = {
-      project, lane, kind, promiseRef: `proposal:${name}`, idempotencyKey: `start-${name}`,
+      project, lane: laneId, kind, promiseRef: `proposal:${name}`, idempotencyKey: `start-${name}`,
       verificationSha: tip, nextAction: "verify preview", writerProvenance: [{ agentId: "writer-1", sha: tip }], ...position,
     };
     const created = await createWork(input, opts);
@@ -138,9 +147,9 @@ async function fixture(homeDir, scenario, duration, liveMs) {
 
   function attach(id) {
     const { project } = work(id);
-    assert.equal(gate(project, { workId: id }).allowed, true);
+    assert.equal(gate(project, { workId: id, lane: work(id).lane }).allowed, true);
     assert.ok(!workers.has(id));
-    workers.set(id, { id, status: "running", labels: { team: project, lane, role: "worker", "vs.work-id": id } });
+    workers.set(id, { id, status: "running", labels: { team: project, lane: work(id).lane, role: "worker", "vs.work-id": id } });
   }
 
   async function spend(id, delta) {
@@ -186,7 +195,7 @@ async function fixture(homeDir, scenario, duration, liveMs) {
   await setStudioCaps({ deliverSlots: scenario === "3h" ? 3 : 1, exploreSlots: 2,
     maxDeliverPerProject: 1, spendCapUsd: scenario === "lifecycle" ? 1 : 12, projectSpendCapUsd: 4,
     deadlinePreemptWindowMs: Math.round(120 * unit) }, opts);
-  return { opts, start, unit, teams, summary, promises: starting, add, work, slots, gate, checkpoint, advance, attach, spend, finish, inspect, releases, slotsAtCancellation };
+  return { opts, minutes: duration, liveWorkers: () => [...workers.values()], start, unit, teams, summary, promises: starting, add, work, slots, gate, checkpoint, advance, attach, spend, finish, inspect, releases, slotsAtCancellation };
 }
 
 async function oneHour(f) {
@@ -520,18 +529,128 @@ async function lifecycle(f) {
   return result;
 }
 
+// Owner-approved One Chat W1 dry run (docs/PLAN_ONE_CHAT_W1.md): flip @mod to one-chat through the teams PATCH code path,
+// run WF1 work, force a Reject flip back to classic at 50% of the duration. Isolated fixture registry only.
+async function pilotRun(f) {
+  const { opts, work, slots, checkpoint, advance, attach, spend, finish, add, summary } = f;
+  const { homeDir } = opts;
+  assert.equal(process.env.VIBESQUAD_TEAMS_FILE, join(homeDir, "teams.json"), "pilot must use the fixture registry");
+
+  const patch = controller => patchTeamsRegistryAsync({
+    op: "setLaneController", teamId: pilotProject, laneId: modLane, controller }, homeDir);
+  const registry = async () => JSON.parse(await readFile(join(homeDir, "teams.json"), "utf8"));
+  const siblingBefore = (await registry()).teams[0].lanes.find(l => l.id === siblingLane);
+  assert.equal(laneControllerOf(pilotProject, siblingLane, await registry()), "classic");
+
+  const mod = await add(pilotProject, "wf1-mod");
+  const sib = await add(pilotProject, "explore-sibling", { kind: "explore", lane: siblingLane });
+  attach(mod);
+  attach(sib);
+
+  const sent = [];
+  const leads = [modLane, siblingLane].map(id => ({ id, status: "idle", labels: { team: pilotProject, lane: id, role: "lead" } }));
+  const kick = createIdleLaneKick({
+    rootDir: homeDir, baseHome: homeDir, idleMs: 0, listAgents: () => [...leads, ...f.liveWorkers()],
+    openWork: () => [], armedOwners: () => new Set(), openNeedsYou: () => false,
+    send: (id, text) => sent.push({ id, text }), log() {}, now: opts.now,
+  });
+  const modGate = role => isWorkWakeBlocked({ project: pilotProject, lane: modLane, role }, opts);
+  const sibGate = role => isWorkWakeBlocked({ project: pilotProject, lane: siblingLane, role }, opts);
+  const flipTo = async controller => {
+    const result = await patch(controller);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(laneControllerOf(pilotProject, modLane, result.body), controller);
+    assert.equal(laneControllerOf(pilotProject, siblingLane, result.body), "classic");
+    assert.deepEqual(result.body.teams[0].lanes.find(l => l.id === siblingLane), siblingBefore);
+  };
+
+  // Lost-work check: every work record, the scheduler state and every live WF1 worker must survive each flip unchanged.
+  const snapshot = () => ({
+    workers: structuredClone([...f.liveWorkers()]),
+    work: structuredClone(readSchedulerState(opts).work),
+    state: JSON.stringify(readSchedulerState(opts)),
+  });
+  summary.lostWork = 0;
+  const checkNoLoss = (before, flip) => {
+    const after = snapshot();
+    const liveIds = new Set(after.workers.map(w => w.id));
+    const lost = before.workers.filter(w => !liveIds.has(w.id)).length +
+      Object.keys(before.work).filter(id => !after.work[id]).length;
+    summary.lostWork += lost;
+    assert.equal(lost, 0, `${flip} lost ${lost} work items or workers`);
+    assert.deepEqual(after.workers, before.workers, `WF1 workers changed across the ${flip} flip`);
+    assert.deepEqual(after.work, before.work, `work records changed across the ${flip} flip`);
+    assert.equal(after.state, before.state, `scheduler state disturbed by the ${flip} flip`);
+  };
+
+  const half = Math.round(f.minutes / 2);
+  let fixtureRollbackMs, saved;
+  await advance(f.minutes, {
+    5: async () => {
+      const beforeFlip = snapshot();
+      await flipTo("one-chat");
+      checkNoLoss(beforeFlip, "one-chat");
+      assert.equal(modGate("lead"), true);
+      assert.equal(modGate("worker"), false);
+      assert.equal(sibGate("lead"), false);
+      await kick.tick();
+    },
+    [Math.round(half / 2)]: async () => {
+      await spend(mod, { minutes: 10, usd: 1 });
+      await checkpoint(mod, { nextAction: "wf1 progress A" });
+    },
+    [half]: async () => {
+      await spend(mod, { minutes: 5, usd: 1 });
+      saved = await checkpoint(mod, { nextAction: "wf1 verify build" });
+      const beforeRollback = snapshot();
+      // fixtureRollbackMs is fixture-only: one registry patch plus two manual ticks with a synchronous fake sender.
+      // It proves nothing about production restore latency (real sender, 60s tick scheduling, wall clock): W2-3 drill.
+      const t0 = performance.now();
+      await flipTo("classic");
+      await kick.tick();
+      await kick.tick();
+      fixtureRollbackMs = Math.round(performance.now() - t0);
+      assert.equal(modGate("lead"), false);
+      assert.equal(sent.length, 1, `lead re-primed ${sent.length} times`);
+      assert.equal(sent[0].id, modLane);
+      for (const ref of [mod, saved.checkpoints.at(-1).id, "wf1 verify build"]) assert.ok(sent[0].text.includes(ref), `re-prime omitted ${ref}`);
+      checkNoLoss(beforeRollback, "classic rollback");
+      summary.reprimes = sent.length;
+      summary.fixtureRollbackMs = fixtureRollbackMs;
+      summary.productionRollbackTiming = "not claimed: measured by the W2-3 drill (real sender, real ticks, wall clock)";
+    },
+    [half + 5]: async () => {
+      await kick.tick();
+      assert.equal(sent.length, 1, "re-prime repeated after rollback");
+      await checkpoint(mod, { nextAction: "wf1 post-rollback" });
+    },
+  });
+  assert.equal(laneControllerOf(pilotProject, modLane, await registry()), "classic");
+  assert.deepEqual(slots().map(w => w.workId).sort(), [mod, sib].sort());
+  summary.siblingPolicy = "not exercised (project-wide hold/park needs sibling-lane policy)";
+  return finish({ [mod]: "active", [sib]: "active" });
+}
+
 const scenarios = {
   "1h": { duration: 60, run: oneHour },
   "3h": { duration: 180, run: threeHours },
   lifecycle: { duration: 60, run: lifecycle },
+  pilot: { duration: 60, run: pilotRun },
 };
 export const scenarioNames = Object.keys(scenarios);
 
 // Run scenarios sequentially. Registry consumers without a home override use this process-wide path.
-export async function runStudioScenario(name, { liveMs, keepDir } = {}) {
+// realEnv/realBefore: a caller that replaced the env (soak CLI -> hermetic.mjs) passes the original env and the
+// fingerprints it took before any setup, so the guard covers the registries the operator actually configured.
+export async function runStudioScenario(name, { liveMs, keepDir, realEnv, realBefore: callerBefore = {} } = {}) {
   const { duration, run } = scenarios[name];
+  // Armed before any fixture setup (including --keep-dir creation): every configured real registry path.
+  const envs = realEnv ? [realEnv, process.env] : [process.env];
+  const realRegistries = [...new Set(envs.flatMap(env => realRegistryPaths(env)))];
+  const realBefore = { ...(await registryFingerprints(realRegistries)), ...callerBefore };
   let homeDir;
   if (keepDir) {
+    assertKeepDirSafe(keepDir, envs); // raw value: resolve() would drop ".." segments before the check
     homeDir = resolve(keepDir);
     await mkdir(homeDir, { recursive: true });
     if ((await readdir(homeDir)).length !== 0) {
@@ -545,6 +664,11 @@ export async function runStudioScenario(name, { liveMs, keepDir } = {}) {
   try {
     const f = await fixture(homeDir, name, duration, liveMs);
     const result = await run(f);
+    const realAfter = await registryFingerprints(realRegistries);
+    const touched = realRegistries.filter(p => realAfter[p] !== realBefore[p]);
+    result.realRegistryWrites = touched.length;
+    result.realRegistriesChecked = realRegistries.length;
+    if (touched.length) throw new Error(`real registry written during the ${name} scenario: ${touched.join(", ")}`);
     return keepDir ? { ...result, homeDir } : result;
   } finally {
     if (previousTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
