@@ -200,6 +200,42 @@ test("cold load with no cached registry mounts Studio without EFI requests", { .
   await ctx.close();
 });
 
+test("a failed first registry read keeps the loading gate (no EFI requests) and retries into Studio", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440, { cached: false });
+  const page = await ctx.newPage();
+  const efi = [];
+  let failed = 0;
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith("/api/storybook/coast") && !STUDIO_ACTION.test(url.pathname)) efi.push(request.method() + " " + url.pathname);
+  });
+  await page.route((url) => url.pathname === "/api/teams", (route) => {
+    if (route.request().method() === "GET" && failed < 2) { failed++; return route.fulfill({ status: 503, body: "down" }); }
+    return route.fallback();
+  });
+  await page.goto(origin + "/?demo=1&sb=coast");
+  await page.getByText("Loading Storybook…", { exact: true }).waitFor();
+  await page.getByTestId("studio-workspace").getByRole("heading", { name: "Outline" }).waitFor({ timeout: 20_000 });
+  assert.ok(failed >= 1, "the registry read failed at least once");
+  assert.deepEqual(efi, []);
+  await ctx.close();
+});
+
+test("the index poll resumes after a transient error without a manual Retry", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440);
+  const page = await ctx.newPage();
+  let failing = true;
+  await page.route((url) => /^\/api\/storybook\/coast\/index\/?$/.test(url.pathname), (route) =>
+    failing ? route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "studio unavailable" }) }) : route.fallback());
+  await page.goto(origin + "/?demo=1&sb=coast");
+  const alert = page.getByRole("alert").filter({ hasText: "studio unavailable" });
+  await alert.waitFor();
+  failing = false;
+  await page.getByTestId("studio-workspace").getByRole("heading", { name: "Outline" }).waitFor({ timeout: 20_000 });
+  await alert.waitFor({ state: "detached" });
+  await ctx.close();
+});
+
 test("settings toggle persists studioEnabled to teams.json and reopens as Studio", { ...T, skip: unavailable }, async () => {
   const ctx = await context(1440);
   const page = await ctx.newPage();
@@ -210,17 +246,22 @@ test("settings toggle persists studioEnabled to teams.json and reopens as Studio
   const toggle = settings.getByRole("checkbox", { name: "Enable Storybook Studio for Suggested Story" });
   await toggle.locator("..").getByText("Recommended because this Squad has a studio/ folder.", { exact: false }).waitFor();
   assert.equal(await toggle.isChecked(), false);
+  const saved = settings.getByText("Saved to browser and teams.json", { exact: true });
+  const studioOnDisk = () => JSON.parse(fs.readFileSync(teamsFile, "utf8")).teams.find((team) => team.id === "suggested").studioEnabled;
+  // Save swaps the notice to "Saving…" first, so each wait sees this save's notice, not the previous one.
+  const saveAndWait = async () => {
+    await settings.getByRole("button", { name: "Save", exact: true }).click();
+    await saved.waitFor();
+  };
   await toggle.check();
-  await settings.getByRole("button", { name: "Save", exact: true }).click();
-  await settings.getByText("Saved to browser and teams.json", { exact: true }).waitFor();
-  assert.equal(JSON.parse(fs.readFileSync(teamsFile, "utf8")).teams.find((team) => team.id === "suggested").studioEnabled, true);
+  await saveAndWait();
+  assert.equal(studioOnDisk(), true);
   await toggle.uncheck();
-  await settings.getByRole("button", { name: "Save", exact: true }).click();
-  await page.waitForTimeout(500);
-  assert.equal(JSON.parse(fs.readFileSync(teamsFile, "utf8")).teams.find((team) => team.id === "suggested").studioEnabled, false);
+  await saveAndWait();
+  assert.equal(studioOnDisk(), false);
   await toggle.check();
-  await settings.getByRole("button", { name: "Save", exact: true }).click();
-  await page.waitForTimeout(500);
+  await saveAndWait();
+  assert.equal(studioOnDisk(), true);
   await page.goto(origin + "/?demo=1&sb=suggested");
   await page.getByTestId("studio-workspace").getByRole("heading", { name: "Outline" }).waitFor();
   await ctx.close();

@@ -25,6 +25,9 @@ const label = (key: string) => key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/
 const SEVERITY_RANK: Record<string, number> = { error: 0, warn: 1, info: 2 };
 const bySeverity = (a: Finding, b: Finding) => (SEVERITY_RANK[a.severity] ?? 3) - (SEVERITY_RANK[b.severity] ?? 3);
 const titleOf = (node: Node) => String(node.data.title || node.data.name || node.id.split("#").at(-1));
+// First retry after an index error, doubling to the cap while errors continue.
+const STUDIO_POLL_RETRY_MS = 2_000;
+const STUDIO_POLL_RETRY_MAX_MS = 15_000;
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed.";
 const isChildOf = (id: string, parent: string) => id.startsWith(parent + "#");
 const rank = (node: Node) => node.kind === "quest" ? 0 : node.kind === "dialogue" ? 1 : 2;
@@ -92,19 +95,29 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
 
   useEffect(() => {
     const controller = new AbortController();
+    // Abortable backoff so a transient error keeps polling instead of waiting for a manual Retry.
+    const pause = (ms: number) => new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms);
+      controller.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
     const poll = async () => {
       let seq = "";
-      try {
-        while (!controller.signal.aborted) {
+      let failures = 0;
+      while (!controller.signal.aborted) {
+        try {
           const update: Update = await studioCall<Update>(
             projectId, seq ? `index?since=${encodeURIComponent(seq)}` : "index", { signal: controller.signal },
           );
           if (controller.signal.aborted) return;
+          if (failures) { failures = 0; setIndexError(""); }
           seq = update.seq;
           if ("index" in update) setIndex(update);
+        } catch (error) {
+          if (controller.signal.aborted) return;
+          setIndexError(messageOf(error));
+          failures++;
+          await pause(Math.min(STUDIO_POLL_RETRY_MS * 2 ** (failures - 1), STUDIO_POLL_RETRY_MAX_MS));
         }
-      } catch (error) {
-        if (!controller.signal.aborted) setIndexError(messageOf(error));
       }
     };
     void poll();

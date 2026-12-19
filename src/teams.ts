@@ -177,7 +177,8 @@ let teamsSettled = (() => {
   try { const p = JSON.parse(localStorage.getItem("vibesquad.teams") ?? "null");
     return Boolean(p && !Array.isArray(p) && typeof p.revision === "string" && p.revision !== "unknown" && Array.isArray(p.teams)); } catch { return false; }
 })();
-export const teamsSettledNow = (): boolean => teamsSettled || isRemote() || typeof window === "undefined";
+// Remote (APK) pages settle on the connect-time refresh like local ones; no build skips the gate.
+export const teamsSettledNow = (): boolean => teamsSettled || typeof window === "undefined";
 let teamsVersion = 0;
 const teamListeners = new Set<() => void>();
 const notifyTeams = () => {
@@ -250,6 +251,8 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
           const data = await r.json().catch(() => null);
           if (typeof data?.revision === "string") teamsRevision = data.revision;
           registryFile = { ...registryFile, teams };
+          // The server accepted this registry, so TEAMS is authoritative now.
+          if (!teamsSettled) { teamsSettled = true; notifyTeams(); }
           return { disk: true };
         }
         if (r.status !== 409) break;
@@ -291,11 +294,15 @@ export async function saveTeamDirection(teamId: string, direction: TeamDirection
 export async function refreshTeams(): Promise<boolean> {
   const seq = saveSeq;
   const settle = () => { if (!teamsSettled) { teamsSettled = true; notifyTeams(); } };
+  // Only a successful registry read settles; a failed first read keeps the loading gate and retries.
+  const unsettled = () => { if (!teamsSettled) scheduleSettleRetry(); return false; };
   try {
     const r = await fetch("/api/teams", { cache: "no-store" });
-    if (!r.ok) { settle(); return false; }
+    if (!r.ok) return unsettled();
     const data = await r.json();
-    if (!Array.isArray(data?.teams) || seq !== saveSeq) { settle(); return false; }
+    if (!Array.isArray(data?.teams)) return unsettled();
+    // A local save started meanwhile: its own PUT settles on success; retry the read if it doesn't.
+    if (seq !== saveSeq) return unsettled();
     const foldersChanged = JSON.stringify(foldersOf(registryFile as { folders?: unknown })) !== JSON.stringify(foldersOf(data));
     registryFile = data;
     if (typeof data.revision === "string") teamsRevision = data.revision;
@@ -312,9 +319,19 @@ export async function refreshTeams(): Promise<boolean> {
     notifyTeams();
     return true;
   } catch {
-    settle();
-    return false;
+    return unsettled();
   }
+}
+
+// Retry the first registry read until it lands; mode-specific views stay on "Loading" meanwhile.
+const SETTLE_RETRY_MS = 3_000;
+let settleRetry: ReturnType<typeof setTimeout> | null = null;
+function scheduleSettleRetry(): void {
+  if (settleRetry || typeof window === "undefined") return;
+  settleRetry = setTimeout(() => {
+    settleRetry = null;
+    if (!teamsSettled) void refreshTeams();
+  }, SETTLE_RETRY_MS);
 }
 
 /** Drop the localStorage cache and go back to the last registry file the server sent. */
