@@ -11,6 +11,7 @@ mkdirSync(base, { recursive: true });
 const tmp = mkdtempSync(join(base, "sdks-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
+import { symlinkSync, realpathSync } from "node:fs";
 const ok = (stdout = "", stderr = "", code = 0) => ({ code, stdout, stderr });
 const ACCEL_OK = "accel:\n0\nWHPX(10.0.26300) is installed and usable.\naccel\n";
 const ACCEL_NO = "accel:\n1\nWHPX is not installed or not enabled.\naccel\n";
@@ -61,7 +62,7 @@ test("context: host validation and sdk root", () => {
 
 function localCtx({ files = new Set(), runs = {}, calls = [], platform = "linux", arch = "x64" } = {}) {
   return createSetupContext({
-    host: "local", env: {}, home: "/h", platform, arch,
+    host: "local", env: {}, home: join(tmp, "lh"), platform, arch,
     exists: async (p) => files.has(p),
     runner: async (file, args) => { calls.push([file, ...args]); const r = runs[file]?.(args); if (!r) throw new SetupError("NOPE", `unexpected run ${file}`); return r; },
   });
@@ -113,7 +114,7 @@ function makeTarball(dir, top) {
 }
 
 test("verified download unpacks; sha mismatch refuses and leaves nothing; staging is cleaned", async () => {
-  const dir = join(tmp, "dl");
+  const dir = join(tmp, ".vibesquad", "dl");
   mkdirSync(dir, { recursive: true });
   const tgz = makeTarball(dir, "pkg-1");
   const goodSha = (await import("node:crypto")).createHash("sha256").update((await import("node:fs")).readFileSync(tgz)).digest("hex");
@@ -129,7 +130,7 @@ test("verified download unpacks; sha mismatch refuses and leaves nothing; stagin
 });
 
 test("download failure surfaces and cleans staging", async () => {
-  const root = join(tmp, "dlfail");
+  const root = join(tmp, ".vibesquad", "dlfail");
   const ctx = createSetupContext({ host: "local", env: {}, home: tmp, download: async () => { throw new SetupError("DOWNLOAD_FAILED", "404"); } });
   await assert.rejects(_fetchPinnedLocal(ctx, { url: "https://github.com/x", sha256: "a".repeat(64), dir: "d" }, root, "tgz"), (e) => e.code === "DOWNLOAD_FAILED");
   assert.deepEqual(readdirSync(root), []);
@@ -138,7 +139,7 @@ test("download failure surfaces and cleans staging", async () => {
 test("installScrcpy local: idempotent when pinned version already runs (no download)", async () => {
   const t = toolPaths(localCtx({}));
   let downloads = 0;
-  const ctx = createSetupContext({ host: "local", env: {}, home: "/h", platform: "linux", arch: "x64", exists: async (p) => p === t.scrcpy, runner: async () => ok("scrcpy 5.1 x"), download: async () => { downloads++; } });
+  const ctx = createSetupContext({ host: "local", env: {}, home: join(tmp, "lh"), platform: "linux", arch: "x64", exists: async (p) => p === t.scrcpy, runner: async () => ok("scrcpy 5.1 x"), download: async () => { downloads++; } });
   const r = await installScrcpy(ctx);
   assert.deepEqual(r, { changed: false, path: t.scrcpy, version: "5.1" });
   assert.equal(downloads, 0);
@@ -188,19 +189,19 @@ test("installLocalSdk: missing packages -> licenses then sdkmanager with --sdk_r
 
 // --- ssh (mediapp) with a fake powershell channel ---
 const decodeScript = (b64) => Buffer.from(b64, "base64").toString("utf16le");
-function sshCtx({ scrcpyInstalled = false, hashFail = false, calls = [] } = {}) {
+function sshCtx({ scrcpyInstalled = false, hashFail = false, calls = [], scrcpyExit = 0 } = {}) {
   let installed = scrcpyInstalled;
   const tools = (p) => p.endsWith("scrcpy.exe") ? installed : true;
   const ps = async (script) => {
     calls.push(script);
-    if (script.includes("$env:USERPROFILE")) return ok("C:\\Users\\Fugma\n\nC:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\n");
+    if (script.startsWith("Write-Output $env:USERPROFILE")) return ok("C:\\Users\\Fugma\n\nC:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\n");
     if (script.startsWith("Test-Path")) return ok(tools(/'(.*)'/.exec(script)[1]) ? "True\n" : "False\n");
     if (script.includes("Invoke-WebRequest")) {
       if (hashFail) return ok("", "SHA256_MISMATCH got deadbeef", 1);
       installed = true; return ok("INSTALL_OK\n");
     }
     const payload = JSON.parse(Buffer.from(/FromBase64String\('([^']+)'\)/.exec(script)[1], "base64").toString("utf8"));
-    if (payload.exe.endsWith("scrcpy.exe")) return ok("scrcpy 5.1 <x>\n");
+    if (payload.exe.endsWith("scrcpy.exe")) return ok("scrcpy 5.1 <x>\n", "", scrcpyExit);
     if (payload.exe.endsWith("adb.exe")) return ok("Android Debug Bridge version 1.0.41\n");
     if (payload.args[0] === "-version") return ok("Android emulator version 37.3.10.0\n");
     if (payload.args[0] === "-list-avds") return ok("Pixel_10a\nPixel_10_Pro_XL\n");
@@ -256,4 +257,59 @@ test("only pinned https hosts are fetched by the default downloader", async () =
   const ctx = createSetupContext({ host: "local", env: {}, home: tmp });
   await assert.rejects(ctx.download("http://evil.example/x", join(tmp, "x")), (e) => e.code === "BAD_URL");
   await assert.rejects(ctx.download("https://evil.example/x", join(tmp, "x")), (e) => e.code === "BAD_URL");
+});
+
+test("M4 local: a symlink under ~/.vibesquad that leaves the root is refused before anything is written", async () => {
+  const home = join(tmp, "m4home"); const outside = join(tmp, "m4outside");
+  mkdirSync(join(home, ".vibesquad"), { recursive: true }); mkdirSync(outside, { recursive: true });
+  symlinkSync(outside, join(home, ".vibesquad", "tools"));          // tools -> outside
+  let downloads = 0;
+  const ctx = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async () => false, runner: async () => ok(), download: async () => { downloads++; } });
+  await assert.rejects(installScrcpy(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.equal(downloads, 0);
+  assert.deepEqual(readdirSync(outside), [], "nothing written through the link");
+  // a dangling link is refused too (mkdir would create its target)
+  rmSync(join(home, ".vibesquad", "tools")); symlinkSync(join(tmp, "m4-not-there"), join(home, ".vibesquad", "tools"));
+  await assert.rejects(installScrcpy(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.equal(existsSync(join(tmp, "m4-not-there")), false);
+  // the final target being a link out of the root is refused as well
+  rmSync(join(home, ".vibesquad", "tools"));
+  mkdirSync(join(home, ".vibesquad", "tools", "scrcpy"), { recursive: true });
+  symlinkSync(outside, join(home, ".vibesquad", "tools", "scrcpy", PINS.scrcpy.linux.dir));
+  await assert.rejects(installScrcpy(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test("M4 local: an SDK root override that resolves outside ~/.vibesquad is refused by installLocalSdk (direct and via symlink)", async () => {
+  const home = join(tmp, "m4home2"); const outside = join(tmp, "m4sdk-out");
+  mkdirSync(join(home, ".vibesquad"), { recursive: true }); mkdirSync(outside, { recursive: true });
+  const mk = (sdkRoot) => createSetupContext({ host: "local", env: {}, home, sdkRoot, platform: "linux", arch: "x64", exists: async () => false, runner: async () => { throw new Error("must not run"); }, download: async () => { throw new Error("must not download"); } });
+  await assert.rejects(installLocalSdk(mk(outside)), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  symlinkSync(outside, join(home, ".vibesquad", "android-sdk"));
+  await assert.rejects(installLocalSdk(mk(join(home, ".vibesquad", "android-sdk"))), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test("M4 ssh: the install script refuses a root outside %USERPROFILE%\\.vibesquad and any reparse point on the path", async () => {
+  const calls = [];
+  await installScrcpy(sshCtx({ calls }));
+  const script = calls.find((c) => c.includes("Invoke-WebRequest"));
+  assert.ok(script.includes("$vs=Join-Path $env:USERPROFILE '.vibesquad'"));
+  assert.ok(script.includes("StartsWith($vs+'\\'"), "root must stay under $vs");
+  assert.ok(script.includes("ReparsePoint"));
+  const iLink = script.indexOf("Assert-NoLink $root"), iNew = script.indexOf("New-Item"), iFinal = script.indexOf("Assert-NoLink $final"), iRm = script.indexOf("Remove-Item -Recurse -Force $final");
+  assert.ok(iLink > 0 && iLink < iNew, "root checked before anything is created");
+  assert.ok(iFinal > 0 && iFinal < iRm, "final target checked before it is removed");
+});
+
+test("L1: scrcpy version output with a nonzero exit is not 'already installed' and not a successful install", async () => {
+  const home = join(tmp, "l1"); let downloads = 0;
+  const t2 = toolPaths(createSetupContext({ host: "local", env: {}, home }));
+  const ctx2 = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async (p) => p === t2.scrcpy, runner: async () => ok("scrcpy 5.1 x", "", 3), download: async () => { downloads++; throw new SetupError("DOWNLOAD_FAILED", "stop"); } });
+  await assert.rejects(installScrcpy(ctx2), (e) => e.code === "DOWNLOAD_FAILED"); // pinned text + exit 3 did not count as installed
+  assert.equal(downloads, 1);
+  // ssh: after a successful install script the version check exits 1 -> SCRCPY_VERIFY_FAILED
+  const calls = [];
+  await assert.rejects(installScrcpy(sshCtx({ scrcpyExit: 1, calls })), (e) => e.code === "SCRCPY_VERIFY_FAILED"); // installed, but the check exits 1
+  assert.ok(calls.some((c) => c.includes("Invoke-WebRequest")), "pinned text with exit 1 did not count as already installed");
 });

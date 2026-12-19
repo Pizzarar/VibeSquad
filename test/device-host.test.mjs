@@ -456,7 +456,7 @@ test("M2: start-server and the bind probe run under the boot deadline -> BOOT_TI
   writeFileSync(join(f.root, "serverhang"), "1");
   const t0 = Date.now();
   await assert.rejects(hostFor(f.root).bootEmulator("avd_a", { timeoutMs: 600, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
-  assert.ok(Date.now() - t0 < 3500, `took ${Date.now() - t0}ms`);
+  assert.ok(Date.now() - t0 < 6000, `took ${Date.now() - t0}ms`);
   // ssh: the Get-NetTCPConnection probe hangs
   resetDeviceHostRegistry();
   const bin = join(tmp, "fakessh9");
@@ -464,7 +464,8 @@ test("M2: start-server and the bind probe run under the boot deadline -> BOOT_TI
   const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: bin, env: { PATH: process.env.PATH } });
   const t1 = Date.now();
   await assert.rejects(h.bootEmulator("avd_a", { timeoutMs: 900, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
-  assert.ok(Date.now() - t1 < 5000, `took ${Date.now() - t1}ms`);
+  // BOOT_TIMEOUT, then the failed-startup cleanup (kill-server + port re-check, 2 tries x 4s) runs past the deadline by its own bounded steps
+  assert.ok(Date.now() - t1 < 15000, `took ${Date.now() - t1}ms`);
 });
 
 test("L: big-endian host refuses listener verification instead of mis-decoding", async () => {
@@ -758,7 +759,7 @@ if(sc.includes("Get-NetTCPConnection")){ const port=(sc.match(/LocalPort (\\d+)/
   if(port==="5137"){ if(fs.existsSync(srv)) process.stdout.write(${JSON.stringify(wild)}?"0.0.0.0\\n":"127.0.0.1\\n"); }
   else if(fs.existsSync(fw) && fs.readFileSync(fw,"utf8").split("\\n").includes(port)) process.stdout.write(fs.existsSync(d+"/fwdwild")?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); }
 const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString());
-if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(!${JSON.stringify(neverStart)}) fs.writeFileSync(srv,"1"); process.exit(0); }
+if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")) require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').writeFileSync("+JSON.stringify(srv)+",'1'),"+fs.readFileSync(d+"/srvdelay","utf8")+")"],{detached:true,stdio:"ignore"}).unref(); else fs.writeFileSync(srv,"1"); } process.exit(0); }
 fs.appendFileSync(log, JSON.stringify({adb:j.args})+"\\n");
 const a=j.args[0]==="-P"?j.args.slice(2):j.args;
 if(a[0]==="kill-server"){ if(fs.existsSync(d+"/killfail")) process.exit(1); fs.rmSync(srv,{force:true}); fs.rmSync(fw,{force:true}); process.exit(0); }
@@ -838,5 +839,42 @@ test("P1b: a non-loopback forward on a detached server: remove fails -> kill-ser
     await assert.rejects(h.forward(d.id, "localabstract:x"), { code: "ADB_NONLOOPBACK" });
     assert.equal(h.poisoned, true, "kill-server failed: HOST_POISONED");
     await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+  } finally { console.error = orig; }
+});
+
+test("P1b/M1: shutdown during an in-flight start waits for it; a listener appearing late is stopped and the port confirmed empty", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det6");
+  writeFileSync(join(f.dir, "srvdelay"), "1200"); // CIM returns at once; the server appears 1.2 s later
+  const h = detachedHost(f);
+  const start = h.listDevices().then(() => "started", (e) => e.code);
+  await new Promise((r) => setTimeout(r, 400)); // start is pending: CIM done, no listener yet
+  assert.equal(f.listening(), false);
+  const down = await h.shutdown();
+  assert.deepEqual(down, { stopped: true });
+  assert.ok(["started", "ADB_FAILED"].includes(await start), "the start settled (its follow-up devices call may lose the race with the stop, which is fine; a start failure code would not be)");
+  assert.equal(f.listening(), false, "shutdown reported success only with the port empty");
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(f.listening(), false, "nothing appears after shutdown reported success");
+  const c = f.calls().map((x) => (x.cim ? "cim" : x.adb?.join(" ")));
+  assert.ok(c.indexOf("cim") < c.indexOf("-P 5137 kill-server"), "kill-server ran after the start settled");
+});
+
+test("P1b/M1: a failed startup (wildcard listener) stops the server and confirms the port empty before clearing state; unconfirmable -> poisoned", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det7", { wild: true });
+  const h = detachedHost(f);
+  const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
+  try {
+    await assert.rejects(h.listDevices(), { code: "ADB_NONLOOPBACK" });
+    assert.ok(f.calls().some((x) => x.adb?.join(" ") === "-P 5137 kill-server"), "cleanup kill-server ran");
+    assert.equal(f.listening(), false, "the refused server is stopped, not left running");
+    assert.equal(h.poisoned, false);
+    resetDeviceHostRegistry();
+    const g = detachedSsh("det8", { wild: true }); g.flag("killfail");
+    const h2 = detachedHost(g);
+    await assert.rejects(h2.listDevices(), { code: "ADB_NONLOOPBACK" });
+    assert.equal(h2.poisoned, true, "kill-server failed: cannot confirm, so poisoned");
+    assert.ok(errs.some((e) => /POISONED/.test(e)));
   } finally { console.error = orig; }
 });

@@ -246,39 +246,69 @@ class BaseHost {
   /** Start OUR adb server (own port, never -a) once, and verify its listener is loopback-only. A foreign wildcard server on our port is refused, not reused. */
   #ensureServer(adb, timeoutMs) {
     if (!this.#serverP) {
-      this.#serverP = (async () => {
-        if (this.#t.startServer) {
-          // The transport starts the server detached from the session (ssh); it appears asynchronously, so wait for a listener
-          // (bounded by timeoutMs), then run the same fail-closed loopback verify. A wildcard listener is refused at once.
-          await this.#t.startServer(adb, this.#serverPort, { timeoutMs });
-          const until = Date.now() + timeoutMs;
-          for (;;) {
-            if ((await this.#t.listeners(this.#serverPort, { timeoutMs })).length > 0) break;
-            if (Date.now() >= until) break; // the assert below throws VERIFY_FAILED
-            await sleep(250);
+      const p = (async () => {
+        if (this.#stopP) await this.#stopP.catch(() => {}); // a start never overlaps a shutdown
+        try {
+          if (this.#t.startServer) {
+            // The transport starts the server detached from the session (ssh); it appears asynchronously, so wait for a listener
+            // (bounded by timeoutMs), then run the same fail-closed loopback verify. A wildcard listener is refused at once.
+            await this.#t.startServer(adb, this.#serverPort, { timeoutMs });
+            const until = Date.now() + timeoutMs;
+            for (;;) {
+              if ((await this.#t.listeners(this.#serverPort, { timeoutMs })).length > 0) break;
+              if (Date.now() >= until) break; // the assert below throws VERIFY_FAILED
+              await sleep(250);
+            }
+          } else {
+            const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "start-server"], { timeoutMs });
+            if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb start-server failed: ${this.#redact(r.stderr).trim().slice(0, 200) || r.code}`);
           }
-        } else {
-          const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "start-server"], { timeoutMs });
-          if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb start-server failed: ${this.#redact(r.stderr).trim().slice(0, 200) || r.code}`);
+          await this.#assertLoopbackListener(this.#serverPort, "adb server", timeoutMs);
+        } catch (e) {
+          // A failed or aborted startup may still have launched (or may yet launch) a server that outlives us: stop it and
+          // prove the port empty BEFORE the cached promise is cleared, else poison. Port 5137 is VS-reserved, so a wildcard
+          // server found there is stopped too.
+          await this.#stopAndConfirm(adb, "failed adb server startup");
+          throw e;
         }
-        await this.#assertLoopbackListener(this.#serverPort, "adb server", timeoutMs);
       })();
-      this.#serverP.catch(() => { this.#serverP = null; });
+      this.#serverP = p;
+      p.catch(() => { if (this.#serverP === p) this.#serverP = null; });
     }
     return this.#serverP;
   }
-  /** Stop OUR adb server (a detached ssh server outlives every session, so VS shutdown must call this). Confirms the port is empty; poisons the host if not. */
-  async shutdown() {
+  /** kill-server on OUR port, settle, confirm the port is empty (retry once); otherwise poison. Returns whether it was confirmed. */
+  async #stopAndConfirm(adb, why) {
     const port = this.#serverPort;
-    let safe = false;
-    try {
-      const k = await this.#adb(["kill-server"], { timeoutMs: 15_000 });
-      safe = k.code === 0 && (await this.#t.listeners(port, { timeoutMs: 10_000 })).length === 0;
-    } catch { /* safe stays false */ }
-    if (safe) { this.#serverP = null; this.#forwards.clear(); return { stopped: true }; }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const k = await this.#t.run(adb, ["-P", String(port), "kill-server"], { timeoutMs: 10_000 });
+        await sleep(FORWARD_SETTLE_MS); // a launch whose answer we never saw may still land
+        if (k.code === 0 && (await this.#t.listeners(port, { timeoutMs: 4_000 })).length === 0) return true;
+      } catch { /* retry, then poison */ }
+    }
     this.#poisoned = true;
-    console.error(`[device-host] shutdown could not confirm our adb server on port ${port} is stopped; run adb -P ${port} kill-server on ${this.targetKey}`);
-    throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `could not confirm the adb server on port ${port} stopped`);
+    console.error(`[device-host] POISONED ${this.targetKey}: after ${why} cannot confirm port ${port} is empty; run adb -P ${port} kill-server on the device host`);
+    return false;
+  }
+  #stopP = null;
+  /**
+   * Stop OUR adb server (a detached ssh server outlives every session, so VS shutdown must call this). Serialized with
+   * startup: it waits for any in-flight start to settle first (so a late-appearing listener is seen), then confirms the
+   * port is empty; poisons the host and throws if not provable.
+   */
+  shutdown() {
+    const prevStop = this.#stopP, prevStart = this.#serverP;
+    this.#serverP = null; // later calls start fresh, after this stop
+    const run = (async () => {
+      if (prevStop) await prevStop.catch(() => {});
+      if (prevStart) await prevStart.catch(() => {});
+      const adb = (await this.#t.sdkPaths({ timeoutMs: 20_000 })).adb;
+      if (await this.#stopAndConfirm(adb, "shutdown")) { this.#serverP = null; this.#forwards.clear(); return { stopped: true }; }
+      throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped`);
+    })();
+    this.#stopP = run;
+    return run;
   }
   /** Fail closed: every listener on `port` must be loopback; no visible listener is also a refusal (cannot confirm). */
   async #assertLoopbackListener(port, what, timeoutMs) {

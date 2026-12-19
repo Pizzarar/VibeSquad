@@ -27,7 +27,7 @@ const clean = (s) => String(s).split(/\r?\n/).filter((l) => !/post-quantum|store
 const adbRaw = (adb, args, o) => sshRaw(buildRemoteCommand(adb, ["-P", String(PORT), ...args], { adbServerPort: PORT }), o);
 const psRaw = (script) => { const ctx = createSetupContext({ host: hostSpec, env: process.env }); return ctx.ps(script, { timeoutMs: 60_000 }); };
 const listeners = async (port) => { const r = await sshRaw(buildListenerCommand(port)).done; return { code: r.code, addrs: clean(r.out).split("\n").filter(Boolean) }; };
-const adbProcs = async () => clean((await psRaw(`Get-CimInstance Win32_Process -Filter "Name='adb.exe'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`)).stdout);
+const adbProcs = async () => { const r = await psRaw(`Get-CimInstance Win32_Process -Filter "Name='adb.exe'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`); if (r.code !== 0) throw new Error(`adb process query failed (code ${r.code})`); return clean(r.stdout); }; // empty stdout from a FAILED query is not "no process"
 
 log(`host=${hostSpec} adbPort=${PORT}`);
 const setupCtx = createSetupContext({ host: hostSpec, env: process.env });
@@ -39,6 +39,8 @@ const sdkRoot = process.env.VS_DEVICE_SDK_ROOT || pr.sdkRoot;
 const adb = `${sdkRoot}\\platform-tools\\adb.exe`;
 const host = createDeviceHost({ host: hostSpec, sdkRoot });
 
+let emu = null;
+try {
 // 1. adb devices through DeviceHost (this starts OUR adb server on PORT and verifies loopback).
 const before = await host.listDevices();
 log("host.listDevices():", JSON.stringify(before));
@@ -50,7 +52,6 @@ log(`remote listeners on :${PORT}:`, JSON.stringify(srv));
 check(`adb start-server on ${PORT} binds loopback only`, srv.addrs.length > 0 && srv.addrs.every((a) => /^127\./.test(a) || a === "::1"), srv.addrs.join(","));
 log("remote adb.exe processes:\n" + (await adbProcs()));
 
-let emu = null;
 if (!process.argv.includes("--no-boot") && pr.accel.usable) {
   const avd = process.env.VS_SMOKE_AVD || "Pixel_10a";
   const tb = Date.now();
@@ -73,7 +74,7 @@ if (emu) {
     log(`DeviceHost.forward -> localPort ${f.localPort}; remote listeners:`, JSON.stringify(l));
     check("forward listener is loopback only", l.addrs.length > 0 && l.addrs.every((a) => /^127\./.test(a) || a === "::1"), l.addrs.join(","));
     await host.removeForward(emu.id, f.localPort);
-    check("forward removed", (await listeners(f.localPort)).addrs.length === 0);
+    { const after = await listeners(f.localPort); check("forward removed (query succeeded)", after.code === 0 && after.addrs.length === 0); }
   } catch (e) { check("host.forward", false, `${e.code}: ${e.message}`); }
 
   // Known gap: does sshd tear down the remote adb client when the ssh connection is killed?
@@ -101,21 +102,30 @@ if (emu) {
     log(`listener on :${port} 4s after killing the ssh client mid-forward:`, JSON.stringify(afterFwd));
     log("(a forward the adb SERVER holds is expected to survive a killed client if it completed; it must be loopback-only and removable)");
     check("mid-forward ssh kill leaves no non-loopback listener", afterFwd.addrs.every((a) => /^127\./.test(a) || a === "::1"), afterFwd.addrs.join(",") || "no listener");
-    if (afterFwd.addrs.length) { const rm = await adbRaw(adb, ["-s", serial, "forward", "--remove", `tcp:${port}`]).done; log("cleanup forward --remove:", rm.code); check("leftover forward removed by cleanup", (await listeners(port)).addrs.length === 0); }
+    if (afterFwd.addrs.length) { const rm = await adbRaw(adb, ["-s", serial, "forward", "--remove", `tcp:${port}`]).done; log("cleanup forward --remove:", rm.code); { const lp = await listeners(port); check("leftover forward removed by cleanup (query succeeded)", lp.code === 0 && lp.addrs.length === 0); } }
   }
-  try { await host.stopEmulator(emu.id); log("stopEmulator ok"); } catch (e) { log("stopEmulator failed:", e.code, e.message); }
-  await sleep(3000);
-  const emuProcs = clean((await psRaw(`Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'qemu-system*' -or $_.Name -like 'emulator*' } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }`)).stdout);
-  log("remote emulator/qemu processes after stop:\n" + (emuProcs || "(none)"));
-  check("emulator stopped (no qemu/emulator process left)", emuProcs === "");
 }
-
-// Teardown: kill OUR adb server (port 5137 only) and confirm nothing listens there.
-await adbRaw(adb, ["kill-server"]).done;
-await sleep(1500);
-const end = await listeners(PORT);
-log(`after kill-server, listeners on :${PORT}:`, JSON.stringify(end));
-check(`no listener left on ${PORT}`, end.addrs.length === 0);
+} catch (e) { check("smoke body", false, `${e.code ?? ""} ${e.message}`); }
+finally {
+  // Teardown always runs; each step checks its own result, and a failed query (nonzero exit / no output) is NOT cleanup success.
+  if (emu) {
+    try { await host.stopEmulator(emu.id); check("stopEmulator", true); } catch (e) { check("stopEmulator", false, `${e.code}: ${e.message}`); }
+    await sleep(3000);
+    const q = await psRaw(`Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'qemu-system*' -or $_.Name -like 'emulator*' } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }`).catch((e) => ({ code: -1, stdout: "", stderr: String(e.message) }));
+    const emuProcs = clean(q.stdout);
+    log("remote emulator/qemu processes after stop:\n" + (emuProcs || "(none)"));
+    check("emulator stopped (query succeeded, no qemu/emulator process left)", q.code === 0 && emuProcs === "", q.code === 0 ? "" : `process query failed (code ${q.code}): ${String(q.stderr).slice(0, 120)}`);
+  }
+  // kill OUR adb server (port 5137 only), then prove the port is empty.
+  const k = await adbRaw(adb, ["kill-server"]).done;
+  check("adb kill-server exited 0", k.code === 0 && !k.sig, `code=${k.code} sig=${k.sig ?? ""}`);
+  await sleep(1500);
+  const end = await listeners(PORT);
+  log(`after kill-server, listeners on :${PORT}:`, JSON.stringify(end));
+  check(`no listener left on ${PORT} (query succeeded)`, end.code === 0 && end.addrs.length === 0, end.code === 0 ? "" : `listener query failed (code ${end.code})`);
+  const rem = await adbProcs().catch(() => null);
+  check("no adb.exe process left (query succeeded)", rem !== null && rem === "", rem === null ? "process query failed" : rem);
+}
 const fails = results.filter((r) => !r.pass);
 log(`SUMMARY ${results.length - fails.length}/${results.length} passed${fails.length ? `; FAILED: ${fails.map((f) => f.name).join("; ")}` : ""}`);
 process.exit(fails.length ? 1 : 0);

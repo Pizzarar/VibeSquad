@@ -9,9 +9,9 @@
 // Implemented phone pane device host — Thanks to scrcpy by Genymobile (Romain Vimont).
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve, sep as PSEP } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { killTree } from "./proc-tree.mjs";
@@ -180,6 +180,7 @@ async function tool(ctx, path, args, parse) {
     out.found = true;
     const r = await ctx.run(path, args, { timeoutMs: 30_000 });
     out.version = parse(`${r.stdout}\n${r.stderr}`);
+    out.code = r.code;
     if (r.code !== 0 && !out.version) out.error = `exit ${r.code}`;
   } catch (e) { out.found = out.found || false; out.error = String(e.message ?? e).slice(0, 200); }
   return out;
@@ -215,13 +216,37 @@ export async function probe(ctx) {
 }
 
 // ---------- install ----------
+/** Real path of `p`: realpath of its longest existing ancestor plus the not-yet-existing tail. A dangling link is refused (mkdir would write through it). */
+function realpathThroughMissing(p) {
+  let cur = resolve(p); const rest = [];
+  for (;;) {
+    try { const r = realpathSync(cur); return rest.length ? join(r, ...rest.reverse()) : r; }
+    catch (e) {
+      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") throw new SetupError("PATH_UNRESOLVABLE", `cannot resolve ${cur}: ${e?.code ?? e?.message}`);
+      let isLink = false; try { isLink = lstatSync(cur).isSymbolicLink(); } catch { /* absent */ }
+      if (isLink) throw new SetupError("PATH_OUTSIDE_VSHOME", `${cur} is a dangling symlink; refusing to write through it`);
+      const par = dirname(cur);
+      if (par === cur) return cur;
+      rest.push(basename(cur)); cur = par;
+    }
+  }
+}
+/** Local writes must land under the real ~/.vibesquad: every existing ancestor is realpath'd, so a symlink that leaves the root (or an env override outside it) is refused BEFORE anything is written. */
+export function assertWithinVsHome(ctx, dest, what = "destination") {
+  mkdirSync(ctx.vsHome, { recursive: true });
+  const root = realpathSync(ctx.vsHome);
+  const real = realpathThroughMissing(dest);
+  if (real !== root && !real.startsWith(root + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${what} ${dest} resolves to ${real}, outside ${root}; refusing to write there`);
+}
 const tmpName = (p) => `${p}-${randomBytes(4).toString("hex")}`;
 
 /** Download + sha256-verify + extract a pinned archive into `<destRoot>/<pin.dir>`. Local only. */
 export async function _fetchPinnedLocal(ctx, pin, destRoot, kind) {
   const final = join(destRoot, pin.dir);
   if (!SHA_RE.test(pin.sha256)) throw new SetupError("BAD_PIN", "pin sha256 malformed");
+  assertWithinVsHome(ctx, destRoot, "install root"); assertWithinVsHome(ctx, final, "install target");
   mkdirSync(destRoot, { recursive: true });
+  assertWithinVsHome(ctx, destRoot, "install root"); // re-check after mkdir
   const stage = join(destRoot, tmpName(".dl"));
   mkdirSync(stage, { recursive: true });
   try {
@@ -235,6 +260,7 @@ export async function _fetchPinnedLocal(ctx, pin, destRoot, kind) {
     if (r.code !== 0) throw new SetupError("EXTRACT_FAILED", `${kind} extract failed: ${r.stderr.trim().slice(0, 200)}`);
     const tops = readdirSync(x);
     if (tops.length !== 1) throw new SetupError("EXTRACT_FAILED", `expected one top-level dir in the archive, found ${tops.length}`);
+    assertWithinVsHome(ctx, final, "install target");
     rmSync(final, { recursive: true, force: true });
     renameSync(join(x, tops[0]), final);
     return final;
@@ -247,23 +273,29 @@ export async function installScrcpy(ctx) {
   const t = toolPaths(ctx);
   const have = await tool(ctx, t.scrcpy, ["--version"], parseScrcpyVersion);
   const pinned = PINS.scrcpy.version.replace(/^v/, "");
-  if (have.version === pinned) return { changed: false, path: t.scrcpy, version: pinned };
+  if (have.version === pinned && have.code === 0) return { changed: false, path: t.scrcpy, version: pinned };
   if (ctx.kind === "ssh") {
     const pin = PINS.scrcpy.win64;
     if (!WIN_PATH_RE.test(t.scrcpyRoot) || !SHA_RE.test(pin.sha256)) throw new SetupError("BAD_PIN", "bad remote path or pin");
+    if (!t.scrcpyRoot.toLowerCase().startsWith(`${ctx.vsHome}\\`.toLowerCase()) || t.scrcpyRoot.split("\\").includes("..")) throw new SetupError("PATH_OUTSIDE_VSHOME", "scrcpy root is not under %USERPROFILE%\\.vibesquad");
     const id = randomBytes(4).toString("hex");
     // The remote box downloads straight from the pinned URL and compares the sha256 BEFORE Expand-Archive; any mismatch deletes it and fails.
     const script = [
       "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'",
-      `$root='${t.scrcpyRoot}';$dl=Join-Path $root '.dl-${id}'`,
+      `$vs=Join-Path $env:USERPROFILE '.vibesquad';$root='${t.scrcpyRoot}';$dl=Join-Path $root '.dl-${id}'`,
+      // Refuse to write through a junction/symlink: no existing path from $root up to $vs (inclusive) may be a reparse point, and $root must stay under $vs.
+      "if(-not $root.StartsWith($vs+'\\',[StringComparison]::OrdinalIgnoreCase)){throw 'PATH_OUTSIDE_VSHOME'}",
+      "function Assert-NoLink($p){$c=$p;while($c -and $c.Length -ge $vs.Length){if(Test-Path -LiteralPath $c){if((Get-Item -LiteralPath $c -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw \"PATH_LINK $c\"}};if($c -ieq $vs){break};$c=Split-Path $c -Parent}}",
+      "Assert-NoLink $root",
       "New-Item -ItemType Directory -Force -Path $dl|Out-Null",
+      "Assert-NoLink $dl",
       "try{",
       `$f=Join-Path $dl 'a.zip';Invoke-WebRequest -UseBasicParsing -Uri '${pin.url}' -OutFile $f`,
       `$h=(Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLower()`,
       `if($h -ne '${pin.sha256}'){throw "SHA256_MISMATCH got $h"}`,
       "Expand-Archive -LiteralPath $f -DestinationPath (Join-Path $dl 'x')",
       "$top=@(Get-ChildItem (Join-Path $dl 'x'));if($top.Count -ne 1){throw 'EXTRACT_SHAPE'}",
-      `$final=Join-Path $root '${pin.dir}';if(Test-Path $final){Remove-Item -Recurse -Force $final}`,
+      `$final=Join-Path $root '${pin.dir}';Assert-NoLink $final;if(Test-Path $final){Remove-Item -Recurse -Force $final}`,
       "Move-Item -LiteralPath $top[0].FullName -Destination $final",
       "}finally{Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dl}",
       "Write-Output INSTALL_OK",
@@ -275,7 +307,7 @@ export async function installScrcpy(ctx) {
     await _fetchPinnedLocal(ctx, PINS.scrcpy.linux, t.scrcpyRoot, "tgz");
   }
   const after = await tool(ctx, t.scrcpy, ["--version"], parseScrcpyVersion);
-  if (after.version !== pinned) throw new SetupError("SCRCPY_VERIFY_FAILED", `scrcpy installed but reports version ${after.version ?? "none"}, expected ${pinned}`);
+  if (after.version !== pinned || after.code !== 0) throw new SetupError("SCRCPY_VERIFY_FAILED", `scrcpy installed but reports version ${after.version ?? "none"} (exit ${after.code ?? "?"}), expected ${pinned} with exit 0`);
   return { changed: true, path: t.scrcpy, version: pinned };
 }
 
@@ -285,13 +317,16 @@ export async function installLocalSdk(ctx) {
   if (ctx.platform !== "linux" || ctx.arch !== "x64") throw new SetupError("UNSUPPORTED_PLATFORM", `local SDK install supports linux x86_64 only (this is ${ctx.platform}/${ctx.arch})`);
   const t = toolPaths(ctx);
   const done = [];
+  assertWithinVsHome(ctx, t.sdkRoot, "SDK root (VS_DEVICE_SDK_ROOT / ANDROID_SDK_ROOT / ANDROID_HOME)");
   const toolsRoot = join(ctx.vsHome, "tools");
   if (!(await ctx.exists(join(t.jdkHome, "bin", "java")))) { await _fetchPinnedLocal(ctx, PINS.jdk17, toolsRoot, "tgz"); done.push("jdk17"); }
   const env = { ...ctx.env, JAVA_HOME: t.jdkHome, ANDROID_SDK_ROOT: t.sdkRoot, PATH: `${join(t.jdkHome, "bin")}:${ctx.env.PATH ?? ""}` };
   if (!(await ctx.exists(t.sdkmanager))) {
     const parent = join(t.sdkRoot, "cmdline-tools");
+    assertWithinVsHome(ctx, parent, "cmdline-tools dir");
     mkdirSync(parent, { recursive: true });
     const got = await _fetchPinnedLocal(ctx, { ...PINS.cmdlineTools, dir: "cmdline-tools" }, join(ctx.vsHome, "tools", ".clt"), "zip");
+    assertWithinVsHome(ctx, join(parent, "latest"), "cmdline-tools target");
     rmSync(join(parent, "latest"), { recursive: true, force: true });
     renameSync(got, join(parent, "latest"));
     done.push("cmdline-tools");
