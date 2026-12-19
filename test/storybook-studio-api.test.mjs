@@ -163,6 +163,46 @@ test("Send to lane resolves clean quest steps and outcomes by node ID", async ()
   await call("send-to-lane", 404, owner, { laneId: "story", nodeId: "quest.light_beacon#nope" });
 });
 
+test("Send to lane hands off the NAR009 quest outcome finding with a followable link", async () => {
+  const { call } = fixture("game");
+  const { findings } = await call("findings");
+  const finding = findings.find(f => f.rule === "NAR009" && f.subject.id === "quest.light_beacon#lit");
+  assert.ok(finding, "fixture plants NAR009 on quest.light_beacon#lit");
+  const { card: nodeCard } = await call("send-to-lane", 200, owner, { laneId: "story", nodeId: finding.subject.id });
+  assert.equal(nodeCard.storybook.finding, null);
+  const result = await call("send-to-lane", 200, owner, { laneId: "story", findingId: finding.id });
+  const { card } = result;
+  // The open clean node handoff for the same quest outcome must not absorb the finding handoff.
+  assert.equal(result.reused, false);
+  assert.notEqual(card.id, nodeCard.id);
+  assert.deepEqual(card.storybook.subject, { kind: "quest-outcome", id: "quest.light_beacon#lit" });
+  assert.deepEqual(card.storybook.location, { file: finding.location.file, pointer: "/outcomes/0" });
+  assert.equal(card.storybook.finding.id, finding.id);
+  assert.equal(card.storybook.finding.rule, "NAR009");
+  assert.ok(card.text.includes("> Subject: quest.light_beacon#lit (quest-outcome)"));
+  assert.ok(card.text.includes("> Finding: NAR009 (" + finding.severity + ", " + finding.id + ")"));
+  assert.ok(card.text.includes("> File: " + finding.location.file + "#/outcomes/0"));
+
+  const link = new URL(card.storybook.deepLink);
+  assert.equal(link.pathname, "/api/storybook/game/findings");
+  assert.equal(link.searchParams.get("id"), finding.id);
+  assert.ok(card.text.includes("Storybook: " + link.href));
+  const followed = await fetch(link, { headers: owner });
+  assert.equal(followed.status, 200);
+  const followedFinding = (await followed.json()).finding;
+  assert.deepEqual(followedFinding, finding);
+  // The followed finding's node link resolves to the same quest outcome and pointer.
+  const nodeId = new URLSearchParams(followedFinding.deepLink).get("node");
+  assert.equal(nodeId, finding.subject.id);
+  const { node, findings: related } = await call("node?id=" + encodeURIComponent(nodeId));
+  assert.equal(node.kind, "quest-outcome");
+  assert.deepEqual(node.location, card.storybook.location);
+  assert.ok(related.some(f => f.id === finding.id));
+
+  const again = await call("send-to-lane", 200, owner, { laneId: "story", findingId: finding.id });
+  assert.deepEqual(again, { ok: true, card, reused: true });
+});
+
 test("Send to lane refuses an invalid server origin", async () => {
   const { repo } = fixture("game");
   const base = { key: "game", action: "send-to-lane", query: new URLSearchParams(), signal: new AbortController().signal, rootDir: root,
