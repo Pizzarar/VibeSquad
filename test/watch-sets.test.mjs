@@ -3709,3 +3709,39 @@ test("idea-1126 stepSet: agentRole re-resolves each observation (null clears sta
   run({ id: "a1", labels: { role: "worker", profile: "Implement" } });
   assert.equal(item.agentRole, "impl");
 });
+
+// ---- idea-2860: an archived agent with an existing done digest is done, not STALLED (archived) ----
+
+async function archivedLogRun(logEntries) {
+  const sb = mkdtempSync(join(tmpdir(), "vs-watch-2860-"));
+  try {
+    const clock = { t: Date.now() };
+    mkdirSync(join(sb, "teams", "t"), { recursive: true });
+    // The digest was filed BEFORE the watch was armed (and after the reviewer's last turn).
+    writeFileSync(join(sb, "teams", "t", "log.jsonl"), logEntries.map((e) => JSON.stringify({ ts: new Date(clock.t - 60_000).toISOString(), ...e })).join("\n") + "\n");
+    const { id } = addWatch({ owner: "lead-1", team: "t", lane: "l", items: [{ kind: "agent", ref: "rn-rev" }], stallMin: 30 }, { home: sb, now: clock.t });
+    const snap = { id: "rn-rev", status: "closed", archivedAt: new Date(clock.t).toISOString() };
+    const eng = createWatchEngine({ home: sb, now: () => clock.t, getAgent: async () => snap, lastMessage: async () => "", deliver: () => true, retryMs: 0 });
+    await eng.tick();
+    clock.t += 61_000;
+    await eng.tick();
+    const w = listWatches({ all: true }, { home: sb }).find((x) => x.id === id);
+    eng.stop?.();
+    return { item: w.items[0], pings: w.pings };
+  } finally {
+    rmSync(sb, { recursive: true, force: true });
+  }
+}
+
+test("idea-2860: an archived reviewer whose done digest predates the watch is done with that verdict", async () => {
+  const r = await archivedLogRun([{ type: "done", agent: "rn-rev", text: "PASS 0/1/3 abc1234" }]);
+  assert.equal(r.item.state, "done", JSON.stringify(r.item));
+  assert.ok(!r.pings.some((p) => /STALLED|stalled/.test(p.text)), JSON.stringify(r.pings));
+  assert.match(JSON.stringify(r.pings), /PASS 0\/1\/3/);
+});
+
+test("idea-2860: an archived agent with no digest anywhere is still reported stalled (archived)", async () => {
+  const r = await archivedLogRun([{ type: "done", agent: "rn-other", text: "PASS 0/0/0 zzz" }]);
+  assert.equal(r.item.state, "stalled", JSON.stringify(r.item));
+  assert.equal(r.item.reason, "archived");
+});

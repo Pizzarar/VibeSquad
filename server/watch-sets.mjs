@@ -416,7 +416,9 @@ export function classifyItem(item, set, ctx) {
     const o = ctx.agents.get(item.ref);
     // Reports count after registration and, when the runner told us, after the agent's latest turn started (a fix round
     // after an older report is not done yet).
-    const floor = Math.max(created, o?.turnStartedAt ?? 0);
+    // idea-2860: an archived agent never starts another turn, so a done digest filed before the watch was armed (or before
+    // the stall ping) is still its report: only the agent's own latest turn start bounds it, not the registration time.
+    const floor = Math.max(o?.archived ? 0 : created, o?.turnStartedAt ?? 0);
     const reps = (ctx.reports.get(item.ref) ?? []).filter((r) => timeOf(r.ts) >= floor);
     const done = reps.filter((r) => r.type === "done").at(-1);
     const doneAt = done ? timeOf(done.ts) : -Infinity;
@@ -1323,6 +1325,19 @@ export function createWatchEngine({
         }
       }
     }
+    // idea-2860: an archived agent with no recorded done (filed before the watch was armed, or while the server was down)
+    // is looked up in the team logs before it is flagged stalled; throttled per agent like the snapshot refresh.
+    let rescanned = false;
+    for (const ref of refs) {
+      const o = agents.get(ref);
+      if (!o?.archived || t - (o.reportLookupAt ?? -Infinity) < SNAP_REFRESH_MS) continue;
+      if ((reports.get(ref) ?? []).some((e) => e.type === "done")) continue;
+      o.reportLookupAt = t;
+      if (!rescanned) {
+        rescanned = true;
+        scanLogTails(0);
+      }
+    }
     const valid = new Map();
     for (const ref of refs) {
       const list = [];
@@ -1563,7 +1578,11 @@ export function createWatchEngine({
     }
     const open = openSets();
     if (!open.length) return;
-    const since = Math.min(...open.map((s) => timeOf(s.createdAt)).filter(Number.isFinite));
+    scanLogTails(Math.min(...open.map((s) => timeOf(s.createdAt)).filter(Number.isFinite)));
+  }
+
+  /** Record the done/blocker entries (ts >= since) in every team log's tail that name a watched agent. */
+  function scanLogTails(since) {
     const root = path.join(vsHome(home), "teams");
     let dirs = [];
     try {
