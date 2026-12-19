@@ -1229,6 +1229,39 @@ test("idea-2827: key=value and numeric plan: verdicts with equal counts agree; d
   }
 });
 
+// idea-2827 fix round (rn-41e0d915d4a8 L1): four-count and VERDICT:-prefixed numeric plan: lines fold with the canonical and
+// key=value plan lines exactly as commit tips do; a nonzero critical count, other counts, another plan hash or other spacing
+// in a numeric line (byte-for-byte, as on tips) still conflict.
+test("idea-2827: four-count and prefixed numeric plan: spellings fold with the key=value plan key", () => {
+  const sha = "d".repeat(64);
+  const plan = `plan:${sha}`;
+  const rev = { id: "rn-r", title: "Review - Haiku", labels: { profile: "Review - Haiku" } };
+  const gate = (lastMessage) => evaluateVerdictGate({ agent: rev, lastMessage, planSha: sha });
+  const same = [
+    `PASS 0/0/1 ${plan}`, `PASS 0/0/0/1 ${plan}`, `VERDICT: PASS 0/0/0/1 ${plan}`, `VERDICT: PASS 0/0/1 ${plan}`,
+    `PASS crit=0 major=0 minor=0 low=1 ${plan}`, `VERDICT PASS crit=0, major=0, minor=0, low=1 ${plan}`,
+  ];
+  for (const a of same) for (const b of same) {
+    const msg = `${a}\nNotes\n${b}`;
+    const r = gate(msg);
+    assert.equal(r.code, GATE_EXIT.pass, msg);
+    assert.equal(r.line, b, msg);
+    assert.deepEqual([r.review.kind, r.review.high, r.review.medium, r.review.low], ["plan", 0, 0, 1], msg);
+    assert.equal(digestVerdictText({ workerText: msg, reviewer: true }).verdictLine, b, msg);
+  }
+  // The same fold on a commit tip, for parity.
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: "VERDICT: PASS 0/0/0/1 9c961780\nPASS crit=0 major=0 minor=0 low=1 9c961780", tip }).code, GATE_EXIT.pass);
+  for (const [a, b] of [
+    [`PASS 1/0/0/0 ${plan}`, `PASS 0/1/0/0 ${plan}`], // a nonzero critical count is not dropped
+    [`VERDICT: PASS 0/0/0/1 ${plan}`, `PASS 0/0/1/0 ${plan}`], [`PASS 0/0/0/1 ${plan}`, `PASS crit=0 major=0 minor=1 ${plan}`],
+    [`VERDICT: PASS 0/0/0/0 ${plan}`, `PASS crit=0 major=0 minor=0 plan:${"e".repeat(64)}`], [`PASS 0/0/1 ${plan}`, `PASS  0/0/1 ${plan}`],
+  ]) {
+    assert.equal(gate(`${a}\n${b}`).code, GATE_EXIT.noVerdict, `${a} | ${b}`);
+    assert.equal(reviewVerdict(`${b}\n${a}`), null, `${b} | ${a}`);
+  }
+});
+
 test("idea-2827 digest and attested record: the key=value line is kept byte-for-byte, stamped, and re-parses", () => {
   const workerText = "VERDICT PASS crit=0 major=0 minor=1 9c961780\n\n- Minor: meta overflows.";
   const r = digestVerdictText({ workerText, digestText: "PASS: one minor", reviewer: true, profile: "Review - Haiku" });

@@ -1,7 +1,8 @@
 // B4: a binding code review names a tip or base..tip, a plan review names plan:<SHA-256>.
 // A digest can display older formats, but cannot supply a missing verdict or change its outcome.
-// Keep the prefix parser for historical logs and reviewer stamps. Only a complete numeric
-// line from the reviewer can authorize a PASS (see reviewVerdict below).
+// Keep the prefix parser for historical logs and reviewer stamps. Only a complete typed line from the reviewer can authorize
+// a PASS: numeric `PASS H/M/L` or `C/H/M/L`, or the idea-2827 `crit=N major=N minor=N [low=N]` form, plus a target (see
+// reviewVerdict below).
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { canonicalFamily } from "./provider-registry.mjs";
@@ -270,15 +271,15 @@ function scanVerdicts(text) {
 
 // Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
 // Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
+// Commit tips and plan: targets fold alike (rn-41e0d915d4a8 L1): `VERDICT: PASS 0/0/0/0 plan:<sha>`, `PASS 0/0/0 plan:<sha>`
+// and `PASS crit=0 major=0 minor=0 plan:<sha>` agree.
 function passKey(entry) {
   const line = entry.line.trim();
   // idea-2827: a key=value line keys on its folded counts and exact target, so it agrees with the numeric line it equals.
-  // Fold before the plan: return, so `PASS crit=0 major=0 minor=0 plan:<sha>` agrees with `PASS 0/0/0 plan:<sha>`.
   if (KV_PARSE_RE.test(line)) {
     const { verdict, high, medium, low, hash, base } = entry.verdict;
     return `${verdict} ${high}/${medium}/${low} ${base ? `${base}..` : ""}${hash}`;
   }
-  if (entry.verdict.hash.startsWith("plan:")) return line;
   return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
 }
 
@@ -288,7 +289,7 @@ function effectiveVerdict(text) {
   if (fail) return fail;
   if (malformedFail) return null;
   // Preserve lone legacy lines for display. Among multiple PASS attempts only
-  // complete numeric lines count. Distinct spellings can fold to the same counts.
+  // complete typed lines (numeric or key=value) count. Distinct spellings can fold to the same counts.
   if (entries.length === 1) return entries[0];
   const [first, ...rest] = entries.filter(typedReview);
   if (!first) return null;
