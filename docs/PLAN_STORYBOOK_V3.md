@@ -59,6 +59,7 @@ No workarounds in this plan.
 
 **Gates (unchanged):**
 - Every block gets a cross-family code review. B4 gets Tier A.
+- B4 timing done-check: `npm run test:studio-watch` (16,000-directory benchmark, outside `npm test`), run alone in the foreground. Cold load and every edit-to-refresh must stay under 3 s. Rerun it for any change to the Studio watch, loader inventory or `git-watch`, and paste its JSON line in the review request.
 - Full suite + tsc before each merge.
 - UX Review on B5, B6, B7 and B9 at 1440 and 390.
 - Merges go through the Hub push ask. Restarts use `--needs build`.

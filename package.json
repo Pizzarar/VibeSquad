@@ -20,6 +20,7 @@
     "desktop:dev": "tauri dev",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json",
     "test": "node scripts/run-tests.mjs",
+    "test:studio-watch": "node --test test/storybook-studio-watch.bench.mjs",
     "ui:overlap": "node scripts/ui-overlap.mjs",
     "ui:clicks": "node scripts/ui-clicks.mjs"
   },

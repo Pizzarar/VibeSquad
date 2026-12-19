@@ -1,6 +1,10 @@
-// Real 16,000-directory Studio watch benchmark. Runs alone (not part of `npm test`, whose files run concurrently and
-// make wall-clock numbers meaningless):  node --test test/storybook-studio-watch.bench.mjs
-// Measures cold (first watch baseline + load) and warm edit-to-refresh; every edit must be delivered within 3 s.
+// B4 done-check (sb-v3-b4-watch): real 16,000-directory Studio watch benchmark.
+//   npm run test:studio-watch      (= node --test test/storybook-studio-watch.bench.mjs)
+// Deliberately outside the default suite globs (scripts/suite-globs.mjs matches *.test.*): `npm test` runs files
+// concurrently, which makes wall-clock numbers meaningless. Run it alone, foreground, before merging any change to
+// server/storybook/studio-api.mjs, server/storybook/adapters/studio.mjs or server/git-watch.mjs, and paste its JSON line.
+// Asserts cold load (first index: baseline watch scan plus full load) and every edit-to-refresh under 3 s: warm edits,
+// an edit right after the caches are dropped, and a file creation and deletion inside one of the 16,000 directories.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -28,8 +32,9 @@ const request = (action, since) => studioRequest({
 test("16,000-directory Studio: cold load and warm edits refresh within 3 seconds", async () => {
   const cold = performance.now();
   let { seq, truncated } = await request("index");
-  const coldMs = performance.now() - cold;
+  const coldMs = Math.round(performance.now() - cold);
   assert.equal(truncated, false);
+  assert.ok(coldMs < 3000, "cold load " + coldMs + " ms");
   const quest = path.join(studio, "narrative/quests/collect_shells.yaml");
   const source = fs.readFileSync(quest, "utf8");
   const times = [];
@@ -53,6 +58,15 @@ test("16,000-directory Studio: cold load and warm edits refresh within 3 seconds
   const update = await waiting;
   times.push(Math.round(performance.now() - coldEdit));
   assert.ok(update.index.files.includes("studio/assets/d7/added.txt"));
-  console.log(JSON.stringify({ dirs: DIRS, coldLoadMs: Math.round(coldMs), editToRefreshMs: times }));
+  seq = update.seq;
+  const removing = request("index", seq);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const removed = performance.now();
+  fs.rmSync(path.join(studio, "assets", "d7", "added.txt"));
+  const gone = await removing;
+  times.push(Math.round(performance.now() - removed));
+  assert.equal(gone.changed, true);
+  assert.ok(!gone.index.files.includes("studio/assets/d7/added.txt"));
+  console.log(JSON.stringify({ dirs: DIRS, coldLoadMs: coldMs, editToRefreshMs: times }));
   for (const ms of times) assert.ok(ms < 3000, "edit-to-refresh " + ms + " ms; all " + times);
 });

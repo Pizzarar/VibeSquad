@@ -21,13 +21,27 @@ const SIGNATURE_IO = 32;
 // Scans and the loader share the filesystem threadpool; a scan during a build
 // slows the build several times over. Hold the last value while a build for the
 // root runs: a mid-build edit differs from it, so the next scan still reports it.
-// A scan already in flight when a build starts stops at its next filesystem call.
+// A scan already in flight when a build starts stops at its next filesystem call
+// or directory entry.
 const building = new Map();
 const lastSignature = new Map();
+// Directory listings from the previous scan, keyed by root, then directory. A
+// listing is reused only while the directory's inode, ctime and mtime match:
+// creating, deleting or renaming an entry updates the directory's times. Listings
+// read within SETTLED_MS of the directory's last change are never stored, so
+// coarse timestamps (down to one second) cannot hide a second change in the same
+// tick. Every entry is still charged against the budget, and every non-directory
+// is still sampled, so in-place edits are seen. As a backstop for filesystems that
+// skip directory times, listings older than REVALIDATE_MS are reread, at most
+// REVALIDATE_PER_SCAN per scan so no single scan pays for the whole tree.
+const SETTLED_MS = 1000;
+const REVALIDATE_MS = 60_000;
+const REVALIDATE_PER_SCAN = 512;
+const listings = new Map();
 const held = (root) => building.get(root) > 0 && lastSignature.has(root);
-export const clearStudioCache = () => { snapshots.clear(); building.clear(); lastSignature.clear(); };
+export const clearStudioCache = () => { snapshots.clear(); building.clear(); lastSignature.clear(); listings.clear(); };
 // Test hooks: the signature walk, its scan budget, and the hold state.
-export const studioWatchInternals = { signature: (root, limit) => scan(root, limit), signatureHeld: signature, building, lastSignature };
+export const studioWatchInternals = { signature: (root, limit) => scan(root, limit), signatureHeld: signature, building, lastSignature, listings };
 const STOP = Symbol("studio-scan-held");
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 async function signature(root) {
@@ -46,6 +60,10 @@ async function scan(root, limit = MAX_WATCH_ENTRIES) {
   let remaining = limit;
   let active = 0;
   const queue = [];
+  const reuse = listings.get(root) ?? new Map();
+  const next = new Map();
+  const started = Date.now();
+  let revalidated = 0;
   const slot = async (task) => {
     while (active >= SIGNATURE_IO) await new Promise((resolve) => queue.push(resolve));
     active++;
@@ -61,7 +79,12 @@ async function scan(root, limit = MAX_WATCH_ENTRIES) {
     const dir = await fs.promises.opendir(file);
     const found = [];
     try {
-      for await (const entry of dir) { take(); found.push({ name: entry.name, link: entry.isSymbolicLink() }); }
+      for await (const entry of dir) {
+        if (held(root)) throw STOP;
+        take();
+        const link = entry.isSymbolicLink();
+        found.push({ name: entry.name, link, type: link ? "l" : entry.isDirectory() ? "d" : entry.isFile() ? "f" : "o" });
+      }
     } finally { await dir.close().catch(() => {}); }
     return found;
   });
@@ -72,8 +95,20 @@ async function scan(root, limit = MAX_WATCH_ENTRIES) {
       const self = [file, String(stat.ino), String(stat.ctimeNs), String(stat.mtimeNs), String(stat.size)];
       // Symlinks and Windows junctions are leaves: their own metadata only, never the target.
       if (link || stat.isSymbolicLink() || !stat.isDirectory()) return digest(self);
-      const entries = await list(file);
-      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const key = self.join("\0");
+      let cached = reuse.get(file);
+      if (cached?.key !== key || (started - cached.at > REVALIDATE_MS && revalidated++ < REVALIDATE_PER_SCAN)) cached = null;
+      let entries = cached?.entries;
+      if (entries) {
+        for (let i = 0; i < entries.length; i++) take();
+      } else {
+        const at = Date.now();
+        entries = await list(file);
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        const changed = Number(stat.ctimeMs > stat.mtimeMs ? stat.ctimeMs : stat.mtimeMs);
+        if (at - changed > SETTLED_MS) cached = { key, entries, at };
+      }
+      if (cached) next.set(file, cached);
       const children = [];
       // Chunks keep pending promises bounded for very wide directories.
       for (let i = 0; i < entries.length; i += 256) {
@@ -86,13 +121,17 @@ async function scan(root, limit = MAX_WATCH_ENTRIES) {
       return digest([file, error.code]);
     }
   }
+  let value;
   try {
     take();
-    return await visit(root, 0);
+    value = await visit(root, 0);
   } catch (error) {
-    if (error.code === "ENOENT") return "missing";
-    throw error;
+    if (error.code === "ENOENT") value = "missing"; else throw error;
   }
+  listings.delete(root);
+  listings.set(root, next);
+  if (listings.size > 64) listings.delete(listings.keys().next().value);
+  return value;
 }
 
 async function snapshot(repo, key, seq) {
@@ -113,7 +152,12 @@ async function snapshot(repo, key, seq) {
   building.set(root, (building.get(root) ?? 0) + 1);
   const promise = (async () => {
     try {
-      const index = await studioAdapter.load({ repo, squad: key, mainResolved: true });
+      // The loader reuses listings the last completed watch scan validated. An entry
+      // created or removed after that scan changes the next scan's signature, so a
+      // stale listing only ever delays a change to the following cursor, exactly like
+      // an edit made during the build.
+      const listed = (dir) => listings.get(root)?.get(dir)?.entries;
+      const index = await studioAdapter.load({ repo, squad: key, mainResolved: true, listed });
       const findings = await runChecks(index, studioAdapter);
       return { index, findings };
     } finally {

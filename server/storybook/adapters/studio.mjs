@@ -15,6 +15,9 @@ const MAX_PARSED_BYTES = 10 * 1024 * 1024;
 // A minimal YAML record takes roughly 48 bytes. Bound directory work even for empty files.
 export const MAX_ENTRIES = Math.floor(MAX_TOTAL_BYTES / 48);
 const MAX_PATH_BYTES = 512;
+// Inventory read-ahead: directory listings in flight, and entries buffered ahead of the walk.
+const LIST_IO = 16;
+const LIST_BUFFER = 64 * 1024;
 // Sample-style Studio files use about 0.32 lexer tokens per source byte.
 const MAX_FILE_TOKENS = MAX_FILE_BYTES / 2;
 const MAX_TOTAL_TOKENS = MAX_TOTAL_BYTES / 2;
@@ -129,7 +132,12 @@ function fileError(errors, file, message, kind = "studio") {
   errors.push(loadError("NAR010", { kind, id: file }, { file, pointer: "" }, message));
 }
 
-async function inventory(root, folder, errors, dismissalErrors) {
+// A listing from the Studio watch: `type` is d(irectory), f(ile), l(ink) or o(ther).
+const cachedDirent = ({ name, type }) => ({
+  name, isSymbolicLink: () => type === "l", isDirectory: () => type === "d", isFile: () => type === "f",
+});
+
+async function inventory(root, folder, errors, dismissalErrors, listed) {
   const files = [];
   const visited = new Map();
   const story = { count: 0, errors };
@@ -160,18 +168,105 @@ async function inventory(root, folder, errors, dismissalErrors) {
       "Could not read Studio directory (" + (error.code ?? error.message) + ")");
   }
 
+  // Directory listings are read ahead with at most LIST_IO in flight, while the
+  // walk below stays depth-first, serial and in listing order. Entry charging,
+  // truncation and diagnostics therefore match a plain walk; only I/O overlaps.
+  // A listing is queued once its parent's listing is consumed, so read-ahead
+  // stays one level ahead of the walk. Buffered entries are capped: at the cap a
+  // listing pauses with its directory open, and the walk streams the remainder
+  // from that point, charging each entry as it arrives. No entry is read twice.
+  // `listed(absoluteDir)` may supply a listing the caller already validated.
+  const known = (name) => listed?.(path.join(root, name));
+  const ahead = new Map();
+  const queue = [];
+  let active = 0;
+  let buffered = 0;
+  let closed = false;
+  function pump() {
+    while (!closed && active < LIST_IO && queue.length) start(queue.shift());
+  }
+  function start(task) {
+    task.promise ??= (async () => {
+      active++;
+      const entries = [];
+      try {
+        const directory = await fs.opendir(path.join(root, task.name));
+        const iterator = directory[Symbol.asyncIterator]();
+        let rest;
+        try {
+          for (;;) {
+            if (closed || buffered >= LIST_BUFFER) {
+              rest = iterator;
+              break;
+            }
+            const { value, done } = await iterator.next();
+            if (done) break;
+            buffered++;
+            entries.push(value);
+          }
+        } finally {
+          if (!rest) await iterator.return?.();
+        }
+        return { entries, rest };
+      } catch (error) {
+        return { entries, error };
+      } finally {
+        active--;
+        pump();
+      }
+    })();
+    return task.promise;
+  }
+  function readAhead(name, children) {
+    for (const child of children) {
+      if (!child.isDirectory() || child.isSymbolicLink()) continue;
+      const relative = name ? name + "/" + child.name : child.name;
+      if (visited.get(relative) === false || ahead.has(relative) || known(relative)) continue;
+      const task = { name: relative };
+      ahead.set(relative, task);
+      queue.push(task);
+    }
+    pump();
+  }
+  async function listing(name) {
+    const cached = known(name);
+    if (cached) return { entries: cached.map(cachedDirent) };
+    const task = ahead.get(name) ?? { name };
+    ahead.delete(name);
+    const result = await start(task);
+    buffered -= result.entries.length;
+    return result;
+  }
+
+  async function enter(name, child, scope) {
+    const relative = name ? name + "/" + child.name : child.name;
+    const previous = visited.get(relative);
+    if (previous === true || (previous === undefined && inspect(relative, child, scope))) {
+      await scan(relative, scope);
+    }
+    return scope.count <= MAX_ENTRIES;
+  }
+
   async function scan(name, scope) {
     if (scope.count > MAX_ENTRIES) return;
     try {
-      const directory = await fs.opendir(path.join(root, name));
-      for await (const child of directory) {
-        const relative = name ? name + "/" + child.name : child.name;
-        const previous = visited.get(relative);
-        if (previous === true || (previous === undefined && inspect(relative, child, scope))) {
-          await scan(relative, scope);
+      const { entries, rest, error } = await listing(name);
+      try {
+        readAhead(name, entries);
+        let more = true;
+        for (const child of entries) {
+          if (!(more = await enter(name, child, scope))) break;
         }
-        if (scope.count > MAX_ENTRIES) break;
+        // A listing paused at the buffer cap: stream the rest of the directory.
+        if (rest && more) {
+          for await (const child of { [Symbol.asyncIterator]: () => rest }) {
+            if (!await enter(name, child, scope)) break;
+          }
+        }
+      } finally {
+        await rest?.return?.();
       }
+      if (error) throw error;
     } catch (error) {
       if (name || error.code !== "ENOENT") directoryError(name, error, scope);
     }
@@ -210,7 +305,14 @@ async function inventory(root, folder, errors, dismissalErrors) {
   await prioritize("schemas/entity-types", story);
   await prioritize("narrative/flags", story);
   await prioritize("findings/dismissed", dismissals);
-  await scan("", story);
+  try {
+    await scan("", story);
+  } finally {
+    // Truncation can leave read-ahead queued or in flight; let it close its handles.
+    closed = true;
+    queue.length = 0;
+    await Promise.all([...ahead.values()].map(async (task) => (await task.promise)?.rest?.return?.()));
+  }
   return files.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
@@ -685,8 +787,10 @@ async function writeCache(index, home, studioRoot) {
  * Records retain invalid parsed documents. Declarations retain duplicates, while
  * symbols and flags resolve to the first valid declaration in file order.
  * Edges preserve the source pointer and authored target even if resolution fails.
+ * `listed(absoluteDir)`, when given, returns `[{ name, type }]` for a directory the
+ * caller has already listed and validated (the Studio watch), or undefined to read it.
  */
-export async function loadStudioIndex({ repo, squad, studioDir = "studio", localWorktree = false, mainResolved = false,
+export async function loadStudioIndex({ repo, squad, studioDir = "studio", localWorktree = false, mainResolved = false, listed,
   home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad") }) {
   if (typeof squad !== "string" || !/^[a-z0-9_-]{1,128}$/i.test(squad)) throw new Error("Invalid Storybook Squad ID");
   // `mainResolved`: the caller already holds the main checkout path, so no git runs here.
@@ -727,7 +831,7 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio", local
     push: errors.push,
     markTruncated(message) { dismissalLimit ??= message; },
   };
-  const files = rootBlocked ? [] : await inventory(root, folder, errors, dismissalErrors);
+  const files = rootBlocked ? [] : await inventory(root, folder, errors, dismissalErrors, listed);
   if (!rootBlocked && !files.some(({ name }) => /^studio\.ya?ml$/.test(name)) && await studioConfigMissing(root)) {
     const file = folder + "/studio.yaml";
     errors.push(loadError("NAR010", { kind: "studio", id: file }, { file, pointer: "" }, "Missing studio.yaml"));
