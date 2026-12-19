@@ -671,6 +671,20 @@ test("vs verdict <reviewer> --branch <b>: real runner + real git: PASS on the ti
   const stale = await run(await worker(`PASS 0/0/0 ${old.slice(0, 7)}`, { profile: "Review - Gemini" }));
   assert.equal(stale.code, GATE_EXIT.staleHash);
   assert.match(stale.err, /hash mismatch \(stale review\)/);
+  // idea-2827: the key=value form gates like the numeric one; without a tip it is still NO-VERDICT, with a clearer reason.
+  for (const [message, code, line] of [
+    [`VERDICT PASS crit=0 major=0 minor=1 ${tip.slice(0, 7)}\nM1 meta overflows`, GATE_EXIT.pass, `VERDICT PASS crit=0 major=0 minor=1 ${tip.slice(0, 7)}`],
+    [`VERDICT FAIL crit=0 major=1 minor=0 ${tip}`, GATE_EXIT.fail, `VERDICT FAIL crit=0 major=1 minor=0 ${tip}`],
+    [`VERDICT PASS crit=0 major=1 minor=0 ${tip}`, GATE_EXIT.noVerdict, ""],
+    [`VERDICT PASS crit=0 major=0 minor=1 ${old.slice(0, 7)}`, GATE_EXIT.staleHash, ""],
+  ]) {
+    const result = await run(await worker(message, { profile: "Review - Haiku" }));
+    assert.equal(result.code, code, `${message}\n${result.err}`);
+    assert.equal(result.out.split("\n")[0], line, message);
+  }
+  const tipless = await run(await worker("VERDICT PASS crit=0 major=0 minor=1\n\nThe delta is two files.", { profile: "Review - Haiku" }));
+  assert.equal(tipless.code, GATE_EXIT.noVerdict);
+  assert.match(tipless.err, /no verdict line \(a verdict line names no tip\)/);
   const missing = await run(await worker("Looks good, PASS.", { profile: "Review - Gemini" }));
   assert.equal(missing.code, GATE_EXIT.noVerdict);
   assert.match(missing.err, /no verdict line/);
@@ -1056,4 +1070,121 @@ test("vs verdict --branch --json validates the reviewed range and rejects a move
   assert.equal(latestRecordedVerdict([valid], tip, { resolve }).verdict, "PASS");
   assert.equal(latestRecordedVerdict([valid, invalid], tip, { resolve }).line, valid.verdict.line);
   assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage: invalid.verdict.line, tip, resolve }), null);
+});
+
+// idea-2827: a Haiku Review (rn-a41bb0c6fe01) ended `VERDICT PASS crit=0 major=0 minor=1` and the gate read NO-VERDICT. The
+// key=value form maps by key name onto C/H/M/L (crit=C, major=H, minor=M, low=L, absent low = 0) and folds like the 4-count
+// form, so `crit=0 major=0 minor=1 low=0` == `0/0/1/0` == `0/1/0`. Every fail-closed rule of the numeric form still applies.
+test("idea-2827 parseVerdictLine: crit/major/minor[/low] key=value counts parse like C/H/M/L", () => {
+  const v = (high, medium, low, hash = "abc1234", extra = {}) => ({ verdict: "PASS", high, medium, low, severity: null, hash, ...extra });
+  for (const line of [
+    "VERDICT PASS crit=0 major=0 minor=1 abc1234",
+    "PASS crit=0 major=0 minor=1 abc1234",
+    "VERDICT: PASS crit=0 major=0 minor=1 low=0 abc1234",
+    "verdict pass Crit=0, Major=0, Minor=1 abc1234",
+    "PASS: crit=0,major=0,minor=1,low=0, abc1234",
+    "PASS minor=1 crit=0 major=0 abc1234",
+    "**VERDICT:** PASS crit=0 major=0 minor=1 abc1234",
+    "VERDICT: **PASS crit=0 major=0 minor=1 abc1234**",
+  ]) assert.deepEqual(parseVerdictLine(line), v(0, 1, 0), line);
+  assert.deepEqual(parseVerdictLine("PASS 0/0/1/0 abc1234"), v(0, 1, 0), "same counts as the 4-count form");
+  assert.deepEqual(parseVerdictLine("PASS 0/1/0 abc1234"), v(0, 1, 0), "and its folded 3-count form");
+  assert.deepEqual(parseVerdictLine("PASS crit=0 major=0 minor=2 low=3 abc1234"), v(0, 2, 3));
+  assert.deepEqual(parseVerdictLine("PASS crit=0 major=0 minor=0 aaaaaaa..bbbbbbb"), v(0, 0, 0, "bbbbbbb", { base: "aaaaaaa" }));
+  assert.deepEqual(parseVerdictLine("FAIL crit=2 major=1 minor=0 low=3 abc1234"), { verdict: "FAIL", high: 3, medium: 0, low: 3, severity: null, hash: "abc1234" }, "crit folds into high");
+  assert.deepEqual(parseVerdictLine("fail crit=0 major=1 minor=0 abc1234")?.verdict, "FAIL", "words are case-insensitive");
+  assert.equal(parseVerdictLine(`PASS crit=0 major=0 minor=0 plan:${"c".repeat(64)}`)?.hash, `plan:${"c".repeat(64)}`);
+  for (const line of [
+    "VERDICT PASS crit=0 major=0 minor=1", // no tip: as today, never a verdict
+    "PASS crit=0 major=1 minor=0 abc1234", "PASS crit=1 major=0 minor=0 low=0 abc1234", // a PASS with crit/major is not a pass
+    "PASS crit=0 major=0 abc1234", "PASS crit=0 minor=1 low=0 abc1234", // a required key missing
+    "PASS crit=0 crit=0 minor=1 abc1234", "PASS crit=0 major=0 minor=1 minor=1 abc1234", // a repeated key
+    "PASS crit=0 major=0 nit=1 abc1234", "PASS crit=0 major=0 minor=1 nit=0 abc1234", "PASS crit=0 major=0 minor=1 foo abc1234",
+    "PASS crit=0 major=0 minor=1 low=0 low=0 abc1234", "PASS crit=0 major=0 minor=x abc1234", "PASS crit=-1 major=0 minor=0 abc1234",
+    "PASS crit = 0 major = 0 minor = 1 abc1234", "PASS crit=0 major=0 minor=1 ABC1234", "PASS crit=0 major=0 minor=99999999999999999999 abc1234",
+    "PASSED crit=0 major=0 minor=1 abc1234", "the PASS crit=0 major=0 minor=1 abc1234",
+  ]) assert.equal(parseVerdictLine(line), null, line);
+});
+
+test("idea-2827 evaluateVerdictGate: key=value PASS on the tip passes; FAIL, crit/major PASS, stale and tipless fail closed", () => {
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  const rev = { id: "rn-r", title: "Review - Haiku", labels: { profile: "Review - Haiku" } };
+  const gate = (msg, extra = {}) => evaluateVerdictGate({ agent: rev, lastMessage: msg, tip, ...extra });
+  const pass = gate("VERDICT PASS crit=0 major=0 minor=1 9c961780\n\n- Minor: meta has no truncation rule.");
+  assert.equal(pass.code, GATE_EXIT.pass);
+  assert.equal(pass.line, "VERDICT PASS crit=0 major=0 minor=1 9c961780");
+  assert.deepEqual([pass.review.high, pass.review.medium, pass.review.low], [0, 1, 0]);
+  assert.equal(gate("PASS crit=0 major=0 minor=1 low=0 9c961780").code, GATE_EXIT.pass);
+  const fail = gate("VERDICT FAIL crit=1 major=1 minor=0 low=2 9c961780");
+  assert.equal(fail.code, GATE_EXIT.fail);
+  assert.match(fail.reason, /\(2\/0\/2\)/, "reason shows the folded H/M/L counts");
+  assert.equal(gate("PASS crit=0 major=0 minor=1 ea5e2799", { branch: "unit-x" }).code, GATE_EXIT.staleHash);
+  assert.equal(gate("PASS crit=0 major=0 minor=1 aaaaaaa..ea5e2799").code, GATE_EXIT.staleHash);
+  for (const msg of [
+    "VERDICT PASS crit=0 major=0 minor=1", "VERDICT PASS crit=0 major=0 minor=1\nNotes", "PASS 0/0/1",
+  ]) {
+    const r = gate(msg);
+    assert.equal(r.code, GATE_EXIT.noVerdict, msg);
+    assert.match(r.reason, /a verdict line names no tip/, msg);
+  }
+  assert.doesNotMatch(gate("Looks good.").reason, /names no tip/);
+  for (const msg of [
+    "PASS crit=0 major=1 minor=0 9c961780",
+    // a contradictory PASS blocks the whole message, even beside a clean line
+    "PASS crit=1 major=0 minor=0 9c961780\nPASS 0/0/0 9c961780", "PASS 0/0/0 9c961780\nVERDICT PASS crit=0 major=2 minor=0",
+    // a FAIL attempt in the key=value form blocks even when it is tipless or garbled
+    "PASS 0/0/0 9c961780\nVERDICT FAIL crit=1 major=0 minor=0", "PASS 0/0/0 9c961780\nverdict fail crit=1 junk=2 9c961780",
+    "PASS crit=0 major=0 minor=1 foo=1 9c961780", "PASS crit=0 major=0 minor=1 9c961780 extra",
+    "**PASS crit=0 major=0 minor=1 9c961780", "PASS crit=0 major=0 minor=1 9c961780..",
+  ]) assert.equal(gate(msg).code, GATE_EXIT.noVerdict, msg);
+  assert.equal(gate("PASS crit=0 major=0 minor=0 9c961780\nFAIL 0/1/0 9c961780").code, GATE_EXIT.fail, "FAIL wins across forms");
+  assert.equal(gate("VERDICT FAIL crit=0 major=1 minor=0 9c961780\nPASS 0/0/0 9c961780").code, GATE_EXIT.fail);
+  const notReviewer = { id: "rn-i", labels: { profile: "Implement" } };
+  assert.equal(evaluateVerdictGate({ agent: notReviewer, lastMessage: "PASS crit=0 major=0 minor=0 9c961780", tip }).code, GATE_EXIT.notReviewer);
+});
+
+test("idea-2827: repeats count once, equal numeric lines agree, and different counts or targets conflict", () => {
+  const tip = "b".repeat(40);
+  const kv = "VERDICT PASS crit=0 major=0 minor=1 bbbbbbb";
+  for (const [lastMessage, line] of [
+    [`${kv}\nNotes\n${kv}`, kv],
+    [`${kv}\nNotes\nPASS 0/1/0 bbbbbbb`, "PASS 0/1/0 bbbbbbb"],
+    [`PASS 0/0/1/0 bbbbbbb\n${kv}`, kv],
+    [`VERDICT: PASS 0/1/0 bbbbbbb\nPASS crit=0, major=0, minor=1, low=0 bbbbbbb`, "PASS crit=0, major=0, minor=1, low=0 bbbbbbb"],
+  ]) {
+    const gate = evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
+    assert.equal(gate.code, GATE_EXIT.pass, lastMessage);
+    assert.equal(gate.line, line);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line, line);
+    assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).line, line);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).verdictLine, line);
+  }
+  for (const other of [
+    "PASS 0/0/1 bbbbbbb", // 3-count H/M/L: low=1, not minor=1
+    "PASS crit=0 major=0 minor=2 bbbbbbb", "PASS crit=0 major=0 minor=1 low=1 bbbbbbb",
+    "PASS crit=0 major=0 minor=1 aaaaaaa..bbbbbbb", "PASS crit=0 major=0 minor=1 bbbbbbbb",
+  ]) {
+    const lastMessage = [kv, other, kv].join("\n");
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, other);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null, other);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).noVerdict, true, other);
+  }
+});
+
+test("idea-2827 digest and attested record: the key=value line is kept byte-for-byte, stamped, and re-parses", () => {
+  const workerText = "VERDICT PASS crit=0 major=0 minor=1 9c961780\n\n- Minor: meta overflows.";
+  const r = digestVerdictText({ workerText, digestText: "PASS: one minor", reviewer: true, profile: "Review - Haiku" });
+  assert.equal(r.noVerdict, false);
+  assert.equal(r.verdictLine, "VERDICT PASS crit=0 major=0 minor=1 9c961780");
+  assert.equal(r.text, "VERDICT PASS crit=0 major=0 minor=1 9c961780 reviewer=Review - Haiku — one minor");
+  assert.deepEqual(parseVerdictLine(r.text), { verdict: "PASS", high: 0, medium: 1, low: 0, severity: null, hash: "9c961780" });
+  const tipless = digestVerdictText({ workerText: "VERDICT PASS crit=0 major=0 minor=1\nNotes", digestText: "PASS: fine", reviewer: true });
+  assert.equal(tipless.noVerdict, true);
+  const rev = { id: "rn-h", labels: { profile: "Review - Haiku" } };
+  const att = attestedVerdict({ worker: rev, workerText });
+  assert.equal(att.line, "VERDICT PASS crit=0 major=0 minor=1 9c961780");
+  assert.deepEqual(att.findings, [{ severity: "M", category: "other" }], "minor counts as one medium finding");
+  const entry = { type: "done", ts: "2026-12-19T00:00:00Z", verdict: att };
+  assert.equal(latestRecordedVerdict([entry], "9c961780f00dfeedbeefcafe0123456789abcdef")?.verdict, "PASS");
+  assert.equal(reviewVerdict(workerText)?.line, "VERDICT PASS crit=0 major=0 minor=1 9c961780");
 });

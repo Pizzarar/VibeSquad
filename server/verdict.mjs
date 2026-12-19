@@ -29,12 +29,32 @@ const DOCS_SRC = "(?:docs:)?" + REPO_PATH + "\\.md";
 const DOCS_BOUNDARY = "(?![A-Za-z0-9.:/])";
 const VERDICT_CORE = "(PASS|FAIL)[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?|[HhMmLl])[ \\t]+(" + DOCS_SRC + DOCS_BOUNDARY + "|" + TARGET_SRC + ")";
 const VERDICT_LINE_SRC = `^[ \\t]*${VERDICT_PREFIX_SRC}${VERDICT_CORE}`;
-/** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold. */
-export const VERDICT_LINE_RE = new RegExp(VERDICT_LINE_SRC, "m");
 /** Prefix for display, including old stamped digest lines. */
 const LINE_PARSE_RE = new RegExp(VERDICT_LINE_SRC);
 const COMPLETE_LINE_RE = new RegExp(VERDICT_LINE_SRC + BOLD + "[ \\t]*$");
+// idea-2827: the key=value count form cheap tiers write (`VERDICT PASS crit=0 major=0 minor=1 <tip>`, rn-a41bb0c6fe01).
+// Keys map by name onto C/H/M/L: crit=C, major=H, minor=M, low=L (absent low = 0), so it folds like the 4-count form.
+// Words are case-insensitive, the VERDICT prefix may omit its colon, and pairs are separated by spaces or commas. Hex stays
+// lowercase-only (no `i` flag) so a target compares exactly as the numeric form's does. Key validation lives in kvCounts.
+const ci = (word) => [...word].map((c) => `[${c.toUpperCase()}${c.toLowerCase()}]`).join("");
+const KV_SEP = "(?:[ \\t]*,[ \\t]*|[ \\t]+)";
+const KV_PAIR = `(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})=\\d+`;
+const KV_PREFIX_SRC = `${BOLD}[ \\t]*(?:${ci("verdict")}(?:[ \\t]*:[ \\t]*|[ \\t]+)${BOLD}[ \\t]*)?`;
+const KV_HEAD_SRC = `^[ \\t]*${KV_PREFIX_SRC}(${ci("pass")}|${ci("fail")})(?:[ \\t]*[,:][ \\t]*|[ \\t]+)(${KV_PAIR}(?:${KV_SEP}${KV_PAIR}){2,3})`;
+const KV_LINE_SRC = KV_HEAD_SRC + KV_SEP + "(" + DOCS_SRC + DOCS_BOUNDARY + "|" + TARGET_SRC + ")";
+const KV_PARSE_RE = new RegExp(KV_LINE_SRC);
+const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
+/** A key=value verdict with no target (the rn-a41bb0c6fe01 shape): never a verdict, only a clearer NO-VERDICT reason. */
+const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*" + BOLD + "[ \\t]*$");
 const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
+// idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks.
+const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_PREFIX_SRC + ci("fail") + "\\b");
+const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
+/** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
+const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*" + BOLD + "[ \\t]*$");
+/** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold,
+ * or the idea-2827 key=value form. */
+export const VERDICT_LINE_RE = new RegExp(`(?:${VERDICT_LINE_SRC})|(?:${KV_LINE_SRC})`, "m");
 const NON_IMPLEMENTER_REVIEW_PROFILE_RE = /^Review\b/i;
 /** idea-1200: a code-review profile: `Review…` / `Reviewer…` (UX Review(er) profiles are refused before this is read). */
 const REVIEW_PROFILE_RE = /^Review(?:er)?\b/i;
@@ -120,7 +140,7 @@ export function extractVerdictLine(text) {
  * docs targets non-hex so a plan can never be mistaken for a Git commit. */
 export function parseVerdictLine(line) {
   const m = LINE_PARSE_RE.exec(String(line ?? ""));
-  if (!m) return null;
+  if (!m) return parseKvVerdictLine(line);
   const verdict = m[1];
   const sev = m[2];
   const target = m[3];
@@ -137,6 +157,47 @@ export function parseVerdictLine(line) {
   return { verdict, high: null, medium: null, low: null, severity: sev.toUpperCase(), hash };
 }
 
+/** idea-2827: the `crit=N major=N minor=N [low=N]` pairs as C/H/M/L, or null. Each of crit, major and minor exactly once, low
+ * at most once, in any order; an unknown or repeated key, or an unsafe count, is not a verdict. */
+function kvCounts(pairs) {
+  const counts = {};
+  for (const pair of String(pairs).split(/[ \t]*,[ \t]*|[ \t]+/)) {
+    const [key, value] = pair.toLowerCase().split("=");
+    if (!["crit", "major", "minor", "low"].includes(key) || key in counts) return null;
+    counts[key] = Number(value);
+  }
+  const { crit, major, minor, low = 0 } = counts;
+  return [crit, major, minor, low, crit + major].every(Number.isSafeInteger) ? { crit, major, minor, low } : null;
+}
+
+/** idea-2827: the key=value form, folded like `PASS|FAIL C/H/M/L <target>` (H = crit + major). A PASS that reports a crit or
+ * major finding contradicts itself and is not a verdict (scanVerdicts also makes it block the whole message). */
+function parseKvVerdictLine(line) {
+  const m = KV_PARSE_RE.exec(String(line ?? ""));
+  const counts = m && kvCounts(m[2]);
+  if (!counts) return null;
+  const verdict = m[1].toUpperCase();
+  if (verdict === "PASS" && (counts.crit || counts.major)) return null;
+  const target = m[3];
+  const range = target.includes("..") && !isDocsTarget(target) ? target.split("..") : null;
+  return { verdict, high: counts.crit + counts.major, medium: counts.minor, low: counts.low, severity: null, hash: range ? range[1] : target, ...(range && { base: range[0] }) };
+}
+
+/** The parsed prefix of a verdict line (numeric or key=value form), for stamping. */
+function verdictHead(line) {
+  const s = String(line ?? "");
+  const m = LINE_PARSE_RE.exec(s);
+  if (m) return m[0];
+  return parseKvVerdictLine(s) ? KV_PARSE_RE.exec(s)[0] : null;
+}
+
+/** idea-2827: a key=value PASS that reports crit or major findings (with or without a target). */
+function contradictoryKvPass(line) {
+  const m = KV_HEAD_RE.exec(String(line ?? ""));
+  const counts = m && m[1].toUpperCase() === "PASS" && kvCounts(m[2]);
+  return Boolean(counts && (counts.crit || counts.major));
+}
+
 /** idea-382: true when a parsed verdict token is a docs target (`docs:<path>` or a repo-relative `*.md` path),
  * not a hex sha. Same shape as DOCS_SRC, anchored to the whole token. */
 const DOCS_TARGET_RE = new RegExp("^(?:docs:)?" + REPO_PATH + "\\.md$");
@@ -149,9 +210,9 @@ export function isDocsTarget(token) {
 function stampReviewer(line, profile) {
   const p = String(profile ?? "").trim();
   if (!p) return line;
-  const m = LINE_PARSE_RE.exec(String(line ?? ""));
-  if (!m) return line;
-  return `${m[0]} reviewer=${p}${line.slice(m[0].length)}`;
+  const head = verdictHead(line);
+  if (!head) return line;
+  return `${head} reviewer=${p}${line.slice(head.length)}`;
 }
 
 /** The first non-blank line of a message (trailing whitespace dropped), "" when there is none. */
@@ -191,7 +252,8 @@ function scanVerdicts(text) {
     if (!raw.trim() || TRANSPORT_NOISE_RE.test(raw)) continue;
     const verdict = parseVerdictLine(raw);
     if (verdict) entries.push({ line: raw.trimEnd(), verdict });
-    else if (FAIL_ATTEMPT_RE.test(raw)) malformedFail = true;
+    // idea-2827: a key=value FAIL without the colon, or a PASS reporting crit/major findings, blocks like a malformed FAIL.
+    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryKvPass(raw)) malformedFail = true;
   }
   return { entries, malformedFail };
 }
@@ -201,6 +263,11 @@ function scanVerdicts(text) {
 function passKey(entry) {
   const line = entry.line.trim();
   if (entry.verdict.hash.startsWith("plan:")) return line;
+  // idea-2827: a key=value line keys on its folded counts and exact target, so it agrees with the numeric line it equals.
+  if (KV_PARSE_RE.test(line)) {
+    const { verdict, high, medium, low, hash, base } = entry.verdict;
+    return `${verdict} ${high}/${medium}/${low} ${base ? `${base}..` : ""}${hash}`;
+  }
   return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
 }
 
@@ -227,7 +294,7 @@ function effectiveVerdict(text) {
 /** A typed review from the reviewer's own final. Legacy letters and path-only docs
  * carry insufficient evidence. Keep the original line for provenance. */
 function typedReview(match) {
-  if (!match || !COMPLETE_LINE_RE.test(match.line)) return null;
+  if (!match || !(COMPLETE_LINE_RE.test(match.line) || KV_COMPLETE_RE.test(match.line))) return null;
   // A dangling markdown marker may be a truncated reply.
   const markers = match.line.match(/\*\*|__/g);
   if (markers && (markers.length !== 2 || markers[0] !== markers[1])) return null;
@@ -331,7 +398,11 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
     return out(GATE_EXIT.notReviewer, `not a reviewer: ${who} has no Review profile or reviewer title`);
   }
   const review = reviewVerdict(lastMessage);
-  if (!review) return out(GATE_EXIT.noVerdict, "no verdict line: expected one PASS|FAIL H/M/L <tip|base..tip|plan:sha256> with numeric counts");
+  if (!review) {
+    // idea-2827: name the commonest cheap-tier miss (counts but no target) instead of implying there was no line at all.
+    const tipless = String(lastMessage ?? "").split(/\r?\n/).some((l) => KV_TIPLESS_RE.test(l) || NUMERIC_TIPLESS_RE.test(l));
+    return out(GATE_EXIT.noVerdict, `no verdict line${tipless ? " (a verdict line names no tip)" : ""}: expected one PASS|FAIL H/M/L <tip|base..tip|plan:sha256> with numeric counts`);
+  }
   const plan = planSha !== undefined;
   const target = String(plan ? planSha : tip ?? "").trim().toLowerCase();
   if (review.kind !== (plan ? "plan" : "code") || (plan && (branch || tip))) {
