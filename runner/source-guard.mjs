@@ -369,7 +369,7 @@ export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute']);
 // the REVIEW_TOOL_KINDS are granted (a missing tool call or an unknown kind is denied). Shell reads and tests run; file edit
 // tools, shell writes into any git checkout (redirects, rm, mv, sed -i ...) and any git off the read-only allowlist are
 // denied, on top of the worker record guard. Writes outside a checkout (test temp under ~/.cache, /dev/null) stay allowed.
-// Only what reaches session/request_permission is judged: the VS_GIT_READ_ONLY git shim covers git run without asking.
+// Only what reaches session/request_permission is judged: the read-only git shim (applyReadOnlyGitShim) covers git run without asking.
 export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env) {
   const kind = tool && typeof tool === 'object' ? (tool.kind ?? tool.tool_name ?? tool.name) : undefined;
   if (!REVIEW_TOOL_KINDS.includes(kind)) {

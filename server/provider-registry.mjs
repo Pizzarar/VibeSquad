@@ -343,7 +343,7 @@ export const MODEL_FAMILIES = deepFreeze({
  * nativeFolders: the CLI resolves @folder mentions itself.
  * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
  * readOnlyWorker: worker-only adapter (roleModes keys = the only roles it takes; no coordinator seat, no VS MCP); its
- * workers deny file writes and git writes (runner/source-guard.mjs reviewToolRefusal, VS_GIT_READ_ONLY git shim).
+ * workers deny file writes and git writes (runner/source-guard.mjs reviewToolRefusal, generated read-only git shim: runner/git-guard.mjs applyReadOnlyGitShim).
  * readOnlyModes: modes that must be confirmed before the first prompt and that deny every ACP permission request.
  * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
  * for this family; legacyTurnCap keeps old queue overrides readable.
