@@ -118,7 +118,8 @@ test("cold focus at 320px uses the phone safe area with Shell v2 selected", { ti
     await usage.getByRole("button", { name: "Close usage" }).click();
     const phone = page.getByTestId("phone-cockpit");
     assert.ok(await phone.locator(".phone-bar").evaluate(node => parseFloat(getComputedStyle(node).paddingTop) >= 32));
-    assert.ok(await phone.locator(".phone-tabs").evaluate(node => parseFloat(getComputedStyle(node).paddingBottom) >= 16));
+    const cockpitTabs = phone.getByRole("tablist", { name: "Cockpit", exact: true });
+    assert.ok(await cockpitTabs.evaluate(node => parseFloat(getComputedStyle(node).paddingBottom) >= 16));
     assert.equal(await page.getByTestId("shell-v2-frame").count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 320));
   });

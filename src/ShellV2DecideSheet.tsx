@@ -57,10 +57,12 @@ export function ShellV2Decide() {
   const pills = useMemo(() => buildDecisionPills(views, [], items, overrides, proposals), [views, items, overrides, proposals]);
   const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills]);
   const visibleItems = useMemo(() => filterDecisionItems(items, visibleIds), [items, visibleIds]);
-  const count = items.length + Object.values(proposals).reduce((total, count) => total + count, 0);
+  const waitingProposals = [...visibleIds].reduce((total, id) => total + (proposals[id] ?? 0), 0);
+  const totalProposals = Object.values(proposals).reduce((total, count) => total + count, 0);
+  const count = items.length + totalProposals;
 
   return <ShellV2DecideSheet count={count}>
     <BoringDecisionDesk views={views} inWorkspace now={Date.now()} undoMs={APPLY_DELAY_MS}
-      scope={{ overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems: items }} />
+      scope={{ overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems: items, waitingProposals, totalProposals }} />
   </ShellV2DecideSheet>;
 }
