@@ -22,6 +22,8 @@ const VALUE_OPTS = {
   cp: new Set(['-S', '--suffix']),
 };
 
+// idea-2949 M4: join WITHOUT collapsing `..`; `link/../x` must be resolved by real() through the symlink, not lexically first.
+const joinRaw = (base, p) => (path.isAbsolute(p) ? p : `${base ?? '/'}${path.sep}${p}`);
 const exists = (p) => { try { statSync(p); return true; } catch { return false; } };
 const within = (p, root) => { const r = path.relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r)); };
 
@@ -48,9 +50,9 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
     if (t.type === 'op') { segs.push({ words: cur, op: t.op }); cur = []; } else cur.push(t);
   }
   segs.push({ words: cur, op: null });
-  let dir = path.resolve(msysToWin(cwd));
+  let dir = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
   const stack = [];
-  const at = (base, w) => (!w || w.dynamic || !w.text || (base === null && !path.isAbsolute(w.text)) ? null : path.resolve(base ?? '/', msysToWin(w.text)));
+  const at = (base, w) => (!w || w.dynamic || !w.text || (base === null && !path.isAbsolute(w.text)) ? null : joinRaw(base, msysToWin(w.text)));
   const add = (p) => { if (p && !exists(p)) out.push(p); };
   for (const { words, op } of segs) {
     let ws = words;
@@ -105,10 +107,14 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
 /** `p` with symlinks resolved on its nearest existing parent, so a link inside a managed root cannot stand for what it points at. */
 function real(p) {
   const rest = [];
-  for (let d = path.resolve(p); ; d = path.dirname(d)) {
-    try { return path.join(realpathSync(d), ...rest); } catch { /* not there yet */ }
-    if (path.dirname(d) === d) return path.resolve(p);
-    rest.unshift(path.basename(d));
+  // Walk up the RAW path (no lexical `..` collapse): realpath of the nearest existing parent follows symlinks before any `..` applies.
+  let d = path.isAbsolute(p) ? p.replace(/[\\/]+$/, '') || path.sep : path.resolve(p);
+  for (;;) {
+    try { return path.join(realpathSync.native(d), ...rest); } catch { /* not there yet */ }
+    const up = d.slice(0, Math.max(d.lastIndexOf('/'), d.lastIndexOf(path.sep)));
+    if (!up || up === d) return path.resolve(p);
+    rest.unshift(d.slice(up.length + 1));
+    d = up;
   }
 }
 

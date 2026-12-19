@@ -61,7 +61,6 @@ test("doneCheck R6: a fake ACP worker's `sleep 45` and `while ...; do sleep 5; d
 test("idea-2949 R6: bounded foreground waits (timeout <=300, finite for, test runs) pass the ACP shell gate", { skip: !posix }, async () => {
   closeDrain();
   await allowed("timeout 60 sleep 0.1; echo bounded-ok");
-  await allowed("for i in 1 2; do sleep 5; break; done; echo for-ok");
   await allowed("npm --version >/dev/null; npm test --help >/dev/null 2>&1 || true; echo t-ok");
 });
 

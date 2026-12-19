@@ -21,7 +21,7 @@ import { activeDrain, drainHookDecision } from './drain-hook.mjs';
 export const WAIT_SLEEP_MAX_S = 30;
 /** R6: a sleep this long inside a while/until/for loop is a poll loop. Shorter ones (retry-until-up in a test) pass. */
 export const POLL_LOOP_SLEEP_MIN_S = 3;
-/** R6 (idea-2949): a wait with a clear bound is a foreground check, not a heartbeat: a `timeout N` wrapper, or a finite for-loop, totalling at most this many seconds. */
+/** R6 (idea-2949): a simple command that starts with `timeout N` (N at most this many seconds) is a bounded foreground check, not a heartbeat. */
 export const BOUNDED_WAIT_MAX_S = 300;
 const UNIT = { s: 1, m: 60, h: 3600, d: 86400 };
 
@@ -35,7 +35,7 @@ export function sleepSeconds(arg) {
 
 export function pollRefusalText(why) {
   return `vs rule-gate R6: refused (${why}). Waiting is not done with sleep: use \`vs wait <id> --timeout <s>\` (workers) or ` +
-    '`vs watch add <ids...>` and end the turn (leads/Buddies). A bounded foreground check passes: `timeout <=300 ...`, a finite `for` loop totalling <=300s, or an `npm test` / `node --test` / `npx playwright` run.';
+    '`vs watch add <ids...>` and end the turn (leads/Buddies). A command that starts with `timeout <=300 ...` or an `npm test` / `node --test` / `npx playwright` run passes.';
 }
 
 const STRIP = /\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g;
@@ -55,52 +55,48 @@ function loopSpans(src) {
   if (depth > 0) spans.push([start, src.length]);
   return spans;
 }
-const TIMEOUT_CALL = /(?:^|[;&|({`\s])timeout\s+(?:-[-\w=]+\s+)*(\d+(?:\.\d+)?[smhd]?)(?=\s)/g;
-// A foreground test / e2e run (it owns its own waits; its readiness retries are not an agent heartbeat).
-const TEST_RUN = /(?:^|[;&|({`\s])(?:npm\s+(?:run\s+)?(?:test|e2e)\b|npx\s+(?:--\S+\s+)*playwright\b|playwright\s+test\b|node\s+(?:\S+\s+)*--test\b|pytest\b)/;
-const UNBOUNDED_LOOP = /\b(?:while\s+(?:true|:)\b|until\s+(?:false)\b|for\s*\(\(\s*;\s*;\s*\)\))/;
+// idea-2949 (narrow cut): only a simple command that STARTS with `timeout <=300 ...` or a foreground test runner is exempt. No loop or
+// sleep arithmetic: anything else is judged as before, and an ambiguous line is left to the nudge text.
+const TIMEOUT_HEAD = /^timeout\s+(?:-[-\w=]+\s+)*(\d+(?:\.\d+)?[smhd]?)(?=\s)/;
+const TEST_HEAD = /^(?:npm\s+(?:run\s+)?(?:test|e2e)\b|npx\s+(?:--\S+\s+)*playwright\b|playwright\s+test\b|node\s+(?:\S+\s+)*--test\b|pytest\b)/;
+const LEAD_WORDS = /^(?:(?:do|then|else|elif|time|!|\{)\s+|[A-Za-z_]\w*=\S*\s+)+/;
 const SLEEP_CALL = /(?:^|[;&|({`\s])(?:sleep|Start-Sleep)\s+((?:-\w+\s+)?[^\s;&|)}]+)/gi;
 
-/** True when a `timeout` wrapper in `src` caps the command at BOUNDED_WAIT_MAX_S or less. */
-function hasBoundedTimeout(src) {
-  for (const m of src.matchAll(TIMEOUT_CALL)) {
-    const s = sleepSeconds(m[1]);
-    if (s !== null && s > 0 && s <= BOUNDED_WAIT_MAX_S) return true;
-  }
-  return false;
+/** True when the simple command `seg` starts with a timeout wrapper capped at BOUNDED_WAIT_MAX_S, or with a foreground test run. */
+function isBoundedCommand(seg) {
+  const c = seg.trim().replace(LEAD_WORDS, '');
+  const m = TIMEOUT_HEAD.exec(c);
+  if (m) { const s = sleepSeconds(m[1]); return s !== null && s > 0 && s <= BOUNDED_WAIT_MAX_S; }
+  return TEST_HEAD.test(c);
 }
-/** Iterations of a `for x in <list>` loop head whose body starts at `span[0]`, or null when unknown / unbounded. */
-function forIterations(src, [a, b]) {
-  const head = /^for\s+\w+\s+in\s+([^;\n]*)[;\n]/.exec(src.slice(a, b));
-  if (!head) return null;
-  const list = head[1].trim();
-  const brace = /^\{(\d+)\.\.(\d+)\}$/.exec(list);
-  if (brace) return Math.abs(Number(brace[2]) - Number(brace[1])) + 1;
-  const seq = /^\$\(\s*seq\s+(\d+)(?:\s+(\d+))?\s*\)$/.exec(list);
-  if (seq) return seq[2] === undefined ? Number(seq[1]) : Math.abs(Number(seq[2]) - Number(seq[1])) + 1;
-  if (/[$`*]/.test(list)) return null;
-  return list.split(/\s+/).filter(Boolean).length;
+/** `t` with every bounded simple command (split quote-aware on ; & | ( ) { } backtick newline) blanked out. */
+function withoutBoundedCommands(t) {
+  let out = '';
+  let seg = '';
+  let q = '';
+  const flush = () => { out += isBoundedCommand(seg) ? ' '.repeat(seg.length) : seg; seg = ''; };
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (q) { seg += ch; if (ch === '\\' && q === '"') seg += t[++i] ?? ''; else if (ch === q) q = ''; continue; }
+    if (ch === '\\') { seg += ch + (t[++i] ?? ''); continue; }
+    if (ch === "'" || ch === '"') { q = ch; seg += ch; continue; }
+    if (';&|(){}`\n'.includes(ch)) { flush(); out += ch; continue; }
+    seg += ch;
+  }
+  flush();
+  return out;
 }
 
 /** R6 for a whole shell command line (the Claude hook): a long sleep anywhere, or a sleep of POLL_LOOP_SLEEP_MIN_S+ in a loop. */
 export function pollCommandRefusal(command) {
-  const t = String(command ?? '').replace(HEREDOC, '<<_$3\n').replace(COMMENT, '$1');
+  const t = withoutBoundedCommands(String(command ?? '').replace(HEREDOC, '<<_$3\n').replace(COMMENT, '$1'));
   const src = t.replace(STRIP, (s) => (/^["']/.test(s) ? ' _ ' : s)); // quoted text is data; bash -c bodies are rescanned below
   const spans = loopSpans(src);
-  const timeoutBound = hasBoundedTimeout(src);
-  if (timeoutBound) return null; // `timeout 120 bash -c 'until ...; do sleep 5; done'`: the wrapper is the bound
-  const testRun = TEST_RUN.test(src) && !UNBOUNDED_LOOP.test(src);
   for (const m of src.matchAll(SLEEP_CALL)) {
-    const span = spans.find(([a, b]) => m.index >= a && m.index < b);
-    const inLoop = !!span;
+    const inLoop = spans.some(([a, b]) => m.index >= a && m.index < b);
     const operand = m[1].replace(/^-\w+\s+/, ''); // Start-Sleep -Seconds 5
     const s = sleepSeconds(operand);
     if (s === null) continue;
-    if (s <= BOUNDED_WAIT_MAX_S) {
-      if (testRun) continue; // a foreground test run with its own bounded retries
-      const n = span && forIterations(src, span);
-      if (n && n * s <= BOUNDED_WAIT_MAX_S && !UNBOUNDED_LOOP.test(src)) continue; // a finite for-loop with a clear total
-    }
     if (s >= WAIT_SLEEP_MAX_S) return pollRefusalText(`\`sleep ${operand}\` waits ${Number.isFinite(s) ? `${s}s` : 'forever'}, limit ${WAIT_SLEEP_MAX_S}s`);
     if (inLoop && s >= POLL_LOOP_SLEEP_MIN_S) return pollRefusalText(`\`sleep ${operand}\` inside a while/until/for loop is a poll loop`);
   }

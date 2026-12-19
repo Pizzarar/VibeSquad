@@ -100,17 +100,22 @@ test("R6 waiting: a long sleep or a poll loop is refused for the claude hook; th
   assert.equal(acp("command -v sleep").stdout.includes("git-shim"), false, "no sleep shim on the worker PATH");
   claudeAllows("for i in 1 2 3; do echo $i; done; sleep 5");
   claudeAllows("while read l; do echo $l; done < f; sleep 10");
-  claudeRefuses("for i in $(cat list); do sleep 5; done; echo ok", /poll loop/); // unknown iteration count
+  claudeRefuses("for i in $(cat list); do sleep 5; done; echo ok", /poll loop/);
   claudeRefuses("while true; do sleep 5; done", /poll loop/);
-  claudeRefuses("for i in {1..100}; do sleep 5; done", /poll loop/); // 500s total
+  claudeRefuses("for i in {1..100}; do sleep 5; done", /poll loop/);
+  claudeRefuses("for i in 1 2; do sleep 5; done; echo ok", /poll loop/); // idea-2949 round 2: no loop arithmetic, a loop poll stays a poll
   claudeRefuses("timeout 900 bash -c 'sleep 600'", /R6/); // wrapper bound over 300s
-  // idea-2949: bounded foreground waits and test runs pass.
-  claudeAllows("for i in 1 2; do sleep 5; done; echo ok");
-  claudeAllows("for i in {1..20}; do curl -s localhost:1 && break; sleep 5; done");
+  // idea-2949: a command that STARTS with timeout<=300 or a test run passes (command position only).
   claudeAllows("timeout 120 bash -c 'until curl -s localhost:1; do sleep 5; done'");
-  claudeAllows("timeout 60 sleep 45");
-  claudeAllows("npm test -- --queue; sleep 120");
-  claudeAllows("npx playwright test e2e/x.spec.ts; until [ -f out ]; do sleep 10; done");
+  claudeAllows("cd x && timeout 60 sleep 45");
+  claudeAllows("FOO=1 timeout 60 sleep 45");
+  claudeAllows("npm test -- --queue; sleep 20");
+  // M1/M2: the exemption does not leak to the rest of the line.
+  claudeRefuses("echo timeout 60; sleep 120", /R6/);
+  claudeRefuses("timeout 60 true; sleep 120", /R6/);
+  claudeRefuses("npm test -- --queue; sleep 120", /R6/);
+  claudeRefuses("echo npm test; while true; do sleep 5; done", /poll loop/);
+  claudeRefuses("npx playwright test e2e/x.spec.ts; until [ -f out ]; do sleep 10; done", /poll loop/);
   claudeRefuses("npm test; while true; do sleep 10; done", /poll loop/);
   // nested loops opened after do/then/else
   claudeRefuses("while true; do for i in 1 2; do echo; done; sleep 5; done", /poll loop/);
