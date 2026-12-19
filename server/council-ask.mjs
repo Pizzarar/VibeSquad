@@ -57,6 +57,16 @@ export const getCouncilAsksPath = (baseHome) => join(home(baseHome), "council-as
 const sha256 = (s) => createHash("sha256").update(String(s)).digest("hex");
 const AGENT_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
 
+// A persistent/manual cap outranks any usage reading (a healthy 5% sample must not hide it); only acp seats take
+// live usage (explicit opts.usageProviders, else the live quota); legacy CLI/HTTP seats always get an empty list.
+function seatCapped(family, acp, opts) {
+  const base = acp ? { ...opts, explicitPick: true } : opts;
+  const manual = isProviderOverQuota(family, [], undefined, base);
+  if (manual.overQuota && /manual cap/.test(manual.capDetail ?? "")) return true;
+  if (!acp) return manual.overQuota;
+  return isProviderOverQuota(family, opts.usageProviders ?? liveQuotaUsage({ home: opts.baseHome }), undefined, base).overQuota;
+}
+
 /** Every guest seat the registry knows: active / trial rows of the built-in providers, with availability and the reason. */
 export function guestSeats(capOpts = {}) {
   const opts = { useDiskCaps: true, ...capOpts };
@@ -74,7 +84,7 @@ export function guestSeats(capOpts = {}) {
       seat.priceKind = seat.pricing ? (seat.pricing.input || seat.pricing.output ? "priced" : "free") : "unknown";
       if (isModelHardDisabled(provider, row.id, opts)) seat.reason = "disabled";
       // The owner's pick is explicit, so an unread grok-sub usage meter does not block; a cap, a disable or a known-full pool does.
-      else if (isProviderOverQuota(spawnFamily(provider, row.id), opts.usageProviders ?? (acp ? liveQuotaUsage({ home: opts.baseHome }) : []), undefined, acp ? { ...opts, explicitPick: true } : opts).overQuota) seat.reason = "capped";
+      else if (seatCapped(spawnFamily(provider, row.id), acp, opts)) seat.reason = "capped";
       else if (tools === null) {
         seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
       } else seat.available = true;

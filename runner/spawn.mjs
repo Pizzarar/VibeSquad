@@ -112,7 +112,7 @@ export function killTree(child, { platform = process.platform, spawnImpl = spawn
 // posixKillTree with SIGKILL: the process group (a background shell is usually its leader), else a leaf-first /proc
 // descendant walk; never pid <= 1, this process or its ancestors ('refused' -> false). A pending SIGTERM grace on the same pid
 // escalates now. Callers pass only pids a fresh probe saw under the agent. posix holds test overrides (readTable, selfPid, ...).
-export function killPidTree(pid, { platform = process.platform, spawnImpl = spawn, killImpl = process.kill.bind(process), posix = {} } = {}) {
+export function killPidTree(pid, { platform = process.platform, spawnImpl = spawn, killImpl = process.kill.bind(process), posix = {}, onDone } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (platform !== 'win32') {
     if (pid <= 1) return false; // never kill(-1) (every process we may signal) or init
@@ -123,10 +123,22 @@ export function killPidTree(pid, { platform = process.platform, spawnImpl = spaw
       const k = spawnImpl('taskkill', ['/pid', String(pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' });
       k.on?.('error', () => { try { killImpl(pid); } catch { /* gone */ } });
       k.unref?.();
+      if (onDone) { let called = false; const once = () => { if (!called) { called = true; onDone(); } }; k.on?.('close', once); k.on?.('error', once); }
       return true;
     } catch { /* fall through */ }
   }
   try { killImpl(-pid, 'SIGKILL'); return true; } catch { /* not a group leader */ }
   try { killImpl(pid, 'SIGKILL'); } catch { /* already gone */ }
   return true;
+}
+
+// killPidTree, resolved once the tree kill finished (Windows: taskkill exited, bounded by timeoutMs; POSIX kills are synchronous).
+export function killPidTreeWait(pid, { timeoutMs = 5000, ...opts } = {}) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+    const done = () => { clearTimeout(timer); resolve(); };
+    const sync = killPidTree(pid, { ...opts, onDone: done });
+    if (!sync || (opts.platform ?? process.platform) !== 'win32') done();
+  });
 }

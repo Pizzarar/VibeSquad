@@ -4,7 +4,7 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,7 +103,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 const waitDead = async (pid) => { for (let i = 0; i < 60 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50)); return !alive(pid); };
 
 test("M1: an unconfirmed or wrong mode refuses the run; no prompt is sent", async () => {
-  for (const mode of ["nomode", "wrongmode"]) {
+  for (const mode of ["nomode", "wrongmode", "otherses", "conflict"]) {
     const out = path.join(work, `m1-${mode}.jsonl`);
     const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn(mode, out), capOpts: base, timeoutMs: 8000 });
     assert.equal(r.ok, false, mode);
@@ -181,4 +181,52 @@ test("M3: an acp run always writes a usage meter; an interrupted run leaves mete
   files = fs.readdirSync(dir);
   assert.equal(files.length, 2);
   assert.ok(files.some((f) => evs(f).some((e) => e.type === "meter_interrupted")));
+});
+
+test("M1b: a mode notification for another session, or one conflicting with the set_mode reply, never confirms", async () => {
+  // covered by the M1 loop above (otherses / conflict); the positive path still confirms for our own session
+  const out = path.join(work, "m1b-ok.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("ok", out), capOpts: base, timeoutMs: 5000 });
+  assert.equal(r.ok, true, r.error);
+});
+
+test("M2b: a healthy usage reading does not override a persistent manual cap; usageProviders never touch legacy seats", () => {
+  const home = mkdtempSync(path.join(work, "capdisk-"));
+  writeFileSync(path.join(home, "capped-providers.json"), JSON.stringify({ "grok-sub": { reason: "manual cap", updatedAt: new Date().toISOString() } }));
+  const healthy = [{ id: "grok-sub", status: "ok", usedPct: 5, checkedAt: Date.now() }];
+  const o = { disabledProviders: [], cappedProviders: {}, baseHome: home, cappedProvidersPath: path.join(home, "capped-providers.json"), useDiskCaps: true, usageProviders: healthy };
+  assert.equal(council.findSeat(SEAT, o).reason, "capped");
+  // legacy seat: explicit full usage must not change it (it previously got an empty usage list)
+  const legacy = council.guestSeats({ ...base, usageProviders: [{ id: "claude", status: "ok", usedPct: 100, checkedAt: Date.now() }, { id: "gemini", status: "ok", usedPct: 100, checkedAt: Date.now() }, { id: "codex", status: "ok", usedPct: 100, checkedAt: Date.now() }] }).filter((s) => s.provider !== "grok");
+  const none = council.guestSeats(base).filter((s) => s.provider !== "grok");
+  assert.deepEqual(legacy.map((s) => [s.provider, s.model, s.reason]), none.map((s) => [s.provider, s.model, s.reason]));
+});
+
+test("M4b: the throwaway dir survives until the child closes; an expired wait leaves it and logs", async () => {
+  const { runGuestAcp } = await import("../server/guest-acp.mjs");
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const entry = PROVIDERS.grok;
+  const mk = (closeAfterMs) => () => {
+    const c = new EventEmitter();
+    c.stdin = new PassThrough(); c.stdout = new PassThrough(); c.stderr = new PassThrough();
+    c.pid = undefined; c.exitCode = null; c.signalCode = null; c.kill = () => {
+      if (closeAfterMs != null) setTimeout(() => { c.exitCode = 0; c.emit("exit", 0); c.emit("close", 0); }, closeAfterMs);
+      return true;
+    };
+    return c;
+  };
+  for (const [closeAfter, closeWait, expectGone] of [[400, 3000, true], [null, 300, false]]) {
+    const root = mkdtempSync(path.join(work, "reap-"));
+    const logs = [];
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("stop")), 100);
+    const p = runGuestAcp(entry, "grok-sub/grok-4.7", { prompt: "x", spawnImpl: mk(closeAfter), signal: ac.signal, tmpRoot: root, closeWaitMs: closeWait, log: (e, d) => logs.push(e) }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 250));
+    const dirs = () => readdirSync(root).filter((n) => n.startsWith("vs-guest-acp-"));
+    assert.equal(dirs().length, 1, "dir still exists before the child closes");
+    await p;
+    assert.equal(dirs().length, expectGone ? 0 : 1, expectGone ? "removed after close" : "left in place when close not confirmed");
+    assert.equal(logs.includes("cleanup-deferred"), !expectGone);
+  }
 });

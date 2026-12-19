@@ -15,6 +15,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (m.method === "session/set_mode") {
     note({ mode: m.params.modeId });
     if (mode === "wrongmode") out({ id: m.id, result: { modes: { currentModeId: "default" } } });
+    else if (mode === "otherses") { out({ id: m.id, result: {} }); out({ method: "session/update", params: { sessionId: "other", update: { sessionUpdate: "current_mode_update", currentModeId: m.params.modeId } } }); }
+    else if (mode === "conflict") { out({ id: m.id, result: { modes: { currentModeId: "default" } } }); out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: m.params.modeId } } }); }
     else if (mode === "nomode") out({ id: m.id, result: {} });
     else { out({ id: m.id, result: {} }); out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: m.params.modeId } } }); }
   }

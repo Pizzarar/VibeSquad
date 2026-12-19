@@ -8,7 +8,8 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { killPidTree, killTree, spawnNoShell } from "../runner/spawn.mjs";
+import { modeConfirmed, replyMode } from "../runner/acp-mode-confirm.mjs";
+import { killPidTreeWait, killTree, spawnNoShell } from "../runner/spawn.mjs";
 import { grokBuildModelId } from "./provider-registry.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
@@ -18,15 +19,16 @@ const CLOSE_WAIT_MS = 5000;
 export const GUEST_ACP_MAX_RAW_BYTES = 16 * 1024 * 1024;
 
 // Kill the whole process tree (even after the leader exited: descendants outlive it in its group) and wait for it to close.
-async function reapChild(child) {
-  if (!child) return;
-  if (child.pid) killPidTree(child.pid); else killTree(child);
-  if (child.exitCode !== null && child.exitCode !== undefined || child.signalCode) return;
-  await new Promise((resolve) => {
-    const timer = setTimeout(resolve, CLOSE_WAIT_MS);
-    timer.unref?.();
-    child.once("close", () => { clearTimeout(timer); resolve(); });
-    child.once("exit", () => { clearTimeout(timer); resolve(); });
+// Returns true only when the child is confirmed closed; false = the bounded wait expired (caller must not delete the dir).
+export async function reapChild(child, { closeWaitMs = CLOSE_WAIT_MS } = {}) {
+  if (!child) return true;
+  if (child.pid) await killPidTreeWait(child.pid); else killTree(child);
+  if (child.exitCode !== null && child.exitCode !== undefined || child.signalCode) return true;
+  return await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), closeWaitMs);
+    const closed = () => { clearTimeout(timer); resolve(true); };
+    child.once("close", closed);
+    child.once("exit", closed);
   });
 }
 
@@ -50,7 +52,7 @@ function acpGuestEnv(extra = {}) {
 }
 
 /** spec = registry oneShotGuest ({ kind: "acp", cli, args, mode }); log(event, data) records every denied request / tool call. */
-export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES } = {}) {
+export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES } = {}) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const modelId = grokBuildModelId(model);
@@ -67,7 +69,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     if (child.pid) onDispatch?.();
     else child.once("spawn", () => onDispatch?.());
     return await new Promise((resolve, reject) => {
-      let nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode;
+      let sessionId, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode;
       const pending = new Map();
       const fail = (e) => { if (!done) { done = true; reject(e); } };
       abort = () => { fail(signal.reason ?? new Error("aborted")); killTree(child); };
@@ -93,7 +95,8 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           }
         } else if (m.method === "session/update") {
           const u = m.params?.update;
-          if (u?.sessionUpdate === "current_mode_update") { reportedMode = u.currentModeId; wakeMode?.(); }
+          if (u?.sessionUpdate === "current_mode_update") {
+            if (!sessionId || m.params?.sessionId !== sessionId) return; reportedMode = u.currentModeId; wakeMode?.(); }
           else if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
           else if (u?.sessionUpdate === "tool_call") log("tool-call", { id: String(u.toolCallId ?? ""), tool: typeof u.title === "string" ? u.title.slice(0, 200) : null, kind: u.kind ?? null });
         } else if (m.id !== undefined && pending.has(m.id)) {
@@ -126,7 +129,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
       (async () => {
         await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
         const s = await request("session/new", { cwd, mcpServers: [] });
-        const sessionId = s?.sessionId;
+        sessionId = s?.sessionId;
         if (!sessionId) throw new Error("ACP session/new returned no sessionId");
         const mode = spec.mode ?? "ask";
         if (!(s.modes?.availableModes ?? []).some((x) => x.id === mode)) throw new Error(`guest ACP does not offer mode ${mode}`);
@@ -134,14 +137,13 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         if ((reportedMode ?? s.modes?.currentModeId) !== mode) {
           reportedMode = undefined;
           const state = await request("session/set_mode", { sessionId, modeId: mode });
-          let current = state?.modes?.currentModeId ?? state?.currentModeId;
+          const current = replyMode(state);
           if (!current && !reportedMode) {
             await new Promise((resolve) => { const t = setTimeout(resolve, MODE_CONFIRM_MS); t.unref?.(); wakeMode = () => { clearTimeout(t); resolve(); }; });
             wakeMode = undefined;
           }
           if (done) return;
-          current = reportedMode ?? current;
-          if (current !== mode || (state?.sessionId != null && state.sessionId !== sessionId)) throw new Error(`guest ACP did not confirm mode ${mode}`);
+          if (!modeConfirmed({ mode, reported: reportedMode, state, sessionId })) throw new Error(`guest ACP did not confirm mode ${mode}`);
         }
         if (s.models?.currentModelId !== modelId) {
           if (!(s.models?.availableModels ?? []).some((x) => x.modelId === modelId)) throw new Error(`guest ACP model ${modelId} unavailable`);
@@ -155,7 +157,8 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     });
   } finally {
     if (abort) signal?.removeEventListener("abort", abort);
-    await reapChild(child);
-    await removeRoot(root, log);
+    const closed = await reapChild(child, { closeWaitMs: closeWaitMs ?? CLOSE_WAIT_MS });
+    if (closed) await removeRoot(root, log);
+    else { try { log("cleanup-deferred", { dir: root, reason: "guest process tree not confirmed closed; dir left in place for retry" }); } catch { /* logging only */ } console.error(`guest-acp: process tree not confirmed closed, leaving ${root} in place`); }
   }
 }
