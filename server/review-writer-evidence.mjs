@@ -1,6 +1,7 @@
 // idea-1782 / idea-1785 (@bug): the evidence review-writer.mjs judges writer runs by: the branch's commits from git and each
 // candidate run's activity from its runner log. Both are records the Review caller cannot forge (the runner writes the log;
-// git holds the commits). Read-only: `git log` / `rev-parse` / `merge-base` in the spawn's repo and runner log files.
+// git holds the commits). Read-only: `git log` / `rev-parse` / `merge-base` in the spawn's repo, runner log files, and
+// (idea-2950 A) one `git status` + the HEAD / stash reflog files of each candidate run's worktree (observeRunWorktrees).
 // Anything unreadable returns null (the caller then counts every candidate run, the pre-1782 rule).
 import fs from "node:fs";
 import path from "node:path";
