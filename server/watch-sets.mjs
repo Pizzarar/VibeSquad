@@ -24,7 +24,9 @@ import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { isDigestAgent, isRetiredRole } from "./identity.mjs";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
-import { VERDICT_PREFIX_SRC, isReviewerAgent, reviewVerdict, stripUnverifiedPrefix } from "./verdict.mjs";
+// rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
+// including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
+import { VERDICT_PREFIX_SRC, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix } from "./verdict.mjs";
 
 export const WATCH_KINDS = Object.freeze(["agent", "suite", "restart"]);
 export const DEFAULT_STALL_MIN = 15;
@@ -64,8 +66,6 @@ const VERDICT_RE = new RegExp(`^\\s*(?:UNVERIFIED\\b.*?:\\s*)?${VERDICT_PREFIX_S
 export const COVER_AFTER_FIRE_MS = 600_000;
 /** idea-366: the cover window when the agent's turn start is unknown (agents map is in-memory: empty after a server restart). idea-351's value. */
 export const COVER_UNKNOWN_TURN_MS = 120_000;
-/** Same set as agent-duties' FAIL_RE (`\b(?:FAIL(?:ED)?|NO-VERDICT)\b`): a NO-VERDICT reviewer report is not a covered PASS. */
-const FAIL_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
 const MANAGER_ROLES = new Set(["lead", "brainstorm", "buddy", "overlord"]);
 
 const vsHome = (home) => path.resolve(home || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"));
@@ -1154,7 +1154,7 @@ export function createWatchEngine({
       const recentlyFired = (set) => set.firedAt && !set.cancelledAt && nowMs - timeOf(set.firedAt) <= COVER_AFTER_FIRE_MS;
       // A fired set only takes an entry that fireCovers() says is the already-delivered report of a done item.
       const hitsOf = (set) => set.items.filter((i) => i.kind === "agent" && ids.includes(i.ref) && (!set.firedAt || fireCovers(set, i)));
-      const coverable = entry.type === "done" && !FAIL_RE.test(String(entry.text ?? ""));
+      const coverable = entry.type === "done" && !reportsFailure(entry.text);
       for (const set of reload().sets.filter((x) => isOpen(x) || (coverable && recentlyFired(x)))) {
         if (Number.isFinite(ts) && ts < timeOf(set.createdAt)) continue;
         if (entry.agent === set.owner) continue; // the owner's own entries never wake it anyway
@@ -1213,7 +1213,7 @@ export function createWatchEngine({
     for (const id of setIds ?? []) {
       const set = cache.sets.find((s) => s.id === id);
       if (!set || (set.cancelledAt && !set.firedAt)) continue;
-      const coverable = entry.type === "done" && !FAIL_RE.test(String(entry.text ?? ""));
+      const coverable = entry.type === "done" && !reportsFailure(entry.text);
       const ids = refsOf(entry);
       for (const item of set.items) {
         if (item.kind !== "agent" || !ids.includes(item.ref)) continue;

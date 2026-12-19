@@ -1,15 +1,26 @@
 // B4: a binding code review names a tip or base..tip, a plan review names plan:<SHA-256>.
 // A digest can display older formats, but cannot supply a missing verdict or change its outcome.
-// Keep the prefix parser for historical logs and reviewer stamps. Only a complete numeric
-// line from the reviewer can authorize a PASS (see reviewVerdict below).
+// Keep the prefix parser for historical logs and reviewer stamps. Only a complete typed line from the reviewer can authorize
+// a PASS: numeric `PASS H/M/L` or `C/H/M/L`, or the idea-2827 `crit=N major=N minor=N [low=N]` form, plus a target (see
+// reviewVerdict below).
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { canonicalFamily } from "./provider-registry.mjs";
 import { FINDING_CATEGORIES } from "./review-rule.mjs";
 import { coalesceReplies } from "./reply-coalesce.mjs";
-const BOLD = "(?:\\*\\*|__)?";
+/** rn-f1a71bf4c7cd M1: the one emphasis-marker set. A PASS line accepts each character doubled (bold `**` / `__`); the FAIL-attempt
+ * check accepts each one single or doubled, so every wrapper a PASS accepts is also a FAIL attempt, for asterisks and underscores alike. */
+export const EMPHASIS_CHARS = Object.freeze(["*", "_"]);
+const reEsc = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const BOLD_MARK = `(?:${EMPHASIS_CHARS.map((c) => reEsc(c + c)).join("|")})`;
+const BOLD = BOLD_MARK + "?";
+/** Any marker the FAIL-attempt check tolerates: a superset of BOLD_MARK (doubled first, so `**` is one marker). */
+const EMPH_MARK = `(?:${EMPHASIS_CHARS.map((c) => `${reEsc(c + c)}|${reEsc(c)}`).join("|")})`;
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
-export const VERDICT_PREFIX_SRC = `${BOLD}[ \\t]*(?:VERDICT[ \\t]*:[ \\t]*${BOLD}[ \\t]*)?`;
+// rn-41e0d915d4a8 M2: an optional marker owns the whitespace run after it (`(?:**[ \\t]*)?`), never `[ \\t]*(?:**)?[ \\t]*`, so
+// each whitespace run is consumed once and a long near-miss line cannot backtrack polynomially. Callers put `[ \\t]*` first.
+const verdictPrefix = (mark) => `(?:${mark}[ \\t]*)?(?:VERDICT[ \\t]*:[ \\t]*(?:${mark}[ \\t]*)?)?`;
+export const VERDICT_PREFIX_SRC = verdictPrefix(BOLD_MARK);
 // Consume the entire target. Never read the base of a malformed range as a reviewed tip.
 const SHA_SRC = "(?:[0-9a-f]{7,40}|[0-9a-f]{64})";
 // Historical scorecard entries end the verdict sentence with a period. Look
@@ -29,12 +40,41 @@ const DOCS_SRC = "(?:docs:)?" + REPO_PATH + "\\.md";
 const DOCS_BOUNDARY = "(?![A-Za-z0-9.:/])";
 const VERDICT_CORE = "(PASS|FAIL)[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?|[HhMmLl])[ \\t]+(" + DOCS_SRC + DOCS_BOUNDARY + "|" + TARGET_SRC + ")";
 const VERDICT_LINE_SRC = `^[ \\t]*${VERDICT_PREFIX_SRC}${VERDICT_CORE}`;
-/** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold. */
-export const VERDICT_LINE_RE = new RegExp(VERDICT_LINE_SRC, "m");
 /** Prefix for display, including old stamped digest lines. */
 const LINE_PARSE_RE = new RegExp(VERDICT_LINE_SRC);
 const COMPLETE_LINE_RE = new RegExp(VERDICT_LINE_SRC + BOLD + "[ \\t]*$");
-const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
+// idea-2827: the key=value count form cheap tiers write (`VERDICT PASS crit=0 major=0 minor=1 <tip>`, rn-a41bb0c6fe01).
+// Keys map by name onto C/H/M/L: crit=C, major=H, minor=M, low=L (absent low = 0), so it folds like the 4-count form.
+// Words are case-insensitive, the VERDICT prefix may omit its colon, and pairs are separated by spaces or commas. Hex stays
+// lowercase-only (no `i` flag) so a target compares exactly as the numeric form's does. Key validation lives in kvCounts.
+const ci = (word) => [...word].map((c) => `[${c.toUpperCase()}${c.toLowerCase()}]`).join("");
+const KV_SEP = "(?:[ \\t]*,[ \\t]*|[ \\t]+)";
+const KV_PAIR = `(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})=\\d+`;
+const kvPrefix = (mark) => `(?:${mark}[ \\t]*)?(?:${ci("verdict")}(?:[ \\t]*:[ \\t]*|[ \\t]+)(?:${mark}[ \\t]*)?)?`;
+const KV_PREFIX_SRC = kvPrefix(BOLD_MARK);
+const KV_HEAD_SRC = `^[ \\t]*${KV_PREFIX_SRC}(${ci("pass")}|${ci("fail")})(?:[ \\t]*[,:][ \\t]*|[ \\t]+)(${KV_PAIR}(?:${KV_SEP}${KV_PAIR}){2,3})`;
+const KV_LINE_SRC = KV_HEAD_SRC + KV_SEP + "(" + DOCS_SRC + DOCS_BOUNDARY + "|" + TARGET_SRC + ")";
+const KV_PARSE_RE = new RegExp(KV_LINE_SRC);
+const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
+/** A key=value verdict with no target (the rn-a41bb0c6fe01 shape): never a verdict, only a clearer NO-VERDICT reason. */
+const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
+// rn-f1a71bf4c7cd M1: FAIL may run straight into a closing marker (`__FAIL__`): a marker, not a word character, ends the word.
+const FAIL_END = `(?:${EMPH_MARK}(?![A-Za-z0-9_])|(?![A-Za-z0-9_]))`;
+const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefix(EMPH_MARK) + "FAIL" + FAIL_END, "i");
+// idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks. Only a
+// verdict-shaped tail counts: any key=value / key: shaped token, recognized or not (`crit=`, `high=1`, `severity: major`,
+// `plan:`), so a count clause is a FAIL attempt before its keys are validated (rn-41e0d915d4a8 M1); a known count key before a
+// number (`minor 1`), a number, a letter severity before a sha, a sha, or nothing at all. The clause may follow bold, a comma,
+// colon, semicolon, en/em dash, ` - ` or `(`. Prose such as `Verdict FAIL is not warranted` or `verdict fail-closed` is not an attempt.
+const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})[ \\t]*\\d|\\d|[HhMmLl][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b`;
+const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + kvPrefix(EMPH_MARK) + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
+  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
+const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
+/** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
+const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
+/** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold,
+ * or the idea-2827 key=value form. */
+export const VERDICT_LINE_RE = new RegExp(`(?:${VERDICT_LINE_SRC})|(?:${KV_LINE_SRC})`, "m");
 const NON_IMPLEMENTER_REVIEW_PROFILE_RE = /^Review\b/i;
 /** idea-1200: a code-review profile: `Review…` / `Reviewer…` (UX Review(er) profiles are refused before this is read). */
 const REVIEW_PROFILE_RE = /^Review(?:er)?\b/i;
@@ -120,7 +160,7 @@ export function extractVerdictLine(text) {
  * docs targets non-hex so a plan can never be mistaken for a Git commit. */
 export function parseVerdictLine(line) {
   const m = LINE_PARSE_RE.exec(String(line ?? ""));
-  if (!m) return null;
+  if (!m) return parseKvVerdictLine(line);
   const verdict = m[1];
   const sev = m[2];
   const target = m[3];
@@ -137,6 +177,48 @@ export function parseVerdictLine(line) {
   return { verdict, high: null, medium: null, low: null, severity: sev.toUpperCase(), hash };
 }
 
+/** idea-2827: the `crit=N major=N minor=N [low=N]` pairs as C/H/M/L, or null. Each of crit, major and minor exactly once, low
+ * at most once, in any order; an unknown or repeated key, or an unsafe count, is not a verdict. */
+function kvCounts(pairs) {
+  const counts = {};
+  // The head regex already checked each separator (spaces, or one comma); splitting on the run stays linear (M2).
+  for (const pair of String(pairs).split(/[ \t,]+/)) {
+    const [key, value] = pair.toLowerCase().split("=");
+    if (!["crit", "major", "minor", "low"].includes(key) || key in counts) return null;
+    counts[key] = Number(value);
+  }
+  const { crit, major, minor, low = 0 } = counts;
+  return [crit, major, minor, low, crit + major].every(Number.isSafeInteger) ? { crit, major, minor, low } : null;
+}
+
+/** idea-2827: the key=value form, folded like `PASS|FAIL C/H/M/L <target>` (H = crit + major). A PASS that reports a crit or
+ * major finding contradicts itself and is not a verdict (scanVerdicts also makes it block the whole message). */
+function parseKvVerdictLine(line) {
+  const m = KV_PARSE_RE.exec(String(line ?? ""));
+  const counts = m && kvCounts(m[2]);
+  if (!counts) return null;
+  const verdict = m[1].toUpperCase();
+  if (verdict === "PASS" && (counts.crit || counts.major)) return null;
+  const target = m[3];
+  const range = target.includes("..") && !isDocsTarget(target) ? target.split("..") : null;
+  return { verdict, high: counts.crit + counts.major, medium: counts.minor, low: counts.low, severity: null, hash: range ? range[1] : target, ...(range && { base: range[0] }) };
+}
+
+/** The parsed prefix of a verdict line (numeric or key=value form), for stamping. */
+function verdictHead(line) {
+  const s = String(line ?? "");
+  const m = LINE_PARSE_RE.exec(s);
+  if (m) return m[0];
+  return parseKvVerdictLine(s) ? KV_PARSE_RE.exec(s)[0] : null;
+}
+
+/** idea-2827: a key=value PASS that reports crit or major findings (with or without a target). */
+function contradictoryKvPass(line) {
+  const m = KV_HEAD_RE.exec(String(line ?? ""));
+  const counts = m && m[1].toUpperCase() === "PASS" && kvCounts(m[2]);
+  return Boolean(counts && (counts.crit || counts.major));
+}
+
 /** idea-382: true when a parsed verdict token is a docs target (`docs:<path>` or a repo-relative `*.md` path),
  * not a hex sha. Same shape as DOCS_SRC, anchored to the whole token. */
 const DOCS_TARGET_RE = new RegExp("^(?:docs:)?" + REPO_PATH + "\\.md$");
@@ -149,9 +231,9 @@ export function isDocsTarget(token) {
 function stampReviewer(line, profile) {
   const p = String(profile ?? "").trim();
   if (!p) return line;
-  const m = LINE_PARSE_RE.exec(String(line ?? ""));
-  if (!m) return line;
-  return `${m[0]} reviewer=${p}${line.slice(m[0].length)}`;
+  const head = verdictHead(line);
+  if (!head) return line;
+  return `${head} reviewer=${p}${line.slice(head.length)}`;
 }
 
 /** The first non-blank line of a message (trailing whitespace dropped), "" when there is none. */
@@ -187,20 +269,64 @@ function lastLine(text) {
 function scanVerdicts(text) {
   const entries = [];
   let malformedFail = false;
+  let firstFail = null; // the first line that reads as a FAIL (parsed or malformed), for the digests (rn-50c9aed38f39 M1)
   for (const raw of String(text ?? "").split(/\r?\n/)) {
     if (!raw.trim() || TRANSPORT_NOISE_RE.test(raw)) continue;
     const verdict = parseVerdictLine(raw);
-    if (verdict) entries.push({ line: raw.trimEnd(), verdict });
-    else if (FAIL_ATTEMPT_RE.test(raw)) malformedFail = true;
+    if (verdict) {
+      entries.push({ line: raw.trimEnd(), verdict });
+      if (verdict.verdict === "FAIL") firstFail ??= raw.trim();
+    }
+    // idea-2827: a key=value FAIL without the colon, or a PASS reporting crit/major findings, blocks like a malformed FAIL.
+    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryKvPass(raw)) {
+      malformedFail = true;
+      firstFail ??= raw.trim();
+    }
   }
-  return { entries, malformedFail };
+  return { entries, malformedFail, firstFail };
+}
+
+/** The legacy uppercase failure words (agent-duties' archive sweep and watch-sets' coverage check used this alone). */
+const FAILURE_WORD_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
+/** rn-f1a71bf4c7cd L1: a report that names a failure, for the archive sweep and watch coverage: the uppercase FAIL / FAILED /
+ * NO-VERDICT word anywhere, or any line the gate reads as a FAIL (a parsed FAIL, a lowercase or garbled compact FAIL, an
+ * emphasis-wrapped FAIL, a PASS reporting crit/major findings), also after an `UNVERIFIED (...):` digest prefix. */
+export function reportsFailure(text) {
+  const s = String(text ?? "");
+  return FAILURE_WORD_RE.test(s) || failureVerdictLine(s) !== null;
+}
+
+/** rn-50c9aed38f39 M1: the first line reportsFailure reads as a FAIL verdict (a parsed FAIL, or a FAIL attempt the gate cannot
+ * parse: bare, lowercase, emphasis-wrapped, `VERDICT: FAIL ...`, a PASS reporting crit/major), trimmed, or null. The verdict
+ * half of reportsFailure (prose that merely says "FAILED" is not a verdict line). Digest paths use it so a FAIL attempt is
+ * never rewritten into a passing label. */
+export function failureVerdictLine(text) {
+  const s = String(text ?? "");
+  for (const t of [s, stripUnverifiedPrefix(s)]) {
+    const { firstFail } = scanVerdicts(t);
+    if (firstFail) return firstFail;
+  }
+  return null;
+}
+
+/** The digest label for a worker FAIL line that a digest would otherwise drop: the line as-is when it already leads with the
+ * uppercase FAIL word, else `FAIL: <line>`, so reportsFailure reads it as a failure even after truncation. */
+export function failureDigestLabel(line) {
+  const l = String(line ?? "").trim();
+  return /^FAIL\b/.test(l) ? l : `FAIL: ${l}`;
 }
 
 // Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
 // Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
+// Commit tips and plan: targets fold alike (rn-41e0d915d4a8 L1): `VERDICT: PASS 0/0/0/0 plan:<sha>`, `PASS 0/0/0 plan:<sha>`
+// and `PASS crit=0 major=0 minor=0 plan:<sha>` agree.
 function passKey(entry) {
   const line = entry.line.trim();
-  if (entry.verdict.hash.startsWith("plan:")) return line;
+  // idea-2827: a key=value line keys on its folded counts and exact target, so it agrees with the numeric line it equals.
+  if (KV_PARSE_RE.test(line)) {
+    const { verdict, high, medium, low, hash, base } = entry.verdict;
+    return `${verdict} ${high}/${medium}/${low} ${base ? `${base}..` : ""}${hash}`;
+  }
   return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
 }
 
@@ -210,7 +336,7 @@ function effectiveVerdict(text) {
   if (fail) return fail;
   if (malformedFail) return null;
   // Preserve lone legacy lines for display. Among multiple PASS attempts only
-  // complete numeric lines count. Distinct spellings can fold to the same counts.
+  // complete typed lines (numeric or key=value) count. Distinct spellings can fold to the same counts.
   if (entries.length === 1) return entries[0];
   const [first, ...rest] = entries.filter(typedReview);
   if (!first) return null;
@@ -227,7 +353,7 @@ function effectiveVerdict(text) {
 /** A typed review from the reviewer's own final. Legacy letters and path-only docs
  * carry insufficient evidence. Keep the original line for provenance. */
 function typedReview(match) {
-  if (!match || !COMPLETE_LINE_RE.test(match.line)) return null;
+  if (!match || !(COMPLETE_LINE_RE.test(match.line) || KV_COMPLETE_RE.test(match.line))) return null;
   // A dangling markdown marker may be a truncated reply.
   const markers = match.line.match(/\*\*|__/g);
   if (markers && (markers.length !== 2 || markers[0] !== markers[1])) return null;
@@ -316,6 +442,13 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
   if (reviewer) {
     return { text: `NO-VERDICT: ${summary || "reviewer's final message has no PASS|FAIL H/M/L <hash> line"}`, verdictLine: null, mismatch: false, noVerdict: true };
   }
+  // rn-50c9aed38f39 M1: a non-reviewer's (plain worker, UX reviewer) unparsed FAIL attempt is never digested into a pass.
+  const failLine = reportsFailure(digest) ? null : failureVerdictLine(workerText);
+  if (failLine) {
+    const mismatch = digestWord === "PASS";
+    const rest = mismatch ? `VERDICT-MISMATCH: digest said PASS, the worker's FAIL line wins${summary ? `; ${summary}` : ""}` : summary;
+    return { text: `${failureDigestLabel(failLine)}${rest ? ` — ${rest}` : ""}`, verdictLine: null, mismatch, noVerdict: false };
+  }
   return { text: digest, verdictLine: null, mismatch: false, noVerdict: false };
 }
 
@@ -331,7 +464,11 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
     return out(GATE_EXIT.notReviewer, `not a reviewer: ${who} has no Review profile or reviewer title`);
   }
   const review = reviewVerdict(lastMessage);
-  if (!review) return out(GATE_EXIT.noVerdict, "no verdict line: expected one PASS|FAIL H/M/L <tip|base..tip|plan:sha256> with numeric counts");
+  if (!review) {
+    // idea-2827: name the commonest cheap-tier miss (counts but no target) instead of implying there was no line at all.
+    const tipless = String(lastMessage ?? "").split(/\r?\n/).some((l) => KV_TIPLESS_RE.test(l) || NUMERIC_TIPLESS_RE.test(l));
+    return out(GATE_EXIT.noVerdict, `no verdict line${tipless ? " (a verdict line names no tip)" : ""}: expected one PASS|FAIL H/M/L <tip|base..tip|plan:sha256> with numeric counts`);
+  }
   const plan = planSha !== undefined;
   const target = String(plan ? planSha : tip ?? "").trim().toLowerCase();
   if (review.kind !== (plan ? "plan" : "code") || (plan && (branch || tip))) {
