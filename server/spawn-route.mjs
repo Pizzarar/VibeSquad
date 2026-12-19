@@ -18,7 +18,7 @@ export function assertStudioSpawn(opts) {
   return requireStudioGrant(opts).workId;
 }
 
-import { availableSpawnModel } from "./provider-failover.mjs";
+import { availableSpawnModel, availableCheapModel, isCheapModelCapUsage } from "./provider-failover.mjs";
 import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
@@ -37,7 +37,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -151,10 +151,11 @@ export function lifecycleRoleOf(key) {
 // participate in hard caps even when they have no automatic rung.
 export function quotaSnapshot(usageList, extra = [], opts = {}) {
   const automatic = new Set(poolIds(extra, "automatic"));
-  const caps = [], unknown = [], softCaps = {}, quota = {};
+  const caps = Array.isArray(usageList) ? usageList.filter(isCheapModelCapUsage).map(entry => entry.id) : [];
+  const unknown = [], softCaps = {}, quota = {};
   const options = { ...opts, now: opts.now ?? Date.now(), disabledProviders: [] };
   const disabled = disabledRoutes(opts.profilesPath);
-  for (const pool of poolIds(extra)) {
+  for (const pool of poolIds(extra.filter(key => !isCheapModelCap(key)))) {
     const q = poolQuota(pool, usageList, options);
     quota[pool] = q;
     // Unknown usage can block the automatic walk, but cannot establish a hard
@@ -169,7 +170,7 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
   return { caps, softCaps, unknown, quota };
 }
 
-export const cappedFamilies = (...args) => quotaSnapshot(...args).caps;
+export const cappedFamilies = (...args) => quotaSnapshot(...args).caps.filter(key => !isCheapModelCap(key));
 export const softCappedFamilies = (...args) => quotaSnapshot(...args).softCaps;
 export const unknownQuotaFamilies = (...args) => quotaSnapshot(...args).unknown;
 
@@ -279,7 +280,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   const reviewDisabled = availability?.unavailable ?? disabled;
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
-  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => routeProviderFamily(c) === fam)));
+  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => !isCheapModelCap(c) && routeProviderFamily(c) === fam)));
   const preferSoftCapped = Boolean(
     fam && !isInterruptibleWork({ stakes, kind, role: found0.key }) && softList.some((c) => routeProviderFamily(c) === fam),
   );
@@ -386,8 +387,8 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       } else {
         // The caller's provider is capped: hop along the role's own list, as failover does for any spawn.
         const walk = resolveRoute(base, routeOptions);
-        if (walk?.provider && !walk.capped && walk.provider !== route.provider) {
-          route = ovModel && ovModelFam === walk.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
+        if (walk?.provider && !walk.capped && (walk.provider !== route.provider || isCheapModelCap(ovModel) && walk.model !== route.model)) {
+          route = ovModel && ovModelFam === walk.provider && walk.provider !== route.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
           applied.hopped = true;
           explicitCapped = true;
         } else if (walk?.spill) {
@@ -533,7 +534,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     writerModels: data.models ?? [],
     ...(Array.isArray(data.records) ? { records: data.records } : {}),
     writerModelsKnown: data.modelsKnown === true,
-    caps,
+    caps: caps.filter(c => !isCheapModelCap(c)),
     disabled: base.reviewDisabled,
     stakes,
   };
@@ -548,7 +549,9 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
     for (const t of [first, "top", "mid", "cheap"]) {
       if (family === LEGACY_CROSS_FAMILY && t === "top" && stakesTier(stakes) !== "top") continue;
-      for (const { model } of roleRungs(provider, t, found.key, rungs?.[provider]?.[t], { requestedTier: first, routingModes: base.routingModes, explicit: !!explicit, selectModel: (model, effort) => availableSpawnModel(provider, model, effort, base.advertisedModels) })) {
+      for (const { model } of roleRungs(provider, t, found.key, rungs?.[provider]?.[t], { requestedTier: first, routingModes: base.routingModes, explicit: !!explicit, selectModel: (model, effort) => t === "cheap"
+        ? availableCheapModel(provider, model, effort, { advertisedModels: base.advertisedModels, caps, routingModes: base.routingModes })
+        : availableSpawnModel(provider, model, effort, base.advertisedModels) })) {
         if (model && !picks.includes(model)) picks.push(model);
       }
     }

@@ -7,7 +7,8 @@ import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
-import { REVIEW_RANGE_LABEL_KEYS, reviewFamilyOf, runActivityFromLog } from "./review-writer.mjs";
+import { gitDirsFs, readHeadFs } from "./git-refs-fs.mjs";
+import { REVIEW_RANGE_LABEL_KEYS, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
@@ -89,6 +90,147 @@ export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_
     return runActivityFromLog(text);
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// idea-2840 (@bug P0): a writer run's branch comes from the git state of its worktree, not the worktree's name. Worktree
+// w2-2-a committed to branch onechat-w2-2-a: matching by the name string missed it. Read-only, from the files git keeps per
+// linked worktree (HEAD, logs/HEAD): no subprocess per run.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** HEAD reflog subjects of a move that MADE the new commit in this worktree (commit, merge, pull, rebase, cherry-pick...);
+ * a fast-forward only moved HEAD to a commit made elsewhere. */
+const MADE_HERE_RE = /^(?:commit|merge |cherry-pick|revert|rebase|am|pull)[^:]*: (?!Fast-forward$)/;
+const CHECKOUT_RE = /^checkout: moving from \S+ to (\S+)$/;
+/** A HEAD reflog larger than this is not read: the worktree counts as unreadable (fail closed). */
+const MAX_HEAD_REFLOG_BYTES = 8 * 1024 * 1024;
+const BRANCH_LOOKUP_BATCH = 16;
+
+const realOrEmpty = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return "";
+  }
+};
+
+/**
+ * The git state of one run cwd, as seen from the review repo (common dir `want`):
+ *   { branches, made, unreadable: false }  a linked worktree of this repo: `branches` = its HEAD branch plus every branch its
+ *                                           HEAD reflog checked out (lowercased); `made` = shas its HEAD reflog shows made here;
+ *   { branches: [], made, unreadable: true } a missing / unreadable worktree in this repo's sanctuary (fail closed upstream);
+ *   null                                    not this repo's worktree (another repo's sanctuary or a non-git dir elsewhere).
+ */
+async function worktreeState(cwd, want) {
+  const dir = path.resolve(cwd);
+  const ours = dir === resolveManagedWorktreePath(path.dirname(want), path.basename(dir));
+  const unreadable = () => (ours ? { branches: [], made: new Set(), unreadable: true } : null);
+  try {
+    // Only the worktree's own .git: gitDirsFs walks up, and a removed worktree's leftover dir must not borrow a parent repo.
+    await fs.promises.lstat(path.join(dir, ".git"));
+  } catch {
+    return unreadable();
+  }
+  const dirs = await gitDirsFs(dir);
+  const common = dirs ? realOrEmpty(dirs.commonDir) : "";
+  if (!common) return unreadable();
+  if (common !== want) return null;
+  const head = await readHeadFs(dirs);
+  if (!head) return unreadable();
+  let log = "";
+  try {
+    const file = path.join(dirs.gitDir, "logs", "HEAD");
+    if ((await fs.promises.stat(file)).size > MAX_HEAD_REFLOG_BYTES) return unreadable();
+    log = await fs.promises.readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code !== "ENOENT") return unreadable();
+  }
+  const branches = new Set();
+  if (head.branch) branches.add(head.branch.toLowerCase());
+  const made = new Set();
+  for (const line of log.split("\n")) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const sha = line.split(" ")[1] ?? "";
+    const subject = line.slice(tab + 1).trim();
+    const moved = CHECKOUT_RE.exec(subject);
+    if (moved && !/^[0-9a-f]{40,64}$/i.test(moved[1])) branches.add(moved[1].toLowerCase());
+    if (/^[0-9a-f]{40,64}$/i.test(sha) && !/^0+$/.test(sha) && MADE_HERE_RE.test(subject)) made.add(sha.toLowerCase());
+  }
+  return { branches: [...branches], made, unreadable: false };
+}
+
+/**
+ * idea-2840: run cwd -> worktreeState for every writer run whose cwd is a linked worktree path (review-writer.mjs
+ * branchWriterRuns / widenBranchRuns read it). `repoCwd` names the repo: worktrees of another repo resolve to nothing.
+ * An unreadable review repo resolves nothing (the name rule alone, as before).
+ * @returns {Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>}
+ */
+export async function loadRunWorktrees(repoCwd, agents) {
+  const out = new Map();
+  const repo = repoCwd ? await gitDirsFs(path.resolve(String(repoCwd))) : null;
+  const want = repo ? realOrEmpty(repo.commonDir) : "";
+  if (!want) return out;
+  const cwds = new Set();
+  for (const raw of Array.isArray(agents) ? agents : []) {
+    const a = raw?.agent ?? raw;
+    if (!isWriterRun(a)) continue;
+    const cwd = typeof a.cwd === "string" ? a.cwd.trim() : "";
+    if (cwd && path.isAbsolute(cwd) && worktreeNameOfCwd(cwd)) cwds.add(cwd);
+  }
+  const list = [...cwds];
+  for (let i = 0; i < list.length; i += BRANCH_LOOKUP_BATCH) {
+    await Promise.all(list.slice(i, i + BRANCH_LOOKUP_BATCH).map(async (cwd) => {
+      const state = await worktreeState(cwd, want).catch(() => null);
+      if (state) out.set(cwd, state);
+    }));
+  }
+  return out;
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * idea-2840: whether a run's own runner log names any of `names` (a branch, or a worktree on it) as a whole token: true /
+ * false, or null when the log is missing, too big or unreadable (cannot tell). Used only for runs whose worktree is gone.
+ */
+export async function runLogNamesBranch(id, names, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
+  if (!RUNNER_ID_RE.test(String(id ?? ""))) return null;
+  const want = [...new Set((names ?? []).map((n) => String(n ?? "").trim()).filter(Boolean))];
+  for (const dir of LOG_DIRS) {
+    const file = path.join(home, dir, `${id}.jsonl`);
+    let text;
+    try {
+      const st = await fs.promises.stat(file);
+      if (!st.isFile()) continue;
+      if (st.size > maxBytes) return null;
+      text = await fs.promises.readFile(file, "utf8");
+    } catch {
+      continue;
+    }
+    if (!want.length) return false;
+    return new RegExp(`(?<![\\w.-])(?:${want.map(escapeRe).join("|")})(?![\\w-])`, "i").test(text);
+  }
+  return null;
+}
+
+/**
+ * idea-2840 part 2: the `branch` label a writer spawn records when it has none: the current branch of the linked worktree it
+ * runs in. "" for a reviewer / non-worker, a main checkout, a detached or unreadable HEAD, or master/main.
+ */
+export async function spawnBranchLabel(labels, { cwd, title } = {}) {
+  const l = labels ?? {};
+  if (String(l.branch ?? "").trim()) return "";
+  if (!isWriterRun({ labels: l, title, profile: l.profile, role: l.role })) return "";
+  const dir = typeof cwd === "string" ? cwd.trim() : "";
+  if (!dir || !path.isAbsolute(dir) || !worktreeNameOfCwd(dir)) return "";
+  try {
+    await fs.promises.lstat(path.join(dir, ".git"));
+  } catch {
+    return "";
+  }
+  const branch = (await readHeadFs(await gitDirsFs(dir)))?.branch ?? "";
+  return branch && !/^(?:master|main)$/.test(branch) ? branch : "";
 }
 
 /** The real path of a dir's git common dir (shared by every linked worktree of one repo); "" when not a git repo. */

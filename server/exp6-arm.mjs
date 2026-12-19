@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { HOSTED_POOLS, PROVIDERS, modelIdByKey } from "./provider-registry.mjs";
+import { HOSTED_POOLS, PROVIDERS, modelIdByKey, isCheapModelCap, cheapModelCapKey, catalogFallbacks, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { isInterruptibleWork, normalizeProviderFamily } from "./provider-failover.mjs";
 
 // EXP6 (Sonnet vs DSP, 11-19..11-23) is closed; these stay for the history readers (verdict probe, EXP6.md re-reads).
@@ -121,6 +121,12 @@ export function armCapKey(wf, capped, { role = false } = {}) {
   const families = keys.map(capFamily);
   // Role routes can use the hosted pool when their direct route is capped. Legacy profile spawns only use direct.
   if (role && rules.hostedPool && !families.includes(rules.hostedPool)) return "";
+  if (ARMS[wf]?.tier === "cheap") {
+    const model = DEFAULT_TIER_LADDER[ARMS[wf].provider]?.cheap?.model;
+    const modelCaps = new Set(families.map(cheapModelCapKey));
+    if (model && [model, ...catalogFallbacks(ARMS[wf].provider, model)].every(id => modelCaps.has(id))) return model;
+    return families.find(family => !isCheapModelCap(family) && matchesArmCap(rules, family)) ?? "";
+  }
   return families.find((family) => matchesArmCap(rules, family)) ?? "";
 }
 

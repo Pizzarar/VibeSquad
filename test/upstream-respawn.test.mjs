@@ -292,7 +292,7 @@ test("R2 M2: a P5c role-name worker (profile=Implement) is respawned off the fai
   const n = f.created[0];
   // Mechanical Implement uses the cheap Gemini rung after the direct API fails.
   assert.equal(n.provider, "antigravity-cli");
-  assert.equal(n.model, "gemini-4-hydrogen-low");
+  assert.equal(n.model, "gemini-helium-medium");
   assert.equal(n.labels.profile, "Implement", "still the role name: the spawn hook routes it");
   assert.equal(n.labels[RESPAWN_OF_LABEL], "rn-m2");
 });

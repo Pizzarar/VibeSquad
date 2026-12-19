@@ -54,7 +54,7 @@ import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
-import { availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
+import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
@@ -128,6 +128,7 @@ import {
   automaticRung,
   crossLineProviderOf,
   isRegionGated,
+  isCheapModelCap,
   poolOfRun,
   registryRow,
   resolveRegisteredModel,
@@ -135,7 +136,7 @@ import {
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
-import { defaultGit, loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
+import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
@@ -201,12 +202,11 @@ export const DIGEST_PROVIDER = `antigravity-cli/${GEMINI_CHEAP_MODEL}`;
 export const DIGEST_PROFILE = "Pre-check - Flash";
 /**
  * idea-1707: the name a digest SPAWNS by (the profile label + VS_PROFILE hint). The role, not DIGEST_PROFILE: the role route at
- * normal stakes resolves to exactly what the old name did (Gemini Flash low, then Haiku low when Gemini is capped; proven in
- * test/legacy-spawn-names.test.mjs). DIGEST_PROFILE stays only as the stored-profile lookup key (resolveStoredProfile).
+ * normal stakes follows Pre-check routing. DIGEST_PROFILE stays as the stored-profile lookup key (resolveStoredProfile).
  */
 export const DIGEST_ROLE = "pre-check";
 export const DIGEST_MODE_ID = "default";
-export const DIGEST_THINKING_OPTION_ID = "low";
+export const DIGEST_THINKING_OPTION_ID = "medium";
 
 /** What a worker digest agent is created with (the primary digest profile, or the idea-218 one-time alternate). */
 export interface DigestSpawnConfig {
@@ -2664,7 +2664,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (Array.isArray(raw)) {
         const out: Record<string, any> = {};
         for (const item of raw) {
-          const fam = normalizeProviderFamily(
+          const fam = normalizedCapKey(
             typeof item === "string" ? item : item?.id ?? item?.provider ?? item?.name,
           );
           if (fam) out[fam] = item && typeof item === "object" ? item : { capped: true };
@@ -2678,7 +2678,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         const out: Record<string, any> = {};
         for (const [k, v] of Object.entries(raw)) {
-          const fam = normalizeProviderFamily(k);
+          const fam = normalizedCapKey(k);
           if (fam) out[fam] = v ?? { capped: true };
         }
         return out;
@@ -3070,6 +3070,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           const got = await resolveWriterFamilies({
             labels: writerLabels, cwd, agents: loadAgents, promise,
+            // idea-2840: runs match by their worktree's git branch too (worktree w2-2-a committed to onechat-w2-2-a).
+            runWorktrees: (list: any[]) => loadRunWorktrees(cwd, list),
+            namesBranch: (run: any, names: string[]) => runLogNamesBranch(run?.id, names),
             rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
@@ -3698,7 +3701,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // labels never reach this hook) changes nothing, so it is not counted as explicit. Old names: unchanged (stakes only).
           const ladderActive = Boolean(roleRoute) || stakesOn;
           const keepModel =
-            ladderActive && sameProvider && Boolean(callerModel) &&
+            ladderActive && sameProvider && !roleRoute?.explicitCapped && Boolean(callerModel) &&
             availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
           const keepEffort =
             ladderActive &&
@@ -3854,7 +3857,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         const launch = splitProviderModel(next.provider ?? provider, next.model);
-        const launchModel = availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
+        const launchModel = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model
+          ? availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: Object.keys(readCappedProviderMap()), routingModes: readRoutingModes() })
+          : availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
         if (launchModel !== null && launchModel !== launch.model) {
           next.provider = launch.provider;
           next.model = launchModel;

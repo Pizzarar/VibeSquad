@@ -1123,6 +1123,66 @@ test("idea-2652: criss-cross review excludes both upstream parents but requires 
   }),
 );
 
+// Replay of Hub34 12-18 (bug-2812): branch bug-2812-r2 lived in worktree bug-2812-lost-verdict, so only that worktree name
+// found the writer run. `vs verdict` from the merge worktree refused "no writer history"; --cwd <writer worktree> passed.
+test("idea-2834/2817: Tier A verdict finds writers from the reviewed unit in any linked worktree; missing history still refuses",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vs-rw-lookup-"));
+    const writerWt = join(dir, "worktrees", "unit-lost-verdict");
+    const mergeWt = join(dir, "worktrees", "unit-merge");
+    mkdirSync(writerWt, { recursive: true });
+    try {
+      git(writerWt, ["init", "-q"]);
+      commitFile(writerWt, "root.txt", T0 - 60 * MIN);
+      git(writerWt, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+      git(writerWt, ["checkout", "-q", "-b", "unit-r2"]); // branch name != worktree name
+      commitFile(writerWt, "storage.ts", T0 + 5 * MIN);
+      const tip = commitFile(writerWt, "storage.test.mjs", T0 + 6 * MIN);
+      git(writerWt, ["worktree", "add", "-q", "-b", "unit-merge", mergeWt, "origin/master"]);
+      git(mergeWt, ["merge", "-q", "--no-ff", "--no-edit", "unit-r2"], T0 + 20 * MIN);
+
+      const span = { createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0 + 10 * MIN).toISOString() };
+      const writer = { ...CLAUDE, cwd: writerWt, labels: { ...CLAUDE.labels, stakes: "tierA-security" }, ...span };
+      const agents = [writer];
+      const labels = { branch: "unit-r2" };
+      const review = await inspectReview(writerWt, labels); // admission ran in the writer worktree
+      assert.equal(review.elevated, true);
+      const writers = await promiseWriters(writerWt, labels, review, agents);
+      assert.deepEqual(writers, ["claude"]);
+      const reviewer = { ...GEMINI, cwd: writerWt, labels: reviewStamp(review, writers) };
+      assert.equal(reviewer.labels["vs.review-branch"], "unit-r2");
+
+      // Same verdict from the writer worktree, the lead's merge worktree, and the primary checkout of the shared repo.
+      for (const cwd of [writerWt, mergeWt]) await verifyReview(cwd, tip, reviewer, async () => agents);
+      // idea-2840: the writer is found by its worktree's git branch (unit-r2), not by the caller's worktree name, so a
+      // lookup from the merge worktree finds it too (before idea-2840 it refused: the worktree name is not the branch).
+      assert.deepEqual(await promiseWriters(mergeWt, reviewer.labels, review, agents), ["claude"]);
+
+      // Fail closed: missing / unexplained history still refuses everywhere.
+      const elsewhere = { ...reviewer, cwd: mergeWt };
+      const noCwd = { ...reviewer, cwd: undefined };
+      const tooEarly = [{ ...writer, updatedAt: new Date(T0 + 5 * MIN + 30_000).toISOString() }];
+      for (const cwd of [writerWt, mergeWt]) {
+        await verifyReview(cwd, tip, elsewhere, async () => agents); // idea-2840: found by git branch
+        // idea-2840: no recorded reviewer cwd still resolves, from the reviewed branch's git state (unit-r2 is checked out
+        // in the writer worktree); the caller's cwd never steers it, and the refusals below still hold.
+        await verifyReview(cwd, tip, noCwd, async () => agents);
+        await assert.rejects(verifyReview(cwd, tip, reviewer, async () => []), /no writer history at all/);
+        await assert.rejects(verifyReview(cwd, tip, reviewer, async () => tooEarly), error =>
+          error.message.startsWith("Unexplained Tier A") && error.message.includes(tip.slice(0, 8)));
+      }
+      // A writer run in another repository with the same worktree name never counts.
+      const otherRepo = join(dir, "other", "worktrees", "unit-lost-verdict");
+      mkdirSync(otherRepo, { recursive: true });
+      git(otherRepo, ["init", "-q"]);
+      await assert.rejects(verifyReview(mergeWt, tip, reviewer, async () => [{ ...writer, cwd: otherRepo }]),
+        /Cannot verify Tier A writer repositories/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 test("idea-2652: rejecting an upstream credential file in a merge resolution still raises risk",
   withRepo(async ({ repo }) => {
     git(repo, ["checkout", "-q", "-b", "side"]);

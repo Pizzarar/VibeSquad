@@ -21,7 +21,7 @@ test("tierA-invariant claude -> opus high; mechanical -> haiku low (A2 idea-986,
 test("gemini rungs and opencode keeps the profile model", () => {
   const g = resolveStakesRoute("antigravity-cli", { model: "x" }, "tierA-security", false);
   assert.deepEqual([g.model, g.effort], ["gemini-4-neon", "high"]);
-  assert.equal(resolveStakesRoute("antigravity-cli", { model: "x", thinkingOptionId: "medium" }, "mechanical", false).model, "gemini-4-hydrogen-low");
+  assert.equal(resolveStakesRoute("antigravity-cli", { model: "x", thinkingOptionId: "medium" }, "mechanical", false).model, "gemini-helium-medium");
   const o = resolveStakesRoute("opencode", { model: "deepseek/deepseek-v4-pro", thinkingOptionId: "default" }, "tierA-invariant", false);
   assert.deepEqual([o.model, o.effort], ["deepseek/deepseek-v4-pro", "default"]);
 });
@@ -29,7 +29,7 @@ test("gemini rungs and opencode keeps the profile model", () => {
 test("legacy stakes ladder has no direct DeepSeek models", () => {
   assert.equal(DEFAULT_STAKES_LADDER.opencode, undefined);
   assert.deepEqual(DEFAULT_STAKES_LADDER.claude.mechanical, { model: "claude-haiku-5-5", effort: "low" }); // A2: was sonnet/low
-  assert.deepEqual(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical, { model: "gemini-4-hydrogen-low" });
+  assert.deepEqual(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical, { model: "gemini-helium-medium", effort: "medium" });
 });
 
 test("missing / unknown stakes = normal = profile unchanged", () => {

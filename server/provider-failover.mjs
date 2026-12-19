@@ -10,7 +10,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest } from "./provider-registry.mjs";
+import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -31,8 +31,26 @@ export function availableSpawnModel(provider, model, effort, advertisedModels = 
   }
   if (!models?.length || resolveModelRequest(migrated, models, effort)) return migrated;
   // Honor the same registered fallback as a fresh ACP session.
-  const fallback = row?.provider === runner && row.routeId === migrated && row.fallbackId;
-  return fallback && models.some(m => (m.id ?? m.modelId) === fallback) ? migrated : null;
+  return catalogFallbacks(runner, migrated).some(id => models.some(m => (m.modelId ?? m.id) === id)) ? migrated : null;
+}
+
+/**
+ * Resolve an automatic cheap pick before assigning route labels or checking Review lines.
+ * @param {string} provider
+ * @param {string} model
+ * @param {string | undefined} effort
+ * @param {{advertisedModels?: ReturnType<typeof cachedModelLists>, caps?: string[], routingModes?: ReturnType<typeof readRoutingModes>}} [options]
+ */
+export function availableCheapModel(provider, model, effort, { advertisedModels = cachedModelLists(), caps = [], routingModes } = {}) {
+  if (!isCheapModelCap(model)) return availableSpawnModel(provider, model, effort, advertisedModels);
+  const offered = advertisedModels[provider]?.models;
+  const excluded = new Set(caps.map(cheapModelCapKey));
+  const route = cheapModelCapKey(model);
+  for (const id of [route, ...catalogFallbacks(provider, route)]) {
+    if (excluded.has(id) || routingMode(provider, id, routingModes) !== "active") continue;
+    if (!offered?.length || resolveModelRequest(id, offered, effort)) return id;
+  }
+  return null;
 }
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -500,7 +518,7 @@ function quotaPoolOf(id) {
 }
 
 function matchesProvider(entry, targetFamily) {
-  if (!entry || typeof entry !== "object" || !targetFamily) return false;
+  if (!entry || typeof entry !== "object" || !targetFamily || isCheapModelCapUsage(entry)) return false;
   // A metered xAI report can also be labelled "Grok". Only trust the account key.
   if (targetFamily === GROK_SUB_POOL) return quotaPoolOf(entry.id ?? entry.provider ?? entry.sourceId) === targetFamily;
   const kin = capKin(targetFamily); // shared by every usageProviders caller (agent-duties, spawn-route, brainstorm)
@@ -630,20 +648,28 @@ function isFamilyCapped(caps, targetFamily) {
   return isFamilyCappedExact(caps, targetFamily);
 }
 
+export function normalizedCapKey(value) {
+  return cheapModelCapKey(value) || normalizeProviderFamily(value);
+}
+
+export function isCheapModelCapUsage(entry) {
+  return isCheapModelCap(entry?.id) && usageEntryStatus(entry) === "exhausted";
+}
+
 function isFamilyCappedExact(caps, targetFamily) {
   if (!caps) return false;
   if (Array.isArray(caps)) {
-    return caps.some((id) => normalizeProviderFamily(id) === targetFamily);
+    return caps.some((id) => normalizedCapKey(id) === targetFamily);
   }
   if (caps instanceof Set) {
     for (const id of caps) {
-      if (normalizeProviderFamily(id) === targetFamily) return true;
+      if (normalizedCapKey(id) === targetFamily) return true;
     }
     return false;
   }
   if (typeof caps === "object") {
     for (const [k, v] of Object.entries(caps)) {
-      if (normalizeProviderFamily(k) === targetFamily) {
+      if (normalizedCapKey(k) === targetFamily) {
         return v !== false && v !== null && v !== undefined && v !== 0 && v !== "false" && v !== "";
       }
     }
@@ -659,17 +685,17 @@ export function readCappedProviders(opts = {}) {
   if (overrides) {
     if (Array.isArray(overrides)) {
       for (const id of overrides) {
-        const family = normalizeProviderFamily(id);
+        const family = normalizedCapKey(id);
         if (family) result[family] = { reason: "capped", updatedAt: null };
       }
     } else if (overrides instanceof Set) {
       for (const id of overrides) {
-        const family = normalizeProviderFamily(id);
+        const family = normalizedCapKey(id);
         if (family) result[family] = { reason: "capped", updatedAt: null };
       }
     } else if (typeof overrides === "object") {
       for (const [k, v] of Object.entries(overrides)) {
-        const family = normalizeProviderFamily(k);
+        const family = normalizedCapKey(k);
         if (!family) continue;
         if (v === false || v === null || v === undefined) {
           delete result[family];
@@ -687,7 +713,7 @@ export function readCappedProviders(opts = {}) {
   if (readDisk) {
     const disk = readDiskCaps(opts);
     for (const [k, v] of Object.entries(disk)) {
-      const family = normalizeProviderFamily(k);
+      const family = normalizedCapKey(k);
       if (!family) continue;
       result[family] = v && typeof v === "object" ? v : { reason: String(v ?? "capped"), updatedAt: null };
     }
@@ -708,7 +734,7 @@ function hasNoExplicitReset(entry) {
  * breaker cap is never shortened by a read-then-write race.
  */
 export function setProviderCapped(providerId, capped = true, { reason = "manual cap", normalizeKey = true, ttlMs, keepLonger = false, ...opts } = {}) {
-  const key = normalizeKey ? normalizeProviderFamily(providerId) : String(providerId ?? "").trim().toLowerCase();
+  const key = normalizeKey ? normalizedCapKey(providerId) : String(providerId ?? "").trim().toLowerCase();
   if (!key) return readCappedProviders(opts);
 
   const path = resolveCappedProvidersPath(opts);
@@ -1079,7 +1105,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     const model = targetModel(p);
     return isProfileDisabled(p, checkOpts) || (model !== p.model && isModelAutoDisabled(p.provider, model, checkOpts));
   };
-  const available = (p, model = p.model) => availableSpawnModel(p.provider, model, p.thinkingOptionId, advertisements) !== null;
+  const cheapCaps = extractUsageList(usageProviders).filter(isCheapModelCapUsage).map(entry => entry.id);
+  const available = (p, model = p.model) => availableCheapModel(p.provider, model, p.thinkingOptionId, {
+    advertisedModels: advertisements, caps: cheapCaps, routingModes: checkOpts.routingModes,
+  }) !== null;
   const primaryModel = opts.requestedModel || targetModel(profile);
   const unavailable = !available(profile, primaryModel);
   const primary = spawnFamily(profile.provider, primaryModel);

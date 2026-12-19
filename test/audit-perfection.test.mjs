@@ -354,7 +354,7 @@ test('newModelFindings skips cross-provider models and orchestrator wrappers whi
       models: [
         { id: 'gemini-4-neon-high', source: 'cli probe' },
         { id: 'gemini-4-carbon-medium', source: 'cli probe' },
-        // The retired Flash rung migrates to Hydrogen, so it is already on the ladder.
+        // The retired Flash rung migrates to Helium, whose registered fallback is Hydrogen.
         { id: 'gemini-4-hydrogen-high', source: 'cli probe' },
         { id: 'gemini-pro-orchestrator', source: 'cli probe' },
         { id: 'gemini-pro-orchestrator-neon', source: 'cli probe' },
