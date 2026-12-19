@@ -1,6 +1,6 @@
 // One Chat W2-2 rebuild (R1): ambiguous registries are refused at ONE boundary (whole-registry fault, Hub36 12-18).
 // Ported from onechat-w2-2 test/onechat-w2-2-ambiguity.test.mjs and retargeted to 409 REGISTRY_AMBIGUOUS. Scheduler
-// cases (MED1 scoped holds, scheduler 409s) belong to rebuild block B and are not here.
+// cases (MED1 scoped holds, scheduler 409s) belong to rebuild block B and are not here. LOW4/LOW5 (need set-project) ported in R2.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -184,4 +184,36 @@ test("I4 malformed revision strings are 400; null 400; a well-formed stale revis
   assert.equal((await patch({ ...op, revision: "0".repeat(40) })).status, 409);
   assert.equal(readFileSync(file, "utf8"), bytes);
   assert.equal((await patch({ ...op, revision: teamsRevision(file) })).status, 200);
+});
+
+test("I9 (LOW4): revert-all `reverted` lists exactly the lanes whose effective controller went one-chat -> classic", async t => {
+  const { patch, restored } = setup(t, [{ id: "site", controller: "one-chat", lanes: [
+    { id: "art" }, { id: "web", controller: "classic" }, { id: "ui", controller: "one-chat" }, { id: "fx", controller: "classic" },
+  ] }]);
+  const r = await patch({ op: "revertAllControllers", teamId: "site" });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.reverted, ["art", "ui"], "web/fx were classic before: not reverted");
+  assert.deepEqual(r.body.cleared, ["web", "ui", "fx"]);
+  assert.deepEqual(restored, ["site/art", "site/ui"]);
+  // A team-classic Squad with only classic overrides: cleared, nothing reverted.
+  const { patch: p2, restored: r2 } = setup(t, [{ id: "s2", lanes: [{ id: "a", controller: "classic" }] }]);
+  const again = await p2({ op: "revertAllControllers", teamId: "s2" });
+  assert.deepEqual([again.body.reverted, again.body.cleared, r2], [[], ["a"], []]);
+});
+
+test("I5 (LOW5): a controller PATCH keeps every untouched row byte-for-byte (positional, legacy un-normalized direction)", async t => {
+  const legacy = { id: "legacy", direction: { releaseFreeze: { commit: "abc", at: "2026-12-01T00:00:00Z", release: " v1 " } }, lanes: [{ id: "x" }] };
+  const { patch, registry } = setup(t, [{ id: "site", lanes: [{ id: "art" }] }, legacy,
+    { id: "tail", direction: { releaseFreeze: { commit: "def", at: "2026-12-01T00:00:00Z", release: " v2 " } } }]);
+  const before = registry().teams;
+  const r = await patch({ op: "setProjectController", teamId: "site", controller: "one-chat" });
+  assert.equal(r.status, 200);
+  const after = registry().teams;
+  assert.deepEqual(after.slice(1), before.slice(1));
+  assert.equal(after[1].direction.releaseFreeze.release, " v1 ");
+  assert.equal(after[2].direction.releaseFreeze.release, " v2 ");
+  // setDirection on the tail row normalizes only the row it supplies.
+  await patch({ op: "setDirection", teamId: "tail", direction: { releaseFreeze: { commit: "def", at: "2026-12-01T00:00:00Z", release: " v3 " } } });
+  assert.equal(registry().teams[1].direction.releaseFreeze.release, " v1 ");
+  assert.equal(registry().teams[2].direction.releaseFreeze.release, "v3");
 });
