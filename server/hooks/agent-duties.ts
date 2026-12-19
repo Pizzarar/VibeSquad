@@ -17,7 +17,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 
 import fs from "node:fs";
 import { createInterface } from "node:readline";
-import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
+import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideAuthMatches, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -1396,14 +1396,15 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
   return !conflict && winner?.id === issuer;
 }
 
-// Match the exact ISO timestamp and entire directive. A quoted example, a refs
-// array or a decision for a different caller or target lane grants nothing.
+// Match the exact ISO timestamp and a typed review-override-auth record (idea-2947,
+// route-override.mjs parseReviewOverrideAuth): a trailing "; note" is ignored, but a
+// quoted example, a refs array, a malformed head or a record for a different caller
+// or target lane grants nothing.
 async function independentDecision(paseo: Paseo, team: string, lane: string, ref: string, caller: string): Promise<boolean> {
   if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
   const issued = Date.parse(ref);
   if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > Date.now() ||
       Date.now() - issued >= REVIEW_DECISION_TTL_MS) return false;
-  const directive = `review-override-auth caller=${caller} lane=${lane}`;
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -1411,7 +1412,7 @@ async function independentDecision(paseo: Paseo, team: string, lane: string, ref
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
-          row.agent && row.agent !== caller && row.text === directive) {
+          row.agent && row.agent !== caller && reviewOverrideAuthMatches(row.text, caller, lane)) {
         return await reviewDecisionIssuer(paseo, team, row.agent) && Date.now() - issued < REVIEW_DECISION_TTL_MS;
       }
     }
