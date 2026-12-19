@@ -2461,6 +2461,9 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
         if (Array.isArray(agentsForTest)) return agentsForTest;
         return [];
       },
+      // idea-2915 L1: listAgents above reads a failed daemon read as []. The capped-lead successor check backs it with this
+      // strict read (it throws), so an unread roster is "unknown" (stamp kept, no spawn) as on token-watch, never "no successor".
+      ...(connected && client ? { listRosterAgents: () => listDaemonAgents(backend, { strict: true }) } : {}),
       async getAgent(id) {
         if (body.oldLead && body.oldLead.id === id) return body.oldLead;
         if (Array.isArray(body.agents)) {

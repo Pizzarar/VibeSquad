@@ -634,8 +634,10 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
         if (typeof segEnv[key] === 'string') gitEnv[key] = segEnv[key];
         else delete gitEnv[key];
       }
-      // 1219C-G grok r2: a read-only worker's `GIT_CONFIG_COUNT=1 git status` prefix is refused before it runs (the shim
-      // refuses it too): every GIT_* prefix reaches readOnlyGitWrite's env policy, a dynamic value as '<dynamic>'.
+      // 1219C-G grok r2: a read-only worker's `GIT_CONFIG_COUNT=1 git status` prefix is refused here, before it runs: every GIT_*
+      // prefix reaches readOnlyGitWrite's env policy, a dynamic value as '<dynamic>'. This layer is the only one that refuses an
+      // env-config prefix: the shim cannot tell a prefix from ambient env, so its plan (idea-2913, readOnlyGitPlan) unsets every
+      // GIT_CONFIG_COUNT/KEY_<n>/VALUE_<n>/PARAMETERS it sees and judges the rest (GIT_CONFIG_GLOBAL, GIT_EXEC_PATH, ...).
       if (check.gitWrite) {
         for (const [key, value] of Object.entries(segEnv)) {
           if (key.toUpperCase().startsWith('GIT_') && !['GIT_WORK_TREE', 'GIT_DIR'].includes(key)) gitEnv[key] = typeof value === 'string' ? value : '<dynamic>';
