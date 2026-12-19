@@ -72,6 +72,7 @@ export function buildSuccessorPrompt(opts: {
   latestPlan: string;
   openWorkers?: any[];
   steer?: string;
+  leadBoot?: string;
   alreadyRetired?: boolean;
 }): string;
 export function resolveLeadProfile(

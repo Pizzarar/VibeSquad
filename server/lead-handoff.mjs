@@ -49,6 +49,7 @@ import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
+import { LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "./exp-lead-boot.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -776,6 +777,7 @@ export function buildSuccessorPrompt({
   alreadyRetired = false,
   provider = "",
   chipsRoster = false,
+  leadBoot = "",
 }) {
   const laneUpper = (laneName || laneId).toUpperCase();
   const workerLines = chipsRoster
@@ -808,7 +810,7 @@ export function buildSuccessorPrompt({
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
-    defangPromptFences(String(summaryContent ?? "").trim()),
+    defangPromptFences(leadBoot === "clipped" ? clipSummary(String(summaryContent ?? "").trim(), summaryPath) : String(summaryContent ?? "").trim()),
     `--- END BRAINSTORM SUMMARY ---`,
     ...(String(steer ?? "").trim()
       ? ["", "--- BEGIN OVERLORD STEER ---", defangPromptFences(String(steer).trim().slice(0, 2000)), "--- END OVERLORD STEER ---"]
@@ -1331,6 +1333,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       "",
     ] : [];
 
+    // E2 (@per): lead-boot arm, off unless VS_LEAD_BOOT_ARM is set (exp-lead-boot.mjs); the label carries it down the lead chain.
+    const leadBoot = decideLeadBoot({ mode: deps.leadBootMode ?? process.env.VS_LEAD_BOOT_ARM, oldLead, agents: allAgents, lane: laneId, team: teamId });
     const prompt = buildSuccessorPrompt({
       inheritedQuestions,
       laneId,
@@ -1351,6 +1355,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       work: synthesized ? [] : work,
       alreadyRetired: retireNow,
       provider: spawnCfg?.provider,
+      leadBoot,
     });
 
     const newLabels = {
@@ -1364,6 +1369,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       "vs.handoff-from": oldLead.id,
       ...(snapshot ? { "vs.reply-seq": snapshot.sequenceLabel } : {}),
       "vs.handoff-trigger": trigger,
+      ...(leadBoot ? { [LEAD_BOOT_LABEL]: leadBoot } : {}),
       ...(failoverText ? { "vs.failover": failoverText } : {}),
       ...(failover?.from && failover.from !== profileName ? { [FAILOVER_FROM_LABEL]: failover.from } : {}),
     };

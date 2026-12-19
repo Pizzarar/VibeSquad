@@ -1,0 +1,22 @@
+{
+ "commit": "7ccc91dc",
+ "note": "sha256[:16] of injectedPrefix(role)+notes after dedupe, per worker-role default pack profile, rendered at 7ccc91dc",
+ "profiles": {
+  "Spec - Opus": "7c662591e3bfaa2d",
+  "Planner - Sonnet": "57479740a4c8a69c",
+  "Implement - Sonnet": "2fc905012cd87e30",
+  "Implement - Opus": "950caec8f983286c",
+  "Work Order - DSP": "378c4e659b7f3100",
+  "Mechanical - DSF": "e6c07e5aeaab5d23",
+  "Audit - DSF": "2233cfb5ea90f63d",
+  "Review - Sonnet": "3d3a19dba25900ad",
+  "Review - Gemini": "b91907cd41e91d50",
+  "Check - Haiku": "1ca7066edec0b11a",
+  "Pre-check - Flash": "cbacaea8bd66652b",
+  "Scout - Flash": "9eca948d43291c2f",
+  "Art Director - Gemini": "aefcb47560662e6e",
+  "Art Painter - Opus": "bf7f102b858cc56f",
+  "Senior Reasoning - DSP": "e1209833cf907a5c",
+  "UX Reviewer - Opus": "2433b06cba0b98b4"
+ }
+}

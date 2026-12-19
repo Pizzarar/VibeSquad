@@ -1,0 +1,101 @@
+// E2 (@per, PLAN_PER_E2_E4_ARMS_1219): lead boot diet + vs.lead_boot arm. Designs thanks to Carbon (Gemini app pass).
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix } from "../server/hooks/agent-duties.ts";
+import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole } from "../server/profiles.mjs";
+import { buildSuccessorPrompt } from "../server/lead-handoff.mjs";
+import { LEAD_BOOT_CLIP_CHARS, LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "../server/exp-lead-boot.mjs";
+
+process.env.VS_DEFAULT_BACKEND = "paseo";
+delete process.env.VS_BACKEND;
+
+const count = (text, needle) => text.split(needle).length - 1;
+const leadRequest = (name) => {
+  const p = DEFAULT_PACK_PROFILES.find((x) => x.name === name);
+  const prefix = injectedPrefix("lead", "");
+  return [prefix, dedupeNotesAgainst(String(p.notes).trim(), prefix)].join("\n\n");
+};
+// ~4 chars/token: the repo's own estTok (agent-duties.ts spawn metric) and the only counter in-tree.
+const estTok = (s) => Math.ceil(s.length / 4);
+/** estTok of the "Lead - Claude" request rendered at 3d45b5ba, before E2. */
+const BEFORE_LEAD_EST_TOK = 4172;
+
+test("each shared lead rule appears once in the full lead request; distinct obligations survive", () => {
+  for (const name of ["Lead - Claude", "Lead - Gemini", "Lead - Codex"]) {
+    const req = leadRequest(name);
+    for (const rule of [STAKES_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, JSON_WRITE_RULE]) {
+      assert.equal(count(req, rule), 1, `${name}: ${rule.slice(0, 40)}`);
+    }
+    // Distinct obligations (profiles.mjs LEAD_NOTE_BODY, not in the pack) still there.
+    for (const frag of ["Never write source code.", "Never read sweeps, long logs or raw worker output yourself.", "Routing: spawn by role name",
+      "Durable lane state & failover", "Blocked on an owner decision", "At handoff, delete your heartbeat"]) {
+      assert.equal(count(req, frag), 1, `${name}: ${frag}`);
+    }
+    // Pack-only obligations too.
+    for (const frag of ["Full-suite slot:", "To hand off, run `vs handoff --judgment-file", "Plans carry a parallel table"]) assert.ok(req.includes(frag), frag);
+  }
+});
+
+test("shared rules are the same constants in the pack and the note body", () => {
+  assert.ok(LEAD_FALLBACK_PACK.includes("- " + STAKES_RULE));
+  assert.ok(LEAD_FALLBACK_PACK.includes("- " + JSON_WRITE_RULE));
+});
+
+test("dedupeNotesAgainst ignores the list marker on both sides", () => {
+  assert.equal(dedupeNotesAgainst("rule one\n* rule two\n- keep", "- rule one\n- rule two"), "- keep");
+  assert.equal(dedupeNotesAgainst("keep", "- other"), "keep");
+});
+
+test("Implement and Review (all worker-role) prompts are byte-identical to 7ccc91dc", () => {
+  const fx = JSON.parse(readFileSync(new URL("./fixtures/e2-worker-prompts-7ccc91dc.json", import.meta.url), "utf8"));
+  const names = DEFAULT_PACK_PROFILES.filter((p) => deriveRole(p.name, p.role) === "worker").map((p) => p.name);
+  assert.ok(names.some((n) => /^Implement/.test(n)) && names.some((n) => /Review/.test(n)));
+  assert.deepEqual(names.sort(), Object.keys(fx.profiles).sort());
+  for (const p of DEFAULT_PACK_PROFILES.filter((x) => deriveRole(x.name, x.role) === "worker")) {
+    const role = "worker";
+    const prefix = injectedPrefix(role, "");
+    const sha = createHash("sha256").update(injectedPrefix(role, "") + "\n--\n" + dedupeNotesAgainst(String(p.notes ?? "").trim(), prefix)).digest("hex").slice(0, 16);
+    assert.equal(sha, fx.profiles[p.name], p.name);
+  }
+});
+
+test("the full lead request has fewer estimated tokens than before E2", () => {
+  const now = estTok(leadRequest("Lead - Claude"));
+  assert.ok(now < BEFORE_LEAD_EST_TOK, `${now} < ${BEFORE_LEAD_EST_TOK}`);
+});
+
+const BASE = { laneId: "x", laneName: "X", nextOrd: 2, oldLead: { id: "a1" }, oldTitle: "old", trigger: "manual", packetPath: "/p.md", packetContent: "pkt", summaryPath: "/home/s.md", latestPlan: "none" };
+
+test("clipped arm: summary <= 6000 chars plus a path pointer; full arm and short summaries untouched", () => {
+  const big = Array.from({ length: 800 }, (_, i) => `line ${i} ${"x".repeat(20)}`).join("\n");
+  const clipped = clipSummary(big, "/home/s.md");
+  const body = clipped.slice(0, clipped.indexOf("\n[... "));
+  assert.ok(body.length <= LEAD_BOOT_CLIP_CHARS);
+  assert.ok(clipped.endsWith("more chars not shown; read /home/s.md]"));
+  assert.equal(clipSummary("short", "/p"), "short");
+
+  const pick = (leadBoot) => buildSuccessorPrompt({ ...BASE, summaryContent: big, leadBoot });
+  const inner = (p) => p.slice(p.indexOf("BEGIN BRAINSTORM SUMMARY"), p.indexOf("--- END BRAINSTORM SUMMARY"));
+  assert.ok(inner(pick("clipped")).length <= LEAD_BOOT_CLIP_CHARS + 300);
+  assert.ok(inner(pick("clipped")).includes("read /home/s.md"));
+  assert.ok(inner(pick("full")).length > big.length);
+  assert.equal(pick(""), pick("full"));
+});
+
+test("arm is off by default, persists down the chain, and is explicit-only", () => {
+  const lead = (id, lane, arm) => ({ id, labels: { role: "lead", lane, team: "t", ...(arm ? { [LEAD_BOOT_LABEL]: arm } : {}) } });
+  assert.equal(decideLeadBoot({ oldLead: lead("a", "l"), agents: [], lane: "l", team: "t" }), "");
+  assert.equal(decideLeadBoot({ mode: "off", oldLead: lead("a", "l", "clipped"), agents: [], lane: "l", team: "t" }), "");
+  assert.equal(decideLeadBoot({ mode: "clipped", oldLead: lead("a", "l"), agents: [], lane: "l", team: "t" }), "clipped");
+  // Persisted label wins, even over a forced different mode.
+  assert.equal(decideLeadBoot({ mode: "full", oldLead: lead("a", "l", "clipped"), agents: [], lane: "l", team: "t" }), "clipped");
+  // alternate: new chains alternate full, clipped; an existing chain keeps its arm.
+  const agents = [lead("a", "l1", "full")];
+  assert.equal(decideLeadBoot({ mode: "alternate", oldLead: lead("b", "l2"), agents, lane: "l2", team: "t" }), "clipped");
+  assert.equal(decideLeadBoot({ mode: "alternate", oldLead: lead("c", "l1"), agents, lane: "l1", team: "t" }), "full");
+  assert.equal(decideLeadBoot({ mode: "alternate", oldLead: lead("d", "l3"), agents: [], lane: "l3", team: "t" }), "full");
+  // Fail open on a bad agent list.
+  assert.equal(decideLeadBoot({ mode: "alternate", oldLead: lead("e", "l"), agents: { map: 1 }, lane: "l", team: "t" }), "");
+});
