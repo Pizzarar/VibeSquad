@@ -52,7 +52,7 @@ Verdict line: PASS only if no critical or major finding is open for the area und
 ### B. When it runs
 
 - At the end of each plan phase that touches Normal UI (`src/Boring*.tsx`, `src/boring*.ts`, `src/boring.css`, `src/Timeline.tsx`, `src/PermissionCard.tsx`, `src/BoringContextPanel.tsx`), and whenever the owner says "round N".
-- **Gate:** a phase isn't done while a critical or major finding is open for its area, unless the owner overrides.
+- **Not a gate on normal UI:** show the owner a preview first; UX Review runs alongside and its critical or major findings are carded. It blocks only where a protected boundary is at stake.
 - Findings go to the owning lane as inbox cards. The doc lands under `docs/`.
 - Keep the Art Director for pixel art and art-heavy screens. Don't stretch it into UX.
 

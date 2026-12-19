@@ -17,7 +17,7 @@ const render = (profile, crunch, studio, arm) => {
   return composeSpawnPromptParts(prefix, notes, "Unit brief", "Git snapshot").join("\n\n");
 };
 
-test("full prompt matrix matches origin/master 1e62ef14 + R0 line", (t) => {
+test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clauses", (t) => {
   const hash = createHash("sha256");
   let count = 0;
   for (const profile of DEFAULT_PACK_PROFILES) {
@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line", (t) => {
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "8679fa0a4d76b2bacbb09faae47a2edc5f2518f96d720ec260945424b5dafbd7");
+  assert.equal(hash.digest("hex"), "735e60c7ee9e7a850979082294662cdba5447447e94fd905cb646399226d81c0");
 });
 
 const eligible = {
