@@ -9,6 +9,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { TEXT_ONLY_LABEL } from "../runner/adapters/claude.mjs";
+import { SEAT_OWNER_READ } from "../runner/seat-transcript.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
 import { readRoutingModes } from "./provider-failover.mjs";
@@ -75,7 +76,8 @@ export function createSeatDispatch({ backend, home, timeoutMs = SEAT_TIMEOUT_MS,
       if (done.status === "timeout") { await cancel(); throw new SeatError("SEAT_TIMEOUT", `Seat did not finish in ${Math.round(timeoutMs / 1000)}s`); }
       if (done.status !== "idle") throw new SeatError("SEAT_FAILED", done.error || "Seat exited without a reply");
       if (signal?.aborted) { await cancel(); throw abortError(); }
-      return lastAssistantText(await b.fetchAgentTimeline(id, { direction: "tail", limit: 400 }), Infinity);
+      // @Dra M3b fix5 H1: the owner read: RunnerBackend.fetchAgentTimeline stubs a seat for every caller without SEAT_OWNER_READ.
+      return lastAssistantText(await b.fetchAgentTimeline(id, { direction: "tail", limit: 400, seatOwner: SEAT_OWNER_READ }), Infinity);
     } finally {
       if (onAbort) signal?.removeEventListener("abort", onAbort);
       try { await b.archiveAgent?.(id); } catch {}

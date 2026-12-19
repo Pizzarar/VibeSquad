@@ -120,7 +120,9 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       if (model) args.push('--model', model);
       args.push('--permission-mode', effectivePermissionMode(meta));
       const textOnly = isTextOnlyAgent(meta);
-      if (textOnly) args.push('--tools', '', '--strict-mcp-config');
+      // @Dra M3b fix2 H1: --no-session-persistence keeps the seat's owner-only transcript out of ~/.claude/projects (a seat is
+      // one turn then archived, so nothing ever resumes it).
+      if (textOnly) args.push('--tools', '', '--strict-mcp-config', '--no-session-persistence');
       if (CLAUDE_EFFORTS.includes(meta.thinkingOptionId)) args.push('--effort', meta.thinkingOptionId);
       const gitGuard = isWorkerAgent(meta, env);
       const sourceGuard = usesSourceGuard(meta, env);

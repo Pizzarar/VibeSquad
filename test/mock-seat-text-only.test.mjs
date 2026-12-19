@@ -43,6 +43,7 @@ test("text-only seat: --tools \"\", strict MCP with no config, dontAsk, no extra
   assert.ok(args.includes("--strict-mcp-config"));
   assert.ok(!args.includes("--mcp-config"), "no MCP server config at all");
   assert.ok(!args.includes("--allowedTools"));
+  assert.ok(args.includes("--no-session-persistence"), "the seat keeps no Claude session file (fix2 H1)");
   assert.equal(args[args.indexOf("--permission-mode") + 1], "dontAsk", "an auto/bypass modeId cannot widen it");
   assert.equal(effectivePermissionMode({ ...seatMeta, permissionMode: "bypassPermissions" }), "dontAsk");
   let files = [];

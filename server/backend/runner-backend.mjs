@@ -31,6 +31,7 @@ import { effectiveAgentRole } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
+import { SEAT_OWNER_READ, isSeatTranscript, redactSeatTimeline } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -1596,20 +1597,38 @@ export class RunnerBackend {
    * cursor, and a tool call below the cursor resolves at a later tool result. So: a bounded window [before - w, before + ext)
    * that grows until it holds such a barrier (or the log end), plus every later tool event (a small, runner-filtered read).
    */
-  async _beforeWindow(path, before, w) {
+  async _beforeWindow(path, before, w, get = (p) => this.rc.request("GET", p)) {
     const start = Math.max(0, before - w);
     for (let ext = 400; ; ext *= 4) {
       const until = before + ext;
-      const r = await this.rc.request("GET", `${path}?after=${start}&until=${until}`);
+      const r = await get(`${path}?after=${start}&until=${until}`);
       const complete = r.total == null || r.total <= until; // an older runner ignores until and sent the whole tail
       if (!complete && !toTimeline(r.events).some((e) => e.seqStart >= before && e.item.type !== "assistant_message" && e.item.type !== "reasoning")) continue;
       if (complete) return r;
-      const t = await this.rc.request("GET", `${path}?after=${until}&types=tool`);
+      const t = await get(`${path}?after=${until}&types=tool`);
       return { ...r, events: [...r.events, ...t.events] };
     }
   }
 
+  /**
+   * @Dra M3b fix5 H1: the one server-side reader of runner timelines. A mock seat's transcript is owner-only
+   * (runner/seat-transcript.mjs), so every page of a seat is stubbed (redactSeatTimeline) unless the caller passes
+   * opts.seatOwner === SEAT_OWNER_READ (only server/mock-seat.mjs and the owner runner route do). A seat is known from the
+   * runner's `seat: true` on any timeline response (its own fold, every caller) or from the last known labelled record.
+   */
   async fetchAgentTimeline(id, opts = {}) {
+    let seat = false;
+    const get = async (p) => {
+      const r = await this.rc.request("GET", p);
+      if (r?.seat === true || r?.redacted === true) seat = true;
+      return r;
+    };
+    const page = await this._timelinePage(id, opts, get);
+    if (opts.seatOwner === SEAT_OWNER_READ) return page;
+    return seat || isSeatTranscript(this.live?.known?.get?.(id)) ? redactSeatTimeline(page) : page;
+  }
+
+  async _timelinePage(id, opts, get) {
     const path = `/agents/${encodeURIComponent(id)}/timeline`;
     const before = opts.direction === "before" && opts.cursor ? opts.cursor.seq : null;
     const limit = Number(opts.limit) > 0 ? Number(opts.limit) : 0;
@@ -1624,10 +1643,10 @@ export class RunnerBackend {
       const first = entries[0];
       return { entries, hasOlder, lastSeq, startCursor: first ? { epoch: "runner", seq: first.seqStart } : null };
     };
-    if (!limit) return finish(toTimeline((await this.rc.request("GET", path)).events));
+    if (!limit) return finish(toTimeline((await get(path)).events));
     // idea-308: a windowed read (tail, or a window below the cursor) instead of the whole log; grow x4 until it settles.
     for (let w = Math.max(limit * 4, 400); ; w *= 4) {
-      const r = before == null ? await this.rc.request("GET", `${path}?tail=${w}`) : await this._beforeWindow(path, before, w);
+      const r = before == null ? await get(`${path}?tail=${w}`) : await this._beforeWindow(path, before, w, get);
       const from = r.from ?? (before == null ? 0 : Math.max(0, before - w));
       const entries = toTimeline(r.events);
       if (from <= 0) return finish(entries); // the window holds the whole log: exactly the full read

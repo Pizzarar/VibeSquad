@@ -357,3 +357,17 @@ test("idea-742 review H1: a thrown 404 rejects as unknown agent, but a runner ou
     assert.equal(t.watchCalls.add.length, 1);
   } finally { t.cleanup(); }
 });
+
+test("@Dra M3b fix5 H1: watch add refuses a mock seat (owner-only transcript: a ping would carry its reply) and arms nothing", async () => {
+  const t = setup({ callerRole: "lead", callerId: "rn-lead" });
+  try {
+    t.agents.set("rn-seat", { ...t.agents.get("rn-a"), id: "rn-seat", title: "Mock seat", labels: { role: "worker", profile: "Implement", mockSeat: "1", "vs.tools": "none" } });
+    t.agents.set("rn-textonly", { ...t.agents.get("rn-a"), id: "rn-textonly", labels: { role: "worker", "vs.tools": "none" } });
+    await assert.rejects(callTool(t.ctx, "watch", { action: "add", agents: ["rn-seat"] }), /cannot watch "rn-seat": it is a mock seat/);
+    await assert.rejects(callTool(t.ctx, "watch", { action: "add", agents: ["rn-a", "rn-textonly"] }), /cannot watch "rn-textonly": it is a mock seat/);
+    assert.equal(t.watchCalls.add.length, 0);
+    // null path: a plain worker still arms
+    assert.deepEqual(await callTool(t.ctx, "watch", { action: "add", agents: ["rn-a"] }), { id: "w-1" });
+    assert.equal(t.watchCalls.add.length, 1);
+  } finally { t.cleanup(); }
+});

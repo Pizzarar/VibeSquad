@@ -3,6 +3,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
+import { SEAT_LABEL, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
 import { createAcpAdapter, stripProviderEnv, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { providerLimitKind } from './provider-limit.mjs';
 import { LogStore } from './log.mjs';
@@ -128,6 +129,8 @@ const DIGEST_PROFILE = 'Pre-check - Flash'; // server/hooks/agent-duties.ts DIGE
 // profile alone as a digest) or a digest label; a Buddy is role brainstorm/buddy or a Brainstorm profile.
 // Labels that mark a digest (server/hooks/agent-duties.ts stamps digestFor + DIGEST_TURN_LABEL): an agent spawn carrying one is refused.
 const DIGEST_SPAWN_LABELS = ['digestFor', 'digestTurn'];
+// @Dra M3b fix2 M1: mock seat markers, set only by the VS server's seat spawn (spawnMetaForAgent refuses them).
+const SEAT_SPAWN_LABELS = [TEXT_ONLY_LABEL, SEAT_LABEL];
 /** A profile name compared case-, space- and punctuation-free ("pre-check  -  FLASH" === "Pre-check - Flash"). */
 const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 // Legacy aliases resolved before the check (server/profile-aliases.mjs, the one alias table), so "Fast" is the digest profile
@@ -171,7 +174,7 @@ export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-bran
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -307,6 +310,14 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
   for (const k of DIGEST_SPAWN_LABELS) {
     for (const v of [meta.labels?.[k], meta[k]]) {
       if (v !== undefined && v !== null && String(v).trim() !== '') throw forbid(`an agent may not spawn a digest (${k}): the VS server spawns digests`);
+    }
+  }
+  // @Dra M3b fix2 M1: the mock seat markers (vs.tools, mockSeat: owner-only transcript, no token, no tools) belong to the VS
+  // server's own seat spawn (server/mock-seat.mjs, an admin spawn with no caller). An agent spawn naming either is refused,
+  // whatever the value, on labels or top-level meta: a child could otherwise hide its transcript from its lead.
+  for (const k of SEAT_SPAWN_LABELS) {
+    for (const v of [meta.labels?.[k], meta[k]]) {
+      if (v !== undefined && v !== null) throw forbid(`an agent may not spawn with label "${k}": only the VS server's mock seat sets it`);
     }
   }
   if (want.role === 'brainstorm') throw forbid('an agent may not spawn a brainstorm (Buddy)');
@@ -604,6 +615,12 @@ export class Runner {
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
     this.tokensById = new Map(); // id -> per-agent token, memory only (see agentEnv / verifyAgent); minted once per id per runner lifetime
     this.store.secrets = () => this.tokensById.values(); // every append (and SSE tail) is scrubbed of every live token
+    // @Dra M3b fix2 H1: archived mock seats whose log was scrubbed (scrubSeatTranscript): later appends are scrubbed at write time.
+    // Memory only, accepted residual: after a runner restart an archived seat is not re-sealed, so an unarchive+resume of it
+    // (nothing in the product does that; a seat is one turn then archived) would append unscrubbed text. The log already on
+    // disk stays scrubbed, and the live-read stubs (runner/server.mjs, server/runner-api.mjs) key off the labels, not this set.
+    this._sealedSeats = new Set();
+    this.store.transform = (id, ev) => (this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev);
     this.hubLane = hubLane;
     this.folds = new Map(); // id -> log-derived status (no liveness), valid while the log file's size + mtime are unchanged
     // Roster scans (statusAll*, laneHasLiveLead) skip the per-log stat for ids in _foldClean (idea-233: ~4133 stats a pass).
@@ -2572,7 +2589,25 @@ export class Runner {
     } else this._reapArchivedNotLive(id);
     this.store.append(id, 'archive', {});
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
+    let seat = false;
+    try { seat = isSeatTranscript(this._fold(id)?.meta); } catch { /* unreadable log: nothing to scrub */ }
+    if (seat) this.scrubSeatTranscript(id);
     this._pump();
+  }
+
+  // @Dra M3b fix2 H1: retention for a mock seat (owner-only transcript, runner/seat-transcript.mjs). Its server dispatcher
+  // archives it once the reply is read; the archive rewrites its log with input/reply/thought/error text scrubbed and seals
+  // the id so anything appended later (a cancelled turn's tail, the park/exit records) is scrubbed at write time. Refuses
+  // an agent that is not a seat. The fold caches are dropped so the next read refolds the scrubbed file.
+  scrubSeatTranscript(id) {
+    const meta = this._fold(id)?.meta;
+    if (!isSeatTranscript(meta)) throw Object.assign(new Error(`${id} is not a mock seat`), { status: 400 });
+    this._sealedSeats.add(id);
+    const n = this.store.rewrite(id, redactSeatEvent);
+    this.folds.delete(id);
+    this._foldClean.delete(id);
+    this._foldPins?.delete?.(id);
+    return n;
   }
 
   // Undoes archive (an agent archived by mistake): the log keeps the archive event, `unarchive` supersedes it. Never resumes anything.

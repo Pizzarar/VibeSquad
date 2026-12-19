@@ -10,6 +10,7 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
 import path from "node:path";
 import { isRunnerId } from "../backend/runner-backend.mjs";
+import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
 import { fetchWithLocalToken, localTokenPath, readLocalToken } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
@@ -1458,6 +1459,9 @@ async function watchTool(ctx, args = {}) {
       if (e?.status === 404 || /not[ _-]?found|no such agent|unknown agent|\b404\b/i.test(String(e?.message ?? e))) rec = null;
     }
     if (!rec) throw new Error(`cannot watch unknown agent "${ref}" (no runner record; check the id with \`vs list\`)`);
+    // @Dra M3b fix5 H1: a mock seat's transcript is owner-only; a watch would carry its final text in the completion ping.
+    // (A fail-open watch armed during a runner outage still only ever reads the stub: RunnerBackend.fetchAgentTimeline.)
+    if (rec !== true && isSeatTranscript(rec)) throw new Error(`cannot watch "${ref}": it is a mock seat (owner-only transcript)`);
     items.push({ kind: "agent", ref });
   }
   // Bind to the verified caller even when a hub lead names a different notification owner.

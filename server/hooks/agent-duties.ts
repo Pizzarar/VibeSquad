@@ -55,6 +55,7 @@ import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
+import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
@@ -2655,6 +2656,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
       const hint = String(labels.profile ?? "").trim();
       if (!hint) return;
+      if (isSeatTranscript({ labels })) return; // @Dra M3b fix5 L1: a mock seat keeps the dispatcher's pinned rung (before() skips it too)
       let match = matchStoredProfile(hint, undefined, undefined, undefined, undefined, labels.lane || labels.lead);
       // P5c: a label-only role-name spawn (profile=review, no stored profile of that name) that before(agent.create) never
       // routed (no `tier` stamp, not runner-configured) is held to the role route, as a named profile is. A spawn that
@@ -2996,6 +2998,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
         const callerLane = String(rawReqLabels?.lane || rawReqLabels?.lead || "").trim(); // legacy `lead` label = lane; // before identity resolution rewrites it from cwd
         const reqLabels: Labels = { ...(rawReqLabels ?? {}) };
+        // @Dra M3b fix5 L1: a mock seat (server/mock-seat.mjs) arrives pinned to the Claude text-only Implement rung. Its
+        // `profile: Implement` label must not re-route it (an explicit-profile override swapped its model, and on alternation
+        // its provider to one with no text-only mode, so the seat failed). It is no lane member and holds no dispatch slot:
+        // pass it through untouched. Fail closed: a seat on any other provider is refused here (the runner refuses it too).
+        if (isSeatTranscript({ labels: rawReqLabels })) {
+          const seatProvider = String(config?.provider ?? (request as any).provider ?? "").trim();
+          if (seatProvider !== "claude") throw new Error(`a mock seat must run on claude (text-only), not "${seatProvider || "(none)"}"`);
+          return undefined;
+        }
         const rawRole = (reqLabels.role || config?.role || env?.VS_ROLE || "").trim().toLowerCase();
         const title: string = config?.title ?? (request as any).title ?? (request as any).name ?? "";
         const cwd: string = config?.cwd ?? (request as any).cwd ?? "";
@@ -4829,8 +4840,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           await slots.finish(agent?.id, outcome.kind === "failed").catch(e => log(`dispatch release failed: ${e}`));
           markTurnSeen(agent?.id);
           try {
+            const seen = await labelsFor(paseo, agent);
+            // @Dra M3b fix5 H1: a mock seat (owner-only transcript) is driven end to end by server/mock-seat.mjs, which reads the
+            // reply and archives it: no digest ([done] in a team log), no A4 retry, no lead flush, no close before that read.
+            if (isSeatTranscript(agent) || isSeatTranscript({ labels: seen.labels })) return;
             if (outcome.kind === "failed") {
-              const { labels } = await labelsFor(paseo, agent);
+              const { labels } = seen;
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
@@ -4846,7 +4861,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (outcome.kind !== "completed") {
               // Cancelled / other non-completed outcomes produce no digest, but a lead's
               // held wakeups should still flush now that its turn is over.
-              const { labels } = await labelsFor(paseo, agent);
+              const { labels } = seen;
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
@@ -4854,7 +4869,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             retries.delete(agent.id);
 
-            const { snap: me, labels } = await labelsFor(paseo, agent);
+            const { snap: me, labels } = seen;
             if (isDigestAgent(labels)) return;
             await relayFromFormerLead(paseo, agent, labels);
 
@@ -4896,6 +4911,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       upstreamRespawnSeen.add(deadId);
       if (upstreamRespawnSeen.size > 500) upstreamRespawnSeen.delete(upstreamRespawnSeen.values().next().value as string);
       const { snap: me, labels } = await labelsFor(paseo, agent);
+      if (isSeatTranscript({ labels })) return; // @Dra M3b fix5 H1: the dispatcher reports a dead seat to the owner itself
       const cwd = String(me?.cwd ?? agent?.cwd ?? "");
       const where = teamOf(labels, cwd || undefined);
       const fromProvider = String(me?.provider ?? agent?.provider ?? "").trim();
@@ -5050,6 +5066,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           try {
             await slots.finish(payload?.agent?.id, true).catch(e => log(`dispatch release failed: ${e}`));
             if (payload?.quotaExhausted) return;
+            if (isSeatTranscript(payload?.agent)) return; // @Dra M3b fix5 H1: a seat is never respawned (its prompt is owner-only)
             await respawnAfterUpstreamExit(paseo, payload?.agent, payload ?? {});
           } catch (err) {
             log(`upstream respawn failed for ${payload?.agent?.id}: ${err}`);
@@ -5128,7 +5145,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      */
     async function spawnDigest(paseo: Paseo, worker: any, turnId: string | null, labels: Labels, snapWorker?: AgentSnap | null) {
       if (isDigestAgent(labels, worker.title) || isDigestNoise(labels, worker.title)
-        || isArtDirectorRun(worker) || isArtDirectorRun(snapWorker)) return;
+        || isArtDirectorRun(worker) || isArtDirectorRun(snapWorker)
+        || isSeatTranscript({ labels }) || isSeatTranscript(worker) || isSeatTranscript(snapWorker)) return; // @Dra M3b fix5 H1
       const workerId = String(worker.id ?? "").trim();
       if (!workerId) return;
       // An archived worker never gets a new digest.
