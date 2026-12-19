@@ -1953,7 +1953,7 @@ export interface Deps {
    * still holds a listed value, in one runner step. Unset => the handoff coordinator logs and skips the clear (never falls
    * back to an unconditional setLabels write, which could wipe a newer owner ask).
    */
-  clearLabelsIf?(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]> }): Promise<{ applied: boolean }>;
+  clearLabelsIf?(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean }): Promise<{ applied: boolean }>;
   archiveAgent(agentId: string): Promise<void>;
   deleteHeartbeat?(agentId: string): Promise<void>;
   debounceMs: number;
@@ -2121,7 +2121,7 @@ export function daemonSetLabels(agentId: string, labels: Labels, name?: string):
   return withAgentClient((client) => client.updateAgent(agentId, { ...(name ? { name } : {}), labels }));
 }
 
-export function daemonClearLabelsIf(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]> }): Promise<{ applied: boolean }> {
+export function daemonClearLabelsIf(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean }): Promise<{ applied: boolean }> {
   if (!AGENT_ID_RE.test(agentId)) return Promise.reject(new Error("invalid agent id"));
   return withAgentClient(async (client) => {
     if (typeof client.updateLabelsIf !== "function") throw new Error("runner client has no labels-if (updateLabelsIf)");
@@ -2356,7 +2356,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       setLabels: (agentId: string, labels: Labels, name?: string) => deps.setLabels(agentId, labels, name),
       // idea-2821: every token-flag clear (live lead re-arm/compaction, retire, eviction) is a runner compare-and-clear, so an
       // owner ask set after the snapshot survives. No clearLabelsIf => log once and skip; never an unconditional label write.
-      clearLabelsIf: async (agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]> }) => {
+      clearLabelsIf: async (agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean }) => {
         if (typeof deps.clearLabelsIf !== "function") {
           if (!warnedNoClearLabelsIf) log("token-flag clear skipped: no clearLabelsIf (runner labels-if) wired for this host");
           warnedNoClearLabelsIf = true;

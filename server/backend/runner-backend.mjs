@@ -1634,10 +1634,10 @@ export class RunnerBackend {
     const lane = agent?.labels?.lane;
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, {}, asCaller(opts));
     // idea-2821: an archived agent keeps no token-flag needs-you card. Server-side compare-and-clear (no caller): the runner
-    // clears only if the label is still token-flag text when it writes, so an owner ask set since the snapshot above survives.
-    // Best effort, never blocks the archive.
+    // clears only if the label is still token-flag text when it writes, so an owner ask set since the snapshot above survives,
+    // and only while the agent is still archived (an unarchive since keeps its labels). Best effort, never blocks the archive.
     for (const op of tokenFlagClearOps(agent)) {
-      await this.updateLabelsIf(id, op).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
+      await this.updateLabelsIf(id, { ...op, ifArchived: true }).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
     }
     await this.deleteHeartbeat(id).catch(() => {}); // an archived agent's self-heartbeats would otherwise fire at it forever
     await this.refreshLaneWhosHere(lane);
@@ -1653,11 +1653,11 @@ export class RunnerBackend {
 
   /**
    * idea-2821 compare-and-set (server-side cleanup only, no caller): the runner applies `labels` only if each `ifLabels[key]`
-   * list holds that label's current trimmed value, in the same step as the write. Resolves { applied }. A runner without the
-   * route answers 404 and nothing is written.
+   * list holds that label's current trimmed value (and, with `ifArchived`, the archived state matches), in the same step as the
+   * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
-  async updateLabelsIf(id, { labels, ifLabels } = {}) {
-    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, { labels, ifLabels });
+  async updateLabelsIf(id, { labels, ifLabels, ifArchived } = {}) {
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, { labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}) });
     return { applied: r?.applied === true };
   }
 

@@ -25,6 +25,7 @@ import {
   isHubLane,
   isLiveAgent,
   isRetiredAgent,
+  isRetiredRole,
   LEAD_HANDOFF_MIN_TOKENS,
   laneCodeFor,
   loadTeamsRegistry,
@@ -66,12 +67,26 @@ export { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, tokenFlagClearPatch };
 export const SOFT_FLAG_NUDGE =
   "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
 /**
+ * The runner-side precondition that keeps a listed agent retired at write time (merged into each clear op): a retired role is
+ * pinned as listed (an unarchive leaves it retired; a re-adopt changes it), else an archived agent must still be archived (an
+ * unarchive since makes it live again). A closed agent with no saved session cannot come back, so it needs none.
+ */
+function stillRetiredPrecondition(a) {
+  const role = String(a?.labels?.role ?? "").trim();
+  if (isRetiredRole(role)) return { ifLabels: { role: [role] } };
+  if (a?.archivedAt) return { ifArchived: true };
+  return {};
+}
+
+/**
  * idea-2821 one-shot (idempotent) sweep: clear token-flag needs-you labels on retired or archived agents. Never touches a live
  * agent or another needs-you. deps: { listAgents (must include archived), clearLabelsIf(id, { labels, ifLabels }) -> { applied }
  * (RunnerBackend.updateLabelsIf: compare-and-clear in one runner step, so an owner ask set after the listing survives),
- * log(text), dropTransfers? }. dropTransfers (decisions.mjs dropTokenFlagTransfers) removes token-flag snapshots older builds
- * moved into decision-owners.json. Returns { cleared, ids, skipped, failed, dropped, droppedIds }: `skipped` counts agents whose
- * label changed after the listing (left alone); `failed` counts label writes and transfer-file writes that failed.
+ * log(text), dropTransfers? }. Each clear also requires the agent to still be retired when the runner writes (role as listed,
+ * or still archived), so an agent unarchived after the listing keeps its labels. dropTransfers (decisions.mjs
+ * dropTokenFlagTransfers) removes token-flag snapshots older builds moved into decision-owners.json. Returns { cleared, ids,
+ * skipped, failed, dropped, droppedIds }: `skipped` counts agents whose label (or retired state) changed after the listing
+ * (left alone); `failed` counts label writes and transfer-file writes that failed.
  */
 export async function sweepStaleTokenFlags({ listAgents, clearLabelsIf, log, dropTransfers } = {}) {
   const all = (await listAgents()) ?? [];
@@ -81,7 +96,8 @@ export async function sweepStaleTokenFlags({ listAgents, clearLabelsIf, log, dro
   for (const raw of all) {
     const a = raw?.agent ?? raw;
     if (!a?.id || !isRetiredAgent(a)) continue;
-    const ops = tokenFlagClearOps(a);
+    const pre = stillRetiredPrecondition(a);
+    const ops = tokenFlagClearOps(a).map((op) => ({ ...op, ...pre, ifLabels: { ...op.ifLabels, ...pre.ifLabels } }));
     if (!ops.length) continue;
     let applied = false;
     let threw = false;

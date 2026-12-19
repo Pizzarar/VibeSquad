@@ -15,10 +15,11 @@ import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "../server/user-settings
 const LEGACY_150K = "Lead at 150k+ tokens: wrap up and hand off at a good stopping point";
 const CLEAR = { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" };
 
-/** In-memory stand-in for the runner's labels-if (Runner.updateLabelsIf semantics): trimmed current value must be listed. */
+/** In-memory stand-in for the runner's labels-if (Runner.updateLabelsIf semantics): trimmed current value must be listed; ifArchived must match. */
 function casLabels(agents, writes = []) {
-  return async (id, { labels, ifLabels }) => {
+  return async (id, { labels, ifLabels, ifArchived }) => {
     const a = agents.get(id);
+    if (ifArchived !== undefined && Boolean(a.archivedAt) !== ifArchived) return { applied: false };
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
     }
@@ -114,6 +115,7 @@ test("archiveAgent compare-and-clears a token-flag needs-you after the archive, 
   assert.deepEqual(flagged[1], ["rc", "POST", "/agents/rn-old/labels-if", {
     labels: CLEAR,
     ifLabels: { "needs-you": [SOFT_FLAG_REASON], "needs-you-reason": [SOFT_FLAG_REASON], "needs-you-at": [""] },
+    ifArchived: true,
   }], "a server-side compare-and-clear of the snapshot's flag instance after the archive (no caller)");
   const owner = await run({ role: "former-lead", "needs-you": "pick a schema" });
   assert.equal(owner.some((c) => c[2].endsWith("/labels-if")), false);
@@ -649,4 +651,63 @@ test("rn-cdfd29d5ddee M1: a stale clear never erases a flag re-raised after the 
   assert.deepEqual(askOf(l2("rn-old")), askOf(RERAISED));
   assert.equal(l2("rn-leg")[LEGACY_NEEDS_LABEL], SOFT_FLAG_REASON);
   assert.deepEqual(askOf(l2("rn-same")), ["", "", ""]);
+});
+
+test("rn-cdfd29d5ddee m3: the sweep never clears a flag on an agent unarchived after the listing (runner re-checks archived state)", async (t) => {
+  // Runner primitive: ifArchived is checked in the same step as the write.
+  const { runner, labelsOf } = realRunner(t, {
+    "rn-arch": { ...LEAD_LABELS, role: "lead" },
+    "rn-arch2": { ...LEAD_LABELS, role: "lead" },
+    "rn-former": { ...LEAD_LABELS, role: "former-lead" },
+  });
+  const [op] = tokenFlagClearOps(LEAD_LABELS);
+  assert.deepEqual(runner.updateLabelsIf("rn-arch", { ...op, ifArchived: true }), { applied: false }, "not archived");
+  assert.throws(() => runner.updateLabelsIf("rn-arch", { ...op, ifArchived: "yes" }), /ifArchived must be a boolean/);
+  for (const id of ["rn-arch", "rn-arch2", "rn-former"]) runner.archive(id);
+  const listed = ["rn-arch", "rn-arch2", "rn-former"].map((id) => ({ id, status: "closed", archivedAt: "2026-12-19T00:00:00Z", labels: { ...labelsOf(id) } }));
+  const res = await sweepStaleTokenFlags({
+    listAgents: async () => {
+      // After the listing: the archived lead rn-arch is unarchived (live again, still carrying its flag, no other change);
+      // rn-former is unarchived too but its role keeps it retired.
+      await runner.unarchive("rn-arch");
+      await runner.unarchive("rn-former");
+      return listed;
+    },
+    clearLabelsIf: async (id, o) => runner.updateLabelsIf(id, o),
+    log: () => {},
+  });
+  assert.deepEqual(askOf(labelsOf("rn-arch")), askOf(LEAD_LABELS), "unarchived live lead: left alone");
+  assert.deepEqual(askOf(labelsOf("rn-arch2")), ["", "", ""], "still archived: cleared");
+  assert.deepEqual(askOf(labelsOf("rn-former")), ["", "", ""], "retired by role (pinned as listed): cleared");
+  assert.deepEqual(res.ids.sort(), ["rn-arch2", "rn-former"]);
+  assert.equal(res.skipped, 1);
+
+  // A re-adopted former lead (role back to lead after the listing) keeps its labels too.
+  const { runner: r2, labelsOf: l2 } = realRunner(t, { "rn-f": { ...LEAD_LABELS, role: "former-lead" } });
+  const listed2 = [{ id: "rn-f", status: "idle", labels: { ...l2("rn-f") } }];
+  const res2 = await sweepStaleTokenFlags({
+    listAgents: async () => { r2.updateMeta("rn-f", { labels: { role: "lead" } }); return listed2; },
+    clearLabelsIf: async (id, o) => r2.updateLabelsIf(id, o),
+    log: () => {},
+  });
+  assert.deepEqual(res2.ids, []);
+  assert.deepEqual(askOf(l2("rn-f")), askOf(LEAD_LABELS));
+});
+
+test("rn-cdfd29d5ddee m3: labels-if over HTTP carries ifArchived; archiveAgent's clear requires the agent still archived", async (t) => {
+  const { createServer, writeDiscovery } = await import("../runner/server.mjs");
+  const { RunnerClient } = await import("../server/backend/runner-client.mjs");
+  const { runner, labelsOf } = realRunner(t, { "rn-a": { ...LEAD_LABELS, role: "lead" } });
+  const srv = createServer(runner, { token: "t" });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => srv.close(r)));
+  const home = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "tf2821-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeDiscovery(home, { port: srv.address().port, token: "t" });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), hooks: false, buildPrefix: async () => "", whosHere: async () => {} });
+  const [op] = tokenFlagClearOps(LEAD_LABELS);
+  assert.deepEqual(await backend.updateLabelsIf("rn-a", { ...op, ifArchived: true }), { applied: false }, "live agent: refused over HTTP");
+  assert.deepEqual(askOf(labelsOf("rn-a")), askOf(LEAD_LABELS));
+  await backend.archiveAgent("rn-a");
+  assert.deepEqual(askOf(labelsOf("rn-a")), ["", "", ""], "archived: the archive path's clear applied");
 });

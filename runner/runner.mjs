@@ -2449,14 +2449,18 @@ export class Runner {
   /**
    * idea-2821 compare-and-set on labels: append `labels` only when, for every key in `ifLabels`, the current label value
    * (trimmed; absent reads as "") is one of the listed strings. The check and the append are one synchronous step, so no other
-   * write can land between them. Returns { applied }.
+   * write can land between them. `ifArchived` (optional boolean) also requires the agent's archived state to match at write time
+   * (the token-flag sweep of an archived agent never clears one that was unarchived since it listed). Returns { applied }.
    */
-  updateLabelsIf(id, { labels, ifLabels } = {}) {
+  updateLabelsIf(id, { labels, ifLabels, ifArchived } = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const isMap = (v) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0;
     if (!isMap(labels)) throw new Error('labels required');
     if (!isMap(ifLabels) || !Object.values(ifLabels).every(Array.isArray)) throw new Error('ifLabels must map label keys to lists');
-    const cur = this._fold(id)?.meta?.labels ?? {};
+    if (ifArchived !== undefined && typeof ifArchived !== 'boolean') throw new Error('ifArchived must be a boolean');
+    const fold = this._fold(id);
+    if (ifArchived !== undefined && Boolean(fold?.archivedAt) !== ifArchived) return { applied: false };
+    const cur = fold?.meta?.labels ?? {};
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };
     }
