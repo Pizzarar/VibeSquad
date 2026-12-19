@@ -1,0 +1,240 @@
+// @Dra U2: Wireframe station: pure logic (grid math, snap, pockets, undo, export/import, storage) + server-render of the real Body.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { transformSync } from "rolldown/utils";
+
+const tmpRoot = process.env.VS_TEST_TMPDIR || path.join(homedir(), ".cache", "vs-test-tmp");
+mkdirSync(tmpRoot, { recursive: true });
+const dir = mkdtempSync(path.join(tmpRoot, "wf-station-"));
+const src = (n) => fileURLToPath(new URL(`../src/${n}`, import.meta.url));
+const reactUrl = JSON.stringify(import.meta.resolve("react"));
+const NAMES = ["wireframeGrid", "wireframeSamples", "wireframeStationLogic", "WireframeCanvas", "WireframeStation", "stations/wireframe"];
+const compile = (rel) => {
+  const ext = ["WireframeCanvas", "WireframeStation"].includes(rel) ? "tsx" : "ts";
+  let code = transformSync(`${rel}.${ext}`, readFileSync(src(`${rel}.${ext}`), "utf8"), { lang: ext, jsx: { runtime: "classic" } }).code;
+  code = `import React from ${reactUrl};\n` + code.replace(/import "\.\/wireframeStation\.css";\n?/, "").replace(/from "react"/g, `from ${reactUrl}`);
+  for (const n of NAMES) code = code.replace(new RegExp(`from "(\\.\\.?/)${n.split("/").pop()}"`, "g"), `from "./${n.split("/").pop()}.mjs"`);
+  writeFileSync(path.join(dir, `${rel.split("/").pop()}.mjs`), code);
+};
+NAMES.forEach(compile);
+const imp = (n) => import(pathToFileURL(path.join(dir, `${n}.mjs`)).href);
+const L = await imp("wireframeStationLogic"), G = await imp("wireframeGrid"), S = await imp("wireframeSamples"), Body = (await imp("WireframeStation")).default, Desc = await imp("wireframe");
+const Canvas = (await imp("WireframeCanvas")).default;
+rmSync(dir, { recursive: true, force: true });
+
+const fixture = (n) => JSON.parse(readFileSync(new URL(`./fixtures/wireframe-grid/${n}.json`, import.meta.url), "utf8"));
+const mem = () => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => void m.set(k, v), m }; };
+const R = (x, y, w, h) => ({ x, y, w, h });
+const box = (id, x, y, w, h, extra = {}) => ({ id, title: id, kind: "rough", x, y, w, h, intent: "", steer: [], ...extra });
+
+test("samples mirror the fixtures and validate; Blank validates", () => {
+  for (const [id, f] of [["settings", "settings"], ["cockpit", "cockpit"], ["mobile", "phone"]]) assert.deepEqual(S.sampleById(id).grid, fixture(f));
+  for (const s of S.WIREFRAME_SAMPLES) assert.equal(G.validateWireframeGrid(s.grid).ok, true, s.id);
+  assert.deepEqual(S.WIREFRAME_SAMPLES.map((s) => s.id), ["settings", "cockpit", "mobile", "blank"]);
+});
+test("ARCH covers the 12 grid kinds in order; STEER is the 8 tags", () => {
+  assert.deepEqual(L.ARCH.map((a) => a[0]), [...G.GRID_KINDS]); assert.deepEqual([...L.STEER], [...G.GRID_STEER]);
+});
+test("cellAt snaps to cells and clamps; degenerate rect gives 0,0", () => {
+  const r = { left: 100, top: 50, width: 240, height: 160 };
+  assert.deepEqual(L.cellAt(100, 50, r, 24, 16), [0, 0]);
+  assert.deepEqual(L.cellAt(100 + 10 * 4, 50 + 10 * 5, r, 24, 16), [4, 5]);
+  assert.deepEqual(L.cellAt(9999, 9999, r, 24, 16), [23, 15]);
+  assert.deepEqual(L.cellAt(-5, -5, r, 24, 16), [0, 0]);
+  assert.deepEqual(L.cellAt(5, 5, { left: 0, top: 0, width: 0, height: 0 }, 24, 16), [0, 0]);
+});
+test("dragRect: move clamps in grid, resize clamps min 2 and edge, draw is corner-agnostic", () => {
+  const o = R(4, 4, 6, 4);
+  assert.deepEqual(L.dragRect("move", o, [5, 5], [7, 6], 24, 16), R(6, 5, 6, 4));
+  assert.deepEqual(L.dragRect("move", o, [5, 5], [0, 0], 24, 16), R(0, 0, 6, 4));
+  assert.deepEqual(L.dragRect("move", o, [0, 0], [23, 15], 24, 16), R(18, 12, 6, 4));
+  assert.deepEqual(L.dragRect("size", o, [9, 7], [3, 0], 24, 16), R(4, 4, 2, 2));
+  assert.deepEqual(L.dragRect("size", o, [9, 7], [23, 15], 24, 16), R(4, 4, 20, 12));
+  assert.deepEqual(L.dragRect("draw", o, [5, 6], [2, 3], 24, 16), R(2, 3, 4, 4));
+  assert.equal(L.drawOk(L.dragRect("draw", o, [5, 6], [5, 6], 24, 16)), false);
+  assert.equal(L.drawOk(R(1, 1, 2, 2)), true);
+});
+test("keyEdit: arrows move, shift resizes, edges hold, Delete deletes, other keys ignored", () => {
+  const o = R(0, 0, 4, 4);
+  assert.deepEqual(L.keyEdit("ArrowRight", false, o, 24, 16), { type: "rect", rect: R(1, 0, 4, 4) });
+  assert.deepEqual(L.keyEdit("ArrowLeft", false, o, 24, 16), { type: "rect", rect: o });
+  assert.deepEqual(L.keyEdit("ArrowDown", true, o, 24, 16), { type: "rect", rect: R(0, 0, 4, 5) });
+  assert.deepEqual(L.keyEdit("ArrowUp", true, R(0, 0, 4, 2), 24, 16), { type: "rect", rect: R(0, 0, 4, 2) });
+  assert.deepEqual(L.keyEdit("Delete", false, o, 24, 16), { type: "delete" });
+  assert.equal(L.keyEdit("a", false, o, 24, 16), null);
+});
+test("fitSize keeps the aspect ratio inside the wrapper, with a floor", () => {
+  assert.deepEqual(L.fitSize(816, 316, 24, 16), { width: 450, height: 300 });
+  assert.deepEqual(L.fitSize(416, 1016, 24, 16), { width: 400, height: 266 });
+  assert.deepEqual(L.fitSize(10, 10, 24, 16), { width: 120, height: 80 });
+});
+test("pockets: empty rects >=3x2, capped at 4; full grid has none; overlap detection", () => {
+  assert.deepEqual(L.pockets(24, 16, []), [R(0, 0, 24, 16)]);
+  assert.deepEqual(L.pockets(24, 16, [R(0, 0, 24, 16)]), []);
+  assert.deepEqual(L.pockets(24, 16, [R(0, 0, 24, 14), R(0, 14, 22, 2)]), []); // 2x2 left over is below 3 wide
+  assert.deepEqual(L.pockets(24, 16, [R(0, 0, 24, 14)]), [R(0, 14, 24, 2)]);
+  const many = [box("a", 3, 0, 1, 16), box("b", 7, 0, 1, 16), box("c", 11, 0, 1, 16), box("d", 15, 0, 1, 16), box("e", 19, 0, 1, 16)];
+  assert.equal(L.pockets(24, 16, many).length, 4);
+  assert.deepEqual([...L.overlapIds([box("a", 0, 0, 4, 4), box("b", 3, 3, 4, 4), box("c", 10, 10, 2, 2)])].sort(), ["a", "b"]);
+  assert.equal(L.overlapIds([box("a", 0, 0, 4, 4), box("b", 4, 0, 4, 4)]).size, 0);
+  assert.equal(L.usedPct(24, 16, [R(0, 0, 24, 16), R(0, 0, 24, 16)]), 100);
+});
+test("firstFit finds a free slot, clamps to the grid, falls back to origin when full", () => {
+  assert.deepEqual(L.firstFit(24, 16, [box("a", 0, 0, 4, 16)], 6, 4), R(4, 0, 6, 4));
+  assert.deepEqual(L.firstFit(12, 20, [], 24, 2), R(0, 0, 12, 2));
+  assert.deepEqual(L.firstFit(24, 16, [box("a", 0, 0, 24, 16)], 6, 4), R(0, 0, 6, 4));
+});
+test("pullInto stretches the touching box; null when nothing lines up", () => {
+  const bs = [box("a", 0, 0, 10, 16)];
+  const t = L.pullInto(bs, R(10, 0, 14, 16)); assert.equal(t.id, "a"); assert.equal(bs[0].w, 24);
+  assert.equal(L.pullInto([box("a", 0, 0, 2, 2)], R(10, 10, 5, 5)), null);
+});
+
+const fresh = (id = "settings") => L.initState(L.sampleData(id));
+test("reducer: add/draw/move/resize/edit/tag/delete each undo exactly", () => {
+  let s = fresh(); const base = s.data;
+  s = L.reduce(s, { type: "add", kind: "chat", id: "n1" }); assert.equal(s.data.boxes.length, 8); assert.equal(s.sel, "n1"); assert.match(s.toast.msg, /chat box/);
+  s = L.reduce(s, { type: "undo" }); assert.deepEqual(s.data, base); assert.equal(s.past.length, 0);
+  s = L.reduce(s, { type: "draw", id: "d1", rect: R(1, 1, 1, 5) }); assert.equal(s.data.boxes.length, 7, "1-wide draw is rejected");
+  s = L.reduce(s, { type: "draw", id: "d1", rect: R(1, 1, 3, 3) }); assert.equal(s.data.boxes.at(-1).kind, "rough");
+  s = L.reduce(s, { type: "setRect", id: "d1", rect: R(30, 30, 3, 3), verb: "Moved" }); const m = s.data.boxes.at(-1); assert.deepEqual([m.x, m.y], [21, 13]);
+  s = L.reduce(s, { type: "title", id: "d1", value: "Hi" }); s = L.reduce(s, { type: "kind", id: "d1", value: "list" }); s = L.reduce(s, { type: "intent", id: "d1", value: "why" });
+  s = L.reduce(s, { type: "tag", id: "d1", tag: "Dense" }); assert.deepEqual(s.data.boxes.at(-1).steer, ["Dense"]);
+  s = L.reduce(s, { type: "tag", id: "d1", tag: "Dense" }); assert.deepEqual(s.data.boxes.at(-1).steer, []);
+  s = L.reduce(s, { type: "delete", id: "d1" }); assert.equal(s.sel === "d1", false);
+  while (s.past.length) s = L.reduce(s, { type: "undo" });
+  assert.deepEqual(s.data, base);
+});
+test("reducer: no-op edits leave history alone; undo with empty history is a no-op; missing ids ignored", () => {
+  let s = fresh(); const b = s.data.boxes[0];
+  assert.equal(L.reduce(s, { type: "title", id: b.id, value: b.title }), s);
+  assert.equal(L.reduce(s, { type: "setRect", id: b.id, rect: R(b.x, b.y, b.w, b.h), verb: "Moved" }).past.length, 0);
+  assert.equal(L.reduce(s, { type: "undo" }), s);
+  assert.equal(L.reduce(s, { type: "delete", id: "nope" }), s);
+  assert.equal(L.reduce(s, { type: "version", v: 9 }), s);
+  assert.equal(L.reduce(s, { type: "adopt", riffId: "x" }), s);
+  assert.equal(L.reduce(s, { type: "title", id: b.id, value: "" }).data.boxes[0].title, "Box");
+});
+test("reducer: history is capped at 50", () => {
+  let s = fresh(); for (let i = 0; i < 70; i++) s = L.reduce(s, { type: "pin" }); assert.equal(s.past.length, 50);
+});
+test("reducer: pockets fill/pull, versions, riff adopt, pin", () => {
+  let s = fresh("blank");
+  s = L.reduce(s, { type: "fill", index: 0, id: "f1" }); assert.equal(s.data.boxes.length, 2);
+  s = L.reduce(s, { type: "save" }); assert.equal(s.data.versions.length, 1); assert.equal(s.data.ver, 1);
+  s = L.reduce(s, { type: "delete", id: "f1" }); s = L.reduce(s, { type: "version", v: 1 }); assert.equal(s.data.boxes.length, 2);
+  const riffBoxes = [box("r1", 0, 0, 24, 16)];
+  s = { ...s, data: { ...s.data, riffs: [{ id: "rf", model: "Claude", name: "Packed", note: "n", boxes: riffBoxes }] } };
+  s = L.reduce(s, { type: "adopt", riffId: "rf" }); assert.deepEqual(s.data.boxes.map((b) => b.id), ["r1"]); assert.match(s.data.versions.at(-1).label, /Before Claude/);
+  s = L.reduce(s, { type: "undo" }); assert.equal(s.data.boxes.length, 2);
+  s = L.reduce(s, { type: "pin" }); assert.equal(s.data.pinned, true);
+  const none = L.reduce(L.initState({ ...L.sampleData("blank"), boxes: [box("a", 0, 0, 24, 16)] }), { type: "pull", index: 0 });
+  assert.equal(none.toast, null);
+});
+test("freshId never collides", () => { assert.equal(L.freshId([box("u2", 0, 0, 1, 1), box("u1", 0, 0, 1, 1)]), "u3"); });
+
+test("export: every sample + edited screen passes validateWireframeGrid; JSON is the mock shape", () => {
+  for (const id of ["settings", "cockpit", "mobile", "blank"]) {
+    const d = L.sampleData(id), j = L.exportJSON(d.name, d.cols, d.rows, d.boxes);
+    assert.equal(G.validateWireframeGrid(j).ok, true, id);
+    assert.deepEqual(Object.keys(JSON.parse(j)), ["screen", "grid", "boxes"]);
+    assert.deepEqual(Object.keys(JSON.parse(j).boxes[0]), ["title", "kind", "x", "y", "w", "h", "intent", "steer"]);
+  }
+  let s = fresh(); s = L.reduce(s, { type: "title", id: "b1", value: "  " });
+  assert.equal(G.validateWireframeGrid(L.exportJSON("S", 24, 16, s.data.boxes)).ok, true);
+  assert.equal(L.exportJSON("S", 24, 16, [box("a", 0, 0, 1, 1, { title: "   " })]).includes('"Box"'), true);
+});
+test("brief text: sorted, 1-based inclusive columns/rows, steer, pockets", () => {
+  const t = L.exportBrief("Settings", 24, 16, [box("b", 4, 2, 10, 7, { title: "B", kind: "form", intent: "Do it.", steer: ["Hero focus", "No scroll"] }), box("a", 0, 0, 4, 16, { title: "A", kind: "nav" })]);
+  assert.match(t, /^Screen: Settings \(desktop, 24 × 16 grid\)/);
+  assert.match(t, /1\. A \(nav rail\): columns 1–4, rows 1–16\.\n2\. B \(form, toggles\): columns 5–14, rows 3–9\. Do it\. Steer: hero focus, no scroll\./);
+  assert.match(t, /Empty space to use or explain: /);
+  assert.match(L.exportBrief("P", 12, 20, [box("a", 0, 0, 12, 20)]), /\(phone, 12 × 20 grid\)[\s\S]*No empty space left\.$/);
+});
+test("import: round-trips an export; rejects bad JSON, wrong shape, unknown kind, off-grid; applies nothing on failure", () => {
+  const d = L.sampleData("cockpit"), ok = L.parseImport(L.exportJSON(d.name, d.cols, d.rows, d.boxes));
+  assert.equal(ok.ok, true); assert.equal(ok.boxes.length, d.boxes.length); assert.deepEqual(ok.boxes.map((b) => b.id), d.boxes.map((_, i) => `b${i + 1}`));
+  for (const bad of ["{nope", "[]", '{"screen":"x","grid":[24,16],"boxes":[]}', JSON.stringify({ screen: "x", grid: [24, 16], boxes: [{ title: "t", kind: "banana", x: 0, y: 0, w: 1, h: 1, intent: "", steer: [] }] }), JSON.stringify({ screen: "x", grid: [24, 16], boxes: [{ title: "t", kind: "nav", x: 20, y: 0, w: 9, h: 1, intent: "", steer: [] }] })]) {
+    const r = L.parseImport(bad); assert.equal(r.ok, false, bad); assert.ok(r.errors.length);
+  }
+  let s = fresh(); s = L.reduce(s, { type: "import", name: ok.name, cols: ok.cols, rows: ok.rows, boxes: ok.boxes });
+  assert.equal(s.data.name, "Cockpit"); assert.equal(s.data.versions.length, 1); s = L.reduce(s, { type: "undo" }); assert.equal(s.data.name, "Settings");
+  const phone = L.parseImport(JSON.stringify(fixture("phone"))); assert.equal(phone.cols, 12);
+});
+
+test("storage: round trip per project+screen, namespaced + versioned key", () => {
+  const st = mem(); let s = fresh(); s = L.reduce(s, { type: "save" });
+  assert.equal(L.saveScreen("p1", "settings", s.data, st), true);
+  assert.deepEqual([...st.m.keys()], ["vibesquad.wireframe.v1:p1:settings"]);
+  assert.deepEqual(L.loadScreen("p1", "settings", st), s.data);
+  assert.deepEqual(L.loadScreen("p2", "settings", st), L.sampleData("settings"), "other project is untouched");
+  assert.deepEqual(L.loadScreen("p1", "cockpit", st), L.sampleData("cockpit"));
+});
+test("storage: bad data is ignored and falls back to the sample (never throws)", () => {
+  const good = JSON.parse(JSON.stringify({ v: 1, data: L.sampleData("settings") }));
+  const variants = [
+    "", "{", "null", "[]", '"x"', JSON.stringify({ v: 2, data: good.data }), JSON.stringify({ data: good.data }), JSON.stringify({ v: 1 }),
+    ...[(g) => (g.data.cols = 7), (g) => (g.data.boxes[0].kind = "banana"), (g) => (g.data.boxes[0].x = 99), (g) => (g.data.boxes[1].id = g.data.boxes[0].id), (g) => (g.data.boxes[0].steer = ["Nope"]),
+      (g) => (g.data.boxes = "x"), (g) => (g.data.pinned = "yes"), (g) => (g.data.versions = [{ v: "1", label: "a", boxes: [] }]), (g) => (g.data.riffs = [{ id: "r" }]), (g) => (g.data.name = ""), (g) => (g.data.ver = "1"),
+      (g) => (g.data.riffs = [{ id: "r", model: "m", name: "n", note: "x", boxes: [{ id: "q", title: "t", kind: "nav", x: 0, y: 0, w: 99, h: 1, intent: "", steer: [] }] }])]
+      .map((f) => { const g = JSON.parse(JSON.stringify(good)); f(g); return JSON.stringify(g); }),
+  ];
+  for (const v of variants) { const st = mem(); st.setItem(L.storageKey("p", "settings"), v); assert.deepEqual(L.loadScreen("p", "settings", st), L.sampleData("settings"), v.slice(0, 60)); }
+  const throwing = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("quota"); } };
+  assert.deepEqual(L.loadScreen("p", "settings", throwing), L.sampleData("settings")); assert.equal(L.saveScreen("p", "settings", L.sampleData("settings"), throwing), false);
+  assert.equal(L.saveScreen("p", "settings", L.sampleData("settings"), null), false);
+  assert.deepEqual(L.loadScreen("p", "settings", null), L.sampleData("settings"));
+});
+test("storage: an unknown screen id loads an empty screen with that id; stored empty boxes are valid", () => {
+  const u = L.loadScreen("p", "custom-one", mem()); assert.equal(u.boxes.length, 0); assert.equal(u.name, "custom-one");
+  const st = mem(); L.saveScreen("p", "blank", { ...L.sampleData("blank"), boxes: [] }, st); assert.equal(L.loadScreen("p", "blank", st).boxes.length, 0);
+});
+test("seam helpers: project and screen from the query string", () => {
+  assert.equal(L.wireframeProjectFromSearch("?wireframe"), "vibesquad"); assert.equal(L.wireframeProjectFromSearch("?wireframe=abc-1"), "abc-1");
+  assert.equal(L.wireframeProjectFromSearch("?wireframe=../x"), "vibesquad"); assert.equal(L.wireframeScreenFromSearch("?wireframe&screen=cockpit"), "cockpit");
+  assert.equal(L.wireframeScreenFromSearch("?screen=BAD/x"), undefined); assert.equal(L.wireframeScreenFromSearch("?wireframe"), undefined);
+});
+test("descriptor + tab ids round trip", () => {
+  const d = Desc.wireframeStation; assert.deepEqual([d.id, d.n, d.label, typeof d.forLine, typeof d.Body], ["wireframe", 5, "Wireframe", "string", "function"]);
+  assert.equal(Desc.wireframeTabId("cockpit"), "wireframe:cockpit"); assert.equal(Desc.wireframeMockTabId("m1"), "wireframe:mock:m1");
+  assert.deepEqual(Desc.parseWireframeTab("wireframe:cockpit"), { kind: "screen", screenId: "cockpit" });
+  assert.deepEqual(Desc.parseWireframeTab("wireframe:mock:m1"), { kind: "mock", artifactId: "m1" });
+  for (const bad of ["wireframe:", "wireframe:mock:", "blueprint:x", "", "wireframe"]) assert.equal(Desc.parseWireframeTab(bad), null, bad);
+});
+
+// ---- render (server-render, as the repo's other component tests do; no DOM library is installed) ----
+const html = (p) => renderToStaticMarkup(React.createElement(Body, { project: "t", ...p }));
+test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, inspector, disabled diff", () => {
+  const h = html({ screenId: "settings" });
+  assert.match(h, /data-testid="wireframe-station"/); assert.match(h, /Desktop frame · 24 × 16/);
+  assert.equal((h.match(/class="wf-stamp"/g) || []).length, 12);
+  assert.equal((h.match(/data-box="/g) || []).length, 7);
+  assert.match(h, /aria-label="Box Section rail"/); assert.match(h, /role="button"/); assert.match(h, /tabindex="0"/);
+  assert.match(h, /Delete Provider limits/); assert.match(h, /class="wf-rh"/);
+  assert.match(h, /<em>Hero focus<\/em>/);
+  assert.match(h, /Selected box/); assert.equal((h.match(/class="wf-pre/g) || []).length, 8);
+  assert.match(h, /data-testid="wf-diff"[^>]*disabled|disabled=""[^>]*data-testid="wf-diff"/);
+  assert.match(h, /Empty space \d+%/); assert.match(h, /Riffs from the chat land here/);
+  assert.doesNotMatch(h, /wf-pkt/); assert.doesNotMatch(h, /data-testid="wf-brief"/);
+  for (const k of G.GRID_KINDS) assert.match(h, new RegExp(`<option value="${k}"`));
+});
+test("Body: phone screen uses the phone frame; unknown screen id gets an empty canvas and its own option", () => {
+  const p = html({ screenId: "mobile" }); assert.match(p, /Phone frame · 12 × 20/); assert.match(p, /wf-grid phone/); assert.equal((p.match(/data-box="/g) || []).length, 5);
+  const u = html({ screenId: "my-screen" }); assert.equal((u.match(/data-box="/g) || []).length, 0); assert.match(u, /Nothing selected/); assert.match(u, /<option value="my-screen"/);
+  assert.match(html({}), /data-screen="settings"/);
+  assert.match(html({ screenId: "blank", artifactId: "a9" }), /data-artifact="a9"/);
+});
+test("Canvas: read-only drops edit affordances; pockets overlay and overlap flag render", () => {
+  const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4), box("b", 3, 2, 6, 4)], selId: "a", readOnly: false, overlaps: new Set(["a", "b"]), pockets: [R(10, 10, 5, 3)], onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
+  const h = renderToStaticMarkup(React.createElement(Canvas, props));
+  assert.equal((h.match(/wf-box on ovl|wf-box ovl|wf-box on/g) || []).length, 2); assert.match(h, /data-testid="wf-pocket"/); assert.match(h, /\+ Box here/); assert.match(h, /Pull neighbour/);
+  assert.match(h, /left:41\.6+7%/); // 10/24
+  const ro = renderToStaticMarkup(React.createElement(Canvas, { ...props, readOnly: true, pockets: [] }));
+  assert.match(ro, /wf-grid ro/); assert.doesNotMatch(ro, /wf-rh|class="wf-x"|role="button"|Delete a/);
+});

@@ -11,6 +11,7 @@ import type { GridKind } from "./wireframeGrid";
 
 export type WireframeBodyProps = { project: string; screenId?: string; artifactId?: string };
 export const DEFAULT_SCREEN = "settings";
+const onCls = (b: boolean) => (b ? "on" : "");
 
 function Mini({ cols, rows, boxes, h }: { cols: number; rows: number; boxes: readonly Box[]; h: number }) {
   return (
@@ -44,6 +45,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const ov = useMemo(() => overlapIds(shown), [shown]);
   const pct = usedPct(d.cols, d.rows, shown);
   const name = d.name;
+  const isText = briefMode === "text";
   const briefText = showBrief ? (briefMode === "json" ? exportJSON(name, d.cols, d.rows, shown) : exportBrief(name, d.cols, d.rows, shown)) : "";
 
   const add = useCallback((kind: GridKind, at?: [number, number]) => { if (yours) dispatch({ type: "add", kind, id: freshId(d.boxes), at }); }, [yours, d.boxes]);
@@ -123,8 +125,8 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
               <div className="wf-rw">
                 <b className="wf-sm">What agents get</b>
                 <span className="wf-segc" role="group" aria-label="Brief format">
-                  <button type="button" className={briefMode === "text" ? "on" : ""} aria-pressed={briefMode === "text"} onClick={() => setBriefMode("text")}>Brief</button>
-                  <button type="button" className={briefMode === "json" ? "on" : ""} aria-pressed={briefMode === "json"} onClick={() => setBriefMode("json")}>Spec JSON</button>
+                  <button type="button" className={onCls(isText)} aria-pressed={isText} onClick={() => setBriefMode("text")}>Brief</button>
+                  <button type="button" className={onCls(!isText)} aria-pressed={!isText} onClick={() => setBriefMode("json")}>Spec JSON</button>
                 </span>
                 <span className="wf-grow" />
                 <button type="button" className="wf-btn sm" onClick={() => setImporting(!importing)} aria-pressed={importing}>Import JSON</button>
