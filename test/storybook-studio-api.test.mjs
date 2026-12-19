@@ -18,6 +18,7 @@ fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
 ] }));
 const { addStorybookInboxCard, buildConciseTitle, listInboxCards, writeInboxCards } = await import("../server/inbox.mjs");
 const { validateAuditFinding } = await import("../server/registry/audit.mjs");
+const { studioRequest } = await import("../server/storybook/studio-api.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const { createPairCode, redeemPairCode, getLocalToken } = await import("../server/auth.mjs");
 const owner = { "x-vibesquad-token": getLocalToken() };
@@ -117,10 +118,15 @@ test("Send to lane uses the Studio owner guard and stores canonical handoffs", a
 
   const nodeId = "dlg.arrival#aside";
   const { node } = await call("node?id=" + encodeURIComponent(nodeId));
-  const responses = await Promise.all(["story", "design"].map(laneId =>
+  const responses = await Promise.all(["story", "story", "design"].map(laneId =>
     call("send-to-lane", 200, owner, { laneId, nodeId })));
-  const nodeResult = responses.find(r => !r.reused);
-  assert.deepEqual(responses.find(r => r.reused)?.card, nodeResult.card);
+  const storyCards = responses.filter(r => r.card.laneId === "story");
+  const designCard = responses.find(r => r.card.laneId === "design");
+  assert.equal(storyCards.filter(r => !r.reused).length, 1);
+  assert.equal(designCard.reused, false);
+  assert.notEqual(designCard.card.id, storyCards[0].card.id);
+  const nodeResult = storyCards.find(r => !r.reused);
+  assert.deepEqual(storyCards.find(r => r.reused)?.card, nodeResult.card);
   assert.deepEqual(await call("send-to-lane", 200, owner, request), { ok: true, card, reused: true });
   const context = nodeResult.card.storybook;
   assert.equal(context.finding, null);
@@ -134,11 +140,37 @@ test("Send to lane uses the Studio owner guard and stores canonical handoffs", a
   assert.equal(followedNode.status, 200);
   assert.deepEqual((await followedNode.json()).node, node);
   assert.ok(nodeResult.card.text.includes(node.location.file + "#" + node.location.pointer));
-  assert.deepEqual(listInboxCards({}, root), [card, nodeResult.card]);
-  writeInboxCards([{ ...card, status: "archived" }, nodeResult.card]);
+  assert.deepEqual(listInboxCards({}, root).map(c => c.id).sort(), [card, nodeResult.card, designCard.card].map(c => c.id).sort());
+  writeInboxCards([{ ...card, status: "archived" }, nodeResult.card, designCard.card]);
   const reopened = await call("send-to-lane", 200, owner, request);
   assert.equal(reopened.reused, false);
   assert.notEqual(reopened.card.id, card.id);
+});
+
+test("Send to lane resolves clean quest steps and outcomes by node ID", async () => {
+  const { call } = fixture("game");
+  for (const [nodeId, kind, pointer] of [
+    ["quest.light_beacon#inspect", "quest-step", "/steps/0"],
+    ["quest.light_beacon#lit", "quest-outcome", "/outcomes/0"],
+  ]) {
+    const { node } = await call("node?id=" + encodeURIComponent(nodeId));
+    assert.equal(node.kind, kind);
+    const { card } = await call("send-to-lane", 200, owner, { laneId: "story", nodeId });
+    assert.deepEqual(card.storybook.subject, { id: nodeId, kind });
+    assert.equal(card.storybook.location.pointer, pointer);
+    assert.equal(card.storybook.finding, null);
+  }
+  await call("send-to-lane", 404, owner, { laneId: "story", nodeId: "quest.light_beacon#nope" });
+});
+
+test("Send to lane refuses an invalid server origin", async () => {
+  const { repo } = fixture("game");
+  const base = { key: "game", action: "send-to-lane", query: new URLSearchParams(), signal: new AbortController().signal, rootDir: root,
+    resolve: async () => ({ repoPath: repo }), read: async () => ({ laneId: "story", nodeId: "dlg.arrival#aside" }) };
+  for (const origin of [null, "", "javascript:alert(1)", "http://evil.com/x", "http://a b"]) {
+    await assert.rejects(studioRequest({ ...base, origin }), { status: 400 });
+  }
+  assert.equal((await studioRequest({ ...base, origin: "http://localhost:3000" })).ok, true);
 });
 
 test("Storybook renders bounded and quoted project fields in inbox cards", async () => {

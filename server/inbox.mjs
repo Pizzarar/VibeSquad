@@ -553,7 +553,7 @@ export async function addStorybookInboxCard({ project, laneId, subject, location
     meta: { storybook: { project, subject, location, deepLink, finding } },
     findExisting: (cards) => cards.find((candidate) => {
       const story = candidate.storybook;
-      if (candidate.source !== "storybook" || story?.project !== project || !isOpenInboxCard(candidate)) return false;
+      if (candidate.source !== "storybook" || candidate.laneId !== destination.lane.id || story?.project !== project || !isOpenInboxCard(candidate)) return false;
       return finding ? story.finding?.id === finding.id : !story.finding && story.subject?.id === subject.id;
     }),
   });

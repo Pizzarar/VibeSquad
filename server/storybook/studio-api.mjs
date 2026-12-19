@@ -139,18 +139,18 @@ function writeDismissal(repo, id, reason) {
   }
 }
 
-// NAR009 links to a step or outcome. These live inside the quest record,
-// while the graph stores their edges on the quest with a JSON Pointer.
-function questFindingNode(index, finding) {
-  if (!finding || !["quest-step", "quest-outcome"].includes(finding.subject.kind)) return;
-  const { subject, location } = finding;
-  const [parent, slug] = subject.id.split("#");
+// Quest steps and outcomes live inside the quest record, while the graph
+// stores their edges on the quest with a JSON Pointer. Resolve them by node ID.
+function questNode(index, nodeId) {
+  const [parent, slug, ...rest] = String(nodeId ?? "").split("#");
   const quest = index.symbols[parent];
-  const match = /^\/(steps|outcomes)\/(\d+)$/.exec(location?.pointer);
-  if (!match || quest?.kind !== "quest" || quest.location.file !== location.file) return;
-  const data = quest.data[match[1]]?.[match[2]];
-  if (data?.id !== slug) return;
-  return { ...subject, recordKind: "quest", parent, data, location, deleted: quest.deleted };
+  if (!slug || rest.length || quest?.kind !== "quest") return;
+  for (const [group, kind] of [["steps", "quest-step"], ["outcomes", "quest-outcome"]]) {
+    const i = quest.data?.[group]?.findIndex?.(item => item?.id === slug);
+    if (i === undefined || i < 0) continue;
+    const location = { file: quest.location.file, pointer: `/${group}/${i}` };
+    return { id: nodeId, kind, recordKind: "quest", parent, data: quest.data[group][i], location, deleted: quest.deleted };
+  }
 }
 
 export async function studioRequest({ key, action, query, resolve, read, signal, rootDir, origin }) {
@@ -194,8 +194,7 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
     const finding = send.findingId ? findings.find(f => f.id === send.findingId) : null;
     if (send.findingId && !finding) fail(404, "unknown finding");
     const nodeId = send.nodeId;
-    const related = nodeId && findings.find(f => f.subject.id === nodeId);
-    const node = nodeId && (index.symbols[nodeId] ?? index.flags[nodeId] ?? questFindingNode(index, related));
+    const node = nodeId && (index.symbols[nodeId] ?? index.flags[nodeId] ?? questNode(index, nodeId));
     if (nodeId && !node) fail(404, "unknown node");
     const subject = finding?.subject ?? { id: node.id, kind: node.kind };
     const location = finding ? finding.location : node.location;
@@ -219,7 +218,7 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
   }
   if (action === "node") {
     const related = findings.filter(f => f.subject.id === id);
-    const node = index.symbols[id] ?? index.flags[id] ?? questFindingNode(index, related[0]);
+    const node = index.symbols[id] ?? index.flags[id] ?? questNode(index, id);
     if (!node) fail(404, "unknown node");
     const outbound = node.recordKind === "quest" && node.parent
       ? index.edges.filter(e => e.source.id === node.parent && e.location.pointer.startsWith(node.location.pointer + "/"))
