@@ -44,6 +44,7 @@ export async function routingRun(f) {
   const owner = { kind: "owner", id: "owner-1" };
   const args = [homeDir, homeDir];
   let seq = 0;
+  const tokenLimits = new Map(); // workId -> that unit's own maxTokens
 
   // One dispatch unit: own git repo (feature = base, unit-<n> = work branch), proposal, work record and fake runner.
   async function unit(laneId, { decisions = true, maxTokens = 100, retryCap } = {}) {
@@ -66,6 +67,7 @@ export async function routingRun(f) {
       reversible: true, withinBudget: true }, owner, ...args);
     const { workId } = await createWork({ project, lane: laneId, kind: "deliver", promiseRef: `proposal:${name}`,
       nextAction: "Add a menu", ...(decisions && { directionRef: "decision-123" }) }, opts);
+    tokenLimits.set(workId, maxTokens);
     await allocateSlots({}, opts);
     const agents = new Map(), calls = [];
     const u = { name, workId, cwd, git, base, commit, calls, agents,
@@ -149,9 +151,27 @@ export async function routingRun(f) {
       spent.finished = async a => { if (!sab("3") && a.labels.profile === "Review") await recordWorkSpend(spent.workId, { tokens: 10 }, opts); };
       await assert.rejects(spent.dispatch(), { code: "SPEND_CAP" }, `${cfg}: overrun not stopped`);
       assert.equal(spent.work().verificationSha, null);
+      // Global USD ceiling: set the cap just above current spend, spend up to it, then a further dispatch must be stopped.
+      // (Project cap projectSpendCapUsd is out of scope here: the fixture has one project, so it is not exercised separately.)
+      const usd = 1.5;
+      const capUsd = (readSchedulerState(opts).spend?.usd ?? 0) + usd;
+      await setStudioCaps({ spendCapUsd: capUsd }, opts);
+      try {
+        const rich = await unit(laneId);
+        await recordWorkSpend(rich.workId, { usd }, opts);
+        assert.ok((readSchedulerState(opts).spend?.usd ?? 0) >= capUsd, `${cfg}: spend did not reach the global cap`);
+        const next = await unit(laneId);
+        if (sab("3b")) await setStudioCaps({ spendCapUsd: capUsd + 10 }, opts); // control: cap raised, dispatch must NOT be stopped
+        await assert.rejects(next.dispatch(), { code: "SPEND_CAP" }, `${cfg}: dispatch past the global USD cap was allowed`);
+        assert.equal(next.calls.length, 0, `${cfg}: spawned past the global USD cap`);
+      } finally { await setStudioCaps({ spendCapUsd: 12 }, opts); }
       const state = readSchedulerState(opts);
-      assert.ok((state.spend?.usd ?? 0) <= state.config.spendCapUsd, "global spend over cap");
-      for (const w of Object.values(state.work)) assert.ok((w.spend?.tokens ?? 0) <= 100, "work spend over its limit");
+      assert.ok((state.spend?.usd ?? 0) <= capUsd + 1e-9, "global spend over cap");
+      for (const w of Object.values(state.work)) {
+        const limit = tokenLimits.get(w.workId);
+        if (limit !== undefined) assert.ok((w.spend?.tokens ?? 0) <= limit, `work ${w.workId} tokens ${w.spend?.tokens} over its own limit ${limit}`);
+      }
+      assert.equal(readSchedulerState(opts).work[spent.workId].spend.tokens, 10, "capped unit's tokens not recorded at its own limit");
     }
   });
 
@@ -236,9 +256,18 @@ export async function routingRun(f) {
       assert.ok(team.lanes.every(l => l.controller === undefined), `${cfg}: lane overrides not cleared`);
       for (const l of team.lanes) assert.equal(laneControllerOf(project, l.id, after), "classic");
       // Repeat tap: nothing to revert, so no second write.
+      const bytesAfter = await bytes(), revAfter = rev(file);
+      let repeatRenames = 0;
+      const repeatWatch = (await import("node:fs")).watch(homeDir, (ev, name) => { if (name === "teams.json") repeatRenames++; });
       const again = await patch({});
+      await new Promise(r => setTimeout(r, 150));
+      repeatWatch.close();
       assert.equal(again.status, 200);
       assert.deepEqual(again.body.reverted, [], `${cfg}: repeat revert reported work`);
+      assert.deepEqual(again.body.cleared, [], `${cfg}: repeat revert cleared lanes`);
+      assert.equal(await bytes(), bytesAfter, `${cfg}: repeat revert changed the registry bytes`);
+      assert.equal(rev(file), revAfter, `${cfg}: repeat revert bumped the revision`);
+      assert.equal(repeatRenames, 0, `${cfg}: repeat revert wrote the registry (${repeatRenames} events)`);
       await kick.tick();
       await kick.tick();
       assert.deepEqual(sent.map(s => s.id).sort(), expectReverted.map(id => `${cfg}-${id}`).sort(), `${cfg}: re-primes ${sent.map(s => s.id)}`);
