@@ -167,7 +167,7 @@ test("idea-402: a prompted lead whose work finishes is auto-drained without a tu
   assert.equal((await loop.tick()).state, "firing", "the suite finished: rn-ui is drained by the server");
   const req = readRestartRequest(home);
   assert.ok(req.asked["rn-ui"].auto && !req.asked["rn-ui"].quiet);
-  assert.equal(req.readyReason, "all-drained");
+  assert.equal(req.readyReason, "holders-drained", "idea-2945 r2 L1: an empty held list is the reason, even with every lead auto-drained");
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   await loop.tick();
@@ -617,6 +617,36 @@ test("idea-2945: stepRequest: a prompted lead without a drain or verdict is not 
   req = prompted();
   stepRequest(req, { now: T0 + MIN, leads: L, held: { byLead: {}, unresolved: [] }, verdicts: null, suite: { pid: 1, startedAt: at, agentId: "rn-s" } });
   assert.equal(req.state, "draining");
+});
+
+test("idea-2945 r2 M1: a known live holder blocks the all-drained path too (unowned holder, zero or drained leads) until the deadline", () => {
+  const at = new Date(T0).toISOString();
+  const base = (asked = {}, drained = {}) => ({ id: "rr-m1", tip: TIP, requestedBy: "rn-ove", createdAt: at, deadline: new Date(T0 + 30 * MIN).toISOString(), state: "draining", drainingAt: at, asked, drained, gone: {} });
+  const unowned = { byLead: {}, unresolved: [{ agentId: "rn-x", work: [{ pid: 7, cmd: "bash tools/run_suite.sh" }], reason: "not in the runner's agent list" }], gone: [] };
+  // Zero live leads, one unowned holder (the reviewer's case): was state=firing via all-drained.
+  let req = base();
+  let kinds = stepRequest(req, { now: T0 + MIN, leads: [], held: unowned, verdicts: {} }).map((a) => a.kind);
+  assert.equal(req.state, "draining");
+  assert.ok(!kinds.includes("fire"), kinds.join());
+  // Every asked lead self-reported 'drained', but a holder under a live lead is still on this tick's list: waits.
+  const L = [{ leadId: "rn-bug", team: "vibesquad", lane: "bug-chaser" }];
+  req = base({ "rn-bug": { team: "vibesquad", lane: "bug-chaser", title: null, askedAt: at, promptedAt: at } }, { "rn-bug": at });
+  stepRequest(req, { now: T0 + MIN, leads: L, held: { byLead: { "rn-bug": [{ agentId: "rn-w1", work: [] }] }, unresolved: [], gone: [] }, verdicts: { "rn-bug": { ok: false, ids: ["rn-w1"] } } });
+  assert.equal(req.state, "draining");
+  // No lead list this tick but a known held list: the holder still blocks the lead rule.
+  req = base();
+  stepRequest(req, { now: T0 + MIN, leads: null, held: unowned, verdicts: null });
+  assert.equal(req.state, "draining");
+  // The deadline still fires, naming the holder.
+  req = base();
+  stepRequest(req, { now: T0 + 31 * MIN, leads: [], held: unowned, verdicts: {} });
+  assert.equal(req.state, "firing");
+  assert.equal(req.readyReason, "deadline");
+  assert.ok(req.events.some((e) => /deadline passed; not drained: none; live holder\(s\): rn-x/.test(e.text)), JSON.stringify(req.events));
+  // The requester's own shell never blocks (idea-695): zero leads, only it held -> ready on the holders.
+  req = base();
+  stepRequest(req, { now: T0 + MIN, leads: [], held: { byLead: {}, unresolved: [{ agentId: "rn-ove", work: [], reason: "x" }], gone: [] }, verdicts: {} });
+  assert.equal(req.readyReason, "holders-drained");
 });
 
 test("idea-2945: liveHolderIds: byLead + unresolved, requester and duplicates dropped, null when unknown", () => {

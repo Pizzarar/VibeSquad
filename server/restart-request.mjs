@@ -868,27 +868,32 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     // a runner that holds no live background work (outside the requester's own) is ready now, whether or not every asked
     // lead logged 'drained'. Running turns are the fire's own gate (vs restart waits for runner idle and goes the moment
     // they end); a live full suite returned above. Unknown held list: the lead rule and the deadline stand (fail closed).
-    const holders = leads && held ? liveHolderIds(req.held, req.requestedBy) : null;
-    if (!pend.length && !autoStale) {
+    // r2 M1 (rn-f73e1d98d4db): a KNOWN live holder (this tick's held list) blocks both readiness paths before the deadline,
+    // the lead rule too: an unresolved/unowned holder has no lead to drain, so "every asked lead drained" says nothing about it.
+    const known = held ? liveHolderIds(req.held, req.requestedBy) : null;
+    const holders = leads ? known : null;
+    if (holders && !holders.length) {
+      // r2 L1: checked first, so a tick whose leads all auto-drained on an empty held list reads holders-drained too.
+      req.state = "ready";
+      req.readyAt = at;
+      req.readyReason = "holders-drained";
+      const idle = pend.map((l) => leadName(l)).join("; ");
+      const rest = pend.length ? `not waiting on ${pend.length} idle lead(s)${idle ? `: ${idle}` : ""}` : "every asked lead drained or gone";
+      event(req, at, `ready: the runner holds no live background work; ${rest}`);
+      actions.push({ kind: "log", text: `restart-request ${req.id} ready: the runner holds no live background work (${pend.length} lead(s) not drained hold nothing); firing vs restart for ${req.tip}` });
+    } else if (!pend.length && !autoStale && !known?.length) {
       req.state = "ready";
       req.readyAt = at;
       req.readyReason = "all-drained";
       const n = Object.keys(req.asked).length;
       event(req, at, `ready: all ${n} asked lead(s) drained or gone`);
       actions.push({ kind: "log", text: `restart-request ${req.id} ready: all ${n} asked lead(s) drained or gone; firing vs restart for ${req.tip}` });
-    } else if (holders && !holders.length) {
-      req.state = "ready";
-      req.readyAt = at;
-      req.readyReason = "holders-drained";
-      const idle = pend.map((l) => leadName(l)).join("; ");
-      event(req, at, `ready: the runner holds no live background work; not waiting on ${pend.length} idle lead(s)${idle ? `: ${idle}` : ""}`);
-      actions.push({ kind: "log", text: `restart-request ${req.id} ready: the runner holds no live background work (${pend.length} lead(s) not drained hold nothing); firing vs restart for ${req.tip}` });
     } else if (past) {
       req.state = "ready";
       req.readyAt = at;
       req.readyReason = "deadline";
       req.laggards = pend.map(({ leadId, team, lane, title, reason }) => ({ leadId, team, lane, title, reason }));
-      const who = req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ") || "none (auto-drains unconfirmed)";
+      const who = req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ") || (known?.length ? `none; live holder(s): ${known.join(", ")}` : "none (auto-drains unconfirmed)");
       event(req, at, `deadline passed; not drained: ${who}`);
       actions.push({ kind: "log", text: `restart-request ${req.id} deadline passed; firing vs restart for ${req.tip} anyway (restart-runtime still waits for idle and defers rather than kill); not drained: ${who}` });
     }
