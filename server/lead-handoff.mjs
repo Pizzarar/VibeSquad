@@ -2040,8 +2040,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         // Mid-turn or queued (K2a: the runner's status decides): wait for the idle upsert, no stamp, no nudge.
         if (compactBusy(res)) return { stage: "compact-deferred", triggered: false, usedTokens: used };
         if (!compactNotAttempted(res)) {
-          compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACTED_AT]: new Date().toISOString() };
+          // idea-2912: an attempt that never compacted (res.uncounted) keeps this crossing's loop guard but not the count / stamp.
+          compactCrossing.record(lead.id, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
+          labels = { ...labels, ...plan.labels, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: new Date().toISOString() }) };
         }
         if (res?.outcome === "ok") {
           const patch = await softFlagClear("compact soft-flag clear");

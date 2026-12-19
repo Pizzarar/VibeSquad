@@ -228,8 +228,9 @@ export function startTokenWatcher({
           return;
         }
         if (!compactNotAttempted(res)) {
-          buddyCrossing.record(agent.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACTED_AT]: new Date().toISOString() };
+          // idea-2912: an attempt that never compacted (res.uncounted) keeps this crossing's loop guard but not the count / stamp.
+          buddyCrossing.record(agent.id, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
+          labels = { ...labels, ...plan.labels, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: new Date().toISOString() }) };
         }
         if (res?.outcome === "ok") {
           restartWaiting.delete(agent.id);
