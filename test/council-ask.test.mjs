@@ -1237,3 +1237,124 @@ test("round 3 M2: a dispatch waits for a cold probe instead of refusing as check
   for (const g of [null, {}, { provider: "toString", model: "x" }, { provider: "codex", model: "nope" }]) await council.warmGuestSeat(g, capOpts);
   council.clearGuestCliVersionCache();
 });
+
+// idea-2923 round 4 M1: "pending" is its own state in the seat list, the list waits briefly for running probes, and a seat
+// still pending after that wait stays pending (not a verdict) for the client to re-fetch.
+const sleepBin4 = () => ["/bin/sleep", "/usr/bin/sleep"].find(existsSync);
+test("round 4 M1: a pending seat is flagged pending; the seat list waits for the probe and returns its verdict", posixOnly, async () => {
+  council.clearGuestCliVersionCache();
+  const dir = tmp("vs-codex-pend-");
+  stubScript(dir, "codex", PROBED, `${sleepBin4()} 0.3\n`);
+  const opts = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliEnv: { PATH: dir } };
+  const cold = council.guestSeats(opts);
+  const sol = cold.find(s => s.model === "gpt-6.2-sol");
+  assert.deepEqual({ available: sol.available, pending: sol.pending }, { available: false, pending: true });
+  assert.equal(cold.filter(s => s.pending).every(s => s.provider === "codex"), true, "only version-bound seats can be pending");
+  assert.equal(cold.find(s => s.model === OPUS.model).pending, undefined);
+  // waitMs 0: answers at once, the seat still pending.
+  assert.equal((await council.listGuestSeats(opts, { waitMs: 0 })).find(s => s.model === "gpt-6.2-sol").pending, true);
+  // The HTTP handler waits (bounded) for the probe and answers with the verdict.
+  let reply;
+  await council.handleCouncilSeats({ method: "GET" }, {}, { owner: true, capOpts: opts, sendJson: (_res, status, body) => { reply = { status, body }; } });
+  assert.equal(reply.status, 200);
+  const warm = reply.body.seats.find(s => s.model === "gpt-6.2-sol");
+  assert.deepEqual({ available: warm.available, pending: warm.pending }, { available: true, pending: undefined });
+  council.clearGuestCliVersionCache();
+  // A probe slower than the wait: the list returns in about waitMs with the seat still pending, then resolves to a verdict.
+  const slow = tmp("vs-codex-pendslow-");
+  stubScript(slow, "codex", PROBED, `${sleepBin4()} 3\n`);
+  const slowOpts = { ...opts, guestCliEnv: { PATH: slow }, guestCliProbeTimeoutMs: 600 };
+  const t0 = performance.now();
+  const listed = await council.listGuestSeats(slowOpts, { waitMs: 100 });
+  assert.ok(performance.now() - t0 < 500, "the list waited only about waitMs");
+  assert.equal(listed.find(s => s.model === "gpt-6.2-sol").pending, true);
+  await council.warmGuestSeats(slowOpts);
+  const late = council.guestSeats(slowOpts).find(s => s.model === "gpt-6.2-sol");
+  assert.equal(late.pending, undefined);
+  assert.match(late.reason, /^unavailable: could not read `codex --version`/);
+  council.clearGuestCliVersionCache();
+});
+
+// idea-2923 round 4 M2: a stop or the run deadline firing while dispatch re-probes the CLI must never launch the guest.
+test("round 4 M2: cancellation or the deadline during the dispatch re-probe never spawns the guest", posixOnly, async () => {
+  for (const mode of ["cancel", "deadline"]) {
+    council.clearGuestCliVersionCache();
+    const dir = tmp("vs-codex-abort-");
+    const fast = stubScript(dir, "codex-fast", PROBED);
+    const slow = stubScript(dir, "codex-slow", PROBED, `${sleepBin4()} 0.5\n`);
+    const bin = tmp("vs-codex-abortbin-");
+    const link = path.join(bin, "codex");
+    symlinkSync(fast, link);
+    const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliEnv: { PATH: bin } };
+    const done = JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Answer" } }) + "\n" + JSON.stringify({ type: "turn.completed", usage: {} }) + "\n";
+    behave = (c) => { c.stdout.emit("data", done); c.emit("exit", 0); };
+    const stop = new AbortController();
+    // Same probe point as the M1 retarget test: the third capOpts.localRoutes read is runGuestSeat's own registry lookup,
+    // after the seat check. Retarget to a slow (still probed-version) CLI so runGuestCli awaits a fresh probe, and stop then.
+    let reads = 0;
+    const swapping = { ...base, get localRoutes() {
+      if (++reads === 3) { rmSync(link); symlinkSync(slow, link); if (mode === "cancel") setTimeout(() => stop.abort(), 100); }
+      return undefined;
+    } };
+    spawns = [];
+    const r = await council.runGuestSeat({ provider: "codex", model: "gpt-6.2-sol" },
+      { capOpts: swapping, spawnImpl: fakeSpawn, prompt: "x", signal: stop.signal, ...(mode === "deadline" && { timeoutMs: 150 }) });
+    assert.ok(reads >= 3, `${mode}: the swap fired`);
+    assert.equal(r.ok, false, mode);
+    assert.equal(r.dispatched, false, mode);
+    if (mode === "deadline") assert.equal(r.timedOut, true);
+    assert.equal(spawns.length, 0, `${mode}: the guest never spawned`);
+    // Let the slow probe finish before the next round.
+    await council.verifyGuestCli("codex", { env: { PATH: bin }, allowScript: true });
+  }
+  council.clearGuestCliVersionCache();
+});
+
+// idea-2923 round 4 M3: on win32 the codex tools-off seat stays unavailable and is never probed.
+test("round 4 M3: win32 (injected) keeps the codex seat unavailable with a clear reason and never probes or spawns", posixOnly, async () => {
+  council.clearGuestCliVersionCache();
+  const dir = tmp("vs-codex-win32-");
+  const runs = path.join(tmp("vs-codex-win32out-"), "runs.txt");
+  stubScript(dir, "codex", PROBED, `echo run >> '${runs}'\n`);
+  let asked = 0;
+  const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true };
+  const seats = council.guestSeats({ ...base, platform: "win32", guestCliVersion: () => { asked++; return PROBED; } });
+  for (const model of ["gpt-6.2-sol", "gpt-6.3-astra"]) {
+    const s = seats.find(x => x.model === model);
+    assert.deepEqual({ available: s.available, reason: s.reason, pending: s.pending }, { available: false, reason: council.CLI_PROBE_WIN32_REASON, pending: undefined });
+  }
+  assert.equal(asked, 0, "the version check is never consulted on win32");
+  assert.equal(seats.find(s => s.model === OPUS.model).available, true, "other seats are unaffected");
+  const win = { ...base, platform: "win32", guestCliEnv: { PATH: dir } };
+  await council.warmGuestSeats(win);
+  await council.warmGuestSeat({ provider: "codex", model: "gpt-6.2-sol" }, win);
+  assert.equal(council.guestSeats(win).find(s => s.model === "gpt-6.2-sol").reason, council.CLI_PROBE_WIN32_REASON);
+  spawns = [];
+  const r = await council.runGuestSeat({ provider: "codex", model: "gpt-6.2-sol" }, { capOpts: win, spawnImpl: fakeSpawn, prompt: "x" });
+  assert.deepEqual({ ok: r.ok, dispatched: r.dispatched, error: r.error }, { ok: false, dispatched: false, error: council.CLI_PROBE_WIN32_REASON });
+  assert.equal(spawns.length, 0);
+  assert.equal(existsSync(runs), false, "the CLI was never run on win32");
+  // The same stub on linux is probed and available.
+  assert.equal(council.guestSeats({ ...base, platform: "linux", guestCliVersion: () => PROBED }).find(s => s.model === "gpt-6.2-sol").available, true);
+  council.clearGuestCliVersionCache();
+});
+
+test("round 4 M3: a timed-out version probe destroys its stdout/stderr pipes", async () => {
+  const { PassThrough } = await import("node:stream");
+  let child;
+  const spawnImpl = () => {
+    child = new EventEmitter();
+    child.pid = 999999999; // never a live pid
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    return child;
+  };
+  await assert.rejects(council.guestCliVersionProbe("/nonexistent/codex", ["--version"], { timeoutMs: 50, platform: "linux", spawnImpl }), /version probe timed out/);
+  assert.equal(child.stdout.destroyed, true);
+  assert.equal(child.stderr.destroyed, true);
+  // Too much output is abandoned the same way.
+  const big = council.guestCliVersionProbe("/nonexistent/codex", ["--version"], { timeoutMs: 5000, platform: "linux", spawnImpl });
+  child.stdout.write(Buffer.alloc(70 * 1024));
+  await assert.rejects(big, /output too large/);
+  assert.equal(child.stdout.destroyed, true);
+});

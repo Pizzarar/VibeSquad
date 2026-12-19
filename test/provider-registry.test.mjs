@@ -365,3 +365,15 @@ test("idea-2923 M1/M4: the Codex proof is bound to its probed slugs and CLI vers
     assert.equal(guestCliVersions(e), null, String(mutate));
   }
 });
+
+test("idea-2923 round 4 M3: a version-bound CLI guest (codex) and the grok acp guest are blocked on win32 only", async () => {
+  const { PROVIDERS, guestPlatformBlocked } = await import("../server/provider-registry.mjs");
+  assert.equal(guestPlatformBlocked(PROVIDERS.codex, "win32"), true);
+  assert.equal(guestPlatformBlocked(PROVIDERS.codex, "linux"), false);
+  assert.equal(guestPlatformBlocked(PROVIDERS.codex, "darwin"), false);
+  // A CLI guest without a version-bound proof is not affected.
+  assert.equal(guestPlatformBlocked(PROVIDERS.claude, "win32"), false);
+  assert.equal(guestPlatformBlocked({ oneShotGuest: { kind: "cli", cli: "x" }, oneShotToolsOff: { cliVersions: [] } }, "win32"), false);
+  assert.equal(guestPlatformBlocked({ oneShotGuest: { kind: "acp", cli: "grok" } }, "win32"), true);
+  assert.equal(guestPlatformBlocked(undefined, "win32"), false);
+});
