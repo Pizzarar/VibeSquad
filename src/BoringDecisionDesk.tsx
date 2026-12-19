@@ -1669,23 +1669,28 @@ export function WorkspaceTitle({ id, children }: { id: string; children: React.R
   );
 }
 
-export function DecisionDeskWorkspace({ attention, centerTitle, children, selected }: {
+export function DecisionDeskWorkspace({ active, attention, centerTitle, children, selected }: {
+  active: boolean;
   attention: React.ReactNode;
   centerTitle: string;
   children: React.ReactNode;
   selected: React.ReactNode;
 }) {
   return (
-    <div className="boring-decision-desk shell-v2-workspace" data-testid="shell-v2-workspace">
-      <section className="shell-v2-column" aria-labelledby="shell-v2-attention-title">
-        <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>
-        <div className="shell-v2-attention-body">{attention}</div>
+    // Keep the workspace subtree mounted as the frame adds or removes its columns.
+    <div className={active ? "boring-decision-desk shell-v2-workspace" : "boring-frame-content"}
+      data-testid={active ? "shell-v2-workspace" : undefined}>
+      <section className={active ? "shell-v2-column" : "boring-frame-content"}
+        aria-labelledby={active ? "shell-v2-attention-title" : undefined}>
+        {active && <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>}
+        <div className={active ? "shell-v2-attention-body" : "boring-frame-content"}>{attention}</div>
       </section>
-      <section className="shell-v2-column shell-v2-center" aria-labelledby="shell-v2-center-title">
-        <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>
+      <section className={active ? "shell-v2-column shell-v2-center" : "boring-frame-content"}
+        aria-labelledby={active ? "shell-v2-center-title" : undefined}>
+        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>}
         {children}
       </section>
-      {selected}
+      {active && selected}
     </div>
   );
 }

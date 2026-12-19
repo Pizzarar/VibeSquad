@@ -226,32 +226,9 @@ html[data-vibe="boring"] .station-spend-tokens { color: var(--text-2); }
 html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
 
 /* The pill needs about 7.5rem next to the breadcrumb's 21rem. */
-@container boring-shell (width > 76rem) {
+@container boring-shell (width > 87rem) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-actions { max-width: calc(100% - 28.5rem); }
 }
-/* With the pill in the bar the inline More group stops fitting below 87rem, so it folds into the same
-   popover Classic uses at 76rem (rules mirror boring.css). */
-@container boring-shell (76rem < width <= 87rem) {
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-more > .station-more-trigger { display: inline-flex; font-size: 1.25rem; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-projects,
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-more { position: static; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-projects > .station-popover { inset-inline: auto 6px; inset-block-start: 100%; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary {
-    position: absolute;
-    z-index: 1;
-    inset-block-start: 100%;
-    inset-inline-end: 6px;
-    display: grid;
-    padding: 4px;
-    background: var(--surface-1);
-    border: 1px solid var(--border-strong);
-    border-radius: 4px;
-    box-shadow: 0 6px 18px #0004;
-  }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary[data-open="false"] { display: none; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary > button { display: inline-flex; justify-content: flex-start; padding-inline: 8px; overflow: visible; }
-}
-
 @container boring-shell (max-width: 52rem) {
   html[data-vibe="boring"] .shell-v2-header { flex-wrap: wrap; justify-content: flex-end; }
   /* The project and the picked card share the first row with the two mascot boxes (40 + 24 + gaps); the controls wrap under it. */

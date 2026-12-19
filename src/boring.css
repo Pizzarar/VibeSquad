@@ -1749,6 +1749,8 @@ html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topba
   html[data-vibe="boring"] .boring-topbar:has(.project-tabs) .project-tabs .boring-switch-pill { padding-inline: 1px; }
 }
 
+/* Let the Classic workspace content participate directly in the main flex layout. */
+html[data-vibe="boring"] .boring-frame-content { display: contents; }
 /* Station navigation sits above the workspace. */
 html[data-vibe="boring"] .boring-app {
   display: grid;
@@ -1868,7 +1870,7 @@ html[data-vibe="boring"] .station-popover > button {
 html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2); }
 /* Give the breadcrumb room for Home and three segments even when the
    secondary buttons are all inline. Longer action labels can ellipsize. */
-@container boring-shell (width > 76rem) {
+@container boring-shell (width > 87rem) {
   html[data-vibe="boring"] .station-actions { max-width: calc(100% - 21rem); }
   html[data-vibe="boring"] .station-more { min-width: 0; }
   html[data-vibe="boring"] .station-secondary > button {
@@ -1878,7 +1880,7 @@ html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2)
     text-overflow: ellipsis;
   }
 }
-@container boring-shell (max-width: 76rem) {
+@container boring-shell (max-width: 87rem) {
   html[data-vibe="boring"] .station-more > .station-more-trigger { display: inline-flex; font-size: 1.25rem; }
   html[data-vibe="boring"] .station-projects,
   html[data-vibe="boring"] .station-more { position: static; }
