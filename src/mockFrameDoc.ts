@@ -13,9 +13,14 @@
 // merges attributes, and a second CSP can only add restrictions (policies intersect, never loosen).
 // Not reused on purpose: FilePreview.tsx's sanitizeHtmlPreview (it strips scripts; mocks need them).
 
+// webrtc 'block' (CSP3): WebRTC ICE/STUN/TURN traffic is not covered by default-src/connect-src, so a mock could
+// otherwise send UDP to any host. Enforced only where the browser implements the directive. MEASURED GAP: Chromium 159
+// logs "Unrecognized Content-Security-Policy directive 'webrtc'" and still sends STUN packets
+// (test/mock-frame-sandbox-e2e.test.mjs, "KNOWN GAP" test). Kept for forward compatibility; WEBRTC_OFF_SCRIPT below is
+// the only Chromium-side measure and it is a speed bump, not a boundary.
 export const MOCK_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; " +
-  "form-action 'none'; base-uri 'none'";
+  "form-action 'none'; base-uri 'none'; webrtc 'block'";
 
 /** Sandbox tokens. Only allow-scripts: adding allow-same-origin here would let the mock reach the parent. */
 export const MOCK_SANDBOX = "allow-scripts" as const;
@@ -43,13 +48,25 @@ export const MAX_MOCK_BYTES = 512 * 1024;
 const CSP_META = `<meta http-equiv="Content-Security-Policy" content="${MOCK_CSP}">`;
 
 /**
+ * Defence in depth for the WebRTC gap above, NOT a security boundary: runs before any mock byte and pins the WebRTC
+ * constructors on the mock's window to undefined (non-configurable, so the mock cannot redefine them). Stops naive or
+ * library use of RTCPeerConnection. A deliberately hostile mock can still create a srcdoc child frame, whose fresh realm
+ * has RTCPeerConnection (measured in the e2e KNOWN GAP test); only browser enforcement of webrtc 'block' (or a
+ * browser-level WebRTC policy) closes it.
+ */
+export const WEBRTC_OFF_SCRIPT =
+  `<script>(()=>{for(const k of ["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel","RTCIceCandidate",` +
+  `"RTCSessionDescription","RTCIceTransport","RTCSctpTransport","RTCDtlsTransport","RTCRtpSender","RTCRtpReceiver",` +
+  `"RTCRtpTransceiver"])try{Object.defineProperty(window,k,{value:undefined,writable:false,configurable:false})}catch{}})()</script>`;
+
+/**
  * Fixed bytes placed before every mock. The CSP meta is the first element the parser creates inside <head>.
- * The charset/referrer/dns-prefetch metas come after it and are hardening only.
+ * The charset/referrer/dns-prefetch metas and the WebRTC speed bump come after it and are hardening only.
  */
 export const MOCK_PROLOGUE =
   `<!DOCTYPE html><html><head>${CSP_META}` +
   `<meta charset="utf-8"><meta name="referrer" content="no-referrer">` +
-  `<meta http-equiv="x-dns-prefetch-control" content="off">\n`;
+  `<meta http-equiv="x-dns-prefetch-control" content="off">${WEBRTC_OFF_SCRIPT}\n`;
 
 export type MockDocResult =
   | { ok: true; srcdoc: string; bytes: number }

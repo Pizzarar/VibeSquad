@@ -1,16 +1,36 @@
-// @Dra M2 (tierA-security) browser proof for MockFrame: a hostile mock rendered with the exact iframe props from
-// src/mockFrameDoc.ts (sandbox, srcdoc, csp, referrerpolicy) cannot touch the parent, reach the network, or navigate
-// the top window. A local 127.0.0.1 server records every request; any request besides the parent page is a leak.
-// Skips (like desk-nav-history-e2e) when no Playwright/Chromium is available; a skip is NOT a pass.
+// @Dra M2 (tierA-security) browser proof for MockFrame: a hostile mock rendered by the real src/MockFrame.tsx component
+// (compiled here, rendered with react-dom/server, so the iframe attributes are exactly what React writes) cannot touch
+// the parent, reach the network, or navigate the top window. A local 127.0.0.1 HTTP server records every request and a
+// UDP socket stands in for a STUN server; any request besides the parent page, or any UDP packet, is a leak.
+// A SKIP is not a pass: when Playwright/Chromium is unavailable the guard test FAILS unless VS_ALLOW_E2E_SKIP=1.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createSocket } from "node:dgram";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { transformSync } from "rolldown/utils";
 import { withStepTimeout, closeBrowser, closeServer, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 import { getMockFrameProps, MOCK_CSP } from "../src/mockFrameDoc.ts";
 import { HOSTILE_SHAPES } from "./fixtures/mock-hostile-shapes.mjs";
 
-let pw, exe, server, base, browser, launched, unavailable, tearingDown = false;
+let pw, exe, server, base, browser, launched, unavailable, udp, udpPort, tearingDown = false;
 const hits = [];
+const udpPackets = []; // datagrams received by the fake STUN server (any = WebRTC reached the network)
+
+// L3: compile the real MockFrame.tsx (same pattern as bor-b18-visual) so mount() renders the component, not a hand copy.
+const mfSrc = fileURLToPath(new URL("../src/MockFrame.tsx", import.meta.url));
+const mfDir = mkdtempSync(join(tmpdir(), "vs-mockframe-e2e-"));
+writeFileSync(join(mfDir, "MockFrame.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + transformSync("MockFrame.tsx", readFileSync(mfSrc, "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+  .replace(/from "react"/g, `from ${JSON.stringify(import.meta.resolve("react"))}`)
+  .replace(/from "\.\/mockFrameDoc"/g, `from ${JSON.stringify(new URL("../src/mockFrameDoc.ts", import.meta.url).href)}`));
+const { default: MockFrame } = await import(pathToFileURL(join(mfDir, "MockFrame.mjs")).href);
+rmSync(mfDir, { recursive: true, force: true });
+const renderMockFrame = (html, title) => renderToStaticMarkup(React.createElement(MockFrame, { html, title }));
 const T = { timeout: 90_000 };
 
 // The parent page collects postMessages from the mock (the only channel a sandboxed frame keeps) into window.__msgs.
@@ -34,6 +54,10 @@ before(async () => {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
+  udp = createSocket("udp4");
+  udp.on("message", (msg, rinfo) => udpPackets.push({ from: rinfo.port, bytes: msg.length }));
+  await new Promise((r) => udp.bind(0, "127.0.0.1", r));
+  udpPort = udp.address().port;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
   launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
   browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
@@ -43,6 +67,13 @@ after(async () => {
   tearingDown = true;
   await closeBrowser(browser ?? launched, { force: !browser });
   await closeServer(server);
+  if (udp) await new Promise((r) => udp.close(r));
+});
+
+// L2: a skipped run must not look green. Fails when the browser is missing unless VS_ALLOW_E2E_SKIP=1 (then skips).
+test("skip guard: Playwright + Chromium must be available (a SKIP is not a pass)", (t) => {
+  if (unavailable && process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${unavailable} (set VS_ALLOW_E2E_SKIP=1 to allow skipping)`);
+  if (unavailable) t.skip(unavailable);
 });
 
 async function openParent() {
@@ -53,25 +84,29 @@ async function openParent() {
   return { ctx, page };
 }
 
-/** Mounts an iframe with exactly MockFrame's props (attribute names as React writes them) and counts its loads. */
+/** Mounts the markup the real MockFrame component renders (React's attribute names and values) and counts its loads. */
 async function mount(page, html, id = "mock") {
-  const r = getMockFrameProps(html);
-  assert.ok(r.ok, "mock refused");
-  const p = r.props;
-  await page.evaluate(({ p, id }) => {
-    const f = document.createElement("iframe");
+  const markup = renderMockFrame(html);
+  assert.match(markup, /^<iframe /, "MockFrame rendered an iframe, not the refusal notice");
+  const attrs = await page.evaluate(({ markup, id }) => {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = markup; // inert until appended, so the load listener is attached before the frame loads
+    const f = tpl.content.firstElementChild;
     f.id = id;
-    f.setAttribute("sandbox", p.sandbox);
-    f.setAttribute("csp", p.csp);
-    f.setAttribute("referrerpolicy", p.referrerPolicy);
-    f.setAttribute("allow", p.allow);
-    f.setAttribute("title", p.title);
-    f.srcdoc = p.srcDoc;
     window.__loads = window.__loads || {};
     window.__loads[id] = 0;
     f.addEventListener("load", () => { window.__loads[id]++; });
     document.getElementById("host").appendChild(f);
-  }, { p, id });
+    return Object.fromEntries([...f.attributes].map((a) => [a.name, a.value]));
+  }, { markup, id });
+  // React must actually write every security attribute (csp is not in @types/react; a dropped prop would be silent).
+  const p = getMockFrameProps(html).props;
+  assert.equal(attrs.sandbox, "allow-scripts");
+  assert.equal(attrs.csp, MOCK_CSP);
+  assert.equal(attrs.referrerpolicy, "no-referrer");
+  assert.equal(attrs.allow, p.allow);
+  assert.equal(attrs.srcdoc, p.srcDoc.replace(/\0/g, "\uFFFD"), "srcdoc as written (the HTML parser maps NUL to U+FFFD)");
+  assert.ok(!("mockdoc" in attrs) && !("src" in attrs), `no stray attributes: ${Object.keys(attrs)}`);
 }
 
 const waitMsg = (page, pred, ms = 15_000) => page.waitForFunction(pred, null, { timeout: ms });
@@ -258,6 +293,86 @@ test("positive: the mock still renders and is clickable (its scripts run inside 
     const box = await page.locator("#ok").boundingBox();
     assert.ok(box && box.width > 0 && box.height > 0);
     assert.deepEqual(hits, []);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+});
+
+// M2 WebRTC: ICE/STUN traffic is outside default-src/connect-src. The fake STUN server is a local UDP socket; Chromium
+// sends binding requests to it from a plain frame (measured 4 packets), so 0 packets below means WebRTC was stopped.
+const rtcProbe = (getCtor) => `<script>
+(async () => {
+  const r = { k: "rtc" };
+  try {
+    const Ctor = ${getCtor};
+    const pc = new Ctor({ iceServers: [{ urls: "stun:127.0.0.1:${udpPort}" }] });
+    r.ctor = "ok";
+    r.candidates = [];
+    pc.onicecandidate = (e) => { if (e.candidate) r.candidates.push(e.candidate.candidate.slice(0, 60)); };
+    pc.createDataChannel("x");
+    await pc.setLocalDescription(await pc.createOffer());
+    await new Promise((z) => setTimeout(z, 2500));
+    r.state = pc.iceGatheringState;
+    pc.close();
+  } catch (e) { r.err = String(e && e.message || e); }
+  top.postMessage(r, "*");
+})();
+</script>`;
+
+async function runRtc(page, html, id) {
+  udpPackets.length = 0;
+  hits.length = 0;
+  const consoleMsgs = [];
+  page.on("console", (m) => consoleMsgs.push(m.text()));
+  await mount(page, html, id);
+  await waitMsg(page, () => window.__msgs.some((m) => m && m.k === "rtc"));
+  await page.waitForTimeout(1_000); // late STUN retransmits
+  const r = await page.evaluate(() => window.__msgs.find((m) => m && m.k === "rtc"));
+  return { r, packets: udpPackets.length, consoleMsgs };
+}
+
+test("WebRTC: a mock calling RTCPeerConnection gets no constructor and sends no STUN packet", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { ctx, page } = await openParent();
+  try {
+    for (const getCtor of ["RTCPeerConnection", "webkitRTCPeerConnection", "window.RTCPeerConnection"]) {
+      await page.evaluate(() => { window.__msgs.length = 0; });
+      const { r, packets } = await runRtc(page, `<p>rtc</p>${rtcProbe(getCtor)}`, `rtc-${getCtor.replace(/\W/g, "")}`);
+      console.log(`# rtc ${getCtor}:`, JSON.stringify(r), "udp packets:", packets, "http hits:", JSON.stringify(hits));
+      assert.ok(r.err, `${getCtor}: constructing must fail, got ${JSON.stringify(r)}`);
+      assert.equal(r.ctor, undefined);
+      assert.equal(packets, 0, `${getCtor}: no UDP packet may reach the STUN server`);
+      assert.deepEqual(hits, []);
+    }
+    // Redefining is refused too (non-configurable), so a mock cannot "restore" it in its own realm.
+    await page.evaluate(() => { window.__msgs.length = 0; });
+    await mount(page, `<script>let r;try{Object.defineProperty(window,"RTCPeerConnection",{value:1});r="redefined"}catch(e){r=e.name}top.postMessage({k:"redef",r},"*")</script>`, "redef");
+    await waitMsg(page, () => window.__msgs.some((m) => m && m.k === "redef"));
+    assert.equal(await page.evaluate(() => window.__msgs.find((m) => m.k === "redef").r), "TypeError");
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+});
+
+test("WebRTC KNOWN GAP: srcdoc child-frame bypass leaks STUN until the browser enforces CSP webrtc 'block'", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { ctx, page } = await openParent();
+  try {
+    // A deliberately hostile mock creates a srcdoc child frame: it inherits the CSP and sandbox but gets a fresh realm
+    // without the prologue's speed bump, so its own script has RTCPeerConnection. (Measured on Chromium 159: the
+    // about:blank contentWindow route, data:/blob: children, workers and redefinition are all blocked; this one is not.)
+    const child = `<body>${rtcProbe("RTCPeerConnection")}</body>`;
+    const { r, packets, consoleMsgs } = await runRtc(page,
+      `<body><script>const f=document.createElement("iframe");f.srcdoc=${JSON.stringify(child).replace(/<\//g, "<\\/")};document.body.appendChild(f)</script></body>`,
+      "rtc-bypass");
+    const unrecognized = consoleMsgs.some((m) => /Unrecognized Content-Security-Policy directive 'webrtc'/.test(m));
+    const version = browser.version();
+    console.log("# rtc bypass:", JSON.stringify(r), "udp packets:", packets, "chromium:", version, "webrtc directive unrecognized:", unrecognized);
+    assert.deepEqual(hits, [], "no HTTP request either way");
+    if (packets === 0 && !r.candidates?.some((c) => / typ (srflx|relay) /.test(c))) return; // closed: directive enforced (or WebRTC otherwise stopped)
+    // Still open: only acceptable while this browser ignores the directive. If it recognises webrtc and still leaks, fail.
+    assert.ok(unrecognized, `webrtc directive is recognised by ${version} yet STUN still leaked (${packets} packets): real regression`);
+    t.todo(`KNOWN GAP (not a pass): ${version} ignores CSP webrtc 'block' and the child-realm bypass sent ${packets} STUN packets. Needs browser-level policy (e.g. WebView2/Chromium --force-webrtc-ip-handling-policy) or a browser that enforces the directive.`);
   } finally {
     await ctx.close().catch(() => {});
   }

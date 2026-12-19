@@ -38,7 +38,7 @@ test("assertSafeSandbox refuses any widened sandbox (guards a future edit)", () 
 });
 
 test("CSP has every required directive and no network source", () => {
-  for (const d of ["default-src 'none'", "style-src 'unsafe-inline'", "script-src 'unsafe-inline'", "img-src data:", "form-action 'none'", "base-uri 'none'"]) {
+  for (const d of ["default-src 'none'", "style-src 'unsafe-inline'", "script-src 'unsafe-inline'", "img-src data:", "form-action 'none'", "base-uri 'none'", "webrtc 'block'"]) {
     assert.ok(MOCK_CSP.includes(d), `missing ${d}`);
   }
   assert.ok(!/https?:|\*|'self'|connect-src|frame-src|blob:/.test(MOCK_CSP), "CSP must not allow any network source");
@@ -47,6 +47,9 @@ test("CSP has every required directive and no network source", () => {
 
 test("prologue opens head and the CSP meta is its first element", () => {
   assert.ok(MOCK_PROLOGUE.startsWith(`<!DOCTYPE html><html><head>${CSP_META}`));
+  // WebRTC speed bump runs after the CSP meta and before any mock byte (it is the prologue's last element).
+  assert.ok(MOCK_PROLOGUE.indexOf("RTCPeerConnection") > MOCK_PROLOGUE.indexOf(CSP_META));
+  assert.ok(MOCK_PROLOGUE.trimEnd().endsWith("</script>"));
   // Nothing user-controlled ever precedes the prologue.
   for (const [name, html] of Object.entries(HOSTILE_SHAPES)) {
     const r = buildMockSrcdoc(html);
