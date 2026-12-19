@@ -30,6 +30,9 @@ import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
 import { hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
+import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
+import { StudioWorkspace } from "./storybook/StudioWorkspace";
+import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -37,23 +40,9 @@ type Target = { projectId: string; name: string } | null;
 let target: Target = null;
 const subs = new Set<() => void>();
 const emit = () => subs.forEach((f) => f());
-// The open Storybook is mirrored in the URL (?sb=<project>) so reload / a shared link / Back+Forward keep it (UX R18 m8).
-export function readStorybookProject(search: string) {
-  const params = new URLSearchParams(search);
-  return params.get("sb") || params.get("storybook") || null;
-}
-const urlProject = (): string | null => (typeof location === "undefined" ? null : readStorybookProject(location.search));
-const withSb = (projectId: string | null): string => {
-  const p = new URLSearchParams(location.search);
-  p.delete("storybook");
-  if (projectId) {
-    p.delete("dr");
-    p.delete("bp");
-    p.set("sb", projectId);
-  } else p.delete("sb");
-  const q = p.toString();
-  return `${location.pathname}${q ? `?${q}` : ""}${location.hash}`;
-};
+// The open Storybook is mirrored in the URL (?sb=<project>, or a Studio finding's squad/ws/node link).
+const urlProject = (): string | null => (typeof location === "undefined" ? null : storybookProjectFromSearch(location.search));
+const withSb = (projectId: string | null): string => storybookUrlWithProject(location.href, projectId);
 let pushed = false;
 let popped = false; // U2: the open Storybook is a ?sb= entry Back/Forward landed on (not openStorybook's push, not a cold link)
 let replaceUntil = 0;
@@ -135,6 +124,9 @@ export function useStorybookTarget(): Target {
   return useSyncExternalStore((cb) => { subs.add(cb); return () => { subs.delete(cb); }; }, () => target, () => null);
 }
 
+const studioEnabledFor = (projectId: string | null) =>
+  projectId != null && TEAMS.some(team => team.id.toLowerCase() === projectId.toLowerCase() && team.studioEnabled === true);
+
 /** One shared probe status per project behind the ⋯ menu, the topbar tabs and the phone drawer:
  *  unknown = not fetched yet; present = HEAD 2xx; missing = HEAD 404. Non-2xx / network errors clear the entry so the next read retries. */
 const probe = new Map<string, "unknown" | "present" | "missing">();
@@ -146,8 +138,26 @@ const PROBE_REPROBE_MS = 5000;
 const probeSubs = new Set<() => void>();
 const subscribeProbe = (cb: () => void) => { probeSubs.add(cb); return () => { probeSubs.delete(cb); }; };
 const probeEmit = () => probeSubs.forEach((f) => f());
+// Until the registry settles a Studio Squad can look like an EFI one; probing then would HEAD the EFI route and cache its 404.
+// Probes requested before that wait here and run once the registry settles (Studio Squads then skip the probe).
+const deferredProbes = new Set<string>();
+let stopDeferredProbes: (() => void) | null = null;
+function deferProbe(projectId: string): void {
+  deferredProbes.add(projectId);
+  stopDeferredProbes ??= subscribeTeams(() => {
+    if (!teamsSettledNow()) return;
+    stopDeferredProbes?.();
+    stopDeferredProbes = null;
+    const ids = [...deferredProbes];
+    deferredProbes.clear();
+    for (const id of ids) probeStorybook(id);
+    probeEmit();
+  });
+}
 /** Known-missing probe (UX R18 m6): true once a project is known to have no Storybook (404), so the ⋯ menu can hide. */
 export function probeStorybook(projectId: string): boolean {
+  if (!teamsSettledNow()) { deferProbe(projectId); return false; }
+  if (studioEnabledFor(projectId)) return false;
   if (!probe.has(projectId)) {
     probe.set(projectId, "unknown");
     // Only a definite 404 means "no Storybook"; a 2xx means present; network errors / 5xx are forgotten so the next read retries.
@@ -163,7 +173,7 @@ export function probeStorybook(projectId: string): boolean {
 
 /** Pure cache read (no fetch): true once a project is known to have no Storybook (404). */
 export function isStorybookMissing(projectId: string): boolean {
-  return probe.get(projectId) === "missing";
+  return !studioEnabledFor(projectId) && probe.get(projectId) === "missing";
 }
 
 function reprobeStorybook(projectId: string): void {
@@ -210,25 +220,29 @@ function useStorybookProbe(projectId: string | null): void {
 
 /** Subscribe to the known-missing probe and re-render when it resolves (useStorybookTarget pattern). */
 export function useStorybookMissing(projectId: string | null): boolean {
+  useTeams();
+  const studio = studioEnabledFor(projectId);
   const isMissing = useSyncExternalStore(
     subscribeProbe,
     () => (projectId ? probe.get(projectId) === "missing" : false),
     () => false,
   );
-  useStorybookProbe(projectId);
-  return isMissing;
+  useStorybookProbe(studio ? null : projectId);
+  return !studio && isMissing;
 }
 
 /** True only once a project is KNOWN to have a Storybook (HEAD 2xx) — never optimistic, so the topbar tabs
  *  don't flicker for projects that have none. Built on the same probe store/emitter as useStorybookMissing. */
 export function useStorybookPresent(projectId: string | null): boolean {
+  useTeams();
+  const studio = studioEnabledFor(projectId);
   const isPresent = useSyncExternalStore(
     subscribeProbe,
     () => (projectId ? probe.get(projectId) === "present" : false),
     () => false,
   );
-  useStorybookProbe(projectId);
-  return isPresent;
+  useStorybookProbe(studio ? null : projectId);
+  return studio || isPresent;
 }
 
 // ── data ─────────────────────────────────────────────────────────────────────────
@@ -586,7 +600,43 @@ function Findings({ items: allItems, idx, card, active, setActive, scope: scopeI
 }
 
 // ── the view ─────────────────────────────────────────────────────────────────────
-export function StorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: { projectId: string; name: string; onClose: () => void; initial?: SbSnapshot; needsYou?: number; onNeedsYou?: () => void }) {
+type StorybookViewProps = {
+  projectId: string; name: string; onClose: () => void; initial?: SbSnapshot;
+  needsYou?: number; onNeedsYou?: () => void;
+};
+
+export function StorybookView(props: StorybookViewProps) {
+  useTeams();
+  // Cold load: the Squad's mode is unknown until the registry settles; mounting EFI first fires 404 requests.
+  if (!teamsSettledNow()) return <StorybookLoading onClose={props.onClose} />;
+  return studioEnabledFor(props.projectId)
+    ? <StudioWorkspace key={props.projectId} {...props} />
+    : <EfiStorybookView {...props} />;
+}
+
+/** Registry not settled yet (slow or unreachable server): still a takeover you can leave with Back or Esc. */
+function StorybookLoading({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector(".modal-back, [role='dialog']")) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+  return (
+    <div className="sb-root" data-testid="storybook-view">
+      <header className="sb-head">
+        <button type="button" className="sb-btn sb-back" data-testid="sb-back" aria-label="Back" onClick={() => onClose()}><span className="sb-back-arrow" aria-hidden="true">←</span><span className="sb-back-text" aria-hidden="true"> Back</span></button>
+      </header>
+      <p role="status" className="sb-notice">Loading Storybook…</p>
+    </div>
+  );
+}
+
+function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: StorybookViewProps) {
   const [state, setState] = useState<LoadState>(initial ? { kind: "ok", snap: initial } : { kind: "loading" });
   const [notice, setNotice] = useState<string | null>(null);
   const [checked, setChecked] = useState<string | null>(null);

@@ -20,6 +20,8 @@ const FALLBACK_POLL_MS = 1500;
 
 const entries = new Map(); // normalized cwd -> entry
 export const _gitWatcherCount = () => entries.size;
+/** Test hook: long-poll waiters currently attached across all watch entries. */
+export const _gitWatchWaiterCount = () => [...entries.values()].reduce((n, e) => n + e.waiters.size, 0);
 const norm = (p) => resolve(p).replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
 const segs = (f) => String(f).split(/[\\/]/).filter(Boolean);
 

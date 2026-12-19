@@ -1,3 +1,4 @@
+import { studioCall } from "./storybook/studioApi";
 import { defaultSpawnConfigFor } from "./antigravity";
 // @ts-expect-error The shared JS module has no declarations.
 import { DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
@@ -232,6 +233,29 @@ function StartAtLoginRow() {
 
 export type TeamSettingsPart = "account" | "remote" | "update" | "scale" | "runner" | "profiles" | "teams";
 
+function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": settingId }: {
+  projectId: string; name: string; enabled: boolean; onChange: (enabled: boolean) => void; "data-setting-id"?: string;
+}) {
+  const [detected, setDetected] = useState<string | null>(null);
+  useEffect(() => {
+    if (!projectId) return;
+    const controller = new AbortController();
+    void studioCall<{ present: boolean }>(projectId, "status", { signal: controller.signal })
+      .then(({ present }) => {
+        if (!controller.signal.aborted) setDetected(present ? projectId : null);
+      }).catch(() => {});
+    return () => controller.abort();
+  }, [projectId]);
+  return (
+    <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={settingId}>
+      <input type="checkbox" checked={enabled} aria-label={`Enable Storybook Studio for ${name}`} data-setting-focus={settingId ? "" : undefined}
+        onChange={event => onChange(event.target.checked)} />{" "}
+      Enable Storybook Studio: this Squad's Storybook opens Studio instead of the EFI view. Turn it off to get the EFI view back.
+      {!enabled && detected === projectId && <span> · Recommended because this Squad has a studio/ folder.</span>}
+    </label>
+  );
+}
+
 export function TeamSettingsModal({
   onClose,
   embedded = false,
@@ -379,6 +403,7 @@ export function TeamSettingsModal({
     patch(i, { lanes: teams[i].lanes.map((x, j) => (j === k ? { ...x, ...p } : x)) });
 
   const save = async () => {
+    setMsg("Saving…"); // a repeat save must not leave the previous Saved notice standing while in flight
     const clean = teams.filter((t) => t.id.trim()).map((t) => ({
       ...t,
       id: slug(t.id),
@@ -923,13 +948,17 @@ export function TeamSettingsModal({
           <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={t.id === crunchTargetId ? "crunch-mode" : undefined}>
             <input
               type="checkbox"
-              data-crunch-check={t.id === crunchTargetId ? "" : undefined}
+              data-setting-focus={t.id === crunchTargetId ? "" : undefined}
               aria-label="Crunch all lanes"
               checked={t.vibeMode === true}
               onChange={(e) => patch(i, { vibeMode: e.target.checked })}
             />{" "}
             Crunch all lanes: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions. Lanes with their own Crunch setting keep it (see the lane ⋯ menu).
           </label>
+          <StudioSetting projectId={base.teams.find(team => team.id === t.id)?.id ?? ""}
+            name={t.name || t.id} enabled={t.studioEnabled === true}
+            onChange={studioEnabled => patch(i, { studioEnabled })}
+            data-setting-id={t.id === crunchTargetId ? "storybook-studio" : undefined} />
           <div className="row2" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
             <Field label="Brainstorm warn tokens (amber)">
               <input

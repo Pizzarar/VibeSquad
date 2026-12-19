@@ -281,6 +281,9 @@ export function validateTeamsBody(teams) {
     if (t.folder !== undefined && (typeof t.folder !== "string" || !t.folder.trim() || t.folder !== t.folder.trim() || t.folder.length > MAX_FOLDER_NAME)) {
       throw new Error(`team ${t.id}: bad folder`);
     }
+    if (t.studioEnabled !== undefined && typeof t.studioEnabled !== "boolean") {
+      throw new Error(`team ${t.id}: bad studioEnabled`);
+    }
     if (t.quickLanes !== undefined) {
       if (!t.quickLanes || typeof t.quickLanes !== "object" || Array.isArray(t.quickLanes)) {
         throw new Error(`team ${t.id}: bad quickLanes`);

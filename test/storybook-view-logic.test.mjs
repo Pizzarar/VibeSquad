@@ -294,6 +294,18 @@ export const takeDarkroomReplace = () => false;`,
 export const getBlueprintTarget = () => null;
 export const takeBlueprintReplace = () => false;`,
   );
+  // Registry stub: settled by default; a test can unsettle it and settle it later (notifying subscribers, like refreshTeams).
+  const teamsState = globalThis.__sbProbeTeams = { settled: true, listeners: new Set() };
+  writeFileSync(join(dir, "studio.mjs"), `export const TEAMS = [{ id: "studio", studioEnabled: true }];
+export const useTeams = () => 0;
+const state = globalThis.__sbProbeTeams;
+export const teamsSettledNow = () => state.settled;
+export const subscribeTeams = (fn) => { state.listeners.add(fn); return () => state.listeners.delete(fn); };
+export const StudioWorkspace = () => null;`);
+  // The real Studio URL parser (cold ?squad=…&ws=storybook finding links), not a stub of it.
+  writeFileSync(join(dir, "studioGraphModel.mjs"), transformSync("studioGraphModel.ts",
+    readFileSync(new URL("../src/storybook/studioGraphModel.ts", import.meta.url), "utf8"), { lang: "ts" }).code);
+  const settleTeams = () => { teamsState.settled = true; for (const fn of [...teamsState.listeners]) fn(); };
 
   const sbCode = transformSync("StorybookView.tsx", readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
@@ -301,6 +313,8 @@ export const takeBlueprintReplace = () => false;`,
     .replace(/from "\.\/darkroomNavigation"/g, `from "./darkroomNavigation.mjs"`)
     .replace(/from "\.\/blueprintNavigation"/g, `from "./blueprintNavigation.mjs"`)
     .replace(/from "react"/g, `from "./react.mjs"`)
+    .replace(/from "\.\/(teams|storybook\/StudioWorkspace)"/g, `from "./studio.mjs"`)
+    .replace(/from "\.\/storybook\/studioGraphModel"/g, `from "./studioGraphModel.mjs"`)
     .replace(/from "(react-dom|\.\/MermaidView|\.\/pinMenuPlace|\.\/storybookLogic|\.\/ProjectTabs|\.\/StorybookHome|\.\/StorybookText|\.\/storybookReview|\.\/StorybookItems|\.\/StorybookGlossary|\.\/StorybookArc|\.\/StorybookSheet|\.\/StorybookMarks|\.\/storybookMarksLogic|\.\/storybookProgressLogic|\.\/storybookSuggestionsLogic|\.\/StorybookGuide|\.\/storybookGuideLogic)"/g, `from "./stub.mjs"`);
   writeFileSync(join(dir, "StorybookView.mjs"), sbCode);
 
@@ -323,6 +337,35 @@ export const takeBlueprintReplace = () => false;`,
     render(projectId);
     return { inst, render, unmount };
   }
+
+  test("an opted-in Squad can open Studio without a legacy adapter probe", async () => {
+    const { useStorybookMissing, useStorybookPresent } = await loadMod();
+    const before = fetchCalls.length;
+    const missing = mountHook(useStorybookMissing, "studio");
+    const present = mountHook(useStorybookPresent, "studio");
+    assert.equal(missing.inst.value, false);
+    assert.equal(present.inst.value, true);
+    assert.equal(fetchCalls.length, before);
+    missing.unmount();
+    present.unmount();
+  });
+
+  test("probes wait for the registry to settle, then run once (Studio Squads still skip)", async () => {
+    const { probeStorybook, useStorybookPresent } = await loadMod();
+    fetchCalls.length = 0;
+    fetchHandler = async () => ({ ok: true, status: 200 });
+    teamsState.settled = false;
+    assert.equal(probeStorybook("cold-efi"), false);
+    assert.equal(probeStorybook("studio"), false);
+    const hook = mountHook(useStorybookPresent, "cold-efi-2");
+    assert.equal(fetchCalls.length, 0, "no HEAD before the registry settles");
+    settleTeams();
+    await flush();
+    assert.deepEqual(fetchCalls.map((call) => call.url).sort(), ["/api/storybook/cold-efi", "/api/storybook/cold-efi-2"]);
+    assert.equal(teamsState.listeners.size, 0, "the one-shot settle listener is removed");
+    assert.equal(hook.render(), true);
+    hook.unmount();
+  });
 
   test("5xx / network error → window focus → re-probe → 200 flips useStorybookPresent to true", async () => {
     const { useStorybookPresent } = await loadMod();

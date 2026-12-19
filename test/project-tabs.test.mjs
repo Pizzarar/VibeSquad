@@ -110,7 +110,8 @@ test("?sb= round-trips: open pushes ?sb=, and a reload restores the target from 
   assert.ok(s.includes('history.pushState({ sb: projectId }, "", withSb(projectId))'), "openStorybook writes ?sb=");
   assert.ok(s.includes("const id0 = urlProject();"), "reload reads ?sb=");
   assert.ok(s.includes("target = id0 ? { projectId: id0, name: id0 } : null;"), "reload restores the Storybook target");
-  assert.ok(s.includes('return params.get("sb") || params.get("storybook") || null;'), "?sb= parsed from the query string");
+  assert.match(s, /import \{ storybookProjectFromSearch, storybookUrlWithProject \} from "\.\/storybook\/studioGraphModel";/);
+  assert.match(s, /const urlProject = .*storybookProjectFromSearch\(location\.search\)/, "reload uses the shared Storybook query parser");
 });
 
 test("BoringAde topbar: project tabs render next to the breadcrumb in project-scoped modes", () => {
