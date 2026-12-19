@@ -738,7 +738,8 @@ test('reviewToolRefusal 1219C-G grok r3: a command naming the read-only gate env
       'unset VS_GIT_READ_ONLY; git status', 'VS_GIT_GUARD_NODE=./x git status', 'env --unset=VS_GIT_READ_ONLY git diff', 'echo $vs_git_read_only']) {
       assert.match(refuse(command) ?? '', /changes the read-only git gate env/, command);
     }
-    assert.equal(refuse('env -i PATH="$PATH" git status'), null, 'env -i reaches the generated shim, which runs the plan');
+    // idea-2900: env with a command is an exec wrapper, off the read-only Review allowlist (it was allowed: env -i reaches the shim).
+    assert.match(refuse('env -i PATH="$PATH" git status') ?? '', /not on the read-only Review allowlist/);
     assert.equal(refuse('git status'), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -788,10 +789,15 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
   for (const command of [`rm -rf ${gen}`, `mv ${join(rt, 'runner')} ${out}/r`, `printf x > ${out}/to-shim`, `printf x > ${join(rt, 'runner', 'new.mjs')}`]) {
     assert.match(refuse(command) ?? '', /read-only git path/, command);
   }
-  // Still allowed: reads, copies out, symlinks (a write through one is judged at its real path), and writes elsewhere.
-  for (const command of [`cat ${shim}`, `cp ${shim} ${out}/copy`, `ln -s ${shim} ${out}/s`, `printf x > ${out}/notes`, 'printf x > "$HOME/notes"',
-    `chmod +x ${out}/notes`, `ln ${out}/notes ${out}/n2`, 'git status', 'git diff 2>/dev/null', `node --test test/x.mjs > ${out}/log`]) {
+  // Still allowed: reads and redirects elsewhere. idea-2900: cp / ln / chmod outside the protected roots were allowed
+  // too; they are off the read-only Review allowlist now.
+  for (const command of [`cat ${shim}`, `printf x > ${out}/notes`, 'printf x > "$HOME/notes"', 'git status', 'git diff 2>/dev/null',
+    `node --test test/x.mjs > ${out}/log`]) {
     assert.equal(refuse(command), null, command);
+  }
+  for (const command of [`cp ${shim} ${out}/copy`, `ln -s ${shim} ${out}/s`, `chmod +x ${out}/notes`, `ln ${out}/notes ${out}/n2`,
+    `printf '%s' ${shim} | xargs -0 nice wc -c`]) {
+    assert.match(refuse(command) ?? '', /not on the read-only Review allowlist/, command);
   }
   // 1219C-G grok r5 H1: a command word (or eval / sh -c script) computed at run time is refused; r5 H2: xargs-appended
   // operands and find's matches are computed operands, so a write command fed by them is refused.
@@ -831,7 +837,7 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
   // Reads through the same forms still run.
   for (const command of [`echo ${shim} | xargs cat`, `find ${gen} -name git`, `find ${out} -exec grep -l x {} +`, 'git ls-files | xargs wc -l',
     `echo ${shim} | xargs -I{} head -n 5 {}`, `find ${out} -type f -exec sha256sum {} \\;`, `echo ${shim} | xargs /usr/bin/stat`,
-    `find ${out} -name notes -exec ls -l {} +`, `printf '%s' ${shim} | xargs -0 nice wc -c`,
+    `find ${out} -name notes -exec ls -l {} +`, `printf '%s' ${shim} | xargs -0 wc -c`,
     'echo a b | xargs', 'git ls-files | xargs grep -n TODO --', `echo ${shim} | xargs -I{} grep -c x -- {}`, 'git diff --stat --']) {
     assert.equal(refuse(command), null, command);
   }
@@ -841,4 +847,48 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
   assert.ok(live.includes(READ_ONLY_SHIM_ROOT));
   assert.ok(live.includes(process.execPath));
   assert.ok(live.includes('/usr/bin/git'));
+});
+
+test('reviewToolRefusal idea-2900 (1219C-G grok r9): a read-only Review shell runs only the command allowlist', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'vs-ro-allow-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const repo = join(tmp, 'repo');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  assert.equal(git(repo, ['init', '-q']).status, 0);
+  const out = join(tmp, 'out');
+  mkdirSync(out);
+  const env = { VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', HOME: out, PATH: '/usr/bin:/bin' };
+  const refuse = (command, cwd = repo) => reviewToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, env);
+  // rn-3e3f463000a5 H1/M1/L1/L2: time -o, unlisted exec wrappers, direct grep -O and nohup.
+  const r9 = ['/usr/bin/time -o .git/HEAD true', 'time -o .git/HEAD git status', 'time --output=.git/HEAD true', '/usr/bin/time --output .git/x cat a',
+    `flock ${out}/l chmod 755 src/app.ts`, 'ionice -c3 rm -f src/app.ts', 'chrt -i 0 rm -f src/app.ts', `flock ${out}/l cat a`,
+    'grep -O/bin/sh pat file', 'grep -nO /bin/sh pat file', 'egrep --open-files-in-pager=/bin/sh pat file', 'fgrep --op /bin/sh x f',
+    'nohup git status', 'nohup cat a'];
+  // Every other exec wrapper, writers, interpreters, shells and unknown commands are off the list too.
+  const off = ['env FOO=1 cat a', 'env -i PATH="$PATH" git status', 'sudo cat a', 'nice cat a', 'nice -n 5 git log', 'timeout 5 git status',
+    'stdbuf -oL cat a', 'command cat a', 'exec cat a', 'builtin cd ..', 'sort -o x a', 'uniq a b', 'sed -n 1p a', 'awk 1 a', 'file a',
+    `tee ${out}/x`, `dd if=a of=${out}/x`, 'my-tool a', './cat a', `${out}/cat a`, 'sh -c "cat a"', 'bash x.sh', 'eval cat a',
+    'python3 x.py', 'node x.mjs', 'node -e "1"', 'node --test -e "1"', 'npm install', 'npm run build', 'npm exec x', 'npm --script-shell=./x test',
+    'npm test --script-shell=./x', 'npx vitest', 'npx tsc', 'npx tsc --noEmit --build', 'npx tsc --noEmit --generateTrace t', 'npx -y tsc --noEmit',
+    `mkdir ${out}/d`, `rm -f ${out}/x`, `cp a ${out}/x`, `ln -s a ${out}/x`, `chmod +x ${out}/x`, 'touch x', 'export X=1', 'unset X', 'source x', '. x',
+    'rg --pre ./x pat', 'rg --pre=./x pat', 'rg --pre-glob "*" --pre ./x pat', 'rg -z pat', 'rg --hostname-bin=./x pat', 'printf -v PATH x',
+    'LD_PRELOAD=./x.so cat a', 'BASH_ENV=./x cat a', 'RIPGREP_CONFIG_PATH=./c rg pat', 'npm_config_script_shell=./x npm test',
+    'x() { cat a; }; x', 'cat a | sort', 'git status && rm -f /dev/shm/x', 'echo $(sort a)', 'find . -name x | xargs nice wc -c',
+    'grep $UNSET_OPT pat f', 'rg $UNSET_OPT pat', 'find . $UNSET_OPT'];
+  for (const command of [...r9, ...off]) assert.match(refuse(command) ?? '', /vs review read-only/, command);
+  for (const command of ['/usr/bin/time -o .git/HEAD true', `flock ${out}/l cat a`, 'nohup git status', 'env FOO=1 cat a', 'my-tool a', 'sort -o x a']) {
+    assert.match(refuse(command), /not on the read-only Review allowlist/, command);
+  }
+  assert.match(refuse('grep -O/bin/sh pat file'), /-O \/ --open-files-in-pager/);
+  // Normal reviewer commands still run.
+  const ok = ['git status', 'git diff HEAD~1 -- src', 'git log --oneline -5', 'git show HEAD:README.md', 'cat src/a.ts', 'head -n 20 a', 'tail -5 a',
+    'grep -rn TODO src', 'grep -n -- -O src/a.ts', 'egrep -l "a|b" src', 'rg pat', 'rg -n --glob "*.mjs" pat src', 'ls -la', 'find . -name "*.mjs"',
+    'find src -type f -exec grep -l x {} +', 'wc -l src/a.ts', 'stat a', 'diff a b', 'cmp a b', 'sha256sum a', 'basename a/b', 'dirname a/b',
+    'realpath a', 'readlink -f a', 'echo hi', 'true', 'false', 'pwd', 'cd src && ls', 'pushd src && popd', 'printf "%s\\n" a', 'test -f a', '[ -f a ]',
+    '[[ -f a ]]', 'which git', 'type git', 'command -v git', 'node --test test/x.test.mjs', 'node --test', 'npm test', 'npm test -- test/x.test.mjs',
+    'npm test -- --queue', 'npm t', 'npm run typecheck', 'npm run-script typecheck', 'npx tsc --noEmit', 'npx tsc --noEmit -p tsconfig.json',
+    'git diff --stat | head -5', 'git log --oneline | grep fix | wc -l', 'cat a | grep -n x', 'GIT_PAGER=cat git log -1', 'FOO=1 cat a',
+    'git ls-files | xargs grep -n TODO --', 'git ls-files | xargs wc -l', '/usr/bin/cat a', 'npm test 2>&1 | tail -20', `npm test > ${out}/log 2>&1`,
+    'for f in a b; do cat $f; done', 'if test -f a; then cat a; fi', 'ls src; echo done', 'echo "$(git rev-parse HEAD)"', 'cat a 2>/dev/null || true'];
+  for (const command of ok) assert.equal(refuse(command), null, command);
 });

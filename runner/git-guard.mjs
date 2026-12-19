@@ -210,7 +210,7 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
       if (c === '&') i++;
       else if (word && !word.quoted && /^\d+$/.test(word.text)) word = null; // fd prefix
       flush();
-      out.push({ type: 'output' });
+      out.push({ type: 'output', dup: c === '>' && s[i + 1] === '&' }); // dup: `>&N` duplicates a descriptor (idea-2900)
       i += ['>', '|', '&'].includes(s[i + 1]) ? 2 : 1;
       continue;
     }
@@ -618,12 +618,16 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
   const replace = []; // xargs replace strings: a command word holding one is computed at run time
   let segDir = dir; // env -C / sudo -D move only the wrapped command
   const segEnv = { ...exported };
+  // idea-2900: what was stripped, for the read-only Review allowlist (other callers ignore both).
+  const wrappers = []; // { name, flags } per wrapper, in order
+  const assigns = []; // NAME of each NAME=value prefix
   // Strip leading NAME=value prefixes, compound-command keywords and wrappers (with their option values), in any order.
   for (let guard = 0; ws.length && guard < 64; guard++) {
     const w0 = ws[0];
     if (ASSIGN.test(w0.text)) {
       const eq = w0.text.indexOf('=');
       segEnv[w0.text.slice(0, eq)] = w0.dynamic ? UNKNOWN : w0.text.slice(eq + 1);
+      assigns.push(w0.text.slice(0, eq));
       ws = ws.slice(1);
       continue;
     }
@@ -633,6 +637,8 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
     const wname = path.basename(w0.text).toLowerCase().replace(/\.exe$/, '');
     const spec = Object.hasOwn(WRAPPERS, wname) ? WRAPPERS[wname] : null;
     if (!spec) break;
+    const entry = { name: wname, flags: [] };
+    wrappers.push(entry);
     ws = ws.slice(1);
     if (spec.appends) appended = true;
     const apply = (flag, value) => {
@@ -648,6 +654,7 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
       if (a === '--') { ws = ws.slice(1); break; }
       if (!a.startsWith('-') || a === '-') break;
       const flagWord = ws[0];
+      entry.flags.push(a);
       ws = ws.slice(1);
       const iAt = /^-[A-Za-z]+$/.test(a) ? a.indexOf('i') : -1; // `-i` or a cluster with i before any value flag (`-iC dir`)
       if (spec.clear?.includes(a) || (spec.clear && iAt > 0 && !/[uCS]/.test(a.slice(1, iAt)))) {
@@ -684,7 +691,7 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
     }
     ws = ws.slice(spec.positional ?? 0);
   }
-  return { ws, appended, replace, segDir, segEnv };
+  return { ws, appended, replace, segDir, segEnv, wrappers, assigns };
 }
 
 export function shellScript(ws) {

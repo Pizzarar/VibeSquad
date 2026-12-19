@@ -336,6 +336,71 @@ function wrappedReadRefusal(word, replace = [], args = [], stdin = false) {
 /** Stand-in for a shell word computed at run time, for policies that set `check.dynamic` (no NUL: physical() resolves it). */
 export const DYNAMIC_TARGET = '<vs-dynamic-word>';
 
+/**
+ * idea-2900 (1219C-G grok r9): the commands a read-only Review shell may run, judged after the write checks. Nine rounds
+ * of denylisting write forms never converged (time -o, flock/ionice/chrt, nohup.out ...), so anything else is refused.
+ * Each one either has no write or exec option, or has it refused below (grep -O, rg --pre, printf -v, find -delete/-exec,
+ * npm/npx/tsc flags). git runs through the read-only git path. The test runners run repo code: the documented
+ * interpreter residual (docs/lanes/model-agnostic-ops/SPEC.md).
+ */
+export const REVIEW_COMMANDS = Object.freeze([...WRAPPED_READ_COMMANDS.filter(Boolean), 'cd', 'pushd', 'popd', 'pwd', 'printf', 'test', '[', '[[',
+  'which', 'type', 'for', 'git', 'find', 'rg', 'node', 'npm', 'npx', 'tsc']);
+
+// NAME=value prefixes that load code into any command (LD_PRELOAD, BASH_ENV) or a runner's config (rg, npm, node).
+const REVIEW_ENV_REFUSED = /^(?:LD_\w*|DYLD_\w*|BASH_ENV|ENV|RIPGREP_CONFIG_PATH|NODE_OPTIONS|npm_config_\w*)$/i;
+const SYSTEM_BIN = /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/;
+const TSC_REFUSED = new Set(['b', 'build', 'w', 'watch', 'incremental', 'tsbuildinfofile', 'generatetrace', 'generatecpuprofile']);
+
+// grep's -O / --open-files-in-pager runs a pager; a computed option word could be it.
+function grepOptionRefused(opts) {
+  return opts.some(a => a === DYNAMIC_TARGET || /^-[^-]*O/.test(a) || a.startsWith('--op'));
+}
+
+function tscRefused(args) {
+  const i = args.findIndex(a => a.toLowerCase() === '--noemit');
+  return i < 0 || args[i + 1] === 'false' || args.some(a => a === DYNAMIC_TARGET || a.toLowerCase().startsWith('--noemit=')
+    || (a.startsWith('-') && TSC_REFUSED.has(a.replace(/^--?/, '').split('=')[0].toLowerCase())));
+}
+
+// The refusal for a read-only Review command off the allowlist (or with a write/exec option), or null.
+function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns }) {
+  const listed = `not on the read-only Review allowlist (${REVIEW_COMMANDS.join(', ')}; no exec wrappers but xargs). Ask your lead if you need it.`;
+  const bad = assigns.find(n => REVIEW_ENV_REFUSED.test(n));
+  if (bad) return `vs review read-only: the ${bad}= prefix loads code into the command, so it is refused in a read-only Review.`;
+  // `command -v` / `-V` only looks a name up; xargs runs the read allowlist (wrappedReadRefusal). Every other wrapper is refused.
+  const lookup = wrappers.length === 1 && wrappers[0].name === 'command' && wrappers[0].flags.some(f => /^-[a-zA-Z]*[vV]/.test(f));
+  if (lookup) return null;
+  const wrapper = wrappers.find((w, i) => !(w.name === 'xargs' && i === 0));
+  if (wrapper) return `vs review read-only: \`${wrapper.name}\` is ${listed}`;
+  if (!ws.length) return null;
+  const word = ws[0].text;
+  if (!REVIEW_COMMANDS.includes(cmd) || (word.includes('/') && !SYSTEM_BIN.test(word))) return `vs review read-only: \`${word.slice(0, 40) || '""'}\` is ${listed}`;
+  const end = args.indexOf('--');
+  const opts = end < 0 ? args : args.slice(0, end);
+  const refused = `vs review read-only: \`${cmd}\` with these options is refused in a read-only Review (it can run a program or write a file, or an option is computed at run time). Ask your lead if you need it.`;
+  switch (cmd) {
+    case 'grep': case 'egrep': case 'fgrep':
+      return grepOptionRefused(opts)
+        ? 'vs review read-only: grep may not take -O / --open-files-in-pager (it runs a pager) or an option computed at run time; put a literal `--` before a computed pattern.'
+        : null;
+    case 'rg':
+      return opts.some(a => a === DYNAMIC_TARGET || /^--(?:pre|hostname-bin|search-zip)/.test(a) || /^-[^-]*z/.test(a)) ? refused : null;
+    case 'printf': return args[0] === DYNAMIC_TARGET || /^-v/.test(args[0] ?? '') ? refused : null;
+    case 'find': return args.includes(DYNAMIC_TARGET) ? refused : null;
+    case 'node':
+      return !args.includes('--test') || args.some(a => a === DYNAMIC_TARGET || /^(?:-[a-zA-Z]*[ep]|--eval|--print)/.test(a)) ? refused : null;
+    case 'npm': {
+      const [sub, ...rest] = opts;
+      const script = ['run', 'run-script'].includes(sub) ? rest.shift() : sub;
+      if (!['test', 't', 'tst', 'typecheck'].includes(script) || (script === 'typecheck') !== ['run', 'run-script'].includes(sub)) return refused;
+      return rest.some(a => a === DYNAMIC_TARGET || (a.startsWith('-') && !['-s', '--silent', '-q', '--quiet'].includes(a))) ? refused : null;
+    }
+    case 'npx': return args[0] !== 'tsc' || tscRefused(args.slice(1)) ? refused : null;
+    case 'tsc': return tscRefused(args) ? refused : null;
+    default: return null;
+  }
+}
+
 export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, check = checkSource } = {}) {
   if (depth > 8 || typeof command !== 'string') return null;
   cwd = msysToWin(cwd);
@@ -352,13 +417,15 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
   let words = [];
   let redirect = false;
   for (const token of [...tokens, { type: 'op' }]) {
-    if (token.type === 'output') { redirect = true; continue; }
+    // idea-2900: a read-only Review skips `2>&1` / `>&-` (a descriptor, not a file); other policies judge it as before.
+    if (token.type === 'output') { redirect = check.dynamic && token.dup ? 'dup' : true; continue; }
     if (token.type === 'word') {
       for (const sub of token.subs) {
         const why = nested(sub);
         if (why) return why;
       }
-      if (redirect) {
+      if (redirect === 'dup' && !token.dynamic && /^(?:\d+-?|-)$/.test(token.text)) redirect = false;
+      else if (redirect) {
         const why = check(cwd, [check.dynamic && token.dynamic ? DYNAMIC_TARGET : token.text]);
         if (why) return why;
         redirect = false;
@@ -366,7 +433,8 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
-    const { ws, appended, replace, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
+    const unwrapped = unwrapCommand(words, cwd, { env, powershell });
+    const { ws, appended, replace, segDir, segEnv } = unwrapped;
     const at = typeof segDir === 'string' ? segDir : cwd;
     // A policy with `dynamic` (reviewToolRefusal) sees a word computed at run time (`"$(command -v git)"`, `"$shim"`) as
     // DYNAMIC_TARGET, so it can refuse a write it cannot judge. git argv keeps its text (readOnlyGitWrite judges git).
@@ -417,6 +485,11 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       // allowlist under xargs (above); other policies judge the literal operands only, as before.
       const argv = check.dynamic && appended ? [...args, DYNAMIC_TARGET] : args;
       const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check });
+      if (why) return why;
+    }
+    // idea-2900: past the write checks (their messages are more specific), a read-only Review runs only REVIEW_COMMANDS.
+    if (check.dynamic) {
+      const why = reviewAllowRefusal(cmd, args, ws, unwrapped);
       if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
