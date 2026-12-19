@@ -41,6 +41,16 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     const main = await page.getByTestId("boring-main").boundingBox();
     const right = await stack.boundingBox();
     assert.ok(right.x >= main.x + main.width && right.x + right.width <= 1920);
+    await page.setViewportSize({ width: 700, height: 844 });
+    const toggle = stack.getByRole("button", { name: "Needs you, Bugs and Overlord" });
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await needs.count(), 0);
+    await toggle.click();
+    await needs.getByText("No open decisions.").waitFor();
+    const narrowMain = await page.getByTestId("boring-main").boundingBox();
+    const narrowStack = await stack.boundingBox();
+    assert.ok(narrowStack.y >= narrowMain.y + narrowMain.height && narrowStack.y + narrowStack.height <= 844);
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await stack.count(), 0);
