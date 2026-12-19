@@ -54,6 +54,7 @@ for (const theme of ["dark", "light"]) {
           routeHandlers: [
             ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
             ["**/__vibesquad/scheduler/**", scheduler],
+            ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
             ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: { vibesquad: {
               vibesquad: { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: true },
               riffbot: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
@@ -100,9 +101,9 @@ for (const theme of ["dark", "light"]) {
         assert.equal(page.url(), classicUrl);
         assert.equal(await id("boring-shell-v2-btn").count(), 0);
         assert.equal(await id("shell-v2-project").innerText(), "VibeSquad");
-        await id("shell-v2-track-summary").waitFor();
-        assert.equal(await id("shell-v2-track-summary").innerText(), "2/5 done · 1 blocked · +1 exploring");
-        assert.equal(await id("shell-v2-segment").count(), 5);
+        await id("shell-v2-promise-slot").first().waitFor();
+        assert.equal(await page.locator('[data-metric="Cards"] b').innerText(), "2/5");
+        assert.equal(await id("shell-v2-promise-slot").count(), 5);
         assert.equal(await id("boring-spend-usd").innerText(), "$313 / $600");
         assert.equal(await id("boring-spend-tokens").innerText(), "1.2M / 2M tok");
         // The frame and the bar fit the window: nothing scrolls sideways or is clipped.
@@ -113,8 +114,8 @@ for (const theme of ["dark", "light"]) {
         // Weird-layer slots: fixed boxes, empty.
         assert.deepEqual(await box(frame.locator(".shell-v2-slot-mascot")), [40, 40]);
         assert.deepEqual(await box(frame.locator(".shell-v2-slot-mascot-more")), [24, 24]);
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-stamp")), [72, 20]);
-        assert.equal((await box(frame.locator(".shell-v2-slot-chrome")))[1], 6);
+        assert.deepEqual(await box(id("shell-v2-track").locator(".shell-v2-slot-stamp")), [72, 20]);
+        assert.equal((await box(id("shell-v2-track").locator(".shell-v2-slot-chrome")))[1], 6);
         assert.equal(await frame.locator("[data-weird-slot] > *").count(), 0);
         assert.equal(await frame.locator("[data-weird-slot] button, [data-weird-slot] a, [data-weird-slot] input").count(), 0);
         await shot("v2-track");
@@ -122,7 +123,7 @@ for (const theme of ["dark", "light"]) {
         // Hold Card: off until a card is picked, then one tap, no confirmation.
         assert.equal(await id("shell-v2-hold-card").isDisabled(), true);
         assert.equal(await id("shell-v2-hold-lane").isDisabled(), true);
-        await page.getByRole("button", { name: "Shell v2 frame · vibesquad · active" }).click();
+        await page.getByRole("button", { name: /^Shell v2 frame · .* · Building$/ }).click();
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
         await page.getByRole("button", { name: "Lift hold: Card (Shell v2 frame)" }).waitFor();
@@ -153,7 +154,8 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-hold-all").click();
         await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
-        assert.equal(await id("shell-v2-track-summary").innerText(), "2/5 done · 1 blocked · 2 held · +1 exploring · all held");
+        assert.equal(await id("shell-v2-track").getByText("All held", { exact: true }).count(), 1);
+        assert.equal(await page.locator('.shell-v2-slot[data-state="held"]').count(), 2);
         await shot("v2-held");
 
         // Plain mode hides what is inside a slot and moves nothing.
@@ -168,13 +170,13 @@ for (const theme of ["dark", "light"]) {
         await page.evaluate(() => { localStorage.removeItem("vs.plain"); window.dispatchEvent(new Event("vs:plain-changed")); document.querySelector("#art-probe").remove(); });
         await page.waitForFunction(() => !("plain" in document.documentElement.dataset));
 
-        // Empty track: keep the text inline with the track title.
+        // The empty pane fits its header and at most two lines of status.
         status = { projects: {}, work: [] };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
         await id("shell-v2-track-empty").waitFor();
         assert.match(await id("shell-v2-track-empty").innerText(), /^No scheduled work in VibeSquad yet · \+1 exploring$/);
-        const [, emptyTrackHeight] = await box(id("shell-v2-track"));
-        assert.ok(emptyTrackHeight <= 52, `Empty Promise track is ${emptyTrackHeight}px tall`);
+        const emptyHeight = (await box(id("shell-v2-track")))[1];
+        assert.ok(emptyHeight <= 96, `Empty Promise track is ${emptyHeight}px tall`);
         assert.equal(await id("boring-spend-usd").innerText(), "$0");
         await shot("v2-empty");
 

@@ -1293,7 +1293,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         }}
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />
-      {shellV2 && <BoringShellV2 project={shellProject} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 project={shellProject} projectIds={allViews.map(({ team }) => team.id)} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedWork?.workId ?? null} work={selectedWork} setSelected={setShellCardId}

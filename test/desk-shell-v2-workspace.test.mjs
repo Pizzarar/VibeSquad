@@ -38,7 +38,7 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
         await id("phone-cockpit").waitFor();
         assert.equal(await workspace.count(), 0);
       } else {
-        await id("shell-v2-track-summary").waitFor();
+        await id("shell-v2-promise-slot").first().waitFor();
         const alpha = page.getByRole("button", { name: /^Verify workspace layout · / });
         await alpha.click();
         assert.match(await id("shell-v2-selection").innerText(), /Verify workspace layout/);
@@ -52,8 +52,7 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 1);
           assert.equal(await selected.getByRole("button", { name: "Keep", exact: true }).isDisabled(), true);
           assert.equal(await selected.getByRole("button", { name: "Reject", exact: true }).isDisabled(), true);
-          await id("shell-v2-picker-toggle").click();
-          await id("shell-v2-picker-item").filter({ hasText: "Review the first pass" }).click();
+          await id("shell-v2-promise-slot").filter({ hasText: "Review the first pass" }).click();
           assert.equal(await selected.getAttribute("data-work-id"), "beta");
           await selected.getByRole("button", { name: "Open lane" }).click();
           await id("boring-chat-column").waitFor();
@@ -104,9 +103,10 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
         const track = page.getByTestId("shell-v2-track");
         if (schedulerError) {
           await track.getByRole("button", { name: "Retry" }).waitFor();
-          assert.ok((await track.boundingBox()).height <= 55, tag);
+          assert.equal(await track.getAttribute("data-compact-error"), "true", tag);
+          assert.equal(await track.locator(".shell-v2-slot-vignette").isVisible(), false, tag);
         } else {
-          await page.getByTestId("shell-v2-track-summary").waitFor();
+          await page.getByTestId("shell-v2-promise-slot").first().waitFor();
           await page.getByRole("button", { name: /^Verify workspace layout · / }).click();
         }
         assert.equal(await page.locator("#home-decide").count(), 0, tag);
