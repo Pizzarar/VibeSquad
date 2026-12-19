@@ -1,0 +1,123 @@
+html[data-vibe="boring"] .shell-v2-header:has(.shell-v2-transport-bar) {
+  padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right));
+}
+
+.shell-v2-transport-bar,
+.shell-v2-transport-controls,
+.shell-v2-transport-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.shell-v2-transport-bar {
+  flex: 0 1 auto;
+  gap: 6px 12px;
+}
+
+.shell-v2-transport-controls {
+  gap: 4px;
+  padding: 3px;
+  font-size: var(--t-small);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+
+.shell-v2-transport-controls .shell-v2-hold {
+  flex-wrap: wrap;
+  flex-shrink: 1;
+}
+
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-transport-controls > button,
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-transport-controls .shell-v2-hold-button {
+  padding-inline: 6px;
+  white-space: normal;
+  text-align: start;
+}
+
+.shell-v2-transport-switch {
+  display: inline-block;
+  width: 16px;
+  height: 8px;
+  margin-inline-start: 4px;
+  border-radius: 4px;
+  background: var(--text-3);
+}
+
+[aria-checked="true"] > .shell-v2-transport-switch {
+  background: var(--st-ok);
+}
+
+.shell-v2-transport-metrics {
+  gap: 4px 12px;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.shell-v2-transport-rate,
+.shell-v2-transport-spend,
+.shell-v2-transport-vu {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shell-v2-transport-vu {
+  align-items: end;
+  gap: 2px;
+  height: 16px;
+}
+
+.shell-v2-transport-vu i {
+  width: 3px;
+  border-radius: 1px;
+  background: var(--border-strong);
+}
+
+.shell-v2-transport-vu i[data-lit] { background: var(--st-ok); }
+.shell-v2-transport-vu i:nth-last-child(-n+2)[data-lit] { background: var(--st-attn); }
+
+.shell-v2-transport-spend progress {
+  width: 32px;
+  height: 6px;
+  accent-color: var(--st-ok);
+}
+
+.shell-v2-transport-error {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: 12px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-1);
+  color: var(--st-err);
+  overflow-wrap: anywhere;
+}
+
+.shell-v2-ship-dialog {
+  box-sizing: border-box;
+  width: min(28rem, calc(100% - 32px));
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-1);
+}
+
+.shell-v2-ship-dialog::backdrop { background: #0008; }
+.shell-v2-ship-dialog h2 { margin: 0; font-size: 1.1em; }
+.shell-v2-ship-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+
+@container boring-shell (max-width: 52rem) {
+  .shell-v2-transport-bar {
+    flex-basis: 100%;
+    order: 1;
+  }
+}
