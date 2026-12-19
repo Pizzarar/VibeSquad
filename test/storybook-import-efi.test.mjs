@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { commandStory } from "../cli/story.mjs";
-import { buildStudioFiles, importEfi } from "../server/storybook/import/efi.mjs";
+import { buildStudioFiles, importEfi, testHooks } from "../server/storybook/import/efi.mjs";
 import { git, makeFakeRepo } from "./storybook-fake-repo.mjs";
 
 function setup(t) {
@@ -246,17 +246,36 @@ test("a remote default branch named like an import branch is refused", async t =
   await importEfi({ repo: clone, ref, out });
 });
 
-test("a bark's dialogue ID does not change when a sibling bark shares its slug", () => {
-  const line = (id, tail) => ({ id, kind: "line", display: id, links: [], data: {
-    text: `text ${id}`, origin: "csv", file: "data/trader_relations.json", data_path: JSON.stringify(["traders", "popper", "lines", tail]), line: "1",
+test("a bark's dialogue ID does not change when a sibling is inserted above it or shares its slug", () => {
+  const line = (n, tail, text = `text ${tail}`) => ({ id: `csv:data/trader_relations.json:${n}:x${tail}`, kind: "line", display: text, links: [], data: {
+    text, origin: "csv", file: "data/trader_relations.json", data_path: JSON.stringify(["traders", "popper", "lines", tail]), line: String(n), csv_line: n,
     speakerKind: "trader", speakerId: "popper", rowClass: "story" } });
-  const first = line("csv:a", "ready");
-  const ids = (list) => [...buildStudioFiles([ent("trader", "popper"), ...list]).files.keys()].filter(f => f.includes("/dialogue/"));
-  const alone = ids([first]);
-  const sibling = line("csv:b", "ready"); // same derived slug as the first bark
-  const both = ids([first, sibling]);
-  assert.equal(alone.length, 1);
-  assert.equal(both.length, 2);
-  assert.ok(both.includes(alone[0]), "the first bark keeps its file/ID");
-  assert.deepEqual(ids([sibling, first]).sort(), both.sort());
+  const ids = (list) => [...buildStudioFiles([ent("trader", "popper"), ...list]).files.keys()].filter(f => f.includes("/dialogue/")).sort();
+  const wary = line(20, "wary"), sore = line(21, "sore");
+  const before = ids([wary, sore]);
+  // a new row inserted above shifts every later line number
+  const after = ids([line(19, "word"), { ...wary, id: wary.id.replace(":20:", ":21:"), data: { ...wary.data, line: "21", csv_line: 21 } },
+    { ...sore, id: sore.id.replace(":21:", ":22:"), data: { ...sore.data, line: "22", csv_line: 22 } }]);
+  for (const f of before) assert.ok(after.includes(f), `${f} kept after a row is inserted above`);
+  assert.equal(after.length, 3);
+  // a sibling sharing the derived slug leaves the first bark's ID alone, in either order; exact duplicates stay distinct
+  const twin = line(30, "wary", "different text");
+  assert.ok(ids([wary, twin]).includes(ids([wary])[0]));
+  assert.deepEqual(ids([wary, twin]), ids([twin, wary]));
+  assert.equal(ids([wary, { ...wary, id: "csv:other:1:y" }]).length, 2);
+});
+
+test("a directory renamed between temp creation and rename leaves no temp file behind", async t => {
+  const { clone, out, root, ref } = setup(t);
+  let moved = null;
+  testHooks.afterTemp = parent => {
+    moved = parent + "-moved";
+    fs.renameSync(parent, moved);
+  };
+  t.after(() => { testHooks.afterTemp = null; });
+  await assert.rejects(importEfi({ repo: clone, ref, out }));
+  testHooks.afterTemp = null;
+  assert.ok(moved, "hook ran");
+  const strays = walk(root).filter(f => f.endsWith(".tmp"));
+  assert.deepEqual(strays, []);
 });
