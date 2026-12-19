@@ -45,4 +45,5 @@ test("with versions: renders selected version in MockFrame, picker, undo, pin, r
 test("busy disables send/pin; error shown", () => {
   const h = render({ versions: [{ version: 1, html: "<p>x</p>" }], selectedVersion: 1, busy: true, error: "boom" });
   assert.match(h, /data-testid="mock-pin"[^>]*disabled/); assert.match(h, /boom/);
+  assert.match(render({ versions: [{ version: 1, html: "<p>x</p>" }], selectedVersion: 1, busy: true }), /data-testid="mock-riff-send"[^>]*disabled/);
 });

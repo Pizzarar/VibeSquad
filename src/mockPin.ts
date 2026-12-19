@@ -15,7 +15,7 @@ export function pinMockAsSpec(a: PinnableArtifact): WireframeSpec {
   const ref = `mock:${a.artifactId}${a.version ? `/v${a.version}` : ""}`;
   return {
     version: 1,
-    screen: slugifyScreenId(a.title),
+    screen: slugifyScreenId(title),
     sourceFiles: [ref],
     root: { id: "root", kind: "column", text: title, notes: `Pinned from ${ref}. Fill in blocks from the mock.`, children: [] },
   };

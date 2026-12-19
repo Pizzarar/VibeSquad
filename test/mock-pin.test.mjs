@@ -22,3 +22,8 @@ test("version helpers", () => {
   assert.equal(previousVersion(vs, 3), 2); assert.equal(previousVersion(vs, null), 2); assert.equal(previousVersion(vs, 1), null);
   assert.equal(resolveSelected(vs, 2).version, 2); assert.equal(resolveSelected(vs, 99).version, 3); assert.equal(resolveSelected([], 1), null);
 });
+test("untitled pin: slug derives from the same fallback title as root.text", () => {
+  const s = pinMockAsSpec({ artifactId: "mock_abc123_aabbcc", title: " " });
+  assert.equal(s.screen, slugifyScreenId(s.root.text));
+  assert.notEqual(s.screen, "mock");
+});
