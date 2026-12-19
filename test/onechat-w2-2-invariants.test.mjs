@@ -13,6 +13,7 @@
 //   VS_TEST_INV_ONLY=I1,I3      run only these invariants;  VS_TEST_INV_SKIP=I5  skip these
 //   VS_TEST_INV_ALL=1           print the first line of every violation (triage)
 //   VS_TEST_INV_FORCE=1         run the block-gated invariants against code that lacks the block (diagnostics; they will fail)
+//   VS_TEST_INV_ALLOW_VACUOUS=1 let a property pass with zero non-vacuous cases (tiny debug runs only; default: FAIL)
 // Gated invariants (I4, I6, I9a) auto-enable when server/registry-resolve.mjs / projectPause exist. Until then they are
 // reported as `SKIPPED-UNTIL-BLOCK <block>` (a visible TAP skip with the reason), never a silent pass.
 import "./setup/hermetic.mjs";
@@ -26,6 +27,7 @@ import { pathToFileURL } from "node:url";
 import * as scheduler from "../server/studio-scheduler.mjs";
 import * as allocator from "../server/studio-allocator.mjs";
 import * as teamsFile from "../server/teams-file.mjs";
+import { createRestartRequest, createRestartRequestLoop } from "../server/restart-request.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const SEED = Number(process.env.VS_TEST_INV_SEED ?? 0x5eed1218) >>> 0;
@@ -33,6 +35,7 @@ const ONE = process.env.VS_TEST_INV_CASE != null ? Number(process.env.VS_TEST_IN
 const CASES = Number(process.env.VS_TEST_INV_CASES ?? 500); // default 500 per property invariant (spec: >= 500)
 const FORCE = process.env.VS_TEST_INV_FORCE === "1";
 const ALL = process.env.VS_TEST_INV_ALL === "1"; // print the first line of every violation (triage)
+const ALLOW_VACUOUS = process.env.VS_TEST_INV_ALLOW_VACUOUS === "1";
 const ids = v => new Set(String(v ?? "").split(",").map(s => s.trim().toUpperCase()).filter(Boolean));
 const ONLY = ids(process.env.VS_TEST_INV_ONLY);
 const SKIP = ids(process.env.VS_TEST_INV_SKIP);
@@ -100,7 +103,11 @@ function collide(id) {
 }
 const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 
-/** Run `cases` seeded cases; collect every violation (first few printed) and fail once with the seed + repro line. */
+/**
+ * Run `cases` seeded cases; collect every violation (first few printed) and fail once with the seed + repro line.
+ * A body returns "vacuous" when its case proved nothing; a property with ZERO non-vacuous cases fails (review L1): a
+ * harness that never exercised the invariant is not a pass. VS_TEST_INV_ALLOW_VACUOUS=1 bypasses that for tiny runs.
+ */
 async function property(id, salt, body, cases = CASES) {
   const range = ONE != null ? [ONE] : Array.from({ length: cases }, (_, i) => i);
   const violations = [];
@@ -115,12 +122,16 @@ async function property(id, salt, body, cases = CASES) {
       violations.push({ i, message: String(e?.stack ?? e).split("\n").slice(0, 6).join("\n") });
     }
   }
-  console.log(`# ${id}: seed=${SEED} cases=${range.length} checked=${ran} violations=${violations.length}`);
+  console.log(`# ${id}: seed=${SEED} cases=${range.length} checked=${ran} vacuous=${range.length - ran} violations=${violations.length}`);
   if (ALL) for (const v of violations) console.log(`# ${id} case ${v.i}: ${v.message.split("\n")[0].slice(0, 400)}`);
   if (violations.length) {
     const first = violations.slice(0, 3).map(v =>
       `  case ${v.i}: VS_TEST_INV_SEED=${SEED} VS_TEST_INV_CASE=${v.i} node --test --test-name-pattern="^${id} " ${FILE}\n    ${v.message.replace(/\n/g, "\n    ")}`);
     assert.fail(`${id} violated in ${violations.length}/${range.length} cases (seed=${SEED})\n${first.join("\n")}`);
+  }
+  if (ran === 0 && !ALLOW_VACUOUS) {
+    assert.fail(`${id}: all ${range.length} cases were vacuous (seed=${SEED}); the invariant was never exercised. ` +
+      "Fix the generator, or set VS_TEST_INV_ALLOW_VACUOUS=1 for a tiny debug run.");
   }
 }
 
@@ -379,10 +390,42 @@ async function invoke(op, world) {
   }
 }
 
+/**
+ * I3 forced share (review L1): give the world an active work item of an unpaused Squad with a live worker labelled for
+ * it, and lead the op sequence with a healthy-runner hold of that Squad, so the release path really cancels a worker.
+ */
+function forceCancellable(g, world, ops) {
+  const { state, reg } = world;
+  const team = g.pick(reg.teams);
+  const key = team.id.toLowerCase();
+  // An unpaused Squad: the hold op is what releases its work (a paused Squad's hold may be a no-op).
+  delete team.direction;
+  delete team.posture;
+  delete team.folder;
+  realWrite(world.teamsPath, formatRegistry(g, reg).text);
+  const lane = team.lanes?.length ? team.lanes[0].id : "art";
+  const kind = "explore"; // no per-project cap: one more slot keeps the slot set valid
+  const workId = `wrk_force_${g.int(0x100000, 0xffffff).toString(16)}`;
+  state.work[workId] = {
+    ...structuredClone(Object.values(state.work)[0]), workId, project: team.id, lane, kind, state: "active",
+    promiseRef: null, authRevision: null, dependencies: [], checkpoints: [], writerProvenance: [], heldAt: null,
+    displacedBy: null, displacedAt: null, createdAt: ISO(T0 - 30000), updatedAt: ISO(T0 - 1000),
+  };
+  state.config.exploreSlots = Object.values(state.work).filter(w => w.state === "active" && w.kind === "explore").length;
+  if (state.slots) state.slots.push(workId);
+  state.projects[key] = { project: team.id, held: false, parkedAt: null, resumedAt: null, heldAt: null, posture: "maintain" };
+  delete state.pending[key];
+  realWrite(world.statePath, JSON.stringify(state) + "\n");
+  world.forced = { workId, agentId: `ag_force_${workId}` };
+  world.agents.push({ id: world.forced.agentId, status: "running", labels: { role: "worker", team: g.variant(team.id), lane: g.variant(lane), "vs.work-id": workId } });
+  ops.unshift({ kind: "hold", key: `force_${g.int(0, 1e6)}`, project: g.variant(team.id), failRate: 0 });
+}
+
 /** Run one random world + op sequence; return the per-op trace (bytes before/after, writes, outcome, cancels). */
-async function simulate(g, { fault = false } = {}) {
+async function simulate(g, { fault = false, forceCancel = false } = {}) {
   const world = makeWorld(g, { fault });
   const ops = genOps(g, world);
+  if (forceCancel) forceCancellable(g, world, ops);
   const trace = [];
   for (const [index, op] of ops.entries()) {
     world.backend.failRate = op.failRate;
@@ -396,13 +439,18 @@ async function simulate(g, { fault = false } = {}) {
   return { world, ops, trace };
 }
 
-// Shared across I1/I2/I3/I8: one simulation per case, computed lazily by whichever of them runs first.
+// Shared across I1/I2/I3/I8: one simulation per case, computed lazily by whichever of them runs first. A forced
+// (cancellable-worker) simulation is its own seed stream, so the unforced cases stay as they were.
 const simCache = new Map();
-function sim(i, fault = false) {
-  const k = `${i}:${fault}`;
-  if (!simCache.has(k)) simCache.set(k, simulate(gen(fault ? "sim-fault" : "sim", i), { fault }));
+function sim(i, fault = false, forceCancel = false) {
+  const k = `${i}:${fault}:${forceCancel}`;
+  if (!simCache.has(k)) {
+    simCache.set(k, simulate(gen(`${fault ? "sim-fault" : "sim"}${forceCancel ? "-force" : ""}`, i), { fault, forceCancel }));
+  }
   return simCache.get(k);
 }
+// I3: every FORCE_SHARE-th case is a forced cancellable-worker world (>= 1 forced case in any run of >= 1 case).
+const FORCE_SHARE = 3;
 const opProject = (t, before) => {
   if (t.op.project) return t.op.project;
   const s = before && JSON.parse(before);
@@ -410,6 +458,35 @@ const opProject = (t, before) => {
 };
 const isLifecycle = t => LIFECYCLE.includes(t.op.kind);
 const where = t => `op#${t.index} ${JSON.stringify(t.op)} -> ${t.error ? `threw ${t.error.status ?? ""} ${t.error.message}` : "ok"}`;
+
+/**
+ * I7 forced share (review L1): real slot pressure. A clean Squad (no direction, not asleep, unheld, no pending job) gets
+ * an active Explore item if the pool has none, the Explore pool is made exactly full, and a queued Explore item of that
+ * Squad waits. Explore has no per-project cap, so the queued item fits the pool once any incumbent yields.
+ */
+function forcePressure(g, reg, state) {
+  const id = `free${g.int(0, 99)}`;
+  reg.teams.push({ id, lanes: [{ id: "art" }] });
+  const key = id.toLowerCase();
+  state.projects[key] = { project: id, held: false, parkedAt: null, resumedAt: null, heldAt: null, posture: "maintain" };
+  delete state.pending[key];
+  const make = (suffix, st) => {
+    const workId = `wrk_press_${suffix}_${g.int(0x100000, 0xffffff).toString(16)}`;
+    state.work[workId] = {
+      ...structuredClone(Object.values(state.work)[0]), workId, project: id, lane: "art", kind: "explore", state: st,
+      promiseRef: null, authRevision: null, dependencies: [], checkpoints: [], writerProvenance: [], heldAt: null,
+      displacedBy: null, displacedAt: null, createdAt: ISO(T0 - 20000), updatedAt: ISO(T0 - 1000),
+    };
+    return workId;
+  };
+  const active = () => Object.values(state.work).filter(w => w.state === "active" && w.kind === "explore");
+  if (!active().length) {
+    const w = make("a", "active");
+    if (state.slots) state.slots.push(w);
+  }
+  state.config.exploreSlots = active().length;
+  make("q", "queued");
+}
 
 // ---- I3 oracle: the frozen release scope of every committed op (and of the generated pending jobs) ----
 /** Work records an accepted op released at its commit: checkpointed by the scheduler, or moved out of `active`. */
@@ -499,7 +576,7 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
 
   it("I3 release scope frozen: cancels ⊆ committed {workIds, lanes}; never another Squad, a done record or a non-worker", opt("I3"), async () => {
     await property("I3", "I3", async (_g, i) => {
-      const { world, trace } = await sim(i);
+      const { world, trace } = await sim(i, false, i % FORCE_SHARE === 0);
       // Generated pending jobs: frozen scope = their workIds x lanes; legacy (scope-less) jobs cancel nothing.
       const initial = world.state.work;
       const allowed = new Set();
@@ -521,6 +598,11 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
           assert.ok(allowed.has(w.workId), `${where(t)}: cancelled ${c.id} (work ${w.workId}) outside every committed release scope`);
           assert.ok(same(a.labels.lane, w.lane), `${where(t)}: cancelled ${c.id} in lane ${a.labels.lane}, work ${w.workId} is in ${w.lane}`);
         }
+      }
+      // A forced case must really exercise the release: the leading healthy hold cancels the forced worker.
+      if (world.forced) {
+        assert.ok(trace[0].cancels.some(c => c.id === world.forced.agentId),
+          `forced case: ${where(trace[0])} did not cancel its live worker ${world.forced.agentId} (work ${world.forced.workId})`);
       }
       // checked = cases where some worker was actually cancelled (a case with no cancel proves nothing here).
       return trace.some(t => t.cancels.length) ? undefined : "vacuous";
@@ -630,10 +712,11 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
       assert.deepEqual(hits, [], "the pause rule is re-derived outside projectPause");
     });
 
-    it("I6 agree: eligible, spawn gate, isWorkWakeBlocked and return-digest agree with projectPause", opt("I6"), async t => {
+    it("I6 agree: eligible, spawn gate, isWorkWakeBlocked, restart-request and return-digest agree with projectPause", opt("I6"), async t => {
       if (gated(t, "I6 agree", !!projectPause, "R5 projectPause()")) return;
       // VS_TEST_INV_FORCE on code without projectPause judges the readers against the §2 model (diagnostics).
       const pause = projectPause ?? modelProjectPause;
+      const rr = { skipped: 0, asked: 0 };
       await property("I6", "I6", async (g, i) => {
         const world = makeWorld(g);
         const state = JSON.parse(readText(world.statePath));
@@ -642,6 +725,29 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
         const cfg = { teams: world.reg.teams, folders: world.reg.folders ?? teamsFile.foldersOf({}) };
         const reg = resolver?.loadRegistry ? resolver.loadRegistry(cfg) : cfg;
         const projects = [...new Set([...world.reg.teams.map(x => g.variant(x.id)), ...Object.keys(state.projects)])];
+        // restart-request (review L1): the real loop path (createRestartRequestLoop tick -> projectPause at
+        // server/restart-request.mjs run()) must skip exactly the paused Squads' idle leads, and ask every other one.
+        // Its own asleep-folder read is stubbed empty so only its projectPause call can skip a lead.
+        const leadRows = world.reg.teams.filter(x => x.lanes?.length);
+        if (leadRows.length) {
+          const leads = leadRows.map((x, k) => ({ id: `rn-inv-lead${k}`, title: `rn-inv-lead${k} · t`, status: "idle", cwd: "",
+            labels: { team: x.id, lane: x.lanes[0].id, role: "lead" }, createdAt: "2026-12-18T00:00:00Z" }));
+          const sends = [];
+          createRestartRequest(world.home, { tip: "abc1234def", requestedBy: "rn-inv-requester", needs: "server-restart", now: T0 });
+          const loop = createRestartRequestLoop({
+            home: world.home, rootDir: world.home, teams: () => world.reg.teams, now: () => T0,
+            listAgents: async () => leads, heldList: async () => null, asleepTeams: () => [], pauseRegistry: () => reg,
+            runVs: async args => { if (args[0] === "send") sends.push(args[1]); return { ok: true }; },
+            sync: async req => ({ ok: true, commit: req?.tip ?? null, built: true }), fire: async () => ({ ok: true }),
+          });
+          await loop.tick();
+          for (const [k, x] of leadRows.entries()) {
+            const { paused, reasons } = pause(state, reg, x.id);
+            rr[paused ? "skipped" : "asked"]++;
+            assert.equal(!sends.includes(`rn-inv-lead${k}`), paused,
+              `restart-request disagrees for ${x.id} (projectPause ${paused}${reasons?.length ? ` ${reasons.join("+")}` : ""}): lead ${sends.includes(`rn-inv-lead${k}`) ? "asked" : "skipped"}`);
+          }
+        }
         for (const project of projects) {
           const { paused: want, reasons } = pause(state, reg, project);
           const row = world.reg.teams.find(x => same(x.id, project));
@@ -680,14 +786,18 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
           }
         }
       });
+      console.log(`# I6 restart-request leg: seed=${SEED} leads skipped(paused)=${rr.skipped} asked(unpaused)=${rr.asked}`);
+      if (ONE == null && !ALLOW_VACUOUS) assert.ok(rr.skipped > 0 && rr.asked > 0, `I6 restart-request leg saw no ${rr.skipped ? "unpaused" : "paused"} Squad lead`);
     });
   });
 
   it("I7 pressure => allocation: hasStudioSlotPressure(w) implies an unscoped reconcile grants a queued item in w's pool once w yields", opt("I7"), async () => {
-    await property("I7", "I7", async g => {
-      const reg = genRegistry(g, { fault: g.chance(0.1) });
+    await property("I7", "I7", async (g, i) => {
+      const forced = i % FORCE_SHARE === 0;
+      const reg = genRegistry(g, { fault: !forced && g.chance(0.1) });
       const { state } = genState(g, reg);
       for (const job of Object.values(state.pending)) delete job.fresh;
+      if (forced) forcePressure(g, reg, state);
       const cfg = { teams: reg.teams, folders: reg.folders ?? teamsFile.foldersOf({}) };
       const opts = { teamsConfig: cfg, homeDir: tmpdir() };
       let checked = 0;
@@ -703,6 +813,7 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
         assert.ok(!error && granted.length > 0,
           `pressure on ${w.workId} (${w.kind} ${w.project}) but allocation granted nothing in its pool${error ? `: ${error.message}` : ""}`);
       }
+      if (forced) assert.ok(checked > 0, "forced case: a full Explore pool with an eligible queued item showed no pressure");
       return checked ? undefined : "vacuous";
     });
   });
