@@ -1154,15 +1154,16 @@ test("idea-2834/2817: Tier A verdict finds writers from the reviewed unit in any
 
       // Same verdict from the writer worktree, the lead's merge worktree, and the primary checkout of the shared repo.
       for (const cwd of [writerWt, mergeWt]) await verifyReview(cwd, tip, reviewer, async () => agents);
-      // The caller's own worktree name no longer stands in for the unit (the pre-fix lookup refused here).
-      await assert.rejects(promiseWriters(mergeWt, reviewer.labels, review, agents), /no writer history at all/);
+      // idea-2840: the writer is found by its worktree's git branch (unit-r2), not by the caller's worktree name, so a
+      // lookup from the merge worktree finds it too (before idea-2840 it refused: the worktree name is not the branch).
+      assert.deepEqual(await promiseWriters(mergeWt, reviewer.labels, review, agents), ["claude"]);
 
-      // Fail closed: the caller cannot steer the lookup, and missing / unexplained history still refuses everywhere.
+      // Fail closed: missing / unexplained history still refuses everywhere.
       const elsewhere = { ...reviewer, cwd: mergeWt };
       const noCwd = { ...reviewer, cwd: undefined };
       const tooEarly = [{ ...writer, updatedAt: new Date(T0 + 5 * MIN + 30_000).toISOString() }];
       for (const cwd of [writerWt, mergeWt]) {
-        await assert.rejects(verifyReview(cwd, tip, elsewhere, async () => agents), /no writer history at all/);
+        await verifyReview(cwd, tip, elsewhere, async () => agents); // idea-2840: found by git branch
         await assert.rejects(verifyReview(cwd, tip, noCwd, async () => agents), /no writer history at all/);
         await assert.rejects(verifyReview(cwd, tip, reviewer, async () => []), /no writer history at all/);
         await assert.rejects(verifyReview(cwd, tip, reviewer, async () => tooEarly), error =>
