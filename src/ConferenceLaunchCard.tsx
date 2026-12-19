@@ -1,18 +1,17 @@
 import { createContext, useEffect, useState, useSyncExternalStore } from "react";
 import { resolveConferenceSeats, type ConferenceLaunchSpec } from "./conferenceLaunch";
 import { conference, conferenceLaunchRooms, setPendingConferencePitch, type TraySeat } from "./conferenceRoomClient";
-import { watchSeats } from "./seatWatch";
+import { sharedSeatLoader, watchSeats } from "./seatWatch";
 
 export const ConferenceLaunchContext = createContext<{
   squad: string;
   openConference: (roomId: string, squad: string) => void;
 } | null>(null);
 
-// Share the in-flight GET across cards and StrictMode mounts. A later visit refreshes availability.
-let seatRequest: ReturnType<typeof conference.seats> | undefined;
-function liveSeats() {
-  return seatRequest ??= conference.seats().finally(() => { seatRequest = undefined; });
-}
+// Share the in-flight GET across cards and StrictMode mounts. A later visit refreshes availability. idea-2923 round 5 M2:
+// each card's watcher gives its GET a deadline; once every card has dropped a hung GET it is aborted, so Retry seats or a
+// remount starts a fresh one.
+const liveSeats = sharedSeatLoader(signal => conference.seats(signal));
 
 // Multiple panes can show the same message. Lock synchronously, before awaiting the POST.
 const creating = new Set<string>();
@@ -45,7 +44,7 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
     setGaveUp(false);
     // idea-2923 round 4 M1: re-fetch while a requested seat's availability check is pending, so a cold probe never
     // leaves a requested seat out of the room.
-    return watchSeats(() => liveSeats(), {
+    return watchSeats(signal => liveSeats(signal), {
       onReply: reply => setSeats(reply.seats),
       onError: error => setLoadError(errorText(error)),
       onGiveUp: () => setGaveUp(true),

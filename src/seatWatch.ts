@@ -11,27 +11,89 @@ export const SEAT_POLL_MAX = 30;
 
 export const anySeatPending = (seats: readonly MaybePendingSeat[] | undefined) => !!seats?.some(s => s.pending === true);
 
+/** How long one seat-list GET may take before the watcher gives up on it (the server itself waits at most ~1.5s). */
+export const SEAT_FETCH_TIMEOUT_MS = 8000;
+export const SEAT_FETCH_TIMEOUT_TEXT = "Seat check timed out";
+
 /**
  * Load the seat list now and re-load it while any seat is pending. Calls onReply for every list, onError when a load fails
- * (polling stops), and onGiveUp when SEAT_POLL_MAX re-fetches still left a seat pending. Returns a cancel function.
+ * or passes `timeoutMs` (polling stops; the caller offers a retry), and onGiveUp when SEAT_POLL_MAX re-fetches still left a
+ * seat pending. Every load gets its own signal, aborted at its deadline or on cancel. Returns a cancel function.
  */
 export function watchSeats<R extends { seats: readonly MaybePendingSeat[] }>(
   load: (signal: AbortSignal) => Promise<R>,
   handlers: { onReply: (reply: R) => void; onError: (error: unknown) => void; onGiveUp?: () => void },
-  { delays = SEAT_POLL_DELAYS_MS as readonly number[], max = SEAT_POLL_MAX } = {},
+  { delays = SEAT_POLL_DELAYS_MS as readonly number[], max = SEAT_POLL_MAX, timeoutMs = SEAT_FETCH_TIMEOUT_MS } = {},
 ): () => void {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let polls = 0;
   const run = () => {
-    load(abort.signal).then(reply => {
+    const attempt = new AbortController();
+    const onCancel = () => attempt.abort(abort.signal.reason);
+    abort.signal.addEventListener("abort", onCancel, { once: true });
+    let timedOut = false;
+    const deadline = setTimeout(() => { timedOut = true; attempt.abort(new Error(SEAT_FETCH_TIMEOUT_TEXT)); }, timeoutMs);
+    // idea-2923 round 5 M2: settle at the deadline even if the load ignores its signal.
+    const aborted = new Promise<never>((_, reject) => {
+      attempt.signal.addEventListener("abort", () => reject(attempt.signal.reason), { once: true });
+    });
+    let loading: Promise<R>;
+    try { loading = load(attempt.signal); } catch (error) { loading = Promise.reject(error); }
+    Promise.race([loading, aborted]).finally(() => {
+      clearTimeout(deadline);
+      abort.signal.removeEventListener("abort", onCancel);
+    }).then(reply => {
       if (abort.signal.aborted) return;
       handlers.onReply(reply);
       if (!anySeatPending(reply.seats)) return;
       if (polls >= max) return handlers.onGiveUp?.();
       timer = setTimeout(run, delays[Math.min(polls++, delays.length - 1)]);
-    }, error => { if (!abort.signal.aborted) handlers.onError(error); });
+    }, error => {
+      if (abort.signal.aborted) return;
+      handlers.onError(timedOut ? new Error(SEAT_FETCH_TIMEOUT_TEXT) : error);
+    });
   };
   run();
   return () => { abort.abort(); clearTimeout(timer); };
+}
+
+/**
+ * Share one in-flight seat-list request across callers (cards, StrictMode mounts). Each caller passes its own signal;
+ * when every caller of the in-flight request has aborted (deadline or unmount) the request itself is aborted and dropped,
+ * so the next caller (a retry or a remount) issues a fresh one instead of joining a hung request.
+ */
+export function sharedSeatLoader<R>(fetchSeats: (signal: AbortSignal) => Promise<R>): (signal?: AbortSignal) => Promise<R> {
+  let shared: { promise: Promise<R>; abort: AbortController; waiters: number } | undefined;
+  return signal => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (!shared) {
+      const abort = new AbortController();
+      const entry = { abort, waiters: 0, promise: Promise.resolve().then(() => fetchSeats(abort.signal)) };
+      shared = entry;
+      const drop = () => { if (shared === entry) shared = undefined; };
+      entry.promise.then(drop, drop);
+    }
+    const entry = shared;
+    entry.waiters++;
+    return new Promise<R>((resolve, reject) => {
+      let left = false;
+      const leave = () => {
+        if (left) return;
+        left = true;
+        signal?.removeEventListener("abort", onAbort);
+        entry.waiters--;
+      };
+      const onAbort = () => {
+        leave();
+        reject(signal!.reason);
+        if (entry.waiters === 0) {
+          if (shared === entry) shared = undefined;
+          entry.abort.abort(signal!.reason);
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      entry.promise.then(reply => { leave(); resolve(reply); }, error => { leave(); reject(error); });
+    });
+  };
 }

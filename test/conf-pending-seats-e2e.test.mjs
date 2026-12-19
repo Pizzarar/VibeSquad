@@ -44,50 +44,57 @@ async function newPage(phone) {
   return { context, page, errors };
 }
 
+const RIFF = {
+  id: "rn-riff", title: "Buddy", status: "idle", cwd: "/workspace/project", provider: "codex",
+  labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" },
+};
+const launchEntries = () => toTimeline([
+  { type: "input", owner: true, text: "Plan a room", seq: 1, ts: 1700000000000 },
+  { type: "output", text: ["Ready.", "```vs:conference", "title: Pending sync", `seats: ${CLAUDE.label} -> ${SOL.label}`, "```"].join("\n"), seq: 2, ts: 1700000000001 },
+  { type: "turn_done", seq: 3, ts: 1700000000002 },
+]);
+/** Serve the Buddy chat with a vs:conference card. seats(route) answers GET /council/seats; creates collects POSTs. */
+async function routeLaunchCard(context, page, phone, seats, creates) {
+  const agent = RIFF;
+  const entries = launchEntries();
+  await context.addInitScript(({ agent, phone }) => {
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.firstRunDone", "1");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
+    window.EventSource = class {
+      constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [agent] }) }); }, 0); }
+      close() {}
+    };
+  }, { agent, phone });
+  await page.route("**/__vibesquad/**", async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path.endsWith("/council/seats")) return seats(route);
+    if (req.method() === "POST" && path.endsWith("/conference/rooms")) {
+      creates.push(req.postDataJSON());
+      return route.fulfill({ status: 409, json: { ok: false, error: "stop here (test)" } });
+    }
+    const json = path.endsWith("/timeline") ? { entries, hasOlder: false }
+      : path.endsWith("/runner/status") ? { enabled: true }
+      : path.endsWith("/first-run/status") ? { ready: true, providers: [], git: { installed: true } }
+      : path.endsWith("/log") ? [] : { ok: true };
+    return route.fulfill({ json });
+  });
+}
+
 for (const phone of [false, true]) {
   test(`launch card holds a pending seat, then launches with it (${phone ? "phone" : "desktop"})`, { timeout: 45_000 }, async () => {
     const { context, page, errors } = await newPage(phone);
-    const agent = {
-      id: "rn-riff", title: "Buddy", status: "idle", cwd: "/workspace/project", provider: "codex",
-      labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" },
-    };
-    const text = ["Ready.", "```vs:conference", "title: Pending sync", `seats: ${CLAUDE.label} -> ${SOL.label}`, "```"].join("\n");
-    const entries = toTimeline([
-      { type: "input", owner: true, text: "Plan a room", seq: 1, ts: 1700000000000 },
-      { type: "output", text, seq: 2, ts: 1700000000001 },
-      { type: "turn_done", seq: 3, ts: 1700000000002 },
-    ]);
+    const agent = RIFF;
     try {
-      await context.addInitScript(({ agent, phone }) => {
-        localStorage.setItem("vs.vibePicked", "1");
-        localStorage.setItem("vs.firstRunDone", "1");
-        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
-        window.EventSource = class {
-          constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [agent] }) }); }, 0); }
-          close() {}
-        };
-      }, { agent, phone });
       let seatCalls = 0;
       const gate = Promise.withResolvers(); // the verdict is served only after the held state was checked
       const creates = [];
-      await page.route("**/__vibesquad/**", async route => {
-        const req = route.request();
-        const path = new URL(req.url()).pathname;
-        if (path.endsWith("/council/seats")) {
-          const n = ++seatCalls;
-          if (n > 2) await gate.promise;
-          return route.fulfill({ json: { ok: true, seats: seatsFor(n, 2) } });
-        }
-        if (req.method() === "POST" && path.endsWith("/conference/rooms")) {
-          creates.push(req.postDataJSON());
-          return route.fulfill({ status: 409, json: { ok: false, error: "stop here (test)" } });
-        }
-        const json = path.endsWith("/timeline") ? { entries, hasOlder: false }
-          : path.endsWith("/runner/status") ? { enabled: true }
-          : path.endsWith("/first-run/status") ? { ready: true, providers: [], git: { installed: true } }
-          : path.endsWith("/log") ? [] : { ok: true };
-        return route.fulfill({ json });
-      });
+      await routeLaunchCard(context, page, phone, async route => {
+        const n = ++seatCalls;
+        if (n > 2) await gate.promise;
+        return route.fulfill({ json: { ok: true, seats: seatsFor(n, 2) } });
+      }, creates);
       await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${agent.id}`, { waitUntil: "domcontentloaded" });
       if (phone) await page.getByTestId("phone-tab-riffbot").click();
       const card = page.getByTestId("conference-launch");
@@ -123,6 +130,42 @@ for (const phone of [false, true]) {
     }
   });
 }
+
+// idea-2923 round 5 M2: a seat GET that never answers ends in a timeout with Retry seats, and Retry issues a fresh GET
+// (the hung one is not joined again).
+test("launch card: a hung seat check times out with Retry seats; Retry fetches fresh and launches", { timeout: 45_000 }, async () => {
+  const { context, page, errors } = await newPage(false);
+  try {
+    let seatCalls = 0;
+    const hung = [];
+    const creates = [];
+    await routeLaunchCard(context, page, false, async route => {
+      const n = ++seatCalls;
+      if (n === 1) { hung.push(route); return; } // never answered
+      return route.fulfill({ json: { ok: true, seats: seatsFor(n, 0) } });
+    }, creates);
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const card = page.getByTestId("conference-launch");
+    await card.getByText("Checking seats…").first().waitFor();
+    const retry = card.getByRole("button", { name: "Retry seats" });
+    await retry.waitFor({ timeout: 15_000 }); // the GET deadline (SEAT_FETCH_TIMEOUT_MS, 8s)
+    assert.match(await card.getByRole("alert").innerText(), /Seat check timed out/);
+    assert.equal(seatCalls, 1);
+    assert.equal(await card.getByRole("button", { name: "Launch Conference ↗" }).isDisabled(), true);
+    await retry.click();
+    const launch = card.getByRole("button", { name: "Launch Conference ↗" });
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-testid="conference-launch"] button')]
+      .some(b => b.textContent.includes("Launch Conference") && !b.disabled));
+    assert.equal(seatCalls, 2, "Retry issued a fresh GET");
+    await card.getByText(`${CLAUDE.label} → ${SOL.label}`, { exact: true }).waitFor();
+    await launch.click();
+    await card.getByRole("alert").waitFor();
+    assert.deepEqual(creates[0]?.lineup.map(s => s.model), [CLAUDE.model, SOL.model]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
 
 test("room Seat Tray shows a pending seat as checking, then enables it", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await newPage(false);

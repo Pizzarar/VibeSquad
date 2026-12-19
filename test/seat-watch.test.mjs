@@ -1,7 +1,7 @@
 // idea-2923 round 4 M1: the clients re-fetch the seat list while any seat is pending and stop once none is.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { anySeatPending, watchSeats } from "../src/seatWatch.ts";
+import { SEAT_FETCH_TIMEOUT_TEXT, anySeatPending, sharedSeatLoader, watchSeats } from "../src/seatWatch.ts";
 
 const settle = () => new Promise(r => setTimeout(r, 30));
 const lists = (...states) => {
@@ -65,4 +65,85 @@ test("gives up after max re-fetches with a seat still pending; an error stops po
   await settle(); await settle();
   assert.deepEqual(errors, ["offline"]);
   assert.equal(n, 2);
+});
+
+// idea-2923 round 5 M2: a stalled seat refresh must not leave the launch card checking forever, and a shared GET that hung
+// must not be joined again by a retry or a remount.
+const hungFetch = () => {
+  const calls = [];
+  const fetchSeats = signal => { calls.push(signal); return new Promise(() => {}); }; // never settles, ignores its signal
+  return { calls, fetchSeats };
+};
+
+test("round 5 M2: a hung load times out with onError (the retry trigger), and its signal is aborted", async () => {
+  const { calls, fetchSeats } = hungFetch();
+  const errors = [];
+  watchSeats(fetchSeats, { onReply: () => assert.fail("no reply"), onError: e => errors.push(e.message) }, { timeoutMs: 20 });
+  await settle();
+  assert.deepEqual(errors, [SEAT_FETCH_TIMEOUT_TEXT]);
+  assert.equal(calls[0].aborted, true);
+  // A timeout stops polling: no further load until the caller retries.
+  await settle();
+  assert.equal(calls.length, 1);
+});
+
+test("round 5 M2: shared GET: hung => timeout => retry (and remount) issue a fresh request, not the hung one", async () => {
+  const calls = [];
+  let answer;
+  const fetchSeats = signal => {
+    calls.push(signal);
+    // The first GET hangs; later ones answer.
+    return calls.length === 1 ? new Promise(() => {}) : Promise.resolve(answer);
+  };
+  const live = sharedSeatLoader(fetchSeats);
+  // Two cards share the first (hung) GET.
+  const errors = [];
+  const cancelA = watchSeats(s => live(s), { onReply: () => assert.fail("no reply"), onError: e => errors.push(e.message) }, { timeoutMs: 20 });
+  const cancelB = watchSeats(s => live(s), { onReply: () => assert.fail("no reply"), onError: e => errors.push(e.message) }, { timeoutMs: 20 });
+  await settle();
+  assert.equal(calls.length, 1, "the cards shared one GET");
+  assert.deepEqual(errors, [SEAT_FETCH_TIMEOUT_TEXT, SEAT_FETCH_TIMEOUT_TEXT], "both cards left checking (Retry seats shows)");
+  assert.equal(calls[0].aborted, true, "the hung GET was aborted once no card waited on it");
+  cancelA(); cancelB();
+  // Retry seats: a fresh GET that answers.
+  answer = { seats: [{ available: true }] };
+  const replies = [];
+  watchSeats(s => live(s), { onReply: r => replies.push(r.seats), onError: e => assert.fail(String(e)) }, { timeoutMs: 1000 });
+  await settle();
+  assert.equal(calls.length, 2, "retry issued a fresh request");
+  assert.deepEqual(replies, [[{ available: true }]]);
+});
+
+test("round 5 M2: shared GET: unmount before the deadline drops it, so a remount does not reuse it", async () => {
+  const { calls, fetchSeats } = hungFetch();
+  const live = sharedSeatLoader(fetchSeats);
+  const unmount = watchSeats(s => live(s), { onReply() {}, onError: () => assert.fail("no error after cancel") }, { timeoutMs: 1000 });
+  await settle();
+  unmount();
+  assert.equal(calls[0].aborted, true, "the last waiter leaving aborts the shared GET");
+  const remount = watchSeats(s => live(s), { onReply() {}, onError() {} }, { timeoutMs: 1000 });
+  await settle();
+  assert.equal(calls.length, 2, "the remount issued a fresh request");
+  assert.equal(calls[1].aborted, false);
+  remount();
+});
+
+test("round 5 M2: shared GET: one card leaving keeps it for the other; a rejection is not retried by sharing", async () => {
+  let release;
+  const calls = [];
+  const live = sharedSeatLoader(signal => { calls.push(signal); return new Promise(r => { release = r; }); });
+  const a = new AbortController();
+  const first = live(a.signal);
+  const second = live();
+  a.abort(new Error("left"));
+  await assert.rejects(first, /left/);
+  assert.equal(calls[0].aborted, false, "another caller still waits");
+  release({ seats: [] });
+  assert.deepEqual(await second, { seats: [] });
+  // Settled: the next call is a new request. A failing request rejects every waiter, then is dropped.
+  const failing = sharedSeatLoader(() => Promise.reject(new Error("offline")));
+  await assert.rejects(failing(), /offline/);
+  const pre = new AbortController(); pre.abort(new Error("already"));
+  await assert.rejects(live(pre.signal), /already/);
+  assert.equal(calls.length, 1, "an already-aborted caller never starts a request");
 });
