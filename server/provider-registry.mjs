@@ -1166,9 +1166,20 @@ export function isRegionGated(rowOrModelId) {
 // `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
 // (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
 // otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
+// medium-all H1: a routed effort also picks the dash variant ("gemini-4-neon" + high -> "gemini-4-neon-high"), and an
+// effort-bound registry id (agy-claude "claude-opus-5-5-high", whose row id carries the suffix) swaps to its advertised
+// sibling for that effort, so the routed effort, the model id and the launched variant agree.
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
 export function resolveModelRequest(want, available = [], effort = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
+  const bound = effort && rowsById.get(String(want ?? '').toLowerCase());
+  const suffix = bound && bound.id === want && !bound.routeId && want.match(EFFORT_SUFFIX);
+  if (suffix && suffix[1] !== effort) {
+    const sibling = `${want.slice(0, -suffix[0].length)}-${effort}`;
+    if (ids.includes(sibling)) return sibling;
+  }
   if (ids.includes(want)) return want;
+  if (effort && ids.includes(`${want}-${effort}`)) return `${want}-${effort}`;
   const row = rowsById.get(want);
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;

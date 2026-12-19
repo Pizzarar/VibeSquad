@@ -81,12 +81,17 @@ export const A2_REROUTED_NAMES = Object.freeze(["Work Order - DSP", "Mechanical 
 // R10 (PLAN_PER_ROLES_LADDER_1125): the Implement role walks agy-claude (Claude on the antigravity-cli runner, its own
 // quota family) just before direct claude on the top rung.
 export const AGY = "agy-claude";
+// medium-all (owner 12-19): a tierA writer keeps the top model at medium effort. The agy-claude route id stays the
+// registry row (claude-opus-5-5-high); the ACP launch picks the advertised -medium sibling (resolveModelRequest).
 const A2_TOP = {
-  codex: row("codex", "gpt-6.3-astra", "high", "default"),
-  [AGY]: row(A, "claude-opus-5-5-high", "high", "accept-edits"),
-  [C]: row(C, "claude-opus-5-5", "high", "auto"),
-  [A]: row(A, "gemini-4-neon", "high", "accept-edits"),
+  codex: row("codex", "gpt-6.3-astra", "medium", "default"),
+  [AGY]: row(A, "claude-opus-5-5-high", "medium", "accept-edits"),
+  [C]: row(C, "claude-opus-5-5", "medium", "auto"),
+  [A]: row(A, "gemini-4-neon", "medium", "accept-edits"),
 };
+// medium-all: a legacy coordinator name landing on Codex replays the Lead - Codex pin (coordinator.effort medium); like
+// every legacy name, the old stakes ladder still lifts tierA-* to high (legacy names are frozen replays).
+const CODEX_COORDINATOR = row("codex", "gpt-6.3-astra", "medium", "default");
 const A2_CHEAP = { [A]: row(A, "gemini-helium-medium", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
 
 /** True when the hook reroutes this old name (opencode capped). */
@@ -102,7 +107,7 @@ export function todayHook(name, caps, stakes) {
   const tierA = typeof stakes === "string" && stakes.startsWith("tierA-");
   if (CODEX_COORDINATOR_NAMES.has(name) && caps.includes(C) && caps.includes(A)
       && !caps.includes("codex") && stakes !== "mechanical") {
-    return { ...A2_TOP.codex };
+    return { ...CODEX_COORDINATOR, ...(tierA ? { effort: "high" } : {}) };
   }
   if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
   if (!tierA && (caps.includes(A) || caps.includes(C)) && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");

@@ -197,9 +197,9 @@ test(
       assert.doesNotMatch(impl.labels[ROUTE_LABEL], /legacy-name/);
 
       const top = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(top), row(A, "gemini-4-neon", "high", "accept-edits"));
+      assert.deepEqual(landed(top), row(A, "gemini-4-neon", "medium", "accept-edits"));
       assert.deepEqual([top.labels.tier, top.labels.stakes], ["top", "tierA-invariant"]);
-      assert.equal(top.labels[ROUTE_LABEL], "stakes=tierA-invariant model=gemini-4-neon effort=high reason=ladder tier=top role=implement why=ladder");
+      assert.equal(top.labels[ROUTE_LABEL], "stakes=tierA-invariant model=gemini-4-neon effort=medium reason=ladder tier=top role=implement why=ladder");
 
       // config.provider alone is a filled-in default (every spawn carries one), not the caller's choice: the role routes.
       // A caller-given provider comes with spawn_worker's ROUTE_OVERRIDE_LABEL (H1): see the "H1 override" tests below.
@@ -267,7 +267,7 @@ test(
       }
       // A Tier A request through a DeepSeek name keeps tierA and takes the top Implement rung.
       const top = await h.spawn({ provider: "claude" }, { labels: LABELS("Work Order - DSP", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(top), row(A, "gemini-4-neon", "high", "accept-edits"));
+      assert.deepEqual(landed(top), row(A, "gemini-4-neon", "medium", "accept-edits"));
       assert.deepEqual([top.labels.profile, top.labels.stakes, top.labels.tier], ["Implement", "tierA-invariant", "top"]);
       assert.match(top.labels[ROUTE_LABEL], /legacy-name/);
     } finally {
@@ -366,7 +366,7 @@ test(
       }
       // Implement (Claude first) overridden onto Gemini: Gemini's ladder, Gemini's mode.
       const g = await h.spawn({ provider: A }, { labels: LABELS("Implement", { stakes: "tierA-invariant", ...OV(A) }) });
-      assert.deepEqual([g.config.provider, g.config.model, g.config.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+      assert.deepEqual([g.config.provider, g.config.model, g.config.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
       assert.equal(g.labels.profile, "Implement");
       // A caller thinking value still beats the rung's effort; the reason stays override.
       const t = await h.spawn({ provider: "claude", thinkingOptionId: "low" }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("claude") }) });
@@ -523,7 +523,7 @@ test(
         { provider: "claude", model: "claude-sonnet-5-5" },
         { labels: LABELS("Implement", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) },
       );
-      assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+      assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
       assert.match(out.labels[ROUTE_LABEL], /reason=override\+failover tier=top role=implement explicit-capped=dropped why=failover$/);
     } finally {
       h.stop?.();
@@ -602,7 +602,7 @@ test(
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS("lead", { role: "lead" }) });
       assert.equal(out.config.provider, A);
       assert.equal(out.config.model, "gemini-4-neon");
-      assert.equal(out.config.thinkingOptionId, "high");
+      assert.equal(out.config.thinkingOptionId, "medium");
       assert.equal(out.labels.profile, "lead");
       assert.equal(out.labels.tier, "top");
       assert.match(out.labels[ROUTE_LABEL], /reason=default tier=top role=lead/);
@@ -692,10 +692,10 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(roleSpawnConfig("Lead", { profiles: USER_PROFILES }), null, "bare Lead stays the old alias");
   const lead = roleSpawnConfig("lead", { profiles: USER_PROFILES });
   assert.equal(lead.profileName, "lead");
-  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
-  assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+  assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
   // A2 (idea-986): mechanical work orders use Hydrogen.
   const wo = roleSpawnConfig("Work Order", { profiles: USER_PROFILES, stakes: "mechanical" });
   assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [A, "gemini-helium-medium"]);
@@ -709,11 +709,11 @@ test(
     const noDisk = { cappedProvidersPath: join(vsHome, "none.json") };
     const fresh = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: [] });
     assert.equal(fresh.profileName, "lead");
-    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
 
     const capped = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     assert.equal(capped.profileName, "lead");
-    assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+    assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
 
     const old = resolveLeadProfile({ provider: "claude", labels: { profile: "Lead - Claude" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     // @per G2 L1: a stored name with its provider capped fails over here (same walk as the hook), so prompt + labels match.
@@ -762,7 +762,7 @@ test(
     assert.equal(created[0].labels.profile, "brainstorm");
     assert.equal(created[0].config.provider, A);
     assert.equal(created[0].config.model, "gemini-4-neon");
-    assert.equal(created[0].config.thinkingOptionId, "high");
+    assert.equal(created[0].config.thinkingOptionId, "medium");
   }),
 );
 
@@ -908,7 +908,7 @@ test(
       usageProviders: [{ id: "claude", usedPct: 99 }],
     });
     assert.equal(over.profileName, "lead");
-    assert.deepEqual([over.spawnCfg.provider, over.spawnCfg.model, over.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+    assert.deepEqual([over.spawnCfg.provider, over.spawnCfg.model, over.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
   }),
 );
 
@@ -1095,7 +1095,7 @@ test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's 
   const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY, "codex", OPENCODE_GO_POOL] });
   assert.equal(capped2.refusal.code, "NO_ELIGIBLE_REVIEWER");
   // Stakes still pick the tier on the preferred family; the shared ROLE_TABLE is never mutated.
-  assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "high");
+  assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "medium");
   assert.deepEqual(ROLE_TABLE.implement.providers, [A, C, "opencode-go", "codex"]);
   assert.equal(roleSpawnProfile("Implement - Sonnet", { prefer: A }), null, "old names never take a prefer");
 });

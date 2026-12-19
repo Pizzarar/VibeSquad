@@ -1506,10 +1506,10 @@ test('codex real shape: a level the model does not list is named on stderr and f
   assert.ok(r.tl.some((e) => e.type === 'stderr' && /effort "max" not offered for gpt-6.3-astra \(low, medium, high\); using gpt-6.3-astra\[medium\]/.test(e.line)));
 });
 
-test('pickModel: effort is ignored by unbracketed families (gemini -medium, opencode slash ids)', () => {
+test('pickModel: an advertised dash variant follows the effort (medium-all H1); otherwise medium-first; slash ids ignore it', () => {
   const gem = [{ modelId: 'gemini-4-neon-low' }, { modelId: 'gemini-4-neon-medium' }];
   assert.equal(pickModel('gemini-4-neon', gem, 'max'), 'gemini-4-neon-medium');
-  assert.equal(pickModel('gemini-4-neon', gem, 'low'), 'gemini-4-neon-medium');
+  assert.equal(pickModel('gemini-4-neon', gem, 'low'), 'gemini-4-neon-low');
   assert.equal(pickModel('gemini-4-neon', gem), 'gemini-4-neon-medium');
   assert.equal(pickModel('deepseek/flash', [{ modelId: 'deepseek/flash' }], 'high'), 'deepseek/flash');
   assert.equal(pickModel('m', [{ modelId: 'm[low]' }, { modelId: 'm[medium]' }, { modelId: 'm[max]' }], 'max'), 'm[max]');

@@ -288,6 +288,22 @@ export function upgradeStaleRolePrompts(key, role) {
  * its old profile's prompt/tools instead of an empty prompt. Prompts still equal to an older shipped default are
  * upgraded (upgradeStaleRolePrompts); load-time only, the next role save writes the upgraded text.
  */
+// medium-all H2 (owner 12-19): before it, Codex shipped Lead/Brainstorm as { modeId: "default", effort: "high" } and
+// Settings saves persisted that copy. A stored mode equal to the retired default is not a user choice: drop its effort so
+// the current registry coordinator.effort applies. Any other effort (or another modeId) is a deliberate pick and wins.
+const RETIRED_COORDINATOR_EFFORT = { codex: "high" };
+function withoutRetiredCoordinatorEffort(key, fill, def) {
+  if ((key !== "lead" && key !== "brainstorm") || !isObj(fill?.modes)) return fill;
+  let modes = fill.modes;
+  for (const [fam, effort] of Object.entries(RETIRED_COORDINATOR_EFFORT)) {
+    const m = modes[fam];
+    if (!isObj(m) || m.effort !== effort || (m.modeId ?? def.modes?.[fam]?.modeId) !== def.modes?.[fam]?.modeId) continue;
+    const { effort: _drop, ...rest } = m;
+    modes = { ...modes, [fam]: rest };
+  }
+  return modes === fill.modes ? fill : { ...fill, modes };
+}
+
 export function normalizeRoles(rawRoles, { profiles } = {}) {
   const src = isObj(rawRoles) ? rawRoles : {};
   const byKey = {};
@@ -311,7 +327,8 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
       fill = { ...fill, providers: def.providers };
     }
     if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles).roles)[key];
-    out[key] = upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
+    fill = withoutRetiredCoordinatorEffort(key, fill, def);
+    out[key] =upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
   }
   for (const [key, v] of Object.entries(byKey)) {
     if (out[key]) continue;
