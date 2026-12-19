@@ -1044,6 +1044,11 @@ test("src/profiles.ts art prompt bodies match server/profiles.mjs", async () => 
   }
 });
 
+test("G1: security review line covers every tierA-security risk category (credentials, provider routing, external release)", () => {
+  for (const word of ["auth", "credentials", "secrets", "crypto", "relay", "remote-proxy", "file paths", "provider routing", "release", "signing", "publish"]) {
+    assert.ok(SECURITY_REVIEW_LINE.includes(word), word);
+  }
+});
 test("G1: writer block is in every Implement body verbatim; security line only in Review bodies", () => {
   const byName = (n) => DEFAULT_PACK_PROFILES.find((p) => p.name === n).notes;
   assert.equal(WRITER_BLOCK.split("\n").length, 6);
