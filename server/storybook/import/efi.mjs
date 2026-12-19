@@ -29,7 +29,8 @@ const sorted = (list) => [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.i
 /**
  * Stable slugs from source ids. A record's slug never depends on how many siblings share it: when the slug is a lossless
  * function of the source id (`exact`) it is used as is, otherwise it always carries `_<6-hex hash of the source id>`.
- * items: [{ id, base, exact }]. Returns Map<id, slug>. Two different exact ids with the same base (derived names only)
+ * items: [{ id, base, exact, derived }]; `derived` names (dialogues, built from speaker + data path, so not injective) are never
+ * exact: they always carry the hash, which keeps their IDs independent of siblings. Returns Map<id, slug>. Two different exact ids with the same base (derived names only)
  * all get the hash suffix and are reported; that is the only case where a sibling can change a slug.
  */
 function assignSlugs(items, warnings, label) {
@@ -37,14 +38,14 @@ function assignSlugs(items, warnings, label) {
   const exactGroups = new Map();
   for (const { id, base, exact } of items) if (exact) exactGroups.set(base, new Set([...(exactGroups.get(base) ?? []), id]));
   const out = new Map(), taken = new Map();
-  for (const { id, base, exact } of [...items].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))) {
+  for (const { id, base, exact, derived } of [...items].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))) {
     if (out.has(id)) continue;
     const tie = exact && exactGroups.get(base).size > 1;
     const slug = exact && !tie ? base : `${base}_${hash(id)}`;
     if (taken.has(slug) && taken.get(slug) !== id) throw new Error(`${label}: slug ${slug} is produced twice (source ids ${taken.get(slug)}, ${id}).`);
     taken.set(slug, id);
     out.set(id, slug);
-    if (!exact) warnings.push(`${label}: id '${id}' is not a plain slug; imported as '${slug}'.`);
+    if (!exact && !derived) warnings.push(`${label}: id '${id}' is not a plain slug; imported as '${slug}'.`);
     else if (tie) warnings.push(`${label}: ids ${[...exactGroups.get(base)].sort().join(", ")} share name '${base}'; hash suffixes added.`);
   }
   return out;
@@ -164,7 +165,7 @@ function dialogueFiles(entities, files, idMap, warnings) {
       ? [d.speakerId, ...(parts.length ? parts : [path.basename(d.file ?? "bark", path.extname(d.file ?? "")), d.line])]
       : parts;
     const joined = base.join("_");
-    barks.push({ id: l.id, base: slugify(joined), exact: slugify(joined) === joined, speaker, text: String(d.text) });
+    barks.push({ id: l.id, base: slugify(joined), exact: false, derived: true, speaker, text: String(d.text) });
   }
   const slugs = assignSlugs(barks, warnings, "dialogues");
   for (const b of barks) {
@@ -266,19 +267,28 @@ function writeContained(root, rel, content) {
   }
   const target = resolveDest(root, rel).file; // symlink / hard-link / non-regular checks on the final component
   const parent = path.dirname(target);
-  // Never open the target for truncation: write a fresh temp file beside it, then rename over it.
-  const temp = path.join(parent, `.studio-import-${randomBytes(8).toString("hex")}.tmp`);
-  const fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
-  try {
-    try { fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
-    const st = fs.lstatSync(parent); // re-check the parent right before the rename
+  const checkParent = () => {
+    const st = fs.lstatSync(parent);
     if (st.isSymbolicLink() || !st.isDirectory() || !(fs.realpathSync(parent) + path.sep).startsWith(root + path.sep)) {
       throw new Error(`Refusing to write through ${path.relative(root, parent)}.`);
     }
+  };
+  // Never open the target for truncation: write a fresh temp file beside it, then rename over it.
+  // RESIDUAL RACE: Node has no openat/renameat, so the path strings are re-resolved by open and rename. The parent is
+  // re-checked immediately before each, but a concurrent local process with write access to the import worktree that swaps
+  // a directory for a symlink in that gap can still redirect one write. Out of scope; do not run imports into shared trees.
+  const temp = path.join(parent, `.studio-import-${randomBytes(8).toString("hex")}.tmp`);
+  let created = false;
+  try {
+    checkParent();
+    const fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
+    created = true;
+    try { fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
+    checkParent();
     fs.renameSync(temp, target);
-  } catch (e) {
-    fs.rmSync(temp, { force: true });
-    throw e;
+    created = false;
+  } finally {
+    if (created) fs.rmSync(temp, { force: true });
   }
 }
 

@@ -187,7 +187,7 @@ test("quest steps carry EFI story prose; ui rows never become dialogues", () => 
   assert.doesNotMatch(quest, /STORY-TODO/);
   const dialogues = [...files.keys()].filter(f => f.includes("/dialogue/"));
   assert.equal(counts.dialogues, 2);
-  assert.deepEqual(dialogues.map(f => path.basename(f)).sort(), ["popper_lines_flav.yaml", "popper_lines_wary.yaml"]);
+  assert.match(dialogues.map(f => path.basename(f)).sort().join(" "), /^popper_lines_flav_[0-9a-f]{6}\.yaml popper_lines_wary_[0-9a-f]{6}\.yaml$/);
 });
 
 test("the report says a re-import does not delete stale files", async t => {
@@ -244,4 +244,19 @@ test("a remote default branch named like an import branch is refused", async t =
   await assert.rejects(importEfi({ repo: clone, ref, out }), /default or a protected branch/);
   git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
   await importEfi({ repo: clone, ref, out });
+});
+
+test("a bark's dialogue ID does not change when a sibling bark shares its slug", () => {
+  const line = (id, tail) => ({ id, kind: "line", display: id, links: [], data: {
+    text: `text ${id}`, origin: "csv", file: "data/trader_relations.json", data_path: JSON.stringify(["traders", "popper", "lines", tail]), line: "1",
+    speakerKind: "trader", speakerId: "popper", rowClass: "story" } });
+  const first = line("csv:a", "ready");
+  const ids = (list) => [...buildStudioFiles([ent("trader", "popper"), ...list]).files.keys()].filter(f => f.includes("/dialogue/"));
+  const alone = ids([first]);
+  const sibling = line("csv:b", "ready"); // same derived slug as the first bark
+  const both = ids([first, sibling]);
+  assert.equal(alone.length, 1);
+  assert.equal(both.length, 2);
+  assert.ok(both.includes(alone[0]), "the first bark keeps its file/ID");
+  assert.deepEqual(ids([sibling, first]).sort(), both.sort());
 });
