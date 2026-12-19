@@ -1,0 +1,79 @@
+{
+ "screen": "Cockpit",
+ "grid": [
+  24,
+  16
+ ],
+ "boxes": [
+  {
+   "title": "Top bar",
+   "kind": "topbar",
+   "x": 0,
+   "y": 0,
+   "w": 24,
+   "h": 2,
+   "intent": "Hold, Ship wave, spend pill, deadline.",
+   "steer": [
+    "Dense"
+   ]
+  },
+  {
+   "title": "Promise track",
+   "kind": "list",
+   "x": 0,
+   "y": 2,
+   "w": 6,
+   "h": 14,
+   "intent": "Selected card opens; the rest stay slim.",
+   "steer": [
+    "No scroll"
+   ]
+  },
+  {
+   "title": "Try preview",
+   "kind": "stage",
+   "x": 6,
+   "y": 2,
+   "w": 12,
+   "h": 10,
+   "intent": "Click anything to pin a hit to Bugs.",
+   "steer": [
+    "Hero focus"
+   ]
+  },
+  {
+   "title": "Card inspector",
+   "kind": "cards",
+   "x": 6,
+   "y": 12,
+   "w": 12,
+   "h": 4,
+   "intent": "Segments, Promise numbers, lane activity.",
+   "steer": [
+    "Compact"
+   ]
+  },
+  {
+   "title": "Needs you",
+   "kind": "form",
+   "x": 18,
+   "y": 2,
+   "w": 6,
+   "h": 7,
+   "intent": "One tap per decision, details on demand.",
+   "steer": []
+  },
+  {
+   "title": "Overlord chat",
+   "kind": "chat",
+   "x": 18,
+   "y": 9,
+   "w": 6,
+   "h": 7,
+   "intent": "Kept small. Steer chips under the input.",
+   "steer": [
+    "Compact"
+   ]
+  }
+ ]
+}

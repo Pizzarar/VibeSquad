@@ -7,9 +7,11 @@
     "src/shellV2Logic.ts",
     "src/ChatPromiseStatus.tsx"
   ],
+  "mockFile": "VibeSquad_Cockpit_Final.html (owner final mock, 12-19; pinned scratch cockpit-mock-final/); read renderTrack/slotHTML ~L640-680 and the .track/.tile/.slot/.seg/.kick/.spend CSS ~L140-190",
   "viewport": {
-    "label": "Shell v2 frame; width follows the container `boring-shell`, narrow layout at max-width 52rem (832px)",
-    "container": "boring-shell"
+    "label": "Mock design width 1280 (app scales down below via transform: scale(w/1280)); the track pane is the 304px first column of the 3-col cockpit. Below 560px the mock switches to the phone shell, where the track is not shown as this pane (phone 4-tab; see plan W-B).",
+    "width": 304,
+    "container": "cockpit-grid col 1"
   },
   "states": {
     "empty": "track.total === 0 (or not owner / loading / loadError): sets data-empty on the track; the summary/picker/segments are replaced by the empty message",
@@ -17,111 +19,88 @@
     "compact-error": "workspace && loadError: sets data-compact-error on the track; empty message is one row with Retry, vignette hidden",
     "picker-open": "pickerOpen true: the card list drops below the Cards button (wide) or spans the track (narrow)",
     "narrow": "container max-width 52rem: the track row wraps; segments take a full second row; picker list spans the track",
-    "folded": "work.length > 24 and done > 1: finished segments fold into one '<n> done' chip"
+    "folded": "work.length > 24 and done > 1: finished segments fold into one '<n> done' chip",
+    "slot-landed": "card.status done: slim = title + one mint block; open = chip Landed + commits/cost line",
+    "slot-active": "card.status active: slim = faces + mini segs; open = chip (Hit|In review|Building NN%) + big segs + one now-line per worker; accent colour hit > review > building",
+    "slot-queued": "card.status queued: slim = mini todo strip; open = \"Queued. Starts when a lane frees up.\"",
+    "slot-proposed": "card.status ghost: dashed; slim = cost; open = promise facts + Approve Promise",
+    "slot-later": "card.status later: slim = \"Wave N+1\"; open = \"Moved to wave N+1.\"",
+    "selected": "state.sel == card.n: this slot opens, the others stay slim (zoom, no scroll)",
+    "kickoff-growth": "accepted cards > kickoff count: divider shown after the card numbered kickoff"
   },
   "root": {
     "id": "promise-track",
     "kind": "track",
-    "testid": "shell-v2-track",
-    "sourceFile": "src/BoringShellV2.tsx",
-    "selector": ".shell-v2-track",
+    "selector": "aside.pane.track#track",
     "attrs": {
-      "data-empty": "present in empty state",
-      "data-compact-error": "present in compact-error state"
+      "aria-label": "Promise track"
     },
     "anchor": {
       "mode": "flow"
     },
     "size": {
-      "w": "fill",
-      "h": "hug"
+      "w": 304,
+      "h": "fill"
     },
     "layout": {
-      "padding": [
-        0,
-        12,
-        4,
-        12
-      ],
-      "gap": 0
+      "gap": 0,
+      "overflow": "hidden"
     },
     "tokens": [
-      "--border"
+      "--p1",
+      "--line",
+      "--hi",
+      "--lo"
     ],
-    "notes": "Second child of .shell-v2-frame (below the 48px header). Full width. position: relative so the stamp slot can pin to it. 1px top border in --border. Padding 0 12px 4px. Children stack vertically: chrome slot (6px) then the row; the stamp slot is absolutely placed.",
+    "notes": "TARGET (final cockpit mock). Left pane of the cockpit grid (grid-template-columns: 304px minmax(0,1fr) 364px, gap 6, so the track is 304px wide at design width 1280; height fills the cockpit row). .pane: background --p1 (rgba .93 dark), 1px --line border, radius 5, bevel inset 1px 1px 0 --hi, inset -1px -1px 0 --lo. Flex column. Order: header, tiles, slots (flex 1, scrolls hidden), spend. U1 (live) instead rendered a full-width one-row band (track-row) under the 48px frame header; see u1-live-track and spec.delta.",
     "children": [
       {
-        "id": "chrome-slot",
-        "kind": "slot",
-        "attrs": {
-          "data-weird-slot": "chrome",
-          "aria-hidden": "true"
-        },
-        "selector": ".shell-v2-slot-chrome",
-        "anchor": {
-          "mode": "flow"
-        },
-        "size": {
-          "w": "fill",
-          "h": 6
-        },
-        "tokens": [
-          "--surface-sunken"
-        ],
-        "notes": "Weird-layer slot (contract for @art U7). Left empty; display block, overflow hidden, pointer-events none. A ::before draws a 1px line at its top in --surface-sunken. Controls never live inside a slot."
-      },
-      {
-        "id": "track-row",
+        "id": "track-header",
         "kind": "row",
-        "selector": ".shell-v2-track-row",
+        "selector": ".ph",
         "anchor": {
           "mode": "flow"
         },
         "size": {
           "w": "fill",
-          "h": "hug",
-          "minH": 32
+          "h": 32
         },
         "layout": {
           "gap": 8,
-          "align": "center",
-          "justify": "start",
-          "wrap": false,
           "padding": [
             0,
-            80,
-            0,
-            0
-          ]
+            8
+          ],
+          "align": "center"
         },
-        "notes": "Flex row, items centered, gap 8, min-width 0, min-height 32. padding-inline-end 80px (layout.padding is [top,end,bottom,start] = [0,80,0,0]; end follows writing direction) reserves room for the stamp slot (72px box + 8px). Flex order: title, summary, segments(order 1), picker(order 2) -- so on screen the picker button sits to the RIGHT of the segments. In the narrow layout the row wraps and segments take 100% basis.",
-        "states": {
-          "empty": {
-            "layout": {
-              "align": "end",
-              "gap": 8
-            },
-            "notes": "align-items: flex-end so the title baseline sits with the message; title gets padding-block-end 4px."
-          },
-          "compact-error": {
-            "layout": {
-              "align": "center"
-            },
-            "notes": "Overrides the empty state's flex-end back to center; title padding-block-end 0."
-          },
-          "narrow": {
-            "layout": {
-              "wrap": true
-            },
-            "notes": "flex-wrap: wrap; segments flex-basis 100% so they drop to their own full-width row under title+summary+picker."
-          }
-        },
+        "tokens": [
+          "--line",
+          "--p2",
+          "--tx3"
+        ],
+        "notes": "Pane header (shared .ph): flex none, height 32, padding 0 8px, gap 8, 1px bottom border --line, background linear-gradient(--p2, transparent), top radius 4.",
         "children": [
           {
-            "id": "track-title",
+            "id": "track-grip",
+            "kind": "icon",
+            "selector": ".grip",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": 6,
+              "h": 12
+            },
+            "tokens": [
+              "--tx3"
+            ],
+            "notes": "Drag-grip dots: 6x12, radial dots --tx3 1px on a 3x4 grid. Decorative (the mock never reorders panes)."
+          },
+          {
+            "id": "track-header-title",
             "kind": "text",
             "text": "Promise track",
-            "selector": "h2.shell-v2-track-title",
+            "selector": ".pt",
             "anchor": {
               "mode": "flow"
             },
@@ -130,75 +109,97 @@
               "h": "hug"
             },
             "tokens": [
-              "--t-small",
-              "--text-2"
+              "--tx"
             ],
-            "notes": "h2, flex none, margin 0, font-size --t-small, weight 600, color --text-2. Always shown, including empty state."
+            "notes": "650 weight, 13px, nowrap. (Same copy as U1 title; U1 renders it as h2 12px/600 --text-2.)"
           },
           {
-            "id": "track-empty",
-            "kind": "column",
-            "selector": ".shell-v2-track-empty",
+            "id": "track-header-spacer",
+            "kind": "custom",
+            "selector": ".grow",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "notes": "flex 1 1 0 spacer."
+          },
+          {
+            "id": "track-wave",
+            "kind": "text",
+            "text": "Wave 3",
+            "selector": ".dim",
             "anchor": {
               "mode": "flow"
             },
             "size": {
               "w": "hug",
+              "h": "hug"
+            },
+            "tokens": [
+              "--tx3"
+            ],
+            "notes": "Wave N label, right end of header, colour --tx3. N = project.waveNo (fixtures)."
+          }
+        ]
+      },
+      {
+        "id": "tiles",
+        "kind": "grid",
+        "selector": ".tiles",
+        "anchor": {
+          "mode": "flow"
+        },
+        "size": {
+          "w": "fill",
+          "h": "hug"
+        },
+        "layout": {
+          "gap": 4,
+          "padding": [
+            8,
+            8,
+            6,
+            8
+          ]
+        },
+        "notes": "Four equal tiles: grid repeat(4, 1fr), gap 4, padding 8px 8px 6px, flex none. Pure display; no hover / click.",
+        "children": [
+          {
+            "id": "tile-built",
+            "kind": "column",
+            "selector": ".tile",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
               "h": "hug"
             },
             "layout": {
-              "gap": 4,
-              "align": "start",
               "padding": [
+                3,
+                7,
                 4,
-                0
-              ]
+                7
+              ],
+              "gap": 0
             },
             "tokens": [
-              "--text-2"
+              "--inset",
+              "--line",
+              "--tx3",
+              "--mint"
             ],
-            "states": {
-              "empty": {
-                "hidden": false
-              },
-              "compact-error": {
-                "hidden": false,
-                "layout": {
-                  "gap": 8,
-                  "padding": 0
-                },
-                "notes": "display flex row, align center, gap 8, no block padding; contains message then Retry button."
-              }
-            },
-            "notes": "ONLY rendered in the empty state (hidden otherwise; it replaces summary/picker/segments). Grid, justify-items start, gap 4, min-width 0, padding-block 4, color --text-2. Contains: vignette slot, message, optional Retry. ROW HEIGHT: the 160x120 vignette slot is a real block-level grid child (display:block from the generic [data-weird-slot] rule; it is hidden only under data-compact-error), so in the plain empty state the track row grows to roughly 4 + 120 + 4 + gap 4 + message line (~20) + 4 = about 152px, NOT 32px. The title sits at the bottom (align-items flex-end, padding-block-end 4px) beside the message. Draw the empty 160x120 vignette box in the empty-state wireframe.",
+            "notes": "Tile: bg --inset, 1px --line, radius 4, padding 3px 7px 4px, min-width 0. Value colour --mint. Built% = mean of per-card pct over accepted cards (excludes proposed + later); pct per card: done 100, else mean of seg weights landed 1 / review .85 / hit .5 / todo 0 / building pct*.7.",
             "children": [
               {
-                "id": "vignette-slot",
-                "kind": "slot",
-                "attrs": {
-                  "data-weird-slot": "vignette",
-                  "aria-hidden": "true"
-                },
-                "selector": ".shell-v2-slot-vignette",
-                "anchor": {
-                  "mode": "flow"
-                },
-                "size": {
-                  "w": 160,
-                  "h": 120
-                },
-                "notes": "Weird-layer slot, empty. Hidden (display none) in compact-error.",
-                "states": {
-                  "compact-error": {
-                    "hidden": true,
-                    "notes": "display none under data-compact-error (css:241)."
-                  }
-                }
-              },
-              {
-                "id": "track-empty-message",
+                "id": "tile-built-label",
                 "kind": "text",
-                "testid": "shell-v2-track-empty",
+                "text": "Built",
+                "selector": "i",
                 "anchor": {
                   "mode": "flow"
                 },
@@ -207,308 +208,1334 @@
                   "h": "hug"
                 },
                 "tokens": [
-                  "--text-2"
+                  "--tx3"
                 ],
-                "text": "Promise progress is shown to the owner.",
-                "notes": "One of (first match wins): not owner -> 'Promise progress is shown to the owner.'; loadError -> 'Could not load Promise progress.'; no feed.status -> 'Loading Promise progress…'; noAuthorizedWork -> 'No authorized work in <scope>'; else 'No scheduled work in <scope> yet'. Appends ' · +<n> exploring' when track.exploring > 0. <scope> = project name or 'all projects'-style label from the shell. <scope> = project.name verbatim (e.g. 'VibeSquad'), or the lowercase literal 'all projects' on Home (the header <strong> shows 'All projects' capitalised; the empty message does not). Exact strings: 'No scheduled work in VibeSquad yet'; 'No authorized work in VibeSquad'; 'No scheduled work in all projects yet'; ' · +2 exploring' appended after it (space, middot, space). Text is 13px (--t-ui, line-height --lh-ui 20px) --text-2. Summary exact: '3/8 done · 1 blocked · 1 held · +2 exploring'; zero counts omitted, '<done>/<total> done' always present (total 0 shows the empty state instead)."
+                "notes": "Label: 11px, colour --tx3, italic off, display block."
               },
               {
-                "id": "track-retry",
-                "kind": "button",
-                "text": "Retry",
-                "selector": ".shell-v2-link",
+                "id": "tile-built-value",
+                "kind": "text",
+                "text": "58%",
+                "selector": "b",
                 "anchor": {
                   "mode": "flow"
                 },
                 "size": {
                   "w": "hug",
-                  "h": "hug",
-                  "minH": 32
+                  "h": "hug"
                 },
                 "tokens": [
-                  "--border",
-                  "--surface-2",
-                  "--text-1"
+                  "--mint"
                 ],
-                "notes": "Only when loadError. Calls feed.refresh. Standard frame button: min-height 32, padding 3px 10px, 1px --border, radius 4, bg --surface-2, color --text-1, white-space nowrap; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1.",
-                "hidden": true,
-                "states": {
-                  "empty-load-error": {
-                    "hidden": false,
-                    "notes": "Empty state + loadError: Retry is shown even when data-compact-error is off (e.g. below 768px)."
-                  },
-                  "compact-error": {
-                    "hidden": false
-                  }
-                }
+                "notes": "Value: 15px / 700 (colour in notes of the tile)."
               }
-            ],
-            "hidden": true
+            ]
           },
           {
-            "id": "track-summary",
-            "kind": "button",
-            "testid": "shell-v2-track-summary",
-            "selector": ".shell-v2-summary",
+            "id": "tile-cards",
+            "kind": "column",
+            "selector": ".tile",
             "anchor": {
               "mode": "flow"
             },
             "size": {
-              "w": "hug",
-              "h": "hug",
-              "minH": 32
+              "w": "fill",
+              "h": "hug"
+            },
+            "layout": {
+              "padding": [
+                3,
+                7,
+                4,
+                7
+              ],
+              "gap": 0
             },
             "tokens": [
-              "--border",
-              "--surface-2",
-              "--text-1",
-              "--text-3"
+              "--inset",
+              "--line",
+              "--tx3",
+              "--tx"
             ],
-            "text": "3/8 done · 1 blocked · 1 held · +2 exploring",
-            "notes": "Hidden in empty state. Flex none, tabular-nums. Text = '<done>/<total> done' then ' · <n> blocked', ' · <n> held', ' · +<n> exploring' (each only when > 0), then ' · all held' when the project is held and ' · not refreshed' when feed.error. Disabled (no jump target or no project): transparent bg and border, color --text-1, default cursor. Enabled: click selects the jump card (first blocked, else first active, else first held) and opens its lane; title attr 'Open <lane> (first blocked, running or held card)'. ENABLED look: the standard frame button: bg --surface-2, 1px solid --border, radius 4, color --text-1, padding 3px 10px, min-height 32, 13px text (--t-ui, inherited), nowrap, cursor pointer; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1. Disabled differs only in bg/border/cursor: transparent bg, transparent border, color stays --text-1 (the generic disabled --text-3 is overridden), cursor default.",
-            "states": {
-              "empty": {
-                "hidden": true,
-                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+            "notes": "Tile: bg --inset, 1px --line, radius 4, padding 3px 7px 4px, min-width 0. Value colour --tx. done / accepted (accepted = not proposed, not later).",
+            "children": [
+              {
+                "id": "tile-cards-label",
+                "kind": "text",
+                "text": "Cards",
+                "selector": "i",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx3"
+                ],
+                "notes": "Label: 11px, colour --tx3, italic off, display block."
               },
-              "compact-error": {
-                "hidden": true,
-                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              {
+                "id": "tile-cards-value",
+                "kind": "text",
+                "text": "3/9",
+                "selector": "b",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx"
+                ],
+                "notes": "Value: 15px / 700 (colour in notes of the tile)."
               }
-            }
+            ]
           },
           {
-            "id": "track-segments",
-            "kind": "row",
-            "selector": ".shell-v2-segments[role=group]",
-            "attrs": {
-              "role": "group",
-              "aria-label": "Promise cards"
+            "id": "tile-scope",
+            "kind": "column",
+            "selector": ".tile",
+            "anchor": {
+              "mode": "flow"
             },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "layout": {
+              "padding": [
+                3,
+                7,
+                4,
+                7
+              ],
+              "gap": 0
+            },
+            "tokens": [
+              "--inset",
+              "--line",
+              "--tx3",
+              "--amber"
+            ],
+            "attrs": {
+              "title": "Cards added since kickoff"
+            },
+            "notes": "Tile: bg --inset, 1px --line, radius 4, padding 3px 7px 4px, min-width 0. Value colour --amber. Cards added since kickoff: accepted count - kickoff count; \"+N\" if > 0 else \"±0\". Hover title \"Cards added since kickoff\".",
+            "children": [
+              {
+                "id": "tile-scope-label",
+                "kind": "text",
+                "text": "Scope",
+                "selector": "i",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx3"
+                ],
+                "notes": "Label: 11px, colour --tx3, italic off, display block."
+              },
+              {
+                "id": "tile-scope-value",
+                "kind": "text",
+                "text": "+2",
+                "selector": "b",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--amber"
+                ],
+                "notes": "Value: 15px / 700 (colour in notes of the tile)."
+              }
+            ]
+          },
+          {
+            "id": "tile-live",
+            "kind": "column",
+            "selector": ".tile",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "layout": {
+              "padding": [
+                3,
+                7,
+                4,
+                7
+              ],
+              "gap": 0
+            },
+            "tokens": [
+              "--inset",
+              "--line",
+              "--tx3",
+              "--tx"
+            ],
+            "notes": "Tile: bg --inset, 1px --line, radius 4, padding 3px 7px 4px, min-width 0. Value colour --tx. Distinct agents currently working (workers() over all cards); 0 when the project is asleep or on hold.",
+            "children": [
+              {
+                "id": "tile-live-label",
+                "kind": "text",
+                "text": "Live",
+                "selector": "i",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx3"
+                ],
+                "notes": "Label: 11px, colour --tx3, italic off, display block."
+              },
+              {
+                "id": "tile-live-value",
+                "kind": "text",
+                "text": "5",
+                "selector": "b",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx"
+                ],
+                "notes": "Value: 15px / 700 (colour in notes of the tile)."
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "slots",
+        "kind": "column",
+        "selector": ".slots",
+        "anchor": {
+          "mode": "flow"
+        },
+        "size": {
+          "w": "fill",
+          "h": "fill"
+        },
+        "layout": {
+          "gap": 4,
+          "padding": [
+            1,
+            8,
+            8,
+            8
+          ],
+          "overflow": "auto"
+        },
+        "notes": "Zoom list, NO scrollbar visible (scrollbar-width none), flex 1 1 0, min-height 0, overflow auto, gap 4. All cards in order; one is SELECTED and opens, the rest are slim. Children below are the VibeSquad wave-3 sample (cards 3,4,6,7,8,10 plus the kickoff divider after card 7); open forms of the other states are in slot-open-variants. The mock applies the divider after the card with n == kickoff.",
+        "children": [
+          {
+            "id": "slot-landed",
+            "kind": "custom",
+            "selector": ".slot.s-landed",
             "anchor": {
               "mode": "flow"
             },
             "size": {
               "w": "fill",
               "h": "hug",
-              "minW": 0
+              "minH": 30
             },
             "layout": {
-              "gap": 2,
-              "align": "center",
-              "overflow": "hidden"
+              "gap": 6,
+              "padding": [
+                0,
+                8,
+                0,
+                10
+              ],
+              "align": "stretch",
+              "justify": "center"
             },
-            "notes": "Flex 1 1 0 (takes all free width), order 1, gap 2, overflow hidden (excess segments clip; the picker is the way to reach them). One segment per scheduler work item, in scheduler order. Narrow layout: flex-basis 100%.",
-            "children": [
-              {
-                "id": "segment",
-                "kind": "segment",
-                "testid": "shell-v2-segment",
-                "selector": "button.shell-v2-segment",
-                "attrs": {
-                  "data-tone": "done|run|blocked|held|wait",
-                  "aria-pressed": "selected card",
-                  "aria-label": "<title>",
-                  "title": "<card name> · <lane> · <state>"
-                },
-                "anchor": {
-                  "mode": "flow"
-                },
-                "size": {
-                  "w": "fill",
-                  "h": 24,
-                  "minW": 10,
-                  "minH": 24
-                },
-                "layout": {
-                  "padding": [
-                    5,
-                    0
-                  ]
-                },
-                "tokens": [
-                  "--text-3",
-                  "--st-done",
-                  "--st-run",
-                  "--st-err",
-                  "--st-attn",
-                  "--surface-3",
-                  "--text-1"
-                ],
-                "notes": "Repeated per work item (one block here stands for all). Button, flex 1 1 0 so all segments share width equally, min 10px wide, 24px tall, padding 5px 0, no border, radius 3, transparent bg. Contains one <i> bar: display block, height 100%, radius 2, 2px solid border in --seg, box-sizing border-box. --seg by tone: wait=--text-3 (default, hollow), done=--st-done, run=--st-run, blocked=--st-err, held=--st-attn. Shape as well as color: done = filled at 0.6 opacity; run = filled; blocked = 135deg stripes (3px --seg, 3px transparent); held = dashed border; wait = hollow. Selected (aria-pressed true): bg --surface-3 + 2px --text-1 outline offset -1. Hover: bg --surface-3. Click toggles selection (click again deselects). SELECTION: no card is selected by default; `selected` comes from the parent (picker click, summary jump, segment click). At most one segment has aria-pressed=true: bg --surface-3 on the 24px button box plus a 2px solid --text-1 outline, offset -1px (drawn inside the button edge, around the full 24px box). The inner bar is unchanged. DONE OPACITY: opacity 0.6 is on the inner <i> bar element itself, so both its --st-done fill and its 2px --st-done border are dimmed; the selected outline/bg on the button is NOT dimmed. STRIPES (blocked): background on the <i>: repeating-linear-gradient(135deg, --st-err 0 3px, transparent 3px 6px). Period is 6px along the 135deg gradient axis (3px color, 3px clear), so stripes are diagonal and the horizontal repeat is about 8.5px; the 2px solid --st-err border stays solid around it. HELD: same 2px border but dashed, no fill. WAIT: 2px solid --text-3 border, transparent fill. WIDTH RULE: flex 1 1 0, min-width 10px, NO max-width; with few cards each segment stretches: width = (free width - 2px*(n-1))/n, e.g. 3 cards in 480px free = ~159px each. When n*10 + gaps exceeds the free width the container clips (overflow hidden) and the rest are reachable only via the picker."
-              },
-              {
-                "id": "segment-fold",
-                "kind": "segment",
-                "text": "<n> done",
-                "selector": "span.shell-v2-segment.shell-v2-segment-fold",
-                "attrs": {
-                  "data-tone": "done",
-                  "title": "<n> finished",
-                  "class": "shell-v2-segment shell-v2-segment-fold"
-                },
-                "anchor": {
-                  "mode": "flow"
-                },
-                "size": {
-                  "w": "fill",
-                  "h": 24,
-                  "minW": 10,
-                  "minH": 24
-                },
-                "layout": {
-                  "padding": [
-                    5,
-                    0
-                  ]
-                },
-                "tokens": [
-                  "--st-done",
-                  "--text-1",
-                  "--t-small"
-                ],
-                "states": {
-                  "folded": {
-                    "hidden": false
-                  }
-                },
-                "notes": "Only in the folded state (more than 24 work items and more than 1 done): a non-interactive span replacing all done segments, placed first. NOT a button, no testid. Live node carries BOTH classes `shell-v2-segment shell-v2-segment-fold` (BoringShellV2.tsx:329). CASCADE: `.shell-v2-frame .shell-v2-segment` (2 classes) beats `.shell-v2-segment-fold` (1 class) on every property both set, so the real box is the segment box: flex 1 1 0 (NOT flex none), min-width 10, min-height 24, height 24 (NOT auto), padding 5px 0 (NOT 2px 8px), border 0 (the 1px --st-done border LOSES), border-radius 3px, transparent bg. Only properties the segment rule does not set survive from the fold rule: max-width none, color --text-1, font-size --t-small (12px), white-space nowrap. Result: a flexible 24px-tall chip that shares width with the other segments (width = free/n like them), text '<n> done' unbordered, may clip when narrow.",
-                "hidden": true
-              }
+            "tokens": [
+              "--line",
+              "--mint"
             ],
-            "states": {
-              "empty": {
-                "hidden": true,
-                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
-              },
-              "compact-error": {
-                "hidden": true,
-                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
-              }
-            }
-          },
-          {
-            "id": "picker",
-            "kind": "column",
-            "selector": ".shell-v2-picker",
-            "anchor": {
-              "mode": "flow"
+            "attrs": {
+              "class": "slot s-landed",
+              "role": "button",
+              "aria-pressed": "false"
             },
-            "size": {
-              "w": "hug",
-              "h": "hug"
-            },
-            "notes": "Hidden in empty state. position: relative, flex none, order 2 (right of the segments). Arrow/Escape keys handled on the wrapper (onPickerKey). Narrow layout: position static so the list anchors to the track instead.",
+            "notes": "Landed, slim. Background transparent. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --mint. Hover: background --p3.",
             "children": [
               {
-                "id": "picker-toggle",
-                "kind": "button",
-                "testid": "shell-v2-picker-toggle",
-                "text": "Cards (<n>)",
-                "selector": ".shell-v2-link",
-                "attrs": {
-                  "aria-expanded": "pickerOpen",
-                  "aria-controls": "shell-v2-picker-list"
-                },
+                "id": "sl-landed-line",
+                "kind": "row",
+                "selector": ".sl1",
                 "anchor": {
                   "mode": "flow"
                 },
                 "size": {
-                  "w": "hug",
-                  "h": "hug",
-                  "minH": 32
-                },
-                "tokens": [
-                  "--border",
-                  "--surface-2",
-                  "--text-1"
-                ],
-                "notes": "n = unresolved (non-done) cards for the project. Standard frame button. Toggles the list."
-              },
-              {
-                "id": "picker-list",
-                "kind": "column",
-                "testid": "shell-v2-picker-list",
-                "selector": "ul.shell-v2-picker-list",
-                "attrs": {
-                  "id": "shell-v2-picker-list",
-                  "aria-label": "Unresolved Promise cards"
-                },
-                "anchor": {
-                  "mode": "edge",
-                  "edge": "end",
-                  "offset": {
-                    "top": 0,
-                    "end": 0
-                  }
-                },
-                "size": {
-                  "w": {
-                    "css": "min(26rem, calc(100vw - 24px))"
-                  },
-                  "maxH": 320
+                  "w": "fill",
+                  "h": "hug"
                 },
                 "layout": {
-                  "gap": 2,
-                  "padding": 4,
-                  "overflow": "auto"
+                  "gap": 7,
+                  "align": "center"
                 },
-                "tokens": [
-                  "--surface-1",
-                  "--border-strong"
-                ],
-                "states": {
-                  "picker-open": {
-                    "hidden": false,
-                    "notes": "Rendered only when open."
-                  },
-                  "narrow": {
-                    "anchor": {
-                      "mode": "edge",
-                      "offset": {
-                        "start": 12,
-                        "end": 12
-                      }
-                    },
-                    "size": {
-                      "w": "fill"
-                    },
-                    "notes": "Spans the track: inset-inline 12px, width auto, anchored to the track (picker is position static)."
-                  }
-                },
-                "notes": "Hidden unless picker-open. Absolute, z-index 3, inset-block-start 100% (just under the toggle) with 4px top margin, inset-inline-end 0 (right-aligned to the picker). Width min(26rem, 100vw-24px); max-height min(20rem, 50vh) (shown as 320 max here); padding 4, gap 2, vertical scroll, no list bullets, bg --surface-1, 1px --border-strong, radius 4, shadow 0 6px 18px #0004. OVERFLOW/STACKING: the list overlays content below the frame (the main area); the track has no overflow clip. z-index 3 inside the frame, which is itself position:relative z-index 3 in the shell grid, so it stacks above .boring-main. Right edge aligns to the Cards button's right edge (wide); width 26rem (416px) max; scrolls vertically past 320px (or 50vh). Items sit in <li> (no bullets) in a grid with gap 2px, padding 4px. Narrow: spans the track (inset-inline 12px relative to the track).",
+                "notes": "Title line: flex row, gap 7, align center, min-width 0.",
                 "children": [
                   {
-                    "id": "picker-item",
-                    "kind": "button",
-                    "testid": "shell-v2-picker-item",
-                    "selector": ".shell-v2-picker-list button",
-                    "attrs": {
-                      "data-state": "<work state>",
-                      "aria-pressed": "selected card"
+                    "id": "sl-landed-num",
+                    "kind": "text",
+                    "text": "3",
+                    "selector": ".num",
+                    "anchor": {
+                      "mode": "flow"
                     },
+                    "size": {
+                      "w": 13,
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                  },
+                  {
+                    "id": "sl-landed-title",
+                    "kind": "text",
+                    "text": "Lane isolation",
+                    "selector": ".ttl",
                     "anchor": {
                       "mode": "flow"
                     },
                     "size": {
                       "w": "fill",
-                      "h": "hug",
-                      "minH": 32
-                    },
-                    "layout": {
-                      "gap": 0,
-                      "align": "start"
+                      "h": "hug"
                     },
                     "tokens": [
-                      "--surface-2",
-                      "--border"
+                      "--tx2"
                     ],
-                    "notes": "Repeated per unresolved card, inside an <li>. Full-width grid button, one column, text start-aligned. Selected: 2px --text-1 outline offset -1. Click selects the card, closes the list, and focuses the card action. STYLE: no item-specific rule; it is the standard frame button: padding 3px 10px, min-height 32, 1px solid --border, radius 4, bg --surface-2, color --text-1, nowrap, 13px font (--t-ui) inherited (Plus Jakarta Sans), hover bg --surface-3 + border --border-strong. Inner layout is a one-column grid: name (13px --text-1, line-height 20px, ellipsis) over meta (12px --text-2, line-height 16px), gap 0, left-aligned; height about 44px (20 + 16 + 3+3 padding + 1+1 border). Selected adds a 2px --text-1 outline offset -1.",
+                    "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 500, colour --tx2. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                  },
+                  {
+                    "id": "sl-landed-mini",
+                    "kind": "row",
+                    "selector": ".segs.mini",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 62,
+                      "h": 10
+                    },
+                    "layout": {
+                      "gap": 2,
+                      "align": "end"
+                    },
+                    "tokens": [
+                      "--mint",
+                      "--lilac",
+                      "--coral",
+                      "--sky-dim",
+                      "--tx3"
+                    ],
+                    "notes": "Mini segment strip 62x10, flex none, gap 2; one block per segment (flex 1 1 0, radius 2, 1px border). Landed: ONE full-width mint block (not one per segment).",
                     "children": [
                       {
-                        "id": "picker-item-name",
+                        "id": "sl-landed-mini-seg",
+                        "kind": "segment",
+                        "selector": ".seg",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "fill"
+                        },
+                        "notes": "Representative segment tick; see the hidden segment-states legend.",
+                        "tokens": [
+                          "--mint"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "slot-active-slim",
+            "kind": "custom",
+            "selector": ".slot.s-review",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug",
+              "minH": 30
+            },
+            "layout": {
+              "gap": 6,
+              "padding": [
+                0,
+                8,
+                0,
+                10
+              ],
+              "align": "stretch",
+              "justify": "center"
+            },
+            "tokens": [
+              "--line",
+              "--lilac",
+              "--p2"
+            ],
+            "attrs": {
+              "class": "slot s-review",
+              "role": "button",
+              "aria-pressed": "false"
+            },
+            "notes": "Active, slim (state is derived: hit > review (all segs landed/review) > building; accent colour --coral / --lilac / --sky). Background --p2. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --lilac. Hover: background --p3.",
+            "children": [
+              {
+                "id": "sl-act-line",
+                "kind": "row",
+                "selector": ".sl1",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "gap": 7,
+                  "align": "center"
+                },
+                "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                "children": [
+                  {
+                    "id": "sl-act-num",
+                    "kind": "text",
+                    "text": "4",
+                    "selector": ".num",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 13,
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                  },
+                  {
+                    "id": "sl-act-title",
+                    "kind": "text",
+                    "text": "Fix-forward loop",
+                    "selector": ".ttl",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx"
+                    ],
+                    "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 600, colour --tx. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                  },
+                  {
+                    "id": "sl-act-avs",
+                    "kind": "custom",
+                    "selector": ".avs",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": 16
+                    },
+                    "tokens": [
+                      "--line"
+                    ],
+                    "notes": "Overlapped worker faces (16px, margin-left -5px after the first): the unique agents with a non-landed, non-todo segment (workers()). Fixture: Stu11, Lin19."
+                  },
+                  {
+                    "id": "sl-act-mini",
+                    "kind": "row",
+                    "selector": ".segs.mini",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 62,
+                      "h": 10
+                    },
+                    "layout": {
+                      "gap": 2,
+                      "align": "end"
+                    },
+                    "tokens": [
+                      "--mint",
+                      "--lilac",
+                      "--coral",
+                      "--sky-dim",
+                      "--tx3"
+                    ],
+                    "notes": "Mini segment strip 62x10, flex none, gap 2; one block per segment (flex 1 1 0, radius 2, 1px border). One block per segment.",
+                    "children": [
+                      {
+                        "id": "sl-act-mini-seg",
+                        "kind": "segment",
+                        "selector": ".seg",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "fill"
+                        },
+                        "notes": "Representative segment tick; see the hidden segment-states legend.",
+                        "tokens": [
+                          "--mint"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "slot-active-open",
+            "kind": "custom",
+            "selector": ".slot.s-hit.sel",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug",
+              "minH": 30
+            },
+            "layout": {
+              "gap": 6,
+              "padding": [
+                7,
+                8,
+                8,
+                10
+              ],
+              "align": "stretch",
+              "justify": "center"
+            },
+            "tokens": [
+              "--line",
+              "--coral",
+              "--p3",
+              "--tx2",
+              "--p3"
+            ],
+            "attrs": {
+              "class": "slot s-hit sel",
+              "role": "button",
+              "aria-pressed": "true"
+            },
+            "notes": "Active, OPEN (selected). Fixture card 6 in hit state. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --coral. Hover: background --p3. SELECTED: padding-top 7, padding-bottom 8, background --p3, border-colour --tx2, border-style solid.",
+            "children": [
+              {
+                "id": "so-act-line",
+                "kind": "row",
+                "selector": ".sl1",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "gap": 7,
+                  "align": "center"
+                },
+                "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                "children": [
+                  {
+                    "id": "so-act-num",
+                    "kind": "text",
+                    "text": "6",
+                    "selector": ".num",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 13,
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                  },
+                  {
+                    "id": "so-act-title",
+                    "kind": "text",
+                    "text": "Undo toast 8s",
+                    "selector": ".ttl",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx"
+                    ],
+                    "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 650, colour --tx. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                  },
+                  {
+                    "id": "so-act-chip",
+                    "kind": "custom",
+                    "text": "Hit 72%",
+                    "selector": ".chip.c-hit",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": 20
+                    },
+                    "layout": {
+                      "padding": [
+                        0,
+                        7
+                      ],
+                      "align": "center"
+                    },
+                    "tokens": [
+                      "--coral-bg",
+                      "--coral"
+                    ],
+                    "notes": "Status chip, only on the SELECTED slot (replaces the slim right cluster): 20px high, padding 0 7px, radius 3, 11.5px / 650, nowrap. Colours: bg --coral-bg, text --coral."
+                  }
+                ]
+              },
+              {
+                "id": "slot-open-segs",
+                "kind": "row",
+                "selector": ".segs.big",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": 22
+                },
+                "layout": {
+                  "gap": 2,
+                  "align": "end",
+                  "padding": [
+                    4,
+                    0,
+                    0,
+                    0
+                  ]
+                },
+                "tokens": [
+                  "--mint",
+                  "--lilac",
+                  "--coral",
+                  "--sky",
+                  "--sky-dim",
+                  "--tx3"
+                ],
+                "notes": "Big segment strip (selected active card only): height 22, padding-top 4, gap 2, one block per segment (radius 2, 1px border, flex 1 1 0). Review block lifts translateY(-4px) with 0 5px 0 -1px --lilac-bg shadow and bobs 2.6s (animation: bob, off under prefers-reduced-motion). Hit block shows \"!\" (12px / 800, colour --on). Building block: bottom-up fill, height max(12, pct)% in a 135deg stripe --sky 0-4px / --sky-dim 4-8px.",
+                "children": [
+                  {
+                    "id": "slot-open-seg",
+                    "kind": "segment",
+                    "selector": ".seg",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "fill"
+                    },
+                    "tokens": [
+                      "--mint"
+                    ],
+                    "notes": "Representative big segment."
+                  }
+                ]
+              },
+              {
+                "id": "so-now-1",
+                "kind": "row",
+                "selector": ".ln",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug",
+                  "minH": 18
+                },
+                "layout": {
+                  "gap": 6,
+                  "align": "center"
+                },
+                "tokens": [
+                  "--tx",
+                  "--tx2"
+                ],
+                "notes": "Per-agent now-line: 16px face, agent name bold (--tx, 600), then the live sentence in --tx2 (12px, ellipsis). One line per worker.",
+                "children": [
+                  {
+                    "id": "so-now-1-face",
+                    "kind": "icon",
+                    "selector": ".av",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 16,
+                      "h": 16
+                    },
+                    "tokens": [
+                      "--line"
+                    ],
+                    "notes": "Agent pixel avatar: 16px square, radius 4, 1px --line border, fill #12101f (raw), 8x8 pixel face in the agent colour (fixtures.agents).",
+                    "rawColors": true
+                  },
+                  {
+                    "id": "so-now-1-name",
+                    "kind": "text",
+                    "text": "Hub38",
+                    "selector": "b",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx"
+                    ],
+                    "notes": "Agent name, weight 600, colour --tx."
+                  },
+                  {
+                    "id": "so-now-1-text",
+                    "kind": "text",
+                    "text": "Fixing your hit on segment 3",
+                    "selector": "span",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Sentence: \"Fixing your hit on segment N\" (hit) / \"Building segment N, P%\" (building) / \"Segment N is in review\". Priority hit > building > first."
+                  }
+                ]
+              },
+              {
+                "id": "so-now-2",
+                "kind": "row",
+                "selector": ".ln",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug",
+                  "minH": 18
+                },
+                "layout": {
+                  "gap": 6,
+                  "align": "center"
+                },
+                "tokens": [
+                  "--tx",
+                  "--tx2"
+                ],
+                "notes": "Per-agent now-line: 16px face, agent name bold (--tx, 600), then the live sentence in --tx2 (12px, ellipsis). One line per worker.",
+                "children": [
+                  {
+                    "id": "so-now-2-face",
+                    "kind": "icon",
+                    "selector": ".av",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 16,
+                      "h": 16
+                    },
+                    "tokens": [
+                      "--line"
+                    ],
+                    "notes": "Agent pixel avatar: 16px square, radius 4, 1px --line border, fill #12101f (raw), 8x8 pixel face in the agent colour (fixtures.agents).",
+                    "rawColors": true
+                  },
+                  {
+                    "id": "so-now-2-name",
+                    "kind": "text",
+                    "text": "Pax07",
+                    "selector": "b",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx"
+                    ],
+                    "notes": "Agent name, weight 600, colour --tx."
+                  },
+                  {
+                    "id": "so-now-2-text",
+                    "kind": "text",
+                    "text": "Building segment 4, 55%",
+                    "selector": "span",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Sentence: \"Fixing your hit on segment N\" (hit) / \"Building segment N, P%\" (building) / \"Segment N is in review\". Priority hit > building > first."
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "slot-later",
+            "kind": "custom",
+            "selector": ".slot.s-later",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug",
+              "minH": 30
+            },
+            "layout": {
+              "gap": 6,
+              "padding": [
+                0,
+                8,
+                0,
+                10
+              ],
+              "align": "stretch",
+              "justify": "center"
+            },
+            "tokens": [
+              "--line",
+              "--tx3"
+            ],
+            "attrs": {
+              "class": "slot s-later",
+              "role": "button",
+              "aria-pressed": "false"
+            },
+            "notes": "Later: moved to next wave (in the mock only produced by decide() for need n3 \"Yes, ship\", which defers card 7 and sets ship; the Ship-wave toggle only flips p.ship). Background transparent. Excluded from Cards/Built maths. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --tx3. Hover: background --p3.",
+            "children": [
+              {
+                "id": "sl-l-line",
+                "kind": "row",
+                "selector": ".sl1",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "gap": 7,
+                  "align": "center"
+                },
+                "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                "children": [
+                  {
+                    "id": "sl-l-num",
+                    "kind": "text",
+                    "text": "7",
+                    "selector": ".num",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 13,
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                  },
+                  {
+                    "id": "sl-l-title",
+                    "kind": "text",
+                    "text": "Phone 4-tab shell",
+                    "selector": ".ttl",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 500, colour --tx2. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                  },
+                  {
+                    "id": "sl-l-wave",
+                    "kind": "text",
+                    "text": "Wave 4",
+                    "selector": ".dim",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "\"Wave N+1\" where N = current wave; dim colour --tx3."
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "kickoff-divider",
+            "kind": "row",
+            "selector": ".kick",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": 14
+            },
+            "layout": {
+              "gap": 8,
+              "align": "center"
+            },
+            "tokens": [
+              "--amber"
+            ],
+            "notes": "Kickoff divider, placed right after the card whose number == p.kickoff, ONLY when scope growth > 0. flex none, height 14, 11px, colour --amber, gap 8. Dashed rule BEFORE the text: span flex 1, border-top 2px dashed --amber. Copy: \"kickoff scope above, N added since\" (N = accepted cards - kickoff count).",
+            "children": [
+              {
+                "id": "kickoff-rule",
+                "kind": "custom",
+                "selector": ".kick span",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": 0
+                },
+                "tokens": [
+                  "--amber"
+                ],
+                "notes": "2px dashed --amber line (border-top), flex 1."
+              },
+              {
+                "id": "kickoff-text",
+                "kind": "text",
+                "text": "kickoff scope above, 2 added since",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--amber"
+                ],
+                "notes": "Copy, fixture VibeSquad wave 3."
+              }
+            ]
+          },
+          {
+            "id": "slot-queued",
+            "kind": "custom",
+            "selector": ".slot.s-queued",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug",
+              "minH": 30
+            },
+            "layout": {
+              "gap": 6,
+              "padding": [
+                0,
+                8,
+                0,
+                10
+              ],
+              "align": "stretch",
+              "justify": "center"
+            },
+            "tokens": [
+              "--line",
+              "--tx3"
+            ],
+            "attrs": {
+              "class": "slot s-queued",
+              "role": "button",
+              "aria-pressed": "false"
+            },
+            "notes": "Queued, slim. Background transparent; accent --tx3. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --tx3. Hover: background --p3.",
+            "children": [
+              {
+                "id": "sl-q-line",
+                "kind": "row",
+                "selector": ".sl1",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "gap": 7,
+                  "align": "center"
+                },
+                "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                "children": [
+                  {
+                    "id": "sl-q-num",
+                    "kind": "text",
+                    "text": "8",
+                    "selector": ".num",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 13,
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                  },
+                  {
+                    "id": "sl-q-title",
+                    "kind": "text",
+                    "text": "Wave ship checklist",
+                    "selector": ".ttl",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 500, colour --tx2. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                  },
+                  {
+                    "id": "sl-q-mini",
+                    "kind": "row",
+                    "selector": ".segs.mini",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 62,
+                      "h": 10
+                    },
+                    "layout": {
+                      "gap": 2,
+                      "align": "end"
+                    },
+                    "tokens": [
+                      "--mint",
+                      "--lilac",
+                      "--coral",
+                      "--sky-dim",
+                      "--tx3"
+                    ],
+                    "notes": "Mini segment strip 62x10, flex none, gap 2; one block per segment (flex 1 1 0, radius 2, 1px border). Queued: all segments are todo (outlined, no fill, border --tx3).",
+                    "children": [
+                      {
+                        "id": "sl-q-mini-seg",
+                        "kind": "segment",
+                        "selector": ".seg",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "fill"
+                        },
+                        "notes": "Representative segment tick; see the hidden segment-states legend.",
+                        "tokens": [
+                          "--mint"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "slot-proposed",
+            "kind": "custom",
+            "selector": ".slot.s-proposed",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug",
+              "minH": 30
+            },
+            "layout": {
+              "gap": 6,
+              "padding": [
+                0,
+                8,
+                0,
+                10
+              ],
+              "align": "stretch",
+              "justify": "center"
+            },
+            "tokens": [
+              "--line",
+              "--amber"
+            ],
+            "attrs": {
+              "class": "slot s-proposed",
+              "role": "button",
+              "aria-pressed": "false"
+            },
+            "notes": "Proposed (a \"ghost\" card the Overlord suggests). DASHED border (--tx3), background transparent, accent --amber. Box: 1px border --line (dashed, colour --tx3), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --amber. Hover: background --p3.",
+            "children": [
+              {
+                "id": "sl-p-line",
+                "kind": "row",
+                "selector": ".sl1",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "gap": 7,
+                  "align": "center"
+                },
+                "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                "children": [
+                  {
+                    "id": "sl-p-num",
+                    "kind": "text",
+                    "text": "10",
+                    "selector": ".num",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 13,
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                  },
+                  {
+                    "id": "sl-p-title",
+                    "kind": "text",
+                    "text": "Auto-rollback guard",
+                    "selector": ".ttl",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 500, colour --tx2. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                  },
+                  {
+                    "id": "sl-p-cost",
+                    "kind": "text",
+                    "text": "$3.50",
+                    "selector": ".dim",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Cost, dim colour --tx3, no segments yet."
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "slot-open-variants",
+            "kind": "column",
+            "selector": "(variants, not in the list at once)",
+            "hidden": true,
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "layout": {
+              "gap": 4
+            },
+            "notes": "SPEC-ONLY gallery: the OPEN (selected) forms of landed / queued / later / proposed. Only one slot is open at a time in the mock (state.sel).",
+            "children": [
+              {
+                "id": "slot-landed-open",
+                "kind": "custom",
+                "selector": ".slot.s-landed.sel",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug",
+                  "minH": 30
+                },
+                "layout": {
+                  "gap": 6,
+                  "padding": [
+                    7,
+                    8,
+                    8,
+                    10
+                  ],
+                  "align": "stretch",
+                  "justify": "center"
+                },
+                "tokens": [
+                  "--line",
+                  "--mint",
+                  "--p3",
+                  "--tx2",
+                  "--p3"
+                ],
+                "attrs": {
+                  "class": "slot s-landed sel",
+                  "role": "button",
+                  "aria-pressed": "true"
+                },
+                "notes": "Landed, OPEN. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --mint. Hover: background --p3. SELECTED: padding-top 7, padding-bottom 8, background --p3, border-colour --tx2, border-style solid.",
+                "children": [
+                  {
+                    "id": "slo-l-line",
+                    "kind": "row",
+                    "selector": ".sl1",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "layout": {
+                      "gap": 7,
+                      "align": "center"
+                    },
+                    "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                    "children": [
+                      {
+                        "id": "slo-l-num",
                         "kind": "text",
-                        "selector": ".shell-v2-picker-name",
+                        "text": "3",
+                        "selector": ".num",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": 13,
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx3"
+                        ],
+                        "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                      },
+                      {
+                        "id": "slo-l-title",
+                        "kind": "text",
+                        "text": "Lane isolation",
+                        "selector": ".ttl",
                         "anchor": {
                           "mode": "flow"
                         },
@@ -516,70 +1543,1701 @@
                           "w": "fill",
                           "h": "hug"
                         },
-                        "layout": {
-                          "overflow": "hidden"
-                        },
-                        "text": "<nextAction | promiseRef | workId>",
-                        "notes": "Single line, ellipsis on overflow, max-width 100% (width fill)."
+                        "tokens": [
+                          "--tx"
+                        ],
+                        "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 650, colour --tx. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
                       },
                       {
-                        "id": "picker-item-meta",
-                        "kind": "text",
-                        "selector": ".shell-v2-picker-meta",
+                        "id": "slo-l-chip",
+                        "kind": "custom",
+                        "text": "Landed",
+                        "selector": ".chip.c-landed",
                         "anchor": {
                           "mode": "flow"
                         },
                         "size": {
                           "w": "hug",
+                          "h": 20
+                        },
+                        "layout": {
+                          "padding": [
+                            0,
+                            7
+                          ],
+                          "align": "center"
+                        },
+                        "tokens": [
+                          "--mint-bg",
+                          "--mint"
+                        ],
+                        "notes": "Status chip, only on the SELECTED slot (replaces the slim right cluster): 20px high, padding 0 7px, radius 3, 11.5px / 650, nowrap. Colours: bg --mint-bg, text --mint."
+                      }
+                    ]
+                  },
+                  {
+                    "id": "slo-l-ln",
+                    "kind": "row",
+                    "selector": ".ln.wrap",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug",
+                      "minH": 18
+                    },
+                    "layout": {
+                      "gap": 6,
+                      "align": "center"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Detail line: flex row, gap 6, min-height 18, 12px, colour --tx2. ",
+                    "children": [
+                      {
+                        "id": "slo-l-t",
+                        "kind": "text",
+                        "text": "Landed in 5 commits for $1.40. Try it on the preview.",
+                        "selector": "span",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
                           "h": "hug"
                         },
                         "tokens": [
-                          "--text-2",
-                          "--t-small"
+                          "--tx2"
                         ],
-                        "text": "<lane> · <state>",
-                        "notes": "With a project selected: '<laneLabel> · <state>'. On Home (no project): '<laneLabel> · <project> · <state>'. Color --text-2, size --t-small."
+                        "notes": "wraps (white-space normal)"
                       }
                     ]
                   }
-                ],
-                "hidden": true
-              }
-            ],
-            "states": {
-              "empty": {
-                "hidden": true,
-                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+                ]
               },
-              "compact-error": {
-                "hidden": true,
-                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              {
+                "id": "slot-queued-open",
+                "kind": "custom",
+                "selector": ".slot.s-queued.sel",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug",
+                  "minH": 30
+                },
+                "layout": {
+                  "gap": 6,
+                  "padding": [
+                    7,
+                    8,
+                    8,
+                    10
+                  ],
+                  "align": "stretch",
+                  "justify": "center"
+                },
+                "tokens": [
+                  "--line",
+                  "--tx3",
+                  "--p3",
+                  "--tx2",
+                  "--p3"
+                ],
+                "attrs": {
+                  "class": "slot s-queued sel",
+                  "role": "button",
+                  "aria-pressed": "true"
+                },
+                "notes": "Queued, OPEN. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --tx3. Hover: background --p3. SELECTED: padding-top 7, padding-bottom 8, background --p3, border-colour --tx2, border-style solid.",
+                "children": [
+                  {
+                    "id": "slo-q-line",
+                    "kind": "row",
+                    "selector": ".sl1",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "layout": {
+                      "gap": 7,
+                      "align": "center"
+                    },
+                    "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                    "children": [
+                      {
+                        "id": "slo-q-num",
+                        "kind": "text",
+                        "text": "8",
+                        "selector": ".num",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": 13,
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx3"
+                        ],
+                        "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                      },
+                      {
+                        "id": "slo-q-title",
+                        "kind": "text",
+                        "text": "Wave ship checklist",
+                        "selector": ".ttl",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx"
+                        ],
+                        "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 650, colour --tx. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                      },
+                      {
+                        "id": "slo-q-chip",
+                        "kind": "custom",
+                        "text": "Queued",
+                        "selector": ".chip.c-queued",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "hug",
+                          "h": 20
+                        },
+                        "layout": {
+                          "padding": [
+                            0,
+                            7
+                          ],
+                          "align": "center"
+                        },
+                        "tokens": [
+                          "--inset",
+                          "--tx2"
+                        ],
+                        "notes": "Status chip, only on the SELECTED slot (replaces the slim right cluster): 20px high, padding 0 7px, radius 3, 11.5px / 650, nowrap. Colours: bg --inset, text --tx2."
+                      }
+                    ]
+                  },
+                  {
+                    "id": "slo-q-ln",
+                    "kind": "row",
+                    "selector": ".ln.wrap",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug",
+                      "minH": 18
+                    },
+                    "layout": {
+                      "gap": 6,
+                      "align": "center"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Detail line: flex row, gap 6, min-height 18, 12px, colour --tx2. ",
+                    "children": [
+                      {
+                        "id": "slo-q-t",
+                        "kind": "text",
+                        "text": "Queued. Starts when a lane frees up.",
+                        "selector": "span",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx2"
+                        ],
+                        "notes": "wraps"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "slot-later-open",
+                "kind": "custom",
+                "selector": ".slot.s-later.sel",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug",
+                  "minH": 30
+                },
+                "layout": {
+                  "gap": 6,
+                  "padding": [
+                    7,
+                    8,
+                    8,
+                    10
+                  ],
+                  "align": "stretch",
+                  "justify": "center"
+                },
+                "tokens": [
+                  "--line",
+                  "--tx3",
+                  "--p3",
+                  "--tx2",
+                  "--p3"
+                ],
+                "attrs": {
+                  "class": "slot s-later sel",
+                  "role": "button",
+                  "aria-pressed": "true"
+                },
+                "notes": "Later, OPEN. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --tx3. Hover: background --p3. SELECTED: padding-top 7, padding-bottom 8, background --p3, border-colour --tx2, border-style solid.",
+                "children": [
+                  {
+                    "id": "slo-lt-line",
+                    "kind": "row",
+                    "selector": ".sl1",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "layout": {
+                      "gap": 7,
+                      "align": "center"
+                    },
+                    "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                    "children": [
+                      {
+                        "id": "slo-lt-num",
+                        "kind": "text",
+                        "text": "7",
+                        "selector": ".num",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": 13,
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx3"
+                        ],
+                        "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                      },
+                      {
+                        "id": "slo-lt-title",
+                        "kind": "text",
+                        "text": "Phone 4-tab shell",
+                        "selector": ".ttl",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx"
+                        ],
+                        "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 650, colour --tx. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                      },
+                      {
+                        "id": "slo-lt-chip",
+                        "kind": "custom",
+                        "text": "Next wave",
+                        "selector": ".chip.c-later",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "hug",
+                          "h": 20
+                        },
+                        "layout": {
+                          "padding": [
+                            0,
+                            7
+                          ],
+                          "align": "center"
+                        },
+                        "tokens": [
+                          "--inset",
+                          "--tx2"
+                        ],
+                        "notes": "Status chip, only on the SELECTED slot (replaces the slim right cluster): 20px high, padding 0 7px, radius 3, 11.5px / 650, nowrap. Colours: bg --inset, text --tx2."
+                      }
+                    ]
+                  },
+                  {
+                    "id": "slo-lt-ln",
+                    "kind": "row",
+                    "selector": ".ln.wrap",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug",
+                      "minH": 18
+                    },
+                    "layout": {
+                      "gap": 6,
+                      "align": "center"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Detail line: flex row, gap 6, min-height 18, 12px, colour --tx2. ",
+                    "children": [
+                      {
+                        "id": "slo-lt-t",
+                        "kind": "text",
+                        "text": "Moved to wave 4.",
+                        "selector": "span",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx2"
+                        ],
+                        "notes": "wraps"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "slot-proposed-open",
+                "kind": "custom",
+                "selector": ".slot.s-proposed.sel",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug",
+                  "minH": 30
+                },
+                "layout": {
+                  "gap": 6,
+                  "padding": [
+                    7,
+                    8,
+                    8,
+                    10
+                  ],
+                  "align": "stretch",
+                  "justify": "center"
+                },
+                "tokens": [
+                  "--line",
+                  "--amber",
+                  "--p3",
+                  "--tx2",
+                  "--p3"
+                ],
+                "attrs": {
+                  "class": "slot s-proposed sel",
+                  "role": "button",
+                  "aria-pressed": "true"
+                },
+                "notes": "Proposed, OPEN: the only slot with an action. Copy numbers come from the card promise {cost, tok, eta, segs}. (The Decide sheet shows the same facts with a slide-to-approve; out of scope here.) Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --amber. Hover: background --p3. SELECTED: padding-top 7, padding-bottom 8, background --p3, border-colour --tx2, border-style solid.",
+                "children": [
+                  {
+                    "id": "slo-p-line",
+                    "kind": "row",
+                    "selector": ".sl1",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug"
+                    },
+                    "layout": {
+                      "gap": 7,
+                      "align": "center"
+                    },
+                    "notes": "Title line: flex row, gap 7, align center, min-width 0.",
+                    "children": [
+                      {
+                        "id": "slo-p-num",
+                        "kind": "text",
+                        "text": "10",
+                        "selector": ".num",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": 13,
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx3"
+                        ],
+                        "notes": "Card number: 11px, color --tx3, width 13px, flex none, text-align right."
+                      },
+                      {
+                        "id": "slo-p-title",
+                        "kind": "text",
+                        "text": "Auto-rollback guard",
+                        "selector": ".ttl",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx"
+                        ],
+                        "notes": "Title: flex 1 1 auto, one line with ellipsis, 13px, weight 650, colour --tx. (landed/queued/later/proposed unselected: weight 500 colour --tx2; active unselected weight 600 --tx; selected weight 650 --tx.)"
+                      },
+                      {
+                        "id": "slo-p-chip",
+                        "kind": "custom",
+                        "text": "Proposed",
+                        "selector": ".chip.c-proposed",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "hug",
+                          "h": 20
+                        },
+                        "layout": {
+                          "padding": [
+                            0,
+                            7
+                          ],
+                          "align": "center"
+                        },
+                        "tokens": [
+                          "--amber-bg",
+                          "--amber"
+                        ],
+                        "notes": "Status chip, only on the SELECTED slot (replaces the slim right cluster): 20px high, padding 0 7px, radius 3, 11.5px / 650, nowrap. Colours: bg --amber-bg, text --amber."
+                      }
+                    ]
+                  },
+                  {
+                    "id": "slo-p-ln",
+                    "kind": "row",
+                    "selector": ".ln.wrap",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug",
+                      "minH": 18
+                    },
+                    "layout": {
+                      "gap": 6,
+                      "align": "center"
+                    },
+                    "tokens": [
+                      "--tx2"
+                    ],
+                    "notes": "Detail line: flex row, gap 6, min-height 18, 12px, colour --tx2. ",
+                    "children": [
+                      {
+                        "id": "slo-p-t",
+                        "kind": "text",
+                        "text": "3 segments, $3.50 cap, 18k tokens, about 25 min. Nothing builds until you approve.",
+                        "selector": "span",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--tx2"
+                        ],
+                        "notes": "wraps"
+                      }
+                    ]
+                  },
+                  {
+                    "id": "slo-p-act",
+                    "kind": "row",
+                    "selector": ".ln",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug",
+                      "minH": 18
+                    },
+                    "layout": {
+                      "gap": 6,
+                      "align": "center",
+                      "justify": "end"
+                    },
+                    "notes": "Action line: spacer (flex 1) then button right-aligned.",
+                    "children": [
+                      {
+                        "id": "slo-p-approve",
+                        "kind": "button",
+                        "text": "Approve Promise",
+                        "selector": ".btn.sm.primary",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "hug",
+                          "h": 24
+                        },
+                        "layout": {
+                          "padding": [
+                            0,
+                            8
+                          ],
+                          "align": "center"
+                        },
+                        "tokens": [
+                          "--mint",
+                          "--on"
+                        ],
+                        "notes": "Small button: height 24, padding 0 8px, radius 4, 12px / 600. Mint fill --mint, border --mint, text --on, no shadow. Click approves: card becomes active, segs = promise.segs (first building), cap added to the wave cap, selection stays."
+                      }
+                    ]
+                  }
+                ]
               }
-            }
+            ]
+          },
+          {
+            "id": "segment-states",
+            "kind": "column",
+            "selector": "(spec-only legend)",
+            "hidden": true,
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "notes": "SPEC-ONLY legend of .seg looks (radius 2, 1px border, flex 1 1 0, 12px/800 glyph colour --on). Default (todo) border --tx3, no fill.",
+            "children": [
+              {
+                "id": "segment-state-landed",
+                "kind": "segment",
+                "selector": ".seg.landed",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "fill"
+                },
+                "tokens": [
+                  "--mint"
+                ],
+                "notes": "landed: bg --mint, border --mint."
+              },
+              {
+                "id": "segment-state-review",
+                "kind": "segment",
+                "selector": ".seg.review",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "fill"
+                },
+                "tokens": [
+                  "--lilac",
+                  "--lilac-bg"
+                ],
+                "notes": "review: bg --lilac, border --lilac, translateY(-2px) with 0 3px 0 -1px --lilac-bg shadow (big: -4px, 0 5px 0 -1px, bobs 2.6s ease-in-out alternate, off under prefers-reduced-motion)."
+              },
+              {
+                "id": "segment-state-hit",
+                "kind": "segment",
+                "selector": ".seg.hit",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "fill"
+                },
+                "tokens": [
+                  "--coral"
+                ],
+                "notes": "hit: bg --coral, border --coral; big strip shows \"!\"."
+              },
+              {
+                "id": "segment-state-building",
+                "kind": "segment",
+                "selector": ".seg.building",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "fill"
+                },
+                "tokens": [
+                  "--sky",
+                  "--sky-dim"
+                ],
+                "notes": "building: border --sky-dim; inner fill anchored bottom, height max(12, pct)%, repeating-linear-gradient(135deg, --sky 0 4px, --sky-dim 4px 8px), height transition .8s."
+              },
+              {
+                "id": "segment-state-todo",
+                "kind": "segment",
+                "selector": ".seg.todo",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "fill"
+                },
+                "tokens": [
+                  "--tx3"
+                ],
+                "notes": "todo: no fill, border --tx3."
+              }
+            ]
           }
         ]
       },
       {
-        "id": "stamp-slot",
-        "kind": "slot",
-        "attrs": {
-          "data-weird-slot": "stamp",
-          "aria-hidden": "true"
-        },
-        "selector": ".shell-v2-slot-stamp",
+        "id": "spend",
+        "kind": "column",
+        "selector": ".spend",
         "anchor": {
-          "mode": "edge",
-          "edge": "end",
-          "offset": {
-            "top": 12,
-            "end": 12
-          }
+          "mode": "flow"
         },
         "size": {
-          "w": 72,
-          "h": 20
+          "w": "fill",
+          "h": "hug"
         },
-        "notes": "Weird-layer slot, empty. Absolute inside the track at top 12 / end 12; this is the box the track row's 80px end padding keeps clear. pointer-events none."
+        "layout": {
+          "gap": 2,
+          "padding": [
+            8,
+            10,
+            9,
+            10
+          ]
+        },
+        "tokens": [
+          "--line"
+        ],
+        "notes": "Footer block under the slots: flex none, 1px top border --line, padding 8px 10px 9px, gap 2. Top spender sorts first.",
+        "children": [
+          {
+            "id": "today-head",
+            "kind": "row",
+            "selector": ".sp-h",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "layout": {
+              "justify": "between",
+              "align": "baseline",
+              "padding": [
+                0,
+                0,
+                4,
+                0
+              ]
+            },
+            "notes": "baseline-aligned row, margin-bottom 4. \"Today\" bold 650.",
+            "children": [
+              {
+                "id": "today-label",
+                "kind": "text",
+                "text": "Today",
+                "selector": "b",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx"
+                ],
+                "notes": "weight 650."
+              }
+            ]
+          },
+          {
+            "id": "today-tiles",
+            "kind": "grid",
+            "selector": ".spend .tiles",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "layout": {
+              "gap": 4,
+              "padding": [
+                0,
+                0,
+                8,
+                0
+              ]
+            },
+            "notes": "Three equal tiles (grid repeat(3, 1fr), gap 4, padding 0 0 8px). Same tile style as the top tiles.",
+            "children": [
+              {
+                "id": "today-landed",
+                "kind": "column",
+                "selector": ".tile",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "padding": [
+                    3,
+                    7,
+                    4,
+                    7
+                  ],
+                  "gap": 0
+                },
+                "tokens": [
+                  "--inset",
+                  "--line",
+                  "--tx3",
+                  "--tx"
+                ],
+                "notes": "Tile: bg --inset, 1px --line, radius 4, padding 3px 7px 4px, min-width 0. Segments landed today.",
+                "children": [
+                  {
+                    "id": "today-landed-label",
+                    "kind": "text",
+                    "text": "Landed",
+                    "selector": "i",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Label: 11px, colour --tx3, italic off, display block."
+                  },
+                  {
+                    "id": "today-landed-value",
+                    "kind": "text",
+                    "text": "14",
+                    "selector": "b",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx"
+                    ],
+                    "notes": "Value: 15px / 700 (colour in notes of the tile)."
+                  }
+                ]
+              },
+              {
+                "id": "today-fixed",
+                "kind": "column",
+                "selector": ".tile",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "padding": [
+                    3,
+                    7,
+                    4,
+                    7
+                  ],
+                  "gap": 0
+                },
+                "tokens": [
+                  "--inset",
+                  "--line",
+                  "--tx3",
+                  "--tx"
+                ],
+                "notes": "Tile: bg --inset, 1px --line, radius 4, padding 3px 7px 4px, min-width 0. Hits fixed in place today.",
+                "children": [
+                  {
+                    "id": "today-fixed-label",
+                    "kind": "text",
+                    "text": "Hits fixed",
+                    "selector": "i",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Label: 11px, colour --tx3, italic off, display block."
+                  },
+                  {
+                    "id": "today-fixed-value",
+                    "kind": "text",
+                    "text": "2",
+                    "selector": "b",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx"
+                    ],
+                    "notes": "Value: 15px / 700 (colour in notes of the tile)."
+                  }
+                ]
+              },
+              {
+                "id": "today-decided",
+                "kind": "column",
+                "selector": ".tile",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug"
+                },
+                "layout": {
+                  "padding": [
+                    3,
+                    7,
+                    4,
+                    7
+                  ],
+                  "gap": 0
+                },
+                "tokens": [
+                  "--inset",
+                  "--line",
+                  "--tx3",
+                  "--tx"
+                ],
+                "notes": "Tile: bg --inset, 1px --line, radius 4, padding 3px 7px 4px, min-width 0. Needs-you decisions made today.",
+                "children": [
+                  {
+                    "id": "today-decided-label",
+                    "kind": "text",
+                    "text": "Decided",
+                    "selector": "i",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx3"
+                    ],
+                    "notes": "Label: 11px, colour --tx3, italic off, display block."
+                  },
+                  {
+                    "id": "today-decided-value",
+                    "kind": "text",
+                    "text": "4",
+                    "selector": "b",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--tx"
+                    ],
+                    "notes": "Value: 15px / 700 (colour in notes of the tile)."
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "spend-head",
+            "kind": "row",
+            "selector": ".sp-h",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug"
+            },
+            "layout": {
+              "justify": "between",
+              "align": "baseline",
+              "padding": [
+                0,
+                0,
+                4,
+                0
+              ]
+            },
+            "notes": "\"Spend\" bold left; right dim \"$total of $cap\" (colour --tx3).",
+            "children": [
+              {
+                "id": "spend-label",
+                "kind": "text",
+                "text": "Spend",
+                "selector": "b",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx"
+                ],
+                "notes": "weight 650."
+              },
+              {
+                "id": "spend-total",
+                "kind": "text",
+                "text": "$14.80 of $25.00",
+                "selector": ".dim",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx3"
+                ],
+                "notes": "sum(spendBy) of project cap."
+              }
+            ]
+          },
+          {
+            "id": "spend-row",
+            "kind": "grid",
+            "selector": ".sp-r",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": 20
+            },
+            "layout": {
+              "gap": 7,
+              "align": "center"
+            },
+            "tokens": [
+              "--tx2",
+              "--tx",
+              "--inset",
+              "--line",
+              "--tx3"
+            ],
+            "notes": "Spend row: grid columns 18px 58px 1fr 40px, gap 7, height 20, 12px, colour --tx2. Columns: face 18, name (nowrap), bar, amount.",
+            "children": [
+              {
+                "id": "spend-row-face",
+                "kind": "icon",
+                "selector": ".av",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": 18,
+                  "h": 18
+                },
+                "tokens": [
+                  "--line"
+                ],
+                "notes": "Agent pixel avatar: 18px square, radius 4, 1px --line border, fill #12101f (raw), 8x8 pixel face in the agent colour (fixtures.agents).",
+                "rawColors": true
+              },
+              {
+                "id": "spend-row-name",
+                "kind": "text",
+                "text": "Hub38",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx2"
+                ],
+                "notes": "Agent name, column 58px."
+              },
+              {
+                "id": "spend-row-bar",
+                "kind": "custom",
+                "selector": ".bar>i",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": 5
+                },
+                "tokens": [
+                  "--inset",
+                  "--line",
+                  "--tx3"
+                ],
+                "notes": "Spend bar: track height 5, radius 3, 1px --line border, bg --inset, overflow hidden; fill = --tx3, width = amount / top-spender amount * 100% (top spender = 100%), transition width .6s."
+              },
+              {
+                "id": "spend-row-amt",
+                "kind": "text",
+                "text": "$4.60",
+                "selector": "em",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": 40,
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--tx"
+                ],
+                "notes": "Amount, right-aligned, colour --tx, normal style, \"$\" + 2 decimals."
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "u1-live-track",
+        "kind": "track",
+        "testid": "shell-v2-track",
+        "sourceFile": "src/BoringShellV2.tsx",
+        "selector": ".shell-v2-track",
+        "attrs": {
+          "data-empty": "present in empty state",
+          "data-compact-error": "present in compact-error state"
+        },
+        "anchor": {
+          "mode": "flow"
+        },
+        "size": {
+          "w": "fill",
+          "h": "hug"
+        },
+        "layout": {
+          "padding": [
+            0,
+            12,
+            4,
+            12
+          ],
+          "gap": 0
+        },
+        "tokens": [
+          "--border"
+        ],
+        "notes": "LEGACY / LIVE Shell v2 (U1 spec, kept verbatim for the delta; hidden by default). This is what src/BoringShellV2.tsx renders today. The MOCK pane above replaces it as the target. Contains the picker, which is ABSENT from the mock (OPEN question, see spec.open). Second child of .shell-v2-frame (below the 48px header). Full width. position: relative so the stamp slot can pin to it. 1px top border in --border. Padding 0 12px 4px. Children stack vertically: chrome slot (6px) then the row; the stamp slot is absolutely placed.",
+        "children": [
+          {
+            "id": "chrome-slot",
+            "kind": "slot",
+            "attrs": {
+              "data-weird-slot": "chrome",
+              "aria-hidden": "true"
+            },
+            "selector": ".shell-v2-slot-chrome",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": 6
+            },
+            "tokens": [
+              "--surface-sunken"
+            ],
+            "notes": "Weird-layer slot (contract for @art U7). Left empty; display block, overflow hidden, pointer-events none. A ::before draws a 1px line at its top in --surface-sunken. Controls never live inside a slot."
+          },
+          {
+            "id": "track-row",
+            "kind": "row",
+            "selector": ".shell-v2-track-row",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug",
+              "minH": 32
+            },
+            "layout": {
+              "gap": 8,
+              "align": "center",
+              "justify": "start",
+              "wrap": false,
+              "padding": [
+                0,
+                80,
+                0,
+                0
+              ]
+            },
+            "notes": "Flex row, items centered, gap 8, min-width 0, min-height 32. padding-inline-end 80px (layout.padding is [top,end,bottom,start] = [0,80,0,0]; end follows writing direction) reserves room for the stamp slot (72px box + 8px). Flex order: title, summary, segments(order 1), picker(order 2) -- so on screen the picker button sits to the RIGHT of the segments. In the narrow layout the row wraps and segments take 100% basis.",
+            "states": {
+              "empty": {
+                "layout": {
+                  "align": "end",
+                  "gap": 8
+                },
+                "notes": "align-items: flex-end so the title baseline sits with the message; title gets padding-block-end 4px."
+              },
+              "compact-error": {
+                "layout": {
+                  "align": "center"
+                },
+                "notes": "Overrides the empty state's flex-end back to center; title padding-block-end 0."
+              },
+              "narrow": {
+                "layout": {
+                  "wrap": true
+                },
+                "notes": "flex-wrap: wrap; segments flex-basis 100% so they drop to their own full-width row under title+summary+picker."
+              }
+            },
+            "children": [
+              {
+                "id": "track-title",
+                "kind": "text",
+                "text": "Promise track",
+                "selector": "h2.shell-v2-track-title",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--t-small",
+                  "--text-2"
+                ],
+                "notes": "h2, flex none, margin 0, font-size --t-small, weight 600, color --text-2. Always shown, including empty state."
+              },
+              {
+                "id": "track-empty",
+                "kind": "column",
+                "selector": ".shell-v2-track-empty",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "layout": {
+                  "gap": 4,
+                  "align": "start",
+                  "padding": [
+                    4,
+                    0
+                  ]
+                },
+                "tokens": [
+                  "--text-2"
+                ],
+                "states": {
+                  "empty": {
+                    "hidden": false
+                  },
+                  "compact-error": {
+                    "hidden": false,
+                    "layout": {
+                      "gap": 8,
+                      "padding": 0
+                    },
+                    "notes": "display flex row, align center, gap 8, no block padding; contains message then Retry button."
+                  }
+                },
+                "notes": "ONLY rendered in the empty state (hidden otherwise; it replaces summary/picker/segments). Grid, justify-items start, gap 4, min-width 0, padding-block 4, color --text-2. Contains: vignette slot, message, optional Retry. ROW HEIGHT: the 160x120 vignette slot is a real block-level grid child (display:block from the generic [data-weird-slot] rule; it is hidden only under data-compact-error), so in the plain empty state the track row grows to roughly 4 + 120 + 4 + gap 4 + message line (~20) + 4 = about 152px, NOT 32px. The title sits at the bottom (align-items flex-end, padding-block-end 4px) beside the message. Draw the empty 160x120 vignette box in the empty-state wireframe.",
+                "children": [
+                  {
+                    "id": "vignette-slot",
+                    "kind": "slot",
+                    "attrs": {
+                      "data-weird-slot": "vignette",
+                      "aria-hidden": "true"
+                    },
+                    "selector": ".shell-v2-slot-vignette",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": 160,
+                      "h": 120
+                    },
+                    "notes": "Weird-layer slot, empty. Hidden (display none) in compact-error.",
+                    "states": {
+                      "compact-error": {
+                        "hidden": true,
+                        "notes": "display none under data-compact-error (css:241)."
+                      }
+                    }
+                  },
+                  {
+                    "id": "track-empty-message",
+                    "kind": "text",
+                    "testid": "shell-v2-track-empty",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug"
+                    },
+                    "tokens": [
+                      "--text-2"
+                    ],
+                    "text": "Promise progress is shown to the owner.",
+                    "notes": "One of (first match wins): not owner -> 'Promise progress is shown to the owner.'; loadError -> 'Could not load Promise progress.'; no feed.status -> 'Loading Promise progress…'; noAuthorizedWork -> 'No authorized work in <scope>'; else 'No scheduled work in <scope> yet'. Appends ' · +<n> exploring' when track.exploring > 0. <scope> = project name or 'all projects'-style label from the shell. <scope> = project.name verbatim (e.g. 'VibeSquad'), or the lowercase literal 'all projects' on Home (the header <strong> shows 'All projects' capitalised; the empty message does not). Exact strings: 'No scheduled work in VibeSquad yet'; 'No authorized work in VibeSquad'; 'No scheduled work in all projects yet'; ' · +2 exploring' appended after it (space, middot, space). Text is 13px (--t-ui, line-height --lh-ui 20px) --text-2. Summary exact: '3/8 done · 1 blocked · 1 held · +2 exploring'; zero counts omitted, '<done>/<total> done' always present (total 0 shows the empty state instead)."
+                  },
+                  {
+                    "id": "track-retry",
+                    "kind": "button",
+                    "text": "Retry",
+                    "selector": ".shell-v2-link",
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug",
+                      "minH": 32
+                    },
+                    "tokens": [
+                      "--border",
+                      "--surface-2",
+                      "--text-1"
+                    ],
+                    "notes": "Only when loadError. Calls feed.refresh. Standard frame button: min-height 32, padding 3px 10px, 1px --border, radius 4, bg --surface-2, color --text-1, white-space nowrap; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1.",
+                    "hidden": true,
+                    "states": {
+                      "empty-load-error": {
+                        "hidden": false,
+                        "notes": "Empty state + loadError: Retry is shown even when data-compact-error is off (e.g. below 768px)."
+                      },
+                      "compact-error": {
+                        "hidden": false
+                      }
+                    }
+                  }
+                ],
+                "hidden": true
+              },
+              {
+                "id": "track-summary",
+                "kind": "button",
+                "testid": "shell-v2-track-summary",
+                "selector": ".shell-v2-summary",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug",
+                  "minH": 32
+                },
+                "tokens": [
+                  "--border",
+                  "--surface-2",
+                  "--text-1",
+                  "--text-3"
+                ],
+                "text": "3/8 done · 1 blocked · 1 held · +2 exploring",
+                "notes": "Hidden in empty state. Flex none, tabular-nums. Text = '<done>/<total> done' then ' · <n> blocked', ' · <n> held', ' · +<n> exploring' (each only when > 0), then ' · all held' when the project is held and ' · not refreshed' when feed.error. Disabled (no jump target or no project): transparent bg and border, color --text-1, default cursor. Enabled: click selects the jump card (first blocked, else first active, else first held) and opens its lane; title attr 'Open <lane> (first blocked, running or held card)'. ENABLED look: the standard frame button: bg --surface-2, 1px solid --border, radius 4, color --text-1, padding 3px 10px, min-height 32, 13px text (--t-ui, inherited), nowrap, cursor pointer; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1. Disabled differs only in bg/border/cursor: transparent bg, transparent border, color stays --text-1 (the generic disabled --text-3 is overridden), cursor default.",
+                "states": {
+                  "empty": {
+                    "hidden": true,
+                    "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+                  },
+                  "compact-error": {
+                    "hidden": true,
+                    "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+                  }
+                }
+              },
+              {
+                "id": "track-segments",
+                "kind": "row",
+                "selector": ".shell-v2-segments[role=group]",
+                "attrs": {
+                  "role": "group",
+                  "aria-label": "Promise cards"
+                },
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": "hug",
+                  "minW": 0
+                },
+                "layout": {
+                  "gap": 2,
+                  "align": "center",
+                  "overflow": "hidden"
+                },
+                "notes": "Flex 1 1 0 (takes all free width), order 1, gap 2, overflow hidden (excess segments clip; the picker is the way to reach them). One segment per scheduler work item, in scheduler order. Narrow layout: flex-basis 100%.",
+                "children": [
+                  {
+                    "id": "segment",
+                    "kind": "segment",
+                    "testid": "shell-v2-segment",
+                    "selector": "button.shell-v2-segment",
+                    "attrs": {
+                      "data-tone": "done|run|blocked|held|wait",
+                      "aria-pressed": "selected card",
+                      "aria-label": "<title>",
+                      "title": "<card name> · <lane> · <state>"
+                    },
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": 24,
+                      "minW": 10,
+                      "minH": 24
+                    },
+                    "layout": {
+                      "padding": [
+                        5,
+                        0
+                      ]
+                    },
+                    "tokens": [
+                      "--text-3",
+                      "--st-done",
+                      "--st-run",
+                      "--st-err",
+                      "--st-attn",
+                      "--surface-3",
+                      "--text-1"
+                    ],
+                    "notes": "Repeated per work item (one block here stands for all). Button, flex 1 1 0 so all segments share width equally, min 10px wide, 24px tall, padding 5px 0, no border, radius 3, transparent bg. Contains one <i> bar: display block, height 100%, radius 2, 2px solid border in --seg, box-sizing border-box. --seg by tone: wait=--text-3 (default, hollow), done=--st-done, run=--st-run, blocked=--st-err, held=--st-attn. Shape as well as color: done = filled at 0.6 opacity; run = filled; blocked = 135deg stripes (3px --seg, 3px transparent); held = dashed border; wait = hollow. Selected (aria-pressed true): bg --surface-3 + 2px --text-1 outline offset -1. Hover: bg --surface-3. Click toggles selection (click again deselects). SELECTION: no card is selected by default; `selected` comes from the parent (picker click, summary jump, segment click). At most one segment has aria-pressed=true: bg --surface-3 on the 24px button box plus a 2px solid --text-1 outline, offset -1px (drawn inside the button edge, around the full 24px box). The inner bar is unchanged. DONE OPACITY: opacity 0.6 is on the inner <i> bar element itself, so both its --st-done fill and its 2px --st-done border are dimmed; the selected outline/bg on the button is NOT dimmed. STRIPES (blocked): background on the <i>: repeating-linear-gradient(135deg, --st-err 0 3px, transparent 3px 6px). Period is 6px along the 135deg gradient axis (3px color, 3px clear), so stripes are diagonal and the horizontal repeat is about 8.5px; the 2px solid --st-err border stays solid around it. HELD: same 2px border but dashed, no fill. WAIT: 2px solid --text-3 border, transparent fill. WIDTH RULE: flex 1 1 0, min-width 10px, NO max-width; with few cards each segment stretches: width = (free width - 2px*(n-1))/n, e.g. 3 cards in 480px free = ~159px each. When n*10 + gaps exceeds the free width the container clips (overflow hidden) and the rest are reachable only via the picker."
+                  },
+                  {
+                    "id": "segment-fold",
+                    "kind": "segment",
+                    "text": "<n> done",
+                    "selector": "span.shell-v2-segment.shell-v2-segment-fold",
+                    "attrs": {
+                      "data-tone": "done",
+                      "title": "<n> finished",
+                      "class": "shell-v2-segment shell-v2-segment-fold"
+                    },
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": 24,
+                      "minW": 10,
+                      "minH": 24
+                    },
+                    "layout": {
+                      "padding": [
+                        5,
+                        0
+                      ]
+                    },
+                    "tokens": [
+                      "--st-done",
+                      "--text-1",
+                      "--t-small"
+                    ],
+                    "states": {
+                      "folded": {
+                        "hidden": false
+                      }
+                    },
+                    "notes": "Only in the folded state (more than 24 work items and more than 1 done): a non-interactive span replacing all done segments, placed first. NOT a button, no testid. Live node carries BOTH classes `shell-v2-segment shell-v2-segment-fold` (BoringShellV2.tsx:329). CASCADE: `.shell-v2-frame .shell-v2-segment` (2 classes) beats `.shell-v2-segment-fold` (1 class) on every property both set, so the real box is the segment box: flex 1 1 0 (NOT flex none), min-width 10, min-height 24, height 24 (NOT auto), padding 5px 0 (NOT 2px 8px), border 0 (the 1px --st-done border LOSES), border-radius 3px, transparent bg. Only properties the segment rule does not set survive from the fold rule: max-width none, color --text-1, font-size --t-small (12px), white-space nowrap. Result: a flexible 24px-tall chip that shares width with the other segments (width = free/n like them), text '<n> done' unbordered, may clip when narrow.",
+                    "hidden": true
+                  }
+                ],
+                "states": {
+                  "empty": {
+                    "hidden": true,
+                    "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+                  },
+                  "compact-error": {
+                    "hidden": true,
+                    "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+                  }
+                }
+              },
+              {
+                "id": "picker",
+                "kind": "column",
+                "selector": ".shell-v2-picker",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "notes": "[OPEN: absent from final mock, owner Q pending] Hidden in empty state. position: relative, flex none, order 2 (right of the segments). Arrow/Escape keys handled on the wrapper (onPickerKey). Narrow layout: position static so the list anchors to the track instead.",
+                "children": [
+                  {
+                    "id": "picker-toggle",
+                    "kind": "button",
+                    "testid": "shell-v2-picker-toggle",
+                    "text": "Cards (<n>)",
+                    "selector": ".shell-v2-link",
+                    "attrs": {
+                      "aria-expanded": "pickerOpen",
+                      "aria-controls": "shell-v2-picker-list"
+                    },
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "hug",
+                      "h": "hug",
+                      "minH": 32
+                    },
+                    "tokens": [
+                      "--border",
+                      "--surface-2",
+                      "--text-1"
+                    ],
+                    "notes": "[OPEN: absent from final mock, owner Q pending] n = unresolved (non-done) cards for the project. Standard frame button. Toggles the list."
+                  },
+                  {
+                    "id": "picker-list",
+                    "kind": "column",
+                    "testid": "shell-v2-picker-list",
+                    "selector": "ul.shell-v2-picker-list",
+                    "attrs": {
+                      "id": "shell-v2-picker-list",
+                      "aria-label": "Unresolved Promise cards"
+                    },
+                    "anchor": {
+                      "mode": "edge",
+                      "edge": "end",
+                      "offset": {
+                        "top": 0,
+                        "end": 0
+                      }
+                    },
+                    "size": {
+                      "w": {
+                        "css": "min(26rem, calc(100vw - 24px))"
+                      },
+                      "maxH": 320
+                    },
+                    "layout": {
+                      "gap": 2,
+                      "padding": 4,
+                      "overflow": "auto"
+                    },
+                    "tokens": [
+                      "--surface-1",
+                      "--border-strong"
+                    ],
+                    "states": {
+                      "picker-open": {
+                        "hidden": false,
+                        "notes": "Rendered only when open."
+                      },
+                      "narrow": {
+                        "anchor": {
+                          "mode": "edge",
+                          "offset": {
+                            "start": 12,
+                            "end": 12
+                          }
+                        },
+                        "size": {
+                          "w": "fill"
+                        },
+                        "notes": "Spans the track: inset-inline 12px, width auto, anchored to the track (picker is position static)."
+                      }
+                    },
+                    "notes": "[OPEN: absent from final mock, owner Q pending] Hidden unless picker-open. Absolute, z-index 3, inset-block-start 100% (just under the toggle) with 4px top margin, inset-inline-end 0 (right-aligned to the picker). Width min(26rem, 100vw-24px); max-height min(20rem, 50vh) (shown as 320 max here); padding 4, gap 2, vertical scroll, no list bullets, bg --surface-1, 1px --border-strong, radius 4, shadow 0 6px 18px #0004. OVERFLOW/STACKING: the list overlays content below the frame (the main area); the track has no overflow clip. z-index 3 inside the frame, which is itself position:relative z-index 3 in the shell grid, so it stacks above .boring-main. Right edge aligns to the Cards button's right edge (wide); width 26rem (416px) max; scrolls vertically past 320px (or 50vh). Items sit in <li> (no bullets) in a grid with gap 2px, padding 4px. Narrow: spans the track (inset-inline 12px relative to the track).",
+                    "children": [
+                      {
+                        "id": "picker-item",
+                        "kind": "button",
+                        "testid": "shell-v2-picker-item",
+                        "selector": ".shell-v2-picker-list button",
+                        "attrs": {
+                          "data-state": "<work state>",
+                          "aria-pressed": "selected card"
+                        },
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug",
+                          "minH": 32
+                        },
+                        "layout": {
+                          "gap": 0,
+                          "align": "start"
+                        },
+                        "tokens": [
+                          "--surface-2",
+                          "--border"
+                        ],
+                        "notes": "[OPEN: absent from final mock, owner Q pending] Repeated per unresolved card, inside an <li>. Full-width grid button, one column, text start-aligned. Selected: 2px --text-1 outline offset -1. Click selects the card, closes the list, and focuses the card action. STYLE: no item-specific rule; it is the standard frame button: padding 3px 10px, min-height 32, 1px solid --border, radius 4, bg --surface-2, color --text-1, nowrap, 13px font (--t-ui) inherited (Plus Jakarta Sans), hover bg --surface-3 + border --border-strong. Inner layout is a one-column grid: name (13px --text-1, line-height 20px, ellipsis) over meta (12px --text-2, line-height 16px), gap 0, left-aligned; height about 44px (20 + 16 + 3+3 padding + 1+1 border). Selected adds a 2px --text-1 outline offset -1.",
+                        "children": [
+                          {
+                            "id": "picker-item-name",
+                            "kind": "text",
+                            "selector": ".shell-v2-picker-name",
+                            "anchor": {
+                              "mode": "flow"
+                            },
+                            "size": {
+                              "w": "fill",
+                              "h": "hug"
+                            },
+                            "layout": {
+                              "overflow": "hidden"
+                            },
+                            "text": "<nextAction | promiseRef | workId>",
+                            "notes": "[OPEN: absent from final mock, owner Q pending] Single line, ellipsis on overflow, max-width 100% (width fill)."
+                          },
+                          {
+                            "id": "picker-item-meta",
+                            "kind": "text",
+                            "selector": ".shell-v2-picker-meta",
+                            "anchor": {
+                              "mode": "flow"
+                            },
+                            "size": {
+                              "w": "hug",
+                              "h": "hug"
+                            },
+                            "tokens": [
+                              "--text-2",
+                              "--t-small"
+                            ],
+                            "text": "<lane> · <state>",
+                            "notes": "[OPEN: absent from final mock, owner Q pending] With a project selected: '<laneLabel> · <state>'. On Home (no project): '<laneLabel> · <project> · <state>'. Color --text-2, size --t-small."
+                          }
+                        ]
+                      }
+                    ],
+                    "hidden": true
+                  }
+                ],
+                "states": {
+                  "empty": {
+                    "hidden": true,
+                    "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+                  },
+                  "compact-error": {
+                    "hidden": true,
+                    "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "stamp-slot",
+            "kind": "slot",
+            "attrs": {
+              "data-weird-slot": "stamp",
+              "aria-hidden": "true"
+            },
+            "selector": ".shell-v2-slot-stamp",
+            "anchor": {
+              "mode": "edge",
+              "edge": "end",
+              "offset": {
+                "top": 12,
+                "end": 12
+              }
+            },
+            "size": {
+              "w": 72,
+              "h": 20
+            },
+            "notes": "Weird-layer slot, empty. Absolute inside the track at top 12 / end 12; this is the box the track row's 80px end padding keeps clear. pointer-events none."
+          }
+        ],
+        "hidden": true
       }
     ]
   },
@@ -628,7 +3286,314 @@
     },
     "shadow": "0 6px 18px #0004 (picker list; not themed)"
   },
+  "mockTokenValues": {
+    "note": "Resolved from the mock :root (dark, default) and [data-theme=\"light\"]. Alpha hex is #RRGGBBAA; the dark --p1 is rgba(23,26,44,.93). Type: body 13px/1.35 Inter, \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, -apple-system, sans-serif; font-variant-numeric tabular-nums. Dim text is colour, never opacity. One UI font.",
+    "dark": {
+      "--bg": "#0e0f1d",
+      "--p1": "rgba(23,26,44,.93) (solid #171a2c = --p1s)",
+      "--p2": "#1e2239",
+      "--p3": "#2a2f4e",
+      "--inset": "#10121e",
+      "--line": "#2e3454",
+      "--hi": "#343a5c",
+      "--lo": "#07080f",
+      "--tx": "#eceafa",
+      "--tx2": "#b6bad8",
+      "--tx3": "#8f95ba",
+      "--mint": "#5fe3c0",
+      "--mint-bg": "#123029",
+      "--lilac": "#b9a2ff",
+      "--lilac-bg": "#2a2350",
+      "--sky": "#6cc4ff",
+      "--sky-dim": "#3f86bd",
+      "--sky-bg": "#132b41",
+      "--coral": "#ff8a9f",
+      "--coral-bg": "#3b1a27",
+      "--amber": "#f5d76e",
+      "--amber-bg": "#342c12",
+      "--on": "#0e0f1d",
+      "--owner": "#272c55",
+      "--stage": "#0a0b14",
+      "--shadow": "0 14px 34px rgba(0,0,0,.55)"
+    },
+    "light": {
+      "--bg": "#e4e1f1",
+      "--p1": "rgba(247,246,252,.93) (solid #f7f6fc = --p1s)",
+      "--p2": "#ffffff",
+      "--p3": "#e3dff4",
+      "--inset": "#dfdcee",
+      "--line": "#bdb8d6",
+      "--hi": "#ffffff",
+      "--lo": "#a9a3c6",
+      "--tx": "#17152b",
+      "--tx2": "#3d3a5c",
+      "--tx3": "#57547c",
+      "--mint": "#0a7a63",
+      "--mint-bg": "#d3f3ea",
+      "--lilac": "#5b3fc4",
+      "--lilac-bg": "#e6defc",
+      "--sky": "#0b6aa8",
+      "--sky-dim": "#5aa3d3",
+      "--sky-bg": "#d8ecfa",
+      "--coral": "#b8234a",
+      "--coral-bg": "#fde0e7",
+      "--amber": "#8a5a00",
+      "--amber-bg": "#fbeec2",
+      "--on": "#ffffff",
+      "--owner": "#dfe3ff",
+      "--stage": "#cdc9e2",
+      "--shadow": "0 14px 30px rgba(30,25,60,.22)"
+    }
+  },
   "fixtures": [
+    {
+      "name": "vibesquad-wave3",
+      "note": "Default. Project VibeSquad, wave 3 \"Try-first loop\", kickoff 7, cap $25, selected card 6. Card sample (n, title, status, segs): 1 Preview port done LLL; 2 Promise cards done LLL; 3 Lane isolation done L(hub38)L(mochi9)L(hub38); 4 Fix-forward loop active L L R(stu11) R(lin19); 5 Hit-tag overlay active L B(mochi9,72) B(stu11,40) todo; 6 Undo toast 8s active L L H(hub38) B(pax07,55); 7 Phone 4-tab shell active B(pax07,35) B(lin19,20) todo todo; 8 Wave ship checklist queued todo*3; 9 Hold button queued todo*2; 10 Auto-rollback guard proposed {cost 3.5, 18k tok, 25 min, 3 segs}; 11 Light theme proposed {2, 12k, 20 min, 2 segs}. Card order is by n; the divider follows card 7 (kickoff).",
+      "selected": 6,
+      "expect": {
+        "tiles": {
+          "Built": "58%",
+          "Cards": "3/9",
+          "Scope": "+2",
+          "Live": "5"
+        },
+        "kickoffDivider": "kickoff scope above, 2 added since",
+        "waveLabel": "Wave 3",
+        "today": {
+          "landed": 14,
+          "fixed": 2,
+          "decided": 4
+        },
+        "spendHeader": "$14.80 of $25.00",
+        "spendRows": [
+          {
+            "agent": "Hub38",
+            "amount": "$4.60"
+          },
+          {
+            "agent": "Stu11",
+            "amount": "$3.90"
+          },
+          {
+            "agent": "Mochi9",
+            "amount": "$2.40"
+          },
+          {
+            "agent": "Pax07",
+            "amount": "$1.50"
+          },
+          {
+            "agent": "Trinity",
+            "amount": "$1.50"
+          },
+          {
+            "agent": "Lin19",
+            "amount": "$0.90"
+          }
+        ],
+        "slots": [
+          {
+            "num": 1,
+            "title": "Preview port",
+            "state": "landed",
+            "right": "mini strip: 1 landed block"
+          },
+          {
+            "num": 2,
+            "title": "Promise cards",
+            "state": "landed",
+            "right": "mini strip: 1 landed block"
+          },
+          {
+            "num": 3,
+            "title": "Lane isolation",
+            "state": "landed",
+            "right": "mini strip: 1 landed block"
+          },
+          {
+            "num": 4,
+            "title": "Fix-forward loop",
+            "state": "review",
+            "right": "2 face(s) + mini strip of 4 segs"
+          },
+          {
+            "num": 5,
+            "title": "Hit-tag overlay",
+            "state": "building",
+            "right": "2 face(s) + mini strip of 4 segs"
+          },
+          {
+            "num": 6,
+            "title": "Undo toast 8s",
+            "state": "hit",
+            "chip": "Hit 72%",
+            "nowLines": [
+              "Hub38: Fixing your hit on segment 3",
+              "Pax07: Building segment 4, 55%"
+            ]
+          },
+          {
+            "num": 7,
+            "title": "Phone 4-tab shell",
+            "state": "building",
+            "right": "2 face(s) + mini strip of 4 segs"
+          },
+          {
+            "num": 8,
+            "title": "Wave ship checklist",
+            "state": "queued",
+            "right": "0 face(s) + mini strip of 3 segs"
+          },
+          {
+            "num": 9,
+            "title": "Hold button",
+            "state": "queued",
+            "right": "0 face(s) + mini strip of 2 segs"
+          },
+          {
+            "num": 10,
+            "title": "Auto-rollback guard",
+            "state": "proposed",
+            "right": "$3.50"
+          },
+          {
+            "num": 11,
+            "title": "Light theme",
+            "state": "proposed",
+            "right": "$2.00"
+          }
+        ]
+      }
+    },
+    {
+      "name": "vibesquad-ship-held",
+      "note": "After need n3 answered \"Yes, ship\" (decide()): card 7 status later (moves to wave 4); ship on (the Ship-wave toggle alone only flips ship and never sets later). Card 7 renders as later; selection falls to 6 if it was 7. Accepted count drops to 8, so Scope = +1.",
+      "selected": 6,
+      "expect": {
+        "tiles": {
+          "Built": "64%",
+          "Cards": "3/8",
+          "Scope": "+1",
+          "Live": "5"
+        },
+        "kickoffDivider": "kickoff scope above, 1 added since",
+        "waveLabel": "Wave 3",
+        "today": {
+          "landed": 14,
+          "fixed": 2,
+          "decided": 4
+        },
+        "spendHeader": "$14.80 of $25.00",
+        "spendRows": [
+          {
+            "agent": "Hub38",
+            "amount": "$4.60"
+          },
+          {
+            "agent": "Stu11",
+            "amount": "$3.90"
+          },
+          {
+            "agent": "Mochi9",
+            "amount": "$2.40"
+          },
+          {
+            "agent": "Pax07",
+            "amount": "$1.50"
+          },
+          {
+            "agent": "Trinity",
+            "amount": "$1.50"
+          },
+          {
+            "agent": "Lin19",
+            "amount": "$0.90"
+          }
+        ],
+        "slots": [
+          {
+            "num": 6,
+            "title": "Undo toast 8s",
+            "state": "hit",
+            "chip": "Hit 72%",
+            "nowLines": [
+              "Hub38: Fixing your hit on segment 3",
+              "Pax07: Building segment 4, 55%"
+            ]
+          },
+          {
+            "num": 7,
+            "title": "Phone 4-tab shell",
+            "state": "later",
+            "right": "Wave 4"
+          }
+        ]
+      }
+    },
+    {
+      "name": "studio-site-asleep",
+      "note": "Project Studio site, wave 1 \"Launch page\", shipped/asleep, kickoff 3, cap $10, three done cards, no scope growth: Scope shows \"±0\", no kickoff divider, Live 0 (asleep).",
+      "selected": 1,
+      "expect": {
+        "tiles": {
+          "Built": "100%",
+          "Cards": "3/3",
+          "Scope": "±0",
+          "Live": "0"
+        },
+        "kickoffDivider": null,
+        "waveLabel": "Wave 1",
+        "today": {
+          "landed": 0,
+          "fixed": 0,
+          "decided": 0
+        },
+        "spendHeader": "$1.20 of $10.00",
+        "spendRows": [
+          {
+            "agent": "Mochi9",
+            "amount": "$1.20"
+          }
+        ],
+        "slots": [
+          {
+            "num": 1,
+            "title": "Hero and headline",
+            "state": "landed",
+            "chip": "Landed"
+          },
+          {
+            "num": 2,
+            "title": "Waitlist form",
+            "state": "landed",
+            "right": "mini strip: 1 landed block"
+          },
+          {
+            "num": 3,
+            "title": "Publish",
+            "state": "landed",
+            "right": "mini strip: 1 landed block"
+          }
+        ]
+      }
+    },
+    {
+      "name": "agents",
+      "note": "Agent colours for the 8x8 pixel faces (face shapes in the mock FACES table; not reproduced).",
+      "agents": {
+        "overlord": "#5fe3c0",
+        "riff": "#b9a2ff",
+        "bugs": "#ff8a9f",
+        "trinity": "#5fe3c0",
+        "hub38": "#ffb86b",
+        "stu11": "#ff9ad5",
+        "mochi9": "#9be07a",
+        "pax07": "#f5d76e",
+        "lin19": "#8fb8ff"
+      }
+    }
+  ],
+  "u1Fixtures": [
     {
       "name": "mixed",
       "project": "VibeSquad",
@@ -740,6 +3705,98 @@
       "expect": {
         "message": "No scheduled work in all projects yet"
       }
+    }
+  ],
+  "delta": {
+    "note": "U1 = live Shell v2 code (src/BoringShellV2.tsx) as of 58e072cd; MOCK = final cockpit target. @desk: rows say what changes.",
+    "rows": [
+      {
+        "area": "Placement/shape",
+        "u1": "Full-width one-row band under the 48px frame header: title, summary button, segment row, Cards picker; 1px top border; 80px stamp gutter",
+        "mock": "304px left PANE of the cockpit: header, 4 tiles, zoom slot list, footer (Today tiles + Spend)"
+      },
+      {
+        "area": "Per-card display",
+        "u1": "One segment BUTTON per card (24px high, min-width 10) coloured by tone; fold chip \"<n> done\" when >24 cards",
+        "mock": "Zoom slots: the selected card opens, the rest are slim; no folding (list scrolls with hidden scrollbar)"
+      },
+      {
+        "area": "Segments",
+        "u1": "Segment = one whole card",
+        "mock": "Segment = a build segment INSIDE a card (landed / review / building / hit / todo); mini strip (62x10) when slim, big strip (22 high) when open"
+      },
+      {
+        "area": "Slot states",
+        "u1": "tone: done | run | blocked | held | wait (from work.state)",
+        "mock": "landed | review | building | hit | queued | proposed | later (derived: cstate()); proposed has cost + Approve Promise; later shows \"Wave N+1\"; active shows segments + per-agent now-lines"
+      },
+      {
+        "area": "Summary",
+        "u1": "\"1/5 done · 1 blocked · 1 held · +2 exploring\" button that jumps to the first blocked card",
+        "mock": "Tiles Built% / Cards done/accepted / Scope +N / Live count; no jump button, no summary text"
+      },
+      {
+        "area": "Scope growth",
+        "u1": "\"+N exploring\" in the summary",
+        "mock": "Scope tile \"+N\" plus an amber dashed kickoff divider in the list"
+      },
+      {
+        "area": "Money / agents",
+        "u1": "none",
+        "mock": "Footer: Today tiles (Landed / Hits fixed / Decided) + per-agent Spend bars + \"$spent of $cap\""
+      },
+      {
+        "area": "Wave",
+        "u1": "none",
+        "mock": "\"Wave N\" label in the pane header"
+      },
+      {
+        "area": "Picker",
+        "u1": "\"Cards (N)\" button opens a list of non-done cards",
+        "mock": "ABSENT (selection is by clicking slots). OPEN, see spec.open"
+      },
+      {
+        "area": "Empty / load-error / compact-error",
+        "u1": "Empty message (\"No scheduled work in X yet\"), Retry link, vignette slot",
+        "mock": "Not drawn (the mock has no empty or error state); keep U1 behaviour until the owner says otherwise"
+      },
+      {
+        "area": "Weird-layer slots",
+        "u1": "chrome slot (6px), vignette, stamp (72px)",
+        "mock": "None drawn; keep the U1 contract until @art decides"
+      },
+      {
+        "area": "Tokens",
+        "u1": "--surface-*, --border, --text-*, --st-*; Plus Jakarta Sans; 12/13px",
+        "mock": "--p1/p2/p3, --inset, --line, --tx/2/3, --mint/lilac/sky/coral/amber(+ -bg); Inter / Segoe UI; 13px body (see mockTokenValues). Not yet mapped to live tokens."
+      },
+      {
+        "area": "Dropped (owner)",
+        "u1": "n/a",
+        "mock": "A per-agent clip view was dropped by the owner; nothing for it is specced in this file"
+      }
+    ]
+  },
+  "open": [
+    {
+      "id": "picker",
+      "ask": "owner Q: picker dropped or only absent from mock",
+      "detail": "The Cards (N) picker (u1-live-track > picker) does not appear in VibeSquad_Cockpit_Final.html. Kept in this spec under u1-live-track, marked [OPEN]. Mock selection is click-a-slot; the Swarm lane buttons in the inspector also select a card. Do NOT delete or build until the owner answers."
+    },
+    {
+      "id": "token-mapping",
+      "ask": "Map mock tokens (--p1.. --tx..) to the live Shell v2 tokens or adopt the mock set",
+      "detail": "No 1:1 table exists; the dark values differ (e.g. mock --line #2e3454 vs live --border #2b2b38)."
+    },
+    {
+      "id": "empty-error-states",
+      "ask": "What does the cockpit track show with no cards / load error?",
+      "detail": "The mock only has populated projects (Studio site is asleep but has cards)."
+    },
+    {
+      "id": "later-trigger",
+      "ask": "What moves a card to \"later\" besides the n3 \"Yes, ship\" answer?",
+      "detail": "In the mock only decide() for need n3 \"Yes, ship\" sets card 7 to later; the Ship-wave toggle does not; no other path."
     }
   ]
 }
