@@ -9,7 +9,7 @@ import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
 import { getJudgingSession, isValidProjectSlug, listVersions } from "./playable-versions.mjs";
 import { probeProject } from "./storybook/api.mjs";
 import { inQuietWindow, readQuietHoursConfig } from "./quiet-hours.mjs";
-import { loadRegistry } from "./registry-resolve.mjs";
+import { loadRegistry, registryFault } from "./registry-resolve.mjs";
 import { projectPause, readSchedulerState } from "./studio-scheduler.mjs";
 import { directionOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
@@ -183,5 +183,22 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       },
     };
   }));
-  return { since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(), studioBudget: studioBudgetLabel(scheduler, { env }), projects: cards };
+  return {
+    since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(),
+    studioBudget: studioBudgetLabel(scheduler, { env }), registryFault: registryFaultCard(registry), projects: cards,
+  };
+}
+
+// A whole-registry fault (W2-2 rebuild note §2) freezes allocation for every Squad, so it is ONE loud card for the
+// whole digest, never one per project. The project cards still render; a colliding Squad's pause can't be read.
+export function registryFaultCard(registry) {
+  const fault = registryFault(registry);
+  if (!fault) return null;
+  const names = fault.collisions.join("; ");
+  return {
+    kind: "registry-fault", code: fault.code, collisions: fault.collisions,
+    title: "New work is stopped for every project",
+    text: `The Squad list (teams.json) has names that differ only by capital letters: ${names}. ` +
+      "No new work starts anywhere until one of each pair is renamed. Work already running keeps going.",
+  };
 }

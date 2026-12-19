@@ -6,7 +6,7 @@ import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
 import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
 import { checkpoint, emit, fail, findWork, mutate, projectInfo, projectPause, readSchedulerState, same, teams } from "./studio-scheduler.mjs";
-import { loadRegistry, resolveLane, resolveTeam } from "./registry-resolve.mjs";
+import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 
 export const AUTONOMY_LIVE = true;
 export const DEFAULT_DELIVER_SLOTS = 3;
@@ -483,6 +483,11 @@ export function checkStudioSpawnGate(opts = {}) {
     if (readOnly && !opts.action && !opts.promiseRef &&
         ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
+    // Whole-registry fault (W2-2 rebuild note §2, I4): a case collision makes resolveTeam "ambiguous", so projectPause
+    // and direction can't be read for the colliding Squad. Fail closed before the idea and unmanaged-grant allows: grant
+    // nothing that can write. Read-only roles stay allowed (they can't write; the fault freezes allocation, not reading).
+    const fault = !readOnly && registryFault(cfg);
+    if (fault) return { ...refuse(fault.code), error: fault.error, collisions: fault.collisions };
     const team = opts.team || opts.callerTeam;
     const policy = projectPolicy(cfg, team);
     // One pause rule (projectPause). A corrupt state file still lets the registry's own pause reasons refuse.

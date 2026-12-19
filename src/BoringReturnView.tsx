@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { fetchReturnDigest, readReturnLastSeenAt, writeReturnLastSeenAt, type ReturnProject } from "./returnDigest";
+import { fetchReturnDigest, readReturnLastSeenAt, writeReturnLastSeenAt, type ReturnProject, type ReturnRegistryFault } from "./returnDigest";
 import "./boringReturnView.css";
 
 type Props = {
@@ -139,7 +139,7 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
 
 export function BoringReturnView({ owner, titleId = "return-title", projectIds, onOpenDecide, onOpenProject, onClose }: Props) {
   const projectKey = JSON.stringify(projectIds);
-  const [result, setResult] = useState<{ snapshots: Snapshot[]; studioBudget: string | null } | null>(null);
+  const [result, setResult] = useState<{ snapshots: Snapshot[]; studioBudget: string | null; registryFault: ReturnRegistryFault | null } | null>(null);
   const snapshots = result?.snapshots;
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -161,6 +161,8 @@ export function BoringReturnView({ owner, titleId = "return-title", projectIds, 
           snapshots: digests.flatMap(digest => digest.projects.map(project => ({ project, generatedAt: digest.generatedAt }))),
           studioBudget: digests.reduce<typeof digests[number] | undefined>((latest, digest) =>
             !latest || digest.generatedAt > latest.generatedAt ? digest : latest, undefined)?.studioBudget ?? null,
+          // A whole-registry fault is one card however many per-project digests carry it.
+          registryFault: digests.find(digest => digest.registryFault)?.registryFault ?? null,
         });
       }
     }).catch(() => {
@@ -188,6 +190,12 @@ export function BoringReturnView({ owner, titleId = "return-title", projectIds, 
           {onClose && <button className="return-mark" type="button" onClick={onClose} autoFocus>Close</button>}
         </div>
       </header>
+      {result?.registryFault && (
+        <div className="return-registry-fault" role="alert">
+          <strong>{result.registryFault.title}</strong>
+          <p>{result.registryFault.text}</p>
+        </div>
+      )}
       {result?.studioBudget && <p>{result.studioBudget}</p>}
       {error && (
         <p role="alert">
