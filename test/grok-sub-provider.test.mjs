@@ -12,8 +12,8 @@ import { budgetPool } from '../server/provider-budget.mjs';
 import { ROLE_TABLE } from '../server/role-route.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { matchProviderProcess } from '../runner/health-diag.mjs';
-import { workerRecords } from '../runner/source-guard.mjs';
-import { applyGitShim, readOnlyGitWrite } from '../runner/git-guard.mjs';
+import { reviewToolRefusal, workerRecords } from '../runner/source-guard.mjs';
+import { applyGitShim, readOnlyGitPlan, readOnlyGitWrite } from '../runner/git-guard.mjs';
 import { writeGrokLogin } from './helpers/grok-login.mjs';
 import {
   GROK_SUB_POOL, GROK_SUB_PREFIX, PROVIDERS, ROUTE_POOLS, ROLE_PROVIDER_CHAINS,
@@ -532,6 +532,8 @@ test('readOnlyGitWrite is a fail-closed allowlist: writes, fetch and plumbing re
     ['-c', 'core.pager=touch x', 'log'], ['-c', 'diff.external=sh', 'diff'], ['-c', 'core.fsmonitor=x', 'status'],
     ['-c', 'alias.st=status', 'st'], ['--config-env=core.pager=X', 'log'], ['--exec-path=/x', 'status'],
     ['some-external-tool'], ['lfs', 'push'],
+    // 1219C-G grok r2: --help opens a config-chosen viewer (help.format=web, man.<tool>.cmd).
+    ['commit', '--help'], ['--help', 'status'], ['help', 'log'],
     // idea-2897 L1: helper-running options on allowlisted reads, `=value` forms and abbreviations git expands.
     ['diff', '--ext-diff'], ['diff', '--ext'], ['diff', '--ext-diff=1', 'HEAD'], ['log', '-p', '--ext-diff'],
     ['show', '--textconv', 'HEAD:a'], ['show', '--textc', 'HEAD:a'], ['log', '-p', '--textconv=1'],
@@ -545,7 +547,7 @@ test('readOnlyGitWrite is a fail-closed allowlist: writes, fetch and plumbing re
     ['branch', '--contains', 'abc'], ['branch', '--show-current'], ['branch', '-vv'], ['tag', '-l', 'v*'], ['tag'],
     ['config', 'user.name'], ['config', '--get', 'x.y'], ['config', '--list'], ['config', '-l'], ['config', 'get', 'a.b'],
     ['worktree', 'list'], ['remote'], ['remote', '-v'], ['remote', 'get-url', 'origin'], ['stash', 'list'], ['stash', 'show'],
-    ['reflog'], ['reflog', 'show', 'HEAD'], ['merge-base', 'a', 'b'], ['rev-parse', 'HEAD'], ['commit', '--help'],
+    ['reflog'], ['reflog', 'show', 'HEAD'], ['merge-base', 'a', 'b'], ['rev-parse', 'HEAD'],
     ['reset', '-h'], ['symbolic-ref', 'HEAD'], ['symbolic-ref', '--short', 'HEAD'], ['hash-object', 'f'], ['ls-files'],
     ['ls-tree', 'HEAD'], ['cat-file', '-p', 'HEAD'], ['blame', 'f'], ['grep', '-n', 'x'], ['describe', '--tags'],
     ['shortlog', '-sn'], ['for-each-ref'], ['show-ref'], ['name-rev', 'HEAD'], ['rev-list', '--count', 'HEAD'],
@@ -600,15 +602,83 @@ test('readOnlyGitWrite 1219C-G sol: scoped exact reads, whole-argv scan, gpg, li
     assert.equal(label(argv), null, argv.join(' '));
   }
   // H3: the shim adds --no-textconv etc. after the subcommand word it sees, so an alias for a diff/log reader is refused.
+  // 1219C-G grok r2: every alias is refused (the plan adds its options after the subcommand word git runs).
   const helperAliases = { lg: 'log -p', d: 'diff', st: 'status -s', l: '-c color.ui=never log' };
   const helperLookup = (globals, sub) => helperAliases[sub] ?? null;
-  for (const sub of ['lg', 'd', 'l']) assert.match(label([sub], { lookup: helperLookup }), /an alias for git (log|diff)/, sub);
-  assert.equal(label(['st'], { lookup: helperLookup }), null);
+  for (const sub of ['lg', 'd', 'l', 'st']) assert.match(label([sub], { lookup: helperLookup }), /an alias for git (log|diff|status)/, sub);
   // GIT_DIR in the env does not change the verdict; aliases resolve as git does.
   assert.equal(label(['status'], { env: { GIT_DIR: '/x/.git' } }), null);
   assert.ok(label(['commit'], { env: { GIT_DIR: '/x/.git' } }));
   const aliases = { st: 'status -s', ci: 'commit', co: 'checkout', rr: '-c core.pager=x log', sh: '!touch x', up: 'fetch --all' };
   const aliasLookup = (globals, sub) => aliases[sub] ?? null;
-  assert.equal(label(['st'], { lookup: aliasLookup }), null);
-  for (const sub of ['ci', 'co', 'rr', 'sh', 'up']) assert.ok(label([sub], { lookup: aliasLookup }), sub);
+  for (const sub of ['st', 'ci', 'co', 'rr', 'sh', 'up']) assert.ok(label([sub], { lookup: aliasLookup }), sub);
+});
+
+// 1219C-G grok r2 (rn-b4e6ed9ea871 H1/H2): global options, env and read forms that reach a helper; the shim's plan.
+test('readOnlyGitWrite 1219C-G grok r2: attached -c, config env, status -v, help; stash show -p and hash-object --path read', () => {
+  const lookup = () => null;
+  const label = (argv, opts = {}) => readOnlyGitWrite(argv, { cwd: tmpdir(), env: {}, lookup, ...opts });
+  for (const argv of [['-ccore.fsmonitor=x', 'status'], ['-ccolor.ui=never', 'log'], ['--config-env', 'core.pager=HOME', 'log'],
+    ['-p', 'log'], ['--paginate', 'status'], ['status', '-v'], ['status', '-vv'], ['status', '--verbose'], ['status', '-sv'],
+    ['status', '--ignore-submodules=none'], ['diff', '--submodule=diff'], ['describe', '--dirty'], ['describe', '--broken'],
+    ['-c', 'core.hooksPath=/x', 'status'], ['-c', 'alias.x=status', 'x'], ['-c', 'gpg.program=x', 'log'], ['-c']]) {
+    assert.ok(label(argv), argv.join(' '));
+  }
+  for (const env of [{ GIT_CONFIG_COUNT: '1' }, { GIT_CONFIG_KEY_0: 'core.fsmonitor' }, { GIT_CONFIG_VALUE_0: 'x' },
+    { GIT_CONFIG_PARAMETERS: "'a.b'='c'" }, { GIT_CONFIG: '/x' }, { GIT_CONFIG_GLOBAL: '/x' }, { GIT_CONFIG_SYSTEM: '/x' },
+    { GIT_EXEC_PATH: '/x' }, { GIT_TRACE: '1' }, { GIT_INDEX_FILE: '/x' }, { GIT_UNKNOWN_NEW: '1' }]) {
+    assert.match(label(['status'], { env }), /^GIT_/, Object.keys(env)[0]);
+  }
+  for (const argv of [['stash', 'show', '-p'], ['stash', 'show', '-p', 'stash@{0}'], ['stash', 'list', '-p'], ['status', '-s'],
+    ['status', '-uno'], ['status', '--ignore-submodules=dirty'], ['diff', '--submodule=log'], ['hash-object', '--path', 'a', 'b'],
+    ['hash-object', '--stdin', '--path=a'], ['-c', 'log.showSignature=false', 'log'], ['-c', 'log.showSignature', 'log'], ['describe', '--always'], ['status', '-h']]) {
+    assert.equal(label(argv), null, argv.join(' '));
+  }
+  // `-c log.showSignature` (true) is allowed: the plan's log.showSignature=false comes after it and wins.
+  // Ambient program env is allowed here: the plan unsets it before git runs.
+  assert.equal(label(['diff'], { env: { GIT_EXTERNAL_DIFF: 'x', GIT_PAGER: 'x', GIT_SSH_COMMAND: 'x', GIT_DIR: '/x/.git' } }), null);
+});
+
+test('readOnlyGitPlan 1219C-G grok r2: the worker words stay "${N}" references, overrides come after its globals', () => {
+  const plan = (argv, configNames = []) => readOnlyGitPlan(argv, { cwd: tmpdir(), env: {}, lookup: () => null, configNames });
+  const evalArgv = (p, argv) => {
+    const r = spawnSync('sh', ['-c', `${p}; printf '%s\\0' "$@"`, 'sh', ...argv], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.split('\0').slice(0, -1);
+  };
+  const hostile = ["$(touch /x)", "`id`", "'; rm -rf / #", '"${HOME}"', 'a\nb', '--', '*'];
+  const words = ['-C', 'sub', 'log', '-p', ...hostile];
+  const { plan: p } = plan(words, ["filter.it's.clean", 'diff.x.textconv', 'user.name', 'pager.log']);
+  assert.match(p, /^unset GIT_EXTERNAL_DIFF .*; export GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0; set -- /);
+  for (const w of hostile.filter((x) => x !== '--')) assert.ok(!p.includes(w), `plan inlines ${JSON.stringify(w)}`);
+  const out = evalArgv(p, words);
+  assert.deepEqual(out.slice(0, 2), ['-C', 'sub']);
+  assert.equal(out[2], '--no-pager');
+  const logAt = out.indexOf('log');
+  const cfg = out.slice(3, logAt).filter((w, i) => i % 2 === 1);
+  assert.ok(out.slice(3, logAt).every((w, i) => i % 2 === 1 || w === '-c'));
+  for (const c of ['core.fsmonitor=false', 'core.hooksPath=/dev/null', "filter.it's.clean=", 'diff.x.textconv=', 'pager.log=false',
+    'protocol.allow=never', 'gpg.program=/dev/null/vs-read-only']) assert.ok(cfg.includes(c), c);
+  assert.ok(!cfg.some((c) => c.startsWith('user.name')));
+  assert.deepEqual(out.slice(logAt), ['log', '--no-ext-diff', '--no-textconv', '--no-show-signature', '-p', ...hostile]);
+  // Verb forms get their options after the verb; no-subcommand calls keep the argv as typed.
+  assert.deepEqual(evalArgv(plan(['stash', 'show', '-p']).plan, ['stash', 'show', '-p']).slice(-5), ['stash', 'show', '--no-ext-diff', '--no-textconv', '-p']);
+  assert.deepEqual(evalArgv(plan(['--version']).plan, ['--version']), ['--version']);
+  // Refusals carry no plan; a driver name -c cannot spell is refused.
+  assert.deepEqual(Object.keys(plan(['commit'])), ['label']);
+  assert.match(plan(['status'], ['filter.a=b.clean']).label, /a helper name -c cannot override/);
+});
+
+test('reviewToolRefusal 1219C-G grok r2: a GIT_* command prefix reaches the read-only env policy before git runs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vs-ro-prefix-'));
+  try {
+    const env = { VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1' };
+    const refuse = (command) => reviewToolRefusal({ kind: 'execute', rawInput: { command } }, dir, env);
+    for (const command of ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=x git status',
+      'GIT_CONFIG_PARAMETERS="\'core.pager\'=\'x\'" git log', 'env GIT_EXEC_PATH=/x git status', 'GIT_CONFIG_GLOBAL=$X git status']) {
+      assert.match(refuse(command) ?? '', /vs review read-only: refused `GIT_/, command);
+    }
+    assert.equal(refuse('GIT_PAGER=cat git log -1'), null);
+    assert.equal(refuse('git status'), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
