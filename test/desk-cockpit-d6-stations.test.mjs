@@ -52,7 +52,7 @@ test("station takeover preserves the track and attention, renders Live and Next,
     assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
     assert.equal(await attention.isVisible(), true);
     assert.equal(await monitor.isVisible(), false);
-    const wireframe = strip.getByRole("button", { name: "Wireframe, Next" });
+    const wireframe = strip.getByRole("button", { name: "Release, Next" }); // Wireframe went live (@Dra U2 register); Release is the next unbuilt station
     await wireframe.click();
     const stub = panel.getByText("This station is coming next.");
     await stub.waitFor();

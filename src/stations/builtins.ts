@@ -7,6 +7,7 @@ import { inboxStation } from "./inbox";
 import { squadStation } from "./squad";
 import { storybookStation } from "./storybook";
 import { usageStation } from "./usage";
+import { wireframeStation } from "./wireframe";
 
-[storybookStation, blueprintStation, darkroomStation, galleryStation, conferenceStation, usageStation, inboxStation, squadStation]
+[storybookStation, blueprintStation, darkroomStation, galleryStation, conferenceStation, usageStation, inboxStation, squadStation, wireframeStation]
   .forEach(registerStation);
