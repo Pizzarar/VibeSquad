@@ -3,9 +3,10 @@
 // the station bar and the workspace. Flipping it reads and writes one localStorage key and nothing else.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { StudioLaneStages } from "./laneStage";
+import { useShellV2Workspace } from "./shellV2Workspace";
 import {
   applyPlain, holdTargets, parseSchedulerStatus, PLAIN_EVENT, promiseTrack, readShell, SCHEDULER_STATUS_PATH,
-  SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type ShellMode,
+  SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import "./boringShellV2.css";
 
@@ -18,8 +19,8 @@ const subscribeShell = (notify: () => void) => {
   };
 };
 
-export function useShellMode(): [ShellMode, (mode: ShellMode) => void] {
-  return [useSyncExternalStore(subscribeShell, readShell, () => "classic" as const), writeShell];
+export function useShellMode(): [ShellMode, (mode: ShellMode) => void, boolean] {
+  return [useSyncExternalStore(subscribeShell, readShell, () => "classic" as const), writeShell, useShellV2Workspace()];
 }
 
 /** Keeps html[data-plain] in step with vs.plain (this tab's writes and other tabs'). @art owns the toggle UI. */
@@ -187,7 +188,7 @@ function HoldControls({ targets, resolve, onDone }: {
   );
 }
 
-export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, onOpenLane, onClassic }: {
+export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic }: {
   project: { id: string; name: string } | null;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
@@ -197,12 +198,14 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
   owner: boolean;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;
+  workspace: boolean;
+  selected: string | null;
+  work: SchedulerWork | null;
+  setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
   onClassic: () => void;
 }) {
-  const [selected, setSelected] = useState<string | null>(null);
   const track = promiseTrack(feed.status, project?.id ?? null, stages);
-  const work = feed.status?.work.find(w => w.workId === selected && (!project || w.project.toLowerCase() === project.id.toLowerCase())) ?? null;
   const targetsFor = (status: SchedulerStatus | null) => holdTargets(status, {
     projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
   });
@@ -211,6 +214,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   const empty = track.total === 0;
+  const loadError = owner && feed.error && !feed.status;
   const [pickerOpen, setPickerOpen] = useState(false);
   const [focusAction, setFocusAction] = useState(false);
   const pickerToggle = useRef<HTMLButtonElement | null>(null);
@@ -276,7 +280,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
         {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} />}
         <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
       </header>
-      <div className="shell-v2-track" data-testid="shell-v2-track" data-empty={empty || undefined}>
+      <div className="shell-v2-track" data-testid="shell-v2-track" data-empty={empty || undefined} data-compact-error={(workspace && loadError) || undefined}>
         <span className="shell-v2-slot-chrome" data-weird-slot="chrome" aria-hidden="true" />
         <div className="shell-v2-track-row">
           <h2 className="shell-v2-track-title">Promise track</h2>
@@ -285,12 +289,12 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
               <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />
               <span data-testid="shell-v2-track-empty">
                 {!owner ? "Promise progress is shown to the owner."
-                  : feed.error && !feed.status ? "Could not load Promise progress."
+                  : loadError ? "Could not load Promise progress."
                   : !feed.status ? "Loading Promise progress…"
                   : track.noAuthorizedWork ? `No authorized work in ${scope}` : `No scheduled work in ${scope} yet`}
                 {track.exploring > 0 && ` · +${track.exploring} exploring`}
               </span>
-              {owner && feed.error && !feed.status && <button type="button" className="shell-v2-link" onClick={feed.refresh}>Retry</button>}
+              {loadError && <button type="button" className="shell-v2-link" onClick={feed.refresh}>Retry</button>}
             </div>
           ) : (
             <>

@@ -1,0 +1,155 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+const screenshots = process.env.VS_TEST_SHELL_V2_SCREENSHOTS;
+const work = [
+  { workId: "alpha", project: "vibesquad", lane: "_desk", state: "active", nextAction: "Verify workspace layout", promiseRef: "proposal:prop-13" },
+  { workId: "beta", project: "vibesquad", lane: "_desk", state: "blocked", nextAction: "Review the first pass", promiseRef: "proposal:prop-14" },
+];
+
+test("Shell v2 shares its Promise selection with the desktop workspace and fits narrow viewports", { timeout: 120_000, skip }, async t => {
+  if (screenshots) mkdirSync(screenshots, { recursive: true });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const [width, height, colorScheme] of [
+      [1440, 900, "dark"], [1440, 900, "light"], [1280, 720, "dark"], [1280, 720, "light"], [700, 844, "dark"], [600, 844, "dark"],
+    ]) {
+      const writes = [];
+      const { page, context } = await openPage({
+        routeHandlers: [["**/__vibesquad/scheduler/status", route => route.fulfill({
+          json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } },
+        })], ["**/__vibesquad/judgments", route => {
+          writes.push(route.request().method());
+          return route.fulfill({ json: { ok: true } });
+        }]],
+        url: baseUrl + "/?demo=1&riff=1",
+        contextOptions: { viewport: { width, height }, colorScheme },
+        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      });
+      const id = name => page.getByTestId(name);
+      const workspace = id("shell-v2-workspace");
+      if (width <= 600) {
+        await id("phone-cockpit").waitFor();
+        assert.equal(await workspace.count(), 0);
+      } else {
+        await id("shell-v2-track-summary").waitFor();
+        const alpha = page.getByRole("button", { name: /^Verify workspace layout · / });
+        await alpha.click();
+        assert.match(await id("shell-v2-selection").innerText(), /Verify workspace layout/);
+        if (width < 768) {
+          assert.equal(await workspace.count(), 0);
+        } else {
+          const selected = id("shell-v2-selected-card");
+          await selected.waitFor();
+          assert.equal(await selected.getAttribute("data-work-id"), "alpha");
+          assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 3);
+          assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 1);
+          assert.equal(await selected.getByRole("button", { name: "Keep", exact: true }).isDisabled(), true);
+          assert.equal(await selected.getByRole("button", { name: "Reject", exact: true }).isDisabled(), true);
+          await id("shell-v2-picker-toggle").click();
+          await id("shell-v2-picker-item").filter({ hasText: "Review the first pass" }).click();
+          assert.equal(await selected.getAttribute("data-work-id"), "beta");
+          await selected.getByRole("button", { name: "Open lane" }).click();
+          await id("boring-chat-column").waitFor();
+          await workspace.getByTestId("boring-decision-desk").waitFor();
+          assert.equal(await selected.getAttribute("data-work-id"), "beta");
+          const bounds = await workspace.locator(":scope > *").evaluateAll(columns =>
+            columns.map(column => ({ left: column.getBoundingClientRect().left, right: column.getBoundingClientRect().right })));
+          assert.equal(bounds.length, 3);
+          const send = id("boring-decision-send-btn");
+          await send.scrollIntoViewIfNeeded();
+          const sendBounds = await send.boundingBox();
+          assert.ok(sendBounds.x >= bounds[0].left && sendBounds.x + sendBounds.width <= bounds[0].right);
+          assert.ok(await send.evaluate(button => button.scrollWidth <= button.clientWidth));
+          assert.ok(bounds[0].right < bounds[1].left && bounds[1].right < bounds[2].left && bounds[2].right <= width);
+        }
+      }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+      if (screenshots) await page.screenshot({ path: join(screenshots, `workspace-${width}x${height}-${colorScheme}.png`), animations: "disabled" });
+      if (width >= 768) {
+        await id("boring-station-bar").getByRole("button", { name: /^Decide/ }).click();
+        await workspace.getByTestId("boring-decision-desk").waitFor();
+        assert.match(await workspace.getByRole("region", { name: "Chat", exact: true }).innerText(), /Open a lane to chat/);
+        assert.equal(await id("shell-v2-selected-card").getAttribute("data-work-id"), "beta");
+        await id("shell-v2-back-classic").click();
+        assert.equal(await workspace.count(), 0);
+        await id("boring-decisions-view").waitFor();
+      }
+      assert.deepEqual(writes, []);
+      await context.close();
+    }
+  });
+});
+
+test("workspace Chat keeps permission actions and transcript visible at 720p", { timeout: 120_000, skip }, async t => {
+  if (screenshots) mkdirSync(screenshots, { recursive: true });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) {
+      for (const [width, height, schedulerError] of [[1280, 720, true], [1280, 720, false], [1440, 900, false]]) {
+        const tag = `${width}x${height}-${theme}-${schedulerError ? "error" : "ready"}`;
+        const { page, context } = await openPage({
+          routeHandlers: [["**/__vibesquad/scheduler/status", route => schedulerError
+            ? route.fulfill({ status: 503, json: { ok: false } })
+            : route.fulfill({ json: { ok: true, work, projects: {} } })]],
+          url: baseUrl + "/?demo=1&riff=1",
+          contextOptions: { viewport: { width, height }, colorScheme: theme },
+          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        });
+        const track = page.getByTestId("shell-v2-track");
+        if (schedulerError) {
+          await track.getByRole("button", { name: "Retry" }).waitFor();
+          assert.ok((await track.boundingBox()).height <= 55, tag);
+        } else {
+          await page.getByTestId("shell-v2-track-summary").waitFor();
+          await page.getByRole("button", { name: /^Verify workspace layout · / }).click();
+        }
+        assert.equal(await page.locator("#home-decide").count(), 0, tag);
+        await page.keyboard.press("Control+j");
+
+        const chat = page.getByTestId("shell-v2-workspace").getByRole("region", { name: "Chat", exact: true });
+        for (const action of ["perm-allow-btn", "perm-deny-btn", "perm-deny-msg-input"]) {
+          const control = chat.getByTestId(action);
+          await control.waitFor();
+          const visibleRatio = await control.evaluate(element => new Promise(resolve => {
+            const observer = new IntersectionObserver(([entry]) => {
+              observer.disconnect();
+              resolve(entry.intersectionRatio);
+            });
+            observer.observe(element);
+          }));
+          assert.equal(visibleRatio, 1, `${tag}: ${action} fully visible`);
+          assert.ok(await control.evaluate(element => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+          }), `${tag}: ${action} unobstructed`);
+        }
+
+        const transcript = await chat.locator(".timeline").boundingBox();
+        assert.ok(transcript?.height >= 150, `${tag}: transcript height ${transcript?.height}`);
+        const composer = await chat.locator(".composer").boundingBox();
+        assert.ok(composer.y + composer.height <= height, `${tag}: composer within viewport`);
+        assert.ok(composer.height <= (await chat.boundingBox()).height * 0.4, tag);
+
+        if (screenshots) await page.screenshot({ path: join(screenshots, `rework-r1-${tag}.png`), animations: "disabled" });
+
+        const modelToggle = chat.getByRole("button", { name: "Model settings" });
+        assert.equal(await modelToggle.isVisible(), height === 720, tag);
+        if (height === 720) {
+          const config = chat.getByTestId("boring-composer-cfg");
+          assert.equal(await config.isVisible(), false, tag);
+          await modelToggle.click();
+          assert.equal(await config.isVisible(), true, tag);
+          await modelToggle.click();
+          assert.equal(await config.isVisible(), false, tag);
+        }
+        await context.close();
+      }
+    }
+  });
+});

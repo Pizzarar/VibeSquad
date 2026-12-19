@@ -161,7 +161,7 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -212,7 +212,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
       </div>
       {err && <div className="boring-needs-err" role="alert">{err}</div>}
       {rows.length === 0 ? (
-        <p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p>
+        <>{showVignette && <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />}<p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p></>
       ) : (
         <ul className="boring-needs-rows">
           {shown.map((r) => {

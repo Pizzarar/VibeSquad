@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 
 /**
  * B16 (Normal mode only): the composer's bottom toolbar row. Left = attach / secure input / park in inbox, middle = the shared
@@ -32,6 +32,8 @@ export type BoringComposerBarProps = {
 };
 
 export function BoringComposerBar(p: BoringComposerBarProps) {
+  const [configOpen, setConfigOpen] = useState(false);
+  const configId = useId();
   return (
     <div className="boring-composer-bar" data-testid="boring-composer-bar" role="toolbar" aria-label="Composer controls">
       <div className="boring-composer-actions">
@@ -52,7 +54,9 @@ export function BoringComposerBar(p: BoringComposerBarProps) {
           </button>
         )}
       </div>
-      <div className="boring-composer-cfg" data-testid="boring-composer-cfg" role="group" aria-label="Model and mode">
+      <button type="button" className="btn small boring-composer-config-toggle" aria-expanded={configOpen}
+        aria-controls={configId} onClick={() => setConfigOpen(open => !open)}>Model settings</button>
+      <div id={configId} className="boring-composer-cfg" data-open={configOpen || undefined} data-testid="boring-composer-cfg" role="group" aria-label="Model and mode">
         {p.providerSelect}
         {p.modelControl}
         {(p.thinkingSelect || p.modeSelect) && (
