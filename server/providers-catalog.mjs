@@ -22,6 +22,7 @@ import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
 import { buildAcceptedUnitAccounting, ACCOUNTING_VERSION } from "./usage-accounting.mjs";
+import { buildUnitStageFields, indexStageLogEntries, restartDoneList, stageCoverage } from "./usage-stages.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
@@ -978,7 +979,7 @@ function logLinesUnsafe(file, maxBytes) {
       let e;
       try { e = JSON.parse(line); } catch { continue; }
       if (!e || typeof e !== "object") continue;
-      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
+      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && e.text.startsWith("NO-VERDICT:") && Array.isArray(e.refs) ? { refs: e.refs } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
     }
     c.offset += lastNl + 1; // a trailing partial line is re-read next time
   }
@@ -3568,6 +3569,29 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
   return lines.length;
 }
 
+/** usa-129 (idea-2835): team-log handoff / NO-VERDICT index + done restart requests for the unit stage fields. Missing or forbidden home -> logIndex
+ * null (every log-sourced field stays null, never 0), restarts []. */
+function readStageSources(home) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return { logIndex: null, restarts: [] };
+  let logIndex = null;
+  try {
+    const teams = join(dir, "teams");
+    if (existsSync(teams)) {
+      const entries = [];
+      for (const t of readdirSync(teams)) {
+        const p = join(teams, t, "log.jsonl");
+        if (!existsSync(p)) continue;
+        for (const e of logLines(p)) if (e.type === "handoff" || (e.type === "done" && e.refs)) entries.push({ ...e, team: t });
+      }
+      logIndex = indexStageLogEntries(entries);
+    }
+  } catch { logIndex = null; }
+  let restarts = [];
+  try { const f = join(dir, "restart-request.json"); if (existsSync(f)) restarts = restartDoneList(JSON.parse(readFileSync(f, "utf8"))); } catch { restarts = []; }
+  return { logIndex, restarts };
+}
+
 /** usa-128 E1: the merged tip is the merge's 2nd-parent head = first walked side commit (branchShas[0] is the merge itself). Qualifying
  * PASS = the LATEST recorded verdict naming that tip is PASS (same "latest recorded wins" rule as verdict.mjs evaluateMergeVerdicts, read-only).
  * tipPass: true = PASS on tip, false = merged without one (override / unreviewed), null = tip unknown (log truncated). */
@@ -3746,6 +3770,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     ...(!hasCompleteLoc(u) && { locIncomplete: true }),
     filesChanged: u.filesChanged ?? 0,
     fixedAfterMerge: !!u.fixAfterMerge,
+    stageTimes: u.stageTimes ?? null, reviewerFamilyOutcome: u.reviewerFamilyOutcome ?? null, verdictFormatFails: u.verdictFormatFails ?? null, // usa-129: null = no source (old rows predate the fields)
     ...(u.acct ? { acct: u.acct } : {}), // usa-128 E1: versioned native-token role breakdown (new rows only; the ledger never rewrites a row)
   }));
   const byDay = new Map();
@@ -5413,6 +5438,8 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     return { lane: null, laneSource: "none" };
   };
   const merged = [];
+  const stageSources = readStageSources(home); // usa-129
+  const stageAgentById = new Map(agents.map((a) => [a.agentId, a]));
   const fixUnits = new Set();
   const acctExtras = new Map(); // usa-128 E1: sha -> { tip, verdicts, tipPass } (branchShas is stripped from the enriched unit)
   for (const u of mergedRaw) {
@@ -5458,7 +5485,22 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
         share: total > 0 ? (a.costUsd ?? 0) / total : 1 / shareRuns.length,
       }));
     }
-    acctExtras.set(u.sha, { verdicts, ...tipPassOf(u.branchShas, verdicts, u.subject) });
+    const tipInfo = tipPassOf(u.branchShas, verdicts, u.subject);
+    acctExtras.set(u.sha, { verdicts, ...tipInfo });
+    // usa-129: stage times / reviewer outcome / verdict-format fails. Reviewer runs of the unit = worktree reviewers + the attributed one + verdict run ids.
+    const unitRevRuns = new Map();
+    if (typeof u.unit === "string" && u.unit) for (const w of workersOfUnit(workerIndex, u.unit.toLowerCase())) if (w.jobKind === "reviewer" && sameSquad(u, w)) unitRevRuns.set(w.agentId, w);
+    if (reviewer) unitRevRuns.set(reviewer.agentId, reviewer);
+    for (const v of verdicts) { const a = stageAgentById.get(v.reviewer); if (a && a.jobKind === "reviewer") unitRevRuns.set(a.agentId, a); }
+    const famOf = (a) => usageWorkflowFamily(a.provider, a.model) || null;
+    const reviewerFamilies = new Map();
+    for (const v of verdicts) {
+      const a = stageAgentById.get(v.reviewer);
+      if (a) { reviewerFamilies.set(v.reviewer, famOf(a)); continue; }
+      const fams = new Set([...unitRevRuns.values()].filter((r) => v.reviewer && r.profile === v.reviewer).map(famOf)); // attested lines name a profile: only a single-family match counts
+      if (fams.size === 1 && !fams.has(null)) reviewerFamilies.set(v.reviewer, [...fams][0]);
+    }
+    const stageFields = buildUnitStageFields({ sha: u.sha, mergedAtMs, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts });
     const sumOf = (k) => (implementerShares ? shareRuns.reduce((n, a) => n + (a[k] ?? 0), 0) : implementer?.[k]);
     const { lane: unitLane, laneSource } = backfillLane(u, implementer);
     return {
@@ -5493,6 +5535,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       workflowMode: workflow.mode,
       wfSource: workflow.source,
       unitCycleMs, fixAfterMerge,
+      ...stageFields,
     };
   }
   for (const u of merged) {
@@ -5718,6 +5761,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       reviewVerdicts: r.reviewVerdicts ?? 0, firstReviewVerdict: r.firstReviewVerdict ?? null, reviewSource: r.reviewSource ?? undefined, reviewVerdictOrigin: r.reviewVerdictOrigin ?? null, fixRounds: r.fixRounds ?? 0, fixProfiles: r.fixProfiles ?? [],
       workflowMode: r.workflowMode ?? "unattributed", unitCycleMs: r.cycleMs ?? null, fixAfterMerge: !!r.fixedAfterMerge,
       dispatchBurstSize: r.dispatchBurstSize ?? null, dispatchBurstAll: r.dispatchBurstAll ?? null,
+      stageTimes: r.stageTimes ?? null, reviewerFamilyOutcome: r.reviewerFamilyOutcome ?? null, verdictFormatFails: r.verdictFormatFails ?? null,
       fromLedger: true,
     });
   }
@@ -6106,6 +6150,21 @@ export function usageToMarkdown(u) {
     lines.push("| lane | merged | cost/unit | fix rate |");
     lines.push("|---|---|---|---|");
     for (const l of pl) lines.push(`| ${l.lane} | ${l.mergedUnits} | $${l.costPerMergedUnit} | ${l.fixAfterMergeRate} |`);
+  }
+  const stageUnits = (u.merged?.units ?? []).filter((x) => x.stageTimes !== undefined);
+  if (stageUnits.length) { // usa-129 (idea-2835): per-unit stage times; "-" = no source (never estimated)
+    const cov = stageCoverage(stageUnits);
+    lines.push("");
+    lines.push("## Unit stage times (idea-2835)");
+    lines.push(`- coverage over ${cov.units} units: ${Object.entries(cov.stages).map(([k, n]) => `${k} ${n}`).join(" | ")} | reviewer outcome ${cov.withReviewerOutcome} | verdict-format fails known ${cov.withVerdictFormatFails} (total ${cov.verdictFormatFailsTotal})`);
+    lines.push("- tests_done and tryable have no recorded source today (always -); plan_done = lane handoff before the implementer started; live = first done restart naming the merge sha");
+    lines.push("| unit | plan_done | impl_done | review_done | tests_done | tryable | live | reviewer rounds | fmt fails |");
+    lines.push("|---|---|---|---|---|---|---|---|---|");
+    for (const x of stageUnits.slice().sort((a, b) => (b.mergedAtMs ?? 0) - (a.mergedAtMs ?? 0)).slice(0, 10)) {
+      const st = x.stageTimes ?? {};
+      const rf = (x.reviewerFamilyOutcome ?? []).map((r) => `${r.family ?? "?"}:${r.verdict}`).join(" > ");
+      lines.push(`| ${markdownHeadingText(String(x.unit ?? x.sha).slice(0, 60))} | ${["plan_done", "impl_done", "review_done", "tests_done", "tryable", "live"].map((k) => st[k] ?? "-").join(" | ")} | ${markdownHeadingText(rf) || "-"} | ${x.verdictFormatFails ?? "-"} |`);
+    }
   }
   const au = u.autonomy;
   if (au) {
