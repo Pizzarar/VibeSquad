@@ -8,15 +8,17 @@ export type MockArtifactPaneProps = {
   selectedVersion: number | null;
   busy?: boolean;
   error?: string | null;
+  /** Seed the riff box (tests / restored drafts). */
+  initialRiff?: string;
   onCreate: (spec: string) => void;
   onRiff: (instruction: string) => void;
   onPin: (version: number) => void;
   onSelect: (version: number) => void;
 };
 
-export default function MockArtifactPane({ versions, selectedVersion, busy = false, error, onCreate, onRiff, onPin, onSelect }: MockArtifactPaneProps) {
+export default function MockArtifactPane({ versions, selectedVersion, busy = false, error, initialRiff = "", onCreate, onRiff, onPin, onSelect }: MockArtifactPaneProps) {
   const [spec, setSpec] = useState("");
-  const [riff, setRiff] = useState("");
+  const [riff, setRiff] = useState(initialRiff);
   const current = resolveSelected(versions, selectedVersion);
   const prev = current ? previousVersion(versions, current.version) : null;
 

@@ -38,7 +38,17 @@ export const getMockHandler = (project, id, version, options) =>
     return found ? ok(found) : err(new MockArtifactError("MOCK_NOT_FOUND", "Unknown mock artifact or version"));
   });
 
-const fenceFor = (content) => "`".repeat(Math.max(3, Math.max(0, ...(String(content).match(/`+/g) ?? []).map(r => r.length)) + 1));
+const longestBacktickRun = (str) => {
+  let best = 0, cur = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) === 96) { cur++; if (cur > best) best = cur; } else cur = 0;
+  }
+  return best;
+};
+const fenceFor = (content) => "`".repeat(Math.max(3, longestBacktickRun(String(content)) + 1));
+
+/** Allowance for fence lines / prose around a max-size document. */
+const REPLY_SLACK = 4096;
 
 const RULES = [
   "Reply with exactly ONE complete, self-contained single-file HTML document (<!doctype html> ... </html>) in one ```html fenced block.",
@@ -60,42 +70,74 @@ export function buildRiffPrompt({ spec = "", currentHtml = "", instruction = "" 
   return parts.join("\n\n");
 }
 
-const looksHtml = s => /^\s*(<!doctype\s+html|<html[\s>])/i.test(s) || (/<\/?(html|body|div|main|section|head)[\s>]/i.test(s) && /<[a-z][^>]*>/i.test(s) && /<\/[a-z]+>/i.test(s));
+// Every matcher below is linear: no nested/unbounded lookaheads, `[^<>]` stops at the next tag start.
+const looksHtml = s => /^\s*(<!doctype\s+html|<html[\s>])/i.test(s) || (/<\/?(html|body|div|main|section|head)[\s>]/i.test(s) && /<[a-z][^<>]*>/i.test(s) && /<\/[a-z]+>/i.test(s));
 
-const isCompleteDoc = s => /^\s*(<!doctype\s+html|<html[\s>])/i.test(s) && /<\/html\s*>\s*$/i.test(s);
-const startsDoc = s => /^\s*(<!doctype\s+html|<html[\s>])/i.test(s);
-
-/** Fenced blocks: opener line ```lang, closer = a bare line of >= the opener's backticks. Yields every candidate body per opener (nearest closer first). */
-function* fenceCandidates(reply) {
-  const lines = reply.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const open = /^(`{3,})([A-Za-z0-9_-]*)[^`]*$/.exec(lines[i]);
-    if (!open) continue;
-    for (let j = i + 1; j < lines.length; j++) {
-      const close = /^(`{3,})\s*$/.exec(lines[j]);
-      if (close && close[1].length >= open[1].length) yield { lang: open[2], body: lines.slice(i + 1, j).join("\n") };
-    }
-  }
+const isWs = c => c === 32 || (c >= 9 && c <= 13);
+/** True when s ends with </html> (optional whitespace before ">" and after). Reverse scan, O(trailing whitespace). */
+function endsWithHtmlClose(s) {
+  let k = s.length - 1;
+  while (k >= 0 && isWs(s.charCodeAt(k))) k--;
+  if (k < 0 || s[k] !== ">") return false;
+  k--;
+  while (k >= 0 && isWs(s.charCodeAt(k))) k--;
+  return k >= 5 && s.slice(k - 5, k + 1).toLowerCase() === "</html";
 }
+const startsDoc = s => /^\s*(<!doctype\s+html|<html[\s>])/i.test(s);
+const isCompleteDoc = s => startsDoc(s) && endsWithHtmlClose(s);
+
+const asciiLower = s => s.replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));
+/** Index just past the last `</html\s*>`, or -1. Reverse scan over an ASCII-lowercased (length-preserving) copy. */
+function lastHtmlCloseEnd(reply) {
+  const lower = asciiLower(reply);
+  let e = lower.lastIndexOf("</html");
+  while (e >= 0) {
+    let k = e + 6;
+    while (k < lower.length && isWs(lower.charCodeAt(k))) k++;
+    if (lower[k] === ">") return k + 1;
+    e = e === 0 ? -1 : lower.lastIndexOf("</html", e - 1);
+  }
+  return -1;
+}
+
+const OPEN_RE = /^(`{3,})([A-Za-z0-9_-]*)[^`]*$/;
+const CLOSE_RE = /^(`{3,})\s*$/;
 
 /** Pull the HTML document out of a fenced block or a raw reply. Returns { ok, html } or { ok:false, error }. */
 export function extractHtml(reply) {
   if (typeof reply !== "string" || !reply.trim()) return { ok: false, error: "NOT_HTML", message: "Empty reply" };
-  const cands = [...fenceCandidates(reply)].filter(c => c.lang === "" || /^html?$/i.test(c.lang));
-  let html = cands.find(c => isCompleteDoc(c.body))?.body ?? null;
+  if (reply.length > MAX_MOCK_BYTES + REPLY_SLACK) return { ok: false, error: "MOCK_TOO_LARGE", message: "Reply exceeds mock size cap" };
+  // One pass over lines: standard fence state machine (a fence closes at the first bare line of >= the opener's backticks).
+  const lines = reply.split("\n");
+  let html = null, frag = null, fenced = 0, open = null, openAt = 0;
+  for (let i = 0; i < lines.length && html === null; i++) {
+    if (open === null) {
+      const m = OPEN_RE.exec(lines[i]);
+      if (m) { open = m; openAt = i; }
+      continue;
+    }
+    const c = CLOSE_RE.exec(lines[i]);
+    if (!c || c[1].length < open[1].length) continue;
+    const lang = open[2];
+    open = null;
+    if (lang !== "" && !/^html?$/i.test(lang)) continue;
+    fenced++;
+    const body = lines.slice(openAt + 1, i).join("\n");
+    if (isCompleteDoc(body)) html = body;
+    else if (frag === null && !startsDoc(body) && looksHtml(body)) frag = body;
+  }
   if (html === null) {
     const start = reply.search(/<!doctype\s+html|<html[\s>]/i);
-    const end = reply.search(/<\/html\s*>(?![\s\S]*<\/html)/i);
+    const end = start >= 0 ? lastHtmlCloseEnd(reply) : -1;
     if (start >= 0 && end > start) {
-      const raw = reply.slice(start, reply.indexOf(">", end) + 1);
+      const raw = reply.slice(start, end);
       if (isCompleteDoc(raw)) html = raw;
     }
   }
   if (html === null) {
     // fragment fallback: a fenced non-document snippet; never a truncated document
-    const frag = cands.find(c => !startsDoc(c.body) && looksHtml(c.body));
-    if (frag) html = frag.body;
-    else if (!cands.length && !startsDoc(reply) && looksHtml(reply) && !/```/.test(reply)) html = reply;
+    if (frag !== null) html = frag;
+    else if (!fenced && !startsDoc(reply) && looksHtml(reply) && !/```/.test(reply)) html = reply;
   }
   if (html === null) return { ok: false, error: "NOT_HTML", message: "Reply contained no complete HTML document" };
   html = html.trim();

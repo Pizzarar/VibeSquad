@@ -78,3 +78,27 @@ test("extractHtml: inner fence doc, decoy-then-real, truncated, raw", () => {
   assert.equal(extractHtml("<!doctype html><html><body>cut").ok, false);
   assert.equal(extractHtml(doc).html, doc);
 });
+
+test("extractHtml/buildRiffPrompt: 512KB adversarial inputs finish fast and never throw", () => {
+  const N = MAX_MOCK_BYTES;
+  const doc = "<!doctype html><html><body>ok</body></html>";
+  const cases = {
+    manyOpeners: "```html\n".repeat(N / 8),
+    manyOpenClose: "```html\n```\n".repeat(N / 12),
+    manyCloseHtml: "<!doctype html><html>" + "</html>".repeat(N / 7) + "x",
+    manyCloseHtmlSpaced: "<html>" + "</html   ".repeat(N / 9),
+    manyTagStarts: "<div>" + "<a ".repeat(N / 3),
+    manyBacktickRuns: "` ".repeat(N / 2),
+    hugeRun: "`".repeat(N),
+    nestedFences: "````\n```html\n".repeat(N / 13),
+  };
+  for (const [name, input] of Object.entries(cases)) {
+    const t = Date.now();
+    assert.doesNotThrow(() => extractHtml(input), name);
+    assert.doesNotThrow(() => buildRiffPrompt({ currentHtml: input }), name);
+    assert.ok(Date.now() - t < 2000, `${name} took ${Date.now() - t}ms`);
+  }
+  assert.equal(extractHtml(cases.manyOpenClose + "```html\n" + doc + "\n```").html, doc);
+  assert.equal(extractHtml("x".repeat(MAX_MOCK_BYTES + 5000)).error, "MOCK_TOO_LARGE");
+  assert.ok(buildRiffPrompt({ currentHtml: "`".repeat(300000) }).includes("`".repeat(300001)));
+});
