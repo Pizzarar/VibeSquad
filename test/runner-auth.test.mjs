@@ -1341,3 +1341,20 @@ test("idea-2821 labels-if: admin compare-and-set applies only on a match (one ru
     assert.deepEqual([gone.status, gone.body], [404, { error: "no such agent" }]);
   } finally { await s.stop(); }
 });
+
+test("idea-2850: config source: an agent caller's body source is overwritten by its verified id; an admin's control chars are neutralized", async () => {
+  const logs = [];
+  const s = await squad({ teamLog: (e) => logs.push(e) });
+  try {
+    const { ids, runner } = s;
+    assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.worker}/config`, { thinkingOptionId: "medium", source: "ui-picker" })).status, 202);
+    assert.equal((await s.call("admin", "POST", `/agents/${ids.buddy}/config`, { thinkingOptionId: "high", source: "ui-picker\n[FAKE] metric\u0085" })).status, 202);
+    const src = (id) => runner.timeline(id).filter((e) => e.type === "meta" && e.patch?.thinkingOptionId).map((e) => e.source);
+    assert.deepEqual(src(ids.worker), [ids.worker], "spoofed body source replaced by the verified id");
+    assert.deepEqual(src(ids.buddy), ["ui-picker[FAKE] metric"]);
+    const line = logs.find((e) => e.type === "metric");
+    assert.ok(line, "buddy effort change logs a metric");
+    assert.doesNotMatch(line.text, /[\u0000-\u001f\u007f-\u009f]/);
+    assert.match(line.text, /source=ui-picker\[FAKE\] metric$/);
+  } finally { await s.stop(); }
+});

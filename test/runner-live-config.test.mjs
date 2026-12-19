@@ -419,3 +419,28 @@ test('configChangeMetric: one metric line for a Buddy/lead effort change naming 
   assert.equal(logs[0].type, 'metric');
   assert.match(logs[0].text, /rn-1 \(brainstorm\) thinkingOptionId -> high source=ui-picker/);
 });
+
+test('sanitizeSource strips C0/C1 control chars incl. newlines; empty after strip -> unknown', async () => {
+  const { sanitizeSource } = await import('../runner/runner.mjs');
+  assert.equal(sanitizeSource('ui\n[FAKE] x\u0085y\u0007'), 'ui[FAKE] xy');
+  assert.equal(sanitizeSource('\n\u0001\u009f '), 'unknown');
+  assert.equal(sanitizeSource(undefined), 'unknown');
+  const { runner, spawnImpl } = claudeRunner();
+  const id = runner.create({ provider: 'claude', model: 'claude-sonnet-5-5', cwd: '.', prompt: 'hi', meta: { permissionMode: 'auto' } });
+  await tick();
+  spawnImpl.calls[0].child.finish();
+  await tick();
+  runner.setConfig(id, { thinkingOptionId: 'high', source: 'a\nb' });
+  runner.setConfig(id, { thinkingOptionId: 'low', source: '\r\n' });
+  const metas = runner.timeline(id).filter((e) => e.type === 'meta' && e.patch?.thinkingOptionId);
+  assert.deepEqual(metas.map((e) => e.source), ['ab', 'unknown']);
+});
+
+test('configChangeMetric: role read through identityOf (labels role / "buddy" alias)', async () => {
+  const { configChangeMetric } = await import('../runner/server.mjs');
+  const logs = [];
+  const mk = (meta) => ({ status: () => ({ meta }) });
+  configChangeMetric(mk({ team: 't', lane: 'l', labels: { role: 'Buddy' } }), (e) => logs.push(e), 'rn-1', { thinkingOptionId: 'high' }, 'api');
+  configChangeMetric(mk({ team: 't', lane: 'l', labels: { role: 'lead' } }), (e) => logs.push(e), 'rn-2', { thinkingOptionId: 'high' }, 'api');
+  assert.equal(logs.length, 2);
+});

@@ -193,6 +193,12 @@ export function secretEquals(a, b) {
 }
 
 // Normalised identity fields of a status record / fold meta: first-class meta wins, labels fill in (runner-backend toAgent folds both).
+// idea-2850: provenance string for a config change: C0/C1 control chars (newlines too) stripped, trimmed, capped; empty -> 'unknown'.
+export function sanitizeSource(v) {
+  const t = typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, 80) : '';
+  return t || 'unknown';
+}
+
 export function identityOf(meta = {}) {
   const labels = meta?.labels ?? {};
   const pick = (k) => { const v = meta?.[k] ?? labels[k]; return v === undefined || v === null || v === '' ? null : String(v); };
@@ -2503,7 +2509,7 @@ export class Runner {
   // idea-2850: `source` records who asked (ui-picker / profile-enforce / api / a caller agent id); absent = 'unknown'. Pure provenance on
   // the meta event next to the patch (never inside it): it changes nothing about the config.
   _setConfig(id, { model, modeId, thinkingOptionId, source }) {
-    source = typeof source === 'string' && source.trim() ? source.trim().slice(0, 80) : 'unknown';
+    source = sanitizeSource(source);
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
     const provider = f.created.provider;
