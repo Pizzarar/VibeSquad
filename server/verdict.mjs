@@ -279,6 +279,20 @@ function scanVerdicts(text) {
   return { entries, malformedFail };
 }
 
+/** The legacy uppercase failure words (agent-duties' archive sweep and watch-sets' coverage check used this alone). */
+const FAILURE_WORD_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
+/** rn-f1a71bf4c7cd L1: a report that names a failure, for the archive sweep and watch coverage: the uppercase FAIL / FAILED /
+ * NO-VERDICT word anywhere, or any line the gate reads as a FAIL (a parsed FAIL, a lowercase or garbled compact FAIL, an
+ * emphasis-wrapped FAIL, a PASS reporting crit/major findings), also after an `UNVERIFIED (...):` digest prefix. */
+export function reportsFailure(text) {
+  const s = String(text ?? "");
+  if (FAILURE_WORD_RE.test(s)) return true;
+  return [s, stripUnverifiedPrefix(s)].some((t) => {
+    const { entries, malformedFail } = scanVerdicts(t);
+    return malformedFail || entries.some((e) => e.verdict.verdict === "FAIL");
+  });
+}
+
 // Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
 // Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
 // Commit tips and plan: targets fold alike (rn-41e0d915d4a8 L1): `VERDICT: PASS 0/0/0/0 plan:<sha>`, `PASS 0/0/0 plan:<sha>`

@@ -1,8 +1,10 @@
 export const VERDICT_LINE_RE: RegExp;
 export const VERDICT_PREFIX_SRC: string;
+export const EMPHASIS_CHARS: readonly string[];
 export const VERDICT_WRITER_CAPABILITY: "attested-verdict";
 export function reviewTurnText(timeline: unknown): string | null;
 export function extractVerdictLine(text: unknown): string | null;
+export function reportsFailure(text: unknown): boolean;
 export function parseVerdictLine(line: unknown): { verdict: "PASS" | "FAIL"; high: number | null; medium: number | null; low: number | null; severity: "H" | "M" | "L" | null; hash: string; base?: string } | null;
 export type ReviewVerdict = {
   line: string;

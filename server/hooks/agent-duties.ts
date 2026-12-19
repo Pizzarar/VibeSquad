@@ -140,7 +140,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reportsFailure, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -6239,8 +6239,6 @@ ${detail}` : text, refs: [d.setId] };
       }
     }
 
-    /** FAIL, or a reviewer with no verdict line ("NO-VERDICT: ..."): either way the worker stays for a fix round. */
-    const FAIL_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
     /** Only an explicit role=worker label is archivable: a missing/empty/unknown role normalizes to "worker" elsewhere. */
     const isExplicitWorker = (labels: Labels) => String(labels?.role ?? "").trim().toLowerCase() === "worker";
     /** The newest done entry attributed to a worker. */
@@ -6425,7 +6423,9 @@ ${detail}` : text, refs: [d.setId] };
               keep("in-grace");
               continue;
             }
-            if (FAIL_RE.test(done.text)) {
+            // FAIL, or a reviewer with no verdict line ("NO-VERDICT: ..."): either way the worker stays for a fix round. The
+            // shared rule (rn-f1a71bf4c7cd L1) also reads a lowercase compact `verdict fail crit=1 ...` as a FAIL.
+            if (reportsFailure(done.text)) {
               keep("fail");
               continue;
             }

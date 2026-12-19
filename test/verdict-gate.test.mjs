@@ -36,7 +36,7 @@ const { createVibesquadMiddleware, digestLogRecord, verbatimDigestText } = await
 const { STANDING_RULES, renderLessonsDigest } = await import("../server/lessons.mjs");
 const { classifyItem, itemVerdict, verdictBlock } = await import("../server/watch-sets.mjs");
 const { resolveInRepo } = await import("../server/push-guard.mjs");
-const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE, EMPHASIS_CHARS } = await import("../server/verdict.mjs");
+const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE, EMPHASIS_CHARS, reportsFailure } = await import("../server/verdict.mjs");
 const { LEGACY_PROFILE_ALIASES } = await import("../server/profile-aliases.mjs");
 const { LEGACY_PROFILE_ROLES } = await import("../server/legacy-profile-roles.mjs");
 const { commandVerdict } = await import("../cli/vs.mjs");
@@ -1254,6 +1254,19 @@ test("idea-2827: every emphasis wrapper a PASS accepts also makes a FAIL clause 
   // A marker glued to a longer word is still not FAIL: `FAIL_ON_ERROR=1` and `__failsafe__` are prose.
   for (const prose of ["FAIL_ON_ERROR=1 stays set in CI", "__failsafe__ mode is untouched", "*Verdict fail-closed* is right"]) {
     assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: `${plain}\n${prose}`, tip }).code, GATE_EXIT.pass, prose);
+  }
+});
+
+// idea-2827 fix round (rn-f1a71bf4c7cd L1): the archive sweep and watch coverage share reportsFailure with the gate, so a
+// lowercase compact FAIL (and an emphasis-wrapped one, also behind an UNVERIFIED digest prefix) reads as a failure there too.
+test("idea-2827 reportsFailure: uppercase words, lowercase compact and wrapped FAILs fail; PASS reports and prose do not", () => {
+  for (const t of [
+    "FAIL: broke", "3 tests FAILED", "NO-VERDICT: reviewer wrote no verdict line", "verdict fail crit=1 major=0 minor=0 9c961780",
+    "fail crit=0 major=1 minor=0 9c961780", "Verdict fail: crit=1, major=0", "__verdict fail__", "notes\nverdict fail crit=1",
+    "UNVERIFIED (digest failed): verdict fail crit=1 major=0 minor=0 9c961780", "PASS crit=1 major=0 minor=0 9c961780",
+  ]) assert.equal(reportsFailure(t), true, t);
+  for (const t of ["PASS: w1", "PASS crit=0 major=0 minor=1 9c961780", "verdict fail-closed is the right default", "Verdict failure modes: none", "", undefined]) {
+    assert.equal(reportsFailure(t), false, String(t));
   }
 });
 
