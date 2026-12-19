@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import type { StudioLaneStages } from "./laneStage";
 import { useShellV2Workspace } from "./shellV2Workspace";
+import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import {
   applyPlain, holdTargets, parseSchedulerStatus, PLAIN_EVENT, promiseTrack, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
@@ -370,6 +371,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
         {/* Revert sits before Hold so the Hold group keeps its place next to Back to Classic, and its lift prompt stays clear of the track. */}
         {owner && project && <RevertToClassic key={project.id} project={project} />}
         {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} />}
+        {owner && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
         <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
       </header>
       <div className="shell-v2-track" data-testid="shell-v2-track" data-empty={empty || undefined} data-compact-error={(workspace && loadError) || undefined}>
