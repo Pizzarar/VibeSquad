@@ -1,5 +1,7 @@
 // Detects repo-path tokens in chat text so they can open in the Files dock.
 // Every chat path goes through parseFileToken; nothing links without passing it.
+import { parseLiteral, parseTokenLiteral, platformOf, sameWorkspace, type LiteralPath } from "./literalPath.ts";
+export { sameWorkspace };
 
 export type FileTarget = { path: string; line: number | null; isDir: boolean };
 
@@ -52,6 +54,23 @@ export function parseFileToken(raw: string, opts: ParseOpts = {}): FileTarget | 
   return { path, line, isDir: false };
 }
 
+/**
+ * The click target + action literal for a path token written in chat. With a known workspace the literal parser is the ONLY
+ * authority: refused (POSIX backslash, outside, dot segments) means no link at all, never a rewritten different file. Without
+ * a workspace there is no platform to say what a backslash means, so such a token does not link; separator-free tokens keep the
+ * plain repo-path fallback (no actions without a workspace).
+ */
+export function literalClickTarget(tgt0: FileTarget | null, raw: string, cwd: string | undefined): { tgt: FileTarget | null; lit: LiteralPath | null } {
+  if (!tgt0 || /\s/.test(raw)) return { tgt: null, lit: null }; // whitespace is data: never trimmed into a different path
+  // A directory token with backslash separators is a path only on a Windows workspace; elsewhere (or with no workspace) it is refused.
+  if (tgt0.isDir) return { tgt: raw.includes("\\") && !(cwd && platformOf(cwd) === "win") ? null : tgt0, lit: null };
+  if (cwd) {
+    const lit = parseTokenLiteral(raw, cwd);
+    return lit ? { tgt: { path: lit.rel, line: tgt0.line, isDir: false }, lit } : { tgt: null, lit: null };
+  }
+  return raw.includes("\\") ? { tgt: null, lit: null } : { tgt: tgt0, lit: null };
+}
+
 /** Bare (unquoted) path matcher used by renderInline; every hit is still validated by parseFileToken. */
 export const BARE_PATH_RE = /(?<![\w@.\/\x5c:#~-])((?:[\w.\-]+[\/\x5c])+(?:[\w.\-]*[\w\/])?)/g;
 
@@ -96,32 +115,66 @@ export function isBareNameCandidate(name: string): boolean {
 }
 
 type Resolved = string | null | undefined; // undefined = not asked yet / in flight
+// Results are keyed by agent + WORKSPACE + name: a new workspace is a new key, so nothing resolved against an old one can answer.
 const resolved = new Map<string, string | null>();
+const retryAt = new Map<string, number>(); // transient failures (no verdict from the server): ask again after the delay
 const inflight = new Set<string>();
+const timers = new Set<ReturnType<typeof setTimeout>>();
+let generation = 0; // bumped by every invalidation
 const listeners = new Set<() => void>();
 let version = 0;
+const RETRY_MS = 5000;
+const notify = () => { version++; listeners.forEach((l) => l()); };
 export const subscribeBareNames = (cb: () => void) => { listeners.add(cb); return () => { listeners.delete(cb); }; };
 export const bareNamesVersion = () => version;
 
-/** Cached repo path for a bare name (null = zero or several matches); kicks off the lookup on first sight. */
-export function lookupBareName(agentId: string | undefined, name: string, fetcher: typeof fetch = fetch): Resolved {
-  if (!agentId || !isBareNameCandidate(name)) return null;
-  const key = `${agentId}\0${name}`;
+/**
+ * Cached repo path for a bare name in `cwd` (null = zero or several matches); kicks off the lookup on first sight. The server
+ * echoes the workspace it resolved in: an answer for any other workspace is rejected, never cached as this one's.
+ * No known workspace = no lookup and nothing cached (the early miss that would stick).
+ */
+export function lookupBareName(agentId: string | undefined, cwd: string | undefined, name: string, fetcher: typeof fetch = fetch): Resolved {
+  if (!agentId || !cwd || !isBareNameCandidate(name)) return null;
+  const key = `${agentId}\0${cwd}\0${name}`;
   if (resolved.has(key)) return resolved.get(key);
+  if ((retryAt.get(key) ?? 0) > Date.now()) return null;
   if (!inflight.has(key)) {
     inflight.add(key);
+    const gen = generation; // an invalidation (reconnect / roster update) while this is in flight makes its answer stale
+    const retryLater = () => {
+      if (gen !== generation) return;
+      retryAt.set(key, Date.now() + RETRY_MS);
+      // A quiet timeline has no other trigger: wake the subscribers once the cooldown ends so the lookup is asked again.
+      const t = setTimeout(() => { timers.delete(t); if (gen === generation) notify(); }, RETRY_MS + 1);
+      (t as { unref?: () => void }).unref?.();
+      timers.add(t);
+    };
     fetcher(`/__vibesquad/fs/resolve?agentId=${encodeURIComponent(agentId)}&name=${encodeURIComponent(name)}`)
       .then((r) => r.json())
-      .then((j) => resolved.set(key, j?.ok && typeof j.path === "string" ? j.path : null))
-      .catch(() => resolved.set(key, null))
+      .then((j) => {
+        if (gen !== generation) return; // stale: installs neither a verdict, a miss nor a cooldown
+        if (j?.ok && sameWorkspace(j.cwd, cwd)) { resolved.set(key, typeof j.path === "string" ? j.path : null); retryAt.delete(key); }
+        else retryLater(); // error or another workspace's answer: not a verdict
+      })
+      .catch(retryLater)
       .finally(() => {
-        inflight.delete(key);
-        if (resolved.get(key)) { version++; listeners.forEach((l) => l()); } // a miss changes nothing on screen
+        if (gen === generation) inflight.delete(key);
+        if (gen !== generation || resolved.get(key)) notify(); // stale: subscribers ask again under the new generation; a miss changes nothing on screen
       });
   }
   return undefined;
 }
-export const _resetBareNames = () => { resolved.clear(); inflight.clear(); };
+/** An authoritative workspace update or a reconnect: every unresolved verdict and cooldown is dropped and in-flight answers go stale; positives stay keyed. */
+export function invalidateBareNameMisses() {
+  generation++;
+  for (const [k, v] of resolved) if (v === null) resolved.delete(k);
+  retryAt.clear();
+  inflight.clear();
+  for (const t of timers) clearTimeout(t);
+  timers.clear();
+  notify();
+}
+export const _resetBareNames = () => { generation++; resolved.clear(); inflight.clear(); retryAt.clear(); for (const t of timers) clearTimeout(t); timers.clear(); };
 
 /** A markdown link href that points at the local disk (`file:` URL, drive path or UNC), not the web. */
 export const isLocalHref = (href: string) => /^(?:file:|[A-Za-z]:[\x5c/]|[\x5c/]{2})/i.test(href.trim());
@@ -137,7 +190,7 @@ export type LocalLinkTarget = { path: string; line: null; isDir: false } | { pat
  */
 export function localLinkTarget(href: string, cwd?: string): LocalLinkTarget {
   const miss = (text: string): LocalLinkTarget => ({ path: null, name: text.split(/[\x5c/]/).filter(Boolean).pop() ?? text });
-  // Query/fragment go first so a decoded %23 or %3F in a filename survives.
+  // Query/fragment go first so a decoded %23 or %3F in a filename survives. URL decoding happens here, at the href boundary, and nowhere else.
   let raw = href.trim().replace(/[?#].*$/, "");
   const fm = /^file:\/\/(?:localhost)?(\/.*)?$/i.exec(raw);
   if (/^file:/i.test(raw)) {
@@ -146,22 +199,43 @@ export function localLinkTarget(href: string, cwd?: string): LocalLinkTarget {
   }
   let p: string;
   try { p = decodeURIComponent(raw); } catch { return miss(raw); }
-  p = p.replaceAll("\\", "/");
+  return localPathTarget(p, cwd);
+}
+
+/**
+ * An already-literal local path (no URL syntax): inside `cwd` it is parsed by the ONE literal parser (so it is the same
+ * workspace-relative path Download reads); inside a sanctuary worktree it keeps `worktrees/…`. Backslashes are separators only
+ * for drive paths; in a POSIX path they are file-name data and the path is refused rather than rewritten.
+ */
+export function localPathTarget(p0: string, cwd?: string): LocalLinkTarget {
+  const miss = (text: string): LocalLinkTarget => ({ path: null, name: text.split(/[\x5c/]/).filter(Boolean).pop() ?? text });
+  const drive = /^[A-Za-z]:[\x5c/]/.test(p0);
+  if (!drive && p0.includes("\\")) return miss(p0);
+  const p = drive ? p0.replaceAll("\\", "/") : p0;
   if (!/^(?:[A-Za-z]:\/|\/(?!\/))/.test(p) || p.split("/").some((seg) => seg === "." || seg === "..")) return miss(p);
-  const base = (cwd ?? "").replaceAll("\\", "/").replace(/\/$/, "");
-  // Windows drive paths are case-insensitive.
-  if (base && p.toLowerCase().startsWith(base.toLowerCase() + "/")) {
-    const rel = normalizeRepoPath(p.slice(base.length + 1));
-    if (rel) return { path: rel, line: null, isDir: false };
-  }
+  const lit = cwd ? parseLiteral(p, cwd) : null;
+  if (lit) return { path: lit.rel, line: null, isDir: false };
   const wt = /\/worktrees\/([^/]+\/[^/]+\/.+)$/i.exec(p);
   const rel = wt ? normalizeRepoPath(`worktrees/${wt[1]}`) : null;
   return rel ? { path: rel, line: null, isDir: false } : miss(p);
 }
 
+/**
+ * The bare filename a token spells, or null. Decided from the ORIGINAL bytes minus only the recognised line suffix: any token
+ * the syntax parser would change (whitespace, separators of either kind, `./`, trailing punctuation) is NOT a bare name and goes
+ * through the literal gate. The lookup uses exactly this name (case kept), never the parser's normalised path.
+ */
+export function bareNameOf(raw: string): string | null {
+  const name = raw.replace(LINE_SUFFIX, "");
+  // One filename: no whitespace, no separator of either kind (so no ./ ../ prefix). A leading hyphen or dot is fine (`-Guide.md`, `.hidden.md`
+  // go to the index like any other single filename); the caller additionally requires the parser to leave the token unchanged.
+  return /^[^\s\x5c/]+$/.test(name) && EXT.test(name) ? name : null;
+}
+export const isBareNameToken = (raw: string): boolean => bareNameOf(raw) !== null;
+
 const ABS_INLINE = /^(?:[A-Za-z]:[\x5c/]|\/(?!\/))/;
 /** True when an inline-code token is an absolute path: its parsed target is already repo-root-resolved, never a bare name to look up. */
-export const isAbsInlinePath = (raw: string): boolean => ABS_INLINE.test(raw.trim());
+export const isAbsInlinePath = (raw: string): boolean => ABS_INLINE.test(raw);
 
 /**
  * Inline-code path that may be absolute (`C:\Users\you\repo\a.ts:42`, `/home/you/a.ts:3:7`): routed through the
@@ -169,13 +243,13 @@ export const isAbsInlinePath = (raw: string): boolean => ABS_INLINE.test(raw.tri
  * Needs a file extension, so `C:\Windows` or `/usr/bin` stay plain code.
  */
 export function parseInlineCodePath(raw: string, cwd?: string): FileTarget | null {
-  const s = raw.trim();
+  const s = raw; // whitespace is data: never trimmed before the literal is parsed
   if (!ABS_INLINE.test(s) || /\s/.test(s) || s.includes("://")) return parseFileToken(raw, { backticked: true });
   let line: number | null = null;
   let p = s;
   const lm = LINE_SUFFIX.exec(p);
   if (lm) { line = parseInt(lm[1], 10); p = p.slice(0, lm.index); }
   if (!EXT.test(p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1))) return null;
-  const t = localLinkTarget(p, cwd);
+  const t = localPathTarget(p, cwd); // literal: no URL decoding for a path written in code
   return t.path === null ? null : { path: t.path, line, isDir: false };
 }
