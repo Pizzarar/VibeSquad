@@ -828,9 +828,10 @@ function handleTeams(req, res, rootDir, opts = {}) {
 }
 
 // B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder),
-// a lane controller op (setLaneController | revertAllControllers {teamId}: One Chat W2-1, every one-chat lane back to
-// classic in one write), applied to the current registry under the teams.json lock. Owner-only like PUT (not in
-// AGENT_WRITE_ALLOWLIST; testers GET only).
+// a controller op (setLaneController | setProjectController {teamId, controller}: One Chat W2-2 project default, lane
+// overrides win | revertAllControllers {teamId}: One Chat W2-1/W2-2, every lane effectively classic in one write),
+// applied to the current registry under the teams.json lock. A faulted registry (case-colliding ids) refuses every op
+// with 409 REGISTRY_AMBIGUOUS. Owner-only like PUT (not in AGENT_WRITE_ALLOWLIST; testers GET only).
 function handleTeamsPatch(req, res, rootDir, directionTeamId) {
   readBody(req).then(async (op) => {
     let result;

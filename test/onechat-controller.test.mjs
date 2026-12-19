@@ -46,7 +46,7 @@ function setup(t) {
   return { opts, agents, idle, sent, patch, flip, file, team };
 }
 
-test("controller is a lane-only enum, revision checked and classic by default", async t => {
+test("controller is a lane enum (team default since W2-2), revision checked and classic by default", async t => {
   const { opts, file, patch, flip, team } = setup(t);
   const revision = teamsRevision(file);
   assert.equal(laneControllerOf(scope.project, scope.lane, { teams: [team] }), "classic");
@@ -54,7 +54,9 @@ test("controller is a lane-only enum, revision checked and classic by default", 
   for (const controller of ["", "ONE-CHAT", "preview", null, false, {}, [], undefined]) {
     assert.equal((await patch(controller)).status, 400);
   }
-  assert.throws(() => validateTeamsBody([{ ...team, controller: "one-chat" }]), /controller/);
+  // W2-2: a team may carry a project default, but only the same enum.
+  assert.doesNotThrow(() => validateTeamsBody([{ ...team, controller: "one-chat" }]));
+  assert.throws(() => validateTeamsBody([{ ...team, controller: "ONE-CHAT" }]), /controller/);
   assert.throws(() => validateTeamsBody([{ ...team, direction: { controller: "one-chat" } }]), /direction/);
   assert.equal((await patch("one-chat", { laneId: "unknown" })).status, 404);
   assert.equal(teamsRevision(file), revision);
