@@ -7,7 +7,7 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEAD_COMPACT_FOCUS, leadUsedTokens } from "./lead-handoff.mjs";
-import { compactPending } from "./compact-crossing.mjs";
+import { COMPACT_COUNT_LABEL, compactPending } from "./compact-crossing.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 
@@ -32,7 +32,8 @@ const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0)
  * agent snapshot's usage is a per-call overwrite with no cost, so the log is the one place `turn_done.costUsd` (session-cumulative)
  * and `usage` live). Anchors on the last `compacted` event and the last `/compact` input before it; a turn_done between the two
  * (the /compact arrived mid-turn, so that turn ended first) resets the tokens and moves the cost baseline. Real claude /compact emits
- * no usage before `compacted`: the turn's only usage is the adapter's post_tokens one right after it (counted). Returns { costUsd?, tokens } or null without a /compact anchor.
+ * no usage before `compacted`: the turn's only usage is the adapter's post_tokens one right after it (counted). Returns { costUsd?, tokens,
+ * unmeasured? } (unmeasured: the boundary carried no measure, idea-2912) or null without a /compact anchor.
  */
 export function compactSpendFromLog(events) {
   let c = -1;
@@ -41,6 +42,8 @@ export function compactSpendFromLog(events) {
   let j = -1;
   for (let i = c - 1; i >= 0; i--) if (events[i]?.type === "input" && COMPACT_LINE_RE.test(String(events[i].text ?? ""))) { j = i; break; }
   if (j < 0) return null;
+  // idea-2912: the ACP adapter's synthesized boundary with no measure at all (no usage, no summarizing call in the transcript).
+  const unmeasured = events[c].unmeasured === true ? { unmeasured: true } : {};
   let base = 0;
   for (let i = j - 1; i >= 0; i--) if (events[i]?.type === "turn_done" && Number.isFinite(Number(events[i].costUsd))) { base = Number(events[i].costUsd); break; }
   let tokens = 0;
@@ -50,11 +53,11 @@ export function compactSpendFromLog(events) {
     else if (e?.type === "turn_done") {
       const cost = Number(e.costUsd);
       if (i < c) { tokens = 0; if (Number.isFinite(cost)) base = cost; continue; } // mid-turn /compact: the prior turn ended first
-      if (!Number.isFinite(cost)) return { tokens };
-      return { costUsd: costDelta(cost, base), tokens };
+      if (!Number.isFinite(cost)) return { tokens, ...unmeasured };
+      return { costUsd: costDelta(cost, base), tokens, ...unmeasured };
     }
   }
-  return { tokens }; // turn_done not logged yet
+  return { tokens, ...unmeasured }; // turn_done not logged yet
 }
 
 function parseJsonlLines(text, dropFirst = false) {
@@ -284,6 +287,23 @@ export function createCompactor({
     } catch {
       return finish("failed", { reason: "label-write" }); // without the label a replay could loop: do not compact
     }
+    // idea-2912: an armed attempt that never compacted (send failed, no boundary, the turn failed, or a boundary with no measure
+    // and no meter drop: agy's quota notice ends the /compact turn and the adapter still synthesizes `compacted`) is not counted.
+    // vs.compacted-at and vs.compact-count go back to what they read before this run, so the life cap and the compacted stamp
+    // only count real compactions. vs.compact-stage stays: the crossing tracker's loop guard (that crossing is not retried).
+    // Unarmed runs keep the stamp: there it IS the once-per-life loop guard.
+    const failNotCounted = async (reason, extra = {}) => {
+      if (!armed) return finish("failed", { reason, ...extra });
+      const n = Number(patch?.[COMPACT_COUNT_LABEL]);
+      const rollback = {
+        [COMPACTED_AT_LABEL]: String(labels[COMPACTED_AT_LABEL] ?? ""),
+        ...(Number.isFinite(n) && n > 0 ? { [COMPACT_COUNT_LABEL]: n > 1 ? String(n - 1) : "" } : {}),
+      };
+      let rolledBack = true;
+      try { await runner.updateAgent(id, { labels: rollback }); } catch { rolledBack = false; }
+      // A rollback that did not land leaves the attempt counted (fails safe: one life-cap slot, never a retry loop).
+      return finish("failed", { reason, ...extra, ...(rolledBack ? { uncounted: true, rollback } : {}) });
+    };
 
     const w = watchAgent(id);
     let got;
@@ -293,19 +313,23 @@ export function createCompactor({
       try {
         sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus));
       } catch {
-        return finish("failed", { reason: "send" });
+        return await failNotCounted("send");
       }
       got = await awaitCompact(w, sent?.queued === true, id, hardCap);
     } finally {
       w.off();
     }
+    // hard-cap and the timeouts leave the attempt counted: the /compact turn may still be running (and compact) after this returns.
     if (got?.stop === "hard-cap") return finish("failed", { reason: "hard-cap", rawUsed: got.raw });
     if (got === "turn-timeout") return finish("timeout", { reason: "turn" });
     if (got === "queue-timeout") return finish("timeout", { reason: "queue" });
-    if (got !== "compacted") return finish("failed", { reason: got });
+    if (got !== "compacted") return await failNotCounted(got);
     const after = await usedNow(id, before);
     const spend = await spendOf(id);
     const costUsd = spend?.costUsd, tokens = spend ? spend.tokens : undefined;
+    // idea-2912: a boundary with no measure whose meter did not drop is not a compaction (rn-e294498aae33: "Individual quota
+    // reached" ended the /compact turn, the adapter synthesized `compacted` unmeasured, the meter stayed at 185,610).
+    if (spend?.unmeasured === true && after >= before) return await failNotCounted("unmeasured", { after, costUsd, tokens });
     if (Number.isFinite(cap) && after >= cap) return finish("still-over", { after, costUsd, tokens });
     return finish("ok", { after, costUsd, tokens });
   }

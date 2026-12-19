@@ -123,3 +123,29 @@ test("K2b e2e: an agy /compact that never ends in end_turn -> no boundary, faile
   assert.deepEqual(h.agy.prompts.slice(1), ["/compact"]);
   assert.ok(Date.now() - t0 < 2_000);
 });
+
+// idea-2912 (rn-e294498aae33, 12-19): agy's quota notice ends the bare /compact turn in end_turn with no usage and no summarizing
+// call; the adapter still synthesizes an `unmeasured` boundary. That is no compaction: failed reason=unmeasured, and the armed
+// attempt's vs.compact-count / vs.compacted-at go back to what they read (vs.compact-stage stays: the crossing's loop guard).
+test("idea-2912 e2e: an agy /compact ended by a quota notice (unmeasured boundary, meter unchanged) -> failed unmeasured, not counted", { timeout: 5_000 }, async (t) => {
+  const h = harness([
+    (push, m) => { usageUpd(push, 185_610); push({ id: m.id, result: { stopReason: "end_turn" } }); },
+    (push, m) => {
+      push({ method: "session/update", params: { sessionId: "S", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 10h39m9s.\n" } } } });
+      push({ id: m.id, result: { stopReason: "end_turn" } });
+    },
+  ]);
+  t.after(() => h.runner.shutdown());
+  const id = h.runner.create({ provider: "antigravity-cli", model: GEMINI_CHEAP_MODEL, cwd: ".", prompt: "hello" });
+  const firstTurn = await h.firstTurn;
+  assert.equal(firstTurn.kind, "completed", firstTurn.error?.message);
+  const res = await h.c.run(h.agentNow(id), { cap: 150_000, kind: "lead", armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+  assert.ok(h.runner.timeline(id).some((e) => e.type === "compacted" && e.unmeasured === true), "the adapter synthesized an unmeasured boundary");
+  assert.equal(res.outcome, "failed", h.lines.join("\n"));
+  assert.equal(res.reason, "unmeasured");
+  assert.equal(res.uncounted, true);
+  assert.deepEqual([res.before, res.after], [185_610, 185_610]);
+  assert.equal(h.labels.length, 2, "the attempt's label write, then its rollback");
+  assert.deepEqual(h.labels[1], { "vs.compacted-at": "", "vs.compact-count": "" });
+  assert.match(h.lines[0], /outcome=failed before=185610 after=185610 .*reason=unmeasured attempts=1 -> falling through to handoff$/);
+});
