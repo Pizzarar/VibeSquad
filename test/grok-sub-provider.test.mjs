@@ -138,8 +138,12 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
       }
       if (m.method === 'session/prompt') {
         for (const [i, toolCall] of tools.entries()) {
+          // A tool entry may carry its own request shape: { __request: { sessionId?, options? }, toolCall }.
+          const own = toolCall?.__request;
           reply({ id: 99 + i, method: 'session/request_permission', params: {
-            toolCall, options: [{ optionId: 'yes', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }],
+            sessionId: own && Object.hasOwn(own, 'sessionId') ? own.sessionId : 'fixture',
+            toolCall: own ? own.toolCall : toolCall,
+            options: own?.options ?? [{ optionId: 'yes', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }],
           } });
         }
         return reply({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 30 } } });
@@ -380,6 +384,30 @@ test('Grok Review in default mode allows reads and tests, denies edits, checkout
   assert.ok(warnings.some(w => /refused a `unknown` tool request/.test(w)));
   assert.ok(warnings.some(w => /no readable command/.test(w)));
   for (const label of ['git reset', 'git checkout', 'git fetch']) assert.ok(warnings.some(w => w.includes(`refused \`${label}`)), label);
+});
+
+test('1219C-G sol M1: Grok Review grants only allow_once, and only for its own session', async t => {
+  const read = { kind: 'read', title: 'read_file', rawInput: { path: 'README.md' } };
+  const tools = [
+    read, // control: allow_once offered, own session
+    { __request: { toolCall: read, options: [{ optionId: 'always', kind: 'allow_always' }] } },
+    { __request: { toolCall: read, options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'no', kind: 'reject_once' }] } },
+    { __request: { toolCall: read, options: [] } },
+    { __request: { toolCall: read, sessionId: 'another' } },
+    { __request: { toolCall: read, sessionId: undefined } },
+    { __request: { toolCall: read, sessionId: null } },
+  ];
+  const { start, messages, events } = fixture(t, { roleModes: null, tools });
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const answers = messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
+  assert.equal(answers.length, tools.length);
+  assert.deepEqual(answers[0], { outcome: 'selected', optionId: 'once' });
+  for (const a of answers.slice(1)) assert.deepEqual(a, { outcome: 'cancelled' });
+  assert.equal(events.filter(e => e.type === 'warning' && /another session/.test(e.message)).length, 3);
 });
 
 test('Grok Review on win32 stays in the strict ask path (no git shim there)', async t => {
