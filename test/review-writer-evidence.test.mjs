@@ -5,7 +5,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../ser
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
+  cumulativeWriters,
   resolveWriterFamilies,
   reviewRangeBaseOf,
   runActivityFromLog,
@@ -1939,3 +1940,23 @@ test(
     assert.equal((await observeRunWorktrees([run1], { "rn-gemini1": gemAct }))["rn-gemini1"], null);
   }),
 );
+
+test("idea-2950 A r2 (rn-1db3cb58c13a): Tier A (cumulativeWriters) ignores host observation: a maybe-only run still writes", async () => {
+  // Claude committed; Gemini only ran a test runner afterwards (a "maybe" call). Below Tier A a clean observation clears it;
+  // the Tier A cumulative record never takes one, even when a caller hands an observer in.
+  const commits = [commit("c1", T0 + 5 * MIN)];
+  const gem = { ...GEMINI, status: "closed" };
+  const activity = { "rn-claude1": act2(T0, T0 + 10 * MIN, [], [T0 + 4 * MIN]), "rn-gemini1": act2(T0 + 20 * MIN, T0 + 25 * MIN, [T0 + 21 * MIN]) };
+  const observed = { "rn-gemini1": { clean: true, lastMoveMs: -Infinity }, "rn-claude1": { clean: true, lastMoveMs: -Infinity } };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits, activity, observed })), ["rn-claude1"]); // non-Tier-A path
+  let asked = 0;
+  const tierA = await cumulativeWriters({
+    labels: {}, cwd: CWD, branches: [UNIT], agents: [CLAUDE, gem], commits, activityFor: async () => activity,
+    observedFor: async () => { asked++; return observed; }, describeUnexplained: async () => "",
+  });
+  assert.deepEqual(tierA.families, ["claude", "gemini"]);
+  assert.equal(asked, 0);
+  // review-risk.mjs (Review admission + vs verdict at Tier A) wires no observation in.
+  const risk = readFileSync(new URL("../server/review-risk.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(risk, /observe|observedFor/);
+});

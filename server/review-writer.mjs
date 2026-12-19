@@ -1726,16 +1726,16 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 // cross-line grants or label-only substitutes for missing commit evidence.
 // idea-2840: with `worktrees` (loadRunWorktrees), runs are also matched by their worktree's git branch and by where the
 // scope's commits were made (widenBranchRuns); a run whose worktree is gone and whose log cannot be read is an extra writer.
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, observedFor = null }) {
+// idea-2950 A r2 (rn-1db3cb58c13a): Tier A never takes a host observation. An end-state git snapshot cannot prove an opaque
+// command wrote nothing (H1/H3), so every late may-write call counts here exactly as before idea-2950 (no `observed` key).
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
   let extras = [];
   if (worktrees) ({ runs, extras } = await widenBranchRuns({ runs, names: [...names], agents, worktrees, commits, namesBranch }));
   const activity = await activityFor(runs);
   const unexplained = [];
-  // idea-2950 A: host observation of each run's worktree (none = every may-write call counts, as before).
-  const observed = observedFor ? await observedFor(runs, activity) : null;
-  const judged = writerRunsByEvidence(runs, { commits, activity, ...(observed ? { observed } : {}) }, unexplained);
+  const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
   if (judged.fallback || !judged.runs.length) {
     const detail = await describeUnexplained(unexplained, runs);
     throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
