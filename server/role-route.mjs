@@ -489,7 +489,12 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
     const roleMode = roleDef?.modes?.[provider] ?? (ROUTE_POOLS[provider] ? roleDef?.modes?.[ROUTE_POOLS[provider].runner] : undefined) ?? {};
     model = rung.model;
-    effort = rung.effort ?? roleMode.effort;
+    // medium-all (owner 12-19): the shared top rung carries /high for writers and reviewers alike.
+    // Coordinators take the registry coordinator.effort; tierA writers drop to medium; tierA Review/UX Review keep high.
+    const topHigh = rung.effort === "high" && tier === "top";
+    effort = topHigh && coordinator ? roleMode.effort ?? "medium"
+      : topHigh && forced && !REVIEW_ROLES.has(found?.key) ? "medium"
+      : rung.effort ?? roleMode.effort;
     modeId = roleMode.modeId;
   }
   if (!disabledOverride) {

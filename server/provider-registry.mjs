@@ -562,7 +562,7 @@ const providerEntries = {
     commandHook: "config",
     acpResumeConfigEnv: "CODEX_CONFIG",
     catalog: { probe: "acp-package", models: "account-cache" },
-    coordinator: { effort: "high", upgradeNegotiatedModel: true },
+    coordinator: { effort: "medium", upgradeNegotiatedModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
     setup: {
       installUrl: "https://github.com/agentclientprotocol/codex-acp",

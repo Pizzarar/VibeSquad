@@ -70,7 +70,7 @@ test("role name + stakes tierA-invariant pre-fills the top rung (the hook re-rou
   await spawn(ctx, { profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
   assert.equal(creates[0].config.provider, "antigravity-cli");
   assert.equal(creates[0].config.model, "gemini-4-neon");
-  assert.equal(creates[0].config.thinkingOptionId, "high");
+  assert.equal(creates[0].config.thinkingOptionId, "medium");
   assert.equal(creates[0].labels.stakes, "tierA-invariant");
   assert.equal(creates[0].labels["vs.profile-derived"], "model,thinking");
 });

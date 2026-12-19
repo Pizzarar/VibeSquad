@@ -138,13 +138,13 @@ test("golden rows and hop pins match the shipped profile definitions", () => {
 test("Tier A Implement defers spill-last models when quota readings are all unknown", () => {
   for (const stakes of ["tierA-security", "tierA-invariant"]) {
     const r = resolveRoute({ role: "Implement", stakes });
-    assert.deepEqual([r.provider, r.model, r.effort, r.modeId, r.tier, r.reason], [A, "gemini-4-neon", "high", "accept-edits", "top", "stakes"]);
+    assert.deepEqual([r.provider, r.model, r.effort, r.modeId, r.tier, r.reason], [A, "gemini-4-neon", "medium", "accept-edits", "top", "stakes"]);
     const spill = resolveRoute({ role: "Implement", stakes, caps: [A] });
     assert.deepEqual([spill.provider, spill.model], ["codex", "gpt-6.3-astra"]);
     const agy = resolveRoute({ role: "Implement", stakes, caps: ["codex", A] });
-    assert.deepEqual([agy.provider, agy.model, agy.effort, agy.modeId, agy.tier], [AGY, "claude-opus-5-5-high", "high", "accept-edits", "top"]);
+    assert.deepEqual([agy.provider, agy.model, agy.effort, agy.modeId, agy.tier], [AGY, "claude-opus-5-5-high", "medium", "accept-edits", "top"]);
     const d = resolveRoute({ role: "Implement", stakes, caps: ["codex", A, AGY] });
-    assert.deepEqual([d.provider, d.model, d.effort, d.modeId, d.tier, d.reasons], [C, "claude-opus-5-5", "high", "auto", "top", ["failover", "stakes"]]);
+    assert.deepEqual([d.provider, d.model, d.effort, d.modeId, d.tier, d.reasons], [C, "claude-opus-5-5", "medium", "auto", "top", ["failover", "stakes"]]);
   }
 });
 
@@ -169,14 +169,14 @@ test("Art Painter uses Neon and mid-tier failover at normal stakes, and the top 
     const spill = resolveRoute({ role, stakes, caps: [AGY] });
     assert.equal(spill.provider, A);
     const top = resolveRoute({ role, stakes, caps: [AGY, A] });
-    assert.deepEqual([top.provider, top.model, top.effort, top.tier], [C, "claude-opus-5-5", "high", "top"]);
+    assert.deepEqual([top.provider, top.model, top.effort, top.tier], [C, "claude-opus-5-5", "medium", "top"]);
   }
 });
 
 test("done check: capped claude + Lead -> antigravity top rung", () => {
   for (const caps of [[C], new Set(["anthropic"]), { claude: true, opencode: false }]) {
     const r = resolveRoute({ role: "lead", stakes: "normal", caps });
-    assert.deepEqual(pick(r), row(A, "gemini-4-neon", "high", "accept-edits"));
+    assert.deepEqual(pick(r), row(A, "gemini-4-neon", "medium", "accept-edits"));
     assert.deepEqual([r.tier, r.reason, r.capped], ["top", "default", false]);
   }
 });
@@ -194,7 +194,7 @@ test("role failover only walks providers with an active rung for that role and t
 
 test("explicit wins; explicit on a capped provider is reported (capped + explicit-capped)", () => {
   const r = resolveRoute({ role: "Implement", stakes: "tierA-invariant", explicit: { model: "claude-sonnet-5-5" } });
-  assert.deepEqual([r.provider, r.model, r.effort, r.reason, r.capped], [C, "claude-sonnet-5-5", "high", "explicit", false]);
+  assert.deepEqual([r.provider, r.model, r.effort, r.reason, r.capped], [C, "claude-sonnet-5-5", "medium", "explicit", false]);
   assert.deepEqual(r.reasons, ["explicit", "stakes"]);
   const all = resolveRoute({
     role: "Review",
@@ -499,10 +499,10 @@ test("every role can use Codex at its default tier, with Astra reserved for top 
     const route = resolveRoute({ role, caps: [...def.providers.filter(p => p !== "codex"), AGY] });
     assert.deepEqual([route.provider, route.model, route.capped], ["codex", def.tier === "top" ? "gpt-6.3-astra" : "gpt-6.2-sol", false], role);
     if (def.tier === "top") {
-      assert.equal(route.effort, "high", role);
+      assert.equal(route.effort, "medium", role); // medium-all: top-tier coordinators run medium
       for (const stakes of ["tierA-security", "tierA-invariant"]) {
         const tierA = resolveRoute({ role, stakes, caps: [A, C] });
-        assert.deepEqual([tierA.provider, tierA.model, tierA.effort], ["codex", "gpt-6.3-astra", "high"], role);
+        assert.deepEqual([tierA.provider, tierA.model, tierA.effort], ["codex", "gpt-6.3-astra", ["review", "ux-review"].includes(role) ? "high" : "medium"], role);
       }
     }
   }
