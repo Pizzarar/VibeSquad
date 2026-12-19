@@ -5,6 +5,7 @@ import { buildContextChips, usesContextChips, withSavedReply } from "./context-c
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PLAN_PATH_RE } from "./plan-log.mjs";
@@ -717,7 +718,10 @@ export function synthesizeHandoffPacket({
   lines.push("");
   lines.push(`## Lane Brainstorm Summary (${summary.path})`);
   lines.push("");
-  lines.push(summary.content.trim());
+  const sid = randomBytes(6).toString("hex");
+  lines.push(`<!-- vs:summary-begin id=${sid} -->`);
+  lines.push(neutralizeSummaryMarkers(summary.content.trim()));
+  lines.push(`<!-- vs:summary-end id=${sid} -->`);
   lines.push("");
   const usageTrend = join(getBaseHome(baseHome), "runner", "usage-weekly", "latest.md");
   if (existsSync(usageTrend)) lines.push(`Usage 4-week trend: ${usageTrend}`, "");
@@ -762,16 +766,41 @@ export const isNonClaudeProvider = (provider) => {
  * in its own block, so the packet copy in the prompt is replaced by a marker (the stored packet file is never touched).
  */
 function dropPacketSummary(packet) {
-  // Locate the section the synthesizer wrote by structure, not by the current brief text (a retry may reuse a packet synthesized
-  // from an older brief): heading line, body, then an optional trailing "Usage 4-week trend:" line.
+  const sec = findSummarySection(packet);
+  if (sec) return packet.slice(0, sec.start) + SUMMARY_OMITTED + packet.slice(sec.end);
+  // LEGACY packets only (written before the delimiters existed): locate the section by structure, end-anchored. Packets that carry
+  // delimiters never reach this path.
   const m = /^## Lane Brainstorm Summary \(.*\)\n\n/m.exec(packet);
   if (!m) return packet;
   const bodyStart = m.index + m[0].length;
-  // The generated footer is only ever the last block (blank line, then the usage-weekly path). Anchor to the end so a footer-like
-  // line inside the brief never counts.
-  const footer = /\n\nUsage 4-week trend: [^\n]*usage-weekly[\\/]latest\.md\s*$/.exec(packet);
+  const footer = /\n\nUsage 4-week trend: [^\n]*usage-weekly[\/]latest\.md\s*$/.exec(packet);
   const bodyEnd = footer && footer.index + 2 >= bodyStart ? footer.index + 2 : packet.length;
-  return packet.slice(0, bodyStart) + "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)\n\n" + packet.slice(bodyEnd);
+  return packet.slice(0, bodyStart) + SUMMARY_OMITTED + "\n\n" + packet.slice(bodyEnd);
+}
+
+const SUMMARY_OMITTED = "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)";
+
+/** Synthesis writes the brief between a begin/end marker pair that shares a random id; brief text can never carry that id. */
+function neutralizeSummaryMarkers(text) {
+  return text.replace(/vs:summary-(begin|end)/g, "vs:summary\u200b-$1");
+}
+
+/** Marker lines of the section, matched by id pair only. Returns { start, end, bodyStart, bodyEnd } or null (legacy packet). */
+function findSummarySection(packet) {
+  const re = /^<!-- vs:summary-begin id=([0-9a-f]{12}) -->\n/gm;
+  for (let m; (m = re.exec(packet)); ) {
+    const endMarker = `\n<!-- vs:summary-end id=${m[1]} -->`;
+    const at = packet.indexOf(endMarker, m.index + m[0].length - 1);
+    if (at < 0) continue;
+    return { start: m.index, end: at + endMarker.length, bodyStart: m.index + m[0].length, bodyEnd: at };
+  }
+  return null;
+}
+
+/** Full arm: the markers are invisible, so the rendered prompt matches the pre-delimiter render byte for byte. */
+function stripSummaryMarkers(packet) {
+  const sec = findSummarySection(packet);
+  return sec ? packet.slice(0, sec.start) + packet.slice(sec.bodyStart, sec.bodyEnd) + packet.slice(sec.end) : packet;
 }
 
 export function buildSuccessorPrompt({
@@ -824,7 +853,7 @@ export function buildSuccessorPrompt({
     ...workerLines,
     "",
     `--- BEGIN HANDOFF PACKET (${packetPath}) ---`,
-    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim()) : String(packetContent ?? "").trim()),
+    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim()) : stripSummaryMarkers(String(packetContent ?? "").trim())),
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
