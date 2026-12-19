@@ -113,8 +113,8 @@ test("archiveAgent compare-and-clears a token-flag needs-you after the archive, 
   assert.deepEqual(flagged[0], ["rc", "POST", "/agents/rn-old/archive"]);
   assert.deepEqual(flagged[1], ["rc", "POST", "/agents/rn-old/labels-if", {
     labels: CLEAR,
-    ifLabels: { "needs-you": TOKEN_FLAG_REASONS, "needs-you-reason": ["", ...TOKEN_FLAG_REASONS] },
-  }], "a server-side compare-and-clear after the archive (no caller)");
+    ifLabels: { "needs-you": [SOFT_FLAG_REASON], "needs-you-reason": [SOFT_FLAG_REASON], "needs-you-at": [""] },
+  }], "a server-side compare-and-clear of the snapshot's flag instance after the archive (no caller)");
   const owner = await run({ role: "former-lead", "needs-you": "pick a schema" });
   assert.equal(owner.some((c) => c[2].endsWith("/labels-if")), false);
   // A failed clear (e.g. an older runner without the route: 404) never fails the archive.
@@ -575,4 +575,78 @@ test("rn-cdfd29d5ddee M2: a snapshot label write never regresses an owner snooze
   assert.equal(l["needs-you-until"], until, "the newer snooze survived");
   assert.equal(l[LEGACY_NEEDS_UNTIL], until, "the newer legacy snooze survived");
   assert.deepEqual(askOf(l), askOf(OWNER_ASK));
+});
+
+test("rn-cdfd29d5ddee m4: the legacy marker format (needs-you=\"1\" + token-flag reason) is matched and cleared, current and legacy keys", (t) => {
+  const marker = { "needs-you": "1", "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" };
+  assert.deepEqual(tokenFlagClearPatch(marker), CLEAR);
+  assert.deepEqual(tokenFlagClearPatch({ "needs-you": " true ", "needs-you-reason": LEGACY_150K }), CLEAR);
+  assert.deepEqual(tokenFlagClearPatch({ [LEGACY_NEEDS_LABEL]: "1", [LEGACY_NEEDS_REASON]: LEGACY_150K }), { [LEGACY_NEEDS_LABEL]: "", [LEGACY_NEEDS_REASON]: "" });
+  // A marker with an owner reason (or none: the Desk would show "1") is never a token flag.
+  assert.equal(tokenFlagClearPatch({ "needs-you": "1", "needs-you-reason": "pick a schema" }), null);
+  assert.equal(tokenFlagClearPatch({ "needs-you": "1" }), null);
+  assert.equal(tokenFlagClearPatch({ "needs-you": "cleared", "needs-you-reason": SOFT_FLAG_REASON }), null, "an answered card stays answered");
+  // Snapshot ops clear it against a real runner.
+  const { runner, labelsOf } = realRunner(t, { "rn-m": { lane: "bug-chaser", ...marker }, "rn-ml": { lane: "bug-chaser", [LEGACY_NEEDS_LABEL]: "1", [LEGACY_NEEDS_REASON]: SOFT_FLAG_REASON } });
+  for (const op of tokenFlagClearOps(labelsOf("rn-m"))) assert.deepEqual(runner.updateLabelsIf("rn-m", op), { applied: true });
+  assert.deepEqual(askOf(labelsOf("rn-m")), ["", "", ""]);
+  // Retire paths (always: no snapshot) clear the marker shape too, and still leave an owner ask alone.
+  const applied = tokenFlagClearOps(null, { always: true }).map((op) => runner.updateLabelsIf("rn-ml", op).applied);
+  assert.equal(applied.filter(Boolean).length, 1);
+  assert.deepEqual([labelsOf("rn-ml")[LEGACY_NEEDS_LABEL], labelsOf("rn-ml")[LEGACY_NEEDS_REASON]], ["", ""]);
+  runner.updateMeta("rn-ml", { labels: { "needs-you": "1", "needs-you-reason": "pick a schema" } });
+  for (const op of tokenFlagClearOps(null, { always: true })) assert.deepEqual(runner.updateLabelsIf("rn-ml", op), { applied: false });
+  assert.equal(labelsOf("rn-ml")["needs-you-reason"], "pick a schema");
+});
+
+test("rn-cdfd29d5ddee m4: the boot sweep clears a retired lead's marker-format flag; the Desk already hid it", async () => {
+  const agents = new Map([
+    ["rn-old", { id: "rn-old", status: "idle", labels: { role: "former-lead", "needs-you": "1", "needs-you-reason": LEGACY_150K } }],
+    ["rn-own", { id: "rn-own", status: "idle", labels: { role: "former-lead", "needs-you": "1", "needs-you-reason": "pick a schema" } }],
+  ]);
+  const res = await sweepStaleTokenFlags({ listAgents: async () => [...agents.values()], clearLabelsIf: casLabels(agents), log: () => {} });
+  assert.deepEqual(res.ids, ["rn-old"]);
+  assert.deepEqual(askOf(agents.get("rn-old").labels), ["", "", ""]);
+  assert.equal(agents.get("rn-own").labels["needs-you-reason"], "pick a schema");
+});
+
+test("rn-cdfd29d5ddee M1: a stale clear never erases a flag re-raised after the snapshot (the compare pins needs-you-at)", async (t) => {
+  const RERAISED = { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-19T03:00:00Z" };
+  // Ops pin the instance the snapshot read.
+  const [op] = tokenFlagClearOps(LEAD_LABELS);
+  assert.deepEqual(op.ifLabels["needs-you-at"], [LEAD_LABELS["needs-you-at"]]);
+  // Live lead: the evaluation reads the flag at T1; it is cleared and re-raised (T2) before the leftover clear lands.
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": LEAD_LABELS });
+  const { coord, cas } = raceCoordinator(t, runner);
+  const snap = leadSnapshot(labelsOf);
+  runner.updateMeta("rn-lead", { labels: { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" } });
+  runner.updateMeta("rn-lead", { labels: RERAISED });
+  await coord.evaluateLead(snap, { usedTokens: 50_000, thresholds: THRESHOLDS });
+  assert.deepEqual(cas, [false], "compared against the re-raised instance and lost");
+  assert.deepEqual(askOf(labelsOf("rn-lead")), askOf(RERAISED));
+  // The next evaluation (fresh snapshot) clears the instance it read.
+  await coord.evaluateLead(leadSnapshot(labelsOf), { usedTokens: 50_000, thresholds: THRESHOLDS });
+  assert.deepEqual(askOf(labelsOf("rn-lead")), ["", "", ""]);
+
+  // Sweep: same race on a retired lead, current and legacy keys (a legacy re-raise via setNeedsYou rewrites needs-you-at).
+  const { runner: r2, labelsOf: l2 } = realRunner(t, {
+    "rn-old": { ...LEAD_LABELS, role: "former-lead" },
+    "rn-leg": { role: "former-lead", [LEGACY_NEEDS_LABEL]: SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" },
+    "rn-same": { ...LEAD_LABELS, role: "former-lead" },
+  });
+  const listed = ["rn-old", "rn-leg", "rn-same"].map((id) => ({ id, status: "idle", labels: { ...l2(id) } }));
+  const res = await sweepStaleTokenFlags({
+    listAgents: async () => {
+      r2.updateMeta("rn-old", { labels: RERAISED });
+      r2.updateMeta("rn-leg", { labels: { [LEGACY_NEEDS_LABEL]: SOFT_FLAG_REASON, "needs-you-at": "2026-12-19T03:00:00Z" } });
+      return listed;
+    },
+    clearLabelsIf: async (id, o) => r2.updateLabelsIf(id, o),
+    log: () => {},
+  });
+  assert.deepEqual(res.ids, ["rn-same"]);
+  assert.equal(res.skipped, 2);
+  assert.deepEqual(askOf(l2("rn-old")), askOf(RERAISED));
+  assert.equal(l2("rn-leg")[LEGACY_NEEDS_LABEL], SOFT_FLAG_REASON);
+  assert.deepEqual(askOf(l2("rn-same")), ["", "", ""]);
 });

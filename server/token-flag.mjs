@@ -37,52 +37,74 @@ export function isTokenFlagItem(item) {
   return isTokenFlagText(item.ask) || isTokenFlagText(item.rawText);
 }
 
+// Older builds also wrote the flag as a bare marker value with the text in the reason (`needs-you="1"`,
+// `needs-you-reason=<token text>`). The Decision Desk reads that as a token-flag card (reason || value), so cleanup matches it too.
+export const TOKEN_FLAG_MARKERS = Object.freeze(["1", "true"]);
+const MARKER_SET = new Set(TOKEN_FLAG_MARKERS);
+const trimmed = (v) => String(v ?? "").trim();
+
+// The two label groups a needs-you lives in. `at` is the instance stamp: only the current keys carry one, and a re-raise
+// (current or legacy, via setNeedsYou) always rewrites it.
+const GROUPS = Object.freeze([
+  // Legacy first: the current group's clear blanks needs-you-at, which the legacy op pins too.
+  { value: LEGACY_NEEDS_LABEL, reason: LEGACY_NEEDS_REASON, clear: [LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON] },
+  { value: "needs-you", reason: "needs-you-reason", clear: ["needs-you", "needs-you-reason", "needs-you-at"] },
+]);
+
+/** A group's (value, reason) is a token-flag needs-you: token text with an empty or token-text reason, or a marker + token reason. */
+function isTokenFlagGroup(value, reason) {
+  const v = trimmed(value);
+  const r = trimmed(reason);
+  if (isTokenFlagText(v)) return r === "" || isTokenFlagText(r);
+  return MARKER_SET.has(v) && isTokenFlagText(r);
+}
+
+const labelsOf = (agentOrLabels) =>
+  (agentOrLabels?.labels && typeof agentOrLabels.labels === "object" ? agentOrLabels.labels : agentOrLabels) ?? {};
+
 /**
- * Label patch that clears a token-flag needs-you (current and legacy keys), or null when the agent carries none. Only an exact
- * token-flag reason matches: any other needs-you (an owner ask set since, a different reason) is left alone.
+ * Label patch that clears a token-flag needs-you (current and legacy keys), or null when the agent carries none. Only a token-flag
+ * reason matches (exact text, or a marker value with token-flag reason text): any other needs-you is left alone.
  */
 export function tokenFlagClearPatch(agentOrLabels) {
-  const l = (agentOrLabels?.labels && typeof agentOrLabels.labels === "object" ? agentOrLabels.labels : agentOrLabels) ?? {};
+  const l = labelsOf(agentOrLabels);
   const patch = {};
-  if (isTokenFlagText(l["needs-you"])) {
-    const reason = l["needs-you-reason"];
-    if (reason === undefined || reason === "" || isTokenFlagText(reason)) {
-      Object.assign(patch, { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" });
-    }
-  }
-  if (isTokenFlagText(l[LEGACY_NEEDS_LABEL])) {
-    const reason = l[LEGACY_NEEDS_REASON];
-    if (reason === undefined || reason === "" || isTokenFlagText(reason)) {
-      Object.assign(patch, { [LEGACY_NEEDS_LABEL]: "", [LEGACY_NEEDS_REASON]: "" });
-    }
+  for (const g of GROUPS) {
+    if (isTokenFlagGroup(l[g.value], l[g.reason])) for (const k of g.clear) patch[k] = "";
   }
   return Object.keys(patch).length ? patch : null;
 }
 
 /**
- * Compare-and-clear requests for a token-flag needs-you, one per label group (current keys, legacy keys), or [] when the
- * snapshot carries none. Each is `{ labels, ifLabels }` for RunnerBackend.updateLabelsIf: the runner clears a group only if, at
- * write time, its needs-you is still exact token-flag text (and its reason empty or token-flag text), so an owner ask set after
- * the snapshot survives. opts.always returns both groups' ops whatever the snapshot holds.
+ * Compare-and-clear requests for a token-flag needs-you, one per flagged label group (legacy keys, then current keys), or []
+ * when the snapshot carries none. Each is `{ labels, ifLabels }` for RunnerBackend.updateLabelsIf.
+ *
+ * Snapshot mode (default): each op pins the flag INSTANCE the snapshot read: the group's value and reason exactly as read, and
+ * `needs-you-at` (the instance stamp; absent reads as ""). A flag cleared and re-raised after the snapshot, an owner ask, clear
+ * or anything else written since, makes the compare fail and the runner writes nothing.
+ *
+ * opts.always (retire / evict paths only, run right after VS's own retire write): ops for every token-flag shape of both groups,
+ * whatever the snapshot shows, with no instance pin. The agent is leaving the live set, so any token-flag instance on it is stale
+ * (the Desk never shows it; the boot sweep would clear it anyway); an owner ask is never token-flag text, so it still survives.
  */
 export function tokenFlagClearOps(agentOrLabels, { always = false } = {}) {
-  // always: both groups regardless of the snapshot (retire paths, whose snapshot may predate a flag); the runner still compares.
-  const patch = always
-    ? { "needs-you": "", [LEGACY_NEEDS_LABEL]: "" }
-    : tokenFlagClearPatch(agentOrLabels);
-  if (!patch) return [];
   const reasons = [...TOKEN_FLAG_REASONS];
   const ops = [];
-  if ("needs-you" in patch) {
-    ops.push({
-      labels: { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" },
-      ifLabels: { "needs-you": reasons, "needs-you-reason": ["", ...reasons] },
-    });
+  if (always) {
+    for (const g of GROUPS) {
+      const labels = Object.fromEntries(g.clear.map((k) => [k, ""]));
+      ops.push({ labels, ifLabels: { [g.value]: reasons, [g.reason]: ["", ...reasons] } });
+      ops.push({ labels: { ...labels }, ifLabels: { [g.value]: [...TOKEN_FLAG_MARKERS], [g.reason]: reasons } });
+    }
+    return ops;
   }
-  if (LEGACY_NEEDS_LABEL in patch) {
+  const l = labelsOf(agentOrLabels);
+  const at = trimmed(l["needs-you-at"]);
+  for (const g of GROUPS) {
+    if (!isTokenFlagGroup(l[g.value], l[g.reason])) continue;
     ops.push({
-      labels: { [LEGACY_NEEDS_LABEL]: "", [LEGACY_NEEDS_REASON]: "" },
-      ifLabels: { [LEGACY_NEEDS_LABEL]: reasons, [LEGACY_NEEDS_REASON]: ["", ...reasons] },
+      labels: Object.fromEntries(g.clear.map((k) => [k, ""])),
+      ifLabels: { [g.value]: [trimmed(l[g.value])], [g.reason]: [trimmed(l[g.reason])], "needs-you-at": [at] },
     });
   }
   return ops;
