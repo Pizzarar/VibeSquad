@@ -1,6 +1,6 @@
 # DeviceHost (`server/device-host.mjs`) — @and phone pane, P1a
 
-One async interface for "where adb / the emulator / scrcpy run", so P3 (stream), P5 (deploy) and P6 (pairing) never care whether the device is on this machine or over ssh. Plan: `docs/PLAN_ANDROID_PHONE_PANE_1219.md` (P1). The SDK installer is P1b (waits on the host choice).
+One async interface for "where adb / the emulator / scrcpy run", so P3 (stream), P5 (deploy) and P6 (pairing) never care whether the device is on this machine or over ssh. Plan: `docs/PLAN_ANDROID_PHONE_PANE_1219.md` (P1). The SDK installer/prober is `server/device-sdk-setup.mjs` (P1b; host = mediapp, decided by the owner).
 
 ## Config
 | Env / option | Meaning |
@@ -59,3 +59,21 @@ The remote shell is Windows (cmd or PowerShell, unknown), and their quoting rule
 ## Known gaps
 - **Shared timeout budget (deferred to P1b):** several multi-step paths (e.g. boot's SDK probe + `start-server` + bind probe, or a forward's preflight + command + verify) give each step its own timeout instead of drawing from one shared budget, so a call can exceed its nominal bound by the sum of the steps. The boot deadline already caps the boot path's polls; a single shared budget for the rest is P1b work.
 - **Remote adb client outliving a lost ssh connection (deferred to P1b):** a delayed remote `adb` client may run after our `kill-server` and re-create a forward we already rolled back. P1b's live smoke must check whether sshd tears down the remote adb client when the connection drops (kill the ssh client mid-`forward` and confirm no listener appears afterwards); if it does not, P1b needs a remote-side guard.
+
+## P1b: SDK setup + live results (mediapp, 2026-12-19)
+`VS_DEVICE_HOST=ssh:mediapp node server/device-sdk-setup.mjs probe|install`. mediapp REUSES Android Studio's SDK (`C:\Users\Fugma\AppData\Local\Android\Sdk`) and its AVDs; install adds only scrcpy v5.1 (sha256 `c605b06a...78d4`, matches upstream SHA256SUMS.txt, verified on the remote before Expand-Archive) under `%USERPROFILE%\.vibesquad\tools\scrcpy`. Local/forge layout (JDK 17, cmdline-tools, platform-tools, emulator, one system image, AVD `vs_pixel_x86_64`, scrcpy) is implemented but NOT live-run. Re-running install is a no-op (`changed:false`, verified).
+
+Live probe (raw): adb 1.0.41, emulator 37.3.10.0, scrcpy 5.1 (matchesPin), AVDs `Pixel_10_Pro_XL, Pixel_10a, Wear_OS_Large_Round, drat_test`, `accel: {usable:true, kind:"WHPX", code:0, detail:"WHPX(10.0.26300) is installed and usable."}` (WHPX is already usable, so boot is NOT pending WHPX).
+
+### FINDING (blocks the rest of the live smoke): Windows sshd kills the adb server when the ssh session ends
+Raw evidence:
+```
+ssh mediapp "adb.exe -P 5137 start-server"   -> * daemon not running; starting now at tcp:5137 / * daemon started successfully
+(second ssh) Get-NetTCPConnection -State Listen -LocalPort 5137 -> no matching objects (server gone)
+ssh mediapp "adb.exe -P 5137 devices"        -> * daemon not running; starting now at tcp:5137   (it restarted; same session: netstat shows 127.0.0.1:5137 LISTENING)
+```
+So adb children started over ssh die with the session (answers the "does sshd tear down remote adb" question: yes, it tears down remote children, which also means a killed ssh client takes its remote adb client with it, good for the forward-race gap). But DeviceHost's `start-server` then separate-ssh `listeners()` check sees no listener -> `VERIFY_FAILED` (smoke crashed at `device-host.mjs:546` via `#ensureServer` :237). Same for forwards (they live in the server) and for a booted emulator whose only parent is the ssh client (fine: we hold that ssh child).
+Escape that works (tested): start the server via `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='"<adb>" -P 5137 start-server'}`; the listener survived the session end (`127.0.0.1:5137 LISTENING`, seen from a later ssh). Needed fix in `SshDeviceHost.#ensureServer` (P1a code, deliberately not changed in this unit): start the server with that CIM call, then verify. Alternative: run verify in the same ssh session as start-server.
+
+### Not yet done (boot smoke, forward bind, kill-mid-forward)
+`scripts/device-live-smoke.mjs` is written and ready (`VS_DEVICE_HOST=ssh:mediapp node scripts/device-live-smoke.mjs`); it needs the CIM server-start fix above first. Boot smoke is therefore pending the fix, not WHPX.

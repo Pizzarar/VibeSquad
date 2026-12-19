@@ -29,6 +29,7 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 
 ## Community Accolades (v0.3)
 
+- Implemented phone pane device host — Thanks to scrcpy by Genymobile (Romain Vimont)
 - Implemented README refresh — Thanks to **Paseo** by `getpaseo` (credit retained)
 - Implemented Boring Mode B1 (app.vibe + standalone boring.css) — Thanks to **Claude Code** by `Anthropic` and **Antigravity** by `Google DeepMind`
 - Implemented Boring Mode B2 (whole-app Antigravity ADE shell + card-grid dashboards) — Thanks to **Antigravity** by `Google DeepMind` and **Claude Code** by `Anthropic`
