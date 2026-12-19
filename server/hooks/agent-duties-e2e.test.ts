@@ -2982,23 +2982,97 @@ test("E4 owner switch transitions: exact bytes OFF->ON pre-gate, ON->OFF, trial 
       const off = await spawn(on);
       assert.equal(off.config.systemPrompt, baseBytes);
       for (const k of [...trial, ...cohort]) { assert.equal(off.labels?.[k], undefined, k); assert.equal(off.config.labels?.[k], undefined, k); }
-      // H1: trial-rendered request re-entering at the date gate with formal mode full: formal full, cohort labels, full bytes
+      // H1: a carried trial request at the date gate never gets formal assignment or cohort stamps
+      let nowIso = "2026-12-19T00:00:00Z";
+      t.mock.method(Date, "now", () => Date.parse(nowIso));
+      const where = (out: any, loc: "req" | "cfg") => (loc === "req" ? out.labels : out.config.labels);
+      for (const formal of ["full", "core", "alternate"]) {
+        for (const loc of ["req", "cfg"] as const) {
+          writeWorkerPrefixTrial(true);
+          delete process.env.VS_WORKER_PREFIX_ARM;
+          nowIso = "2026-12-19T00:00:00Z";
+          const trialReq: any = await spawn(request());
+          const carried: any = loc === "req"
+            ? { ...request(), labels: { ...trialReq.labels }, config: { ...request().config, systemPrompt: trialReq.config.systemPrompt } }
+            : { ...request(), config: { ...request().config, systemPrompt: trialReq.config.systemPrompt, labels: { ...trialReq.config.labels } } };
+          if (loc === "cfg") assert.equal(carried.labels, undefined);
+          process.env.VS_WORKER_PREFIX_ARM = formal;
+          nowIso = "2027-01-02T00:00:00Z";
+          const gate = await spawn(carried);
+          for (const k of cohort) {
+            assert.equal(gate.labels?.[k], undefined, `${formal}/${loc} ${k}`);
+            assert.equal(gate.config.labels?.[k], undefined, `${formal}/${loc} ${k}`);
+          }
+          // switch ON + eligible: still the trial core render with trial labels
+          assert.ok(!gate.config.systemPrompt.includes(EVERYONE_LAYER), `${formal}/${loc} core`);
+          assert.equal(where(gate, loc)["vs.worker_prefix_trial"], "owner");
+          // switch OFF: exact fresh full bytes, no labels of either kind
+          writeWorkerPrefixTrial(false);
+          const off = await spawn(carried);
+          assert.equal(off.config.systemPrompt, baseBytes, `${formal}/${loc} off bytes`);
+          for (const k of [...trial, ...cohort]) { assert.equal(off.labels?.[k], undefined, k); assert.equal(off.config.labels?.[k], undefined, k); }
+          // a later same-unit formal request is unaffected by the carried trial
+          agents.set("carried", { id: "carried", labels: { ...(gate.labels ?? {}), ...(gate.config.labels ?? {}) } });
+          const later = await spawn(request());
+          const fresh = await spawn(request());
+          assert.deepEqual(later.labels?.["vs.worker_prefix"], fresh.labels?.["vs.worker_prefix"]);
+          assert.ok(!(later.labels?.["vs.worker_prefix"] === "core" && formal === "full"), "trial must not seed the roster");
+          agents.delete("carried");
+        }
+      }
+    } finally {
+      writeWorkerPrefixTrial(false);
+      if (oldMode === undefined) delete process.env.VS_WORKER_PREFIX_ARM;
+      else process.env.VS_WORKER_PREFIX_ARM = oldMode;
+      h.stop?.();
+    }
+  })(),
+);
+
+test("E4 owner switch M2: ON->OFF restore equals a fresh full compose byte for byte", (t) =>
+  withEnv(async ({ briefRoot }) => {
+    const agents = new Map<string, any>();
+    const h = harness(agents, { briefRoot });
+    const spawn = (req: any) => h.beforeCreate(req, true);
+    const oldMode = process.env.VS_WORKER_PREFIX_ARM;
+    const r3 = EVERYONE_LAYER.split("\n").find((l) => l.startsWith("- R3"))!;
+    const mk = (systemPrompt: string) => ({
+      config: { cwd: CWD, provider: "antigravity-cli", profile: "Implement - Sonnet", systemPrompt, labels: { branch: "e4m2", lane: "feat-alpha" } },
+      env: { VS_ROLE: "worker", VS_LANE: "feat-alpha", VS_STAKES: "mechanical" },
+    });
+    try {
+      (h.stop as any).setPaseo({ agents: { list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }) } });
+      delete process.env.VS_WORKER_PREFIX_ARM;
+      for (const brief of [r3, `${r3}\n\nTail`, `Head\n\n${r3}`, `\n${r3}\n\nMiddle\n\n${r3}\n`]) {
+        writeWorkerPrefixTrial(false);
+        const fresh = await spawn(mk(brief));
+        writeWorkerPrefixTrial(true);
+        const on = await spawn(mk(brief));
+        assert.ok(!on.config.systemPrompt.includes(EVERYONE_LAYER));
+        writeWorkerPrefixTrial(false);
+        const off = await spawn(on);
+        assert.equal(off.config.systemPrompt, fresh.config.systemPrompt, JSON.stringify(brief));
+      }
+      // lane SPEC line starting "- R3" is a separately appended block: ON->OFF keeps it exactly like fresh
+      mkdirSync(join(briefRoot, "docs", "lanes", "feat-alpha"), { recursive: true });
+      writeFileSync(join(briefRoot, "docs", "lanes", "feat-alpha", "SPEC.md"), "# Spec\n- R3 lane-only instruction\nrest\n");
+      writeWorkerPrefixTrial(false);
+      const freshSpec = await spawn(mk("Unit brief"));
+      assert.ok(freshSpec.config.systemPrompt.includes("- R3 lane-only instruction"));
       writeWorkerPrefixTrial(true);
-      const trialReq = await spawn(request());
-      process.env.VS_WORKER_PREFIX_ARM = "full";
-      t.mock.method(Date, "now", () => Date.parse("2027-01-02T00:00:00Z"));
-      const gate = await spawn(trialReq);
-      assert.equal(gate.config.systemPrompt, baseBytes);
-      assert.equal(gate.labels["vs.worker_prefix"], "full");
-      assert.equal(gate.config.labels["vs.worker_prefix"], "full");
-      for (const k of trial) { assert.equal(gate.labels[k], undefined, k); assert.equal(gate.config.labels[k], undefined, k); }
-      // a roster unit already matching this unit as core must not capture the carried trial request
-      agents.set("peer", { id: "peer", labels: { "vs.worker_prefix": "core", "vs.worker_prefix_unit": gate.labels["vs.worker_prefix_unit"] } });
-      const withPeer = await spawn(trialReq);
-      assert.equal(withPeer.labels["vs.worker_prefix"], "core", "formal arm comes from the roster, not the carried trial bytes");
-      assert.equal(withPeer.config.labels["vs.worker_prefix"], "core");
-      assert.equal(withPeer.config.systemPrompt, trialReq.config.systemPrompt, "formal core bytes equal the fresh core render");
-      for (const k of trial) assert.equal(withPeer.labels[k], undefined, k);
+      const onSpec = await spawn(mk("Unit brief"));
+      assert.ok(onSpec.config.systemPrompt.includes("- R3 lane-only instruction"));
+      writeWorkerPrefixTrial(false);
+      assert.equal((await spawn(onSpec)).config.systemPrompt, freshSpec.config.systemPrompt);
+      rmSync(join(briefRoot, "docs", "lanes", "feat-alpha"), { recursive: true });
+      // carried prompt with no recoverable originals: untouched content, trial labels removed, nothing deleted
+      writeWorkerPrefixTrial(true);
+      const on = await spawn(mk("Unit brief"));
+      const stranger = { ...on, config: { ...on.config, systemPrompt: `${on.config.systemPrompt}\nextra` } };
+      writeWorkerPrefixTrial(false);
+      const off = await spawn(stranger);
+      assert.ok(off.config.systemPrompt.includes("extra") && off.config.systemPrompt.includes("Unit brief"));
+      for (const l of [off.labels, off.config.labels]) assert.equal(l?.["vs.worker_prefix_trial"], undefined);
     } finally {
       writeWorkerPrefixTrial(false);
       if (oldMode === undefined) delete process.env.VS_WORKER_PREFIX_ARM;

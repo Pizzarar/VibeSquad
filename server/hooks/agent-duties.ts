@@ -1751,6 +1751,9 @@ export function dedupeNotesAgainst(notes: string, prefix: string): string {
  * full block covers (R3 etc.) were kept. Going back to full drops those lines again so the bytes match a
  * fresh full compose. Swaps the leading core block for the full one, then filters the rest by the full prefix.
  */
+/** Final core-composed prompt -> the original caller prompt it was composed from (bounded, in-process). */
+const composedFromRaw = new Map<string, string>();
+
 export function restoreFullFromCore(sys: string, coreBlock: string, fullBlock: string, fullPrefix: string): string {
   const at = sys.indexOf(coreBlock);
   if (at < 0) return sys;
@@ -4089,7 +4092,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        const rawSysPrompt = config.systemPrompt ?? "";
+        let rawSysPrompt = config.systemPrompt ?? "";
 
         const explicitLane = (reqLabels.orphan === "1" ? "" : callerLane || env?.VS_LANE || "").trim();
         const envOrReqLabels: Labels = {
@@ -4122,9 +4125,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Source of a carried core prompt = its carried labels, never the prompt bytes. A trial-rendered prompt
         // (trial label, no formal label) is not a formal assignment: the formal arm is resolved from the roster.
         const carriedLabel = (k: string) => reqLabels[k] !== undefined || config.labels?.[k] !== undefined;
-        const trialRendered = renderedArm === "core" && carriedLabel(WORKER_PREFIX_TRIAL_LABEL) && !carriedLabel(WORKER_PREFIX_LABEL);
-        let workerPrefixArm = prefixUnit && !trialRendered ? renderedArm : "";
-        if (prefixUnit && paseoApi && (!renderedArm || trialRendered)) {
+        // A request carrying a trial label and no formal label is a trial request in either label location:
+        // it never goes through formal assignment or cohort stamping, whatever the date gate says.
+        const trialCarried = carriedLabel(WORKER_PREFIX_TRIAL_LABEL) && !carriedLabel(WORKER_PREFIX_LABEL);
+        let workerPrefixArm = prefixUnit && !trialCarried ? renderedArm : "";
+        if (prefixUnit && !trialCarried && paseoApi && !renderedArm) {
           try {
             const roster = await workerRoster(paseoApi, true);
             workerPrefixArm = decideWorkerPrefix(workerPrefixMode, prefixUnit, roster.values());
@@ -4153,7 +4158,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         // Owner-only trial switch: bypasses the date gate only, never enrolls in the formal cohort.
         // Trial label follows the rendered arm: a prompt already rendered full (composed while OFF) is never labeled.
-        const trialUnit = !prefixUnit && renderedArm !== "full" && readWorkerPrefixTrial() ? workerPrefixTrialUnit({
+        const trialUnit = (!prefixUnit || trialCarried) && renderedArm !== "full" && readWorkerPrefixTrial() ? workerPrefixTrialUnit({
           role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
           team: spawnTeamId, lane: crunchLane,
           workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
@@ -4181,19 +4186,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, renderArm,
         );
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
+        let composedCoreRaw: string | undefined;
         let bootPluginChars = 0;
         let bootBriefChars = 0;
         let bootArtifactChars = 0;
+        // Core -> full: recompose from the original inputs with the fresh-spawn routine and boundaries.
+        // Without the originals a carried trial prompt is left untouched (labels already removed above).
+        let recomposeFresh = false;
         if (renderedArm === "core" && renderArm !== "core") {
-          next.systemPrompt = restoreFullFromCore(rawSysPrompt, CORE_WORKER_RULES, EVERYONE_LAYER, prefix);
+          const original = composedFromRaw.get(rawSysPrompt);
+          if (original !== undefined) {
+            rawSysPrompt = original;
+            next.systemPrompt = original;
+            recomposeFresh = true;
+          } else if (!trialCarried) {
+            next.systemPrompt = restoreFullFromCore(rawSysPrompt, CORE_WORKER_RULES, EVERYONE_LAYER, prefix);
+          }
           changed = true;
         }
-        if (prefix && !renderedArm) {
+        const freshCompose = !renderedArm || recomposeFresh;
+        const composeRaw = rawSysPrompt;
+        if (prefix && freshCompose) {
           bootPluginChars = prefix.length;
           // idea-562: the git snapshot is only injected here, so it is only taken here.
           const gitState = await inspectGitSpawnState(cwd, { timeoutMs: deps.gitSpawnTimeoutMs });
           st.mark("git-spawn-state");
           const parts = composeSpawnPromptParts(prefix, profileNotes, rawSysPrompt, gitState);
+          composedCoreRaw = renderArm === "core" ? composeRaw : undefined;
           next.systemPrompt = parts.join("\n\n");
           changed = true;
           const where = teamOf(envOrReqLabels, cwd);
@@ -4583,6 +4602,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
+        }
+        if (composedCoreRaw !== undefined && next.systemPrompt) {
+          composedFromRaw.set(String(next.systemPrompt), composedCoreRaw);
+          if (composedFromRaw.size > 256) composedFromRaw.delete(composedFromRaw.keys().next().value as string);
         }
         return changed
           ? {
