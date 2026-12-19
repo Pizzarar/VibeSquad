@@ -9,6 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { createIdleLaneKick, kickText } from "../server/idle-lane-kick.mjs";
+import { isProviderOverQuota } from "../server/provider-failover.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
@@ -49,7 +50,7 @@ function harness(t, extraDeps = {}) {
   const messages = [];
   const created = [];
   const compactCalls = [];
-  const state = { createFails: false };
+  const state = { createFails: false, listFails: false };
   const coordinator = createLeadHandoffCoordinator({
     rootDir: dir,
     baseHome: vsHome,
@@ -65,9 +66,11 @@ function harness(t, extraDeps = {}) {
       if (state.createFails) throw new Error("no lead provider available");
       const id = `succ-${created.length}`;
       created.push({ id, ...p });
+      // r2: the successor joins the roster as the runner would (the stamped lead's live-successor check reads it).
+      agents.set(id, { id, provider: p.config?.provider, title: p.title, status: "idle", cwd: dir, labels: { ...p.labels } });
       return { id, labels: p.labels, status: "idle" };
     },
-    listAgents: async () => [...agents.values()],
+    listAgents: async () => { if (state.listFails) throw new Error("runner unreachable"); return [...agents.values()]; },
     getAgent: async (id) => agents.get(id) ?? null,
     deleteHeartbeat: async () => {},
     ...extraDeps,
@@ -77,7 +80,7 @@ function harness(t, extraDeps = {}) {
     agents.set(id, a);
     return a;
   };
-  return { coordinator, agents, messages, created, compactCalls, state, addLead };
+  return { coordinator, agents, messages, created, compactCalls, state, addLead, dir };
 }
 
 test("idea-2910: a capped lead on the flag hands off once (trigger=capped), with no /compact and no repeat", async (t) => {
@@ -99,14 +102,114 @@ test("idea-2910: a capped lead on the flag hands off once (trigger=capped), with
   assert.deepEqual(h.compactCalls, []);
 });
 
-test("idea-2910: the stamp alone (server restart: in-memory set lost) keeps a capped lead from handing off again", async (t) => {
+// r2 L3: a stamp with a LIVE successor (server restart: in-memory set lost) is a finished handoff: no second successor.
+test("idea-2910: stamp + live successor (server restart: in-memory set lost) -> no second spawn", async (t) => {
   const h = harness(t, { cappedProviders: ["claude"] });
   const lead = h.addLead("lead-restamped");
   lead.labels[STAMP] = "1";
+  h.agents.set("succ-live", { id: "succ-live", provider: "codex", status: "idle", cwd: h.dir,
+    labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "2", "vs.handoff-from": "lead-restamped" } });
   const res = await h.coordinator.evaluateLead(lead, { usedTokens: AT_FLAG });
+  assert.equal(res.stage, "capped");
   assert.equal(res.triggered, false);
+  assert.equal(res.successorId, "succ-live");
   assert.equal(h.created.length, 0);
   assert.deepEqual(h.compactCalls, []);
+  assert.equal(h.agents.get("lead-restamped").labels[STAMP], "1");
+});
+
+// r2 H1 / L3: a stamp with NO successor (server restart between the stamp and createAgent) must recover, not strand the lead.
+test("idea-2910 r2: stamp + no successor (restart before createAgent) -> recovers with one capped successor", async (t) => {
+  const h = harness(t, { cappedProviders: ["claude"] });
+  const lead = h.addLead("lead-orphan");
+  lead.labels[STAMP] = "1";
+  lead.labels["handoff-flagged"] = "1";
+  const res = await h.coordinator.evaluateLead(lead, { usedTokens: AT_FLAG });
+  assert.equal(res.stage, "capped");
+  assert.equal(res.triggered, true, "the orphaned stamp is recovered by a fresh capped spawn");
+  assert.equal(h.created.length, 1);
+  assert.equal(h.created[0].labels["vs.handoff-trigger"], "capped");
+  assert.equal(h.created[0].labels["vs.handoff-from"], "lead-orphan");
+  assert.equal(h.agents.get("lead-orphan").labels[STAMP], "1", "re-stamped by the recovered handoff");
+  assert.deepEqual(h.compactCalls, []);
+  const again = await h.coordinator.evaluateLead(h.agents.get("lead-orphan"), { usedTokens: AT_FLAG + 5 });
+  assert.equal(again.triggered, false);
+  assert.equal(h.created.length, 1, "the recovered successor is live: no third spawn");
+});
+
+test("idea-2910 r2: a capped successor archived before confirmTakeover -> the stamped lead hands off again", async (t) => {
+  const h = harness(t, { cappedProviders: ["claude"] });
+  const lead = h.addLead("lead-lost-succ");
+  const first = await h.coordinator.evaluateLead(lead, { usedTokens: AT_FLAG });
+  assert.equal(first.triggered, true);
+  assert.equal(h.created.length, 1);
+  h.agents.get("succ-0").archivedAt = new Date().toISOString();
+  const res = await h.coordinator.evaluateLead(h.agents.get("lead-lost-succ"), { usedTokens: AT_FLAG + 5 });
+  assert.equal(res.stage, "capped");
+  assert.equal(res.triggered, true);
+  assert.equal(h.created.length, 2, "a new successor, not the archived one adopted");
+  assert.equal(res.successorId, "succ-1");
+  assert.equal(h.agents.get("lead-lost-succ").labels[STAMP], "1");
+});
+
+test("idea-2910 r2: a stamped lead whose roster cannot be read keeps the stamp and spawns nothing (no guess)", async (t) => {
+  const h = harness(t, { cappedProviders: ["claude"] });
+  const lead = h.addLead("lead-blind");
+  lead.labels[STAMP] = "1";
+  h.state.listFails = true;
+  const res = await h.coordinator.evaluateLead(lead, { usedTokens: AT_FLAG });
+  assert.equal(res.stage, "capped");
+  assert.equal(res.triggered, false);
+  assert.equal(h.created.length, 0);
+  assert.equal(h.agents.get("lead-blind").labels[STAMP], "1");
+});
+
+// r2 H2: "asked to write a packet" is not "a successor exists". A lead prompted at 250k whose provider then capped can never
+// write the packet, so it never reaches the auto-250 spawn: the capped path takes it, with a synthesized packet.
+test("idea-2910 r2: write-prompted + capped + no successor -> capped spawn with a synthesized packet", async (t) => {
+  for (const [what, used] of [["at 250k+", LEAD_AUTO_HANDOFF_DEFAULT + 5_000], ["between flag and 250k", AT_FLAG]]) {
+    await t.test(what, async (st) => {
+      const h = harness(st, { cappedProviders: ["claude"] });
+      const lead = h.addLead("lead-prompted");
+      lead.labels["handoff-flagged"] = "1";
+      lead.labels["handoff-write-prompted"] = "1";
+      const res = await h.coordinator.evaluateLead(lead, { usedTokens: used });
+      assert.equal(res.stage, "capped");
+      assert.equal(res.triggered, true);
+      assert.equal(res.synthesizedPacket, true, "forceSynthesize: the capped lead cannot write its packet");
+      assert.equal(h.created.length, 1);
+      assert.equal(h.created[0].labels["vs.handoff-trigger"], "capped");
+      assert.equal(h.agents.get("lead-prompted").labels[STAMP], "1");
+    });
+  }
+});
+
+test("idea-2910 r2: write-prompted + capped + a live successor -> no capped spawn (that handoff stands)", async (t) => {
+  const h = harness(t, { cappedProviders: ["claude"] });
+  const lead = h.addLead("lead-prompted-succ");
+  lead.labels["handoff-flagged"] = "1";
+  lead.labels["handoff-write-prompted"] = "1";
+  h.agents.set("succ-live", { id: "succ-live", provider: "codex", status: "idle", cwd: h.dir,
+    labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "2", "vs.handoff-from": "lead-prompted-succ" } });
+  const res = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 5_000 });
+  assert.notEqual(res.stage, "capped");
+  assert.equal(h.created.length, 0);
+  assert.equal(h.agents.get("lead-prompted-succ").labels[STAMP], undefined);
+});
+
+// r2 L1: the soft quota line is not a cap (a pool at 70-94% keeps running interruptible work): compact-first stays.
+test("idea-2910 r2: a soft-line pool (softOverQuota, not overQuota) stays on compact-first", async (t) => {
+  const row = { id: "claude", status: "ok", usedPct: 85 };
+  const q = isProviderOverQuota("claude", [row], undefined, { ignoreDiskCaps: true, role: "lead" });
+  assert.equal(q.softOverQuota, true, "the row is past the soft line");
+  assert.equal(q.overQuota, false, "and under the hard line");
+  const h = harness(t, { cappedProviders: [], usageProviders: () => [row] });
+  const lead = h.addLead("lead-soft");
+  const res = await h.coordinator.evaluateLead(lead, { usedTokens: AT_FLAG });
+  assert.equal(res.stage, "compact");
+  assert.equal(h.compactCalls.length, 1);
+  assert.equal(h.created.length, 0);
+  assert.equal(h.agents.get("lead-soft").labels[STAMP], undefined);
 });
 
 test("idea-2910: an uncapped lead on the flag keeps the compact-first path", async (t) => {
@@ -165,12 +268,58 @@ test("idea-2910: a failed capped spawn un-stamps, falls through to the ladder, a
   assert.equal(h.agents.get("lead-retry").labels[STAMP], "1");
 });
 
-test("idea-2910: idle-lane-kick skips a lead stamped handoff-capped and kicks it again once un-stamped", async () => {
+// r2 M1: the un-stamp after a failed capped spawn can lose its compare or fail outright. The stamp then sticks with no successor:
+// the next evaluation must see "stamp without successor", clear it, and still retry once the 10 min window is up.
+for (const mode of ["loses its compare", "throws"]) {
+  test(`idea-2910 r2: a failed capped spawn whose un-stamp ${mode} still retries after 10 min`, async (t) => {
+    const realNow = Date.now;
+    let skew = 0;
+    Date.now = () => realNow() + skew;
+    t.after(() => { Date.now = realNow; });
+    let breakUnstamp = true;
+    let h;
+    const cas = casLabelsOn((id) => h.agents.get(id));
+    h = harness(t, {
+      leadCapped: () => ({ capped: true, reason: "claude is marked capped" }),
+      clearLabelsIf: async (id, op) => {
+        if (breakUnstamp && op.labels?.[STAMP] === "") {
+          breakUnstamp = false;
+          if (mode === "throws") throw new Error("runner 503");
+          h.agents.get(id).labels["vs.other"] = "x"; // a concurrent write; this coordinator's compare reads it as lost
+          return { applied: false };
+        }
+        return cas(id, op);
+      },
+    });
+    h.state.createFails = true;
+    const lead = h.addLead("lead-stuck");
+    await h.coordinator.evaluateLead(lead, { usedTokens: AT_FLAG });
+    assert.equal(h.created.length, 0);
+    assert.equal(h.agents.get("lead-stuck").labels[STAMP], "1", "the un-stamp did not land: the stamp sticks");
+
+    h.state.createFails = false;
+    skew = RETRY_MS - 60_000;
+    const inWindow = await h.coordinator.evaluateLead(h.agents.get("lead-stuck"), { usedTokens: AT_FLAG + 1 });
+    assert.equal(h.created.length, 0, "inside the window: no retry yet");
+    assert.notEqual(inWindow.stage, "capped");
+    assert.equal(h.agents.get("lead-stuck").labels[STAMP], "", "the orphaned stamp is cleared (compare-and-set)");
+
+    skew = RETRY_MS + 1000;
+    const retried = await h.coordinator.evaluateLead(h.agents.get("lead-stuck"), { usedTokens: AT_FLAG + 2 });
+    assert.equal(retried.stage, "capped");
+    assert.equal(retried.triggered, true, "the 10 min retry runs");
+    assert.equal(h.created.length, 1);
+    assert.equal(h.agents.get("lead-stuck").labels[STAMP], "1");
+  });
+}
+
+test("idea-2910: idle-lane-kick skips a stamped lead only while its successor is live (r2: a stranded stamp is kicked)", async () => {
   const MIN = 60_000;
   let now = 1_000_000;
   const sent = [];
-  const lead = { id: "L", status: "idle", labels: { role: "lead", team: "vs", lane: "bug", [STAMP]: "1" } };
-  const agents = [lead, { id: "OV", status: "idle", labels: { role: "lead", team: "vs", lane: "vs" } }];
+  const lead = { id: "L", status: "idle", labels: { role: "lead", team: "vs", lane: "bug", ord: "1", [STAMP]: "1" } };
+  const succ = { id: "S", status: "idle", labels: { role: "lead", team: "vs", lane: "bug", ord: "2", "vs.handoff-from": "L" } };
+  const agents = [lead, succ, { id: "OV", status: "idle", labels: { role: "lead", team: "vs", lane: "vs" } }];
   const kick = createIdleLaneKick({
     teams: () => [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }] }],
     listAgents: async () => agents,
@@ -185,10 +334,11 @@ test("idea-2910: idle-lane-kick skips a lead stamped handoff-capped and kicks it
   now += 11 * MIN;
   assert.deepEqual(await kick.tick(), []);
   now += 20 * MIN;
-  assert.deepEqual(await kick.tick(), [], "no kick and no Overlord escalation while the lead waits on its failover");
+  assert.deepEqual(await kick.tick(), [], "no kick and no Overlord escalation while the lead waits on its live successor");
   assert.deepEqual(sent, []);
 
-  lead.labels[STAMP] = "";
+  // The successor is archived before it took over; the stamp is still "1": the lead is stranded, so it is kicked like any idle lead.
+  agents.splice(agents.indexOf(succ), 1);
   const r = await kick.tick();
   assert.deepEqual(r.map((x) => x.action), ["kick"]);
   assert.deepEqual(sent, [{ id: "L", text: kickText("unit-x: do thing") }]);
