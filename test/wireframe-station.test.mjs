@@ -359,6 +359,27 @@ test("M3b: duplicate/unsafe stored version ids are dropped and allocation stays 
   const s = L.reduce(L.initState(d), { type: "save" });
   assert.deepEqual(s.data.versions.map((v) => v.v), [1, 7, 8]);
 });
+test("U2 followup: flipping versions across grid sizes never leaves old-grid riffs on the new grid", () => {
+  const base = L.sampleData("settings"); base.riffs = [{ id: "r1", model: "M", name: "n", note: "", boxes: [box("a", 20, 10, 3, 3)] }];
+  let s = L.reduce(L.initState(base), { type: "import", name: "P", cols: 12, rows: 20, boxes: [box("a", 0, 0, 12, 4)] });
+  s = L.reduce(s, { type: "save" });
+  const v1 = s.data.versions.find((v) => v.label === "Before import").v, v2 = s.data.versions.find((v) => v.label === "Saved by you").v;
+  s = L.reduce(s, { type: "version", v: v1 }); s = L.reduce(s, { type: "version", v: v2 });
+  assert.deepEqual([s.data.cols, s.data.rows, s.data.riffs.length], [12, 20, 0]);
+  const store = mem(); L.saveScreen("p", "x", s.data, store);
+  const back = L.loadScreen("p", "x", store);
+  assert.deepEqual([back.cols, back.rows], [12, 20]);
+});
+test("U2 followup: stored version ids within 1000 of MAX_SAFE_INTEGER are dropped; allocation stops at the limit", () => {
+  const b = [box("a", 0, 0, 12, 4)], mk = (v) => ({ v, label: "L", boxes: b, name: "Phone", cols: 12, rows: 20 });
+  const store = mem();
+  store.setItem(L.storageKey("p", "x"), legacyRecord([mk(Number.MAX_SAFE_INTEGER - 1000), mk(Number.MAX_SAFE_INTEGER - 1001), mk(3)], { ver: null }));
+  const d = L.loadScreen("p", "x", store);
+  assert.deepEqual(d.versions.map((v) => v.v), [Number.MAX_SAFE_INTEGER - 1001, 3]);
+  const full = { ...d, versions: [{ ...d.versions[0], v: Number.MAX_SAFE_INTEGER - 1 }] };
+  const s0 = L.initState(full);
+  assert.equal(L.reduce(s0, { type: "save" }), s0);
+});
 test("wireframe station uses D-6's shared StationDescriptor type and is registered in builtins (@Dra U2 register)", () => {
   const wf = readFileSync(new URL("../src/stations/wireframe.ts", import.meta.url), "utf8");
   const builtins = readFileSync(new URL("../src/stations/builtins.ts", import.meta.url), "utf8");

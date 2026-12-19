@@ -89,7 +89,7 @@ export default function WireframeCanvas(p: CanvasProps) {
     if (k.type === "delete") p.onDelete(b.id); else p.onRect(b.id, k.rect, e.shiftKey ? "Resized" : "Moved");
   };
 
-  // Box keys also work when focus is not on a box (after a click on the canvas, or on the page body).
+  // Box keys also work when focus is not on a box (after a click on the canvas, anywhere inside the station).
   const selRef = useRef(p); selRef.current = p;
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
