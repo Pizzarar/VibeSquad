@@ -25,7 +25,7 @@ import { mergeTeams } from "./teamsMerge.ts";
 export type LaneKind = "bug" | "audit";
 // A lane is a pinned Team in the UI. Pin fields (state, doneAt, order, lastProfile) live in src/pins.ts
 // and round-trip through saveTeams untouched; lanes without `state` count as pinned.
-export type LaneDef = { id: string; name: string; code?: string; paths?: string[]; aliases?: string[]; hub?: boolean; bug?: boolean; kind?: LaneKind; hidden?: boolean; /** Per-lane Crunch override (PLAN_LANE_CRUNCH): true = on, false = off, absent = inherit Squad vibeMode. */ crunch?: boolean; /** derived from live members, not registered */ dynamic?: boolean; /** Buddy topic of a dynamic lane: a secondary label, never the lane name */ topic?: string } & PinFields;
+export type LaneDef = { id: string; name: string; controller?: "classic" | "one-chat"; code?: string; paths?: string[]; aliases?: string[]; hub?: boolean; bug?: boolean; kind?: LaneKind; hidden?: boolean; /** Per-lane Crunch override (PLAN_LANE_CRUNCH): true = on, false = off, absent = inherit Squad vibeMode. */ crunch?: boolean; /** derived from live members, not registered */ dynamic?: boolean; /** Buddy topic of a dynamic lane: a secondary label, never the lane name */ topic?: string } & PinFields;
 /** The Squad's hub lane (RiffBot's). Explicit `hub: true` wins; with no flagged lane, the lane whose id is the Squad id. */
 export function isHubLane(team: Pick<TeamDef, "id" | "lanes">, lane: Pick<LaneDef, "id" | "hub">): boolean {
   if (lane.hub === true) return true;
@@ -71,6 +71,8 @@ export type TeamDirection = {
 };
 
 export type TeamDef = {
+  /** One Chat W2-2 project default; a lane's own `controller` overrides it. Absent = classic. */
+  controller?: "classic" | "one-chat";
   direction?: TeamDirection;
   id: string;
   name: string;
@@ -210,6 +212,32 @@ export type TeamsSnapshot = { teams: TeamDef[]; revision: string };
 export const snapshotTeams = (): TeamsSnapshot => ({ teams: TEAMS, revision: teamsRevision });
 
 export type TeamsUpdater = (cur: TeamDef[]) => TeamDef[];
+
+/**
+ * One Chat W2-6: the server committed revertAllControllers for `teamId` at `revision`. Mirror that write locally (team
+ * default -> classic, lane overrides dropped) and adopt the revision, so the next write is guarded against the file
+ * we just wrote even if the follow-up refreshTeams fails. The revision is only adopted together with the matching
+ * teams, never alone: a fresh revision over stale teams would let a later PUT write the old controllers back.
+ */
+export function applyControllerRevert(teamId: string, revision: string): void {
+  const key = teamId.toLowerCase();
+  const revert = (teams: TeamDef[]): TeamDef[] => teams.map((team) => {
+    if (team.id.toLowerCase() !== key) return team;
+    const lanes = Array.isArray(team.lanes)
+      ? team.lanes.map((lane) => {
+        if (!lane || lane.controller === undefined) return lane;
+        const { controller: _drop, ...rest } = lane;
+        return rest as LaneDef;
+      })
+      : team.lanes;
+    return { ...team, controller: "classic", lanes };
+  });
+  // An in-flight refresh started before the write carries the old file: it must not land over this.
+  saveSeq++;
+  registryFile = { ...registryFile, teams: revert(registryFile.teams), revision };
+  teamsRevision = revision;
+  applyLocal(revert(TEAMS));
+}
 
 /**
  * Save locally and to the shared teams registry (the same file the CLI and plugin read). Pass an updater to
