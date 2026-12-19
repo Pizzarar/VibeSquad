@@ -50,15 +50,21 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { tim
     await strip.waitFor();
     const panel = page.getByTestId("shell-v2-station-panel");
 
-    // Gallery: no "Next" suffix, renders mascot cast, theme toggle, palettes, and art rules
+    // Gallery: no "Next" suffix, works with busts.json loaded, renders mascot cast, theme toggle, palettes, and art rules
     const galleryTab = strip.getByRole("button", { name: "Gallery", exact: true });
-    await galleryTab.click();
+    const [bustsRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/ui/busts/busts.json")),
+      galleryTab.click(),
+    ]);
+    assert.equal(bustsRes.ok(), true);
     await panel.getByText("Live", { exact: true }).waitFor();
     const galleryBody = panel.getByTestId("station-gallery-body");
     await galleryBody.waitFor();
     assert.ok((await galleryBody.getByRole("listitem").count()) >= 6, "Gallery should show core mascot cast");
     await galleryBody.getByRole("button", { name: "Light", exact: true }).click();
     assert.equal(await galleryBody.getByRole("button", { name: "Light", exact: true }).getAttribute("aria-pressed"), "true");
+    const firstLightSrc = await galleryBody.getByRole("listitem").first().locator("img").getAttribute("src");
+    assert.match(firstLightSrc ?? "", /-light\.png$/);
     await galleryBody.getByText("Palettes", { exact: true }).waitFor();
     await galleryBody.getByText("Art rules", { exact: true }).waitFor();
 

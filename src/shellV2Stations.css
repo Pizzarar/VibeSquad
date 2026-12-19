@@ -110,6 +110,92 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
 }
 .shell-v2-station-body > :is(.bp-root, .dr-root, .sb-root) > :is(.bp-header, .dr-header, .sb-head) { display: none; }
 .shell-v2-station-body > .conference { min-height: 100%; }
+
+.station-gallery {
+  padding: 12px;
+  display: grid;
+  gap: 16px;
+}
+.station-gallery-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.station-gallery-themes {
+  display: inline-flex;
+  gap: 4px;
+}
+.station-gallery-theme-btn {
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  cursor: pointer;
+  font: inherit;
+}
+.station-gallery-theme-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--surface-3);
+}
+.station-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+}
+.station-gallery-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  background: var(--surface-2);
+  display: grid;
+  gap: 6px;
+}
+.station-gallery-swatch {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+}
+.station-gallery-swatch[data-preview-theme="light"] {
+  background: var(--surface-1);
+}
+.station-gallery-img {
+  image-rendering: pixelated;
+  display: block;
+}
+.station-gallery-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.station-gallery-code,
+.station-gallery-note,
+.station-gallery-source,
+.station-gallery-list {
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+.station-gallery-source {
+  overflow-wrap: anywhere;
+}
+.station-gallery-rules {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.station-gallery-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
 .shell-v2-station-hit { border-top: 1px solid var(--border); }
 .shell-v2-station-hit > span {
   max-width: 100%;

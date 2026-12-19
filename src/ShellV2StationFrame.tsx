@@ -112,7 +112,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         setPin(false);
         input.current?.focus();
       }}>
-        {Body && (project || tab.id === "usage")
+        {Body && (project || tab.id === "usage" || tab.id === "gallery")
           ? <Body project={project} screenId={screenId} artifactId={artifactId} />
           : <p className="shell-v2-station-empty">{Body ? "Choose a project to open this station." : "This station is coming next."}</p>}
       </div>
