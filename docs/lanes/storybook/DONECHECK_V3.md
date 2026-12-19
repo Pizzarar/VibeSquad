@@ -37,9 +37,7 @@ The `.gd` files were never parsed (no Godot binary on the build machines). On th
 1. Open a project with the addon, enable the `vs_story` plugin: no parse errors; `StoryDB` autoload registered.
 2. Load a compiled `story.json` (`vs story build`): `StoryDB.get_quest`, `get_dialogue_node("dlg.x#node")`, `get_flag`, `entities_of_type` return data; a malformed table returns false and sets `last_error`.
 
-`godot/sample` is NOT wired: its `studio/` holds planted lint errors (so `vs story build` refuses it) and the CLI assumes `studio/` at the git root. Pick one:
-- (a) record B10 on a clean root `studio/` project, or
-- (b) record an explicit cut of the sample wiring.
+`godot/sample` is NOT wired: its `studio/` holds planted lint errors (so `vs story build` refuses it) and the CLI assumes `studio/` at the git root. **Owner decision 2026-12-19: sample wiring is CUT.** Record B10 as addon-only: parse and load `godot/addons/vs_story` on your Godot (steps 1-2 above) against any hand-built or `vs story build` `story.json`. A clean root `studio/` project is a small follow-up, not part of V3 sign-off.
 
 B10 result / decision: ______
 
