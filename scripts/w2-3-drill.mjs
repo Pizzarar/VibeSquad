@@ -18,6 +18,8 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import { fetchWithLocalToken, localTokenPath } from "../server/local-token.mjs";
+import { modelRowOf } from "../server/provider-registry.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SELF), "..");
@@ -37,7 +39,7 @@ async function child() {
   const { getLocalToken } = await import("../server/auth.mjs");
   const { startIdleLaneKick } = await import("../server/idle-lane-kick.mjs");
   const { sharedRunnerBackend } = await import("../server/backend/index.mjs");
-  const token = getLocalToken();
+  getLocalToken();
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const runner = sharedRunnerBackend();
@@ -50,7 +52,7 @@ async function child() {
       catch (e) { process.send({ a: "agents", error: String(e?.message ?? e) }); }
     } else if (m?.q === "stop") { ik.stop(); server.close(); process.exit(0); }
   });
-  process.send({ a: "ready", port: server.address().port, token });
+  process.send({ a: "ready", port: server.address().port });
   // keep alive
   setInterval(() => {}, 1 << 30);
 }
@@ -85,8 +87,9 @@ const LIVE = [["vibesquad", 1], ["bug-chaser", 2], ["desk", 2], ["boring-mode", 
 function agentsFor() {
   const now = Date.now();
   const recs = [];
+  const model = "claude-opus-5-5";
   const rec = (id, lane, role, status, extra = {}) => ({
-    id, provider: "claude", model: "claude-opus-5-5", cwd: ROOT, status, createdAt: now - 3600_000, updatedAt: now - 1800_000,
+    id, provider: modelRowOf(model).provider, model, cwd: ROOT, status, createdAt: now - 3600_000, updatedAt: now - 1800_000,
     meta: { title: `${role} ${lane}`, labels: { team: TEAM, lane, role, ...extra } },
   });
   for (const [lane, n] of LIVE) {
@@ -213,9 +216,14 @@ async function oneRun(run, home, tmp, tickMs, real) {
   const replyFiles = Object.fromEntries(LIVE.map(([lane]) => [lane, path.join(home, "owner-replies", `${TEAM}.${lane}.json`)]));
 
   const c = startChild(home, tmp, tickMs);
-  const { port, token } = await c.ready;
-  const H = { "x-vibesquad-token": token, "content-type": "application/json" };
-  const patch = body => fetch(`http://127.0.0.1:${port}/api/teams`, { method: "PATCH", headers: H, body: JSON.stringify(body) });
+  const { port } = await c.ready;
+  const patch = body => fetchWithLocalToken("/api/teams", {
+    port,
+    file: localTokenPath(home),
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
   try {
     // Let the idle kick see every lead idle (idleSince) on at least two ticks before the revert.
     await sleep(tickMs * 4);

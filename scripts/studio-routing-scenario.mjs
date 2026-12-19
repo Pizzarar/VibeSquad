@@ -15,6 +15,7 @@ import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { laneControllerOf, onClassicRestored, patchTeamsRegistryAsync } from "../server/teams-file.mjs";
 import { evaluateMergeVerdicts, isReviewerAgent, runnerRecordVerdict } from "../server/verdict.mjs";
 import { resolveInRepo } from "../server/push-guard.mjs";
+import { modelRowOf } from "../server/provider-registry.mjs";
 import { registryFingerprints } from "./studio-scenario-guard.mjs";
 
 const project = "vibesquad";
@@ -83,8 +84,9 @@ export async function routingRun(f) {
       const id = `${name}-rn-${calls.length}`;
       const writer = a.profile === "Implement";
       if (writer) commit();
+      const model = writer ? "gpt-5.4" : "claude-sonnet-5-5";
       agents.set(id, { id, labels: { ...a.labels, profile: a.profile, role: "worker" },
-        provider: writer ? "codex" : "claude", model: writer ? "gpt-5.4" : "claude-sonnet-5-5" });
+        provider: modelRowOf(model).provider, model });
       return { id };
     }
     const backend = {
