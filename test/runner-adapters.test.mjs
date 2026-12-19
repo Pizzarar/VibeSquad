@@ -154,10 +154,16 @@ test('ACP does not send a queued prompt when the requested model cannot be set',
   }
 });
 
-test('Antigravity prefers Hydrogen Low and falls back to advertised Neon Low', async () => {
-  for (const hasHydrogen of [true, false]) {
-    const models = ['gemini-4-neon-medium', 'gemini-4-neon-low'];
-    if (hasHydrogen) models.push('gemini-4-hydrogen-low');
+test('Antigravity prefers Helium Medium, then advertised Hydrogen Low and Neon Low', async () => {
+  const hydrogen = 'gemini-4-hydrogen-low';
+  const neon = 'gemini-4-neon-low';
+  for (const [expected, offered] of [
+    [GEMINI_CHEAP_MODEL, [GEMINI_CHEAP_MODEL, hydrogen, neon]],
+    ['gemini-helium', ['gemini-helium', hydrogen, neon]],
+    [hydrogen, [hydrogen, neon]],
+    [neon, [neon]],
+  ]) {
+    const models = ['gemini-4-neon-medium', ...offered];
     const spawnImpl = fakeSpawn((m, child) => {
       if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
       if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: {
@@ -169,9 +175,8 @@ test('Antigravity prefers Hydrogen Low and falls back to advertised Neon Low', a
     });
     const provider = 'antigravity-cli';
     const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
-    const id = runner.create({ provider, model: 'gemini-4-hydrogen-low', cwd: '.', prompt: 'hi' });
+    const id = runner.create({ provider, model: GEMINI_CHEAP_MODEL, cwd: '.', prompt: 'hi' });
     await tick();
-    const expected = hasHydrogen ? 'gemini-4-hydrogen-low' : 'gemini-4-neon-low';
     assert.equal(spawnImpl.last.written.find((m) => m.method === 'session/set_model')?.params.modelId, expected);
     assert.equal(runner.timeline(id).find((e) => e.type === 'session')?.model, expected);
   }

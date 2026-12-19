@@ -29,6 +29,7 @@ export const useState = (init) => [typeof init === "function" ? init() : init, (
 
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
+stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
 stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");

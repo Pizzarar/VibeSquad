@@ -11,8 +11,8 @@ import { isRegistryOrder, rankRoleWalk, rankSpill, roleRungs } from "./headroom-
 import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel } from "./provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -155,11 +155,10 @@ export function lookupRole(name, { roles = ROLE_TABLE, legacy = LEGACY_ROUTES, a
   return ci ? legacyHit(ci) : null;
 }
 
-function cappedSet(caps) {
+function cappedSet(list) {
   const out = new Set();
-  if (!caps) return out;
-  const list = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps).filter((k) => caps[k]);
   for (const c of list) {
+    if (isCheapModelCap(c)) continue;
     const fam = routeProviderFamily(c);
     if (fam) out.add(fam);
   }
@@ -287,6 +286,8 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
   const requestedModel = nonEmpty(ex.model);
   const exModel = migrateProviderModelId(exProvider || modeRow(requestedModel)?.provider, requestedModel);
   const select = (pool, model, effort) => availableSpawnModel(pool, model, effort, advertisedModels);
+  const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter(k => caps[k]);
+  const selectCheap = (pool, model, effort) => availableCheapModel(pool, model, effort, { advertisedModels, caps: capList, routingModes });
   const exEffort = nonEmpty(ex.effort) ?? nonEmpty(ex.thinkingOptionId);
   const exMode = nonEmpty(ex.modeId);
   const s = normalizeStakes(stakes);
@@ -332,7 +333,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
       const options = { routingModes, writers, modality, now, lookup, stakes: s };
-      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => select(pool, model, effort) })[0];
+      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => (t === "cheap" ? selectCheap : select)(pool, model, effort) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
         const defaultPick = roleRungs(pool, t, found?.key, rung, {
@@ -362,7 +363,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER, review });
       const mid = review && legacyReviewMidRung(p, hop.model, s);
       const target = migrateProviderModelId(p, mid?.model || (sr.apply && sr.model) || hop.model);
-      if (select(p, target, mid?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
+      if (selectCheap(p, target, mid?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
       if (routingMode(p, hop.model, routingModes) !== "active" || routingMode(p, target, routingModes) !== "active") { exclusions[p] = "disabled"; continue; }
     } else if (!choice(p)) {
       exclusions[p] = "inactive-or-role-tier";
@@ -392,10 +393,12 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
   if (useScores) order = rankRoleWalk(order, found.key, choice, now, lookup);
 
   // Pins are resolved separately so the caller can enforce review pin policy.
-  const capped = cappedSet(caps);
+  const capped = cappedSet(capList);
   const interruptible = isInterruptibleWork({ stakes: s, kind, role: found?.key ?? role });
   const softMap = interruptible ? new Map() : softCapMap(softCaps);
   const unknownSet = interruptible ? new Set() : new Set(softCapMap(unknown).keys());
+  const pinnedCheapModel = cheapModelCapKey(exModel);
+  const pinnedModelCapped = pinnedCheapModel && capList.some(c => cheapModelCapKey(c) === pinnedCheapModel);
   const pinRow = !exProvider && exModel ? modeRow(exModel) : null;
   const modelFam = !exProvider && exModel ? pinRow?.pool || pinRow?.provider || routeProviderFamily(exModel) : "";
   let provider;
@@ -417,7 +420,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     } else if (!opts.automaticPin && quota?.[provider]?.autoCapOnly) {
       // Only relax this pin's local cap set. A retry walks the original snapshot.
       capped.delete(provider);
-    } else if (capped.has(provider)) reasons.push("explicit-capped");
+    } else if (capped.has(provider) || pinnedModelCapped) reasons.push("explicit-capped");
   }
   let spill;
   if (!provider || disabledOverride) {
@@ -475,6 +478,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model);
     effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;
     if (reviewMid) tier = "mid";
+    if (!exModel && !exProvider) model = selectCheap(provider, model, effort);
     modeId = hop.modeId;
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
@@ -535,7 +539,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     reason: listed[0] ?? "default",
     reasons: listed.length ? listed : ["default"],
     ...(spill ? { spill } : {}),
-    capped: Boolean(provider) && (capped.has(provider) || reasons.includes("all-capped")),
+    capped: Boolean(provider) && (capped.has(provider) || reasons.includes("all-capped") || reasons.includes("explicit-capped")),
     softFailover,
     softReason,
     interruptible,

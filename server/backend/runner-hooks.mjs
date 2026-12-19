@@ -137,6 +137,8 @@ export async function createRunnerHookHost(backend, { startWatcher = false, deps
   const paseo = runnerPaseoFacade(backend, plugin, pollMs ? { pollMs } : {});
   const dispose = plugin.createPlugin({
     setLabels: (id, labels, name) => backend.updateAgent(id, { labels, ...(name ? { name } : {}) }),
+    // idea-2821: token-flag clears are a runner compare-and-clear (labels-if); a backend without it gets none (the plugin logs and skips).
+    ...(typeof backend.updateLabelsIf === "function" ? { clearLabelsIf: (id, op) => backend.updateLabelsIf(id, op) } : {}),
     archiveAgent: (id) => backend.archiveAgent(id),
     refuseAgent: async (id) => {
       await backend.cancelAgent(id).catch(() => {});

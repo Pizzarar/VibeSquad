@@ -150,12 +150,12 @@ test("4. mechanical, Pre-check, docs, audit, spike at 75% still route to that fa
   assert.equal(mech.route.softFailover, false);
   assert.equal(mech.route.softReason, null);
 
-  // Pre-check stays on Go at 75%.
+  // Pre-check stays on Gemini at 75%.
   const pc = roleSpawnConfig("Pre-check", {
     stakes: "normal",
-    usageList: [row("opencode-go", 75), row("claude", 10)],
+    usageList: [row("antigravity-cli", 75), row("opencode-go", 10)],
   });
-  assert.equal(pc.route.provider, "opencode-go");
+  assert.equal(pc.route.provider, "antigravity-cli");
   assert.equal(pc.route.softFailover, false);
 
   // Legacy Pre-check - Flash at 75% antigravity-cli: stays on Pre-check - Flash.

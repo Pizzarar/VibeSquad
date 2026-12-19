@@ -365,6 +365,13 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         await runner.updateMeta(id, patch);
         return json(res, 202, { ok: true });
       }
+      if (parts[2] === 'labels-if' && req.method === 'POST') {
+        // idea-2821 compare-and-clear (server-side cleanup only): admin, never an agent caller.
+        if (isAgent) return forbid(res, 'labels-if is admin only');
+        if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
+        const b = await readBody(req);
+        return json(res, 200, { ok: true, ...runner.updateLabelsIf(id, { labels: b?.labels, ifLabels: b?.ifLabels, ifArchived: b?.ifArchived, ifClosed: b?.ifClosed }) });
+      }
       if (parts[2] === 'config' && req.method === 'POST') {
         const b = await readBody(req);
         if (!scoped(res, caller, 'config', id)) return;

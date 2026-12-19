@@ -1,0 +1,63 @@
+import { useId, useRef, useState, type PointerEvent, type ReactNode, type Ref } from "react";
+import { shouldConfirmSlide, slideProgress } from "./phoneActionConfirmationLogic";
+
+const HANDLE_WIDTH = 44;
+
+export function PhoneActionConfirmation({ title, label, children, disabled, onConfirm, onCancel, cancelRef }: {
+  title: string;
+  label: string;
+  children: ReactNode;
+  disabled: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+  cancelRef: Ref<HTMLButtonElement>;
+}) {
+  const heading = useId();
+  const track = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ id: number; start: number; travel: number } | null>(null);
+  const [offset, setOffset] = useState(0);
+
+  const start = (event: PointerEvent<HTMLSpanElement>) => {
+    if (disabled || drag.current || !event.isPrimary || event.button !== 0 || !track.current) return;
+    const travel = track.current.clientWidth - HANDLE_WIDTH;
+    if (travel <= 0) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = { id: event.pointerId, start: event.clientX, travel };
+  };
+
+  const move = (event: PointerEvent<HTMLSpanElement>) => {
+    const active = drag.current;
+    if (!active || active.id !== event.pointerId || disabled) return;
+    setOffset(slideProgress(event.clientX - active.start, active.travel) * active.travel);
+  };
+
+  const finish = (event: PointerEvent<HTMLSpanElement>) => {
+    const active = drag.current;
+    if (!active || active.id !== event.pointerId) return;
+    drag.current = null;
+    setOffset(0);
+    const progress = slideProgress(event.clientX - active.start, active.travel);
+    if (shouldConfirmSlide(progress, event.type === "pointerup", disabled)) onConfirm();
+  };
+
+  return (
+    <section className="phone-action-diff" aria-labelledby={heading} onKeyDown={(event) => {
+      if (event.key !== "Escape" || disabled) return;
+      event.stopPropagation();
+      onCancel();
+    }}>
+      <strong id={heading}>{title}</strong>
+      {children}
+      <div className="phone-action-slide" ref={track} aria-hidden="true" data-testid="phone-action-slide">
+        Slide to confirm
+        <span className="phone-action-slide-handle" style={{ transform: `translateX(${offset}px)` }}
+          onPointerDown={start} onPointerMove={move} onPointerUp={finish}
+          onPointerCancel={finish} onLostPointerCapture={finish}>→</span>
+      </div>
+      <div className="boring-decision-choices">
+        <button type="button" className="boring-decision-choice" ref={cancelRef} disabled={disabled} onClick={onCancel}>Cancel</button>
+        <button type="button" className="boring-decision-choice" disabled={disabled} onClick={onConfirm}>{label}</button>
+      </div>
+    </section>
+  );
+}

@@ -174,7 +174,7 @@ test("B2: role=implement and pre-check spawns walk past disabled claude; cleared
   const pick = (role) => roleSpawnConfig(role, { profiles, profilesPath: e.profilesPath, usageList: [] })?.spawnCfg.provider;
   const before = { implement: pick("implement"), preCheck: pick("pre-check"), lead: pick("lead") };
   assert.equal(before.lead, "antigravity-cli", "lead chain starts at Gemini");
-  assert.equal(before.preCheck, "opencode", "pre-check starts on Go Flash");
+  assert.equal(before.preCheck, "antigravity-cli", "pre-check starts on Helium");
   e.setDisabled(["claude"]);
   assert.notEqual(pick("implement"), "claude");
   assert.notEqual(pick("pre-check"), "claude");

@@ -1,6 +1,6 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "./coordinator-profiles.mjs";
 import { createHash } from "node:crypto";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, renderReviewRule, reviewerDutyText } from "./review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "./review-rule.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -29,7 +29,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { migrateModelId } from "./model-ids.mjs";
 import { DEFAULT_TIER_LADDER, rungModels, routingMode, providerModeKey, modeRow, PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS,
   ROUTE_POOLS, TIERS, customProviders, familyLabel, getAllowedGuestTools, localRouteOf, modelRows,
-  providerSwitchIds, registryModeCeiling,
+  providerSwitchIds, registryModeCeiling, modelRowByKey,
 } from "./provider-registry.mjs";
 
 export {
@@ -154,10 +154,12 @@ const NOTE_BODIES = {
     "Turns one block into a work order that an Implement worker can execute exactly. Read the spec and the code, quote the current line for every step (file:line), list the files exhaustively, and give exact verification commands with expected results. Write only the work-order file at the path the lead gives. Never edit source or decide design: if the order needs a design call, stop and report it. Keep it under ~150 lines. Skip blocks of one file or less (those go straight to Implement at stakes=mechanical). If the repo has a work-order template, use it.",
   "Implement - Sonnet": [
     "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.",
+    WRITER_BLOCK,
     renderReviewRule(),
   ].join("\n"),
   "Implement - Opus": [
     "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.",
+    WRITER_BLOCK,
     renderReviewRule(),
   ].join("\n"),
   "Work Order - DSP": [
@@ -177,9 +179,10 @@ const NOTE_BODIES = {
     REVIEW_CONTEXT_BUDGET_NOTE,
     VERDICT_LINE_NOTE,
     CAUSE_GATE_NOTE,
+    SECURITY_REVIEW_LINE,
   ].join("\n"),
   "Review - Gemini": ({ family }) =>
-    reviewerDutyText(family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. " + REVIEW_CONTEXT_BUDGET_NOTE + " " + VERDICT_LINE_NOTE + " " + CAUSE_GATE_NOTE,
+    reviewerDutyText(family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. " + REVIEW_CONTEXT_BUDGET_NOTE + " " + VERDICT_LINE_NOTE + " " + CAUSE_GATE_NOTE + " " + SECURITY_REVIEW_LINE,
   "Check - Haiku": [
     PRE_CHECK_ROUTING_TEXT,
     "",
@@ -672,6 +675,21 @@ export function migrateRetiredProfileModels(profiles) {
   return changed;
 }
 
+// Upgrade the shipped Flash profile selection while leaving custom Hydrogen pins available.
+function upgradeCheapDefaults(profiles) {
+  const cheap = modelRowByKey("GEMINI_CHEAP_MODEL");
+  let changed = false;
+  for (const profile of profiles) {
+    if (profile.model !== cheap.fallbackId || profile.thinkingOptionId !== "low" || !isKnownDefaultNote(profile.notes)) continue;
+    const def = DEFAULT_PACK_PROFILES.find(p => p.id === profile.id && p.provider === profile.provider && p.model === cheap.routeId);
+    if (!def) continue;
+    profile.model = def.model;
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
 export function loadProfiles(profilesPath, options = {}) {
   const targetPath = getProfilesPath(profilesPath);
   const paseoInfo =
@@ -698,6 +716,7 @@ export function loadProfiles(profilesPath, options = {}) {
       providerOverrides = normalizeProviderOverrides(parsed);
       if (profiles.length > 0) {
         let dirty = upgradeStaleDefaultNotes(profiles);
+        if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
         const normalizedPaseo = paseoInfo.agentProfiles.map(normalizeProfile).filter(Boolean);
@@ -745,6 +764,7 @@ export function loadProfiles(profilesPath, options = {}) {
   // when autoSeed === false and autoImportPaseo !== true, surface them as paseo-unimported.
   if (paseoInfo.agentProfiles.length > 0) {
     const imported = importPaseoProfiles(paseoInfo.agentProfiles);
+    upgradeCheapDefaults(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {
       const mergedProfiles = [...imported.profiles];
       if (options.mergeDefaultPack !== false) {

@@ -16,7 +16,7 @@ const root = resolve(import.meta.dirname, "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
 const dir = mkdtempSync(join(tmpdir(), "vs-b16-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
-const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "");
+const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "").replace(/from "react"/, `from ${JSON.stringify(import.meta.resolve("react"))}`);
 writeFileSync(join(dir, "Bar.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + code);
 const { BoringComposerBar } = await import(pathToFileURL(join(dir, "Bar.mjs")).href);
 
@@ -27,6 +27,8 @@ const base = (over = {}) => ({
   isBs: false, inboxParking: false, running: false, sendDisabled: false, interruptDisabled: false, interruptTitle: "Interrupt",
   onAttach() {}, onSecret() {}, onPark() {}, onStop() {}, onInterrupt() {}, onSend() {}, ...over,
 });
+// The bar uses hooks (U4 config toggle), so call it inside a real render and capture the returned element tree.
+const callBar = (props) => { let out; renderToStaticMarkup(React.createElement(() => { out = BoringComposerBar(props); return null; })); return out; };
 const find = (node, pred, acc = []) => {
   if (!node || typeof node !== "object") return acc;
   if (React.isValidElement(node)) { if (pred(node)) acc.push(node); find(node.props?.children, pred, acc); }
@@ -48,13 +50,13 @@ test("bar exposes attach, secure input, provider/model/thinking/mode and Send; P
 test("buttons call their handlers; running swaps Send for Queue and adds Stop + Interrupt", () => {
   const calls = [];
   const h = Object.fromEntries(["onAttach", "onSecret", "onPark", "onStop", "onInterrupt", "onSend"].map((k) => [k, () => calls.push(k)]));
-  const tree = BoringComposerBar(base({ ...h, isBs: true, running: true }));
+  const tree = callBar(base({ ...h, isBs: true, running: true }));
   for (const id of ["boring-composer-attach-btn", "boring-composer-secret-btn", "boring-composer-park-btn", "composer-stop-btn", "composer-interrupt-btn", "boring-composer-send-btn"]) byId(tree, id).props.onClick();
   assert.deepEqual(calls, ["onAttach", "onSecret", "onPark", "onStop", "onInterrupt", "onSend"]);
   assert.equal(byId(tree, "boring-composer-send-btn").props.children, "Queue");
-  assert.equal(byId(BoringComposerBar(base()), "boring-composer-send-btn").props.children, "Send");
-  assert.equal(byId(BoringComposerBar(base({ sendDisabled: true })), "boring-composer-send-btn").props.disabled, true);
-  assert.equal(byId(BoringComposerBar(base({ isBs: true, inboxParking: true })), "boring-composer-park-btn").props.disabled, true);
+  assert.equal(byId(callBar(base()), "boring-composer-send-btn").props.children, "Send");
+  assert.equal(byId(callBar(base({ sendDisabled: true })), "boring-composer-send-btn").props.disabled, true);
+  assert.equal(byId(callBar(base({ isBs: true, inboxParking: true })), "boring-composer-park-btn").props.disabled, true);
 });
 
 // ---- The REAL useAgentConfig, transformed with stubbed imports and a recording React shim (no mocks of its own output). ----
@@ -141,7 +143,7 @@ const launch = (signal, html, fn) =>
 test("DOM: at 560px (context panel open) the bar wraps, nothing overlaps or clips, Send stays inside the card", { skip, timeout: DOM_TEST_MS }, async (t) => {
   const r = await launch(t.signal, page("dark", "boring", 560), (p) => p.evaluate(() => {
     const card = document.querySelector(".boring-composer-row").getBoundingClientRect();
-    const kids = [...document.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select")].map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }));
+    const kids = [...document.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select")].filter((e) => e.getClientRects().length).map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }));
     const overlaps = [];
     for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) { const a = kids[i].r, b = kids[j].r; if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlaps.push([kids[i].id, kids[j].id]); }
     return { overlaps, outside: kids.filter((k) => k.r.right > card.right + 0.5 || k.r.left < card.left - 0.5).map((k) => k.id), rows: new Set(kids.map((k) => Math.round(k.r.top / 10))).size, ids: kids.map((k) => k.id) };
@@ -176,7 +178,7 @@ test("DOM: Psycho (data-vibe=fun) does not pick up the bar layout rules", { skip
 
 const measureBar = () => {
   const card = document.querySelector(".boring-composer-row").getBoundingClientRect();
-  const kids = [...document.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select, .boring-composer-bar input")]
+  const kids = [...document.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select, .boring-composer-bar input")].filter((e) => e.getClientRects().length)
     .map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }))
     .sort((a, b) => a.r.top - b.r.top || a.r.left - b.r.left);
   const rows = [];
@@ -243,7 +245,7 @@ test("B18b browser: real app at 1280x720 (ctx panel open) and narrow ~550px spli
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             return [...document.querySelectorAll(".boring-composer-row")].map((row) => {
               const card = row.getBoundingClientRect();
-              const kids = [...row.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select, .boring-composer-bar input")]
+              const kids = [...row.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select, .boring-composer-bar input")].filter((e) => e.getClientRects().length)
                 .map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }))
                 .sort((a, b) => a.r.top - b.r.top || a.r.left - b.r.left);
               const rows = [];

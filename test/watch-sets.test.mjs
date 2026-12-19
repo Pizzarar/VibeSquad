@@ -2426,6 +2426,35 @@ test(
 );
 
 test(
+  "rn-f1a71bf4c7cd L1: a late lowercase compact FAIL digest (`verdict fail crit=1 ...`) for a watched agent wakes the lead, not a covered PASS",
+  withPluginEnv(async (sb) => {
+    const agents = new Map([["lead-1", mk("lead-1", "lead")], ["w-1", mk("w-1", "worker")]]);
+    const now = Date.now();
+    const { id } = addWatch({ owner: "lead-1", team: "vibesquad", lane: "vibesquad", items: [{ kind: "agent", ref: "w-1" }] }, { home: sb.home, now: now - 1000 });
+    const h = await pluginHarness(sb, agents);
+    try {
+      writeLog(sb, [{ ts: iso(now), agent: "w-1", lane: "vibesquad", type: "done", text: "PASS: w1", refs: [] }]);
+      h.scanLogs(false);
+      await h.watch.tick();
+      await wait(250);
+      assert.equal(h.sent.length, 1);
+      assert.match(h.sent[0].text, new RegExp(`Watch ${id} complete`));
+      const late = ["verdict fail crit=1 major=0 minor=0 9c961780", "__Verdict fail__ crit=1"];
+      for (const [i, text] of late.entries()) {
+        writeLog(sb, [{ ts: iso(now + 500 + i * 100), agent: "digest-1", lane: "vibesquad", type: "done", text, refs: ["w-1"] }]);
+        h.scanLogs(false);
+        await h.watch.tick();
+        await wait(250);
+        assert.equal(h.sent.length, 2 + i, `late ${text} still wakes: ` + JSON.stringify(h.sent));
+        assert.ok(h.sent[1 + i].text.includes(text), h.sent[1 + i].text);
+      }
+    } finally {
+      h.stop();
+    }
+  }),
+);
+
+test(
   "plugin idea-351: an armed watch holds an unknown-author done naming its agent (no wake) and an unrelated agent's done still wakes",
   withPluginEnv(async (sb) => {
     const agents = new Map([["lead-1", mk("lead-1", "lead")], ["w-1", mk("w-1", "worker")], ["w-2", mk("w-2", "worker")]]);

@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS } from "../server/provider-registry.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   addInboxCards,
@@ -575,7 +575,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS,
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
     renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
-    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE,
+    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
@@ -679,6 +679,25 @@ test("every current default note is recorded in profile-note-history.json", () =
   for (const p of PACK) assert.equal(isKnownDefaultNote(p.notes), true, `${p.name}: add its hash to server/profile-note-history.json`);
   assert.equal(isKnownDefaultNote(STALE_NOTE), true);
   assert.equal(isKnownDefaultNote("A user's own custom note"), false);
+});
+
+test("stored cheap defaults move to Helium while custom Hydrogen profiles stay pinned", () => {
+  const env = makeTempEnv();
+  try {
+    const old = PACK.filter(p => p.model === GEMINI_CHEAP_MODEL)
+      .map(p => ({ ...p, model: "gemini-4-hydrogen-low", thinkingOptionId: "low" }));
+    assert.equal(old.length, 2);
+    const custom = { ...old[0], id: "custom-hydrogen", name: "Hydrogen check" };
+    mkdirSync(join(env.dir, ".vibesquad"), { recursive: true });
+    writeFileSync(env.profilesPath, JSON.stringify({ profiles: [...old, custom] }));
+    const want = [[GEMINI_CHEAP_MODEL, "medium"], [GEMINI_CHEAP_MODEL, "medium"], [custom.model, "low"]];
+    const loaded = loadProfilesDirect(env.profilesPath, { paseoProfiles: [] }).profiles;
+    assert.deepEqual(loaded.map(p => [p.model, p.thinkingOptionId]), want);
+    const saved = JSON.parse(readFileSync(env.profilesPath, "utf8")).profiles;
+    assert.deepEqual(saved.map(p => [p.model, p.thinkingOptionId]), want);
+  } finally {
+    env.cleanup();
+  }
 });
 
 test("stale default note is upgraded on load and persisted; user-edited note is preserved; canonical set unchanged", () => {
@@ -1041,5 +1060,55 @@ test("src/profiles.ts art prompt bodies match server/profiles.mjs", async () => 
     assert.ok(match, "Could not find " + key + " in src/profiles.ts");
     const tsLines = new Function("return " + match[1] + ";")();
     assert.equal(tsLines.join("\n"), server[key], key);
+  }
+});
+
+test("G1: security review line covers every tierA-security risk category (credentials, provider routing, external release)", () => {
+  for (const word of ["auth", "credentials", "secrets", "crypto", "relay", "remote-proxy", "file paths", "provider routing", "release", "signing", "publish"]) {
+    assert.ok(SECURITY_REVIEW_LINE.includes(word), word);
+  }
+});
+
+test("G1: writer block is in every Implement body verbatim; security line only in Review bodies", () => {
+  const byName = (n) => DEFAULT_PACK_PROFILES.find((p) => p.name === n).notes;
+  assert.equal(WRITER_BLOCK.split("\n").length, 6);
+  for (const n of ["Implement - Sonnet", "Implement - Opus"]) {
+    assert.ok(byName(n).includes(WRITER_BLOCK), n);
+    assert.ok(!byName(n).includes(SECURITY_REVIEW_LINE), n);
+  }
+  for (const n of ["Review - Sonnet", "Review - Gemini"]) {
+    assert.ok(byName(n).includes(SECURITY_REVIEW_LINE), n);
+    assert.ok(!byName(n).includes(WRITER_BLOCK), n);
+  }
+});
+
+// idea-2834 (1219A-C3): lows-only is a PASS, and an install carrying the older hand-worded verdict line upgrades to it.
+test("Review notes state that lows-only is PASS and keep the H/M/L verdict line", () => {
+  for (const name of ["Review - Sonnet", "Review - Gemini"]) {
+    const note = PACK.find((p) => p.name === name).notes;
+    assert.match(note, /PASS when you have no critical or high findings/, name);
+    assert.match(note, /FAIL only for any critical or high finding, or a medium you judge must block/, name);
+    assert.match(note, /Never FAIL for lows only/, name);
+    assert.match(note, /`PASS\|FAIL H\/M\/L <tip>`/, name);
+  }
+  assert.match(VERDICT_LINE_NOTE, /PASS 0\/0\/2/);
+});
+
+test("a stored Review note with the older hand-worded verdict line upgrades to the lows-only note on load", () => {
+  const env = makeTempEnv();
+  try {
+    const OLD = readFileSync(resolve(import.meta.dirname, "fixtures", "stale-review-sonnet-note-handworded.txt"), "utf8");
+    assert.match(OLD, /end with exactly one line `PASS\|FAIL H\/M\/L <sha>`/);
+    assert.equal(isKnownDefaultNote(OLD), true);
+    const sonnet = PACK.find((p) => p.name === "Review - Sonnet");
+    mkdirSync(join(env.dir, ".vibesquad"), { recursive: true });
+    writeFileSync(env.profilesPath, JSON.stringify({ version: 1, profiles: [{ ...sonnet, notes: OLD }] }), "utf8");
+    const res = loadProfilesDirect(env.profilesPath, { paseoProfiles: [], autoSeed: false });
+    const got = res.profiles.find((p) => p.name === "Review - Sonnet").notes;
+    assert.equal(got, sonnet.notes);
+    assert.match(got, /Never FAIL for lows only/);
+    assert.match(JSON.parse(readFileSync(env.profilesPath, "utf8")).profiles.find((p) => p.name === "Review - Sonnet").notes, /Never FAIL for lows only/);
+  } finally {
+    env.cleanup();
   }
 });

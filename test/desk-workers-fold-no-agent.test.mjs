@@ -34,6 +34,8 @@ stub("ui", "export const Ago = () => null; export const useLaneMembers = (lane) 
 stub("condenseReason", "export const condenseReason = (s) => s;");
 stub("pins", "export const isLive = () => true;");
 stub("RightDock", "");
+stub("BoringDecisionDesk", "export const WorkspaceTitle = () => null;");
+stub("shellV2Workspace", "export const SelectedPromiseCard = () => null; export const WorkspaceEmpty = () => null;");
 const code = transformSync("BoringContextPanel.tsx", fs.readFileSync(path.join(root, "src", "BoringContextPanel.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
   .replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace("useSyncExternalStore(subscribe, snapshot, () => false)", "useSyncExternalStore(subscribe, snapshot, snapshot)") // SSR snapshot = the client one, so the open pref renders

@@ -28,8 +28,10 @@ import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
+import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
+import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -549,15 +551,43 @@ export async function listRunnerAgents({ env = process.env } = {}) {
   return out;
 }
 
+/**
+ * idea-2837: an event after which no owner-owned turn can still be running: turn_done, a runner/process cut (exit / lost), or the
+ * agent going idle / parked. cancel / error are NOT boundaries by themselves: a live turn keeps logging after them (ACP budget kill,
+ * bg-wake / mode-check errors, usage, stderr, steer input). Every adapter path that ends a turn logs one of the above: claude emits
+ * turn_done + idle after a failed result; ACP logs status idle once its queue drains after a cancel / failed prompt (acp.mjs:790, :913);
+ * runner-side failures (_failJob, resume failure) log idle / lost / parked / exit.
+ */
+export const endsTurn = (e) => {
+  if (e.type === "turn_done" || e.type === "exit") return true;
+  if (e.type === "status") return e.status === "idle" || e.status === "lost" || e.status === "parked";
+  return false;
+};
+
 /** Runner JSONL events -> timeline entries ({ item, timestamp, seqStart, seqEnd }) as the timeline UI expects. */
 export function toTimeline(events) {
   const entries = [];
   const toolIdx = new Map();
   let turnOwner;
-  for (const e of events) {
-    if (e.type === "input") turnOwner = e.owner === true ? "owner" : e.senderId || e.origin || "owner";
-    const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(turnOwner ? { turnOwner } : {}) };
+  const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
+  const whoOf = (e) => (e.owner === true ? "owner" : e.senderId || e.origin || "owner");
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
+    // or the reply to the owner folds into the backstage group. Fail open: only a turn with no owner input stays agent-owned.
+    // An input tagged ownTurn waits for a turn of its own: it is owned at delivery (inputs-consumed), not at log time.
+    let rowOwner;
+    if (e.type === "input") {
+      if (e.ownTurn === true && turnOwner !== undefined) { queued.push({ seq: e.seq, who: whoOf(e) }); rowOwner = whoOf(e); }
+      else if (turnOwner !== "owner") turnOwner = whoOf(e);
+    } else if (e.type === "inputs-consumed") {
+      const done = queued.filter((q) => !Number.isSafeInteger(e.upTo) || q.seq <= e.upTo);
+      for (const q of done) { queued.splice(queued.indexOf(q), 1); if (turnOwner !== "owner") turnOwner = q.who; }
+    } else if (e.type === "exit" || (e.type === "status" && e.status === "lost")) queued.length = 0; // a runner/process boundary drops what was queued
+    const own = rowOwner ?? turnOwner;
+    const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(own ? { turnOwner: own } : {}) };
     const last = entries[entries.length - 1];
+    if (endsTurn(e)) turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
     switch (e.type) {
       case "input":
         entries.push({ ...base, item: {
@@ -598,7 +628,6 @@ export function toTimeline(events) {
         break;
       case "turn_done":
         if (last) last.turnEnd = true; // a real turn boundary: the next turn's text never rejoins this reply
-        turnOwner = undefined;
         break;
       case "error":
         entries.push({ ...base, item: { type: "error", message: e.message } });
@@ -1274,6 +1303,12 @@ export class RunnerBackend {
         labels = { ...labels, "vs.spawn-configured": "1" };
       }
       if (dispatchToken) labels = { ...labels, "vs.dispatch-lease": dispatchToken };
+      // idea-2840: a writer spawn records the branch of the worktree it runs in, so the Review writer guard finds it even when
+      // the worktree's name is not the branch (w2-2-a on onechat-w2-2-a). Never overrides a caller's branch label.
+      try {
+        const branch = await spawnBranchLabel(labels, { cwd: config.cwd, title: config.title });
+        if (branch) labels = { ...labels, branch };
+      } catch { /* unreadable worktree: no label, the guard reads git state */ }
       const meta = { title: config.title, labels: {} };
       if (config.thinkingOptionId) meta.thinkingOptionId = String(config.thinkingOptionId);
       if (config.featureValues && typeof config.featureValues === "object") meta.featureValues = config.featureValues;
@@ -1600,9 +1635,13 @@ export class RunnerBackend {
       // joins across a barrier, so the cut-off head of the window cannot change them.
       const b = entries.findIndex((e) => e.item.type !== "assistant_message" && e.item.type !== "reasoning");
       if (b < 0) continue;
-      // The first input or turn_done establishes ownership for the rest of the window.
-      const boundary = r.events.find((e) => e.type === "input" || e.type === "turn_done");
+      // Only a turn-ending event (endsTurn: turn_done, exit, idle / lost / parked) resets ownership, so it is the one
+      // boundary a window can trust: a first input may be an agent relay inside an owner turn that began before the window. A queued
+      // owner input consumed after it but logged before the window is unknown too; an inputs-consumed with no upTo consumes all queued
+      // (the full rebuild's rule), so it counts as reaching below the window.
+      const boundary = r.events.find(endsTurn);
       if (!boundary) continue;
+      if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from))) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
       if (cand.length <= limit) continue; // may still have older rows (hasOlder / startCursor need one more)
       // A tool result whose call sits before the window still counts toward lastSeq.
@@ -1629,8 +1668,15 @@ export class RunnerBackend {
   }
 
   async archiveAgent(id, opts = {}) {
-    const lane = (await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane;
+    const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
+    const lane = agent?.labels?.lane;
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, {}, asCaller(opts));
+    // idea-2821: an archived agent keeps no token-flag needs-you card. Server-side compare-and-clear (no caller): the runner
+    // clears only if the label is still token-flag text when it writes, so an owner ask set since the snapshot above survives,
+    // and only while the agent is still archived (an unarchive since keeps its labels). Best effort, never blocks the archive.
+    for (const op of tokenFlagClearOps(agent, { retiredPin: { ifArchived: true } })) {
+      await this.updateLabelsIf(id, op).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
+    }
     await this.deleteHeartbeat(id).catch(() => {}); // an archived agent's self-heartbeats would otherwise fire at it forever
     await this.refreshLaneWhosHere(lane);
     return { archivedAt: new Date().toISOString() };
@@ -1641,6 +1687,19 @@ export class RunnerBackend {
     await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts)));
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
+  }
+
+  /**
+   * idea-2821 compare-and-set (server-side cleanup only, no caller): the runner applies `labels` only if each `ifLabels[key]`
+   * list holds that label's current trimmed value (and, with `ifArchived` / `ifClosed`, the archived / closed-for-good state
+   * matches), in the same step as the
+   * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
+   */
+  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
+      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
+    });
+    return { applied: r?.applied === true };
   }
 
   /** opts.caller: an agent caller may not set protected keys (role/lane/team/ord/profile, digestFor, vs.parent, ...): 403 before any request. */

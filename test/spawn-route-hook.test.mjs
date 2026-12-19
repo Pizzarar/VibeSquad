@@ -221,10 +221,10 @@ test(
 );
 
 test(
-  "R2: mechanical text routes through Hydrogen Low, Go Flash, then refuses a stranded Haiku",
+  "R2: mechanical text routes through Helium Medium, Go Flash, then refuses a stranded Haiku",
   withEnv(async () => {
     const cases = [
-      [[], row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), "reason=ladder tier=cheap role=implement why=ladder"],
+      [[], row(A, "gemini-helium-medium", "medium", "accept-edits"), "reason=ladder tier=cheap role=implement why=ladder"],
       [[A], row(O, "opencode-go/deepseek-v4.1-flash", "low", "build"), "reason=ladder tier=cheap role=implement why=failover"],
       [["opencode-go", A], row(C, "claude-haiku-5-5", "low", "auto"), "reason=ladder tier=cheap role=implement why=failover"],
     ];
@@ -254,11 +254,11 @@ test(
     try {
       for (const name of ["Work Order - DSP", "Coder", "Mechanical - DSF"]) {
         const out = await h.spawn({ provider: "claude", title: `A2-${name}` }, { labels: LABELS(name) });
-        assert.deepEqual(landed(out), row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), name);
+        assert.deepEqual(landed(out), row(A, "gemini-helium-medium", "medium", "accept-edits"), name);
         assert.equal(out.labels.profile, "Implement", name);
         // The stakes label keeps the caller's stakes; tier=cheap shows the reroute (lead ruling 11-25).
         assert.deepEqual([out.labels.stakes, out.labels.tier], ["normal", "cheap"], name);
-        assert.match(out.labels[ROUTE_LABEL], /^stakes=normal model=gemini-4-hydrogen-low effort=medium reason=\S*legacy-name tier=cheap role=implement why=legacy-name$/, name);
+        assert.match(out.labels[ROUTE_LABEL], /^stakes=normal model=gemini-helium-medium effort=medium reason=\S*legacy-name tier=cheap role=implement why=legacy-name$/, name);
         // A label that still reads the old name at agent.created is relabelled, not refused.
         const agent = { id: `a2-${name}`, title: `A2-${name}`, cwd: CWD, provider: out.config.provider, model: out.config.model, labels: LABELS(name) };
         const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
@@ -430,7 +430,7 @@ test("r2 isForeignModel checks registry lineage and preserves supported vendor i
     [AGY, "gpt-6.2-sol", true],
     ["opencode", "gemini-4-neon", true],
     ["claude", "claude-sonnet-5-5", false],
-    ["antigravity-cli", "gemini-4-hydrogen-low", false],
+    ["antigravity-cli", "gemini-helium-medium", false],
     ["agy", "gemini-4-carbon-high", false],
     ["agy", "claude-opus-5-5", false],
     ["agy", "gpt-6.2-sol", true],
@@ -698,7 +698,7 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
   // A2 (idea-986): mechanical work orders use Hydrogen.
   const wo = roleSpawnConfig("Work Order", { profiles: USER_PROFILES, stakes: "mechanical" });
-  assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [A, "gemini-4-hydrogen-low"]);
+  assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [A, "gemini-helium-medium"]);
   assert.equal(wo.route.tier, "cheap");
   assert.equal(wo.profile.role, "worker");
 });
@@ -1116,9 +1116,9 @@ test(
       // tierA stakes on the neon arm: top rung of the preferred family (arms only exist at normal, but the hook is pure routing).
       const t = await run({ "vs.arm": "neon", stakes: "tierA-invariant" });
       assert.equal(t.config.provider, A);
-      // R8: vs.arm=flash routes a role-name Implement spawn onto the antigravity-cli cheap rung (gemini-4-hydrogen-low).
-      const f = await run({ "vs.arm": "flash", "vs.model": "gemini-4-hydrogen-low" });
-      assert.deepEqual([f.config.provider, f.config.model, f.labels.profile], [A, "gemini-4-hydrogen-low", "Implement"]);
+      // R8: vs.arm=flash routes a role-name Implement spawn onto the antigravity-cli cheap rung (gemini-helium-medium).
+      const f = await run({ "vs.arm": "flash", "vs.model": "gemini-helium-medium" });
+      assert.deepEqual([f.config.provider, f.config.model, f.labels.profile], [A, "gemini-helium-medium", "Implement"]);
       // X2: vs.arm=carbon runs gemini-4-carbon on antigravity-cli at normal; tierA keeps the top rung (never Carbon).
       const cb = await run({ "vs.arm": "carbon", "vs.model": "gemini-4-carbon" });
       assert.deepEqual([cb.config.provider, cb.config.model, cb.labels.profile], [A, "gemini-4-carbon", "Implement"]);

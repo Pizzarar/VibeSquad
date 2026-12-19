@@ -19,7 +19,7 @@ export const GOLDEN = [
   ["Work Order - DSP", "worker", O, "deepseek/deepseek-v4-pro", "high", "build"],
   ["Review - Gemini", "worker", A, "gemini-4-neon", "medium", "default"],
   ["Review - Sonnet", "worker", C, "claude-sonnet-5-5", "medium", "auto"],
-  ["Pre-check - Flash", "worker", A, "gemini-4-hydrogen-low", "low", "default"],
+  ["Pre-check - Flash", "worker", A, "gemini-helium-medium", "medium", "default"],
   ["Art Director - Gemini", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Art Painter - Opus", "worker", C, "claude-opus-5-5", "medium", "auto"],
   ["Implement - Gemini (trial)", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
@@ -63,14 +63,14 @@ export function today(name, caps, stakes) {
     if (!caps.includes(O)) return today(name, [...caps, O], stakes);
     return today("Implement - Sonnet", [], stakes);
   }
-  let model = pinnedModel === "gemini-4-neon-low" ? "gemini-4-hydrogen-low" : pinnedModel;
+  let model = pinnedModel === "gemini-4-neon-low" ? "gemini-helium-medium" : pinnedModel;
   if (stakes === "mechanical" && provider === C) {
     if (pinnedModel !== A2_CLAUDE_MECHANICAL_FROM || effort !== "low") {
       throw new Error(`A2 delta: pinned claude mechanical row for ${name} caps=[${caps}] is ${pinnedModel}/${effort}, not Sonnet/low`);
     }
     model = A2_CLAUDE_MECHANICAL_MODEL;
   }
-  return { provider, model, effort, modeId };
+  return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : effort, modeId };
 }
 
 // A2 (idea-986): old names that pin DeepSeek (server/spawn-route.mjs LEGACY_DEEPSEEK_PIN_ROUTES; "Coder" reaches
@@ -87,7 +87,7 @@ const A2_TOP = {
   [C]: row(C, "claude-opus-5-5", "high", "auto"),
   [A]: row(A, "gemini-4-neon", "high", "accept-edits"),
 };
-const A2_CHEAP = { [A]: row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
+const A2_CHEAP = { [A]: row(A, "gemini-helium-medium", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
 
 /** True when the hook reroutes this old name (opencode capped). */
 export const a2Rerouted = (name, caps) => A2_REROUTED_NAMES.includes(name) && caps.includes(O);

@@ -23,6 +23,8 @@ test("deriveWfArm: the default pack and Tier A Codex model map to their workflow
     "gpt-6.3-astra": "codex",
     "gemini-4-neon": "gemini",
     "gemini-4-hydrogen-low": "flash",
+    "gemini-helium": "flash",
+    "gemini-helium-medium": "flash",
     "deepseek/deepseek-v4-pro": "dsp",
     "deepseek/deepseek-flash": "dsf",
     "opencode-go/deepseek-v4.1-flash": "dsf",
@@ -47,7 +49,7 @@ test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, fa
   assert.equal(deriveWfArm({ provider: "opencode", model: "deepseek/deepseek-v4-pro" }), "dsp");
   assert.equal(deriveWfArm({ model: "deepseek/deepseek-flash" }), "dsf");
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-3.8-flash" }), "flash");
-  for (const model of ["gemini-4-hydrogen", "gemini-4-hydrogen-low", "gemini-4-hydrogen-high"]) {
+  for (const model of ["gemini-4-hydrogen", "gemini-4-hydrogen-low", "gemini-4-hydrogen-high", "gemini-helium", "gemini-helium-medium"]) {
     assert.equal(deriveWfArm({ provider: "agy", model }), "flash", model);
   }
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-neon-low" }), "gemini");
@@ -100,7 +102,7 @@ test("resolveWfLabel: caller label > VS_WF env > derived; caller values are norm
 const PROFILES = [
   { name: "Implement - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
   { name: "Lead", role: "worker", provider: "antigravity-cli", model: "gemini-4-neon", modeId: "accept-edits", thinkingOptionId: "medium", featureValues: { approvalPolicy: "skip" } },
-  { name: "Pre-check - Flash", role: "worker", provider: "antigravity-cli", model: "gemini-4-hydrogen-low", modeId: "default", thinkingOptionId: "low" },
+  { name: "Pre-check - Flash", role: "worker", provider: "antigravity-cli", model: "gemini-helium-medium", modeId: "default", thinkingOptionId: "medium" },
 ];
 const CWD = "/projects/VibeSquad/.worktrees/wf-test";
 
@@ -158,7 +160,7 @@ test(
       assert.equal(out.config.thinkingOptionId, "high");
       assert.equal(out.labels.wf, "opus");
       out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS({ profile: "Pre-check - Flash" }) });
-      assert.equal(out.config.model, "gemini-4-hydrogen-low");
+      assert.equal(out.config.model, "gemini-helium-medium");
       assert.equal(out.labels.wf, "flash");
     } finally {
       h.stop?.();

@@ -14,6 +14,7 @@ import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from 
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
+import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
@@ -1035,7 +1036,8 @@ function WaiverPreviewDetails({ preview, views }: { views: TeamView[]; preview: 
   );
 }
 
-function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver }: {
+function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false }: {
+  slideConfirm?: boolean;
   views: TeamView[];
   item: DecisionItem;
   onSweep: (result: SweepResult) => void;
@@ -1173,6 +1175,26 @@ function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver }: {
     </ul>
   );
 
+  const catchUpDetails = catchUpTarget && (
+    <>
+      <dl className="boring-owner-git-refs">
+        <dt>Main checkout</dt><dd>{catchUpTarget.path}</dd>
+        <dt>Current master</dt><dd><code>{catchUpTarget.tip}</code></dd>
+        <dt>Target origin/master</dt><dd><code>{catchUpTarget.targetSha}</code></dd>
+        <dt>Recovery branch</dt><dd><code>{catchUpTarget.recoveryRef}</code></dd>
+      </dl>
+      {catchUpTarget.wip.length > 0 ? (
+        <ul className="boring-owner-targets" aria-label="Work in progress" tabIndex={0}>
+          {catchUpTarget.wip.map(({ path, status }) => (
+            <li key={path}><code>{status.trim()}</code> {path}</li>
+          ))}
+        </ul>
+      ) : <span className="boring-decision-decides">No work in progress.</span>}
+    </>
+  );
+  const phoneConfirm = slideConfirm && confirm && ready;
+  const confirmLabel = isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion";
+
   return (
     <div className="boring-owner-action">
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
@@ -1186,7 +1208,7 @@ function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver }: {
           {!isWaiver && !isCatchUp && <div>Review before anything is deleted.</div>}
         </div>
       )}
-      {waiver && canReview && <WaiverPreviewDetails views={views} preview={waiver} />}
+      {waiver && canReview && !phoneConfirm && <WaiverPreviewDetails views={views} preview={waiver} />}
       {sweep && canReview && (
         <>
           <strong>{sweep.project} · {targets.length} {targets.length === 1 ? "directory" : "directories"} · {targets.some((t) => t.capped) ? "At least " : ""}{sweepSize(targets.reduce((total, t) => total + t.bytes, 0))}</strong>
@@ -1201,7 +1223,26 @@ function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver }: {
       {catchUpPreview?.blocked && canReview && <div className="boring-owner-alert" role="alert">{catchUpPreview.blocked}</div>}
       {message && <div className="boring-owner-alert" role="alert">{message}</div>}
       {busy === "run" && <span className="boring-decision-decides" role="status">{isWaiver ? "Granting waiver…" : `Keep Decide open for the ${actionName.toLowerCase()} result.`}</span>}
-      {confirm && ready ? (
+      {phoneConfirm ? (
+        <div ref={confirmRef}>
+          <PhoneActionConfirmation title={isWaiver ? "Review waiver grant" : isCatchUp ? "Review master change" : "Review permanent deletion"} label={confirmLabel} disabled={Boolean(busy)}
+            onConfirm={() => submit("run")} onCancel={() => changeConfirmation(false)} cancelRef={cancelRef}>
+            {waiver ? (
+              <>
+                <p><strong>Before</strong> · Cross-family review required</p>
+                <p><strong>After</strong> · Waiver applies within the scope and limits below</p>
+                <WaiverPreviewDetails views={views} preview={waiver} />
+              </>
+            ) : catchUpDetails ?? (
+              <>
+                <p><strong>Before</strong> · {targets.length} {targets.length === 1 ? "directory" : "directories"} on disk</p>
+                <p><strong>After</strong> · These directories are permanently deleted</p>
+                {list}
+              </>
+            )}
+          </PhoneActionConfirmation>
+        </div>
+      ) : confirm && ready ? (
         <div className="boring-owner-confirm" ref={confirmRef}>
           <strong id={confirmationId}>{waiver ? `Skip cross-family review for ${waiverTeam(waiver.targets[0], views)} · ${waiverLane(waiver.targets[0], views)} · ${waiverScope(waiver.targets[0], views)} · ${waiverLimits(waiver)}?`
             : isCatchUp ? "Move master to the reviewed origin/master commit?"
@@ -1222,24 +1263,8 @@ function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver }: {
           <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>
         </div>
       )}
-      {canReview && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}
-      {canReview && catchUpTarget && (
-        <>
-          <dl className="boring-owner-git-refs">
-            <dt>Main checkout</dt><dd>{catchUpTarget.path}</dd>
-            <dt>Current master</dt><dd><code>{catchUpTarget.tip}</code></dd>
-            <dt>Target origin/master</dt><dd><code>{catchUpTarget.targetSha}</code></dd>
-            <dt>Recovery branch</dt><dd><code>{catchUpTarget.recoveryRef}</code></dd>
-          </dl>
-          {catchUpTarget.wip.length > 0 ? (
-            <ul className="boring-owner-targets" aria-label="Work in progress" tabIndex={0}>
-              {catchUpTarget.wip.map(({ path, status }) => (
-                <li key={path}><code>{status.trim()}</code> {path}</li>
-              ))}
-            </ul>
-          ) : <span className="boring-decision-decides">No work in progress.</span>}
-        </>
-      )}
+      {canReview && !phoneConfirm && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}
+      {canReview && !phoneConfirm && catchUpDetails}
     </div>
   );
 }
@@ -1257,8 +1282,9 @@ export function useOwnerActionItems(): DecisionItem[] {
  * the desktop Decision Desk hosts, in a single scrolling column. The phone shell mounts no Decision Desk, so without this
  * a typed action card had no Review / Approve at <=600px.
  */
-export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability }: {
+export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false }: {
   onWaiverAvailability?: (available: boolean) => void;
+  slideConfirm?: boolean;
   views?: TeamView[]; teamIds?: readonly string[]; nameOf?: (teamId: string) => string } = {}) {
   useDecisionRefresh();
   const proposalTotal = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -1287,7 +1313,7 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
             <span className="boring-decision-age">{item.squadName ?? item.squad}{item.lane ? ` · ${item.lane.replace(/^@/, "")}` : ""}</span>
           </div>
           <div className="boring-decision-ask">{item.ask}</div>
-          <OwnerActionCard views={views}
+          <OwnerActionCard views={views} slideConfirm={slideConfirm}
             item={item}
             onSweep={(r) => {
               const failed = r.outcomes.filter((o) => o.action !== "removed" && o.action !== "kept").length;
@@ -1634,6 +1660,36 @@ type PendingSend = {
   remainingSec: number;
 };
 
+export function WorkspaceTitle({ id, children }: { id: string; children: React.ReactNode }) {
+  return (
+    <header className="shell-v2-column-header">
+      <span className="shell-v2-slot-chrome" data-weird-slot="chrome" aria-hidden="true" />
+      <h2 id={id}>{children}</h2>
+    </header>
+  );
+}
+
+export function DecisionDeskWorkspace({ attention, centerTitle, children, selected }: {
+  attention: React.ReactNode;
+  centerTitle: string;
+  children: React.ReactNode;
+  selected: React.ReactNode;
+}) {
+  return (
+    <div className="boring-decision-desk shell-v2-workspace" data-testid="shell-v2-workspace">
+      <section className="shell-v2-column" aria-labelledby="shell-v2-attention-title">
+        <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>
+        <div className="shell-v2-attention-body">{attention}</div>
+      </section>
+      <section className="shell-v2-column shell-v2-center" aria-labelledby="shell-v2-center-title">
+        <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>
+        {children}
+      </section>
+      {selected}
+    </div>
+  );
+}
+
 export function BoringDecisionDesk({
   views,
   now,
@@ -1642,6 +1698,7 @@ export function BoringDecisionDesk({
   undoMs = DECISION_UNDO_MS,
   scope,
   attention,
+  inWorkspace = false,
 }: {
   views: TeamView[];
   now: number;
@@ -1650,6 +1707,7 @@ export function BoringDecisionDesk({
   undoMs?: number;
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
+  inWorkspace?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems } = scope;
@@ -1672,7 +1730,7 @@ export function BoringDecisionDesk({
   const sweepKept = sweepFollowUp.filter((row) => row.action === "kept").length;
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
-  const wide = useWideRail();
+  const wide = useWideRail() && !inWorkspace;
   const [quietOpen, setQuietOpen] = useState<Record<string, boolean>>({});
   const [sourceOpen, setSourceOpen] = useState<Record<string, boolean>>({});
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});

@@ -1,4 +1,4 @@
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, TIERS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow } from "./provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, TIERS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow, catalogFallbacks } from "./provider-registry.mjs";
 
 // All switchable quota pools for hard caps, ladder pools for automatic routing,
 // and only runners for catalog rows. Read custom registrations on each call.
@@ -21,18 +21,21 @@ export function roleRungs(pool, tier, role, rung, {
     const model = selectModel(candidate.model, candidate.effort);
     if (model === null) continue;
     const row = routingRow(pool, model) ?? candidate.customRow;
-    if (!automaticRung(pool, tier, role, model, requestedTier, row)) continue;
+    const fallback = model !== candidate.model && tier === "cheap" && catalogFallbacks(pool, candidate.model).includes(model);
+    const fitModel = fallback ? candidate.model : model;
+    const rungRow = fallback ? routingRow(pool, fitModel) : row;
+    if (!automaticRung(pool, tier, role, fitModel, requestedTier, rungRow)) continue;
     const mode = routingMode(pool, model, routingModes);
     if (mode === "off" || (!explicit && mode === "manual-only")) continue;
     if (writers.length && writers.includes(familyOfProviderModel(pool, model))) continue;
-    const fit = row && rungFit(row, tier, role, requestedTier);
+    const fit = rungRow && rungFit(rungRow, tier, role, requestedTier);
     eligible.push({
       model, effort: candidate.effort, row, stakes, tier, requestedTier,
       stakesFit: tier === "top" && !!(stakes && row && rungFit(row, stakes, role)),
       unsupported: !!(modality && row?.modalities && !row.modalities.includes(modality)),
       late: !!row?.lateFor?.includes(role),
       wildcard: fit?.role === "*",
-      preferred: !!(row?.preferredFor?.includes(role) || row?.preferredFor?.includes(tier)),
+      preferred: !!(rungRow?.preferredFor?.includes(role) || rungRow?.preferredFor?.includes(tier)),
     });
   }
   if (eligible.length > 1) {
@@ -57,7 +60,8 @@ export function rankRoleWalk(order, role, choice, now = Date.now(), lookup) {
     return { pool, ...pick, cost: spillCost(pick?.row ?? { id: pick?.model }, now, lookup) };
   });
   if (ranked.some(c => !c.row)) return order; // user-supplied ladder model
-  return ranked.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.pool);
+  return ranked.sort((a, b) => Number(b.tier === "cheap" && b.preferred) - Number(a.tier === "cheap" && a.preferred)
+    || compareRoleRank(a, b, role, false)).map(c => c.pool);
 }
 
 // Registry-only previews for generated notes and usage reports. No live
@@ -116,7 +120,7 @@ export function rankSpill(candidates, { role, useScores = true, slots, modality,
       continue;
     }
     if (soft) pressure = true;
-    eligible.push({ candidate: c, stakes: c.stakes, tier: c.tier, requestedTier: c.requestedTier, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, late: !!c.late, row });
+    eligible.push({ candidate: c, stakes: c.stakes, tier: c.tier, requestedTier: c.requestedTier, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, late: !!c.late, preferred: c.preferred, row });
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {
@@ -135,6 +139,7 @@ export function rankSpill(candidates, { role, useScores = true, slots, modality,
       || Number(b.known) - Number(a.known)
       || Number(a.unread) - Number(b.unread)
       || Number(a.last) - Number(b.last)
+      || Number(useScores && b.tier === "cheap" && b.preferred) - Number(useScores && a.tier === "cheap" && a.preferred)
       || compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin)));
   }
   const pick = eligible[0]?.candidate;

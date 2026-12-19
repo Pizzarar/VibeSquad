@@ -600,7 +600,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
         )}
         <div className="phone-chat">
           <div key="decide" style={{ display: shown === "decide" ? "flex" : "none", flexDirection: "column" }}>
-            <PhoneOwnerActions views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
+            <PhoneOwnerActions slideConfirm={vibe === "boring"} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
           </div>
           {shown !== "decide" && body}
         </div>

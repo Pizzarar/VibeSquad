@@ -54,7 +54,7 @@ import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
-import { availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
+import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
@@ -128,6 +128,7 @@ import {
   automaticRung,
   crossLineProviderOf,
   isRegionGated,
+  isCheapModelCap,
   poolOfRun,
   registryRow,
   resolveRegisteredModel,
@@ -135,12 +136,12 @@ import {
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
-import { defaultGit, loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
+import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, failureDigestLabel, failureVerdictLine, isReviewerAgent, reportsFailure, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -201,12 +202,11 @@ export const DIGEST_PROVIDER = `antigravity-cli/${GEMINI_CHEAP_MODEL}`;
 export const DIGEST_PROFILE = "Pre-check - Flash";
 /**
  * idea-1707: the name a digest SPAWNS by (the profile label + VS_PROFILE hint). The role, not DIGEST_PROFILE: the role route at
- * normal stakes resolves to exactly what the old name did (Gemini Flash low, then Haiku low when Gemini is capped; proven in
- * test/legacy-spawn-names.test.mjs). DIGEST_PROFILE stays only as the stored-profile lookup key (resolveStoredProfile).
+ * normal stakes follows Pre-check routing. DIGEST_PROFILE stays as the stored-profile lookup key (resolveStoredProfile).
  */
 export const DIGEST_ROLE = "pre-check";
 export const DIGEST_MODE_ID = "default";
-export const DIGEST_THINKING_OPTION_ID = "low";
+export const DIGEST_THINKING_OPTION_ID = "medium";
 
 /** What a worker digest agent is created with (the primary digest profile, or the idea-218 one-time alternate). */
 export interface DigestSpawnConfig {
@@ -1076,12 +1076,16 @@ export function statesVerdict(text: string): boolean {
  * one gets NO-VERDICT, never a PASS; anyone else keeps the first non-blank line as before.
  */
 export function unverifiedDigestText(why: string, last: string, worker?: { title?: string | null; labels?: Labels } | null): string | null {
-  if (!statesVerdict(last)) return null;
+  // A lowercase FAIL attempt (`fail crit=1 ...`) states a verdict too (rn-50c9aed38f39 M1).
+  const failLine = failureVerdictLine(last);
+  if (!statesVerdict(last) && !failLine) return null;
   const head = `UNVERIFIED (digest ${why}): `;
   const line = extractVerdictLine(last);
   if (line) return head + line;
   const first = last.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
-  return head + (isReviewerAgent(worker) ? `NO-VERDICT: ${first}` : first);
+  if (isReviewerAgent(worker)) return head + `NO-VERDICT: ${first}`;
+  // rn-50c9aed38f39 M1: a non-reviewer's unparsed FAIL attempt is never logged under a passing first line.
+  return head + (failLine && !reportsFailure(first) ? failureDigestLabel(failLine) : first);
 }
 
 /** Max length for deterministic 1-line inline digest entries (SPAWN_LEAKS_1213 #5). */
@@ -1148,6 +1152,15 @@ function isNoWorkReport(text: string): boolean {
  *   preferring verdict lines over prose. Infer failure from test counts only for reports without a verdict.
  */
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
+  const text = inlineDigestText(last, worker);
+  if (!text || reportsFailure(text)) return text;
+  // rn-50c9aed38f39 M1: a FAIL attempt anywhere in the final (bare, lowercase, emphasis-wrapped, unparsed) is never digested into
+  // a passing label; the sweep and watch coverage read this line with the same reportsFailure rule.
+  const failLine = failureVerdictLine(String(last ?? ""));
+  return failLine ? capDigestLine(failureDigestLabel(failLine)) : text;
+}
+
+function inlineDigestText(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
   if (!isReviewerAgent(worker) && isNoWorkReport(raw) && !extractVerdictLine(raw)) return null;
@@ -1948,6 +1961,12 @@ async function inspectGitSpawnStateUncached(resolved: string, timeoutMs: number,
 
 export interface Deps {
   setLabels(agentId: string, labels: Labels, name?: string): Promise<void>;
+  /**
+   * idea-2821 token-flag compare-and-clear (RunnerBackend.updateLabelsIf): applies `labels` only while every `ifLabels` key
+   * still holds a listed value, in one runner step. Unset => the handoff coordinator logs and skips the clear (never falls
+   * back to an unconditional setLabels write, which could wipe a newer owner ask).
+   */
+  clearLabelsIf?(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }): Promise<{ applied: boolean }>;
   archiveAgent(agentId: string): Promise<void>;
   deleteHeartbeat?(agentId: string): Promise<void>;
   debounceMs: number;
@@ -2115,6 +2134,14 @@ export function daemonSetLabels(agentId: string, labels: Labels, name?: string):
   return withAgentClient((client) => client.updateAgent(agentId, { ...(name ? { name } : {}), labels }));
 }
 
+export function daemonClearLabelsIf(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }): Promise<{ applied: boolean }> {
+  if (!AGENT_ID_RE.test(agentId)) return Promise.reject(new Error("invalid agent id"));
+  return withAgentClient(async (client) => {
+    if (typeof client.updateLabelsIf !== "function") throw new Error("runner client has no labels-if (updateLabelsIf)");
+    return await client.updateLabelsIf(agentId, op);
+  });
+}
+
 export function daemonArchive(agentId: string): Promise<void> {
   if (!AGENT_ID_RE.test(agentId)) return Promise.reject(new Error("invalid agent id"));
   return withAgentClient(async (client) => {
@@ -2124,6 +2151,7 @@ export function daemonArchive(agentId: string): Promise<void> {
 
 const DEFAULT_DEPS: Deps = {
   setLabels: daemonSetLabels,
+  clearLabelsIf: daemonClearLabelsIf,
   archiveAgent: daemonArchive,
   applyAgentSettings: daemonApplyAgentSettings,
   refuseAgent: daemonRefuseAgent,
@@ -2231,6 +2259,9 @@ function log(message: string) {
 
 export function createPlugin(overrides: Partial<Deps> = {}) {
   const deps: Deps = { ...DEFAULT_DEPS, ...overrides };
+  // idea-2821: the daemon compare-and-clear pairs with the daemon setLabels only. A host that brings its own label writer
+  // (runner-hooks, tests) brings its own clearLabelsIf or gets none, never a live-runner call behind a fake setLabels.
+  if (overrides.setLabels && !overrides.clearLabelsIf) delete deps.clearLabelsIf;
 
   return function contribute(server: PluginServerContext) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
@@ -2335,6 +2366,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       ...(deps.usageProviders !== undefined ? { usageProviders: deps.usageProviders } : {}),
       baseHome: () => baseDir(),
       setLabels: (agentId: string, labels: Labels, name?: string) => deps.setLabels(agentId, labels, name),
+      // idea-2821: every token-flag clear (live lead re-arm/compaction, retire, eviction) and every lead-evaluation stamp write
+      // is a runner compare (labels-if), so an owner ask or a retire set after the snapshot survives. Passed only when this host
+      // has one: without it the coordinator logs once, skips token-flag clears and writes stamps key-only (never a snapshot).
+      ...(typeof deps.clearLabelsIf === "function"
+        ? { clearLabelsIf: (agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }) => deps.clearLabelsIf!(agentId, op) }
+        : {}),
       sendMessage: async (agentId: string, text: string, opts?: { steerOnly?: boolean }) => {
         if (!paseoApi) return;
         await paseoApi.agents.ref(agentId).send(text, opts).catch((e: unknown) => log(`handoff message failed: ${e}`));
@@ -2664,7 +2701,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (Array.isArray(raw)) {
         const out: Record<string, any> = {};
         for (const item of raw) {
-          const fam = normalizeProviderFamily(
+          const fam = normalizedCapKey(
             typeof item === "string" ? item : item?.id ?? item?.provider ?? item?.name,
           );
           if (fam) out[fam] = item && typeof item === "object" ? item : { capped: true };
@@ -2678,7 +2715,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         const out: Record<string, any> = {};
         for (const [k, v] of Object.entries(raw)) {
-          const fam = normalizeProviderFamily(k);
+          const fam = normalizedCapKey(k);
           if (fam) out[fam] = v ?? { capped: true };
         }
         return out;
@@ -3070,6 +3107,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           const got = await resolveWriterFamilies({
             labels: writerLabels, cwd, agents: loadAgents, promise,
+            // idea-2840: runs match by their worktree's git branch too (worktree w2-2-a committed to onechat-w2-2-a).
+            runWorktrees: (list: any[]) => loadRunWorktrees(cwd, list),
+            namesBranch: (run: any, names: string[]) => runLogNamesBranch(run?.id, names),
             rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
@@ -3698,7 +3738,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // labels never reach this hook) changes nothing, so it is not counted as explicit. Old names: unchanged (stakes only).
           const ladderActive = Boolean(roleRoute) || stakesOn;
           const keepModel =
-            ladderActive && sameProvider && Boolean(callerModel) &&
+            ladderActive && sameProvider && !roleRoute?.explicitCapped && Boolean(callerModel) &&
             availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
           const keepEffort =
             ladderActive &&
@@ -3854,7 +3894,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         const launch = splitProviderModel(next.provider ?? provider, next.model);
-        const launchModel = availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
+        const launchModel = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model
+          ? availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: Object.keys(readCappedProviderMap()), routingModes: readRoutingModes() })
+          : availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
         if (launchModel !== null && launchModel !== launch.model) {
           next.provider = launch.provider;
           next.model = launchModel;
@@ -6239,8 +6281,6 @@ ${detail}` : text, refs: [d.setId] };
       }
     }
 
-    /** FAIL, or a reviewer with no verdict line ("NO-VERDICT: ..."): either way the worker stays for a fix round. */
-    const FAIL_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
     /** Only an explicit role=worker label is archivable: a missing/empty/unknown role normalizes to "worker" elsewhere. */
     const isExplicitWorker = (labels: Labels) => String(labels?.role ?? "").trim().toLowerCase() === "worker";
     /** The newest done entry attributed to a worker. */
@@ -6425,7 +6465,9 @@ ${detail}` : text, refs: [d.setId] };
               keep("in-grace");
               continue;
             }
-            if (FAIL_RE.test(done.text)) {
+            // FAIL, or a reviewer with no verdict line ("NO-VERDICT: ..."): either way the worker stays for a fix round. The
+            // shared rule (rn-f1a71bf4c7cd L1) also reads a lowercase compact `verdict fail crit=1 ...` as a FAIL.
+            if (reportsFailure(done.text)) {
               keep("fail");
               continue;
             }

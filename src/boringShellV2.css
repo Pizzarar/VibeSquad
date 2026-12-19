@@ -269,3 +269,121 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
   html[data-vibe="boring"] .shell-v2-revert > .shell-v2-lift,
   html[data-vibe="boring"] .shell-v2-revert > .shell-v2-revert-note { inset-inline: 8px; width: auto; max-width: none; }
 }
+
+/* U4 desktop workspace */
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-row { align-items: center; }
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-title { padding-block-end: 0; }
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 0;
+}
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-slot-vignette { display: none; }
+
+html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) { overflow-y: auto; }
+html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) > * { flex-shrink: 0; }
+html[data-vibe="boring"] .shell-v2-center { container: shell-v2-center / size; }
+html[data-vibe="boring"] .shell-v2-center .home-columns[data-workspace] { grid-template-columns: minmax(0, 1fr); }
+html[data-vibe="boring"] .shell-v2-center .drawer > .composer { max-height: 40cqh; overflow-y: auto; }
+html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack {
+  max-height: max(0px, calc(100% - 191px));
+}
+
+@container shell-v2-center (max-height: 560px) {
+  html[data-vibe="boring"] .shell-v2-center .drawer > .composer { padding-block: 4px; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-row { gap: 3px; padding-block: 4px; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-row > textarea {
+    flex: none;
+    height: calc(1lh + 8px);
+    min-height: 0;
+    resize: none;
+  }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-bar { padding-top: 3px; }
+  html[data-vibe="boring"] .shell-v2-center .perm-card { margin-top: 6px; padding-bottom: 8px; gap: 0; }
+  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-head { margin-bottom: 0; padding-block: 6px; }
+  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-deny-msg { flex: 1 1 140px; width: auto; min-width: 0; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-bar > .boring-composer-config-toggle { display: inline-flex; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]),
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]) + .btn { display: none; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg[data-open] { order: 6; flex: 1 0 100%; }
+}
+html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace {
+  flex: 1 0 0;
+  min-height: 500px;
+  max-width: none;
+  grid-template-columns: clamp(220px, 28%, 390px) minmax(0, 1fr) clamp(190px, 22%, 320px);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 10px;
+  padding: 8px 12px 12px;
+}
+html[data-vibe="boring"] .shell-v2-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+html[data-vibe="boring"] .shell-v2-column-header {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+}
+html[data-vibe="boring"] .shell-v2-column-header .shell-v2-slot-chrome { display: block; }
+html[data-vibe="boring"] .shell-v2-column-header h2 { margin: 0; padding: 3px 12px 9px; font-size: var(--t-body); }
+html[data-vibe="boring"] :is(.shell-v2-attention-body, .shell-v2-selected-body) {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+}
+html[data-vibe="boring"] .shell-v2-selected-body { overflow-wrap: anywhere; }
+html[data-vibe="boring"] .shell-v2-attention-body > .boring-decision-wrap { padding: 0; overflow: visible; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-decision-bar { position: static; flex-wrap: wrap; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-decision-bar-actions { flex-wrap: wrap; flex-shrink: 1; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-decision-send-btn { min-width: 0; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-head > span:first-child { display: none; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-you .shell-v2-slot-vignette,
+html[data-vibe="boring"] .shell-v2-workspace-empty .shell-v2-slot-vignette { display: block; margin-inline: auto; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-you:has([data-testid="boring-needs-you-empty"]) .boring-needs-head { display: none; }
+html[data-vibe="boring"] .shell-v2-workspace-empty {
+  padding: 12px;
+  color: var(--text-2);
+  text-align: center;
+}
+html[data-vibe="boring"] .shell-v2-selected-card {
+  position: relative;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-0);
+}
+html[data-vibe="boring"] .shell-v2-selected-card h3 { margin: 8px 0; font-size: var(--t-body); }
+html[data-vibe="boring"] .shell-v2-selected-card p { margin: 0 0 8px; color: var(--text-2); }
+html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-state { padding-inline-end: 76px; text-transform: capitalize; }
+html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-reference { font-family: var(--mono); }
+html[data-vibe="boring"] .shell-v2-card-actions,
+html[data-vibe="boring"] .shell-v2-taste-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+html[data-vibe="boring"] .shell-v2-card-actions { margin-block: 12px 8px; }
+html[data-vibe="boring"] .shell-v2-card-actions button {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-card-actions button:disabled { color: var(--text-2); cursor: default; opacity: 0.5; }
+html[data-vibe="boring"] .shell-v2-center .drawer-shell { position: relative; }
+html[data-vibe="boring"] .shell-v2-center .drawer-shell > .boring-context-panel[data-open="true"] {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  max-width: 90%;
+  z-index: 2;
+}
+html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data-open="true"]) > .composer {
+  --d4-panel-w: 0px;
+  padding-inline-end: 16px;
+}

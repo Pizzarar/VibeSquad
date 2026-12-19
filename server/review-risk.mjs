@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, reviewScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
@@ -94,11 +94,14 @@ async function describeUnexplained(cwd, commits, runs, stakes) {
   return lines.join("\n");
 }
 
-export async function promiseWriters(cwd, labels, review, agents) {
-  return (await promiseWriterEvidence(cwd, labels, review, agents)).families;
+export async function promiseWriters(cwd, labels, review, agents, unitCwd = cwd) {
+  return (await promiseWriterEvidence(cwd, labels, review, agents, unitCwd)).families;
 }
 
-export async function promiseWriterEvidence(cwd, labels, review, agents) {
+// `cwd` is only the git context (linked worktrees share one object store and
+// ref namespace). `unitCwd` is the reviewed unit's own spawn directory: its
+// worktree name is one of the branch names writer runs are looked up by.
+export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd = cwd) {
   // Include side parents and merge commits. Decorations recover contributing
   // unit branch names on stacked branches, even when the review cwd differs.
   const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%P%x1f%D",
@@ -113,7 +116,11 @@ export async function promiseWriterEvidence(cwd, labels, review, agents) {
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
       isMerge: parents.includes(" ") };
   });
-  return cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor: async runs => {
+  // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
+  // worktree's name (w2-2-a committed to onechat-w2-2-a).
+  const worktrees = await loadRunWorktrees(cwd, agents);
+  return cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
+    namesBranch: (run, names) => runLogNamesBranch(run.id, names), activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
@@ -167,22 +174,41 @@ export function reviewStamp(review, writers) {
   };
 }
 
-export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined) {
+/**
+ * `reviewed`: the commit the review was stamped for. It defaults to `tip`. It may differ only when the caller has already proved
+ * that the review of `reviewed` covers `tip` (idea-2834 L1: `vs verdict` via server/review-equivalence.mjs reviewCoversTip,
+ * after a fast-forward or a clean upstream merge). The stamp then has to match `reviewed`'s own scope, while stakes and writer
+ * evidence are still checked on `tip`. Fail closed: a `reviewed` that is not an ancestor of `tip` refuses.
+ */
+export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined, { reviewed = tip } = {}) {
   const labels = agent.labels ?? {};
-  const review = await inspectReview(cwd, { ...labels, branch: labels["vs.review-branch"] }, tip);
+  const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
+  const review = await inspectReview(cwd, scopeLabels, tip);
   if (!review.elevated) return;
   if (labels.stakes !== review.stakes) throw new Error(`Review requires stakes=${review.stakes}`);
-  if (labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
+  let stamped = review;
+  if (reviewed !== tip) {
+    if (!/^[0-9a-f]{40,64}$/.test(String(reviewed ?? "")) ||
+        (await defaultGit(cwd, ["merge-base", "--is-ancestor", reviewed, tip])) === null) {
+      throw new Error("Tier A requires full-promise review of this individual tip");
+    }
+    stamped = await inspectReview(cwd, scopeLabels, reviewed);
+  }
+  if (labels["vs.review-tip"] !== reviewed || labels["vs.review-base"] !== stamped.base ||
       REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
   const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
-  const writers = await promiseWriters(cwd, labels, review, await loadAgents());
+  // idea-2834/2817: look writers up from the reviewed unit, never the caller.
+  // Admission ran in the review run's recorded cwd, so its worktree name (not
+  // the merge worktree or main checkout this check runs in) names the unit.
+  const unitCwd = typeof agent.cwd === "string" ? agent.cwd.trim() : "";
+  const writers = await promiseWriters(cwd, labels, review, await loadAgents(), unitCwd);
   // Both stamps are hook-only and protected against metadata edits. Recheck
   // their scope against the CLI target and the server's audited consumption.
   const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
   if (stamp?.mode === "waived") {
-    if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === tip &&
+    if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === reviewed &&
         stamp.model === (agent.model || labels["vs.model"]) && stamp.scope.startsWith("waiver:") &&
-        waiverAudit?.(stamp.scope.slice("waiver:".length), review, reviewer) === true) return;
+        waiverAudit?.(stamp.scope.slice("waiver:".length), stamped, reviewer) === true) return;
     throw new Error("Unverified Tier A review waiver");
   }
   if (!reviewer || writers.includes(reviewer) || String(labels["vs.review-writers"] ?? "").split("+").includes(reviewer)) {

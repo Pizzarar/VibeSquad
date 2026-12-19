@@ -9,6 +9,8 @@ import * as shipped from "../server/provider-registry.mjs?shipped";
 const sol = "gpt-6.2-sol";
 const astra = "gpt-6.3-astra";
 const kimi = "opencode-go/kimi-k3.1-pro";
+const helium = "gemini-helium-medium";
+const gemini = "antigravity-cli";
 const fixture = registerHooks({
   load(url, context, nextLoad) {
     const result = nextLoad(url, context);
@@ -38,19 +40,24 @@ const { roleRungs, rankSpill } = await import("../server/headroom-spill.mjs");
 const { roleLandingPick } = await import("../src/roleSpawn.ts");
 const now = Date.parse("2026-12-16");
 
-test("a score edit alone promotes GPT through every role, including hidden and aliased profile labels", () => {
+test("score edits promote GPT through ranked roles and Pre-check spill, including aliased profile labels", () => {
   assert.deepEqual(validateModelRegistry({ priceFor, now }), []);
   assert.deepEqual(ROLE_KEYS, Object.keys(ROLE_TABLE));
   for (const role of ROLE_KEYS) {
     if (role !== "implement") assert.notEqual(shipped.ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     assert.equal(ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     const label = roleProfileLabel(role);
-    const expected = role === "lead" ? astra : sol;
+    const expected = role === "lead" ? astra : role === "pre-check" ? helium : sol;
     assert.equal(resolveRoute({ role, now }).model, expected, role);
     assert.equal(roleSpawnProfile(label, { now }).profile.model, expected, label);
     assert.equal(roleSpawnConfig(label, { now }).spawnCfg.model, expected, label);
     assert.equal(roleLandingPick(role, ROLE_TABLE[role], DEFAULT_TIER_LADDER, "normal", null).model, expected, role);
   }
+  // Pre-check uses the preferred Gemini cheap rung while that pool is available.
+  const caps = [gemini];
+  assert.equal(resolveRoute({ role: "pre-check", now, caps }).model, sol);
+  assert.equal(roleSpawnProfile("Pre-check", { now, caps }).profile.model, sol);
+  assert.equal(roleLandingPick("pre-check", ROLE_TABLE["pre-check"], DEFAULT_TIER_LADDER, "normal", null, { capped: caps }).model, sol);
   for (const alias of ["Lead", "Brainstorm", "Buddy"]) {
     const expected = alias === "Lead" ? astra : sol;
     assert.equal(resolveRoute({ role: alias }).model, expected, alias);
@@ -109,8 +116,10 @@ test("same-pool score beats cost, and a spill ranks eligible scores before margi
     const routingModes = { modelModes: { [sol]: mode, [kimi]: mode } };
     assert.equal(resolveRoute({ role, routingModes, caps: ["antigravity-cli", "agy-claude", "claude"] }).model, "opencode-go/minimax-m3");
   }
-  assert.equal(resolveRoute({ role: "pre-check", caps: ["codex"], modality: "image" }).model, "opencode-go/glm-5.3-flash");
-  assert.equal(resolveRoute({ role: "pre-check", stakes: "mechanical" }).model, sol);
+  assert.equal(resolveRoute({ role: "pre-check", caps: ["codex"], modality: "image" }).model, helium);
+  assert.equal(resolveRoute({ role: "pre-check", caps: ["codex", gemini], modality: "image" }).model, "opencode-go/glm-5.3-flash");
+  assert.equal(resolveRoute({ role: "pre-check", stakes: "mechanical" }).model, helium);
+  assert.equal(resolveRoute({ role: "pre-check", stakes: "mechanical", caps: [gemini] }).model, sol);
   assert.equal(resolveRoute({ role, explicit: { provider: "claude" } }).provider, "claude");
   const roles = { [role]: { ...ROLE_TABLE[role], providers: ["antigravity-cli", "codex"] } };
   assert.equal(resolveRoute({ role }, { roles }).provider, "antigravity-cli");
