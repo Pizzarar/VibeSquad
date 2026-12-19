@@ -266,3 +266,148 @@ test("settings toggle persists studioEnabled to teams.json and reopens as Studio
   await page.getByTestId("studio-workspace").getByRole("heading", { name: "Outline" }).waitFor();
   await ctx.close();
 });
+
+test("round 3: dialogue text titles, outline filters, deep link round trip and clipboard fallback", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440);
+  await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  const page = await ctx.newPage();
+  await page.goto(origin + "/?demo=1&sb=coast");
+  const outline = page.locator(".studio-outline");
+  await outline.getByRole("heading", { name: "Outline" }).waitFor();
+
+  // A dialogue node with only `text` is titled by its text, not its key ("start").
+  await outline.getByRole("button", { name: "dlg.log", exact: true }).click();
+  const line = outline.getByRole("button", { name: "The last keeper logged the tides here.", exact: true });
+  await line.click();
+  await page.locator(".studio-card-title").filter({ hasText: "The last keeper logged the tides here." }).waitFor();
+  assert.equal(await outline.getByRole("button", { name: "start", exact: true }).count(), 0);
+
+  // Act / faction / area / speaker filters narrow the outline; a speaker on a single node counts for its dialogue.
+  for (const name of ["Act", "Faction", "Area", "Speaker"]) assert.equal(await outline.getByRole("combobox", { name, exact: true }).count(), 1, name);
+  await outline.getByRole("combobox", { name: "Speaker" }).selectOption("npc.keeper");
+  const rows = () => outline.locator(".studio-outline-list > section > ul > li > .studio-outline-button").allInnerTexts();
+  assert.deepEqual(await rows(), ["dlg.log"]);
+  await outline.getByRole("combobox", { name: "Speaker" }).selectOption("");
+  await outline.getByRole("combobox", { name: "Area" }).selectOption("loc.beacon");
+  const areaRows = await rows();
+  assert.ok(areaRows.length >= 1 && !areaRows.includes("dlg.log"), areaRows.join());
+  await outline.getByRole("combobox", { name: "Area" }).selectOption("");
+
+  // Copy deep link → the link reopens Studio with that item selected, and ?node= is consumed.
+  await page.locator(".studio-card").getByRole("button", { name: "Copy deep link" }).click();
+  await page.locator(".studio-card").getByRole("status").filter({ hasText: "Copied" }).waitFor();
+  const link = await page.evaluate(() => navigator.clipboard.readText());
+  assert.equal(link, `${origin}/?sb=coast&node=dlg.log%23start`);
+  const other = await ctx.newPage();
+  await other.goto(link);
+  await other.locator(".studio-card-title").filter({ hasText: "The last keeper logged the tides here." }).waitFor();
+  await other.waitForFunction(() => !new URLSearchParams(location.search).has("node") && new URLSearchParams(location.search).get("sb") === "coast");
+  await other.close();
+
+  // Without a clipboard (plain-http LAN page) the link is shown for manual copy.
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true }));
+  await page.locator(".studio-card").getByRole("button", { name: "Copy deep link" }).click();
+  const field = page.locator(".studio-link input");
+  await field.waitFor();
+  assert.equal(await field.inputValue(), link);
+  await noOverflow(page, 1440);
+  await ctx.close();
+});
+
+test("round 3: outline filters fit at 390 px", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(390);
+  const page = await ctx.newPage();
+  await page.goto(origin + "/?demo=1&sb=coast");
+  await page.locator(".studio-filters select").first().waitFor();
+  await noOverflow(page, 390);
+  await ctx.close();
+});
+
+test("round 3: keyboard Retry leaves a visible focus ring on the workspace", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440);
+  const page = await ctx.newPage();
+  await page.route((url) => /^\/api\/storybook\/coast\/index\/?$/.test(url.pathname), (route) =>
+    route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "studio unavailable" }) }));
+  await page.goto(origin + "/?demo=1&sb=coast");
+  const retry = page.getByRole("alert").filter({ hasText: "studio unavailable" }).getByRole("button", { name: "Retry" });
+  await retry.waitFor();
+  await retry.focus();
+  await page.keyboard.press("Enter");
+  const ring = () => page.getByTestId("studio-workspace").evaluate((el) =>
+    ({ active: el === document.activeElement, outline: getComputedStyle(el).outlineStyle }));
+  assert.deepEqual(await ring(), { active: true, outline: "solid" });
+  // Outside the boring vibe too.
+  await page.evaluate(() => document.documentElement.removeAttribute("data-vibe"));
+  assert.deepEqual(await ring(), { active: true, outline: "solid" });
+  await ctx.close();
+});
+
+test("round 3: the settings search jump focuses the Studio checkbox", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440);
+  const page = await ctx.newPage();
+  await page.goto(origin + "/?demo=1");
+  await page.getByTestId("boring-settings-btn").click();
+  await page.getByTestId("settings-search").fill("Storybook Studio");
+  await page.getByTestId("settings-search-hit").filter({ hasText: "Storybook Studio" }).getByRole("button", { name: /Open/ }).click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label")?.startsWith("Enable Storybook Studio for "));
+  await ctx.close();
+});
+
+test("round 3: Storybook probes wait for the registry to settle", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440, { cached: false });
+  const page = await ctx.newPage();
+  let settled = false;
+  let failed = 0;
+  const early = [];
+  const heads = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (request.method() !== "HEAD" || !/^\/api\/storybook\/[^/]+$/.test(url.pathname)) return;
+    heads.push(url.pathname);
+    if (!settled) early.push(url.pathname);
+  });
+  await page.route((url) => url.pathname === "/api/teams", async (route) => {
+    if (route.request().method() === "GET" && failed < 2) { failed++; return route.fulfill({ status: 503, body: "down" }); }
+    const response = await route.fetch();
+    if (route.request().method() === "GET" && response.ok()) settled = true;
+    return route.fulfill({ response });
+  });
+  await page.goto(origin + "/?demo=1");
+  await page.waitForFunction(() => document.body.innerText.includes("Coastline"), null, { timeout: 20_000 });
+  await page.waitForTimeout(500);
+  assert.ok(failed >= 1, "the registry read failed at least once");
+  assert.deepEqual(early, []);
+  assert.ok(!heads.includes("/api/storybook/coast"), heads.join());
+  await ctx.close();
+});
+
+test("round 3: index backoff does not pile abort listeners on the poll signal", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440);
+  await ctx.addInitScript(() => {
+    const live = new Map();
+    const add = AbortSignal.prototype.addEventListener;
+    const remove = AbortSignal.prototype.removeEventListener;
+    AbortSignal.prototype.addEventListener = function (type, fn, opts) {
+      if (type === "abort") live.set(fn, this);
+      return add.call(this, type, fn, opts);
+    };
+    AbortSignal.prototype.removeEventListener = function (type, fn, opts) {
+      if (type === "abort") live.delete(fn);
+      return remove.call(this, type, fn, opts);
+    };
+    window.__abortListeners = () => [...live.values()].filter((signal) => !signal.aborted).length;
+  });
+  const page = await ctx.newPage();
+  let failures = 0;
+  await page.route((url) => /^\/api\/storybook\/coast\/index\/?$/.test(url.pathname), (route) => {
+    failures++;
+    return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "studio unavailable" }) });
+  });
+  await page.goto(origin + "/?demo=1&sb=coast");
+  // Backoff 2 s then 4 s: the third failure means two pauses have resolved normally.
+  await page.waitForFunction(() => document.body.innerText.includes("studio unavailable"));
+  while (failures < 3) await page.waitForTimeout(250);
+  await page.waitForTimeout(100);
+  assert.ok(await page.evaluate(() => window.__abortListeners()) <= 1, "only the pending pause holds an abort listener");
+  await ctx.close();
+});

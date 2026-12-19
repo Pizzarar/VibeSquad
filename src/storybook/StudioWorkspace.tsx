@@ -24,7 +24,8 @@ type Props = {
 const label = (key: string) => key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_]+/g, " ").trim().replace(/^./, c => c.toUpperCase());
 const SEVERITY_RANK: Record<string, number> = { error: 0, warn: 1, info: 2 };
 const bySeverity = (a: Finding, b: Finding) => (SEVERITY_RANK[a.severity] ?? 3) - (SEVERITY_RANK[b.severity] ?? 3);
-const titleOf = (node: Node) => String(node.data.title || node.data.name || node.id.split("#").at(-1));
+// Dialogue nodes often carry only `text`; show it rather than the internal node key (e.g. "start").
+const titleOf = (node: Node) => String(node.data.title || node.data.name || node.data.text || node.id.split("#").at(-1));
 // First retry after an index error, doubling to the cap while errors continue.
 const STUDIO_POLL_RETRY_MS = 2_000;
 const STUDIO_POLL_RETRY_MAX_MS = 15_000;
@@ -35,7 +36,26 @@ const category = (node: Node) =>
   node.kind === "quest" ? String(node.data.act || "Quests") :
   node.kind === "dialogue" ? "Dialogues" : node.kind === "flag" ? "Flags" : "Entities";
 
-type OutlineEntry = { id: string; title: string; search: string; children: { id: string; title: string }[] };
+// PR22 outline filters (PLAN_V1 "Left: outline"): act, faction, area, speaker.
+const FACETS = ["act", "faction", "area", "speaker"] as const;
+type Facet = typeof FACETS[number];
+type Facets = Record<Facet, string[]>;
+const FACET_LABEL: Record<Facet, [string, string]> = {
+  act: ["Act", "All acts"], faction: ["Faction", "All factions"], area: ["Area", "All areas"], speaker: ["Speaker", "All speakers"],
+};
+const scalar = (value: unknown) => typeof value === "string" || typeof value === "number" ? [String(value)] : [];
+function facetsOf(node: Node, children: Node[]): Facets {
+  const dialogueSpeakers = node.kind === "dialogue" ? children.flatMap(child => scalar(child.data.speaker)) : [];
+  return {
+    act: scalar(node.data.act), faction: scalar(node.data.faction), area: scalar(node.data.area),
+    speaker: [...new Set([...scalar(node.data.speaker), ...dialogueSpeakers])],
+  };
+}
+/** The Studio deep link: reopens this Squad's Studio (?sb=) with the item selected (?node=). */
+export function studioDeepLink(projectId: string, id: string, base: { origin: string; pathname: string }) {
+  return `${base.origin}${base.pathname}?${new URLSearchParams({ sb: projectId, node: id })}`;
+}
+type OutlineEntry = { id: string; title: string; search: string; facets: Facets; children: { id: string; title: string }[] };
 const outlineTitles = (groups: Map<string, OutlineEntry[]>) => {
   const titles = new Map<string, string>();
   for (const entries of groups.values()) for (const entry of entries) {
@@ -65,7 +85,7 @@ function buildOutline(items: Record<string, Node>, flags: Record<string, Node>) 
       }
     }
     groups.get(group)?.push({
-      id: node.id, title: titleOf(node),
+      id: node.id, title: titleOf(node), facets: facetsOf(node, children.get(node.id) ?? []),
       search: [node.id, titleOf(node), group, node.data.area, node.data.faction, node.data.speaker,
         ...nested.flatMap(child => [child.id, child.title])].join(" ").toLowerCase(),
       children: nested,
@@ -78,9 +98,12 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const [index, setIndex] = useState<Index | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [indexError, setIndexError] = useState("");
-  const [selected, setSelected] = useState("");
+  // A copied deep link (?sb=<squad>&node=<id>) opens with that item selected.
+  const [selected, setSelected] = useState(() =>
+    typeof location === "undefined" ? "" : new URLSearchParams(location.search).get("node") ?? "");
   const [search, setSearch] = useState("");
   const [brokenOnly, setBrokenOnly] = useState(false);
+  const [facets, setFacets] = useState<Record<Facet, string>>({ act: "", faction: "", area: "", speaker: "" });
   const [drawer, setDrawer] = useState(false);
   const [scope, setScope] = useState("project");
   const [busy, setBusy] = useState(false);
@@ -97,8 +120,10 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     const controller = new AbortController();
     // Abortable backoff so a transient error keeps polling instead of waiting for a manual Retry.
     const pause = (ms: number) => new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, ms);
-      controller.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      // Drop the abort listener when the timer fires so repeated backoffs do not pile listeners on the signal.
+      const timer = setTimeout(() => { controller.signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
     });
     const poll = async () => {
       let seq = "";
@@ -123,6 +148,16 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     void poll();
     return () => controller.abort();
   }, [projectId, refresh]);
+
+  useEffect(() => {
+    // The ?node= deep-link parameter is consumed once; drop it so Close / Back do not leave it in the address bar.
+    if (typeof location === "undefined") return;
+    const params = new URLSearchParams(location.search);
+    if (!params.has("node")) return;
+    params.delete("node");
+    const query = params.toString();
+    history.replaceState(history.state, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+  }, []);
 
   useEffect(() => {
     function back(event: KeyboardEvent) {
@@ -150,11 +185,25 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     : findings;
   const broken = new Set(findings.map(finding => finding.subject.id.split("#")[0]));
   const query = search.trim().toLowerCase();
+  const facetOptions = useMemo(() => {
+    const options = Object.fromEntries(FACETS.map(facet => [facet, new Set<string>()])) as Record<Facet, Set<string>>;
+    for (const entries of groups.values()) for (const entry of entries) for (const facet of FACETS) {
+      for (const value of entry.facets[facet]) options[facet].add(value);
+    }
+    return Object.fromEntries(FACETS.map(facet => [facet, [...options[facet]].sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true }))])) as Facets;
+  }, [groups]);
+  const facetActive = FACETS.some(facet => facets[facet]);
+  const facetMatch = (entry: OutlineEntry) => FACETS.every(facet => !facets[facet] || entry.facets[facet].includes(facets[facet]));
   const visibleGroups = [...groups].map(([group, entries]) => ({
     // The open card's row stays listed even when "With findings" would hide it.
-    group, entries: entries.filter(entry => entry.search.includes(query) &&
+    group, entries: entries.filter(entry => entry.search.includes(query) && facetMatch(entry) &&
       (!brokenOnly || broken.has(entry.id) || entry.id === activeId || isChildOf(activeId, entry.id))),
   })).filter(({ entries }) => entries.length);
+  const facetText = (value: string) => {
+    const entity = index?.index.symbols[value];
+    return entity ? titleOf(entity) : value;
+  };
   useEffect(() => {
     outlineRef.current?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" });
   }, [activeId, index?.seq]);
@@ -235,6 +284,15 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
             <aside className="studio-panel studio-outline" aria-labelledby="studio-outline-title">
               <h3 id="studio-outline-title">Outline</h3>
               <input type="search" aria-label="Search outline" placeholder="Search outline" value={search} onChange={event => setSearch(event.target.value)} />
+              <div className="studio-filters">{FACETS.map(facet =>
+                <label key={facet}><span>{FACET_LABEL[facet][0]}</span>
+                  <select value={facets[facet]} disabled={!facetOptions[facet].length && !facets[facet]}
+                    onChange={event => setFacets(current => ({ ...current, [facet]: event.target.value }))}>
+                    <option value="">{FACET_LABEL[facet][1]}</option>
+                    {facetOptions[facet].map(value => <option key={value} value={value}>{facetText(value)}</option>)}
+                  </select>
+                </label>)}
+              </div>
               <label className="studio-check"><input type="checkbox" checked={brokenOnly} onChange={event => setBrokenOnly(event.target.checked)} /> With findings</label>
               <div className="studio-outline-list" ref={outlineRef}>
                 {!groups.size && <p>{index.truncated ? "Outline unavailable." : "No story content yet. Add a quest or dialogue with vs story new."}</p>}
@@ -248,13 +306,13 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
                         </li>)}</ul>}
                     </li>)}</ul></section>,
                 )}
-                {unreadable.length > 0 && !query && <section><h4>Unreadable files</h4><ul>{unreadable.map(finding =>
+                {unreadable.length > 0 && !query && !facetActive && <section><h4>Unreadable files</h4><ul>{unreadable.map(finding =>
                   <li key={finding.location!.file}>
                     <button className="studio-outline-button studio-unreadable" onClick={() => { setScope("project"); setDrawer(true); }}>
                       <span className="sb-err">NAR010</span> {finding.location!.file}
                     </button>
                   </li>)}</ul></section>}
-                {groups.size > 0 && !visibleGroups.length && !unreadable.length && <p>No matching items.</p>}
+                {groups.size > 0 && !visibleGroups.length && (!unreadable.length || query || facetActive) && <p>No matching items.</p>}
               </div>
             </aside>
             <section className="studio-panel studio-card" aria-labelledby="studio-card-title">
@@ -308,6 +366,7 @@ function StudioCard({ projectId, id, seq, canOpen, onSelect, title, findings }: 
   title?: string; findings: Finding[];
 }) {
   const [result, setResult] = useState<{ id: string; card?: Card; error?: string } | null>(null);
+  const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     studioCall<Card>(projectId, "node?" + new URLSearchParams({ id }), { signal: controller.signal })
@@ -319,6 +378,13 @@ function StudioCard({ projectId, id, seq, canOpen, onSelect, title, findings }: 
   if (result?.id !== id) return <p role="status">Loading card…</p>;
   if (!result.card) return <p className="sb-err" role="alert">{result.error}</p>;
   const { node, inbound, outbound } = result.card;
+  const link = studioDeepLink(projectId, id, location);
+  const copy = () => {
+    // Clipboard is unavailable on plain-http LAN pages; the link is then shown for manual copy.
+    const write = navigator.clipboard?.writeText?.(link) ?? Promise.reject(new Error("no clipboard"));
+    write.then(() => setCopied({ id, ok: true }), () => setCopied({ id, ok: false }));
+  };
+  const copyState = copied?.id === id ? copied : null;
   const fields = Object.entries(node.data).filter(([key]) =>
     !["id", "title", "name", "text", "schemaVersion", "nodes", "steps", "deleted"].includes(key) &&
     !(["references", "refs"].includes(key.toLowerCase()) && (outbound.length || inbound.length)));
@@ -338,6 +404,12 @@ function StudioCard({ projectId, id, seq, canOpen, onSelect, title, findings }: 
       </li>)}</ul>
     </section>}
     <p className="sb-mono">{node.location.file}{node.location.pointer && "#" + node.location.pointer}</p>
+    <div className="studio-actions">
+      <button type="button" className="sb-btn" onClick={copy}>Copy deep link</button>
+      <span role="status">{copyState?.ok ? "✓ Copied" : ""}</span>
+    </div>
+    {copyState && !copyState.ok && <label className="studio-link">Couldn’t copy. Select the link:
+      <input readOnly value={link} onFocus={event => event.currentTarget.select()} autoFocus /></label>}
   </>;
 }
 

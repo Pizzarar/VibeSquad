@@ -39,6 +39,11 @@
 }
 .studio-outline input[type="search"], .studio-findings textarea { width: 100%; }
 .studio-check { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.studio-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 8px 0 0; }
+.studio-filters label { display: grid; gap: 2px; min-width: 0; font-size: 13px; color: var(--sb-text2); }
+.studio-filters select { width: 100%; min-width: 0; }
+.studio-link { display: grid; gap: 4px; margin: 6px 0; }
+.studio-link input { min-height: 44px; padding: 8px 10px; border: 1px solid var(--sb-line); border-radius: 6px; background: var(--sb-bg); color: var(--sb-text); font: inherit; width: 100%; }
 .studio-outline-list {
   max-height: min(40dvh, 540px);
   overflow-y: auto;
@@ -70,7 +75,8 @@
 .studio-card-title { margin: 0; font-size: clamp(20px, 3vw, 26px); line-height: 1.2; }
 .studio-card > .sb-quote { margin: 14px 0; }
 .studio-card h3:focus { outline: 2px solid var(--sb-accent); outline-offset: 3px; border-radius: 4px; }
-.studio-workspace:focus { outline: none; }
+/* Retry moves focus here: only pointer focus is quiet; keyboard focus keeps the global :focus-visible ring. */
+.studio-workspace:focus:not(:focus-visible) { outline: none; }
 .studio-card-findings { margin: 14px 0; padding: 10px; border: 1px solid var(--sb-line); border-radius: 6px; }
 .studio-card-findings h4 { margin: 0 0 6px; }
 .studio-card-findings ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }

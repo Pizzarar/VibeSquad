@@ -288,10 +288,15 @@ export const getDarkroomTarget = () => null;
 export const takeDarkroomReplace = () => false;`,
   );
 
+  // Registry stub: settled by default; a test can unsettle it and settle it later (notifying subscribers, like refreshTeams).
+  const teamsState = globalThis.__sbProbeTeams = { settled: true, listeners: new Set() };
   writeFileSync(join(dir, "studio.mjs"), `export const TEAMS = [{ id: "studio", studioEnabled: true }];
 export const useTeams = () => 0;
-export const teamsSettledNow = () => true;
+const state = globalThis.__sbProbeTeams;
+export const teamsSettledNow = () => state.settled;
+export const subscribeTeams = (fn) => { state.listeners.add(fn); return () => state.listeners.delete(fn); };
 export const StudioWorkspace = () => null;`);
+  const settleTeams = () => { teamsState.settled = true; for (const fn of [...teamsState.listeners]) fn(); };
 
   const sbCode = transformSync("StorybookView.tsx", readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
@@ -332,6 +337,23 @@ export const StudioWorkspace = () => null;`);
     assert.equal(fetchCalls.length, before);
     missing.unmount();
     present.unmount();
+  });
+
+  test("probes wait for the registry to settle, then run once (Studio Squads still skip)", async () => {
+    const { probeStorybook, useStorybookPresent } = await loadMod();
+    fetchCalls.length = 0;
+    fetchHandler = async () => ({ ok: true, status: 200 });
+    teamsState.settled = false;
+    assert.equal(probeStorybook("cold-efi"), false);
+    assert.equal(probeStorybook("studio"), false);
+    const hook = mountHook(useStorybookPresent, "cold-efi-2");
+    assert.equal(fetchCalls.length, 0, "no HEAD before the registry settles");
+    settleTeams();
+    await flush();
+    assert.deepEqual(fetchCalls.map((call) => call.url).sort(), ["/api/storybook/cold-efi", "/api/storybook/cold-efi-2"]);
+    assert.equal(teamsState.listeners.size, 0, "the one-shot settle listener is removed");
+    assert.equal(hook.render(), true);
+    hook.unmount();
   });
 
   test("5xx / network error → window focus → re-probe → 200 flips useStorybookPresent to true", async () => {

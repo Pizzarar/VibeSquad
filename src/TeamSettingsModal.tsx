@@ -248,7 +248,7 @@ function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": 
   }, [projectId]);
   return (
     <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={settingId}>
-      <input type="checkbox" checked={enabled} aria-label={`Enable Storybook Studio for ${name}`}
+      <input type="checkbox" checked={enabled} aria-label={`Enable Storybook Studio for ${name}`} data-setting-focus={settingId ? "" : undefined}
         onChange={event => onChange(event.target.checked)} />{" "}
       Enable Storybook Studio: this Squad's Storybook opens Studio instead of the EFI view. Turn it off to get the EFI view back.
       {!enabled && detected === projectId && <span> · Recommended because this Squad has a studio/ folder.</span>}
@@ -948,7 +948,7 @@ export function TeamSettingsModal({
           <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={t.id === crunchTargetId ? "crunch-mode" : undefined}>
             <input
               type="checkbox"
-              data-crunch-check={t.id === crunchTargetId ? "" : undefined}
+              data-setting-focus={t.id === crunchTargetId ? "" : undefined}
               aria-label="Crunch all lanes"
               checked={t.vibeMode === true}
               onChange={(e) => patch(i, { vibeMode: e.target.checked })}
