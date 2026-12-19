@@ -206,3 +206,53 @@ export function extractHtml(reply) {
 
 export const pinMockHandler = (project, id, { version, spec } = {}, options) =>
   guard(async () => ok(writeMockPin(project, id, version, spec, options), 201));
+
+// ---- @Dra M3b2: riff loop. dispatch(prompt, {label}) => reply text (a fake in tests, a real seat in production).
+const inflight = new Set();
+export const RIFF_STATUS = { SEAT_BUSY: 409, SEAT_TIMEOUT: 504, SEAT_UNAVAILABLE: 503, SEAT_FAILED: 502 };
+const MAX_TEXT = 64 * 1024;
+const text = v => (typeof v === "string" ? v : "");
+
+async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruction, title }, options, timeoutMs = 5 * 60 * 1000 + 15000) {
+  if (typeof dispatch !== "function") return { status: 503, body: { error: "SEAT_UNAVAILABLE", message: "No seat dispatcher configured" } };
+  if (text(spec).length > MAX_TEXT || text(instruction).length > MAX_TEXT) return err(new MockArtifactError("INVALID_CONTENT", "Spec or instruction too long"));
+  if (inflight.has(key)) return { status: 409, body: { error: "SEAT_BUSY", message: "A riff is already running for this mock" } };
+  inflight.add(key);
+  try {
+    let reply;
+    let timer;
+    try {
+      const run = Promise.resolve().then(() => dispatch(buildRiffPrompt({ spec: text(spec), currentHtml, instruction: text(instruction) }), { label: key }));
+      run.catch(() => {});
+      const expire = new Promise((_, rej) => {
+        timer = setTimeout(() => rej(Object.assign(new Error("Seat timed out"), { code: "SEAT_TIMEOUT" })), timeoutMs);
+        timer.unref?.();
+      });
+      reply = await Promise.race([run, expire]);
+    } catch (e) {
+      return { status: RIFF_STATUS[e?.code] ?? 502, body: { error: e?.code ?? "SEAT_FAILED", message: String(e?.message ?? e) } };
+    } finally { clearTimeout(timer); }
+    const x = extractHtml(reply);
+    if (!x.ok) return { status: x.error === "MOCK_TOO_LARGE" ? 413 : 422, body: { error: x.error, message: x.message } };
+    const meta = { title: title ?? null, createdBy: "seat" };
+    return id === null
+      ? ok(await createMock(project, x.html, meta, options), 201)
+      : ok(await addMockVersion(project, id, x.html, meta, options), 201);
+  } finally { inflight.delete(key); }
+}
+
+/** Owner pastes a spec: the seat writes the first version of a new artifact. One in-flight per project. */
+export const createFromSpecHandler = (project, { spec, title } = {}, { dispatch, timeoutMs, ...options } = {}) =>
+  guard(async () => {
+    if (!text(spec).trim()) return err(new MockArtifactError("INVALID_CONTENT", "Spec is empty"));
+    return runSeat(`${project}/new`, dispatch, project, null, { spec, currentHtml: "", instruction: "", title }, options, timeoutMs);
+  });
+
+/** Owner riffs on the latest (or given) version: the seat returns a new version. One in-flight per artifact. */
+export const riffHandler = (project, id, { instruction, spec, version } = {}, { dispatch, timeoutMs, ...options } = {}) =>
+  guard(async () => {
+    if (!text(instruction).trim()) return err(new MockArtifactError("INVALID_CONTENT", "Instruction is empty"));
+    const cur = getMock(project, id, version ?? undefined, options);
+    if (!cur) return err(new MockArtifactError("MOCK_NOT_FOUND", "Unknown mock artifact or version"));
+    return runSeat(`${project}/${id}`, dispatch, project, id, { spec, currentHtml: cur.html, instruction }, options, timeoutMs);
+  });

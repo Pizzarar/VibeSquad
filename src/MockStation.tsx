@@ -1,10 +1,10 @@
 // @Dra M3b1: container for MockArtifactPane. Holds artifact state and wires the pane to /__vibesquad/mock-artifacts.
-// No seat dispatch yet (M3b2): create/riff accept pasted HTML only.
+// @Dra M3b2: pasted HTML is stored as-is (fallback); any other text goes to a seat (spec -> v1, instruction -> next version).
 import { useCallback, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
 import type { MockVersion } from "./mockArtifactView";
-import { addMockVersion, createMock, getMock, listMockVersions, pinMock } from "./mockApi";
-import { looksLikeHtml, SEAT_NOT_READY } from "./mockStationLogic";
+import { addMockVersion, createMock, createMockFromSpec, getMock, listMockVersions, pinMock, riffMock } from "./mockApi";
+import { looksLikeHtml } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
 export default function MockStation({ project }: { project: string }) {
@@ -13,6 +13,7 @@ export default function MockStation({ project }: { project: string }) {
   const [selected, setSelected] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [spec, setSpec] = useState<string>("");
   const [note, setNote] = useState<string | null>(null);
 
   const run = useCallback(async (fn: () => Promise<void>) => {
@@ -27,15 +28,17 @@ export default function MockStation({ project }: { project: string }) {
     setArtifactId(id); setSelected(pick);
   }, [project]);
 
-  const onCreate = (spec: string) => run(async () => {
-    if (!looksLikeHtml(spec)) throw new Error(SEAT_NOT_READY);
-    const made = await createMock(project, spec);
+  const onCreate = (text: string) => run(async () => {
+    const pasted = looksLikeHtml(text);
+    const made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text);
+    setSpec(pasted ? "" : text);
     await load(made.artifactId, made.version);
   });
   const onRiff = (text: string) => run(async () => {
     if (!artifactId) return;
-    if (!looksLikeHtml(text)) throw new Error(SEAT_NOT_READY);
-    const added = await addMockVersion(project, artifactId, text);
+    const added = looksLikeHtml(text)
+      ? await addMockVersion(project, artifactId, text)
+      : await riffMock(project, artifactId, text, spec || undefined, selected ?? undefined);
     await load(artifactId, added.version);
   });
   const onSelect = (version: number) => run(async () => {

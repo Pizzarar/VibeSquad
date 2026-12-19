@@ -5,7 +5,6 @@ export function looksLikeHtml(text: string): boolean {
   if (!t.startsWith("<")) return false;
   return t.indexOf("</") > 0 || t.toLowerCase().startsWith("<!doctype");
 }
-export const SEAT_NOT_READY = "Seat dispatch lands in M3b2. For now, paste a complete HTML document instead of a spec or instruction.";
 /** Project slug from `?mock=<slug>`; bare `?mock` (empty) falls back to the default. */
 export function mockProjectFromSearch(search: string, fallback = "vibesquad"): string {
   const v = new URLSearchParams(search).get("mock");

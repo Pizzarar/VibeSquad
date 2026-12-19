@@ -43,6 +43,8 @@ import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as mockRoutes from "./mock-artifacts-routes.mjs";
+import { createSeatDispatch } from "./mock-seat.mjs";
+import { vsHome } from "./schedules.mjs";
 import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import * as allocator from "./studio-allocator.mjs";
@@ -2104,12 +2106,13 @@ async function handleJudgments(req, res, path, caller, rootDir, opts, principal 
 }
 
 // M3b1 (@Dra): owner-only mock artifact routes over server/mock-artifacts-routes.mjs. Body capped at ~600KB (512KB mock + JSON slack).
+let mockSeatDispatch = null;
 const MOCK_ARTIFACTS_PATH = "/__vibesquad/mock-artifacts";
 const MOCK_BODY_BYTES = 600 * 1024;
 async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
   if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "mock artifacts require the owner" });
   const route = path.slice(MOCK_ARTIFACTS_PATH.length);
-  const m = /^\/([^/]+)(?:\/(versions|pin))?$/.exec(route);
+  const m = /^\/([^/]+)(?:\/(versions|pin|riff))?$/.exec(route);
   const read = req.method === "GET";
   if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   const send = r => sendJson(res, r.status, r.status < 400 ? { ok: true, ...r.body } : { ok: false, ...r.body });
@@ -2120,9 +2123,12 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
     const o = { homeDir: opts.homeDir };
     const meta = { title: body.title, createdBy: "owner" };
+    const seat = { ...o, dispatch: opts.mockDispatch ?? (mockSeatDispatch ??= createSeatDispatch({ home: opts.homeDir || vsHome() })) };
+    if (route === "/from-spec" && !read) return send(await mockRoutes.createFromSpecHandler(project, { spec: body.spec, title: body.title }, seat));
     if (!route && !read) return send(await mockRoutes.createMockHandler(project, { ...meta, html: body.html }, o));
     if (!m) return sendJson(res, 404, { ok: false, error: "not found" });
     const id = decodeURIComponent(m[1]);
+    if (m[2] === "riff" && !read) return send(await mockRoutes.riffHandler(project, id, { instruction: body.instruction, spec: body.spec, version: body.version }, seat));
     if (m[2] === "versions" && !read) return send(await mockRoutes.addVersionHandler(project, id, { ...meta, html: body.html }, o));
     if (m[2] === "versions") return send(await mockRoutes.listVersionsHandler(project, id, o));
     if (m[2] === "pin" && !read) return send(await mockRoutes.pinMockHandler(project, id, { version: body.version, spec: body.spec }, o));
@@ -3780,7 +3786,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
     if (path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/")) {
-      return handleMockArtifacts(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+      return handleMockArtifacts(req, res, path, caller, rootDir, { homeDir: opts.homeDir, mockDispatch: opts.mockDispatch });
     }
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);

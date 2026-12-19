@@ -150,7 +150,7 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 
 export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.";
 /** Audits make judgment calls and report their findings. Keep them on the mid-tier Implement chain. */
-function auditSpawnConfig(providerOptions) {
+export function auditSpawnConfig(providerOptions) {
   const routingModes = readRoutingModes(providerOptions);
   for (const pool of ROLE_PROVIDER_CHAINS.implement) {
     const [rung] = roleRungs(pool, "mid", "implement", DEFAULT_TIER_LADDER[pool]?.mid, { routingModes });
