@@ -369,6 +369,8 @@ export function parseArgs(argv) {
     "args",
     "closes",
     "stepTimeout",
+    "hit",
+    "reproJson",
   ]);
   const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
@@ -389,6 +391,7 @@ export function parseArgs(argv) {
     "roles",
     "aliases",
     "dryRun",
+    "stop",
     "noForce",
     "killBackground",
     "teamOnly",
@@ -441,6 +444,11 @@ export function parseArgs(argv) {
       if (inline !== undefined && inline !== "any") throw new Error("--suite accepts only the optional value any");
       if (inline === undefined) i++;
       flags.suite = "any";
+      continue;
+    }
+    // TS7: `vs version preview <branch> --status|--refresh|--verify` are switches (--status is a valued filter elsewhere).
+    if (flags._[0] === "version" && flags._[1] === "preview" && (key === "status" || key === "refresh" || key === "verify") && inline === undefined) {
+      flags[key] = true;
       continue;
     }
     if (booleans.has(key) && !commandValue) {
@@ -699,9 +707,10 @@ Usage:
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
   vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
   All scheduler writes accept --idempotency-key <key> and --json.
-  vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
+  vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
     position|park [--object <ref>] [--evidence <evd_id>] [--promise <ref>] [--cursor <text>] [--note <text>] [--context <ref1,ref2>]
     park also accepts --extra-versions <pv1,pv2>. Use resume to return to the saved position.
+    preview <branch> [--stop|--refresh|--status|--hit "<text>" [--repro-json '["node","x"]']|--verify]: pinned preview (advances only on --refresh; badge N commits behind, M hits resolved); build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA. NOTE: building a branch runs that branch's own vite config (same trust as running its tests); the build env is scrubbed (no VIBESQUAD_*/tokens, HOME/TMPDIR in the scratch) and sync-runtime is never run. Hit repros are limited to `node <script in the branch>` or `npm test|run <script>`
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
@@ -3980,8 +3989,29 @@ async function commandVersion(flags) {
     case "prune":
       result = await post("/prune", pruneOptions(flags, usage));
       break;
+    case "preview": {
+      // TS2: build + serve a branch on its own port; local (no server route): the live runtime is never touched.
+      if (!id || positionalRef) usage("preview <branch> [--stop|--refresh|--status|--hit <text> [--repro-json <argv-json>]|--verify]");
+      const bp = await import("../server/branch-preview.mjs");
+      const ph = await import("../server/preview-hits.mjs");
+      const repoRoot = resolveMainCheckout(ctx.cwd);
+      let line;
+      if (flags.stop) { result = await bp.stopPreview({ project, ref: id, repoRoot }); line = result.stopped ? `stopped (port ${result.port} freed)` : "no preview running for that branch"; }
+      else if (flags.status) { result = bp.previewStatus({ project, ref: id }); line = result ? `pinned ${result.pinnedSha.slice(0, 8)}  tip ${(result.tipSha ?? "?").slice(0, 8)}  ${result.behind ?? "?"} commits behind, ${result.resolved} hits resolved${result.running ? "" : "  (not running)"}` : "no preview for that branch"; }
+      else if (flags.hit !== undefined) {
+        let repro = null;
+        if (flags.reproJson !== undefined) { try { repro = JSON.parse(flags.reproJson); } catch { throw new Error("--repro-json must be a JSON array of strings"); } }
+        const pv = bp.readPreview(project, id);
+        if (!pv) throw new Error("no preview for that branch: start it first (vs version preview <branch>)");
+        result = await ph.addHit({ project, ref: id, sha: pv.pinnedSha, text: flags.hit, repro });
+        line = `hit ${result.id} at ${result.sha.slice(0, 8)} (${result.status})`;
+      } else if (flags.verify) { result = await ph.verifyOpenHits({ project, ref: id, repoRoot }); line = result.map((r) => `${r.id} ${r.status}${r.lastVerify?.timedOut ? " (timeout)" : ""}`).join("\n") || "no open hits"; }
+      else { result = await bp.startPreview({ project, ref: id, repoRoot, refresh: !!flags.refresh, createdBy: ctx.identity?.agentId ?? null }); line = `${result.url}  pinned ${result.sha.slice(0, 8)}  ${result.versionId}${result.reused ? "  (already running)" : ""}`; }
+      process.stdout.write((flags.json ? JSON.stringify(result) : line) + "\n");
+      return 0;
+    }
     default:
-      usage("<register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune>");
+      usage("<register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview>");
   }
   process.stdout.write((flags.json ? JSON.stringify(result) : formatVersionResult(result)) + "\n");
   return 0;
