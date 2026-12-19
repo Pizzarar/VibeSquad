@@ -40,7 +40,7 @@ const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdi
 const { LEGACY_PROFILE_ALIASES } = await import("../server/profile-aliases.mjs");
 const { LEGACY_PROFILE_ROLES } = await import("../server/legacy-profile-roles.mjs");
 const { commandVerdict } = await import("../cli/vs.mjs");
-const { unverifiedDigestText } = await import("../server/hooks/agent-duties.ts").catch(() => ({})); // .ts loads under tsx only
+const { unverifiedDigestText, formatInlineDigest } = await import("../server/hooks/agent-duties.ts").catch(() => ({})); // .ts loads under tsx only
 
 /** Fake provider: the reply is the prompt itself, so a test controls the agent's last assistant message exactly. */
 function fakeAdapter() {
@@ -1268,6 +1268,71 @@ test("idea-2827 reportsFailure: uppercase words, lowercase compact and wrapped F
   for (const t of ["PASS: w1", "PASS crit=0 major=0 minor=1 9c961780", "verdict fail-closed is the right default", "Verdict failure modes: none", "", undefined]) {
     assert.equal(reportsFailure(t), false, String(t));
   }
+});
+
+// idea-2827 fix round (rn-50c9aed38f39 M1): for a non-reviewer (plain worker or UX reviewer) every digest path keeps an unparsed
+// FAIL attempt (bare or emphasis-wrapped, anywhere in the final) as a failure, so the archive sweep and watch coverage, which read
+// the digest line with reportsFailure, never see it as a pass.
+const FAIL_ATTEMPT_FINALS = [
+  "PASS: all green\nFAIL crit=1 major=0 minor=0",
+  "PASS: all green\n**FAIL** crit=1 major=0 minor=0",
+  "Summary of the round\n**FAIL**: header overlaps the toolbar",
+  "Summary of the round\n__FAIL__ header overlaps the toolbar",
+  "PASS — done\n_fail_: button missing on mobile",
+  "Summary of the round\nFAIL — header overlaps the toolbar",
+  "Summary of the round\nfail crit=0 major=1 minor=0",
+  "**PASS** — looks good\nVERDICT: FAIL crit=0 major=1",
+  "Summary of the round\n*FAIL* 1/0/0",
+];
+const NON_REVIEWERS = {
+  worker: { id: "w1", title: "Implement - Sonnet", labels: { profile: "Implement - Sonnet" } },
+  ux: { id: "u1", title: "UX Reviewer - Opus", labels: { profile: "UX Reviewer - Opus" } },
+};
+test("idea-2827 digestVerdictText: a non-reviewer's unparsed FAIL attempt is never digested into a pass", () => {
+  for (const [kind, worker] of Object.entries(NON_REVIEWERS)) {
+    assert.equal(isReviewerAgent(worker), false, kind);
+    for (const workerText of FAIL_ATTEMPT_FINALS) {
+      const d = digestVerdictText({ workerText, digestText: "PASS: round done, 12/12", reviewer: isReviewerAgent(worker) });
+      assert.equal(reportsFailure(d.text), true, `${kind}: ${workerText} -> ${d.text}`);
+      assert.doesNotMatch(d.text, /^PASS\b/, `${kind}: ${workerText}`);
+      assert.equal(d.mismatch, true, `${kind}: ${workerText}`);
+    }
+  }
+  // The worker's own FAIL line leads; the digest summary stays after the mismatch mark.
+  assert.equal(digestVerdictText({ workerText: "Summary\n**FAIL** crit=1 major=0 minor=0", digestText: "PASS: ok", reviewer: false }).text,
+    "FAIL: **FAIL** crit=1 major=0 minor=0 — VERDICT-MISMATCH: digest said PASS, the worker's FAIL line wins; ok");
+  // A digest that already reports the failure, and a PASS final with failure only in prose, are unchanged.
+  assert.equal(digestVerdictText({ workerText: "Summary\nFAIL crit=1 major=0 minor=0", digestText: "FAIL: 1 crit", reviewer: false }).text, "FAIL: 1 crit");
+  assert.equal(digestVerdictText({ workerText: "PASS: fixed the fail-closed path\nFailed runs before the fix: 2", digestText: "PASS: fixed", reviewer: false }).text, "PASS: fixed");
+});
+
+test("idea-2827 unverifiedDigestText: a non-reviewer's unparsed FAIL attempt is logged as a failure", { skip: !unverifiedDigestText && "agent-duties.ts needs tsx" }, () => {
+  for (const [kind, worker] of Object.entries(NON_REVIEWERS)) {
+    for (const last of FAIL_ATTEMPT_FINALS) {
+      const text = unverifiedDigestText("orphaned", last, worker);
+      assert.ok(text?.startsWith("UNVERIFIED (digest orphaned): "), `${kind}: ${last} -> ${text}`);
+      assert.equal(reportsFailure(text), true, `${kind}: ${last} -> ${text}`);
+    }
+  }
+  assert.equal(unverifiedDigestText("failed", "PASS: all green\n__FAIL__ crit=1 major=0 minor=0", NON_REVIEWERS.ux), "UNVERIFIED (digest failed): FAIL: __FAIL__ crit=1 major=0 minor=0");
+  // A lowercase-only FAIL attempt states a verdict, so the fallback still writes it.
+  assert.equal(unverifiedDigestText("failed", "notes\nfail crit=1 major=0 minor=0", NON_REVIEWERS.worker), "UNVERIFIED (digest failed): FAIL: fail crit=1 major=0 minor=0");
+  assert.equal(unverifiedDigestText("failed", "PASS: all green\nFailed runs before the fix: 2", NON_REVIEWERS.worker), "UNVERIFIED (digest failed): PASS: all green");
+});
+
+test("idea-2827 formatInlineDigest: a non-reviewer's unparsed FAIL attempt is never a passing label", { skip: !formatInlineDigest && "agent-duties.ts needs tsx" }, () => {
+  for (const [kind, worker] of Object.entries(NON_REVIEWERS)) {
+    for (const last of FAIL_ATTEMPT_FINALS) {
+      const text = formatInlineDigest(last, worker);
+      assert.equal(reportsFailure(text), true, `${kind}: ${last} -> ${text}`);
+      assert.doesNotMatch(String(text), /^PASS\b/, `${kind}: ${last}`);
+    }
+  }
+  assert.equal(formatInlineDigest("PASS: all green\n**FAIL** crit=1 major=0 minor=0", NON_REVIEWERS.ux), "FAIL: **FAIL** crit=1 major=0 minor=0");
+  assert.equal(formatInlineDigest("PASS: all green\nFAIL crit=1 major=0 minor=0", NON_REVIEWERS.worker), "FAIL crit=1 major=0 minor=0");
+  // Unchanged: a clean PASS, and a first-line FAIL keeps its existing label.
+  assert.equal(formatInlineDigest("PASS: all green\nFailed runs before the fix: 2", NON_REVIEWERS.worker), "PASS: all green");
+  assert.equal(formatInlineDigest("**FAIL** crit=1 major=0 minor=0", NON_REVIEWERS.worker), "FAIL: **FAIL** crit=1 major=0 minor=0");
 });
 
 // idea-2827 fix round (rn-75f2ed0cadc1 M2): a key=value plan verdict folds before the plan: key, so it agrees with the equal

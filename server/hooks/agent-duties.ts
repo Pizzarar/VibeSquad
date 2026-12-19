@@ -140,7 +140,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reportsFailure, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, failureDigestLabel, failureVerdictLine, isReviewerAgent, reportsFailure, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1076,12 +1076,16 @@ export function statesVerdict(text: string): boolean {
  * one gets NO-VERDICT, never a PASS; anyone else keeps the first non-blank line as before.
  */
 export function unverifiedDigestText(why: string, last: string, worker?: { title?: string | null; labels?: Labels } | null): string | null {
-  if (!statesVerdict(last)) return null;
+  // A lowercase FAIL attempt (`fail crit=1 ...`) states a verdict too (rn-50c9aed38f39 M1).
+  const failLine = failureVerdictLine(last);
+  if (!statesVerdict(last) && !failLine) return null;
   const head = `UNVERIFIED (digest ${why}): `;
   const line = extractVerdictLine(last);
   if (line) return head + line;
   const first = last.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
-  return head + (isReviewerAgent(worker) ? `NO-VERDICT: ${first}` : first);
+  if (isReviewerAgent(worker)) return head + `NO-VERDICT: ${first}`;
+  // rn-50c9aed38f39 M1: a non-reviewer's unparsed FAIL attempt is never logged under a passing first line.
+  return head + (failLine && !reportsFailure(first) ? failureDigestLabel(failLine) : first);
 }
 
 /** Max length for deterministic 1-line inline digest entries (SPAWN_LEAKS_1213 #5). */
@@ -1148,6 +1152,15 @@ function isNoWorkReport(text: string): boolean {
  *   preferring verdict lines over prose. Infer failure from test counts only for reports without a verdict.
  */
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
+  const text = inlineDigestText(last, worker);
+  if (!text || reportsFailure(text)) return text;
+  // rn-50c9aed38f39 M1: a FAIL attempt anywhere in the final (bare, lowercase, emphasis-wrapped, unparsed) is never digested into
+  // a passing label; the sweep and watch coverage read this line with the same reportsFailure rule.
+  const failLine = failureVerdictLine(String(last ?? ""));
+  return failLine ? capDigestLine(failureDigestLabel(failLine)) : text;
+}
+
+function inlineDigestText(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
   if (!isReviewerAgent(worker) && isNoWorkReport(raw) && !extractVerdictLine(raw)) return null;

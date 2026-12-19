@@ -269,14 +269,21 @@ function lastLine(text) {
 function scanVerdicts(text) {
   const entries = [];
   let malformedFail = false;
+  let firstFail = null; // the first line that reads as a FAIL (parsed or malformed), for the digests (rn-50c9aed38f39 M1)
   for (const raw of String(text ?? "").split(/\r?\n/)) {
     if (!raw.trim() || TRANSPORT_NOISE_RE.test(raw)) continue;
     const verdict = parseVerdictLine(raw);
-    if (verdict) entries.push({ line: raw.trimEnd(), verdict });
+    if (verdict) {
+      entries.push({ line: raw.trimEnd(), verdict });
+      if (verdict.verdict === "FAIL") firstFail ??= raw.trim();
+    }
     // idea-2827: a key=value FAIL without the colon, or a PASS reporting crit/major findings, blocks like a malformed FAIL.
-    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryKvPass(raw)) malformedFail = true;
+    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryKvPass(raw)) {
+      malformedFail = true;
+      firstFail ??= raw.trim();
+    }
   }
-  return { entries, malformedFail };
+  return { entries, malformedFail, firstFail };
 }
 
 /** The legacy uppercase failure words (agent-duties' archive sweep and watch-sets' coverage check used this alone). */
@@ -286,11 +293,27 @@ const FAILURE_WORD_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
  * emphasis-wrapped FAIL, a PASS reporting crit/major findings), also after an `UNVERIFIED (...):` digest prefix. */
 export function reportsFailure(text) {
   const s = String(text ?? "");
-  if (FAILURE_WORD_RE.test(s)) return true;
-  return [s, stripUnverifiedPrefix(s)].some((t) => {
-    const { entries, malformedFail } = scanVerdicts(t);
-    return malformedFail || entries.some((e) => e.verdict.verdict === "FAIL");
-  });
+  return FAILURE_WORD_RE.test(s) || failureVerdictLine(s) !== null;
+}
+
+/** rn-50c9aed38f39 M1: the first line reportsFailure reads as a FAIL verdict (a parsed FAIL, or a FAIL attempt the gate cannot
+ * parse: bare, lowercase, emphasis-wrapped, `VERDICT: FAIL ...`, a PASS reporting crit/major), trimmed, or null. The verdict
+ * half of reportsFailure (prose that merely says "FAILED" is not a verdict line). Digest paths use it so a FAIL attempt is
+ * never rewritten into a passing label. */
+export function failureVerdictLine(text) {
+  const s = String(text ?? "");
+  for (const t of [s, stripUnverifiedPrefix(s)]) {
+    const { firstFail } = scanVerdicts(t);
+    if (firstFail) return firstFail;
+  }
+  return null;
+}
+
+/** The digest label for a worker FAIL line that a digest would otherwise drop: the line as-is when it already leads with the
+ * uppercase FAIL word, else `FAIL: <line>`, so reportsFailure reads it as a failure even after truncation. */
+export function failureDigestLabel(line) {
+  const l = String(line ?? "").trim();
+  return /^FAIL\b/.test(l) ? l : `FAIL: ${l}`;
 }
 
 // Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
@@ -418,6 +441,13 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
   }
   if (reviewer) {
     return { text: `NO-VERDICT: ${summary || "reviewer's final message has no PASS|FAIL H/M/L <hash> line"}`, verdictLine: null, mismatch: false, noVerdict: true };
+  }
+  // rn-50c9aed38f39 M1: a non-reviewer's (plain worker, UX reviewer) unparsed FAIL attempt is never digested into a pass.
+  const failLine = reportsFailure(digest) ? null : failureVerdictLine(workerText);
+  if (failLine) {
+    const mismatch = digestWord === "PASS";
+    const rest = mismatch ? `VERDICT-MISMATCH: digest said PASS, the worker's FAIL line wins${summary ? `; ${summary}` : ""}` : summary;
+    return { text: `${failureDigestLabel(failLine)}${rest ? ` — ${rest}` : ""}`, verdictLine: null, mismatch, noVerdict: false };
   }
   return { text: digest, verdictLine: null, mismatch: false, noVerdict: false };
 }
