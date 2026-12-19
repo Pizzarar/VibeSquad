@@ -8,7 +8,7 @@ import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import MockStation from "./MockStation";
-import { mockProjectFromSearch } from "./mockStationLogic";
+import { mockArtifactFromSearch, mockProjectFromSearch } from "./mockStationLogic";
 import { RootErrorBoundary } from "./RootErrorBoundary";
 import { start } from "./paseo";
 import { startComposerQueueFlusher } from "./composerQueueWire";
@@ -309,7 +309,7 @@ createRoot(document.getElementById("root")!).render(
     ) : remote ? (
       <RemoteRoot />
     ) : mock ? (
-      <MockStation project={mockProjectFromSearch(location.search)} />
+      <MockStation project={mockProjectFromSearch(location.search)} artifactId={mockArtifactFromSearch(location.search) ?? undefined} />
     ) : five ? (
       <FiveLeads />
     ) : cast ? (

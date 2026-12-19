@@ -1,14 +1,19 @@
 // @Dra M3b1: container for MockArtifactPane. Holds artifact state and wires the pane to /__vibesquad/mock-artifacts.
 // No seat dispatch yet (M3b2): create/riff accept pasted HTML only.
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
 import type { MockVersion } from "./mockArtifactView";
 import { addMockVersion, createMock, getMock, listMockVersions, pinMock } from "./mockApi";
-import { looksLikeHtml, SEAT_NOT_READY } from "./mockStationLogic";
+import { loadMockLatest, looksLikeHtml, mergeLoadedVersion, SEAT_NOT_READY } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
-export default function MockStation({ project }: { project: string }) {
-  const [artifactId, setArtifactId] = useState<string | null>(null);
+export type MockStationProps = {
+  project: string;
+  artifactId?: string;
+};
+
+export default function MockStation({ project, artifactId: initialArtifactId }: MockStationProps) {
+  const [artifactId, setArtifactId] = useState<string | null>(initialArtifactId ?? null);
   const [versions, setVersions] = useState<MockVersion[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -23,9 +28,31 @@ export default function MockStation({ project }: { project: string }) {
   // Refresh the version list and fetch html for the newly added one (list rows carry no html).
   const load = useCallback(async (id: string, pick: number) => {
     const [list, full] = await Promise.all([listMockVersions(project, id), getMock(project, id, pick)]);
-    setVersions(list.map(v => (v.version === pick ? { ...v, html: full.html } : v)));
+    setVersions(mergeLoadedVersion(list, pick, full.html));
     setArtifactId(id); setSelected(pick);
   }, [project]);
+
+  useEffect(() => {
+    if (!initialArtifactId) return;
+    let cancelled = false;
+    setBusy(true); setError(null); setNote(null);
+    loadMockLatest(project, initialArtifactId, { list: listMockVersions, get: getMock })
+      .then(res => {
+        if (cancelled) return;
+        setArtifactId(res.artifactId);
+        setVersions(res.versions);
+        setSelected(res.selectedVersion);
+      })
+      .catch(e => {
+        if (cancelled) return;
+        setArtifactId(initialArtifactId);
+        setVersions([]);
+        setSelected(null);
+        setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => { if (!cancelled) setBusy(false); });
+    return () => { cancelled = true; };
+  }, [project, initialArtifactId]);
 
   const onCreate = (spec: string) => run(async () => {
     if (!looksLikeHtml(spec)) throw new Error(SEAT_NOT_READY);
