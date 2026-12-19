@@ -393,9 +393,12 @@ async function reflogOwnCommits({ cwd, branch, tip, runs, loaded, git }) {
  *            idea-1782: plus reflogOwnCommits' entries (inScope:false, `cwds`): own commits the fork point no longer reaches
  *            (main merged the branch), only ever a run's last own commit time.
  *   activity: runId -> runActivityFromLog(...) | null.
- * @param {{cwd: string, branch: string, base?: string, runs: any[], git?: (cwd: string, args: string[]) => Promise<string|null>, home?: string}} opts
+ *   observed: runId -> observeRunWorktrees(...) ONLY when the caller opts in with `observe: true` (idea-2950 A, below Tier A
+ *   only; rn-4fffb33a146e H1). Default: {} (no observation; every may-write call counts, the strict pre-2950 rule), so no
+ *   caller (Tier A admission included) can clear a writer by observation without asking for it.
+ * @param {{cwd: string, branch: string, base?: string, runs: any[], git?: (cwd: string, args: string[]) => Promise<string|null>, home?: string, observe?: boolean}} opts
  */
-export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs = [], git = defaultGit, home } = {}) {
+export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs = [], git = defaultGit, home, observe = false } = {}) {
   const b = String(branch ?? "").trim();
   if (!rawCwd || !b || !REF_SAFE_RE.test(b)) return null;
   const cwd = path.resolve(String(rawCwd));
@@ -458,7 +461,7 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
     const id = String(a?.id ?? "");
     if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
   }
-  const observed = await observeRunWorktrees(runs, activity, { git, branch: b });
+  const observed = observe === true ? await observeRunWorktrees(runs, activity, { git, branch: b }) : {};
   return { commits, activity, observed, range, tip };
 }
 
@@ -481,9 +484,11 @@ const ABSENT = Symbol("absent");
 
 /**
  * A reflog file's entries [{ sha, ms }] (sha = the entry's new value), oldest first. ABSENT when the file does not exist
- * (ENOENT); null when it is unreadable, too big, empty or has a malformed line: missing history proves nothing.
+ * (ENOENT); null when it is unreadable, too big, empty or has a malformed line: missing history proves nothing. `oidLen`
+ * (40 sha1 / 64 sha256, the repo's object id length): an entry whose ids are any other length is malformed
+ * (rn-4fffb33a146e M1); any other `oidLen` = every file malformed.
  */
-async function readReflog(file) {
+async function readReflog(file, oidLen = 0) {
   let text;
   try {
     if ((await fs.promises.stat(file)).size > MAX_HEAD_REFLOG_BYTES) return null;
@@ -491,11 +496,13 @@ async function readReflog(file) {
   } catch (error) {
     return error?.code === "ENOENT" ? ABSENT : null;
   }
+  if (oidLen !== 40 && oidLen !== 64) return null;
+  const entry = new RegExp(`^([0-9a-f]{${oidLen}}) ([0-9a-f]{${oidLen}}) .*> (\\d{1,12}) [+-]\\d{4}(?:\\t|$)`);
   const out = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     // "<old> <new> <name> <<email>> <unix seconds> <+-hhmm>\t<message>"
-    const m = /^([0-9a-f]{40,64}) ([0-9a-f]{40,64}) .*> (\d{1,12}) [+-]\d{4}(?:\t|$)/.exec(line);
+    const m = entry.exec(line);
     if (!m) return null;
     out.push({ sha: m[2], ms: Number(m[3]) * 1000 });
   }
@@ -508,6 +515,20 @@ async function mtimeMs(file) {
     return (await fs.promises.lstat(file)).mtimeMs;
   } catch (error) {
     return error?.code === "ENOENT" ? ABSENT : null;
+  }
+}
+
+/**
+ * The index file's identity (inode, size, mtime, ctime), or null (missing / unreadable). Taken before the flag read and
+ * after `git status`: a different value means the two reads may have seen different indexes (rn-4fffb33a146e M2).
+ */
+async function indexStamp(file) {
+  try {
+    const st = await fs.promises.lstat(file, { bigint: true });
+    if (!st.isFile()) return null;
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return null;
   }
 }
 
@@ -550,19 +571,28 @@ export async function observeWorktree(dir, git = defaultGit, { branch = "" } = {
   const dirs = await gitDirsFs(dir);
   if (!dirs) return null;
   if ((await readHeadFs(dirs))?.branch !== b) return null; // another branch or detached: not the reviewed branch's worktree
+  // Both reads must see one index: no flag set between them (rn-4fffb33a146e M2). defaultGit runs --no-optional-locks, so
+  // status does not rewrite the index on refresh and an untouched index keeps its stamp.
+  const indexFile = path.join(dirs.gitDir, "index");
+  const stampBefore = await indexStamp(indexFile);
+  if (!stampBefore) return null;
   const shown = indexShowsAll(await git(dir, ["-c", "core.fsmonitor=false", "ls-files", "-v", "-z"]));
   if (shown !== true) return null;
-  const clean = statusIsClean(await git(dir, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z",
-    "--untracked-files=all", "--ignore-submodules=none"]));
+  const clean = statusIsClean(await git(dir, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2",
+    "--branch", "-z", "--untracked-files=all", "--ignore-submodules=none"]));
   if (clean === null) return null;
+  if ((await indexStamp(indexFile)) !== stampBefore) return null;
   if (!clean) return { clean: false };
   const branchRef = `refs/heads/${b}`;
   const refs = await resolveRefsFs(dirs, ["HEAD", branchRef, "refs/stash"]);
   if (!refs || !refs.get("HEAD") || refs.get(branchRef) !== refs.get("HEAD")) return null;
+  // The repo's object id length, from HEAD's value: reflog ids of any other length are malformed (rn-4fffb33a146e M1).
+  const oidLen = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(refs.get("HEAD")) ? refs.get("HEAD").length : 0;
+  if (!oidLen) return null;
   const times = [];
   // Every reflog must end at its ref's value: a ref moved with logging off (core.logAllRefUpdates=false) is unrecorded.
   const logged = async (file, sha) => {
-    const log = await readReflog(file);
+    const log = await readReflog(file, oidLen);
     if (!Array.isArray(log) || log[log.length - 1].sha !== sha) return false;
     for (const e of log) times.push(e.ms);
     return true;
@@ -572,7 +602,7 @@ export async function observeWorktree(dir, git = defaultGit, { branch = "" } = {
   const stashLog = path.join(dirs.commonDir, "logs", "refs", "stash");
   if (refs.get("refs/stash")) {
     if (!(await logged(stashLog, refs.get("refs/stash")))) return null;
-  } else if ((await readReflog(stashLog)) !== ABSENT) return null; // a reflog for no ref (or an unreadable one): cannot tell
+  } else if ((await readReflog(stashLog, oidLen)) !== ABSENT) return null; // a reflog for no ref (or an unreadable one): cannot tell
   const required = [path.join(dirs.gitDir, "HEAD"), path.join(dirs.gitDir, "logs", "HEAD"),
     path.join(dirs.commonDir, "logs", ...branchRef.split("/")), path.join(dirs.commonDir, "refs"),
     path.join(dirs.commonDir, "logs", "refs")];

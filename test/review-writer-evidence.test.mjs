@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
-import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
   cumulativeWriters,
@@ -1902,11 +1902,26 @@ test(
     ]);
     const runs = [{ ...CLAUDE, cwd: repo }, { ...GEMINI, cwd: repo, status: "closed" }];
     const judge = async () => {
-      const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home });
+      const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home, observe: true });
       return { ev, writers: ids(writerRunsByEvidence(runs, ev)) };
     };
     // Refs last touched (kernel clock) right after the claude commit.
     ageRefs(repo, T0 + 5 * MIN);
+    // rn-4fffb33a146e H1: observation is opt-in. The default call (every loader caller in this branch, Tier A admission's
+    // elevated / no-tip path included) runs no observer (no ls-files / status) and keeps the strict rule: both write.
+    const seen = [];
+    const counting = async (cwd, args) => {
+      seen.push(args.join(" "));
+      return defaultGit(cwd, args);
+    };
+    const strict = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home, git: counting });
+    assert.deepEqual(strict.observed, {});
+    assert.ok(seen.length > 0);
+    assert.equal(seen.filter((a) => /\b(ls-files|status)\b/.test(a)).length, 0, seen.join("\n"));
+    assert.deepEqual(ids(writerRunsByEvidence(runs, strict)), ["rn-claude1", "rn-gemini1"]);
+    assert.deepEqual(writerFamiliesFromAgents(UNIT, runs, strict), ["claude", "gemini"]);
+    const notTrue = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home, observe: "yes" });
+    assert.deepEqual(notTrue.observed, {});
     let { ev, writers } = await judge();
     assert.equal(ev.observed["rn-gemini1"]?.clean, true);
     assert.equal(ev.observed["rn-claude1"]?.clean, true); // observed too (its `git commit` call), but its commit makes it a writer
@@ -1995,6 +2010,15 @@ test(
       assert.equal(await observe(), null, "empty HEAD reflog");
       writeFileSync(g("logs", "HEAD"), `${text}garbage line\n`);
       assert.equal(await observe(), null, "malformed HEAD reflog");
+      // rn-4fffb33a146e M1: ids must be the repo's object id length (40 here); 41 or 64 hex is malformed even when the
+      // entry ends at HEAD's value.
+      const head = git(repo, ["rev-parse", "HEAD"]);
+      for (const len of [41, 64]) {
+        writeFileSync(g("logs", "HEAD"), `${text}${"0".repeat(len)} ${head} t <t@t> ${Math.floor(T0 / 1000)} +0000\tforged\n`);
+        assert.equal(await observe(), null, `${len}-hex old id in a sha1 repo`);
+      }
+      writeFileSync(g("logs", "HEAD"), `${text}${"0".repeat(40)} ${head} t <t@t> ${Math.floor(T0 / 1000)} +0000\tok\n`);
+      assert.equal((await observe())?.clean, true, "40-hex entry");
     })();
     assert.equal((await observe())?.clean, true);
     const head = git(repo, ["rev-parse", "HEAD"]);
@@ -2070,6 +2094,31 @@ test(
       git(repo, ["checkout", "-q", "--", "a.txt"]);
       assert.equal((await observe())?.clean, true);
     }
+    // rn-4fffb33a146e M2: the flag read and `git status` must see one index. A flag set (plus a hidden edit) after
+    // ls-files but before status: status reads clean, the index stamp moved -> no observation.
+    const race = (flag) => async (cwd, args) => {
+      if (args.includes("status")) {
+        git(repo, ["update-index", `--${flag}`, "a.txt"]);
+        writeFileSync(join(repo, "a.txt"), "raced edit\n");
+      }
+      return defaultGit(cwd, args);
+    };
+    const passthrough = async (cwd, args) => defaultGit(cwd, args);
+    const observeWith = async (gitFn) => {
+      ageRefs(repo, T0 - 20 * MIN);
+      return (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT, git: gitFn }))["rn-gemini1"];
+    };
+    assert.equal((await observeWith(passthrough))?.clean, true, "untouched index keeps its stamp");
+    for (const flag of ["assume-unchanged", "skip-worktree"]) {
+      assert.equal(await observeWith(race(flag)), null, `${flag} set between the reads`);
+      git(repo, ["update-index", `--no-${flag}`, "a.txt"]);
+      git(repo, ["checkout", "-q", "--", "a.txt"]);
+      assert.equal((await observeWith(passthrough))?.clean, true);
+    }
+    // No index file: cannot stamp -> no observation.
+    rmSync(join(repo, ".git", "index"));
+    assert.equal(await observeWith(passthrough), null, "missing index");
+    git(repo, ["reset", "-q"]);
   }),
 );
 
