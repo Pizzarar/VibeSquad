@@ -37,8 +37,8 @@ async function main() {
   const realBefore = await registryFingerprints(realRegistryPaths(realEnv));
   let keepRoot;
   if (keepDirArg !== undefined && keepDirArg.trim() !== "") {
+    assertKeepDirSafe(keepDirArg, [realEnv]); // raw value: resolve() would drop ".." segments before the check
     keepRoot = resolve(keepDirArg);
-    assertKeepDirSafe(keepRoot, [realEnv]);
     await mkdir(keepRoot, { recursive: true });
     if ((await readdir(keepRoot)).length !== 0) {
       throw new Error(`--keep-dir must be an empty directory: ${keepRoot}`);

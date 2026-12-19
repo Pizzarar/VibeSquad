@@ -650,8 +650,8 @@ export async function runStudioScenario(name, { liveMs, keepDir, realEnv, realBe
   const realBefore = { ...(await registryFingerprints(realRegistries)), ...callerBefore };
   let homeDir;
   if (keepDir) {
+    assertKeepDirSafe(keepDir, envs); // raw value: resolve() would drop ".." segments before the check
     homeDir = resolve(keepDir);
-    assertKeepDirSafe(homeDir, envs);
     await mkdir(homeDir, { recursive: true });
     if ((await readdir(homeDir)).length !== 0) {
       throw new Error(`--keep-dir must be an empty directory: ${homeDir}`);

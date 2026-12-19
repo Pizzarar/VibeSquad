@@ -210,8 +210,9 @@ test("keepDir guard resolves symlink chains with \"..\" in a link target the way
     const env = [{ VIBESQUAD_TEAMS_FILE: join(regDir, "custom.json") }];
     assert.equal(resolveFsAlias(join(parent, "chain")), resolveFsAlias(regDir));
     assert.equal(resolveFsAlias(`${parent}/sub/../Registry/new.json`), join(resolveFsAlias(regDir), "new.json"));
-    for (const keepDir of [join(parent, "chain"), `${parent}/sub/../Registry`, `${parent}/sub/..`]) {
-      assert.throws(() => assertKeepDirSafe(keepDir, env), /must not contain or equal/, keepDir);
+    assert.throws(() => assertKeepDirSafe(join(parent, "chain"), env), /must not contain or equal/);
+    for (const keepDir of [`${parent}/sub/../Registry`, `${parent}/sub/..`]) {
+      assert.throws(() => assertKeepDirSafe(keepDir, env), /must not contain "\.\." segments/, keepDir);
     }
     // The configured registry reached through the chain refuses its real location as a keep dir.
     assert.throws(() => assertKeepDirSafe(regDir, [{ VIBESQUAD_TEAMS_FILE: `${parent}/sub/../Registry/custom.json` }]),
@@ -220,7 +221,7 @@ test("keepDir guard resolves symlink chains with \"..\" in a link target the way
       /must not contain or equal/);
     // ".." below a segment that does not exist yet is refused outright.
     assert.throws(() => resolveFsAlias(join(parent, "missing") + "/../x"), /non-existing/);
-    assert.throws(() => assertKeepDirSafe(`${parent}/missing/../other`, env), /must not contain or equal/);
+    assert.throws(() => assertKeepDirSafe(`${parent}/missing/../other`, env), /must not contain "\.\." segments/);
     // A dangling link whose target walks ".." through another symlink resolves the same way.
     await symlink("sub/../Registry/not-yet", join(parent, "dangle"));
     assert.equal(resolveFsAlias(join(parent, "dangle", "f.json")), join(resolveFsAlias(regDir), "not-yet", "f.json"));
@@ -260,5 +261,27 @@ test("soak CLI refuses a symlinked --keep-dir aliasing the registry dir with a c
     assert.deepEqual(await readdir(regDir), []);
   } finally {
     await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("soak CLI and direct guard both refuse a raw \"..\" keep-dir before normalizing it", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-soak-dotdot-"));
+  try {
+    const raw = "missing/../safe-fixture";
+    assert.throws(() => assertKeepDirSafe(raw, [{}]), /must not contain "\.\." segments/);
+    await assert.rejects(() => runStudioScenario("1h", { keepDir: `${parent}/${raw}` }), /must not contain "\.\." segments/);
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [soakScript, "--scenario", "1h", "--keep-dir", raw, "--json"], { cwd: parent }),
+      error => error.code !== 0 && /must not contain "\.\." segments/.test(error.stderr));
+    assert.deepEqual(await readdir(parent), []);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("keep-dir guard refuses Windows drive-letter and backslash paths instead of resolving them (POSIX-only harness)", () => {
+  for (const p of ["C:\\vs-fixture", "C:/vs-fixture", "d:", "fixtures\\run"]) {
+    assert.throws(() => resolveFsAlias(p), /must be a POSIX path/, p);
+    assert.throws(() => assertKeepDirSafe(p, [{}]), /must be a POSIX path/, p);
   }
 });

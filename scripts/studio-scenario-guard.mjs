@@ -25,6 +25,13 @@ const containsOrEquals = (dir, target) => {
 const rawSegments = p => p.split(sep).filter(s => s !== "" && s !== ".");
 const rawJoin = segs => sep + segs.join(sep);
 
+/** This harness is POSIX-only: refuse drive letters, backslashes and non-POSIX hosts instead of resolving them. */
+export function assertPosixPath(p, what = "path") {
+  if (sep !== "/" || /^[A-Za-z]:/.test(p) || p.includes("\\")) {
+    throw new Error(`${what} must be a POSIX path (studio scenario harness is POSIX-only): ${p}`);
+  }
+}
+
 /**
  * Filesystem identity of a path that may not exist yet, resolved by the OS only: realpath (native) of the deepest
  * existing ancestor plus the remaining non-existing segments. No path.resolve/normalize ever runs across an
@@ -34,6 +41,7 @@ const rawJoin = segs => sep + segs.join(sep);
  */
 export function resolveFsAlias(path, depth = 0) {
   if (depth > 40) throw new Error(`too many symlink levels resolving ${path}`);
+  assertPosixPath(path);
   const segs = rawSegments(isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`);
   let real = realpathSync.native(sep);
   let i = 0;
@@ -65,9 +73,13 @@ export function resolveFsAlias(path, depth = 0) {
 /**
  * Refuse a keep dir that equals or contains a real VS home, a real registry or a registry's directory.
  * Both sides are compared lexically and by filesystem identity, so a symlinked keep dir (or a symlinked
- * home/registry path) cannot alias a real registry past the check. Call before the first write.
+ * home/registry path) cannot alias a real registry past the check. Pass the raw, un-normalized value; any ".."
+ * segment and any non-POSIX path is refused outright. Call before the first write.
  */
 export function assertKeepDirSafe(dir, envs = [process.env]) {
+  // Validate the raw string: callers must not normalize first, or "missing/../x" collapses before the check.
+  assertPosixPath(dir, "--keep-dir");
+  if (dir.split("/").includes("..")) throw new Error(`--keep-dir must not contain ".." segments: ${dir}`);
   const homeDir = resolve(dir);
   const refuse = why => new Error(`--keep-dir must not contain or equal a real VibeSquad home or registry path: ${homeDir} (${why})`);
   const alias = p => { try { return resolveFsAlias(p); } catch (e) { throw refuse(e.message); } };
