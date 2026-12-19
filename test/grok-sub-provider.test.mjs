@@ -20,8 +20,11 @@ import {
   familyOfProviderModel, poolOfRun, quotaMatcherFamilies,
 } from '../server/provider-registry.mjs';
 
+// The PATH runner.mjs agentEnv hands a worker's adapter: applyGitShim strips every inherited git-shim and source-shim dir
+// (a lead shell's runtime source-shim/git would otherwise be the main shim's "real git", and the read-only plan's config
+// listing through it fails closed) and puts this checkout's git shim first. Hermetic whatever shell runs the suite.
 const base = {
-  HOME: join(tmpdir(), 'fake-home'), PATH: process.env.PATH, SHELL: '/bin/bash',
+  HOME: join(tmpdir(), 'fake-home'), PATH: applyGitShim({ PATH: process.env.PATH }, { worker: true }).PATH, SHELL: '/bin/bash',
   GROK_API_KEY: 'metered', GROK_TOKEN: 'other', VS_GROK_SUB_TOKEN: 'usage', GroK_Token: 'mixed',
 };
 const review = { role: 'worker', profile: 'Review' };
@@ -467,8 +470,9 @@ test('a git commit from Grok Review is refused by the worker git shim, even in a
   }
   for (const args of [['status', '--short'], ['log', '--oneline'], ['branch', '--show-current'], ['diff', 'HEAD'], ['config', 'user.name'],
     ['rev-parse', 'HEAD'], ['-C', '.', 'ls-files'], ['-c', 'color.ui=never', 'show', '--stat']]) {
-    assert.ok([0, 1].includes(git(wt, args, env).status), args.join(' '));
-    assert.doesNotMatch(git(wt, args, env).stderr, /vs review read-only/, args.join(' '));
+    const r = git(wt, args, env);
+    assert.ok([0, 1].includes(r.status), `${args.join(' ')}: exit ${r.status} ${r.stderr}`);
+    assert.doesNotMatch(r.stderr, /vs review read-only/, args.join(' '));
   }
   assert.equal(git(wt, ['log', '--oneline'], env).stdout.trim().split('\n').length, 1);
   assert.equal(git(wt, ['for-each-ref', '--format=%(refname)', 'refs/tags'], env).stdout, '', 'no tag was written');
