@@ -4,7 +4,7 @@
 // stage            source                                                            null when
 // plan_done        latest team-log `handoff` entry (vs log handoff) of the unit's    no handoff on that squad+lane in the 48h before
 //                  squad+lane at/before the implementer's first event                the implementer started
-// impl_done        implementer run's last event time, only once the run ended        run still live / no implementer attributed /
+// impl_done        implementer run's last non-archive event time (capped at review_done), only once the run ended        run still live / no implementer attributed /
 //                  (exit, park or archive) and not after the merge                   ended after the merge (a later fix run)
 // review_done      time of the tip-PASS verdict (the one that opened the merge gate) no PASS on the merged tip
 // tests_done       none: the suite slot keeps only the LAST run (vibesquad-npm-test-last.json), no per-unit history   always null
@@ -35,7 +35,7 @@ export function indexStageLogEntries(entries) {
       handoffs.get(k).push(ms);
       if (!lanes.has(e.lane)) lanes.set(e.lane, new Set());
       lanes.get(e.lane).add(e.team ?? "");
-    } else if (e.type === "done" && typeof e.text === "string" && e.text.startsWith("NO-VERDICT:")) {
+    } else if (e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text)) {
       for (const r of Array.isArray(e.refs) ? e.refs : []) noVerdict.set(r, (noVerdict.get(r) ?? 0) + 1);
     }
   }
@@ -75,13 +75,15 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, squad = nu
     for (const ms of list) if (ms <= startMs && startMs - ms <= PLAN_LOOKBACK_MS) plan = ms;
   }
   let impl = null;
-  if (implementer?.ended && num(implementer.lastTs) !== null && (mergedAtMs === null || implementer.lastTs <= mergedAtMs)) impl = implementer.lastTs;
   let review = null;
   if (tipPass === true && tip) {
     const hits = verdicts.filter((v) => v.verdict === "PASS" && tip.startsWith(String(v.hash ?? "").toLowerCase()));
     const times = hits.map((v) => num(v.atMs) ?? num(v.tsMs)).filter((t) => t !== null);
     if (times.length) review = Math.max(...times);
   }
+  // idea-2908: caller passes the last non-archive event; events after the tip PASS (fix/resume/cleanup) are not the work that was reviewed,
+  // so impl_done is capped at review_done (impl_done <= review_done always).
+  if (implementer?.ended && num(implementer.lastTs) !== null && (mergedAtMs === null || implementer.lastTs <= mergedAtMs)) impl = review !== null ? Math.min(implementer.lastTs, review) : implementer.lastTs;
   let live = null;
   const s = typeof sha === "string" ? sha.toLowerCase() : "";
   if (s) {
