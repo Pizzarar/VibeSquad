@@ -53,7 +53,7 @@ function setup(t) {
   return { opts, file, team, other, patch, setLane, flipAll, revertAll, registry, renames, restored };
 }
 
-test("revert-all sets every one-chat lane to explicit classic in one write and reports the lanes", async t => {
+test("revert-all puts every one-chat lane back on classic in one write and reports the lanes", async t => {
   const { file, flipAll, revertAll, registry, renames, restored } = setup(t);
   await flipAll();
   renames.length = 0;
@@ -72,7 +72,8 @@ test("revert-all sets every one-chat lane to explicit classic in one write and r
   assert.notEqual(r.body.revision, before);
   assert.equal(r.body.revision, teamsRevision(file));
   for (const lane of ONE_CHAT) {
-    assert.equal(registry().teams[0].lanes.find(l => l.id === lane).controller, "classic", lane);
+    // W2-2: the lane override is cleared and the team default is classic, so the lane is effectively classic.
+    assert.equal(registry().teams[0].lanes.find(l => l.id === lane).controller, undefined, lane);
     assert.equal(laneControllerOf("site", lane, registry()), "classic");
   }
   assert.deepEqual(restored, ONE_CHAT.map(l => "site/" + l));
@@ -126,7 +127,7 @@ test("bad and unknown teams are refused without a write", async t => {
   assert.deepEqual((await patch({ op: "revertAllControllers", teamId: "SITE" })).body.reverted, ONE_CHAT);
 });
 
-test("sibling classic lanes, other Squads and team direction are untouched; team controller stays rejected", async t => {
+test("sibling classic lanes stay classic, other Squads and team direction are untouched", async t => {
   const { team, other, setLane, flipAll, revertAll, registry } = setup(t);
   await flipAll();
   await setLane("other", "art", "one-chat");
@@ -134,14 +135,17 @@ test("sibling classic lanes, other Squads and team direction are untouched; team
   assert.deepEqual(r.body.reverted, ONE_CHAT);
   const after = registry();
   assert.deepEqual(after.teams[0].direction, team.direction);
-  assert.deepEqual(after.teams[0].lanes.find(l => l.id === "docs"), { id: "docs", controller: "classic" });
+  // W2-2: the explicit classic override is cleared too; docs and plain follow the classic team default.
+  assert.deepEqual(after.teams[0].lanes.find(l => l.id === "docs"), { id: "docs" });
   assert.deepEqual(after.teams[0].lanes.find(l => l.id === "plain"), { id: "plain" });
-  assert.equal(after.teams[0].controller, undefined);
+  assert.equal(after.teams[0].controller, "classic");
+  assert.deepEqual(r.body.cleared, ["art", "web", "ui", "docs"]);
   assert.deepEqual(after.teams[1], { ...other, lanes: [{ id: "art", controller: "one-chat" }] });
   assert.equal(laneControllerOf("other", "art", after), "one-chat");
-  // W2-1 does not add a team-level controller: the registry still refuses one.
+  // W2-2 accepts a team-level controller, but only classic or one-chat.
   const teams = after.teams.map((t, i) => i === 0 ? { ...t, controller: "one-chat" } : t);
-  assert.throws(() => validateTeamsBody(teams), /controller belongs on a lane/);
+  assert.doesNotThrow(() => validateTeamsBody(teams));
+  assert.throws(() => validateTeamsBody(teams.map((t, i) => i === 0 ? { ...t, controller: "auto" } : t)), /controller must be classic or one-chat/);
 });
 
 test("a throwing listener neither splits the write nor starves the other lanes' listeners", async t => {
@@ -372,16 +376,45 @@ test("review LOW: revert-all/set-project leave other Squads' fields byte-identic
   assert.equal(JSON.parse(readFileSync(file, "utf8")).teams[1].direction.releaseFreeze.release, "v3");
 });
 
-test("review LOW: a duplicated lane id is reverted and restored once", async t => {
+test("I4 review LOW (b8a3fb61 MED2): a duplicated lane id faults the registry: 409 REGISTRY_AMBIGUOUS, reads classic", async t => {
   const { file, restored } = setup(t);
   const cur = JSON.parse(readFileSync(file, "utf8"));
   cur.teams[0].lanes.push({ id: "web", controller: "one-chat" });
-  cur.teams[0].lanes.find(l => l.id === "web").controller = "one-chat";
   writeFileSync(file, JSON.stringify(cur));
-  assert.doesNotThrow(() => validateTeamsBody(cur.teams), "existing registries with a duplicate lane id still load");
+  assert.throws(() => validateTeamsBody(cur.teams), /duplicate id \(case-insensitive\): team site lane web\/web/);
+  const bytes = readFileSync(file, "utf8");
   const r = await patchTeamsRegistryAsync({ op: "revertAllControllers", teamId: "site" }, process.env.VIBESQUAD_HOME);
-  assert.equal(r.status, 200);
-  assert.deepEqual(r.body.reverted, ["web"]);
-  assert.deepEqual(r.body.cleared, ["web", "docs"]);
-  assert.deepEqual(restored, ["site/web"]);
+  // Rebuild R1: a faulted registry refuses every write entry with one 409 REGISTRY_AMBIGUOUS.
+  assert.equal(r.status, 409);
+  assert.equal(r.body.code, "REGISTRY_AMBIGUOUS");
+  assert.deepEqual(r.body.collisions, ["team site lane web/web"]);
+  assert.match(r.body.error, /team site lane web\/web/);
+  assert.equal(readFileSync(file, "utf8"), bytes);
+  assert.deepEqual(restored, []);
+  assert.equal(laneControllerOf("site", "web", cur), "classic");
+  assert.equal(laneControllerOf("site", "art", cur), "classic", "whole-registry fault: even a unique one-chat lane reads classic");
+});
+
+test("review MEDIUM3 (sol 4ae872db): implicit --team (VS_TEAM id) resolves exact-id-first; `--team=` is an error", async t => {
+  const { bodies, cli, registry } = cliHarness(t, [
+    { id: "other", name: "site", controller: "one-chat", lanes: [{ id: "art" }] },
+    { id: "site", name: "Website", controller: "one-chat", lanes: [{ id: "web" }] },
+  ]);
+  const saved = { VS_TEAM: process.env.VS_TEAM, VS_LANE: process.env.VS_LANE, VS_AGENT_ID: process.env.VS_AGENT_ID, PASEO_AGENT_ID: process.env.PASEO_AGENT_ID };
+  t.after(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+  for (const k of ["VS_LANE", "VS_AGENT_ID", "PASEO_AGENT_ID"]) delete process.env[k];
+  process.env.VS_TEAM = "site";
+  for (const verb of [["revert-all"], ["set-project", "classic"]]) {
+    await assert.rejects(cli(...verb, "--team="), /--team needs a Squad id/);
+    await assert.rejects(cli(...verb, "--team=   "), /--team needs a Squad id/);
+  }
+  assert.equal(bodies.length, 0, "an empty --team never reaches the server");
+  const json = JSON.parse(await cli("revert-all", "--json"));
+  assert.equal(bodies.at(-1).teamId, "site");
+  assert.equal(json.teamId, "site");
+  assert.equal(laneControllerOf("site", "web", registry()), "classic");
+  assert.equal(laneControllerOf("other", "art", registry()), "one-chat", "the Squad merely NAMED site is untouched");
+  await cli("set-project", "one-chat");
+  assert.equal(bodies.at(-1).teamId, "site");
+  assert.equal(laneControllerOf("other", "art", registry()), "one-chat");
 });

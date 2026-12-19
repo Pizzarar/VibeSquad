@@ -698,8 +698,12 @@ Usage:
       [--evidence <evd_id,evidence:evd_id>] [--context <ref>]
     list [--object <ref>] [--version <pv_id>] [--kind <k>] [--status <s>]
     summary --object <ref> | revoke <judgmentId> | scope <judgmentId> <local|broad>
-  vs controller revert-all [--team <id>] [--revision <rev>] [--json]   owner: every one-chat lane of the Squad (default: yours) back to
-    classic in one registry write; idle leads re-prime from their latest checkpoint. A repeat reverts 0 lanes.
+  vs controller revert-all [--team <id>] [--revision <rev>] [--json]   owner: every lane of the Squad (default: yours) back to
+    classic in one registry write (project default classic, lane overrides cleared); idle leads re-prime from their latest
+    checkpoint. A repeat reverts 0 lanes.
+  vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]   owner: the Squad's project default
+    controller in one registry write. Lanes without their own controller (and new lanes) follow it; a lane override still
+    wins and is listed. Lanes that become classic re-prime like revert-all. Other Squads stay as they are.
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
   vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--publish-state in-flight|published|failed] [--json]
@@ -4439,9 +4443,11 @@ function dispatchLines(w) {
 }
 
 /**
- * One Chat W2-1: `vs controller revert-all [--team <id>] [--revision <rev>] [--json]`. Owner verb: every one-chat lane of
- * the team (default: the caller's team) goes back to classic in one registry write on the server, which re-primes each
- * idle lead. Idempotent: a repeat reverts 0 lanes and writes nothing.
+ * One Chat W2-1: `vs controller revert-all [--team <id>] [--revision <rev>] [--json]`. Owner verb: every lane of the team
+ * (default: the caller's team) ends effectively classic in one registry write on the server (W2-2: team default -> classic,
+ * lane overrides cleared), which re-primes each idle lead. Idempotent: a repeat reverts 0 lanes and writes nothing.
+ * One Chat W2-2: `vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]` sets the team's
+ * project default in one write; lanes with their own override keep it (listed); new lanes inherit the default.
  */
 /**
  * Strict Squad lookup for owner controller verbs (live registry): exact id, then case-insensitive id, then a display-name
@@ -4464,14 +4470,19 @@ function resolveControllerTeamId(value) {
   return byName[0]?.id ?? raw;
 }
 
+const CONTROLLER_USAGE = "usage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]\n" +
+  "       vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]";
 export async function commandController(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
-  const [action, extra] = flags._;
-  if (action !== "revert-all" || extra) throw new Error("usage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]");
-  assertOwnerShell("vs controller revert-all", ctx.env);
+  const [action, value, extra] = flags._;
+  const setProject = action === "set-project";
+  if (setProject ? (!["classic", "one-chat"].includes(value) || extra) : (action !== "revert-all" || value)) {
+    throw new Error(CONTROLLER_USAGE);
+  }
+  assertOwnerShell(`vs controller ${action}`, ctx.env);
   // An explicit --team must name a Squad (`--team=` / bare `--team` is an error, never "my Squad"); the implicit Squad
   // (VS_TEAM / --lane owner / runner label: all ids) goes through the same exact-id-first lookup.
   if (flags.team !== undefined && (typeof flags.team !== "string" || !flags.team.trim())) {
-    throw new Error("--team needs a Squad id\nusage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]");
+    throw new Error("--team needs a Squad id\n" + CONTROLLER_USAGE);
   }
   const identity = flags.team === undefined ? resolveIdentity({}) : null;
   const teamId = identity
@@ -4485,6 +4496,16 @@ export async function commandController(flags, ctx = createContext(), out = s =>
       throw new Error(`--revision needs a teams.json revision (40-char hex sha1 or "none"), got ${JSON.stringify(flags.revision)}`);
     }
     revision = { revision: rev.toLowerCase() };
+  }
+  if (setProject) {
+    const result = await patchToVsServer(ctx, "/api/teams", { op: "setProjectController", teamId, controller: value, ...revision });
+    const changed = Array.isArray(result.changed) ? result.changed : [];
+    const overrides = Array.isArray(result.overrides) ? result.overrides : [];
+    const id = result.teamId ?? teamId;
+    if (flags.json) out(JSON.stringify({ teamId: id, controller: value, changed, overrides, revision: result.revision }) + "\n");
+    else out(`${id}: project default ${value}; ${changed.length} lane(s) changed${changed.length ? `: ${changed.join(", ")}` : ""}` +
+      (overrides.length ? `; kept own override: ${overrides.join(", ")}` : "") + "\n");
+    return 0;
   }
   const body = { op: "revertAllControllers", teamId, ...revision };
   const result = await patchToVsServer(ctx, "/api/teams", body);

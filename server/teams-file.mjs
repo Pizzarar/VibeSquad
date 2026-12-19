@@ -38,6 +38,15 @@ const lc = (v) => String(v ?? "").trim().toLowerCase();
 
 const uniq = ids => [...new Set(ids)];
 
+// One Chat W2-2: a team may carry a project default `controller`; a lane's own `controller` overrides it. Effective
+// controller = lane override, else team default, else "classic". New registry lanes (no field) inherit the default.
+// Registries without a team field behave exactly as before (lane-only). A lane the registry does not list stays classic.
+const CONTROLLERS = ["classic", "one-chat"];
+export function effectiveLaneController(team, lane) {
+  if (CONTROLLERS.includes(lane?.controller)) return lane.controller;
+  return team?.controller === "one-chat" ? "one-chat" : "classic";
+}
+
 // W2-2 rebuild R1: every Squad/lane lookup here goes through server/registry-resolve.mjs (re-exported for callers).
 export { registryIdCollisions };
 
@@ -48,7 +57,15 @@ export function laneControllerOf(teamId, laneId, cfg) {
   const reg = loadRegistry(cfg);
   if (reg.faulted) return "classic";
   const hit = resolveLane(reg, teamId, laneId);
-  return hit.kind === "found" && hit.lane.controller === "one-chat" ? "one-chat" : "classic";
+  return hit.kind === "found" ? effectiveLaneController(hit.team, hit.lane) : "classic";
+}
+
+/** The team's project default controller ("classic" when unset, unknown, ambiguous, or the registry is faulted). */
+export function projectControllerOf(teamId, cfg) {
+  const reg = loadRegistry(cfg);
+  if (reg.faulted) return "classic";
+  const hit = resolveTeam(reg, teamId);
+  return hit.kind === "found" && hit.team.controller === "one-chat" ? "one-chat" : "classic";
 }
 
 // Capture even a short pilot that starts and ends between two idle ticks.
@@ -58,8 +75,8 @@ export function onClassicRestored(fn) {
   return () => classicListeners.delete(fn);
 }
 
-// Fires once per Squad/lane whose controller, read through the same resolver as laneControllerOf, went one-chat ->
-// classic in this write. Never for a one-chat flip, an unchanged lane, or a lane/team the write removed. A faulted
+// Fires once per Squad/lane whose EFFECTIVE controller (lane override or team default), read through the same resolver
+// as laneControllerOf, went one-chat -> classic in this write. Never for a one-chat flip, an unchanged lane, or a lane/team the write removed. A faulted
 // `before` registry read classic everywhere (laneControllerOf), so it restores nothing.
 function notifyClassicRestored(file, before, after) {
   if (!classicListeners.size || !Array.isArray(before) || !Array.isArray(after)) return;
@@ -255,7 +272,9 @@ export function validateTeamsBody(teams) {
   for (const t of teams) {
     if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("each team must be an object");
     if (typeof t.id !== "string" || !TEAM_ID.test(t.id)) throw new Error("bad team id");
-    if (t.controller !== undefined) throw new Error("controller belongs on a lane");
+    if (t.controller !== undefined && !CONTROLLERS.includes(t.controller)) {
+      throw new Error(`team ${t.id}: controller must be classic or one-chat`);
+    }
     if (t.direction !== undefined) validateDirection(t.direction);
     checkPaths(t, `team ${t.id}`);
     if (t.folder !== undefined && (typeof t.folder !== "string" || !t.folder.trim() || t.folder !== t.folder.trim() || t.folder.length > MAX_FOLDER_NAME)) {
@@ -276,7 +295,7 @@ export function validateTeamsBody(teams) {
     for (const l of t.lanes) {
       if (!l || typeof l !== "object" || Array.isArray(l)) throw new Error(`team ${t.id}: each lane must be an object`);
       if (typeof l.id !== "string" || !TEAM_ID.test(l.id)) throw new Error(`team ${t.id}: bad lane id`);
-      if (l.controller !== undefined && !["classic", "one-chat"].includes(l.controller)) {
+      if (l.controller !== undefined && !CONTROLLERS.includes(l.controller)) {
         throw new Error(`lane ${l.id}: controller must be classic or one-chat`);
       }
       checkPaths(l, `lane ${l.id}`);
@@ -309,11 +328,16 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
  * | setTeamPosture {teamId, posture} | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
- * | setLaneController {teamId, laneId, controller} | revertAllControllers {teamId}; optional `revision` is checked like a PUT.
+ * | setLaneController {teamId, laneId, controller} | setProjectController {teamId, controller}
+ * | revertAllControllers {teamId}; optional `revision` is checked like a PUT.
  * Returns `{ status, file, prevTeams, body }` (400 bad op or malformed revision, 404 unknown folder/team, 409 duplicate
  * name, stale revision, or REGISTRY_AMBIGUOUS when the registry on disk has case-colliding ids).
- * revertAllControllers (One Chat W2-1): every "one-chat" lane of the team goes to explicit "classic" in ONE write; the
- * restore listener fires once per reverted lane after it. body.reverted lists those lane ids; none left = no write.
+ * setProjectController (One Chat W2-2): sets the team's default controller in ONE write; lane overrides still win. The
+ * restore listener fires only for lanes whose EFFECTIVE controller becomes classic (a one-chat flip fires none).
+ * body.changed = lanes whose effective controller moved, body.overrides = lanes pinned against the new default.
+ * revertAllControllers (One Chat W2-1, W2-2): team default -> "classic" and every lane override cleared in ONE write, so
+ * every lane is effectively classic; the listener fires once per lane that was effectively one-chat. body.reverted lists
+ * those lane ids, body.cleared the lanes whose override was removed; nothing to change = no write.
  */
 export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverride) {
   if (!op || typeof op !== "object" || Array.isArray(op)) return { status: 400, body: { error: "body must be an object" } };
@@ -361,25 +385,51 @@ export function planTeamsPatch(op, cur) {
   };
   let r;
   if (op.op === "setLaneController") {
+    // Sets an explicit lane override. To make lanes follow the project default again, revertAllControllers clears them.
     if (op.controller === undefined) return { status: 400, error: "controller is required" };
     const hit = resolveLane(reg, op.teamId, op.laneId);
     if (hit.kind !== "found") return { status: 404, error: "unknown team or lane" };
     const { team, lane } = hit;
     const lanes = team.lanes.map(l => l === lane ? { ...l, controller: op.controller } : l);
     r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
+  } else if (op.op === "setProjectController") {
+    if (typeof op.teamId !== "string" || !op.teamId) return { status: 400, error: "teamId is required" };
+    if (!CONTROLLERS.includes(op.controller)) return { status: 400, error: "controller must be classic or one-chat" };
+    const found = findTeam(op.teamId);
+    if (!found.team) return found;
+    const { team } = found;
+    const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+    const nextTeam = { ...team, controller: op.controller };
+    // Lanes whose own override differs from the new default keep it (override beats default); listed so the caller sees them.
+    const overrides = uniq(lanes.filter(l => CONTROLLERS.includes(l?.controller) && l.controller !== op.controller).map(l => l.id));
+    if ((team.controller ?? "classic") === op.controller) {
+      // Idempotent: same default means no write, no revision bump, no listener.
+      return { noop: { ok: true, teamId: team.id, controller: op.controller, changed: [], overrides } };
+    }
+    const changed = uniq(lanes.filter(l => effectiveLaneController(nextTeam, l) !== effectiveLaneController(team, l)).map(l => l.id));
+    r = { teams: teams.map(t => t === team ? nextTeam : t), folders: foldersOf(cur),
+      extra: { teamId: team.id, controller: op.controller, changed, overrides } };
   } else if (op.op === "revertAllControllers") {
     const found = findTeam(op.teamId);
     if (!found.team) return found;
     const { team } = found;
     const lanes = Array.isArray(team.lanes) ? team.lanes : [];
-    const reverted = uniq(lanes.filter(l => l?.controller === "one-chat").map(l => l.id));
-    if (!reverted.length) {
+    // W2-2: every lane ends effectively classic: team default -> "classic" and every lane override cleared, ONE write.
+    // reverted = exactly the lanes whose effective controller goes one-chat -> classic; cleared = overrides removed.
+    // Lane ids are unique per Squad (validation, R1), so each lane is listed once.
+    const reverted = uniq(lanes.filter(l => effectiveLaneController(team, l) === "one-chat").map(l => l.id));
+    const cleared = uniq(lanes.filter(l => l?.controller !== undefined).map(l => l.id));
+    if (!cleared.length && (team.controller === undefined || team.controller === "classic")) {
       // Idempotent: nothing to revert means no write, so a repeat tap never bumps the revision or re-fires listeners.
-      return { noop: { ok: true, teamId: team.id, reverted } };
+      return { noop: { ok: true, teamId: team.id, reverted, cleared } };
     }
-    const next = lanes.map(l => l?.controller === "one-chat" ? { ...l, controller: "classic" } : l);
-    r = { teams: teams.map(t => t === team ? { ...t, lanes: next } : t), folders: foldersOf(cur),
-      extra: { teamId: team.id, reverted } };
+    const next = lanes.map(l => {
+      if (l?.controller === undefined) return l;
+      const { controller: _drop, ...rest } = l;
+      return rest;
+    });
+    r = { teams: teams.map(t => t === team ? { ...t, controller: "classic", lanes: next } : t), folders: foldersOf(cur),
+      extra: { teamId: team.id, reverted, cleared } };
   } else if (op.op === "setDirection") {
     if (op.direction === undefined) return { status: 400, error: "direction is required" };
     const hit = resolveTeam(reg, op.teamId);
