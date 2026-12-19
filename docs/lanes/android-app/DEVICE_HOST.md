@@ -18,6 +18,7 @@ Raw adb is private to the module and only runs fixed argv shapes (`devices`, `ve
 - `shell(id, argv, {timeoutMs}) -> {code, stdout, stderr}`: `argv` is what follows `adb -s <serial> shell`, parsed by the **device's** shell. Output is serial-redacted.
 - `install(id, apk) -> {ok:true, stageCleanup:'ok'|'failed'}` (`stopEmulator` of an emulator whose child already died only drops the record and sends no `emu kill`) / `pushFile(id, local, remote)` same shape. Throws `INSTALL_FAILED`/`PUSH_FAILED` (error carries `.stageCleanup`). A failed staged-file cleanup logs a `console.warn`.
 - `forward(id, deviceSpec) -> {localPort}`: runs `adb -P <vs port> forward --no-rebind tcp:<port> localabstract:<name>` on OUR server, then **verifies the listener** (see "VS owns its adb server"). `deviceSpec` must be `localabstract:<name>`; the port is a random 20000–59999 pick, retried only on address-in-use / existing-forward errors (any other adb error is `FORWARD_FAILED` at once; 8 collisions also fail). A listener that is not 127.0.0.1/::1 only: the forward is removed (`forward --remove tcp:<port>`, the same plain name adb stored), a warning is logged, and `ADB_NONLOOPBACK` is thrown; no visible listener is `VERIFY_FAILED`. `removeForward(id, localPort)` only removes forwards this host created and keeps the port tracked if adb fails (retry works).
+- `shutdown()` (P1b): `kill-server` on OUR adb port, confirmed exit 0 + empty port, else poisons and throws `SHUTDOWN_UNCONFIRMED`. Over ssh the server is detached (see P1b section), so VS shutdown must call it.
 - `bootEmulator(avdName, {timeoutMs, pollMs, gpu}) -> {id}`, `stopEmulator(id)` (only emulators this host booted), `sdkPaths() -> {adb, emulator, sdkRoot}` (throws `SDK_NOT_INSTALLED`), `spawnScrcpyServer(id, opts)` (stub, `NOT_IMPLEMENTED` until P3).
 - Dropped on purpose: `reverse`, `wait-for-device`, `tcpip`, `connect`/`pair`/`disconnect`, raw `devices` output. P6 adds typed pair/connect later.
 Errors are `DeviceHostError` with a stable `.code`.
@@ -39,7 +40,7 @@ Errors are `DeviceHostError` with a stable `.code`.
 **Out of scope** (documented, not defended):
 - A hostile process running as the same OS user: it already has every privilege adb would give it and can race ports or impersonate an adb server.
 - Big-endian hosts: listener decoding refuses (`UNSUPPORTED_ENDIANNESS`) rather than mis-decode.
-- A remote adb client that outlives its lost ssh connection: after a dropped link (exit 255) a delayed `adb forward` could still run on the remote box *after* our `kill-server` and recreate a forward. That is a remote process outliving its transport; deferred to the P1b live smoke (see Known gaps).
+- A remote adb client that outlives its lost ssh connection: after a dropped link (exit 255) a delayed `adb forward` could still run on the remote box *after* our `kill-server` and recreate a forward. That is a remote process outliving its transport; confirmed real by the P1b live smoke and left as a documented residual (see Known gaps and the live smoke section).
 - Residuals owned by later blocks: the USB-claim conflict between two adb servers (P6, below) and the ssh `emu kill` port-reuse race (Boot section).
 
 ## VS owns its adb server (Option B)
@@ -57,23 +58,67 @@ Serialized per target; free even console port; emulator started with `-port <n>`
 The remote shell is Windows (cmd or PowerShell, unknown), and their quoting rules are both hostile. Nothing is quoted: argv is JSON, base64'd, and sent as `powershell -NoProfile -NonInteractive -EncodedCommand <base64 UTF-16LE>`; the script clears `ADB_SERVER_SOCKET`, `ANDROID_ADB_SERVER_ADDRESS`, `ANDROID_ADB_SERVER_PORT`, then runs `& $exe @args`. Invocation: `ssh -o BatchMode=yes -o ClearAllForwardings=yes [caller sshArgs] -- <alias> <cmd>`: our options come **first** because ssh keeps the first value for an option, so caller `sshArgs` cannot re-enable forwarding. The script also sets `$env:ANDROID_ADB_SERVER_PORT` to the VS port after clearing the adb env vars. Because Windows PowerShell 5.1 re-splits native-exe args, every ssh arg must match `[A-Za-z0-9._:/\\@=,+-]+`, be non-empty and not end in `\` (else `ARGS_UNSAFE`). Limit: command line under ~7500 chars (`ARGS_TOO_LONG`).
 
 ## Known gaps
-- **Shared timeout budget (deferred to P1b):** several multi-step paths (e.g. boot's SDK probe + `start-server` + bind probe, or a forward's preflight + command + verify) give each step its own timeout instead of drawing from one shared budget, so a call can exceed its nominal bound by the sum of the steps. The boot deadline already caps the boot path's polls; a single shared budget for the rest is P1b work.
-- **Remote adb client outliving a lost ssh connection (deferred to P1b):** a delayed remote `adb` client may run after our `kill-server` and re-create a forward we already rolled back. P1b's live smoke must check whether sshd tears down the remote adb client when the connection drops (kill the ssh client mid-`forward` and confirm no listener appears afterwards); if it does not, P1b needs a remote-side guard.
+- **Shared timeout budget (still open, not done in P1b):** several multi-step paths (e.g. boot's SDK probe + `start-server` + bind probe, or a forward's preflight + command + verify) give each step its own timeout instead of drawing from one shared budget, so a call can exceed its nominal bound by the sum of the steps. The boot deadline already caps the boot path's polls; a single shared budget for the rest is P1b work.
+- **Remote adb client outliving a lost ssh connection (confirmed live, P1b):** sshd does NOT tear down a remote adb client when the ssh client is killed abruptly (the `shell sleep 90` client kept running). A delayed `adb forward` could therefore land after our `kill-server`. Bounded: it talks only to our loopback-only server, rollback re-checks after a settle, and the next call re-verifies loopback before any forward is used. No remote guard yet; a candidate is a remote-side `timeout`/Job Object wrapper, deferred.
 
 ## P1b: SDK setup + live results (mediapp, 2026-12-19)
 `VS_DEVICE_HOST=ssh:mediapp node server/device-sdk-setup.mjs probe|install`. mediapp REUSES Android Studio's SDK (`C:\Users\Fugma\AppData\Local\Android\Sdk`) and its AVDs; install adds only scrcpy v5.1 (sha256 `c605b06a...78d4`, matches upstream SHA256SUMS.txt, verified on the remote before Expand-Archive) under `%USERPROFILE%\.vibesquad\tools\scrcpy`. Local/forge layout (JDK 17, cmdline-tools, platform-tools, emulator, one system image, AVD `vs_pixel_x86_64`, scrcpy) is implemented but NOT live-run. Re-running install is a no-op (`changed:false`, verified).
 
 Live probe (raw): adb 1.0.41, emulator 37.3.10.0, scrcpy 5.1 (matchesPin), AVDs `Pixel_10_Pro_XL, Pixel_10a, Wear_OS_Large_Round, drat_test`, `accel: {usable:true, kind:"WHPX", code:0, detail:"WHPX(10.0.26300) is installed and usable."}` (WHPX is already usable, so boot is NOT pending WHPX).
 
-### FINDING (blocks the rest of the live smoke): Windows sshd kills the adb server when the ssh session ends
-Raw evidence:
-```
-ssh mediapp "adb.exe -P 5137 start-server"   -> * daemon not running; starting now at tcp:5137 / * daemon started successfully
-(second ssh) Get-NetTCPConnection -State Listen -LocalPort 5137 -> no matching objects (server gone)
-ssh mediapp "adb.exe -P 5137 devices"        -> * daemon not running; starting now at tcp:5137   (it restarted; same session: netstat shows 127.0.0.1:5137 LISTENING)
-```
-So adb children started over ssh die with the session (answers the "does sshd tear down remote adb" question: yes, it tears down remote children, which also means a killed ssh client takes its remote adb client with it, good for the forward-race gap). But DeviceHost's `start-server` then separate-ssh `listeners()` check sees no listener -> `VERIFY_FAILED` (smoke crashed at `device-host.mjs:546` via `#ensureServer` :237). Same for forwards (they live in the server) and for a booted emulator whose only parent is the ssh client (fine: we hold that ssh child).
-Escape that works (tested): start the server via `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='"<adb>" -P 5137 start-server'}`; the listener survived the session end (`127.0.0.1:5137 LISTENING`, seen from a later ssh). Needed fix in `SshDeviceHost.#ensureServer` (P1a code, deliberately not changed in this unit): start the server with that CIM call, then verify. Alternative: run verify in the same ssh session as start-server.
+### FIXED: Windows sshd kills the adb server when the ssh session ends (detached start)
+Evidence (before the fix): `ssh mediapp "adb.exe -P 5137 start-server"` started a server, and a second ssh session saw `Get-NetTCPConnection ... :5137` empty (server gone); the first smoke died with `VERIFY_FAILED` at the listener check.
+Fix (option 1, in `SshDeviceHost` only): `buildDetachedStartCommand(exe, port)` launches the one fixed argv `"<adb>" -P <port> start-server` through `Invoke-CimMethod -ClassName Win32_Process -MethodName Create`, so the server is parented to WmiPrvSE, not the ssh session. Option 2 (start + verify in one session) cannot work: the server would still die at session end before the next call. Quoting: exe and port go base64'd in the same JSON payload as every call; exe must match `SSH_ARG_RE` (no quote, space, trailing `\`), port is an integer 1024-65535; the remote script builds `"<exe>" -P <port> start-server` and nothing else. After the start the host polls the loopback verify (the server appears asynchronously; bounded by the call timeout), then runs the unchanged fail-closed `#assertLoopbackListener`: wildcard -> `ADB_NONLOOPBACK`, never appears/unreadable -> `VERIFY_FAILED`. Local host is unchanged (plain `start-server`).
+Second live bug found and fixed: with no listener, `Get-NetTCPConnection` fails with `FullyQualifiedErrorId = CmdletizationQuery_NotFound,Get-NetTCPConnection` on mediapp (Windows 11 26300), not the `CmdletizationQuery_NotFound_LocalPort` P1a assumed, so the listener query exited 1 whenever the port was empty (the real root of the earlier `VERIFY_FAILED`, and it would also have broken every "port is empty" check after `kill-server`). The script now accepts `ObjectNotFound` + `CmdletizationQuery_NotFound*` as the empty answer; every other error still exits 1.
 
-### Not yet done (boot smoke, forward bind, kill-mid-forward)
-`scripts/device-live-smoke.mjs` is written and ready (`VS_DEVICE_HOST=ssh:mediapp node scripts/device-live-smoke.mjs`); it needs the CIM server-start fix above first. Boot smoke is therefore pending the fix, not WHPX.
+### Stopping a detached server
+A server that outlives the ssh session needs a stop path. It is plain `adb -P 5137 kill-server` (a normal ssh call; adb talks to the server by port, so session boundaries do not matter). Reachable from: (a) `#rollbackForward` (remove fails -> kill-server, confirm exit 0 AND empty port, else `HOST_POISONED`), (b) the new public `shutdown()` (same confirm; poisons and throws `SHUTDOWN_UNCONFIRMED` if not provable). VS shutdown paths must call `host.shutdown()`; if the box is unreachable the owner runs `adb -P 5137 kill-server` there (or kills the single `adb ... fork-server` process). Tests: `P1b: a started detached server is reachable by the rollback path...`, `... non-loopback forward on a detached server...`.
+Why a detached process is acceptable: it is exactly the adb server VS already owned for the session, with the same fixed argv, loopback-only (verified after start and before every forward, fail closed), one per port (a second start finds the first), unauthenticated only on 127.0.0.1 of a box the owner already ssh-trusts; it holds no secret and runs as the same OS user. What bounds it: fixed port 5137, never `-a`/`-H`/`-L` in our argv, every use re-verifies loopback, `kill-server`/poison/`shutdown()` can always reach it by port, and a hostile same-user process is already out of scope.
+
+### Live smoke (mediapp, 2026-12-19)
+Boot target: **Pixel_10a could not boot**: its AVD points at `system-images\android-37.2\google_apis_playstore_ps16k\x86_64\`, which is not installed on mediapp (`emulator: FATAL | Cannot find AVD system path`; only `android-35/google_apis/x86_64` exists, used by AVD `drat_test`; `Pixel_10_Pro_XL` has the same missing image). The boot smoke therefore ran with `VS_SMOKE_AVD=drat_test`. Booting Pixel_10a needs `sdkmanager "system-images;android-37.2;google_apis_playstore_ps16k;x86_64"` on mediapp (~1.5 GB, owner call).
+Results: boot `drat_test` headless to `sys.boot_completed=1` in **18.7 s** (WHPX, swiftshader_indirect). Forward `127.0.0.1` only, removed cleanly. Mid-forward ssh kill: no listener 4 s later (the forward either never landed or the client was cut first; inconclusive for a landed-late client, the settle+recheck rollback still covers it). **Correction of the earlier note:** an abruptly killed local ssh client does NOT take its remote adb client with it: the remote `adb -s emulator-5554 shell sleep 90` was still running 15 s after the SIGKILL (only a clean session end tears children down). So the "remote adb client outliving a lost ssh connection" residual in Known gaps is REAL; it stays documented/out of scope because a late client can only (a) re-issue a `forward` on OUR loopback-only server (the settle+recheck rollback, kill-server and poison still run and a stray forward is loopback by the server's bind) or (b) restart a server on 5137 without `-a` (loopback). No remote-side guard is added in this unit.
+Cleanup verified after the run: no `adb`/`qemu`/`emulator` process and no listener on 5137, 5554-5600 or any adb/qemu-owned port 20000+ (`Get-NetTCPConnection`).
+Raw output (`VS_SMOKE_AVD=drat_test VS_DEVICE_HOST=ssh:mediapp node scripts/device-live-smoke.mjs`, the probe line is truncated to 400 chars):
+```
+[   0.0s] host=ssh:mediapp adbPort=5137
+[   2.4s] probe: {"host":"ssh:mediapp","sdkRoot":"C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk","sdkPresent":true,"adb":{"path":"C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe","found":true,"version":"1.0.41"},"emulator":{"path":"C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\\emulator\\emulator.exe","found":true,"version":"37.3.10.0"},"scrcpy":{"path":"C:\\Users\\Fugma\
+[   2.4s] PASS probe: sdk present
+[   2.4s] PASS probe: scrcpy at pin -- version=5.1
+[   8.0s] host.listDevices(): []
+[   8.0s] PASS adb devices through DeviceHost
+[   9.0s] remote listeners on :5137: {"code":0,"addrs":["127.0.0.1"]}
+[   9.0s] PASS adb start-server on 5137 binds loopback only -- 127.0.0.1
+[   9.5s] remote adb.exe processes:
+18620 adb -L tcp:5137 fork-server server --reply-fd 256
+[  28.9s] BOOT drat_test: sys.boot_completed=1 boot_seconds=18.7
+[  28.9s] PASS boot drat_test headless (-no-window -no-audio) to sys.boot_completed=1 -- 18.7s
+[  35.2s] DeviceHost.forward -> localPort 27680; remote listeners: {"code":0,"addrs":["127.0.0.1"]}
+[  35.2s] PASS forward listener is loopback only -- 127.0.0.1
+[  37.5s] PASS forward removed
+[  41.8s] adb.exe processes while the ssh client is alive:
+18620 adb -L tcp:5137 fork-server server --reply-fd 256
+30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+[  41.8s] SIGKILLed the local ssh client of the long-lived remote adb shell
+[  58.7s] adb.exe processes ~2s after the kill:
+18620 adb -L tcp:5137 fork-server server --reply-fd 256
+30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+[  58.7s] adb.exe processes ~8s after the kill:
+18620 adb -L tcp:5137 fork-server server --reply-fd 256
+30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+[  58.7s] adb.exe processes ~15s after the kill:
+18620 adb -L tcp:5137 fork-server server --reply-fd 256
+30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+[  58.7s] FAIL sshd tears down the remote adb client after the ssh client dies (no lingering `adb -s .. shell sleep` client) -- LINGERING: 30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+[  64.0s] listener on :41257 4s after killing the ssh client mid-forward: {"code":0,"addrs":[]}
+[  64.0s] (a forward the adb SERVER holds is expected to survive a killed client if it completed; it must be loopback-only and removable)
+[  64.0s] PASS mid-forward ssh kill leaves no non-loopback listener -- no listener
+[  65.0s] stopEmulator ok
+[  68.7s] remote emulator/qemu processes after stop:
+(none)
+[  68.7s] PASS emulator stopped (no qemu/emulator process left)
+[  71.7s] after kill-server, listeners on :5137: {"code":0,"addrs":[]}
+[  71.7s] PASS no listener left on 5137
+[  71.7s] SUMMARY 10/11 passed; FAILED: sshd tears down the remote adb client after the ssh client dies (no lingering `adb -s .. shell sleep` client)
+```
+(The `FAIL sshd tears down...` line in this raw output was a gate in the first script version; it is now an informational `FINDING` line, per the correction above. Earlier run with the default AVD: `FAIL boot Pixel_10a -- EMULATOR_EXITED: emulator exited (1) before boot`.)

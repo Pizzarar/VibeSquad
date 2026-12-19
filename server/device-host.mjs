@@ -127,12 +127,27 @@ export function buildRemoteCommand(exe, args, { adbServerPort } = {}) {
   // Clear every adb redirection var, then pin OUR server port (so adb and the emulator both talk to the VS-owned server).
   return encodeScript(`${ENV_CLEAR}${envSet(adbServerPort)} $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json; $a = @($p.args); & $p.exe @a; exit $LASTEXITCODE`);
 }
+/**
+ * Windows sshd kills every child of an ssh session when it ends, including the adb server `start-server` forks, so a server
+ * started over ssh would be gone before the next call. The one fixed argv `"<adb>" -P <port> start-server` is therefore
+ * launched through WMI (Win32_Process.Create), whose process is parented to WmiPrvSE, not to the session. Nothing is quoted by
+ * hand: exe and port travel base64'd in the same JSON payload as every other call; the exe must fit SSH_ARG_RE (so it holds
+ * no quote or space) and the port is a validated integer. The command line is built remotely as `"<exe>" -P <port> start-server`
+ * and never carries -a, -H or -L. Exported for tests.
+ */
+export function buildDetachedStartCommand(exe, port) {
+  const n = Number(port);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) throw new DeviceHostError("BAD_ARGS", "bad adb server port");
+  if (typeof exe !== "string" || !SSH_ARG_RE.test(exe) || exe.endsWith("\\")) throw new DeviceHostError("ARGS_UNSAFE", `arg not allowed over ssh: "${String(exe).slice(0, 40)}"`);
+  const payload = Buffer.from(JSON.stringify({ exe, args: ["-P", String(n), "start-server"] }), "utf8").toString("base64");
+  return encodeScript(`${ENV_CLEAR}${envSet(n)} $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json; $c = '"' + $p.exe + '" ' + (@($p.args) -join ' '); $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $c }; if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create returned " + $r.ReturnValue); exit 1 }; exit 0`);
+}
 /** Fixed script (the only interpolated value is a validated integer): local addresses of listeners on <port>, one per line. */
 function listenerScript(port) {
   const n = Number(port);
   if (!Number.isInteger(n) || n < 1 || n > 65535) throw new DeviceHostError("BAD_ARGS", "bad port");
-  // Fail closed: any query error is a nonzero exit. Only the specific "no connection with that LocalPort" error (ObjectNotFound AND FullyQualifiedErrorId CmdletizationQuery_NotFound_LocalPort*) is an empty, successful answer; every other error, ObjectNotFound included, exits 1.
-  return `try { Get-NetTCPConnection -State Listen -LocalPort ${n} -ErrorAction Stop | ForEach-Object { $_.LocalAddress } } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -and $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_LocalPort*') { exit 0 } else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }`;
+  // Fail closed: any query error is a nonzero exit. Only the "no matching connection" error (live mediapp id is `CmdletizationQuery_NotFound,Get-NetTCPConnection`; the `_LocalPort` suffix assumed in P1a does not exist) (ObjectNotFound AND FullyQualifiedErrorId CmdletizationQuery_NotFound*) is an empty, successful answer; every other error, ObjectNotFound included, exits 1.
+  return `try { Get-NetTCPConnection -State Listen -LocalPort ${n} -ErrorAction Stop | ForEach-Object { $_.LocalAddress } } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -and $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { exit 0 } else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }`;
 }
 export function buildListenerCommand(port) { return encodeScript(listenerScript(port)); }
 
@@ -232,13 +247,38 @@ class BaseHost {
   #ensureServer(adb, timeoutMs) {
     if (!this.#serverP) {
       this.#serverP = (async () => {
-        const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "start-server"], { timeoutMs });
-        if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb start-server failed: ${this.#redact(r.stderr).trim().slice(0, 200) || r.code}`);
+        if (this.#t.startServer) {
+          // The transport starts the server detached from the session (ssh); it appears asynchronously, so wait for a listener
+          // (bounded by timeoutMs), then run the same fail-closed loopback verify. A wildcard listener is refused at once.
+          await this.#t.startServer(adb, this.#serverPort, { timeoutMs });
+          const until = Date.now() + timeoutMs;
+          for (;;) {
+            if ((await this.#t.listeners(this.#serverPort, { timeoutMs })).length > 0) break;
+            if (Date.now() >= until) break; // the assert below throws VERIFY_FAILED
+            await sleep(250);
+          }
+        } else {
+          const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "start-server"], { timeoutMs });
+          if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb start-server failed: ${this.#redact(r.stderr).trim().slice(0, 200) || r.code}`);
+        }
         await this.#assertLoopbackListener(this.#serverPort, "adb server", timeoutMs);
       })();
       this.#serverP.catch(() => { this.#serverP = null; });
     }
     return this.#serverP;
+  }
+  /** Stop OUR adb server (a detached ssh server outlives every session, so VS shutdown must call this). Confirms the port is empty; poisons the host if not. */
+  async shutdown() {
+    const port = this.#serverPort;
+    let safe = false;
+    try {
+      const k = await this.#adb(["kill-server"], { timeoutMs: 15_000 });
+      safe = k.code === 0 && (await this.#t.listeners(port, { timeoutMs: 10_000 })).length === 0;
+    } catch { /* safe stays false */ }
+    if (safe) { this.#serverP = null; this.#forwards.clear(); return { stopped: true }; }
+    this.#poisoned = true;
+    console.error(`[device-host] shutdown could not confirm our adb server on port ${port} is stopped; run adb -P ${port} kill-server on ${this.targetKey}`);
+    throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `could not confirm the adb server on port ${port} stopped`);
   }
   /** Fail closed: every listener on `port` must be loopback; no visible listener is also a refusal (cannot confirm). */
   async #assertLoopbackListener(port, what, timeoutMs) {
@@ -545,6 +585,10 @@ function sshTransport(alias, config, stageRoot, serverPort) {
       const r = await runArgv(config.sshBin ?? "ssh", ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", ...(config.sshArgs ?? []), "--", alias, buildListenerCommand(port)], { timeoutMs, env: envOf() });
       if (r.code !== 0) throw new DeviceHostError("VERIFY_FAILED", `cannot list listeners on ${alias}: ${r.stderr.trim().slice(0, 160)}`);
       return r.stdout.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    },
+    async startServer(adb, port, { timeoutMs }) {
+      const r = lostCheck(await runArgv(config.sshBin ?? "ssh", ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", ...(config.sshArgs ?? []), "--", alias, buildDetachedStartCommand(adb, port)], { timeoutMs, env: envOf() }), true, alias);
+      if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `detached adb start-server failed on ${alias}: ${String(r.stderr).trim().slice(0, 200) || r.code}`);
     },
     spawn: (file, args) => spawnArgv(config.sshBin ?? "ssh", sshArgv(file, args), { env: envOf() }),
     portFree: async () => true, // remote hosts: adb's own device list is the only signal

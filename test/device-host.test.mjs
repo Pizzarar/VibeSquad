@@ -178,9 +178,9 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const names = new Set();
   for (let o = h; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const n of Object.getOwnPropertyNames(o)) names.add(n);
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
-  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
+  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "shutdown", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
-  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "resetDeviceHostRegistry"]);
+  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "resetDeviceHostRegistry"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
   const [d] = await h.listDevices();
   await h.shell(d.id, ["wait-for-device", "-a", "-H10.0.0.5"]);
@@ -521,7 +521,7 @@ test("R6.3: server wildcard preflight runs inside every retry attempt", async ()
 
 test("R6.4: PowerShell listener script only treats the specific no-such-LocalPort error as empty", () => {
   const sc = Buffer.from(buildListenerCommand(5137).split(" ").pop(), "base64").toString("utf16le");
-  assert.match(sc, /ObjectNotFound' -and \$_\.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_LocalPort\*'\) \{ exit 0 \}/);
+  assert.match(sc, /ObjectNotFound' -and \$_\.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound\*'\) \{ exit 0 \}/);
   assert.equal((sc.match(/exit 0/g) ?? []).length, 1);
   assert.match(sc, /else \{[^}]*exit 1/);
 });
@@ -731,4 +731,112 @@ require("fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv
 test("createDeviceHost defaults to local and reads VS_DEVICE_HOST", () => {
   assert.ok(createDeviceHost({ env: {} }) instanceof LocalDeviceHost);
   assert.ok(createDeviceHost({ env: { VS_DEVICE_HOST: "ssh:box" } }) instanceof SshDeviceHost);
+});
+
+// ---- P1b: the adb server over ssh is started DETACHED (Windows sshd kills session children) ----
+const decodeScript = (cmd) => Buffer.from(cmd.split(" ").pop(), "base64").toString("utf16le");
+const payloadOf = (sc) => JSON.parse(Buffer.from(sc.match(/FromBase64String\('([^']+)'\)/)[1], "base64").toString());
+
+test("P1b: detached start command is one fixed argv through Win32_Process.Create; no -a/-H/-L; unsafe exe refused", () => {
+  const sc = decodeScript(mod.buildDetachedStartCommand("C:\\Sdk\\platform-tools\\adb.exe", 5137));
+  assert.ok(sc.includes("Invoke-CimMethod -ClassName Win32_Process -MethodName Create"));
+  assert.deepEqual(payloadOf(sc), { exe: "C:\\Sdk\\platform-tools\\adb.exe", args: ["-P", "5137", "start-server"] });
+  assert.ok(sc.indexOf("Remove-Item") < sc.indexOf("Invoke-CimMethod"), "adb redirection env cleared first");
+  assert.ok(!/ -a\b| -H\b| -L\b|nodaemon|-server/.test(sc.replace(/FromBase64String\('[^']+'\)/, "")), "no listen-all or redirect flags in the script");
+  for (const bad of ['C:\\a b\\adb.exe', 'C:\\x"; calc\\adb.exe', "C:\\Sdk\\", "", "x&y"]) assert.throws(() => mod.buildDetachedStartCommand(bad, 5137), { code: "ARGS_UNSAFE" }, bad);
+  for (const bad of [0, 80, 5037.5, "5137; x", 70000]) assert.throws(() => mod.buildDetachedStartCommand("C:\\adb.exe", bad), { code: "BAD_ARGS" }, String(bad));
+});
+
+// Stateful fake ssh: the "server" exists only after the CIM start (a plain `start-server` over ssh dies with the session, like
+// real sshd, and leaves nothing), so a host that did not detach it cannot pass the listener verify.
+function detachedSsh(name, { wild = false, neverStart = false } = {}) {
+  const dir = join(tmp, name); mkdirSync(dir, { recursive: true });
+  const bin = join(dir, "fakessh");
+  script(bin, `const fs=require("fs"); const d=${JSON.stringify(dir)}; const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le");
+const srv=d+"/server", fw=d+"/fwd.log", log=d+"/calls.log";
+if(sc.includes("Get-NetTCPConnection")){ const port=(sc.match(/LocalPort (\\d+)/)||[])[1]; fs.appendFileSync(log, JSON.stringify({listen:port})+"\\n");
+  if(port==="5137"){ if(fs.existsSync(srv)) process.stdout.write(${JSON.stringify(wild)}?"0.0.0.0\\n":"127.0.0.1\\n"); }
+  else if(fs.existsSync(fw) && fs.readFileSync(fw,"utf8").split("\\n").includes(port)) process.stdout.write(fs.existsSync(d+"/fwdwild")?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); }
+const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString());
+if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(!${JSON.stringify(neverStart)}) fs.writeFileSync(srv,"1"); process.exit(0); }
+fs.appendFileSync(log, JSON.stringify({adb:j.args})+"\\n");
+const a=j.args[0]==="-P"?j.args.slice(2):j.args;
+if(a[0]==="kill-server"){ if(fs.existsSync(d+"/killfail")) process.exit(1); fs.rmSync(srv,{force:true}); fs.rmSync(fw,{force:true}); process.exit(0); }
+if(a[0]==="start-server"){ process.exit(0); } // plain start over ssh: dies with the session, no listener
+if(!fs.existsSync(srv) && a[0]!=="version") { process.stderr.write("server not running\\n"); process.exit(1); }
+if(a[0]==="devices") process.stdout.write("List of devices attached\\nR1\\tdevice\\n");
+if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--no-rebind"){ fs.appendFileSync(fw, a[4].replace("tcp:","")+"\\n"); }
+if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--remove"){ if(fs.existsSync(d+"/rmfail")){process.stderr.write("cannot remove\\n");process.exit(1);} fs.writeFileSync(fw,""); }
+process.exit(0);`);
+  const calls = () => (existsSync(join(dir, "calls.log")) ? readFileSync(join(dir, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  return { dir, bin, calls, flag: (f) => writeFileSync(join(dir, f), "1"), listening: () => existsSync(join(dir, "server")) };
+}
+const detachedHost = (f) => new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } });
+
+test("P1b: ssh server is started via CIM (detached), then verified loopback; plain start-server is never used", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det1");
+  const h = detachedHost(f);
+  assert.equal((await h.listDevices()).length, 1);
+  const c = f.calls();
+  const iCim = c.findIndex((x) => x.cim), iList = c.findIndex((x) => x.listen === "5137"), iDev = c.findIndex((x) => x.adb?.includes("devices"));
+  assert.ok(iCim >= 0 && iCim < iList && iList < iDev, `order cim -> verify -> devices, got ${JSON.stringify(c.map((x) => Object.keys(x)[0]))}`);
+  assert.deepEqual(c[iCim].cim, ["-P", "5137", "start-server"]);
+  assert.ok(!c.some((x) => x.adb?.includes("start-server")), "no plain start-server over ssh");
+  assert.equal(c.filter((x) => x.cim).length, 1, "started once");
+});
+
+test("P1b: detached server on a wildcard address is refused; one that never appears is VERIFY_FAILED (fail closed)", async () => {
+  resetDeviceHostRegistry();
+  await assert.rejects(detachedHost(detachedSsh("det2", { wild: true })).listDevices(), { code: "ADB_NONLOOPBACK" });
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det3", { neverStart: true });
+  await assert.rejects(new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } }).listDevices({ timeoutMs: 1200 }), { code: "VERIFY_FAILED" });
+});
+
+test("P1b: a started detached server is reachable by the rollback path (forward --remove fails -> plain kill-server stops it) and by shutdown()", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det4");
+  const h = detachedHost(f);
+  const [d] = await h.listDevices();
+  const { localPort } = await h.forward(d.id, "localabstract:x");
+  assert.ok(f.listening());
+  // rollback: remove fails -> kill-server must reach the detached server and empty the port, else poison
+  f.flag("rmfail");
+  await h.removeForward(d.id, localPort).catch(() => {});
+  assert.ok(f.listening(), "removeForward failure alone does not stop the server");
+  await h.shutdown();
+  assert.equal(f.listening(), false, "shutdown() ran kill-server against the detached server and confirmed the port empty");
+  assert.ok(f.calls().some((x) => x.adb && x.adb.join(" ") === "-P 5137 kill-server"), "kill-server is a plain adb call on our port");
+  assert.ok(!f.calls().some((x) => x.cim && x.cim.includes("kill-server")));
+  // next call restarts it (detached again) and re-verifies
+  assert.equal((await h.listDevices()).length, 1);
+  assert.equal(f.calls().filter((x) => x.cim).length, 2);
+  // if kill-server fails the host is poisoned, never silently "stopped"
+  f.flag("killfail");
+  const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
+  try { await assert.rejects(h.shutdown(), { code: "SHUTDOWN_UNCONFIRMED" }); } finally { console.error = orig; }
+  assert.equal(h.poisoned, true);
+  await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+  assert.ok(errs.some((e) => /kill-server/.test(e)));
+});
+
+test("P1b: a non-loopback forward on a detached server: remove fails -> kill-server reaches it (not poisoned); kill fails too -> poisoned", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det5");
+  const h = detachedHost(f);
+  const [d] = await h.listDevices();
+  const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
+  try {
+    f.flag("fwdwild"); f.flag("rmfail");
+    await assert.rejects(h.forward(d.id, "localabstract:x"), { code: "ADB_NONLOOPBACK" });
+    assert.ok(f.calls().some((x) => x.adb?.join(" ") === "-P 5137 kill-server"), "rollback issued kill-server over ssh");
+    assert.equal(f.listening(), false, "the detached server is gone");
+    assert.equal(h.poisoned, false);
+    assert.equal((await h.listDevices()).length, 1, "next call restarts it detached and re-verifies");
+    f.flag("killfail");
+    await assert.rejects(h.forward(d.id, "localabstract:x"), { code: "ADB_NONLOOPBACK" });
+    assert.equal(h.poisoned, true, "kill-server failed: HOST_POISONED");
+    await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+  } finally { console.error = orig; }
 });
