@@ -331,5 +331,6 @@ html[data-theme="dark"] .conference {
   /* Phone: a 44px remove target under the thumbnail, never overlapping the thumbnail's open link. */
   .conf-thumbs li { display: grid; justify-items: center; gap: 4px; }
   .conf-thumbs img { width: 56px; height: 56px; }
+  .conference .conf-add-image { min-width: 44px; min-height: 44px; }
   .conference .conf-thumb-x { position: static; min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; }
 }
