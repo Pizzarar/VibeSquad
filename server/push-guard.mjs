@@ -23,12 +23,16 @@
 // undigested later turn), the reviewer's own last message read offline from the runner store (readRunnerVerdicts); the newest
 // decides. FAIL, none, or no owning Squad refuses. Override (owner/lead only; each use is logged as a `decision`
 // entry and printed): `git -c vs.verdictOverride=<sha> merge|push ...` or VS_VERDICT_OVERRIDE=<sha>[,<sha>].
+// idea-2834: a verdict on an earlier commit of the merged branch (its first-parent chain outside the master side) counts for
+// the tip when server/review-equivalence.mjs reviewCoversTip proves the review still covers it (same tree, or only clean
+// upstream merges with the same unit diff); the master side of the merge is the trusted upstream. Same rule as `vs verdict`.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, latestRecordedVerdict, newestVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
+import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, latestRecordedVerdict, newestVerdict, parseVerdictLine, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
+import { reviewAliases, reviewCoversTip } from "./review-equivalence.mjs";
 
 export const GUARDED_REFS = Object.freeze(["refs/heads/master", "refs/heads/main"]);
 export const HOOKS_PATH = ".githooks";
@@ -140,7 +144,7 @@ export function formatRefusal(result, { ref = "refs/heads/master" } = {}) {
 // ---- git plumbing ----
 
 function defaultGit(args, cwd) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
 }
 
 /** Pre-push stdin: `<local ref> <local sha> <remote ref> <remote sha>` per line. */
@@ -190,7 +194,8 @@ export function listPushMerges({ localSha, exclude, cwd = process.cwd(), git = d
     const [sha, parents, subject = ""] = line.split(SEP);
     const ps = parents.trim().split(/\s+/);
     // idea-883: `tip` = the merged branch head (second parent), whose recorded verdict gates the push.
-    if (ps.length > 1) merges.push({ sha, subject, tip: ps[1] });
+    // idea-2834: `upstream` = the master side (first parent), the trusted base a review of an earlier unit commit is checked on.
+    if (ps.length > 1) merges.push({ sha, subject, tip: ps[1], upstream: ps[0] });
     else direct.push({ sha, subject });
   }
   return { merges, direct };
@@ -317,12 +322,46 @@ const normTips = (tips) => [...new Set((tips ?? []).map((t) => String(t ?? "").t
  * runnerRecordVerdict, from readRunnerVerdicts) adds the reviewers' own runner records; the newest of the two decides. No Squad,
  * or a missing/unreadable log, records nothing (fail closed).
  */
-export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, runner = null, byTip = null } = {}) {
-  const logs = byTip ?? squadLogEntries({ tips, home, squads });
+export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, runner = null, byTip = null, aliases = null } = {}) {
+  const logs = byTip ?? squadLogEntries({ tips: [...tips, ...aliasTips(aliases)], home, squads });
+  const direct = (t) => newestVerdict(latestRecordedVerdict(logs.get(t) ?? [], t, { resolve }), runner?.get(t) ?? null);
   return (tip) => {
     const t = String(tip ?? "").toLowerCase();
-    return newestVerdict(latestRecordedVerdict(logs.get(t) ?? [], tip, { resolve }), runner?.get(t) ?? null);
+    // idea-2834: the newest PASS on each earlier commit counts only when its review covers the tip (`covers(base)`). Fail
+    // closed: the newest non-PASS (FAIL) on any alias always counts, whatever range its line names or whether the alias
+    // provably covers the tip, so a later FAIL can never be dropped in favour of an older PASS (review M1, rn-373191488017).
+    const via = (aliases?.get(t) ?? []).map(({ alias, covers }) => {
+      const v = direct(alias);
+      if (!v) return null;
+      if (v.verdict !== "PASS") return { ...v, coveredFrom: alias };
+      return covers(parseVerdictLine(v.line)?.base ?? "") ? { ...v, coveredFrom: alias } : null;
+    });
+    return newestVerdict(direct(t), ...via);
   };
+}
+
+const aliasTips = (aliases) => [...(aliases?.values() ?? [])].flatMap((list) => list.map((a) => a.alias));
+
+/**
+ * idea-2834: Map tip -> [{ alias, covers(base) }] for each tip in `upstreams` (Map tip -> the master side it merges onto): the
+ * earlier commits a review may name (reviewAliases), each with a memoized reviewCoversTip check against that upstream.
+ */
+export function coverAliases({ upstreams, cwd = process.cwd(), git = defaultGit } = {}) {
+  const out = new Map();
+  for (const [tip, upstream] of upstreams ?? []) {
+    const t = String(tip ?? "").toLowerCase();
+    const u = String(upstream ?? "").toLowerCase();
+    if (!t || !u || out.has(t)) continue;
+    out.set(t, reviewAliases({ tip: t, upstream: u, cwd, git }).map((alias) => {
+      const memo = new Map();
+      const covers = (base = "") => {
+        if (!memo.has(base)) memo.set(base, reviewCoversTip({ reviewed: alias, candidate: t, base, upstream: u, cwd, git }).ok);
+        return memo.get(base);
+      };
+      return { alias, covers };
+    }));
+  }
+  return out;
 }
 
 /** idea-883: the runner store dirs under <home>/runner the gate reads offline (live logs first; agents-archive: imported logs). */
@@ -454,14 +493,15 @@ export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squa
  * idea-883: `recorded(tip)` for the hooks: the attested Squad-log digests plus the reviewers' own runner records
  * (readRunnerVerdicts; the reviewers of unattested `done` digests naming a tip are always read). Never an entry's own text.
  */
-export async function recordedVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, tipTime, env = process.env } = {}) {
+export async function recordedVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, tipTime, env = process.env, aliases = null } = {}) {
+  tips = [...tips, ...aliasTips(aliases)];
   const byTip = squadLogEntries({ tips, home, squads });
   const ids = new Set();
   for (const list of byTip.values()) {
     for (const e of list) if (e?.type === "done" && !entryVerdict(e) && Array.isArray(e.refs) && e.refs[0]) ids.add(String(e.refs[0]));
   }
   const runner = await readRunnerVerdicts({ tips, home, squads, resolve, tipTime, ids: [...ids], env });
-  return readRecordedVerdicts({ tips, home, squads, resolve, runner, byTip });
+  return readRecordedVerdicts({ tips, home, squads, resolve, runner, byTip, aliases });
 }
 
 /**
@@ -526,7 +566,8 @@ export async function checkPush({ updates, remote = SHARED_REMOTE, url = "", cwd
     const unit = listed.merges.filter((m) => isUnitMergeSubject(m.subject));
     if (unit.length && !squads) squads = await repoSquads({ cwd, git, teams });
     const recorded = unit.length
-      ? await recordedVerdicts({ tips: unit.map((m) => m.tip), home: verdictHome({ home, env }), squads, resolve: resolveInRepo({ cwd, git }), tipTime: commitTimeInRepo({ cwd, git }), env })
+      ? await recordedVerdicts({ tips: unit.map((m) => m.tip), home: verdictHome({ home, env }), squads, resolve: resolveInRepo({ cwd, git }), tipTime: commitTimeInRepo({ cwd, git }), env,
+        aliases: coverAliases({ upstreams: new Map(unit.map((m) => [m.tip, m.upstream])), cwd, git }) })
       : () => null;
     const verdict = evaluateMergeVerdicts({ merges: unit, recorded, overrides: verdictOverrides({ env, cwd, git }) });
     results.push({ ref: u.remoteRef, result, direct: listed.direct, verdict });
@@ -651,7 +692,13 @@ export async function checkMergeCommit({ cwd = process.cwd(), env = process.env,
   if (!unit.length) return pass;
   const { teams } = registry ?? (await defaultTeams());
   const squads = await repoSquads({ cwd, git, teams });
-  const recorded = await recordedVerdicts({ tips: unit.map((m) => m.tip), home: verdictHome({ home, env }), squads, resolve: resolveInRepo({ cwd, git }), tipTime: commitTimeInRepo({ cwd, git }), env });
+  // idea-2834: the merge lands on HEAD (master), the trusted upstream for a review of an earlier unit commit.
+  let head = "";
+  try {
+    head = git(["rev-parse", "--verify", "HEAD^{commit}"], cwd).trim();
+  } catch { /* unborn: exact tips only */ }
+  const aliases = head ? coverAliases({ upstreams: new Map(unit.map((m) => [m.tip, head])), cwd, git }) : null;
+  const recorded = await recordedVerdicts({ tips: unit.map((m) => m.tip), home: verdictHome({ home, env }), squads, resolve: resolveInRepo({ cwd, git }), tipTime: commitTimeInRepo({ cwd, git }), env, aliases });
   const verdict = evaluateMergeVerdicts({ merges: unit, recorded, overrides: verdictOverrides({ env, cwd, git }) });
   return { ok: verdict.ok, message: formatVerdictRefusal(verdict, { action: "merge", squads }), verdict, squads };
 }

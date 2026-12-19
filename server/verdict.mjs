@@ -70,6 +70,8 @@ const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("m
 const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + kvPrefix(EMPH_MARK) + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
   `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
+/** idea-2838: the head of a numeric PASS (3 or 4 counts), with or without a target, for contradictoryPass. */
+const NUMERIC_PASS_HEAD_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "PASS[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?)(?![\\d/])");
 /** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
 const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
 /** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold,
@@ -171,6 +173,9 @@ export function parseVerdictLine(line) {
     // idea-2408: C/H/M/L folds critical into high, so every consumer (gate, digest tag) sees the canonical H/M/L shape.
     const [high, medium, low] = counts.length === 4 ? [counts[0] + counts[1], counts[2], counts[3]] : counts;
     if (![high, medium, low].every(Number.isSafeInteger)) return null;
+    // idea-2838: a PASS that reports a critical or high finding contradicts itself and is not a verdict (as the key=value
+    // form, idea-2827); scanVerdicts makes it block the whole message.
+    if (verdict === "PASS" && high > 0) return null;
     return { verdict, high, medium, low, severity: null, hash, ...(range && { base: range[0] }) };
   }
   if (range || target.startsWith("plan:")) return null;
@@ -212,9 +217,16 @@ function verdictHead(line) {
   return parseKvVerdictLine(s) ? KV_PARSE_RE.exec(s)[0] : null;
 }
 
-/** idea-2827: a key=value PASS that reports crit or major findings (with or without a target). */
-function contradictoryKvPass(line) {
-  const m = KV_HEAD_RE.exec(String(line ?? ""));
+/** idea-2827/2838: a PASS that reports crit/critical or major/high findings (with or without a target): the key=value form,
+ * or the numeric H/M/L or C/H/M/L form (C + H > 0). */
+function contradictoryPass(line) {
+  const s = String(line ?? "");
+  const n = NUMERIC_PASS_HEAD_RE.exec(s);
+  if (n) {
+    const counts = n[1].split("/").map(Number);
+    return (counts.length === 4 ? counts[0] + counts[1] : counts[0]) > 0;
+  }
+  const m = KV_HEAD_RE.exec(s);
   const counts = m && m[1].toUpperCase() === "PASS" && kvCounts(m[2]);
   return Boolean(counts && (counts.crit || counts.major));
 }
@@ -277,8 +289,9 @@ function scanVerdicts(text) {
       entries.push({ line: raw.trimEnd(), verdict });
       if (verdict.verdict === "FAIL") firstFail ??= raw.trim();
     }
-    // idea-2827: a key=value FAIL without the colon, or a PASS reporting crit/major findings, blocks like a malformed FAIL.
-    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryKvPass(raw)) {
+    // idea-2827/2838: a key=value FAIL without the colon, or a PASS (either form) reporting crit/high findings, blocks like a
+    // malformed FAIL.
+    else if (FAIL_ATTEMPT_RE.test(raw) || KV_FAIL_ATTEMPT_RE.test(raw) || contradictoryPass(raw)) {
       malformedFail = true;
       firstFail ??= raw.trim();
     }
@@ -456,9 +469,13 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
 export const GATE_EXIT = { pass: 0, fail: 1, noVerdict: 2, staleHash: 3, notReviewer: 4, noBranch: 5 };
 
 /** Only a typed PASS for the requested target can succeed. The CLI additionally
- * resolves git abbreviations and checks review eligibility before returning 0. */
-export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha }) {
-  const out = (code, reason, review = null) => ({ code, ok: code === GATE_EXIT.pass, line: review?.line ?? "", reason, review });
+ * resolves git abbreviations and checks review eligibility before returning 0.
+ * idea-2834: `covers(sha, base)` (CLI: server/review-equivalence.mjs reviewCoversTip) may accept a code review of another
+ * commit when that review still covers the tip (fast-forward, or a clean upstream merge with the same unit diff); it returns
+ * { ok, path, reason }, and the result is on `covered`. Without it, or when it says no, a different hash is stale as before. */
+export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha, covers }) {
+  let covered = null;
+  const out = (code, reason, review = null) => ({ code, ok: code === GATE_EXIT.pass, line: review?.line ?? "", reason, review, covered });
   if (!isReviewerAgent(agent)) {
     const who = `${agent?.id ?? "?"} ("${agent?.title ?? ""}"${agent?.labels?.profile ? `, profile ${agent.labels.profile}` : ""})`;
     return out(GATE_EXIT.notReviewer, `not a reviewer: ${who} has no Review profile or reviewer title`);
@@ -478,7 +495,9 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
     return out(GATE_EXIT.noBranch, plan ? "could not read plan" : "branch did not resolve to a commit", review);
   }
   if (!target.startsWith(review.sha)) {
-    return out(GATE_EXIT.staleHash, `hash mismatch (stale review): reviewed ${review.sha}, expected ${target.slice(0, 12)}`, review);
+    const eq = !plan && typeof covers === "function" ? covers(review.sha, review.base ?? "") : null;
+    if (!eq?.ok) return out(GATE_EXIT.staleHash, `hash mismatch (stale review): reviewed ${review.sha}, expected ${target.slice(0, 12)}${eq?.reason ? ` (${eq.reason})` : ""}`, review);
+    covered = { sha: review.sha, path: eq.path ?? null };
   }
   if (!matchesStamp(agent, review)) {
     return out(GATE_EXIT.staleHash, "stale review: verdict differs from the assigned review range", review);
@@ -486,7 +505,7 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
   if (review.verdict === "FAIL") {
     return out(GATE_EXIT.fail, `FAIL: the reviewer failed ${review.sha} (${review.high}/${review.medium}/${review.low})`, review);
   }
-  return out(GATE_EXIT.pass, `PASS on ${plan ? "plan" : (branch || "branch") + " tip"} ${target.slice(0, 12)}`, review);
+  return out(GATE_EXIT.pass, `PASS on ${plan ? "plan" : (branch || "branch") + " tip"} ${target.slice(0, 12)}${covered ? ` (review of ${covered.sha} covers it: ${covered.path})` : ""}`, review);
 }
 
 // ---- idea-883: the recorded verdict gates merging / pushing a unit commit (fail closed) ----
@@ -678,7 +697,7 @@ export function evaluateMergeVerdicts({ merges = [], recorded = () => null, over
       continue;
     }
     const r = tip ? recorded(tip) : null;
-    if (r?.verdict === "PASS") passed.push({ ...entry, line: r.line, ...(r.source ? { source: r.source, reviewer: r.reviewer } : {}) });
+    if (r?.verdict === "PASS") passed.push({ ...entry, line: r.line, ...(r.source ? { source: r.source, reviewer: r.reviewer } : {}), ...(r.coveredFrom ? { coveredFrom: r.coveredFrom } : {}) });
     else refused.push({ ...entry, reason: r ? "fail" : "no-verdict", line: r?.line ?? "" });
   }
   return { ok: refused.length === 0, passed, overridden, refused };
