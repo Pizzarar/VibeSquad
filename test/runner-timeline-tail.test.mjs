@@ -193,6 +193,42 @@ test('idea-2837 L: a runner shutdown that cut an owner turn does not hand "owner
   assert.deepEqual(owners(ev), [['partial', 'owner'], ['ack', 'hub36']]);
 });
 
+test('idea-2837 r4 M: a mid-turn error followed by usage, stderr and a steer relay keeps the owner for the rest of the reply', () => {
+  const { ev, add } = mk();
+  add('input', { text: 'owner q', owner: true });
+  add('output', { text: 'part one' });
+  add('error', { message: 'xai-budget-exhausted' });
+  add('usage', {}); add('stderr', { line: 'warn' });
+  add('input', { text: 'relay', senderId: 'hub36', steerOnly: true });
+  add('output', { text: 'part two' });
+  add('turn_done');
+  
+  assert.ok(toTimeline(ev).filter((e) => e.item.type === 'assistant_message').every((e) => e.turnOwner === 'owner'));
+});
+
+test('idea-2837 r4 M: ACP cancel / error followed by idle still resets, so the next agent-only turn folds', () => {
+  for (const cut of ['cancel', 'error']) {
+    const { ev, add } = mk();
+    add('input', { text: 'owner q', owner: true });
+    add('output', { text: 'partial' });
+    add(cut, {});
+    add('status', { status: 'idle' });
+    add('input', { text: 'ping', senderId: 'hub36' });
+    add('output', { text: 'ack' });
+    add('turn_done');
+    assert.deepEqual(owners(ev).filter(([t]) => t), [['partial', 'owner'], ['ack', 'hub36']], cut);
+  }
+});
+
+test('idea-2837 r4 L: an error then exit row keeps its owner', () => {
+  const { ev, add } = mk();
+  add('input', { text: 'owner q', owner: true });
+  add('error', { message: 'boom' });
+  add('exit', { code: 1 });
+  const t = toTimeline(ev);
+  assert.ok(t.every((e) => e.turnOwner === 'owner'), JSON.stringify(t.map((e) => e.turnOwner)));
+});
+
 test('idea-2837 M1: tail and before pages (limit 60) carry turn ownership like the full rebuild', async () => {
   const { ev, add } = mk();
   for (let t = 0; t < 40; t++) {
@@ -230,8 +266,8 @@ test('idea-2837 M1: a tail window that starts after the owner input but holds th
 });
 
 for (const [name, cut] of [
-  ['cancel', (add) => add('cancel')],
-  ['error', (add) => add('error', { message: 'prompt failed' })],
+  ['cancel then idle', (add) => { add('cancel'); add('status', { status: 'idle' }); }],
+  ['error then idle', (add) => { add('error', { message: 'prompt failed' }); add('status', { status: 'idle' }); }],
   ['status idle', (add) => add('status', { status: 'idle' })],
   ['status lost', (add) => add('status', { status: 'lost' })],
 ]) {
@@ -247,9 +283,9 @@ for (const [name, cut] of [
   });
 }
 
-test('idea-2837 M: tail pages agree with the full rebuild when owner turns end by cancel / error / idle instead of turn_done', async () => {
+test('idea-2837 M: tail pages agree with the full rebuild when owner turns end by cancel / error then idle instead of turn_done', async () => {
   const { ev, add } = mk();
-  const cuts = [() => add('cancel'), () => add('error', { message: 'x' }), () => add('status', { status: 'idle' })];
+  const cuts = [() => { add('cancel'); add('status', { status: 'idle' }); }, () => { add('error', { message: 'x' }); add('status', { status: 'idle' }); }, () => add('status', { status: 'idle' })];
   for (let t = 0; t < 60; t++) {
     add('input', { text: `owner${t}`, owner: true });
     add('input', { text: `relay${t}`, senderId: 'hub36', steerOnly: true });

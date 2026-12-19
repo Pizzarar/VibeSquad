@@ -550,14 +550,15 @@ export async function listRunnerAgents({ env = process.env } = {}) {
 }
 
 /**
- * idea-2837: an event after which no owner-owned turn can still be running: turn_done, a runner/process cut (exit / lost), the agent
- * going idle / parked, or a cancel / error that the turn did not continue past (an ACP metered cancel and a failed prompt log no
- * turn_done; but a mid-turn error from a bg-wake / mode check is followed by more of the same turn). `next` is the following event.
+ * idea-2837: an event after which no owner-owned turn can still be running: turn_done, a runner/process cut (exit / lost), or the
+ * agent going idle / parked. cancel / error are NOT boundaries by themselves: a live turn keeps logging after them (ACP budget kill,
+ * bg-wake / mode-check errors, usage, stderr, steer input). Every adapter path that ends a turn logs one of the above: claude emits
+ * turn_done + idle after a failed result; ACP logs status idle once its queue drains after a cancel / failed prompt (acp.mjs:790, :913);
+ * runner-side failures (_failJob, resume failure) log idle / lost / parked / exit.
  */
-export const endsTurn = (e, next) => {
+export const endsTurn = (e) => {
   if (e.type === "turn_done" || e.type === "exit") return true;
   if (e.type === "status") return e.status === "idle" || e.status === "lost" || e.status === "parked";
-  if (e.type === "cancel" || e.type === "error") return !!next && !["output", "thought", "tool", "permission", "meter_start", "error"].includes(next.type);
   return false;
 };
 
@@ -584,7 +585,7 @@ export function toTimeline(events) {
     const own = rowOwner ?? turnOwner;
     const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(own ? { turnOwner: own } : {}) };
     const last = entries[entries.length - 1];
-    if (endsTurn(e, events[i + 1])) turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
+    if (endsTurn(e)) turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
     switch (e.type) {
       case "input":
         entries.push({ ...base, item: {
@@ -1626,11 +1627,11 @@ export class RunnerBackend {
       // joins across a barrier, so the cut-off head of the window cannot change them.
       const b = entries.findIndex((e) => e.item.type !== "assistant_message" && e.item.type !== "reasoning");
       if (b < 0) continue;
-      // Only a turn-ending event (endsTurn: turn_done, error, cancel, exit, idle / lost / parked) resets ownership, so it is the one
+      // Only a turn-ending event (endsTurn: turn_done, exit, idle / lost / parked) resets ownership, so it is the one
       // boundary a window can trust: a first input may be an agent relay inside an owner turn that began before the window. A queued
       // owner input consumed after it but logged before the window is unknown too; an inputs-consumed with no upTo consumes all queued
       // (the full rebuild's rule), so it counts as reaching below the window.
-      const boundary = r.events.find((e, i) => endsTurn(e, r.events[i + 1]));
+      const boundary = r.events.find(endsTurn);
       if (!boundary) continue;
       if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from))) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
