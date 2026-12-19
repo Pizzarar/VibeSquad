@@ -170,3 +170,17 @@ for (const [name, registry] of Object.entries(registries)) {
     assert.equal(total, 4); // only realteam's 4; t / zz-walk / t-- mirror and the vs-test-tmp-ref row are excluded
   });
 }
+
+test('usa-132 r3: real teams named pinned/plugins count; team-log rows use file owner, not the row team stamp', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  const iso = (ms) => new Date(ms).toISOString();
+  const mk = (agent, extra = {}) => ({ ts: iso(at(1, 1)), agent, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], ...extra });
+  for (const t of ['pinned', 'plugins', 'site']) fs.mkdirSync(path.join(h, 'teams', t), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams', 'pinned', 'log.jsonl'), line(mk('p1')));
+  fs.writeFileSync(path.join(h, 'teams', 'plugins', 'log.jsonl'), line(mk('p2')));
+  fs.writeFileSync(path.join(h, 'teams', 'site', 'log.jsonl'), line(mk('s1', { team: 't' })));
+  clearUsageCache();
+  const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW });
+  assert.equal(u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0), 3);
+});

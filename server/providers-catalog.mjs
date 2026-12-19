@@ -2341,7 +2341,7 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
  * leave rows in ~/.vibesquad/teams/<t>/log.jsonl that inflated handoffs/day ~8x. Exclusion is by fixture-name deny-list only (no registry
  * allowlist: deleted/renamed Squads keep their history). Rows whose refs point into vs-test-tmp are fixture rows whatever the team.
  */
-const FIXTURE_TEAM_RE = /^(t|sq|squad|x|y|z|test|tmp|spill-tests|quickstart|_unassigned|pinned|plugins|zz-.*|team-zz-.*)$/;
+const FIXTURE_TEAM_RE = /^(t|sq|squad|x|y|z|test|tmp|spill-tests|quickstart|_unassigned|zz-.*|team-zz-.*)$/;
 const hasTestTmpRef = (e) => e.testRef === true; // set by logLinesUnsafe when any ref contains vs-test-tmp
 
 function readLifecyclePerDay(home, nowMs, { squad, laneTeams } = {}) {
@@ -2355,7 +2355,7 @@ function readLifecyclePerDay(home, nowMs, { squad, laneTeams } = {}) {
     if (fileOwner && FIXTURE_TEAM_RE.test(fileOwner)) continue;
     for (const e of logLines(file)) {
       if (e.t === null || !lifecycleMetricOf(e) || hasTestTmpRef(e)) continue;
-      const rowOwner = logOwner(e, file, laneTeams);
+      const rowOwner = fileOwner ? null : logOwner(e, file, laneTeams); // team logs: file owner decides (already checked); mirrors: logOwner
       if (rowOwner && FIXTURE_TEAM_RE.test(rowOwner)) continue;
       const own = typeof e.team === "string" && e.team ? e.team : typeof e.squad === "string" && e.squad ? e.squad : null;
       if (squad && (own ?? laneTeams?.get(e.lane)) !== squad) continue;
