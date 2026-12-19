@@ -16,6 +16,7 @@ import {
   formatRequestStatus,
   heldListFromHealth,
   readRestartRequest,
+  liveHolderIds,
   stepRequest,
   UNPROBED_ASK_GRACE_MS,
 } from "../server/restart-request.mjs";
@@ -112,8 +113,10 @@ test("idea-402 fail safe: an unreadable held list auto-drains nobody (every lead
   }
   const L = [{ leadId: "rn-bug", team: "vibesquad", lane: "bug-chaser" }];
   const fresh = () => ({ id: "rr-x", tip: TIP, requestedBy: "rn-ove", createdAt: new Date(T0).toISOString(), deadline: new Date(T0 + 30 * MIN).toISOString(), state: "requested" });
-  // No verdict for the lead (laneHolders refused: agent list unreadable): asked.
-  assert.deepEqual(stepRequest(fresh(), { now: T0, leads: L, held: { byLead: {} }, verdicts: {} }).map((a) => a.kind), ["ask"]);
+  // No verdict for the lead (laneHolders refused: agent list unreadable): asked. (idea-2945: the runner still holds work
+  // somewhere; with nothing held at all the request is ready on the holders, see the idea-2945 tests below.)
+  const HELD_UI = { byLead: { "rn-ui": [{ agentId: "rn-w1", work: [] }] }, unresolved: [] };
+  assert.deepEqual(stepRequest(fresh(), { now: T0, leads: L, held: HELD_UI, verdicts: {} }).map((a) => a.kind), ["ask"]);
   // A verdict without this tick's held list is ignored.
   assert.deepEqual(stepRequest(fresh(), { now: T0, leads: L, held: null, verdicts: { "rn-bug": { ok: true } } }).map((a) => a.kind), ["ask"]);
   assert.deepEqual(stepRequest(fresh(), { now: T0, leads: L, verdicts: { "rn-bug": { ok: true } } }).map((a) => a.kind), ["ask"]);
@@ -303,13 +306,15 @@ test("Bug36 L1: an auto-drained lead without an ok verdict this tick keeps the r
   const at = new Date(T0).toISOString();
   const autoReq = () => ({ id: "rr-x", tip: TIP, requestedBy: "rn-ove", createdAt: at, deadline: new Date(T0 + 30 * MIN).toISOString(), state: "draining", drainingAt: at,
     asked: { "rn-bug": { team: "vibesquad", lane: "bug-chaser", title: null, askedAt: at, quiet: true, auto: at } }, drained: { "rn-bug": at }, gone: {} });
-  const step = (verdicts) => { const req = autoReq(); const actions = stepRequest(req, { now: T0 + MIN, leads: L, held: { byLead: {} }, verdicts }); return { req, actions }; };
+  // idea-2945: the runner holds rn-c this tick (a held list with nothing in it is ready on the holders alone).
+  const HELD = { byLead: { "rn-bug": [{ agentId: "rn-c", work: [] }] }, unresolved: [] };
+  const step = (verdicts, held = HELD) => { const req = autoReq(); const actions = stepRequest(req, { now: T0 + MIN, leads: L, held, verdicts }); return { req, actions }; };
   for (const verdicts of [{ "rn-bug": { ok: false, ids: ["rn-c"], unprobedOnly: true } }, {}, { "rn-other": { ok: true } }]) {
     const { req, actions } = step(verdicts);
     assert.equal(req.state, "draining", JSON.stringify(verdicts));
     assert.ok(!actions.some((a) => a.kind === "fire"), JSON.stringify(verdicts));
   }
-  assert.notEqual(step({ "rn-bug": { ok: true } }).req.state, "draining", "an ok verdict this tick lets it go on");
+  assert.notEqual(step({ "rn-bug": { ok: true } }, { byLead: {}, unresolved: [] }).req.state, "draining", "an ok verdict this tick lets it go on");
 });
 
 // Bug36 L2: the loop's /health reader rejects what restart-runtime healthHeldTruth rejects.
@@ -542,4 +547,81 @@ test("idea-2546: an urgent request folded into a chain bypasses cooldown and wai
   slots.finishSlot(paths, slot);
   assert.equal((await loop.tick()).state, "firing");
   assert.equal(w.fires, 2);
+});
+
+// ---- idea-2945: readiness follows the actual holders, not idle leads ----
+
+test("idea-2945: a busy holder blocks, then the request fires on the tick its work drains (no 'drained' log from the lead)", async () => {
+  const home = tmp();
+  const w = world(home, { agents: [OVE, BUG, UI, W1], held: { ids: ["rn-w1"], work: SUITE } });
+  request(home);
+  const loop = w.loop();
+  assert.equal((await loop.tick()).state, "draining");
+  assert.equal(w.fires, 0, "held work blocks");
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-ui"], "only the holder's lead is asked");
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "draining", "still held: still blocks");
+  assert.equal(w.fires, 0);
+  w.held = NO_HELD();
+  w.now += 15_000;
+  assert.equal((await loop.tick()).state, "firing", "the holder drained: fires at once, long before the deadline");
+  assert.equal(w.fires, 1);
+});
+
+test("idea-2945: an idle lead that never logs 'drained' does not block once the runner holds nothing (requester's own work not waited on)", async () => {
+  // The requester is a ui worker holding its own shell: vs restart never waits on it (idea-695), so the ui lead holds nothing.
+  const REQ = ag("rn-req", "ui", "worker", { "vs.parent": "rn-ui" });
+  const home = tmp();
+  const w = world(home, { agents: [OVE, BUG, UI, REQ], held: { ids: ["rn-req"], work: { "rn-req": [{ pid: 9, cmd: "npm test -- x" }] } } });
+  request(home, { requestedBy: "rn-req" });
+  const r = await w.loop().tick();
+  assert.equal(r.state, "firing", "fired on the first tick: no idle lead waited on");
+  assert.equal(w.fires, 1);
+  const req = readRestartRequest(home);
+  assert.equal(req.readyReason, "holders-drained");
+  assert.ok(!req.drained["rn-ui"], "the ui lead never drained and was not needed");
+  assert.ok(req.events.some((e) => /ready: the runner holds no live background work; not waiting on 1 idle lead\(s\): ui lead rn-ui/.test(e.text)), JSON.stringify(req.events));
+  assert.ok(w.logs().some((t) => /ready: the runner holds no live background work \(1 lead\(s\) not drained hold nothing\)/.test(t)), w.logs().join("\n"));
+});
+
+test("idea-2945: stepRequest: a prompted lead without a drain or verdict is not waited on when nothing is held; unknown held list still waits", () => {
+  const L = [{ leadId: "rn-bug", team: "vibesquad", lane: "bug-chaser" }];
+  const at = new Date(T0).toISOString();
+  const prompted = () => ({ id: "rr-x", tip: TIP, requestedBy: "rn-ove", createdAt: at, deadline: new Date(T0 + 30 * MIN).toISOString(), state: "draining", drainingAt: at,
+    asked: { "rn-bug": { team: "vibesquad", lane: "bug-chaser", title: null, askedAt: at, promptedAt: at } }, drained: {}, gone: {} });
+  // Nothing held (verdicts failed to compute: null): ready on the holders.
+  let req = prompted();
+  let kinds = stepRequest(req, { now: T0 + MIN, leads: L, held: { byLead: {}, unresolved: [], gone: [] }, verdicts: null }).map((a) => a.kind);
+  assert.equal(req.readyReason, "holders-drained");
+  assert.ok(kinds.includes("fire"), kinds.join());
+  // An archived/exited owner's shell holds nothing (idea-475).
+  req = prompted();
+  stepRequest(req, { now: T0 + MIN, leads: L, held: { byLead: {}, unresolved: [], gone: [{ agentId: "rn-dead", work: [], reason: "owner archived" }] }, verdicts: null });
+  assert.equal(req.state, "firing");
+  // Unknown held list (null, or not read this tick): the lead rule stands until the deadline (fail closed).
+  for (const held of [null, undefined]) {
+    req = prompted();
+    kinds = stepRequest(req, { now: T0 + MIN, leads: L, held, verdicts: null }).map((a) => a.kind);
+    assert.equal(req.state, "draining", String(held));
+    assert.ok(!kinds.includes("fire"));
+  }
+  // No lead list this tick (runner agent list failed): never ready on the holders.
+  req = prompted();
+  stepRequest(req, { now: T0 + MIN, leads: null, held: { byLead: {}, unresolved: [] }, verdicts: null });
+  assert.equal(req.state, "draining");
+  // An unresolved holder (no owner record / no lane) is held: blocks.
+  req = prompted();
+  stepRequest(req, { now: T0 + MIN, leads: L, held: { byLead: {}, unresolved: [{ agentId: "rn-x", work: [], reason: "not in the runner's agent list" }] }, verdicts: null });
+  assert.equal(req.state, "draining");
+  // A live full suite still blocks (idea-2626), with no holders at all.
+  req = prompted();
+  stepRequest(req, { now: T0 + MIN, leads: L, held: { byLead: {}, unresolved: [] }, verdicts: null, suite: { pid: 1, startedAt: at, agentId: "rn-s" } });
+  assert.equal(req.state, "draining");
+});
+
+test("idea-2945: liveHolderIds: byLead + unresolved, requester and duplicates dropped, null when unknown", () => {
+  assert.equal(liveHolderIds(null), null);
+  assert.equal(liveHolderIds({}), null);
+  assert.deepEqual(liveHolderIds({ byLead: {}, unresolved: [] }), []);
+  assert.deepEqual(liveHolderIds({ byLead: { a: [{ agentId: "rn-1" }, { agentId: "rn-req" }], b: [{ agentId: "rn-1" }] }, unresolved: [{ agentId: "rn-2" }], gone: [{ agentId: "rn-3" }] }, "rn-req"), ["rn-1", "rn-2"]);
 });
