@@ -13,8 +13,10 @@ import {
   applyPlain, holdTargets, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
-import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
+import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
+import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
+import { projectRailItems } from "./shellV2ProjectRailLogic";
 import { ShellV2RightStack } from "./ShellV2RightStack";
 
 const subscribeShell = (notify: () => void) => {
@@ -284,9 +286,12 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic }: {
+export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, onProject, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic }: {
   project: { id: string; name: string } | null;
-  projectIds: readonly string[];
+  projectViews: TeamView[];
+  projectFolders: FolderDef[];
+  needsProjectIds: string[];
+  onProject: (id: string) => void;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
@@ -310,6 +315,7 @@ export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   return (<>
+    <ShellV2ProjectRail projects={projectRailItems(projectViews, projectFolders, needsProjectIds, feed.status)} activeId={project?.id ?? null} onProject={onProject} />
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
       <header className="shell-v2-header">
         <span className="shell-v2-slot-mascot" data-weird-slot="mascot" aria-hidden="true" />
@@ -333,7 +339,7 @@ export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel
       </header>
       <ShellV2StationStrip project={project} owner={owner} />
     </section>
-    <ShellV2PromiseTrack key={project?.id ?? ""} owner={owner} project={project} projectIds={projectIds}
+    <ShellV2PromiseTrack key={project?.id ?? ""} owner={owner} project={project} projectIds={projectViews.map(({ team }) => team.id)}
       feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
       laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />
     <ShellV2RightStack key={project?.id} projectId={project?.id ?? null} onOpenLane={onOpenLane} />

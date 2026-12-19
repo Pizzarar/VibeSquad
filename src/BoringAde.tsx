@@ -1129,6 +1129,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
     // Multiple projects can stay expanded: keep the one we leave open.
     setMode("project");
   };
+  const openProjectOverview = (id: string) => { setOverviewTab("overview", id); openProject(id); };
   const isOn = (v: TeamView, key: string) => sel.rowKey === `${v.team.id}|${key}`;
   const workerRow = (v: TeamView, pin: Pin, laneId: string, w: Pin["workers"][number], testPrefix = "boring-worker") => (
     <button key={w.agent.id} type="button" className={workerRowCls(isOn(v, "worker:" + w.agent.id), w)} data-testid={`${testPrefix}-${w.agent.id}`} aria-current={isOn(v, "worker:" + w.agent.id) ? "true" : undefined} onClick={() => openTarget(v, pin, laneId, { role: "worker", agentId: w.agent.id })}>
@@ -1288,14 +1289,18 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         onLeave={ownerCanLeave ? trigger => openShellDialog("leave", trigger) : undefined}
         onReturn={owner ? trigger => openShellDialog("return", trigger) : undefined}
         onUsage={() => setMode("usage")} onSettings={onSettings}
-        onProject={id => { setOverviewTab("overview", id); openProject(id); }}
+        onProject={openProjectOverview}
         onLane={() => {
           if (currentConv && view) openLane(view, currentConv);
           else if (selectedLaneId === "_bugs") pickBugs();
         }}
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />
-      {shellV2 && <BoringShellV2 project={shellProject} projectIds={allViews.map(({ team }) => team.id)} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+        needsProjectIds={[
+          ...decisionScope.portfolioItems.map(item => item.squad),
+          ...pendingAttention.map(row => row.teamId),
+        ]} onProject={openProjectOverview}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedWork?.workId ?? null} work={selectedWork} setSelected={setShellCardId}
@@ -1399,7 +1404,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}
               renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}
               onOpenDecide={id => { setDecisionProject(id); setMode("decisions"); }}
-              onOpenProject={id => { setOverviewTab("overview", id); openProject(id); }} />
+              onOpenProject={openProjectOverview} />
           </div>
         )}
         {!opening && returnView && (
