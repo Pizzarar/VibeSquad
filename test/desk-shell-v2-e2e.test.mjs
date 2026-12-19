@@ -106,7 +106,7 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await id("boring-spend-usd").innerText(), "$313 / $600");
         assert.equal(await id("boring-spend-tokens").innerText(), "1.2M / 2M tok");
         // The frame and the bar fit the window: nothing scrolls sideways or is clipped.
-        const fits = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame button, .station-spend, .shell-v2-frame [data-weird-slot]")]
+        const fits = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame button:not(.shell-v2-station-strip button), .station-spend, .shell-v2-frame [data-weird-slot]")]
           .filter(node => { const r = node.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth + 0.5 || r.width === 0; }).length);
         assert.equal(fits, 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

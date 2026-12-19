@@ -1,0 +1,73 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { activeTabId, getPanes, openAgent, resolveTabKind } from "../src/panes.ts";
+import { stationTabs } from "../src/stations/catalog.ts";
+import { getStations, registerStation } from "../src/stations/index.ts";
+import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+test("station catalog and body registry keep the mock order and support replacing a descriptor by id", () => {
+  assert.deepEqual(stationTabs.map(tab => tab.n), [...Array(15).keys()]);
+  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 15);
+  const descriptor = { ...stationTabs[5], Body: () => null };
+  registerStation({ ...stationTabs[8], Body: () => null });
+  registerStation(descriptor);
+  registerStation({ ...descriptor, label: "Updated Wireframe" });
+  assert.deepEqual(getStations().map(station => station.label), ["Updated Wireframe", "Usage"]);
+});
+
+test("wireframe mock and screen tabs route to different payloads without changing agent tabs", () => {
+  openAgent("agent-123");
+  assert.equal(resolveTabKind(activeTabId(getPanes())), null);
+  openAgent("wireframe:settings", "other");
+  assert.deepEqual(resolveTabKind(activeTabId(getPanes())), { kind: "wireframe", screenId: "settings" });
+  assert.deepEqual(resolveTabKind("wireframe:mock:artifact-1"), { kind: "wireframe", artifactId: "artifact-1" });
+  assert.deepEqual(resolveTabKind("station:blueprint"), { kind: "station", stationId: "blueprint" });
+  for (const empty of ["wireframe:", "wireframe:mock:", "station:", null]) assert.equal(resolveTabKind(empty), null);
+  assert.equal(getPanes().leftActiveId, "agent-123");
+});
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+test("station takeover preserves the track and attention, renders Live and Next, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
+      defaultTimeout: 8_000,
+    });
+    const strip = page.getByTestId("shell-v2-station-strip");
+    await strip.waitFor();
+    assert.equal(await strip.getByRole("button").count(), 15);
+    const panel = page.getByTestId("shell-v2-station-panel");
+    const attention = page.locator('[aria-labelledby="shell-v2-attention-title"]');
+    const monitor = page.locator(".shell-v2-center");
+    const usage = strip.getByRole("button", { name: "Usage", exact: true });
+    await usage.click();
+    await panel.getByText("Live", { exact: true }).waitFor();
+    assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
+    if (await attention.count()) assert.equal(await attention.isVisible(), true);
+    if (await monitor.count()) assert.equal(await monitor.isVisible(), false);
+    const wireframe = strip.getByRole("button", { name: "Wireframe, Next" });
+    await wireframe.click();
+    await panel.getByText("This station is coming next.").waitFor();
+    assert.equal(await panel.getByRole("button", { name: "Send hit" }).isDisabled(), true);
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    const tryTab = strip.getByRole("button", { name: "Try", exact: true });
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
+    assert.equal(await tryTab.evaluate(node => document.activeElement === node), true);
+
+    // Resize the strip itself to the narrowest desktop fallback. A real phone uses PhoneCockpit.
+    await strip.evaluate(node => { node.style.width = "320px"; node.style.boxSizing = "border-box"; });
+    const squad = strip.getByRole("button", { name: "Squad", exact: true });
+    await squad.click();
+    await panel.getByText("Live", { exact: true }).waitFor();
+    assert.equal(await strip.evaluate(node => node.scrollWidth > node.clientWidth && node.scrollLeft > 0), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  });
+});

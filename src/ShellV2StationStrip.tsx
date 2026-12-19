@@ -1,0 +1,90 @@
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+import { bustUrl } from "./boringBusts";
+import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
+import { ShellV2StationFrame } from "./ShellV2StationFrame";
+import { stationTabs } from "./stations/catalog";
+import { getStations } from "./stations";
+import "./stations/builtins";
+import "./shellV2Stations.css";
+
+const readActiveTab = () => activeTabId(getPanes());
+
+export function ShellV2StationStrip({ project, owner }: {
+  project: { id: string; name: string } | null;
+  owner: boolean;
+}) {
+  const strip = useRef<HTMLDivElement>(null);
+  const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
+  const route = resolveTabKind(routeId);
+  const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
+  if (selection && selection.routeId !== routeId) setSelection(undefined);
+  const [host, setHost] = useState<Element | null>(null);
+  const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
+  const tab = stationTabs.find(item => item.id === selected) ?? stationTabs[0];
+  const stations = getStations();
+  const station = stations.find(item => item.id === tab.id);
+  const open = tab.id !== "try";
+
+  const focusTab = useCallback((id: string) => {
+    strip.current?.querySelector<HTMLButtonElement>(`#station-tab-${id}`)?.focus();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const app = strip.current?.closest(".boring-app");
+    const main = app?.querySelector(":scope > .boring-main");
+    if (!app || !main) return;
+    const place = () => setHost(main.querySelector(":scope > .shell-v2-workspace") ?? main);
+    place();
+    const observer = new MutationObserver(place);
+    observer.observe(main, { childList: true });
+    return () => observer.disconnect();
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setSelection({ id: "try", routeId });
+      focusTab("try");
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, routeId, focusTab]);
+
+  return <>
+    <div ref={strip} className="shell-v2-station-strip" role="group" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
+      onKeyDown={event => {
+        const index = stationTabs.findIndex(item => `station-tab-${item.id}` === (event.target as HTMLElement).id);
+        if (index < 0) return;
+        const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+        const count = stationTabs.length;
+        const next = step ? (index + step + count) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : -1;
+        if (next < 0) return;
+        event.preventDefault();
+        focusTab(stationTabs[next].id);
+      }}>
+      {stationTabs.map(item => {
+        const next = item.id !== "try" && !stations.some(entry => entry.id === item.id);
+        return <button type="button" key={item.id} id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
+          aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine}
+          onClick={() => setSelection({ id: item.id, routeId })}>
+          <img src={bustUrl(item.role)} alt="" width={20} height={20} />
+          {item.label}
+          {next && <i aria-hidden="true" />}
+        </button>;
+      })}
+    </div>
+    {open && host?.isConnected && createPortal(
+      <ShellV2StationFrame key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
+        project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner}
+        screenId={tab.id === route?.kind ? route?.screenId : undefined}
+        artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />,
+      host,
+    )}
+  </>;
+}
