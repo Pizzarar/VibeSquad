@@ -17,8 +17,8 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
-import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
-import { usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { physical, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
@@ -292,7 +292,9 @@ export function stripProviderEnv(provider, env) {
   if (keys) for (const key of Object.keys(env)) if (keys.includes(key.toUpperCase())) delete env[key];
 }
 
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null } = {}) {
+// roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
+// platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, platform = process.platform } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const readOnly = PROVIDERS[id]?.readOnlyWorker;
@@ -310,14 +312,29 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
+      // strictMode: a readOnlyModes mode (grok ask) is confirmed before any prompt and denies every ACP permission.
+      // Other readOnlyWorker modes (grok default for Review/Pre-check, idea-2839) keep the shell; reviewToolRefusal and
+      // the read-only git shim (applyReadOnlyGitShim) deny file and git writes.
+      let strictMode = false;
       if (readOnly) {
         const profile = String(meta.profile ?? meta.labels?.profile ?? '').trim().toLowerCase();
-        const modes = PROVIDERS[id].roleModes;
+        const modes = roleModes ?? PROVIDERS[id].roleModes;
         if (!isWorkerAgent(meta) || !Object.hasOwn(modes, profile)) {
           throw new Error(`${id} requires a Review or Pre-check worker`);
         }
-        meta = { ...meta, acpMode: modes[profile] };
-        env = { ...(env ?? process.env), VS_ROLE: 'worker' };
+        const strictModes = PROVIDERS[id].readOnlyModes ?? [];
+        // win32 (1219C-G review M2): applyGitShim is a no-op there, so the VS_GIT_READ_ONLY layer is absent. Until a
+        // Windows shim exists a readOnlyWorker keeps the strict path (first readOnlyModes mode: no shell permission).
+        if (platform === 'win32' && !strictModes.length) throw new Error(`${id} has no strict read-only mode for Windows`);
+        const winStrict = platform === 'win32' && !strictModes.includes(modes[profile]);
+        meta = { ...meta, acpMode: winStrict ? strictModes[0] : modes[profile] };
+        strictMode = strictModes.includes(meta.acpMode);
+        // GIT_OPTIONAL_LOCKS=0: git status / describe never refresh (rewrite) the index for a read-only worker.
+        env = { ...(env ?? process.env), VS_ROLE: 'worker', [GIT_READ_ONLY_ENV]: '1', GIT_OPTIONAL_LOCKS: '0' };
+        // 1219C-G grok r3 H1: read-only by construction. The generated shim first on PATH fixes the flag and the check's node
+        // itself, so the worker's `env -u VS_GIT_READ_ONLY git ...` still runs the helper-off plan. Throws (no start) if it
+        // cannot be written. win32 runs the strict mode above instead.
+        if (platform !== 'win32') applyReadOnlyGitShim(env, { platform });
         stripProviderEnv(id, env);
       }
       if (grok) {
@@ -475,7 +492,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const u = m.params?.update ?? {};
           switch (u.sessionUpdate) {
             case 'current_mode_update':
-              if (!readOnly || !sessionId || m.params.sessionId !== sessionId) break;
+              if (!strictMode || !sessionId || m.params.sessionId !== sessionId) break;
               reportedMode = u.currentModeId;
               wakeModeCheck?.();
               if (sessionReady && !stopped && reportedMode !== meta.acpMode) {
@@ -526,11 +543,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            // Deny every request for read-only workers, including missing or unknown tool kinds.
-            const why = readOnly ? 'Read-only worker cannot grant ACP tool permissions'
+            // A strict read-only mode denies every request, including missing or unknown tool kinds. A read-only worker answers
+            // only requests for its own session (1219C-G sol M1): another session's tool call was never judged in this cwd.
+            const why = strictMode ? 'Read-only worker cannot grant ACP tool permissions'
+              : readOnly && (!sessionId || m.params?.sessionId !== sessionId) ? 'Read-only worker refused a permission request for another session'
+              : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
-            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode);
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: Boolean(readOnly) });
             emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });
           }
           write({ id: m.id, result });
@@ -712,13 +732,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const modes = (s.modes?.availableModes ?? []).map((m) => m.id);
         let mode = reportedMode ?? s.modes?.currentModeId;
         // Never send a prompt in the default mode when a mandatory mode is absent or rejected.
-        if (readOnly && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
+        if (strictMode && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
         if (meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
         if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
           try {
             reportedMode = undefined;
             const state = await request('session/set_mode', { sessionId, modeId: meta.acpMode });
-            if (readOnly) {
+            if (strictMode) {
               // Require positive confirmation. current_mode_update can arrive
               // on either side of an empty RPC acknowledgement.
               const current = replyMode(state);
@@ -736,7 +756,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             }
             mode = meta.acpMode;
           } catch (e) {
-            if (readOnly) throw e;
+            if (strictMode) throw e;
             emit('stderr', { line: `set_mode ${meta.acpMode} failed: ${e.message}` });
           }
         }
@@ -982,8 +1002,11 @@ export function acpMcpServer(spec, env = {}) {
 // (docs/lanes/model-agnostic-ops/SPEC.md, Workarounds).
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
 // (e.g. "default") never denies, it is the provider's ACP mode.
-function permissionOutcome(params, mode) {
+// onceOnly (a read-only worker, 1219C-G sol M1): only allow_once. allow_always would let the provider run later calls
+// of that kind without asking, past reviewToolRefusal; a request with no allow_once option is cancelled.
+function permissionOutcome(params, mode, { onceOnly = false } = {}) {
   if (mode === 'deny') return { outcome: { outcome: 'cancelled' } };
-  const opt = (params?.options ?? []).find((o) => o.kind === 'allow_once') ?? (params?.options ?? []).find((o) => String(o.kind).startsWith('allow'));
+  const options = Array.isArray(params?.options) ? params.options : [];
+  const opt = options.find((o) => o?.kind === 'allow_once') ?? (onceOnly ? null : options.find((o) => String(o?.kind).startsWith('allow')));
   return opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } };
 }

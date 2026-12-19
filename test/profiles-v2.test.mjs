@@ -641,6 +641,6 @@ test("only the implicit pre-Grok Review default gains the subscription pool", ()
   const providers = [A, C, "opencode-go", "codex"];
   const migrated = normalizeRoles({ review: { providers } }).review;
   assert.deepEqual(migrated.providers, [...providers, "grok-sub"]);
-  assert.equal(migrated.modes["grok-sub"].modeId, "ask");
+  assert.equal(migrated.modes["grok-sub"].modeId, "default");
   assert.deepEqual(normalizeRoles({ review: { providers, providersExplicit: true } }).review.providers, providers);
 });
