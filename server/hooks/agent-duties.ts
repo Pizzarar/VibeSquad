@@ -1727,22 +1727,40 @@ export function snapshotIntoBrief(
  * Profile notes (stored in profiles.json, so old installs keep the old text) repeat the
  * R1-R7 rules that EVERYONE_LAYER already injects. Drop those lines so each rule appears once.
  */
-export function dedupeNotesAgainst(notes: string, prefix: string): string {
+function noteKeeper(prefix: string): (l: string) => boolean {
   const tags = new Set([...prefix.matchAll(/^- (R[\d/R]+)\b/gm)].map((m) => m[1]));
   // E2 (@per): the list marker is not part of the rule ("- rule" in the pack equals "rule" in a profile note).
   const bare = (l: string) => l.trim().replace(/^[-*]\s+/, "");
   const lines = new Set(prefix.split("\n").map(bare));
-  return notes
-    .split(/\r?\n/)
-    .filter((l) => {
-      const t = l.trim();
-      if (!t) return true;
-      if (lines.has(bare(t))) return false;
-      const m = t.match(/^[-*]\s*\**(R[\d/R]+)\b/);
-      return !(m && tags.has(m[1]));
-    })
-    .join("\n")
-    .trim();
+  return (l) => {
+    const t = l.trim();
+    if (!t) return true;
+    if (lines.has(bare(t))) return false;
+    const m = t.match(/^[-*]\s*\**(R[\d/R]+)\b/);
+    return !(m && tags.has(m[1]));
+  };
+}
+
+export function dedupeNotesAgainst(notes: string, prefix: string): string {
+  const keep = noteKeeper(prefix);
+  return notes.split(/\r?\n/).filter(keep).join("\n").trim();
+}
+
+/**
+ * E4 owner switch: a core-rendered prompt was deduped against the core rule block, so lines that only the
+ * full block covers (R3 etc.) were kept. Going back to full drops those lines again so the bytes match a
+ * fresh full compose. Swaps the leading core block for the full one, then filters the rest by the full prefix.
+ */
+export function restoreFullFromCore(sys: string, coreBlock: string, fullBlock: string, fullPrefix: string): string {
+  const at = sys.indexOf(coreBlock);
+  if (at < 0) return sys;
+  const keep = noteKeeper(fullPrefix);
+  let tail = sys.slice(at + coreBlock.length);
+  // The role pack / studio duties after the rule block are part of the prefix itself: keep them verbatim.
+  const packs = fullPrefix.startsWith(fullBlock) ? fullPrefix.slice(fullBlock.length) : "";
+  const kept = packs && tail.startsWith(packs) ? packs : "";
+  tail = tail.slice(kept.length);
+  return sys.slice(0, at) + fullBlock + kept + tail.split("\n").filter(keep).join("\n");
 }
 
 /**
@@ -4101,8 +4119,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         });
         const renderedArm = rawSysPrompt.includes(EVERYONE_LAYER) ? "full"
           : rawSysPrompt.includes(CORE_WORKER_RULES) ? "core" : "";
-        let workerPrefixArm = prefixUnit ? renderedArm : "";
-        if (prefixUnit && paseoApi && !renderedArm) {
+        // Source of a carried core prompt = its carried labels, never the prompt bytes. A trial-rendered prompt
+        // (trial label, no formal label) is not a formal assignment: the formal arm is resolved from the roster.
+        const carriedLabel = (k: string) => reqLabels[k] !== undefined || config.labels?.[k] !== undefined;
+        const trialRendered = renderedArm === "core" && carriedLabel(WORKER_PREFIX_TRIAL_LABEL) && !carriedLabel(WORKER_PREFIX_LABEL);
+        let workerPrefixArm = prefixUnit && !trialRendered ? renderedArm : "";
+        if (prefixUnit && paseoApi && (!renderedArm || trialRendered)) {
           try {
             const roster = await workerRoster(paseoApi, true);
             workerPrefixArm = decideWorkerPrefix(workerPrefixMode, prefixUnit, roster.values());
@@ -4130,7 +4152,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
         // Owner-only trial switch: bypasses the date gate only, never enrolls in the formal cohort.
-        const trialUnit = !prefixUnit && readWorkerPrefixTrial() ? workerPrefixTrialUnit({
+        // Trial label follows the rendered arm: a prompt already rendered full (composed while OFF) is never labeled.
+        const trialUnit = !prefixUnit && renderedArm !== "full" && readWorkerPrefixTrial() ? workerPrefixTrialUnit({
           role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
           team: spawnTeamId, lane: crunchLane,
           workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
@@ -4161,8 +4184,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let bootPluginChars = 0;
         let bootBriefChars = 0;
         let bootArtifactChars = 0;
-        if (renderedArm === "core" && !renderArm) {
-          next.systemPrompt = rawSysPrompt.replace(CORE_WORKER_RULES, () => EVERYONE_LAYER);
+        if (renderedArm === "core" && renderArm !== "core") {
+          next.systemPrompt = restoreFullFromCore(rawSysPrompt, CORE_WORKER_RULES, EVERYONE_LAYER, prefix);
           changed = true;
         }
         if (prefix && !renderedArm) {

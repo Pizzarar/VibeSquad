@@ -2948,6 +2948,66 @@ test("E4 owner switch: trial core before the date gate, trial labels only, off r
   })(),
 );
 
+test("E4 owner switch transitions: exact bytes OFF->ON pre-gate, ON->OFF, trial re-entry at the gate", (t) =>
+  withEnv(async ({ briefRoot }) => {
+    const agents = new Map<string, any>();
+    const h = harness(agents, { briefRoot });
+    const spawn = (req: any) => h.beforeCreate(req, true);
+    const oldMode = process.env.VS_WORKER_PREFIX_ARM;
+    const cohort = ["vs.worker_prefix", "vs.worker_prefix_unit"];
+    const trial = ["vs.worker_prefix_trial", "vs.worker_prefix_trial_unit"];
+    const r3 = EVERYONE_LAYER.split("\n").find((l) => l.startsWith("- R3"))!;
+    const request = () => ({
+      config: { cwd: CWD, provider: "antigravity-cli", profile: "Implement - Sonnet", systemPrompt: `Unit brief\n${r3}\nTail`, labels: { branch: "e4x" } },
+      env: { VS_ROLE: "worker", VS_LANE: "feat-alpha", VS_STAKES: "mechanical" },
+    });
+    try {
+      (h.stop as any).setPaseo({ agents: { list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }) } });
+      delete process.env.VS_WORKER_PREFIX_ARM;
+      writeWorkerPrefixTrial(false);
+      const baseline = await spawn(request());
+      const baseBytes = baseline.config.systemPrompt;
+      // M1: composed while OFF (full), re-entering ON before the gate: no trial label, same bytes
+      writeWorkerPrefixTrial(true);
+      const m1 = await spawn(baseline);
+      assert.equal(m1.config.systemPrompt, baseBytes);
+      for (const k of [...trial, ...cohort]) { assert.equal(m1.labels?.[k], undefined, k); assert.equal(m1.config.labels?.[k], undefined, k); }
+      // fresh ON gives core with trial labels only
+      const on = await spawn(request());
+      assert.ok(!on.config.systemPrompt.includes(EVERYONE_LAYER));
+      assert.equal(on.labels["vs.worker_prefix_trial"], "owner");
+      for (const k of cohort) assert.equal(on.labels[k], undefined);
+      // M2: ON -> OFF restores exactly the fresh baseline bytes
+      writeWorkerPrefixTrial(false);
+      const off = await spawn(on);
+      assert.equal(off.config.systemPrompt, baseBytes);
+      for (const k of [...trial, ...cohort]) { assert.equal(off.labels?.[k], undefined, k); assert.equal(off.config.labels?.[k], undefined, k); }
+      // H1: trial-rendered request re-entering at the date gate with formal mode full: formal full, cohort labels, full bytes
+      writeWorkerPrefixTrial(true);
+      const trialReq = await spawn(request());
+      process.env.VS_WORKER_PREFIX_ARM = "full";
+      t.mock.method(Date, "now", () => Date.parse("2027-01-02T00:00:00Z"));
+      const gate = await spawn(trialReq);
+      assert.equal(gate.config.systemPrompt, baseBytes);
+      assert.equal(gate.labels["vs.worker_prefix"], "full");
+      assert.equal(gate.config.labels["vs.worker_prefix"], "full");
+      for (const k of trial) { assert.equal(gate.labels[k], undefined, k); assert.equal(gate.config.labels[k], undefined, k); }
+      // a roster unit already matching this unit as core must not capture the carried trial request
+      agents.set("peer", { id: "peer", labels: { "vs.worker_prefix": "core", "vs.worker_prefix_unit": gate.labels["vs.worker_prefix_unit"] } });
+      const withPeer = await spawn(trialReq);
+      assert.equal(withPeer.labels["vs.worker_prefix"], "core", "formal arm comes from the roster, not the carried trial bytes");
+      assert.equal(withPeer.config.labels["vs.worker_prefix"], "core");
+      assert.equal(withPeer.config.systemPrompt, trialReq.config.systemPrompt, "formal core bytes equal the fresh core render");
+      for (const k of trial) assert.equal(withPeer.labels[k], undefined, k);
+    } finally {
+      writeWorkerPrefixTrial(false);
+      if (oldMode === undefined) delete process.env.VS_WORKER_PREFIX_ARM;
+      else process.env.VS_WORKER_PREFIX_ARM = oldMode;
+      h.stop?.();
+    }
+  })(),
+);
+
 test("E4 worker prefix labels and prompt survive re-entry and roster rework", (t) =>
   withEnv(async ({ briefRoot }) => {
     const agents = new Map<string, any>();
