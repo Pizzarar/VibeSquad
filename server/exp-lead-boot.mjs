@@ -23,7 +23,8 @@ export function clipSummary(text, pointer, max = LEAD_BOOT_CLIP_CHARS) {
   const t = String(text ?? "");
   if (t.length <= max) return t;
   const cut = t.lastIndexOf("\n", max);
-  return `${t.slice(0, cut > max / 2 ? cut : max)}\n[... ${t.length - max} more chars not shown; read ${pointer}]`;
+  const kept = t.slice(0, cut > max / 2 ? cut : max);
+  return `${kept}\n[... ${t.length - kept.length} more chars not shown; read ${pointer}]`;
 }
 
 const leadsOfLane = (agents, { lane, team }) => (agents ?? []).map((a) => a?.agent ?? a).filter((a) => {
@@ -37,7 +38,8 @@ const leadsOfLane = (agents, { lane, team }) => (agents ?? []).map((a) => a?.age
  */
 export function decideLeadBoot({ mode = "", oldLead, agents, lane, team } = {}) {
   const m = norm(mode);
-  if (!m || m === "off" || m === "0") return "";
+  // Validate the mode first: an unrecognized one is off, even when the predecessor carries an arm.
+  if (!m || (m !== "alternate" && !normalizeLeadBoot(m))) return "";
   try {
     const inherited = normalizeLeadBoot(oldLead?.labels?.[LEAD_BOOT_LABEL]);
     if (inherited) return inherited;

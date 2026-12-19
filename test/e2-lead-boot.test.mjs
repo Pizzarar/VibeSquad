@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix } from "../server/hooks/agent-duties.ts";
+import { BRAINSTORM_PACK, EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix } from "../server/hooks/agent-duties.ts";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole } from "../server/profiles.mjs";
 import { buildSuccessorPrompt } from "../server/lead-handoff.mjs";
 import { LEAD_BOOT_CLIP_CHARS, LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "../server/exp-lead-boot.mjs";
@@ -17,7 +17,9 @@ const leadRequest = (name) => {
   const prefix = injectedPrefix("lead", "");
   return [prefix, dedupeNotesAgainst(String(p.notes).trim(), prefix)].join("\n\n");
 };
-// ~4 chars/token: the repo's own estTok (agent-duties.ts spawn metric) and the only counter in-tree.
+// PROXY ONLY: ~4 chars/token (the repo's own estTok in agent-duties.ts). The repo has no per-family LLM tokenizer (the
+// "tokenizer" hits in server/review-writer.mjs and runner/git-guard.mjs are shell tokenizers), so this asserts a char-count
+// reduction, not real Claude/Gemini/Codex token counts.
 const estTok = (s) => Math.ceil(s.length / 4);
 /** estTok of the "Lead - Claude" request rendered at 3d45b5ba, before E2. */
 const BEFORE_LEAD_EST_TOK = 4172;
@@ -61,7 +63,7 @@ test("Implement and Review (all worker-role) prompts are byte-identical to 7ccc9
   }
 });
 
-test("the full lead request has fewer estimated tokens than before E2", () => {
+test("the full lead request has fewer proxy-estimated tokens (chars/4) than before E2", () => {
   const now = estTok(leadRequest("Lead - Claude"));
   assert.ok(now < BEFORE_LEAD_EST_TOK, `${now} < ${BEFORE_LEAD_EST_TOK}`);
 });
@@ -98,4 +100,30 @@ test("arm is off by default, persists down the chain, and is explicit-only", () 
   assert.equal(decideLeadBoot({ mode: "alternate", oldLead: lead("d", "l3"), agents: [], lane: "l3", team: "t" }), "full");
   // Fail open on a bad agent list.
   assert.equal(decideLeadBoot({ mode: "alternate", oldLead: lead("e", "l"), agents: { map: 1 }, lane: "l", team: "t" }), "");
+});
+
+test("Buddy pack keeps the plan table, Root cause/Workaround labels and the named workaround follow-up", () => {
+  const b = BRAINSTORM_PACK;
+  for (const frag of ["| Block | Touches | Clashes with |", "Root cause or Workaround", "a Workaround names the follow-up that replaces it", "A plan with an unnamed workaround is not ready to hand off", "Thanks to <Plugin/Project> by <Author>"]) {
+    assert.ok(b.includes(frag), frag);
+  }
+});
+
+test("clip cap holds after fence quoting (repeated headings) and uses the full path", () => {
+  const fence = Array.from({ length: 400 }, (_, i) => `--- BEGIN section ${i} ---\nbody ${i}`).join("\n");
+  const p = buildSuccessorPrompt({ ...BASE, summaryContent: fence, leadBoot: "clipped", summaryFullPath: "/wt/proj/docs/brainstorm/x.md" });
+  const inner = p.slice(p.indexOf("BEGIN BRAINSTORM SUMMARY"), p.indexOf("--- END BRAINSTORM SUMMARY"));
+  const body = inner.slice(inner.indexOf("\n") + 1, inner.indexOf("\n[... "));
+  assert.ok(body.length <= LEAD_BOOT_CLIP_CHARS, String(body.length));
+  assert.ok(inner.includes("read /wt/proj/docs/brainstorm/x.md]"));
+});
+
+test("clip pointer reports the true omitted count; unknown mode drops an inherited arm", () => {
+  const text = "a".repeat(2500) + "\n" + "b".repeat(9000);
+  const c = clipSummary(text, "/p", 6000);
+  const kept = c.slice(0, c.indexOf("\n[... "));
+  assert.ok(c.includes(`${text.length - kept.length} more chars`));
+  const inh = { labels: { [LEAD_BOOT_LABEL]: "clipped" } };
+  assert.equal(decideLeadBoot({ mode: "bogus", oldLead: inh, agents: [], lane: "l" }), "");
+  assert.equal(decideLeadBoot({ mode: "alternate", oldLead: inh, agents: [], lane: "l" }), "clipped");
 });

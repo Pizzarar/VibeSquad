@@ -768,6 +768,7 @@ export function buildSuccessorPrompt({
   packetPath,
   packetContent,
   summaryPath,
+  summaryFullPath = "",
   summaryContent,
   latestPlan,
   openWorkers = [],
@@ -810,7 +811,10 @@ export function buildSuccessorPrompt({
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
-    defangPromptFences(leadBoot === "clipped" ? clipSummary(String(summaryContent ?? "").trim(), summaryPath) : String(summaryContent ?? "").trim()),
+    // E2: quote fences first, then clip, so the quoting cannot push the clipped text past the cap.
+    leadBoot === "clipped"
+      ? clipSummary(defangPromptFences(String(summaryContent ?? "").trim()), summaryFullPath || summaryPath)
+      : defangPromptFences(String(summaryContent ?? "").trim()),
     `--- END BRAINSTORM SUMMARY ---`,
     ...(String(steer ?? "").trim()
       ? ["", "--- BEGIN OVERLORD STEER ---", defangPromptFences(String(steer).trim().slice(0, 2000)), "--- END OVERLORD STEER ---"]
@@ -1347,6 +1351,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       packetPath,
       packetContent,
       summaryPath: summary.path,
+      summaryFullPath: summary.fullPath,
       summaryContent: summary.content,
       latestPlan,
       openWorkers: chipsLane ? [] : openWorkers, // pilot: the roster comes from the capped chips only
