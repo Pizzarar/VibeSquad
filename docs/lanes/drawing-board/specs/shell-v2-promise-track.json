@@ -1,0 +1,745 @@
+{
+  "version": 1,
+  "screen": "shell-v2-promise-track",
+  "sourceFiles": [
+    "src/BoringShellV2.tsx",
+    "src/boringShellV2.css",
+    "src/shellV2Logic.ts",
+    "src/ChatPromiseStatus.tsx"
+  ],
+  "viewport": {
+    "label": "Shell v2 frame; width follows the container `boring-shell`, narrow layout at max-width 52rem (832px)",
+    "container": "boring-shell"
+  },
+  "states": {
+    "empty": "track.total === 0 (or not owner / loading / loadError): sets data-empty on the track; the summary/picker/segments are replaced by the empty message",
+    "empty-load-error": "empty AND loadError at any width (incl. below 768px where data-compact-error is off): Retry is rendered (BoringShellV2.tsx:297) and message reads 'Could not load Promise progress.'; vignette stays unless compact-error also applies",
+    "compact-error": "workspace && loadError: sets data-compact-error on the track; empty message is one row with Retry, vignette hidden",
+    "picker-open": "pickerOpen true: the card list drops below the Cards button (wide) or spans the track (narrow)",
+    "narrow": "container max-width 52rem: the track row wraps; segments take a full second row; picker list spans the track",
+    "folded": "work.length > 24 and done > 1: finished segments fold into one '<n> done' chip"
+  },
+  "root": {
+    "id": "promise-track",
+    "kind": "track",
+    "testid": "shell-v2-track",
+    "sourceFile": "src/BoringShellV2.tsx",
+    "selector": ".shell-v2-track",
+    "attrs": {
+      "data-empty": "present in empty state",
+      "data-compact-error": "present in compact-error state"
+    },
+    "anchor": {
+      "mode": "flow"
+    },
+    "size": {
+      "w": "fill",
+      "h": "hug"
+    },
+    "layout": {
+      "padding": [
+        0,
+        12,
+        4,
+        12
+      ],
+      "gap": 0
+    },
+    "tokens": [
+      "--border"
+    ],
+    "notes": "Second child of .shell-v2-frame (below the 48px header). Full width. position: relative so the stamp slot can pin to it. 1px top border in --border. Padding 0 12px 4px. Children stack vertically: chrome slot (6px) then the row; the stamp slot is absolutely placed.",
+    "children": [
+      {
+        "id": "chrome-slot",
+        "kind": "slot",
+        "attrs": {
+          "data-weird-slot": "chrome",
+          "aria-hidden": "true"
+        },
+        "selector": ".shell-v2-slot-chrome",
+        "anchor": {
+          "mode": "flow"
+        },
+        "size": {
+          "w": "fill",
+          "h": 6
+        },
+        "tokens": [
+          "--surface-sunken"
+        ],
+        "notes": "Weird-layer slot (contract for @art U7). Left empty; display block, overflow hidden, pointer-events none. A ::before draws a 1px line at its top in --surface-sunken. Controls never live inside a slot."
+      },
+      {
+        "id": "track-row",
+        "kind": "row",
+        "selector": ".shell-v2-track-row",
+        "anchor": {
+          "mode": "flow"
+        },
+        "size": {
+          "w": "fill",
+          "h": "hug",
+          "minH": 32
+        },
+        "layout": {
+          "gap": 8,
+          "align": "center",
+          "justify": "start",
+          "wrap": false,
+          "padding": [
+            0,
+            80,
+            0,
+            0
+          ]
+        },
+        "notes": "Flex row, items centered, gap 8, min-width 0, min-height 32. padding-inline-end 80px (layout.padding is [top,end,bottom,start] = [0,80,0,0]; end follows writing direction) reserves room for the stamp slot (72px box + 8px). Flex order: title, summary, segments(order 1), picker(order 2) -- so on screen the picker button sits to the RIGHT of the segments. In the narrow layout the row wraps and segments take 100% basis.",
+        "states": {
+          "empty": {
+            "layout": {
+              "align": "end",
+              "gap": 8
+            },
+            "notes": "align-items: flex-end so the title baseline sits with the message; title gets padding-block-end 4px."
+          },
+          "compact-error": {
+            "layout": {
+              "align": "center"
+            },
+            "notes": "Overrides the empty state's flex-end back to center; title padding-block-end 0."
+          },
+          "narrow": {
+            "layout": {
+              "wrap": true
+            },
+            "notes": "flex-wrap: wrap; segments flex-basis 100% so they drop to their own full-width row under title+summary+picker."
+          }
+        },
+        "children": [
+          {
+            "id": "track-title",
+            "kind": "text",
+            "text": "Promise track",
+            "selector": "h2.shell-v2-track-title",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "hug",
+              "h": "hug"
+            },
+            "tokens": [
+              "--t-small",
+              "--text-2"
+            ],
+            "notes": "h2, flex none, margin 0, font-size --t-small, weight 600, color --text-2. Always shown, including empty state."
+          },
+          {
+            "id": "track-empty",
+            "kind": "column",
+            "selector": ".shell-v2-track-empty",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "hug",
+              "h": "hug"
+            },
+            "layout": {
+              "gap": 4,
+              "align": "start",
+              "padding": [
+                4,
+                0
+              ]
+            },
+            "tokens": [
+              "--text-2"
+            ],
+            "states": {
+              "empty": {
+                "hidden": false
+              },
+              "compact-error": {
+                "hidden": false,
+                "layout": {
+                  "gap": 8,
+                  "padding": 0
+                },
+                "notes": "display flex row, align center, gap 8, no block padding; contains message then Retry button."
+              }
+            },
+            "notes": "ONLY rendered in the empty state (hidden otherwise; it replaces summary/picker/segments). Grid, justify-items start, gap 4, min-width 0, padding-block 4, color --text-2. Contains: vignette slot, message, optional Retry. ROW HEIGHT: the 160x120 vignette slot is a real block-level grid child (display:block from the generic [data-weird-slot] rule; it is hidden only under data-compact-error), so in the plain empty state the track row grows to roughly 4 + 120 + 4 + gap 4 + message line (~20) + 4 = about 152px, NOT 32px. The title sits at the bottom (align-items flex-end, padding-block-end 4px) beside the message. Draw the empty 160x120 vignette box in the empty-state wireframe.",
+            "children": [
+              {
+                "id": "vignette-slot",
+                "kind": "slot",
+                "attrs": {
+                  "data-weird-slot": "vignette",
+                  "aria-hidden": "true"
+                },
+                "selector": ".shell-v2-slot-vignette",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": 160,
+                  "h": 120
+                },
+                "notes": "Weird-layer slot, empty. Hidden (display none) in compact-error.",
+                "states": {
+                  "compact-error": {
+                    "hidden": true,
+                    "notes": "display none under data-compact-error (css:241)."
+                  }
+                }
+              },
+              {
+                "id": "track-empty-message",
+                "kind": "text",
+                "testid": "shell-v2-track-empty",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug"
+                },
+                "tokens": [
+                  "--text-2"
+                ],
+                "text": "Promise progress is shown to the owner.",
+                "notes": "One of (first match wins): not owner -> 'Promise progress is shown to the owner.'; loadError -> 'Could not load Promise progress.'; no feed.status -> 'Loading Promise progress…'; noAuthorizedWork -> 'No authorized work in <scope>'; else 'No scheduled work in <scope> yet'. Appends ' · +<n> exploring' when track.exploring > 0. <scope> = project name or 'all projects'-style label from the shell. <scope> = project.name verbatim (e.g. 'VibeSquad'), or the lowercase literal 'all projects' on Home (the header <strong> shows 'All projects' capitalised; the empty message does not). Exact strings: 'No scheduled work in VibeSquad yet'; 'No authorized work in VibeSquad'; 'No scheduled work in all projects yet'; ' · +2 exploring' appended after it (space, middot, space). Text is 13px (--t-ui, line-height --lh-ui 20px) --text-2. Summary exact: '3/8 done · 1 blocked · 1 held · +2 exploring'; zero counts omitted, '<done>/<total> done' always present (total 0 shows the empty state instead)."
+              },
+              {
+                "id": "track-retry",
+                "kind": "button",
+                "text": "Retry",
+                "selector": ".shell-v2-link",
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug",
+                  "minH": 32
+                },
+                "tokens": [
+                  "--border",
+                  "--surface-2",
+                  "--text-1"
+                ],
+                "notes": "Only when loadError. Calls feed.refresh. Standard frame button: min-height 32, padding 3px 10px, 1px --border, radius 4, bg --surface-2, color --text-1, white-space nowrap; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1.",
+                "hidden": true,
+                "states": {
+                  "empty-load-error": {
+                    "hidden": false,
+                    "notes": "Empty state + loadError: Retry is shown even when data-compact-error is off (e.g. below 768px)."
+                  },
+                  "compact-error": {
+                    "hidden": false
+                  }
+                }
+              }
+            ],
+            "hidden": true
+          },
+          {
+            "id": "track-summary",
+            "kind": "button",
+            "testid": "shell-v2-track-summary",
+            "selector": ".shell-v2-summary",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "hug",
+              "h": "hug",
+              "minH": 32
+            },
+            "tokens": [
+              "--border",
+              "--surface-2",
+              "--text-1",
+              "--text-3"
+            ],
+            "text": "3/8 done · 1 blocked · 1 held · +2 exploring",
+            "notes": "Hidden in empty state. Flex none, tabular-nums. Text = '<done>/<total> done' then ' · <n> blocked', ' · <n> held', ' · +<n> exploring' (each only when > 0), then ' · all held' when the project is held and ' · not refreshed' when feed.error. Disabled (no jump target or no project): transparent bg and border, color --text-1, default cursor. Enabled: click selects the jump card (first blocked, else first active, else first held) and opens its lane; title attr 'Open <lane> (first blocked, running or held card)'. ENABLED look: the standard frame button: bg --surface-2, 1px solid --border, radius 4, color --text-1, padding 3px 10px, min-height 32, 13px text (--t-ui, inherited), nowrap, cursor pointer; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1. Disabled differs only in bg/border/cursor: transparent bg, transparent border, color stays --text-1 (the generic disabled --text-3 is overridden), cursor default.",
+            "states": {
+              "empty": {
+                "hidden": true,
+                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              },
+              "compact-error": {
+                "hidden": true,
+                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              }
+            }
+          },
+          {
+            "id": "track-segments",
+            "kind": "row",
+            "selector": ".shell-v2-segments[role=group]",
+            "attrs": {
+              "role": "group",
+              "aria-label": "Promise cards"
+            },
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "fill",
+              "h": "hug",
+              "minW": 0
+            },
+            "layout": {
+              "gap": 2,
+              "align": "center",
+              "overflow": "hidden"
+            },
+            "notes": "Flex 1 1 0 (takes all free width), order 1, gap 2, overflow hidden (excess segments clip; the picker is the way to reach them). One segment per scheduler work item, in scheduler order. Narrow layout: flex-basis 100%.",
+            "children": [
+              {
+                "id": "segment",
+                "kind": "segment",
+                "testid": "shell-v2-segment",
+                "selector": "button.shell-v2-segment",
+                "attrs": {
+                  "data-tone": "done|run|blocked|held|wait",
+                  "aria-pressed": "selected card",
+                  "aria-label": "<title>",
+                  "title": "<card name> · <lane> · <state>"
+                },
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": 24,
+                  "minW": 10,
+                  "minH": 24
+                },
+                "layout": {
+                  "padding": [
+                    5,
+                    0
+                  ]
+                },
+                "tokens": [
+                  "--text-3",
+                  "--st-done",
+                  "--st-run",
+                  "--st-err",
+                  "--st-attn",
+                  "--surface-3",
+                  "--text-1"
+                ],
+                "notes": "Repeated per work item (one block here stands for all). Button, flex 1 1 0 so all segments share width equally, min 10px wide, 24px tall, padding 5px 0, no border, radius 3, transparent bg. Contains one <i> bar: display block, height 100%, radius 2, 2px solid border in --seg, box-sizing border-box. --seg by tone: wait=--text-3 (default, hollow), done=--st-done, run=--st-run, blocked=--st-err, held=--st-attn. Shape as well as color: done = filled at 0.6 opacity; run = filled; blocked = 135deg stripes (3px --seg, 3px transparent); held = dashed border; wait = hollow. Selected (aria-pressed true): bg --surface-3 + 2px --text-1 outline offset -1. Hover: bg --surface-3. Click toggles selection (click again deselects). SELECTION: no card is selected by default; `selected` comes from the parent (picker click, summary jump, segment click). At most one segment has aria-pressed=true: bg --surface-3 on the 24px button box plus a 2px solid --text-1 outline, offset -1px (drawn inside the button edge, around the full 24px box). The inner bar is unchanged. DONE OPACITY: opacity 0.6 is on the inner <i> bar element itself, so both its --st-done fill and its 2px --st-done border are dimmed; the selected outline/bg on the button is NOT dimmed. STRIPES (blocked): background on the <i>: repeating-linear-gradient(135deg, --st-err 0 3px, transparent 3px 6px). Period is 6px along the 135deg gradient axis (3px color, 3px clear), so stripes are diagonal and the horizontal repeat is about 8.5px; the 2px solid --st-err border stays solid around it. HELD: same 2px border but dashed, no fill. WAIT: 2px solid --text-3 border, transparent fill. WIDTH RULE: flex 1 1 0, min-width 10px, NO max-width; with few cards each segment stretches: width = (free width - 2px*(n-1))/n, e.g. 3 cards in 480px free = ~159px each. When n*10 + gaps exceeds the free width the container clips (overflow hidden) and the rest are reachable only via the picker."
+              },
+              {
+                "id": "segment-fold",
+                "kind": "segment",
+                "text": "<n> done",
+                "selector": "span.shell-v2-segment.shell-v2-segment-fold",
+                "attrs": {
+                  "data-tone": "done",
+                  "title": "<n> finished",
+                  "class": "shell-v2-segment shell-v2-segment-fold"
+                },
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "fill",
+                  "h": 24,
+                  "minW": 10,
+                  "minH": 24
+                },
+                "layout": {
+                  "padding": [
+                    5,
+                    0
+                  ]
+                },
+                "tokens": [
+                  "--st-done",
+                  "--text-1",
+                  "--t-small"
+                ],
+                "states": {
+                  "folded": {
+                    "hidden": false
+                  }
+                },
+                "notes": "Only in the folded state (more than 24 work items and more than 1 done): a non-interactive span replacing all done segments, placed first. NOT a button, no testid. Live node carries BOTH classes `shell-v2-segment shell-v2-segment-fold` (BoringShellV2.tsx:329). CASCADE: `.shell-v2-frame .shell-v2-segment` (2 classes) beats `.shell-v2-segment-fold` (1 class) on every property both set, so the real box is the segment box: flex 1 1 0 (NOT flex none), min-width 10, min-height 24, height 24 (NOT auto), padding 5px 0 (NOT 2px 8px), border 0 (the 1px --st-done border LOSES), border-radius 3px, transparent bg. Only properties the segment rule does not set survive from the fold rule: max-width none, color --text-1, font-size --t-small (12px), white-space nowrap. Result: a flexible 24px-tall chip that shares width with the other segments (width = free/n like them), text '<n> done' unbordered, may clip when narrow.",
+                "hidden": true
+              }
+            ],
+            "states": {
+              "empty": {
+                "hidden": true,
+                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              },
+              "compact-error": {
+                "hidden": true,
+                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              }
+            }
+          },
+          {
+            "id": "picker",
+            "kind": "column",
+            "selector": ".shell-v2-picker",
+            "anchor": {
+              "mode": "flow"
+            },
+            "size": {
+              "w": "hug",
+              "h": "hug"
+            },
+            "notes": "Hidden in empty state. position: relative, flex none, order 2 (right of the segments). Arrow/Escape keys handled on the wrapper (onPickerKey). Narrow layout: position static so the list anchors to the track instead.",
+            "children": [
+              {
+                "id": "picker-toggle",
+                "kind": "button",
+                "testid": "shell-v2-picker-toggle",
+                "text": "Cards (<n>)",
+                "selector": ".shell-v2-link",
+                "attrs": {
+                  "aria-expanded": "pickerOpen",
+                  "aria-controls": "shell-v2-picker-list"
+                },
+                "anchor": {
+                  "mode": "flow"
+                },
+                "size": {
+                  "w": "hug",
+                  "h": "hug",
+                  "minH": 32
+                },
+                "tokens": [
+                  "--border",
+                  "--surface-2",
+                  "--text-1"
+                ],
+                "notes": "n = unresolved (non-done) cards for the project. Standard frame button. Toggles the list."
+              },
+              {
+                "id": "picker-list",
+                "kind": "column",
+                "testid": "shell-v2-picker-list",
+                "selector": "ul.shell-v2-picker-list",
+                "attrs": {
+                  "id": "shell-v2-picker-list",
+                  "aria-label": "Unresolved Promise cards"
+                },
+                "anchor": {
+                  "mode": "edge",
+                  "edge": "end",
+                  "offset": {
+                    "top": 0,
+                    "end": 0
+                  }
+                },
+                "size": {
+                  "w": {
+                    "css": "min(26rem, calc(100vw - 24px))"
+                  },
+                  "maxH": 320
+                },
+                "layout": {
+                  "gap": 2,
+                  "padding": 4,
+                  "overflow": "auto"
+                },
+                "tokens": [
+                  "--surface-1",
+                  "--border-strong"
+                ],
+                "states": {
+                  "picker-open": {
+                    "hidden": false,
+                    "notes": "Rendered only when open."
+                  },
+                  "narrow": {
+                    "anchor": {
+                      "mode": "edge",
+                      "offset": {
+                        "start": 12,
+                        "end": 12
+                      }
+                    },
+                    "size": {
+                      "w": "fill"
+                    },
+                    "notes": "Spans the track: inset-inline 12px, width auto, anchored to the track (picker is position static)."
+                  }
+                },
+                "notes": "Hidden unless picker-open. Absolute, z-index 3, inset-block-start 100% (just under the toggle) with 4px top margin, inset-inline-end 0 (right-aligned to the picker). Width min(26rem, 100vw-24px); max-height min(20rem, 50vh) (shown as 320 max here); padding 4, gap 2, vertical scroll, no list bullets, bg --surface-1, 1px --border-strong, radius 4, shadow 0 6px 18px #0004. OVERFLOW/STACKING: the list overlays content below the frame (the main area); the track has no overflow clip. z-index 3 inside the frame, which is itself position:relative z-index 3 in the shell grid, so it stacks above .boring-main. Right edge aligns to the Cards button's right edge (wide); width 26rem (416px) max; scrolls vertically past 320px (or 50vh). Items sit in <li> (no bullets) in a grid with gap 2px, padding 4px. Narrow: spans the track (inset-inline 12px relative to the track).",
+                "children": [
+                  {
+                    "id": "picker-item",
+                    "kind": "button",
+                    "testid": "shell-v2-picker-item",
+                    "selector": ".shell-v2-picker-list button",
+                    "attrs": {
+                      "data-state": "<work state>",
+                      "aria-pressed": "selected card"
+                    },
+                    "anchor": {
+                      "mode": "flow"
+                    },
+                    "size": {
+                      "w": "fill",
+                      "h": "hug",
+                      "minH": 32
+                    },
+                    "layout": {
+                      "gap": 0,
+                      "align": "start"
+                    },
+                    "tokens": [
+                      "--surface-2",
+                      "--border"
+                    ],
+                    "notes": "Repeated per unresolved card, inside an <li>. Full-width grid button, one column, text start-aligned. Selected: 2px --text-1 outline offset -1. Click selects the card, closes the list, and focuses the card action. STYLE: no item-specific rule; it is the standard frame button: padding 3px 10px, min-height 32, 1px solid --border, radius 4, bg --surface-2, color --text-1, nowrap, 13px font (--t-ui) inherited (Plus Jakarta Sans), hover bg --surface-3 + border --border-strong. Inner layout is a one-column grid: name (13px --text-1, line-height 20px, ellipsis) over meta (12px --text-2, line-height 16px), gap 0, left-aligned; height about 44px (20 + 16 + 3+3 padding + 1+1 border). Selected adds a 2px --text-1 outline offset -1.",
+                    "children": [
+                      {
+                        "id": "picker-item-name",
+                        "kind": "text",
+                        "selector": ".shell-v2-picker-name",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "fill",
+                          "h": "hug"
+                        },
+                        "layout": {
+                          "overflow": "hidden"
+                        },
+                        "text": "<nextAction | promiseRef | workId>",
+                        "notes": "Single line, ellipsis on overflow, max-width 100% (width fill)."
+                      },
+                      {
+                        "id": "picker-item-meta",
+                        "kind": "text",
+                        "selector": ".shell-v2-picker-meta",
+                        "anchor": {
+                          "mode": "flow"
+                        },
+                        "size": {
+                          "w": "hug",
+                          "h": "hug"
+                        },
+                        "tokens": [
+                          "--text-2",
+                          "--t-small"
+                        ],
+                        "text": "<lane> · <state>",
+                        "notes": "With a project selected: '<laneLabel> · <state>'. On Home (no project): '<laneLabel> · <project> · <state>'. Color --text-2, size --t-small."
+                      }
+                    ]
+                  }
+                ],
+                "hidden": true
+              }
+            ],
+            "states": {
+              "empty": {
+                "hidden": true,
+                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              },
+              "compact-error": {
+                "hidden": true,
+                "notes": "Replaced by the empty message (BoringShellV2.tsx empty render)."
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "stamp-slot",
+        "kind": "slot",
+        "attrs": {
+          "data-weird-slot": "stamp",
+          "aria-hidden": "true"
+        },
+        "selector": ".shell-v2-slot-stamp",
+        "anchor": {
+          "mode": "edge",
+          "edge": "end",
+          "offset": {
+            "top": 12,
+            "end": 12
+          }
+        },
+        "size": {
+          "w": 72,
+          "h": 20
+        },
+        "notes": "Weird-layer slot, empty. Absolute inside the track at top 12 / end 12; this is the box the track row's 80px end padding keeps clear. pointer-events none."
+      }
+    ]
+  },
+  "tokenValues": {
+    "note": "Resolved from src/boring.css (html[data-vibe=boring]; default and [data-theme=dark] share the dark set). Theme is data-theme on <html>; wireframe both. Alpha hex is #RRGGBBAA.",
+    "dark": {
+      "--surface-0": "#121218",
+      "--surface-1": "#16161d",
+      "--surface-2": "#1d1d26",
+      "--surface-3": "#262632",
+      "--surface-sunken": "#0d0d12",
+      "--border": "#2b2b38",
+      "--border-strong": "#39394a",
+      "--text-1": "#f3f1f7",
+      "--text-2": "#c3c0cf",
+      "--text-3": "#9a97a8",
+      "--focus": "#c3a8ff",
+      "--st-run": "#5ee0c8",
+      "--st-attn": "#ffc15e",
+      "--st-err": "#ff7f93",
+      "--st-done": "#8fb3ff"
+    },
+    "light": {
+      "--surface-0": "#f7f6f3",
+      "--surface-1": "#ffffff",
+      "--surface-2": "#f0eeea",
+      "--surface-3": "#e6e3dd",
+      "--surface-sunken": "#ebe8e2",
+      "--border": "#dad6ce",
+      "--border-strong": "#c2bdb2",
+      "--text-1": "#1d1a24",
+      "--text-2": "#4a4558",
+      "--text-3": "#5e5868",
+      "--focus": "#6d4bc9",
+      "--st-run": "#147a74",
+      "--st-attn": "#8a5700",
+      "--st-err": "#b9264e",
+      "--st-done": "#3a64c9"
+    },
+    "type": {
+      "--t-ui": "13px (line-height --lh-ui 20px; the frame text size)",
+      "--t-small": "12px (line-height 16px)",
+      "fontStack": "\"Plus Jakarta Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif (--sans)",
+      "rootFontSize": "16px (html root; the app does not use it for frame text)",
+      "note": "Frame buttons use `font: inherit` and the shell sets no font-size on the frame, so button, summary, picker-name and empty-message text inherits .boring-app font-size var(--t-ui) = 13px with line-height var(--lh-ui) = 20px (boring.css:697). Only the title, picker meta and fold chip are 12px (--t-small)."
+    },
+    "shadow": "0 6px 18px #0004 (picker list; not themed)"
+  },
+  "fixtures": [
+    {
+      "name": "mixed",
+      "project": "VibeSquad",
+      "stagesExploring": 2,
+      "note": "Default fixture. Lane labels are what laneLabel() returns, shown as plain lane names. Card 2 is selected. Segment titles use the RAW lane id (laneId), not the display label (shellV2Logic.ts:157); picker items use the display label.",
+      "cards": [
+        {
+          "workId": "w-101",
+          "nextAction": "Wire promise-track picker",
+          "lane": "Drawing board",
+          "state": "done",
+          "tone": "done",
+          "laneId": "drawing-board"
+        },
+        {
+          "workId": "w-102",
+          "nextAction": "Blind rebuild of Shell v2 track",
+          "lane": "Drawing board",
+          "state": "active",
+          "tone": "run",
+          "selected": true,
+          "laneId": "drawing-board"
+        },
+        {
+          "workId": "w-103",
+          "nextAction": "Review stamp slot art",
+          "lane": "Art",
+          "state": "blocked",
+          "tone": "blocked",
+          "laneId": "art"
+        },
+        {
+          "workId": "w-104",
+          "nextAction": "Ship release notes",
+          "lane": "Release",
+          "state": "held",
+          "tone": "held",
+          "laneId": "release"
+        },
+        {
+          "workId": "w-105",
+          "nextAction": "Plan inbox triage",
+          "lane": "Bugs",
+          "state": "queued",
+          "tone": "wait",
+          "laneId": "bugs"
+        }
+      ],
+      "expect": {
+        "summary": "1/5 done · 1 blocked · 1 held · +2 exploring",
+        "summaryEnabled": true,
+        "jumpCard": "w-103 (first blocked)",
+        "pickerToggle": "Cards (4)",
+        "pickerItems": [
+          "Blind rebuild of Shell v2 track / Drawing board · active",
+          "Review stamp slot art / Art · blocked",
+          "Ship release notes / Release · held",
+          "Plan inbox triage / Bugs · queued"
+        ],
+        "segmentTitles": [
+          "Wire promise-track picker · drawing-board · done",
+          "Blind rebuild of Shell v2 track · drawing-board · active",
+          "Review stamp slot art · art · blocked",
+          "Ship release notes · release · held",
+          "Plan inbox triage · bugs · queued"
+        ]
+      }
+    },
+    {
+      "name": "all-done-no-jump",
+      "project": "VibeSquad",
+      "cards": [
+        {
+          "workId": "w-201",
+          "nextAction": "Ship v2 shell",
+          "lane": "Drawing board",
+          "state": "done",
+          "tone": "done",
+          "laneId": "drawing-board"
+        },
+        {
+          "workId": "w-202",
+          "nextAction": "Ship track",
+          "lane": "Art",
+          "state": "done",
+          "tone": "done",
+          "laneId": "art"
+        }
+      ],
+      "expect": {
+        "summary": "2/2 done",
+        "summaryEnabled": false,
+        "pickerToggle": "Cards (0)"
+      }
+    },
+    {
+      "name": "empty",
+      "project": "VibeSquad",
+      "cards": [],
+      "expect": {
+        "message": "No scheduled work in VibeSquad yet",
+        "rowHeight": "about 152px (vignette slot is not hidden)"
+      }
+    },
+    {
+      "name": "home-empty",
+      "project": null,
+      "cards": [],
+      "expect": {
+        "message": "No scheduled work in all projects yet"
+      }
+    }
+  ]
+}

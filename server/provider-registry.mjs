@@ -149,19 +149,47 @@ export function hasValidToolsOffProof(entry) {
   return Array.isArray(tools) && (tools.length === 0 || (tools.length === 1 && tools[0] === "search_web"));
 }
 
+/** Launch identity as separate fields: argument boundaries are kept (["agent","stdio"] != ["agent stdio"]). */
+export function guestLaunch(entry) {
+  const spec = entry?.oneShotGuest;
+  return { executable: spec?.cli ?? entry?.cli, args: [...(spec?.args ?? [])] };
+}
+
+/** An ACP guest (kind "acp") is not tools-off: it runs read-only (ask mode, every permission denied) and its record is a
+ * canary, not a tools-off proof. Read scope is unconfined; the owner accepted that for read-only roles (12-18). */
+export function hasValidGuestCanary(entry) {
+  const c = entry?.guestCanary;
+  if (!c || typeof c !== "object" || !["probedAt", "transcriptRef", "summary", "mode", "executable"].every(k => typeof c[k] === "string" && c[k].trim())) return false;
+  // Bound to the probed setup: a changed ask mode or launch command invalidates the canary until it is re-probed.
+  const spec = entry?.oneShotGuest;
+  if (spec?.kind !== "acp") return true;
+  const l = guestLaunch(entry);
+  return c.mode === spec.mode && c.executable === l.executable && Array.isArray(c.args) && c.args.length === l.args.length && c.args.every((a, i) => a === l.args[i]);
+}
+
 /** null means unproven. A provider may host models outside its canary's scope. */
 export function getAllowedGuestTools(entry, model) {
   const spec = entry?.oneShotGuest;
+  if (spec?.kind === "acp") {
+    if (!hasValidGuestCanary(entry) || !(Array.isArray(spec.models) && spec.models.includes(model))) return null;
+    return [...(entry.guestCanary.toolsAllowed ?? [])];
+  }
   if (!hasValidToolsOffProof(entry) || !["cli", "http"].includes(spec?.kind)) return null;
   if (spec.models !== undefined && !(Array.isArray(spec.models) && spec.models.includes(model))) return null;
   return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
+}
+
+/** Fail closed: taskkill /T cannot find descendants once the grok guest leader exited, so teardown is unprovable on win32. Platform is injected, never read from a mutated global. */
+export function guestPlatformBlocked(entry, platform = process.platform) {
+  const spec = entry?.oneShotGuest;
+  return spec?.kind === "acp" && spec.cli === "grok" && platform === "win32";
 }
 
 /** Reasoning effort pinned on Conference/council guest seats (idea-2751). */
 export const GUEST_EFFORT = "high";
 
 export const GUEST_PARSERS = Object.freeze({
-  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json",
+  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json", plain: "plain-text",
 });
 
 /**
@@ -722,6 +750,16 @@ const providerEntries = {
     readOnlyWorker: true,
     roleModes: { review: "ask", "pre-check": "ask" },
     modes: [["ask", "Ask", ""]],
+    // idea-2831 Conference guest seat: the Review row's ask-mode ACP setup (server/guest-acp.mjs). Not a tools-off seat.
+    // Canary summary (GROK_GUEST_PROBE_1218.md, GROK_GUEST_PROBE_K1B_1218.md on branch mod-grok-guest, grok 2.0.21): outside-cwd
+    // read_file runs with no permission request; write / shell are model restraint only; web_fetch is blocked only by our deny
+    // handler. Owner accepted this for read-only roles, 2026-12-18 (Hub36). No tools-off claim is made.
+    guestCanary: {
+      mode: "ask", executable: "grok", args: ["agent", "stdio"],
+      probedAt: "2026-12-18T04:03:47.910Z", toolsAllowed: ["read_file"], transcriptRef: "docs/lanes/model-agnostic-ops/GROK_GUEST_PROBE_1218.md",
+      summary: "ask mode + every permission cancelled; read scope unconfined, write/shell model restraint only; owner-accepted 12-18",
+    },
+    oneShotGuest: { kind: "acp", cli: "grok", args: ["agent", "stdio"], mode: "ask", parserKind: GUEST_PARSERS.plain, models: [GROK_SUB_PREFIX + "grok-4.7"] },
     models: [
       grokSubRow("grok-4.7", "active", {
         privacyDecision: "Owner, Dec 18, 2026, 4:05 PM ET (idea-2815, via Hub34). Approved automatic Grok Build Review with unverified privacy and no ZDR guarantee.",

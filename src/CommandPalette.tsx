@@ -187,6 +187,11 @@ const setCtx = (s: CtxMenuState) => {
   ctxListeners.forEach((l) => l());
 };
 
+/** Close the open context menu if it was opened from inside `root` (a pane going away or being hidden). */
+export function closeContextMenuWithin(root: Element) {
+  if (ctxState?.anchor && root.contains(ctxState.anchor)) setCtx(null);
+}
+
 export function openContextMenu(e: { clientX: number; clientY: number; currentTarget?: unknown; type?: string; preventDefault: () => void; stopPropagation: () => void }, items: CtxItem[]) {
   e.preventDefault();
   e.stopPropagation();

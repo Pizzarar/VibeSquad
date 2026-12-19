@@ -1,3 +1,4 @@
+import { ChatFileDialogHost } from "./ChatFileActions";
 import { type HandoffDraft, type OpenSuccessor } from "./handoffDraft";
 import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { ApplyToPromiseSheet } from "./ApplyToPromiseSheet";
@@ -2135,6 +2136,7 @@ export function App() {
   const overlays = (
     <>
       <PinToast />
+      <ChatFileDialogHost />
       {deviceRole === "owner" && !localReadOnly && <ApplyToPromiseSheet />}
       {modal === "add-buddy" && view && (
         <AddBuddyModal
