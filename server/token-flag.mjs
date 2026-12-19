@@ -1,10 +1,14 @@
 // idea-2821: the lead token flag (100k; older builds said 150k) is a nudge to the lead only, never an owner needs-you card.
 // Leaf module (no server imports beyond user-settings) so the runner backend's archive path can clear it without an import cycle.
-import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "./user-settings.mjs";
+import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL } from "./user-settings.mjs";
 
-// Every label key a needs-you card lives in (current + legacy). Writers that re-send a stored label snapshot drop these, so a
-// stale snapshot can never overwrite an owner ask set after it was read (labels merge per key in the runner).
-export const NEEDS_YOU_LABEL_KEYS = Object.freeze(["needs-you", "needs-you-reason", "needs-you-at", LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON]);
+// Every label key a needs-you card lives in (current + legacy), its owner snooze (`-until`) included. Writers that re-send a
+// stored label snapshot drop these, so a stale snapshot can never overwrite an owner ask, clear or snooze set after it was read
+// (labels merge per key in the runner).
+export const NEEDS_YOU_LABEL_KEYS = Object.freeze([
+  "needs-you", "needs-you-reason", "needs-you-at", "needs-you-until",
+  LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL,
+]);
 export function withoutNeedsYouLabels(labels) {
   const out = { ...(labels ?? {}) };
   for (const k of NEEDS_YOU_LABEL_KEYS) delete out[k];

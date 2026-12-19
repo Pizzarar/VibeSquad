@@ -551,3 +551,28 @@ test("idea-2821 plugin: a backend without labels-if skips the clear (logged), ne
   assert.deepEqual(askOf(labelsOf("rn-lead")), askOf(LEAD_LABELS), "flag left for the archive path / boot sweep");
   assert.ok(writes.every((w) => !("needs-you" in w) && !("needs-you-reason" in w)));
 });
+
+// ---- rn-cdfd29d5ddee round 6 ----
+
+test("rn-cdfd29d5ddee M2: a snapshot label write never regresses an owner snooze set after the snapshot (current + legacy keys)", async (t) => {
+  const { NEEDS_YOU_LABEL_KEYS, withoutNeedsYouLabels } = await import("../server/token-flag.mjs");
+  const { LEGACY_NEEDS_UNTIL } = await import("../server/user-settings.mjs");
+  assert.ok(NEEDS_YOU_LABEL_KEYS.includes("needs-you-until") && NEEDS_YOU_LABEL_KEYS.includes(LEGACY_NEEDS_UNTIL));
+  assert.deepEqual(withoutNeedsYouLabels({ role: "lead", "needs-you-until": "x", [LEGACY_NEEDS_UNTIL]: "y" }), { role: "lead" });
+  // A lead with an owner card (not a token flag), unsnoozed when the evaluation reads its labels ...
+  const card = { ...LEAD_LABELS, ...OWNER_ASK, "needs-you-until": "", [LEGACY_NEEDS_LABEL]: "pick a schema", [LEGACY_NEEDS_UNTIL]: "" };
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": card });
+  const { coord, sent } = raceCoordinator(t, runner);
+  const snap = leadSnapshot(labelsOf);
+  // ... then the owner snoozes it before the 100k nudge write (which re-sends the snapshot's labels).
+  const until = "2026-12-20T15:00:00.000Z";
+  runner.updateMeta("rn-lead", { labels: { "needs-you-until": until, [LEGACY_NEEDS_UNTIL]: until } });
+  const r = await coord.evaluateLead(snap, { usedTokens: 120_000, thresholds: THRESHOLDS });
+  assert.equal(r.stage, "flag-150");
+  assert.deepEqual(sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
+  const l = labelsOf("rn-lead");
+  assert.equal(l["handoff-nudged"], "1", "the snapshot write landed");
+  assert.equal(l["needs-you-until"], until, "the newer snooze survived");
+  assert.equal(l[LEGACY_NEEDS_UNTIL], until, "the newer legacy snooze survived");
+  assert.deepEqual(askOf(l), askOf(OWNER_ASK));
+});
