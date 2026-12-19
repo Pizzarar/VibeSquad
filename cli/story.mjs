@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { parseDocument, stringify } from "yaml";
+import { importEfi } from "../server/storybook/import/efi.mjs";
 import { studioAdapter } from "../server/storybook/adapters/studio.mjs";
 import { runChecks } from "../server/storybook/checks/index.mjs";
 import { describeBlocker, describeStep, findPath, flagLedger, PathError } from "../server/storybook/path.mjs";
@@ -18,6 +19,7 @@ const commands = {
   path: { args: "--to <id> [--from <id>] [--flags k=v,...]", min: 0, max: 0, options: ["to", "from", "flags"] },
   flags: { args: "[<flag>]", min: 0, max: 1, options: [] },
   build: { args: "[--out <file.json>]", min: 0, max: 0, options: ["out"] },
+  import: { args: "efi --repo <path> [--ref <ref>] [--out <worktree>] [--dry-run]", min: 1, max: 1, options: ["repo", "ref", "out"], flags: ["dry-run"] },
 };
 
 const slugPattern = /^[a-z][a-z0-9_-]*$/;
@@ -276,15 +278,41 @@ export async function commandStory(argv, {
     if (!command) throw new Error(`Unknown command ${name}. Try vs story --help.`);
     ({ values, positionals } = parseArgs({ args, allowPositionals: true, options: {
       json: { type: "boolean" },
+      ...Object.fromEntries((command.flags ?? []).map(flag => [flag, { type: "boolean" }])),
       ...Object.fromEntries(command.options.map(option => [option, { type: "string" }])),
     } }));
     if (positionals.length < command.min || positionals.length > command.max ||
         (name === "path" && !values.to) || (values.rule && !/^NAR0(?:0[1-9]|1[0-2])$/.test(values.rule)) ||
+        (name === "import" && (positionals[0] !== "efi" || !values.repo)) ||
         (values.starter !== undefined && !starters.includes(values.starter))) {
       throw new Error(`Usage: vs story ${name} ${command.args} [--json]`);
     }
   } catch (error) {
     return fail(error, 2);
+  }
+
+  if (name === "import") {
+    try {
+      const result = await importEfi({ repo: path.resolve(cwd, values.repo), ref: values.ref,
+        out: values.out && path.resolve(cwd, values.out), dryRun: values["dry-run"] });
+      const kinds = {};
+      for (const file of result.files) kinds[file.status] = (kinds[file.status] ?? 0) + 1;
+      print(result, [
+        `${result.dryRun ? "Dry run: would import" : "Imported"} EFI ${result.sha.slice(0, 8)}${result.branch ? ` into branch ${result.branch}` : ""}`,
+        ...Object.entries(result.counts).map(([key, value]) => `  ${key}: ${value}`),
+        `  files: ${result.files.length} (${Object.entries(kinds).map(([k, v]) => `${v} ${k}`).join(", ")})`,
+        ...Object.entries(result.files.reduce((groups, file) => {
+          const key = file.path.split("/").slice(0, file.path.startsWith("studio/entities/") ? 3 : 2).join("/");
+          groups[key] = (groups[key] ?? 0) + 1;
+          return groups;
+        }, {})).map(([key, count]) => `  ${key}: ${count}`),
+        ...result.warnings.map(warning => `warning: ${warning}`),
+        `note: ${result.note}`,
+      ]);
+      return 0;
+    } catch (error) {
+      return fail(error, 1);
+    }
   }
 
   try {
