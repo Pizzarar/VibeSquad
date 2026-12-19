@@ -9,8 +9,9 @@
 // .githooks/pre-merge-commit / pre-commit-during-merge, and .githooks/post-merge (a fast-forward of master/main, which no
 // pre-merge hook sees, is checked and undone on failure), so `vs push-guard check` reports it too.
 //
-// No override of its own: a parse error has no "reviewed anyway" case. The only bypass is git's own --no-verify (for a
-// fast-forward: `git merge --no-ff --no-verify`), the same as every other hook in .githooks. Any git failure fails closed.
+// No override of its own: a parse error has no "reviewed anyway" case. Bypass: git's own --no-verify for push/commit; a
+// master/main merge or fast-forward is also checked by post-merge (which --no-verify does not skip), so there only
+// `git -c core.hooksPath=/dev/null merge` bypasses (review3). Any git failure fails closed.
 import { execFileSync, spawn } from "node:child_process";
 import path from "node:path";
 

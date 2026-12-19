@@ -285,7 +285,7 @@ describe("syntax-guard review fixes", () => {
     ok(work, ["merge", "--abort"]);
   });
 
-  test("M1: a fast-forward of master onto a broken .mjs is refused and undone by post-merge; good ff, pull of origin, and a --no-verify merge commit stay", () => {
+  test("M1: a fast-forward of master onto a broken .mjs is refused and undone by post-merge; good ff, pull of origin, and a hooks-off merge commit stay", () => {
     const { work, origin } = freshRepo();
     const head = ok(work, ["rev-parse", "HEAD"]);
     ok(work, ["checkout", "-q", "-b", "feat-ff-bad"]);
@@ -307,10 +307,17 @@ describe("syntax-guard review fixes", () => {
     assert.equal(g.code, 0, g.err);
     assert.equal(ok(work, ["rev-parse", "HEAD"]), good);
 
-    // The lead's explicit bypass: a real merge commit with --no-verify is pre-merge-commit's call, post-merge leaves it.
+    // review3: --no-verify skips pre-merge-commit only; post-merge still checks the merge commit and undoes it.
     const mc = run(work, ["merge", "--no-ff", "--no-verify", "-m", "Merge feat-ff-bad (@alp x)", "feat-ff-bad"]);
-    assert.equal(mc.code, 0, mc.err);
-    assert.doesNotMatch(mc.err, /fast-forward undone/);
+    assert.match(mc.err, /server\/x\.mjs:2 {2}SyntaxError/);
+    assert.match(mc.err, /undone/);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), good, "the --no-verify merge commit is undone");
+    assert.doesNotMatch(mc.err, /could NOT undo/, "reset works while MERGE_HEAD exists (--merge, not --keep)");
+    assert.equal(run(work, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).code, 1, "no merge left in progress");
+    assert.equal(ok(work, ["status", "--porcelain"]), "", "worktree and index match the old tip");
+    // The one bypass: hooks off for the command.
+    const by = run(work, ["-c", "core.hooksPath=/dev/null", "merge", "--no-ff", "-m", "Merge feat-ff-bad (@alp x)", "feat-ff-bad"]);
+    assert.equal(by.code, 0, by.err);
     assert.equal(ok(work, ["rev-parse", "HEAD^1"]), good);
 
     // A broken blob already on origin/master is not this pull's to fix: the ff of `git pull` is kept.
@@ -362,6 +369,25 @@ describe("syntax-guard review fixes", () => {
     assert.equal(ok(work, ["rev-parse", "HEAD^1"]), head);
     ok(work, ["checkout", "-q", "master"]);
     const r = run(work, ["merge", "--ff-only", "feat-merged"]);
+    assert.match(r.err, /refusing to fast-forward refs\/heads\/master/);
+    assert.match(r.err, /server\/x\.mjs:2 {2}SyntaxError/);
+    assert.match(r.err, /fast-forward undone/);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), head, `master must not stay on ${m}`);
+  });
+
+  // ---- review3 rn-d6311da8f0c8 ----
+  test("review3: a spoofed GIT_REFLOG_ACTION 'Merge made by' on a --ff-only onto a merge commit is still refused and undone", () => {
+    const { work } = freshRepo();
+    const head = ok(work, ["rev-parse", "HEAD"]);
+    ok(work, ["checkout", "-q", "-b", "other-bad3"]);
+    write(work, "server/x.mjs", BROKEN);
+    commitAll(work, "bad");
+    ok(work, ["checkout", "-q", "-b", "feat-merged3", head]);
+    ok(work, ["merge", "-q", "--no-ff", "-m", "Merge other-bad3", "other-bad3"]);
+    const m = ok(work, ["rev-parse", "HEAD"]);
+    ok(work, ["checkout", "-q", "master"]);
+    const r = run(work, ["merge", "--ff-only", "feat-merged3"], { GIT_REFLOG_ACTION: "merge x: Merge made by the 'ort' strategy" });
+    assert.match(ok(work, ["log", "-g", "-2", "--format=%gs", "refs/heads/master", "--"]), /: Merge made by /, "the reflog subject is spoofed (review2's skip regex matched it)");
     assert.match(r.err, /refusing to fast-forward refs\/heads\/master/);
     assert.match(r.err, /server\/x\.mjs:2 {2}SyntaxError/);
     assert.match(r.err, /fast-forward undone/);

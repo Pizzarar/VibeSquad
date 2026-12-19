@@ -682,20 +682,11 @@ export async function checkMergeSyntax({ cwd = process.cwd(), git = defaultGit, 
  * idea-2854 review M1: .githooks/post-merge. git runs no pre-merge hook for a fast-forward, so `git merge <unit>` could move
  * master/main onto an unparseable .mjs. After a fast-forward of master/main, the changed JS in ORIG_HEAD..HEAD (blobs
  * origin/<branch> already has skipped, so a `git pull` is never blocked) must pass `node --check`; on failure (or any git
- * error: fail closed) the fast-forward is undone with `git reset --keep ORIG_HEAD`. A merge commit this command made (first parent
- * ORIG_HEAD and reflog "Merge made by"; a fast-forward onto an older merge commit is still checked) was already gated by
- * pre-merge-commit and is left alone, so `git merge --no-ff --no-verify` stays the one bypass.
+ * error: fail closed) the fast-forward is undone with `git reset --keep ORIG_HEAD` (`--merge` while MERGE_HEAD exists). review3 (rn-d6311da8f0c8): every HEAD move
+ * on master/main is checked, a merge commit included (pre-merge-commit already passed it: the double check is the accepted
+ * cost). No reflog-based skip: GIT_REFLOG_ACTION can spoof "Merge made by" on a fast-forward onto an old merge commit.
+ * `--no-verify` does not skip post-merge; the only bypass is disabling hooks for the command (`git -c core.hooksPath=/dev/null merge`).
  */
-/** review2 M: did the last update of <ref> (reflog, to <head>) create a merge commit? Unreadable reflog = no (so: checked). */
-function madeMergeCommit({ ref, head, cwd, git }) {
-  try {
-    const [sha = "", subject = ""] = git(["log", "-g", "-1", "--format=%H%x00%gs", ref, "--"], cwd).trim().split("\0");
-    return sha === head && /: Merge made by /.test(subject);
-  } catch {
-    return false;
-  }
-}
-
 export async function checkFastForwardSyntax({ squash = "0", cwd = process.cwd(), git = defaultGit } = {}) {
   if (String(squash) === "1") return { ok: true, message: "" }; // --squash: HEAD did not move; its later commit is gated by pre-commit
   let ref = "";
@@ -711,10 +702,6 @@ export async function checkFastForwardSyntax({ squash = "0", cwd = process.cwd()
     orig = git(["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], cwd).trim();
     head = git(["rev-parse", "--verify", "-q", "HEAD^{commit}"], cwd).trim();
     if (orig === head) return { ok: true, checked: 0, failures: [] };
-    const parents = git(["rev-list", "--parents", "-n", "1", head], cwd).trim().split(/\s+/).slice(1);
-    // review2 M: a fast-forward onto an existing merge commit (unit branch made with `git merge --no-ff` first) has the same
-    // parent shape, so only a merge commit THIS command made (reflog "...: Merge made by ...") skips; anything else is checked.
-    if (parents.length >= 2 && parents[0] === orig && madeMergeCommit({ ref, head, cwd, git })) return { ok: true, checked: 0, failures: [], mergeCommit: true };
     return checkPushedSyntax({ localSha: head, exclude: [orig], sharedRef: `refs/remotes/${SHARED_REMOTE}/${ref.slice("refs/heads/".length)}`, cwd, git });
   }, "syntax gate");
   if (syntax.ok) return { ok: true, message: "", syntax };
@@ -722,7 +709,13 @@ export async function checkFastForwardSyntax({ squash = "0", cwd = process.cwd()
   let undone = false;
   if (orig) {
     try {
-      git(["reset", "-q", "--keep", orig], cwd);
+      // review3: post-merge after a real merge commit runs while MERGE_HEAD still exists, and `reset --keep` refuses "in the
+      // middle of a merge"; `reset --merge` is the safe equivalent there (keeps unrelated local edits, clears the merge state).
+      let merging = false;
+      try {
+        merging = Boolean(git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd).trim());
+      } catch {}
+      git(["reset", "-q", merging ? "--merge" : "--keep", orig], cwd);
       undone = true;
       message += `vs syntax gate: fast-forward undone, ${ref} is back at ${orig.slice(0, 8)}. Fix the branch, or merge with --no-ff to see the refusal before it lands.\n`;
     } catch (err) {
