@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clearUsageCache, getUsage, buildLedgerSnapshot, usageToMarkdown } from '../server/providers-catalog.mjs';
+import { clearUsageCache, getUsage, getUsageExport, buildLedgerSnapshot, usageToMarkdown } from '../server/providers-catalog.mjs';
 import { buildUnitStageFields, indexStageLogEntries, restartDoneList, stageCoverage, STAGE_KEYS } from '../server/usage-stages.mjs';
 
 const base = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), '.cache', 'vs-test-tmp', 'usa-129');
@@ -69,12 +69,13 @@ const SHA = (c) => c.repeat(40);
 const sec = (ms) => String(Math.round(ms / 1000));
 const WT = (n) => `/home/x/.vibesquad/worktrees/EFI/${n}`;
 const U = (ts) => ({ ts, type: 'usage', inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2 });
-const run = ({ ts, cwd, profile, model, input = 'do the thing', text, exit }) => ev([
+const run = ({ ts, cwd, profile, model, input = 'do the thing', text, exit, tail = [] }) => ev([
   { ts, type: 'created', provider: 'claude', model, cwd, meta: { lane: 'usage', role: 'worker', profile, labels: {} } },
   { ts: ts + 1000, type: 'input', text: input },
   ...(text ? [{ ts: ts + 2000, type: 'output', text: text + '\n' }] : []),
   U(ts + 3000), { ts: ts + 4000, type: 'turn_done', costUsd: 1 },
   ...(exit ? [{ ts: ts + exit, type: 'exit', code: 0 }] : []),
+  ...tail,
 ]);
 const gitFor = (merges) => (args) => {
   if (args[0] === 'rev-parse') return `${SHA(merges[0].m)}\n`;
@@ -94,12 +95,12 @@ const merges = [
   { m: 'f', b: 'e', unit: 'unit-q', ms: T0 + 51 * 60 * MIN },
   { m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN },
 ];
-const setup = () => {
+const setup = ({ implTail = [], extraLog = [] } = {}) => {
   const h = tmp();
   const dir = path.join(h, 'runner', 'agents');
   fs.mkdirSync(dir, { recursive: true });
   const logs = {
-    'p-impl': run({ ts: T0, cwd: WT('unit-p'), profile: 'Implement - Sonnet', model: 'claude-sonnet-5-5', exit: 5 * MIN }),
+    'p-impl': run({ ts: T0, cwd: WT('unit-p'), profile: 'Implement - Sonnet', model: 'claude-sonnet-5-5', exit: 5 * MIN, tail: implTail }),
     'p-rev': run({ ts: T0 + 10 * MIN, cwd: WT('unit-p'), profile: 'Review - Gemini', model: 'claude-opus-5-5', input: 'ROLE: reviewer\nreview it', text: `PASS 0/0/0 ${SHA('b').slice(0, 8)}` }),
     'q-impl': run({ ts: T0 + 50 * 60 * MIN, cwd: WT('unit-q'), profile: 'Implement - Sonnet', model: 'claude-sonnet-5-5' }), // still running, no reviewer, handoff older than 48h
   };
@@ -108,7 +109,7 @@ const setup = () => {
   fs.writeFileSync(path.join(h, 'teams', 'usage', 'log.jsonl'), [
     { ts: iso(T0 - 20 * MIN), agent: 'buddy', lane: 'usage', type: 'handoff', text: 'plan handed to lead', refs: [] },
     { ts: iso(T0 + 15 * MIN), agent: 'dg', lane: 'usage', type: 'done', text: 'NO-VERDICT: reviewer forgot the line', refs: ['p-rev'] },
-  ].map((e) => JSON.stringify(e) + '\n').join(''));
+  ...extraLog].map((e) => JSON.stringify(e) + '\n').join(''));
   fs.writeFileSync(path.join(h, 'restart-request.json'), JSON.stringify({ version: 1, history: [{ state: 'done', doneAt: iso(T0 + 100 * MIN), tips: [SHA('a').slice(0, 8)] }] }));
   clearUsageCache();
   const u = getUsage({ home: h, git: gitFor(merges), laneCodes: { usa: 'usage' }, usageReview: { suppressSchedule: true }, now: () => T0 + 5 * 86400_000 });
@@ -120,8 +121,8 @@ test('e2e: sourced unit gets stage fields, source-less unit gets all null; ledge
   const p = u.merged.units.find((x) => x.unit === 'unit-p');
   const q = u.merged.units.find((x) => x.unit === 'unit-q');
   assert.equal(p.stageTimes.plan_done, iso(T0 - 20 * MIN));
-  assert.ok(p.stageTimes.impl_done, 'implementer exit time recorded');
-  assert.equal(p.stageTimes.review_done !== null, true, 'tip PASS time');
+  assert.equal(p.stageTimes.impl_done, iso(T0 + 5 * MIN), 'implementer exit time recorded');
+  assert.equal(p.stageTimes.review_done, iso(T0 + 10 * MIN + 2000), 'tip PASS time = the reviewer output event');
   assert.equal(p.stageTimes.live, iso(T0 + 100 * MIN));
   assert.equal(p.stageTimes.tests_done, null);
   assert.equal(p.stageTimes.tryable, null);
@@ -148,4 +149,47 @@ test('snapshot: units without the fields serialize nulls', () => {
   assert.equal(r.stageTimes, null);
   assert.equal(r.reviewerFamilyOutcome, null);
   assert.equal(r.verdictFormatFails, null);
+});
+
+// ---- usa-131 (idea-2908): impl_done ignores the implementer's archive and anything after the tip PASS
+test('pure: impl_done is capped at review_done (events after the tip PASS are not the reviewed work)', () => {
+  const common = { sha: 'a'.repeat(40), mergedAtMs: T0 + 60 * MIN, implementer: { createdAt: T0, ended: true }, verdicts: [{ verdict: 'PASS', hash: 'bbbbbbb', tsMs: T0 + 20 * MIN, reviewer: 'r1' }], tip: 'b'.repeat(40), tipPass: true };
+  const f = buildUnitStageFields({ ...common, implementer: { ...common.implementer, lastTs: T0 + 40 * MIN } }); // run kept going 20min after the PASS
+  assert.equal(f.stageTimes.impl_done, iso(T0 + 20 * MIN));
+  assert.ok(Date.parse(f.stageTimes.impl_done) <= Date.parse(f.stageTimes.review_done));
+  const early = buildUnitStageFields({ ...common, implementer: { ...common.implementer, lastTs: T0 + 5 * MIN } });
+  assert.equal(early.stageTimes.impl_done, iso(T0 + 5 * MIN)); // before the PASS: untouched
+  const noPass = buildUnitStageFields({ ...common, tipPass: false, implementer: { ...common.implementer, lastTs: T0 + 40 * MIN } });
+  assert.equal(noPass.stageTimes.review_done, null);
+  assert.equal(noPass.stageTimes.impl_done, iso(T0 + 40 * MIN)); // no PASS to cap by
+});
+
+test('e2e: an implementer archive event long after the PASS does not move impl_done', () => {
+  const { u } = setup({ implTail: [{ ts: T0 + 40 * MIN, type: 'archive' }, { ts: T0 + 41 * MIN, type: 'unarchive' }, { ts: T0 + 45 * MIN, type: 'archive' }] });
+  const p = u.merged.units.find((x) => x.unit === 'unit-p');
+  assert.equal(p.stageTimes.impl_done, iso(T0 + 5 * MIN));
+  assert.ok(Date.parse(p.stageTimes.impl_done) <= Date.parse(p.stageTimes.review_done));
+});
+
+// ---- usa-131 (idea-2901 lows)
+test('pure: NO-VERDICT also counts behind an "UNVERIFIED (...):" prefix; other done text does not', () => {
+  const idx = indexStageLogEntries([
+    { type: 'done', text: 'UNVERIFIED (digest failed): NO-VERDICT: reviewer forgot', refs: ['r1'] },
+    { type: 'done', text: 'NO-VERDICT: plain', refs: ['r1'] },
+    { type: 'done', text: 'UNVERIFIED (digest failed): PASS 0/0/0 abc', refs: ['r1'] },
+    { type: 'done', text: 'see NO-VERDICT: mid-sentence', refs: ['r1'] },
+  ]);
+  assert.equal(idx.noVerdict.get('r1'), 2);
+});
+
+test('e2e: the JSON export carries stageTimes / reviewerFamilyOutcome / verdictFormatFails', async () => {
+  const { h } = setup({ extraLog: [{ ts: iso(T0 + 16 * MIN), agent: 'dg', lane: 'usage', type: 'done', text: 'UNVERIFIED (digest failed): NO-VERDICT: again', refs: ['p-rev'] }] });
+  clearUsageCache();
+  const exp = await getUsageExport({ home: h, since: '2026-11-01', git: gitFor(merges), laneCodes: { usa: 'usage' }, now: () => T0 + 5 * 86400_000 });
+  const p = exp.merged.units.find((x) => x.unit === 'unit-p');
+  assert.equal(p.stageTimes.plan_done, iso(T0 - 20 * MIN));
+  assert.equal(p.stageTimes.live, iso(T0 + 100 * MIN));
+  assert.deepEqual(p.reviewerFamilyOutcome.map((r) => [r.family, r.verdict]), [['claude', 'PASS']]);
+  assert.equal(p.verdictFormatFails, 2); // plain + UNVERIFIED-prefixed
+  assert.equal(exp.merged.units.find((x) => x.unit === 'unit-q').verdictFormatFails, null);
 });

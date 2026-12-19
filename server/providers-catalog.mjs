@@ -22,6 +22,7 @@ import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
 import { buildAcceptedUnitAccounting, ACCOUNTING_VERSION } from "./usage-accounting.mjs";
+import { buildLifecyclePerDay, lifecyclePromptLines, lifecycleMetricOf, LIFECYCLE_METRICS } from "./usage-lifecycle.mjs";
 import { buildUnitStageFields, indexStageLogEntries, restartDoneList, stageCoverage } from "./usage-stages.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
@@ -540,6 +541,8 @@ function foldEvent(st, ev) {
   if (t !== null) {
     if (st.firstTs === undefined || t < st.firstTs) st.firstTs = t;
     if (st.lastTs === undefined || t > st.lastTs) st.lastTs = t;
+    // usa-131 (idea-2908): last real-work event; the `archive`/`unarchive` bookkeeping events are not implementer work (impl_done).
+    if (ev.type !== "archive" && ev.type !== "unarchive" && (st.workLastTs === undefined || t > st.workLastTs)) st.workLastTs = t;
   }
   if (ev.type === "created") {
     st.provider = ev.provider ?? st.provider;
@@ -979,7 +982,7 @@ function logLinesUnsafe(file, maxBytes) {
       let e;
       try { e = JSON.parse(line); } catch { continue; }
       if (!e || typeof e !== "object") continue;
-      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && e.text.startsWith("NO-VERDICT:") && Array.isArray(e.refs) ? { refs: e.refs } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
+      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text) && Array.isArray(e.refs) ? { refs: e.refs } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
     }
     c.offset += lastNl + 1; // a trailing partial line is re-read next time
   }
@@ -1838,6 +1841,7 @@ function agentV2(st, agentId, archived = false) {
     createdAt: st.createdAt ?? st.firstTs ?? null,
     firstTs: st.firstTs ?? null,
     lastTs: st.lastTs ?? null,
+    workLastTs: st.workLastTs ?? null, // usa-131: lastTs without archive/unarchive events
     turns: st.turns,
     costUsd: stats.costUsd,
     inputTokens: stats.inputTokens,
@@ -2326,6 +2330,31 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
     }
   }
   return out;
+}
+
+/**
+ * usa-131 (idea-2881): per-day lifecycle table over the SAME cached logLines the compaction readers use (no new scan). Records are deduped on
+ * agent+ts+type (an entry lands in both logs/*.jsonl and teams/<t>/log.jsonl). sources[m] is false only when no vs log file exists at all.
+ */
+function readLifecyclePerDay(home, nowMs, { squad, laneTeams } = {}) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return buildLifecyclePerDay([], { nowMs, sources: Object.fromEntries(LIFECYCLE_METRICS.map((m) => [m, false])) });
+  const files = vsLogFiles(dir);
+  const seen = new Set();
+  const recs = [];
+  for (const file of files) {
+    for (const e of logLines(file)) {
+      if (e.t === null || !lifecycleMetricOf(e)) continue;
+      const own = typeof e.team === "string" && e.team ? e.team : typeof e.squad === "string" && e.squad ? e.squad : null;
+      if (squad && (own ?? laneTeams?.get(e.lane)) !== squad) continue;
+      const key = `${e.agent ?? ""}\u0000${e.t}\u0000${e.type}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      recs.push(e);
+    }
+  }
+  const none = files.length === 0;
+  return buildLifecyclePerDay(recs, { nowMs, sources: none ? Object.fromEntries(LIFECYCLE_METRICS.map((m) => [m, false])) : {} });
 }
 
 /**
@@ -4184,6 +4213,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
   out.push(`Runner turn caps: ${Object.entries(caps).map(([k, v]) => `${k}=${v}`).join(" ")}.`);
   const routeLine = formatRouteChangedLine(u.routing?.routeChangedAt);
   if (routeLine) out.push(routeLine);
+  out.push(...lifecyclePromptLines(u.lifecyclePerDay)); // usa-131 idea-2881: 14-day per-day lifecycle table + >=2x shift flags (wording: USAGE_REVIEW_PROMPT.md "Lifecycle drift check")
 
   // ---- usa-10 closed loop: grade whether the previous review moved the KPIs before proposing next actions.
   const bw = u.byWorkflow ?? [];
@@ -5500,7 +5530,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       const fams = new Set([...unitRevRuns.values()].filter((r) => v.reviewer && r.profile === v.reviewer).map(famOf)); // attested lines name a profile: only a single-family match counts
       if (fams.size === 1 && !fams.has(null)) reviewerFamilies.set(v.reviewer, [...fams][0]);
     }
-    const stageFields = buildUnitStageFields({ sha: u.sha, mergedAtMs, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts });
+    const stageFields = buildUnitStageFields({ sha: u.sha, mergedAtMs, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.workLastTs ?? implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts });
     const sumOf = (k) => (implementerShares ? shareRuns.reduce((n, a) => n + (a[k] ?? 0), 0) : implementer?.[k]);
     const { lane: unitLane, laneSource } = backfillLane(u, implementer);
     return {
@@ -5901,6 +5931,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     postHandoffCost,
     readyTime,
     compaction: buildCompaction(agents, floor, compactEvents, lifeCapEvents),
+    lifecyclePerDay: readLifecyclePerDay(home, now(), { squad, laneTeams }), // usa-131 idea-2881
     bootSize,
     recentErrors,
     byWorkflow,
