@@ -13,7 +13,7 @@ import net from "node:net";
 import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { endianness, homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { killTree } from "./proc-tree.mjs"; // process-group (POSIX) / taskkill /T (win32) tree kill, reused
 
 const OUT_CAP = 4 * 1024 * 1024;
@@ -60,6 +60,19 @@ function resolveServerPort(config) {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1024 || n > 65535 || n === 5037) throw new DeviceHostError("BAD_ADB_PORT", "VS_ADB_SERVER_PORT must be an integer 1024-65535 and not 5037");
   return n;
+}
+/**
+ * The ONE AVD environment for the VS-managed (forge) layout, shared by the SDK installer, the probe and the local DeviceHost:
+ * AVDs and emulator user state live under <home>/.vibesquad/android-user, never wherever an inherited ANDROID_* points.
+ */
+export function vsAvdEnv(home = homedir()) {
+  const userHome = join(home, ".vibesquad", "android-user");
+  return { ANDROID_USER_HOME: userHome, ANDROID_AVD_HOME: join(userHome, "avd") };
+}
+/** True when `sdkRoot` is inside <home>/.vibesquad (the VS-managed layout, as opposed to e.g. Android Studio's SDK). */
+export function isVsLayout(sdkRoot, home = homedir()) {
+  const root = join(home, ".vibesquad") + sep;
+  return typeof sdkRoot === "string" && (resolvePath(sdkRoot) + sep).startsWith(root);
 }
 function scrubbedDeviceEnv(base = process.env, extra = {}) {
   const keep = ["PATH", "HOME", "USER", "LANG", "TMPDIR", "TEMP", "TMP", "SystemRoot", "USERPROFILE", "ANDROID_SDK_ROOT", "ANDROID_HOME", "ANDROID_AVD_HOME", "ANDROID_USER_HOME", "JAVA_HOME", "DISPLAY"];
@@ -219,7 +232,7 @@ class BaseHost {
   /** `t` is the private transport: { run(file,args,opts), spawn(file,args), stage(localPath, fn), sdkPaths({timeoutMs}), portFree(p) }. */
   constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS } = {}) { this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; this.#fwdTimeout = forwardTimeoutMs; }
   #fwdTimeout;
-  #serverPort; #running = false; #startP = null; #chain = Promise.resolve(); #ops = 0; #poisoned = false;
+  #serverPort; #running = false; #stopping = 0; #startP = null; #chain = Promise.resolve(); #ops = 0; #poisoned = false;
   get poisoned() { return this.#poisoned; }
   #guard() { if (this.#poisoned) throw new DeviceHostError("HOST_POISONED", `device host ${this.targetKey} was poisoned after a failed loopback rollback; recreate it`); }
 
@@ -246,9 +259,16 @@ class BaseHost {
   /** The ONE place adb runs. Private; unredacted. `serial` is added here, never by callers. */
   async #adb(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, sdkTimeoutMs } = {}) {
     assertAdbArgs(args);
+    const needsServer = args[0] !== "version" && args[0] !== "kill-server" && args[0] !== "start-server";
+    if (needsServer) this.#fence(); // fail fast: no adb command is accepted while a shutdown is pending (a stray client would auto-start a daemon)
     const { adb } = await this.#t.sdkPaths({ timeoutMs: sdkTimeoutMs ?? timeoutMs });
-    if (args[0] !== "version" && args[0] !== "kill-server" && args[0] !== "start-server") await this.#ensureServer(adb, timeoutMs);
+    if (needsServer) { await this.#ensureServer(adb, timeoutMs); this.#fence(); } // re-checked right before exec: the wait may have outlived a shutdown request or a poisoning
     return this.#t.run(adb, ["-P", String(this.#serverPort), ...args], { timeoutMs });
+  }
+  /** Refuse while poisoned or while a shutdown is queued/running. */
+  #fence() {
+    this.#guard();
+    if (this.#stopping > 0) throw new DeviceHostError("HOST_SHUTTING_DOWN", `device host ${this.targetKey} is shutting down its adb server; no adb commands are accepted until it finishes`);
   }
   /** Lifecycle ops (server start, shutdown) run one at a time, in arrival order; nothing is ever dropped from the queue. */
   #enqueue(fn) {
@@ -270,11 +290,13 @@ class BaseHost {
   async #startOp(adb, timeoutMs) {
     this.#guard(); // re-checked after any wait: a shutdown ahead of us may have poisoned the host
     if (this.#running) return;
+    let launchUnknown = false;
     try {
       if (this.#t.startServer) {
         // The transport starts the server detached from the session (ssh); it appears asynchronously, so wait for a listener
         // (bounded by timeoutMs), then run the same fail-closed loopback verify. A wildcard listener is refused at once.
-        await this.#t.startServer(adb, this.#serverPort, { timeoutMs });
+        try { await this.#t.startServer(adb, this.#serverPort, { timeoutMs }); }
+        catch (e) { if (e?.code === "TRANSPORT_LOST" || e?.code === "ETIMEDOUT") launchUnknown = true; throw e; } // the remote launch may or may not have happened
         const until = Date.now() + timeoutMs;
         for (;;) {
           if ((await this.#t.listeners(this.#serverPort, { timeoutMs })).length > 0) break;
@@ -290,7 +312,13 @@ class BaseHost {
     } catch (e) {
       // A failed or aborted startup may still have launched (or may yet launch) a server that outlives us: stop it and
       // prove the port stably empty BEFORE this op finishes, else poison. Port 5137 is VS-reserved, so a wildcard server found there is stopped too.
-      await this.#stopAndConfirm(adb, "failed adb server startup");
+      const confirmed = await this.#stopAndConfirm(adb, "failed adb server startup");
+      if (launchUnknown && confirmed) {
+        // We never learned whether the detached launch happened (ssh dropped / timed out mid-request); an empty port now proves
+        // nothing about a launch that may still land, so the outcome is UNPROVEN: poison until the owner verifies the box.
+        this.#poisoned = true;
+        console.error(`[device-host] POISONED ${this.targetKey}: the detached adb launch's outcome is unknown (connection lost mid-request); run adb -P ${this.#serverPort} kill-server on the device host, then recreate the host`);
+      }
       throw e;
     }
   }
@@ -326,11 +354,17 @@ class BaseHost {
    * the host and throws if not provable.
    */
   shutdown() {
+    this.#stopping++;
     return this.#enqueue(async () => {
+      try { return await this.#shutdownOp(); } finally { this.#stopping--; }
+    });
+  }
+  async #shutdownOp() {
+    {
       const adb = (await this.#t.sdkPaths({ timeoutMs: 20_000 })).adb;
       if (await this.#stopAndConfirm(adb, "shutdown")) { this.#running = false; this.#forwards.clear(); return { stopped: true }; }
       throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped`);
-    });
+    }
   }
   /** Fail closed: every listener on `port` must be loopback; no visible listener is also a refusal (cannot confirm). */
   async #assertLoopbackListener(port, what, timeoutMs) {
@@ -476,6 +510,7 @@ class BaseHost {
       if (left() <= 0) throw timeout();
       const { emulator } = await this.#t.sdkPaths({ timeoutMs: slice(20_000) });
       if (!emulator) throw new DeviceHostError("SDK_NOT_INSTALLED", "Android SDK emulator is not installed");
+      this.#fence();
       await this.#ensureServer((await this.#t.sdkPaths({ timeoutMs: slice(20_000) })).adb, slice()); // start-server + bind probe, under the deadline
       await this.listDevices({ timeoutMs: slice() }); // refreshes the serial map
       const taken = new Set([...this.#bySerial.keys()].map((x) => Number(/^emulator-(\d+)$/.exec(x)?.[1])).filter(Boolean));
@@ -535,12 +570,15 @@ class BaseHost {
     if (this.#t.remote) {
       // Residual race (documented in DEVICE_HOST.md): between the liveness check above and this call the remote emulator could
       // have exited and another emulator could have taken the port; the window is a few ms and only the owner's own emulators
-      // run on that box. Locally there is no such race: we kill our own process tree, never a port.
+      // run on that box. A failed console kill is NOT success: the ownership record and our ssh client are kept (killing the
+      // ssh client would not stop the remote emulator and would orphan it) and the error is surfaced; a retry can still work.
+      let r = null, cause = "";
       try {
         // A poisoned host must not start/ensure a server: talk straight to whatever is on our port.
-        if (this.#poisoned) await this.#t.run((await this.#t.sdkPaths({ timeoutMs: 15_000 })).adb, ["-P", String(this.#serverPort), "-s", serial, "emu", "kill"], { timeoutMs: 15_000 });
-        else await this.#adb(["-s", serial, "emu", "kill"], { timeoutMs: 15_000 });
-      } catch { /* fall through to the tree kill */ }
+        if (this.#poisoned) r = await this.#t.run((await this.#t.sdkPaths({ timeoutMs: 15_000 })).adb, ["-P", String(this.#serverPort), "-s", serial, "emu", "kill"], { timeoutMs: 15_000 });
+        else r = await this.#adb(["-s", serial, "emu", "kill"], { timeoutMs: 15_000 });
+      } catch (e) { cause = `${e?.code ?? "ERROR"}: ${this.#redact(e?.message)}`; }
+      if (!r || r.code !== 0) throw new DeviceHostError("EMU_STOP_FAILED", `remote emulator stop not confirmed (${cause || `exit ${r?.code}`}); ownership kept, retry stopEmulator or stop it on the device host`);
       await sleep(500);
     }
     if (alive(child)) killTree(child.pid, { sync: true });
@@ -576,7 +614,10 @@ class BaseHost {
 }
 
 function localTransport(config, serverPort) {
-  const envOf = () => scrubbedDeviceEnv(config.env ?? process.env, { ANDROID_ADB_SERVER_PORT: String(serverPort) });
+  const home = config.home ?? homedir();
+  const sdkRootOf = () => { const env = config.env ?? process.env; return config.sdkRoot ?? env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME ?? join(home, ".vibesquad", "android-sdk"); };
+  // The VS-managed layout gets the shared AVD env (same as the installer and probe); other SDKs keep their own AVD location.
+  const envOf = () => scrubbedDeviceEnv(config.env ?? process.env, { ANDROID_ADB_SERVER_PORT: String(serverPort), ...(isVsLayout(sdkRootOf(), home) ? vsAvdEnv(home) : {}) });
   return {
     remote: false,
     async listeners(port, { timeoutMs = 15_000 } = {}) {
@@ -612,7 +653,7 @@ function localTransport(config, serverPort) {
     },
     async sdkPaths() {
       const env = config.env ?? process.env;
-      const sdkRoot = config.sdkRoot ?? env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME ?? join(homedir(), ".vibesquad", "android-sdk");
+      const sdkRoot = sdkRootOf();
       const exe = process.platform === "win32" ? ".exe" : "";
       const adb = join(sdkRoot, "platform-tools", `adb${exe}`);
       const emulator = join(sdkRoot, "emulator", `emulator${exe}`);

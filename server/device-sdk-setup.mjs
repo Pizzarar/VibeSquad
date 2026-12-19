@@ -9,12 +9,13 @@
 // Implemented phone pane device host — Thanks to scrcpy by Genymobile (Romain Vimont).
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, readFileSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep as PSEP } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { killTree } from "./proc-tree.mjs";
+import { isVsLayout, vsAvdEnv } from "./device-host.mjs"; // ONE AVD env shared by install, probe and the local DeviceHost
 
 const SCRCPY_VER = "v5.1";
 const GH = "https://github.com";
@@ -186,6 +187,8 @@ async function tool(ctx, path, args, parse) {
   return out;
 }
 
+/** Local VS-managed layout: probe the emulator with the same AVD env the installer created AVDs under (and the local DeviceHost boots with). */
+const probeEnv = (ctx, t) => (ctx.kind === "local" && isVsLayout(t.sdkRoot, ctx.home) ? { env: { ...ctx.env, ...vsAvdEnv(ctx.home) } } : {});
 /** Typed probe result; never throws for a missing tool (it reports found:false). */
 export async function probe(ctx) {
   if (ctx.kind === "ssh") await resolveSshPaths(ctx);
@@ -204,11 +207,11 @@ export async function probe(ctx) {
   };
   if (emulator.found) {
     try {
-      const l = await ctx.run(t.emulator, ["-list-avds"], { timeoutMs: 30_000 });
+      const l = await ctx.run(t.emulator, ["-list-avds"], { timeoutMs: 30_000, ...probeEnv(ctx, t) });
       res.avds = l.code === 0 ? parseAvdList(l.stdout) : [];
     } catch (e) { res.avdError = String(e.message).slice(0, 200); }
     try {
-      const a = await ctx.run(t.emulator, ["-accel-check"], { timeoutMs: 30_000 });
+      const a = await ctx.run(t.emulator, ["-accel-check"], { timeoutMs: 30_000, ...probeEnv(ctx, t) });
       res.accel = { checked: true, ...parseAccelCheck(`${a.stdout}\n${a.stderr}`, a.code) };
     } catch (e) { res.accel = { checked: false, usable: false, kind: null, code: null, detail: `accel-check failed: ${String(e.message).slice(0, 160)}` }; }
   }
@@ -237,7 +240,7 @@ export function assertWithinVsHome(ctx, dest, what = "destination") {
   const root = realpathSync(ctx.vsHome);
   // A symlinked ~/.vibesquad must not become the trusted root: it has to resolve inside the (real) profile directory.
   const profile = realpathSync(ctx.home);
-  if (root !== profile && !root.startsWith(profile + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${ctx.vsHome} resolves to ${root}, outside the profile ${profile}; refusing to treat it as the install root`);
+  if (!root.startsWith(profile + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${ctx.vsHome} resolves to ${root}, not a strict child of the profile ${profile}; refusing to treat it as the install root`);
   const real = realpathThroughMissing(dest);
   if (real !== root && !real.startsWith(root + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${what} ${dest} resolves to ${real}, outside ${root}; refusing to write there`);
 }
@@ -314,6 +317,11 @@ export async function installScrcpy(ctx) {
   return { changed: true, path: t.scrcpy, version: pinned };
 }
 
+/** Pkg.Revision from an installed package's source.properties (null when unreadable). Local only. */
+function readPkgRevision(dir) {
+  try { return /^Pkg\.Revision=(.+)$/m.exec(readFileSync(join(dir, "source.properties"), "utf8"))?.[1]?.trim() ?? null; } catch { return null; }
+}
+
 /** Local (forge) layout: JDK 17 + cmdline-tools + platform-tools + emulator + one system image + one AVD. Idempotent, step by step. */
 export async function installLocalSdk(ctx) {
   if (ctx.kind !== "local") throw new SetupError("SDK_REUSE_ONLY", "an ssh host reuses its existing SDK; the installer never installs an SDK over ssh");
@@ -325,11 +333,11 @@ export async function installLocalSdk(ctx) {
   if (!(await ctx.exists(join(t.jdkHome, "bin", "java")))) { await _fetchPinnedLocal(ctx, PINS.jdk17, toolsRoot, "tgz"); done.push("jdk17"); }
   // AVDs and the emulator/adb user state are created under ~/.vibesquad only: inherited ANDROID_AVD_HOME / ANDROID_USER_HOME /
   // ANDROID_SDK_HOME / ANDROID_EMULATOR_HOME could point avdmanager anywhere, so the child gets our own (and the others are dropped).
-  const userHome = join(ctx.vsHome, "android-user"), avdHome = join(userHome, "avd");
+  const avdEnv = vsAvdEnv(ctx.home), avdHome = avdEnv.ANDROID_AVD_HOME;
   assertWithinVsHome(ctx, avdHome, "AVD home");
   mkdirSync(avdHome, { recursive: true });
   assertWithinVsHome(ctx, avdHome, "AVD home");
-  const env = { ...ctx.env, JAVA_HOME: t.jdkHome, ANDROID_SDK_ROOT: t.sdkRoot, ANDROID_USER_HOME: userHome, ANDROID_AVD_HOME: avdHome, PATH: `${join(t.jdkHome, "bin")}:${ctx.env.PATH ?? ""}` };
+  const env = { ...ctx.env, JAVA_HOME: t.jdkHome, ANDROID_SDK_ROOT: t.sdkRoot, ...avdEnv, PATH: `${join(t.jdkHome, "bin")}:${ctx.env.PATH ?? ""}` };
   delete env.ANDROID_SDK_HOME; delete env.ANDROID_EMULATOR_HOME; delete env.ANDROID_HOME;
   if (!(await ctx.exists(t.sdkmanager))) {
     const parent = join(t.sdkRoot, "cmdline-tools");
@@ -342,16 +350,23 @@ export async function installLocalSdk(ctx) {
     done.push("cmdline-tools");
   }
   const sm = (args, o = {}) => ctx.run(t.sdkmanager, [`--sdk_root=${t.sdkRoot}`, ...args], { timeoutMs: 1_800_000, env, ...o });
-  const needPkgs = [];
+  const needPkgs = []; let revisions = {};
   if (!(await ctx.exists(t.adb))) needPkgs.push("platform-tools");
   if (!(await ctx.exists(t.emulator))) needPkgs.push("emulator");
   if (!(await ctx.exists(join(t.sdkRoot, ...PINS.systemImage.split(";"), "system.img")))) needPkgs.push(PINS.systemImage);
   if (needPkgs.length) {
+    assertWithinVsHome(ctx, join(t.sdkRoot, "licenses"), "SDK licenses dir"); // sdkmanager --licenses writes here; a symlink out is refused
     const lic = await sm(["--licenses"], { input: "y\n".repeat(40), timeoutMs: 120_000 });
     if (lic.code !== 0) throw new SetupError("LICENSE_FAILED", `sdkmanager --licenses failed: ${lic.stderr.trim().slice(0, 200)}`);
     const r = await sm(needPkgs);
     if (r.code !== 0) throw new SetupError("SDKMANAGER_FAILED", `sdkmanager ${needPkgs.join(" ")} failed: ${(r.stderr || r.stdout).trim().slice(-300)}`);
     done.push(...needPkgs);
+    // Verify after install. sdkmanager cannot pin a platform-tools/emulator revision or check a digest (see DEVICE_HOST.md:
+    // documented residual, TOFU via Google's repository over TLS); the system image id is exact. What we CAN do: confirm each
+    // package really landed and record the revision it reports, so a surprise is visible in the install result.
+    const markers = { "platform-tools": t.adb, emulator: t.emulator, [PINS.systemImage]: join(t.sdkRoot, ...PINS.systemImage.split(";"), "system.img") };
+    for (const pkg of needPkgs) if (!(await ctx.exists(markers[pkg]))) throw new SetupError("SDKMANAGER_VERIFY_FAILED", `sdkmanager reported success but ${pkg} is not installed (${markers[pkg]} missing)`);
+    revisions = Object.fromEntries(needPkgs.map((pkg) => [pkg, readPkgRevision(join(t.sdkRoot, ...(pkg === PINS.systemImage ? PINS.systemImage.split(";") : [pkg])))]));
   }
   const avds = parseAvdList((await ctx.run(t.emulator, ["-list-avds"], { timeoutMs: 30_000, env })).stdout);
   if (!avds.includes(PINS.avdName)) {
@@ -359,7 +374,7 @@ export async function installLocalSdk(ctx) {
     if (r.code !== 0) throw new SetupError("AVD_FAILED", `avdmanager create failed: ${(r.stderr || r.stdout).trim().slice(-300)}`);
     done.push(`avd:${PINS.avdName}`);
   }
-  return { changed: done.length > 0, done };
+  return { changed: done.length > 0, done, revisions };
 }
 
 /** One entry point: ssh = scrcpy only; local = SDK then scrcpy. Returns {steps, probe}. */

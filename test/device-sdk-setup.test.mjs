@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PINS, SetupError, _fetchPinnedLocal, createSetupContext, installLocalSdk, installScrcpy, parseAccelCheck, parseAdbVersion, parseAvdList, parseEmulatorVersion, parseScrcpyVersion, probe, setup, toolPaths } from "../server/device-sdk-setup.mjs";
@@ -11,7 +11,7 @@ mkdirSync(base, { recursive: true });
 const tmp = mkdtempSync(join(base, "sdks-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
-import { symlinkSync, realpathSync } from "node:fs";
+import { symlinkSync, realpathSync, readFileSync } from "node:fs";
 const ok = (stdout = "", stderr = "", code = 0) => ({ code, stdout, stderr });
 const ACCEL_OK = "accel:\n0\nWHPX(10.0.26300) is installed and usable.\naccel\n";
 const ACCEL_NO = "accel:\n1\nWHPX is not installed or not enabled.\naccel\n";
@@ -165,7 +165,7 @@ test("installLocalSdk: everything present is a no-op (no sdkmanager call)", asyn
   const calls = [];
   const ctx = localCtx({ files, calls, runs: { [t.emulator]: () => ok(`${PINS.avdName}\n`) } });
   const r = await installLocalSdk(ctx);
-  assert.deepEqual(r, { changed: false, done: [] });
+  assert.deepEqual(r, { changed: false, done: [], revisions: {} });
   assert.deepEqual(calls.map((c) => c[0]), [t.emulator]);
 });
 
@@ -174,7 +174,7 @@ test("installLocalSdk: missing packages -> licenses then sdkmanager with --sdk_r
   const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]);
   const calls = [];
   const ctx = localCtx({ files, calls, runs: {
-    [t.sdkmanager]: () => ok(),
+    [t.sdkmanager]: (a) => { if (!a.includes("--licenses")) for (const f of [t.adb, t.emulator, join(t.sdkRoot, "system-images", "android-35", "google_apis", "x86_64", "system.img")]) files.add(f); return ok(); },
     [t.emulator]: () => ok(""),
     [t.avdmanager]: () => ok(),
   } });
@@ -183,7 +183,7 @@ test("installLocalSdk: missing packages -> licenses then sdkmanager with --sdk_r
   assert.deepEqual(calls[0], [t.sdkmanager, `--sdk_root=${t.sdkRoot}`, "--licenses"]);
   assert.deepEqual(calls[1].slice(0, 2), [t.sdkmanager, `--sdk_root=${t.sdkRoot}`]);
   assert.ok(calls[1].includes("platform-tools") && calls[1].includes(PINS.systemImage));
-  const bad = localCtx({ files, runs: { [t.sdkmanager]: (a) => (a.includes("--licenses") ? ok() : ok("", "boom", 1)) } });
+  const bad = localCtx({ files: new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]), runs: { [t.sdkmanager]: (a) => (a.includes("--licenses") ? ok() : ok("", "boom", 1)) } });
   await assert.rejects(installLocalSdk(bad), (e) => e.code === "SDKMANAGER_FAILED");
 });
 
@@ -349,4 +349,74 @@ test("R2-L1: matchesPin is false when the pinned-version binary exits nonzero", 
   const r = await probe(ctx);
   assert.equal(r.scrcpy.version, "5.1");
   assert.equal(r.scrcpy.matchesPin, false);
+});
+
+test("R3-M4: ~/.vibesquad that resolves to the profile itself (or a link to it) is refused: it must be a STRICT child", async () => {
+  const home = join(tmp, "r3home"); mkdirSync(home, { recursive: true });
+  symlinkSync(home, join(home, ".vibesquad")); // .vibesquad -> the profile itself
+  let downloads = 0;
+  const ctx = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async () => false, runner: async () => ok(), download: async () => { downloads++; } });
+  await assert.rejects(installScrcpy(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.equal(downloads, 0);
+});
+
+test("R3-M4: a symlinked <sdkRoot>/licenses is refused before sdkmanager --licenses runs", async () => {
+  const home = join(tmp, "r3lic"); const outside = join(tmp, "r3lic-out");
+  mkdirSync(outside, { recursive: true });
+  const t = toolPaths(createSetupContext({ host: "local", env: {}, home }));
+  mkdirSync(t.sdkRoot, { recursive: true });
+  symlinkSync(outside, join(t.sdkRoot, "licenses"));
+  const calls = [];
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]); // packages missing -> licenses step would run
+  const ctx = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async (p) => files.has(p), runner: async (f, a) => { calls.push([f, ...a]); return ok(); } });
+  await assert.rejects(installLocalSdk(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.ok(!calls.some((c) => c.includes("--licenses")), "sdkmanager --licenses never ran");
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test("R3-M5: one AVD env: an AVD created by install is visible to probe and the local DeviceHost boots with the same env", async () => {
+  const { LocalDeviceHost, resetDeviceHostRegistry, vsAvdEnv: avdEnvOf } = await import("../server/device-host.mjs");
+  const home = join(tmp, "r3avd"); mkdirSync(home, { recursive: true });
+  const t = toolPaths(createSetupContext({ host: "local", env: {}, home }));
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager, t.adb, t.emulator, join(t.sdkRoot, "system-images", "android-35", "google_apis", "x86_64", "system.img")]);
+  const seen = [];
+  const avdDir = (env) => env?.ANDROID_AVD_HOME;
+  const runner = async (file, args, o) => {
+    seen.push({ file, args, env: o?.env });
+    if (file === t.avdmanager) { mkdirSync(avdDir(o.env), { recursive: true }); writeFileSync(join(avdDir(o.env), `${PINS.avdName}.ini`), "x"); return ok(); }
+    if (file === t.emulator && args[0] === "-list-avds") { const d = avdDir(o?.env) ?? join(home, ".android", "avd"); return ok(existsSync(d) ? readdirSync(d).filter((n) => n.endsWith(".ini")).map((n) => n.replace(/\.ini$/, "")).join("\n") : ""); }
+    if (file === t.emulator) return ok("accel:\n0\nWHPX(1) is installed and usable.\naccel\n");
+    return ok("Android Debug Bridge version 1.0.41\n");
+  };
+  const evil = { ANDROID_AVD_HOME: join(tmp, "elsewhere-avd"), PATH: process.env.PATH };
+  const ctx = createSetupContext({ host: "local", env: evil, home, platform: "linux", arch: "x64", exists: async (p) => files.has(p), runner });
+  await installLocalSdk(ctx);
+  const pr = await probe(ctx);
+  assert.deepEqual(pr.avds, [PINS.avdName], "probe sees the AVD install created (same AVD home)");
+  const want = avdEnvOf(home);
+  assert.equal(pr.avds.length, 1);
+  assert.equal(seen.filter((x) => x.args?.[0] === "-list-avds").every((x) => x.env.ANDROID_AVD_HOME === want.ANDROID_AVD_HOME), true);
+  // the local DeviceHost (default VS layout) boots the emulator with that same env
+  resetDeviceHostRegistry();
+  const pn = join(tmp, "r3avd-procnet"); mkdirSync(pn, { recursive: true });
+  writeFileSync(join(pn, "tcp"), "  sl  local_address rem_address   st\n   0: 0100007F:1411 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 1\n");
+  const h = new LocalDeviceHost({ sdkRoot: t.sdkRoot, home, env: evil, procNetDir: pn });
+  const child = h; void child;
+  const envLog = join(tmp, "r3avd-boot-env.json");
+  mkdirSync(join(t.sdkRoot, "emulator"), { recursive: true }); mkdirSync(join(t.sdkRoot, "platform-tools"), { recursive: true });
+  const sh = (f, body) => { writeFileSync(f, `#!${process.execPath}\n${body}\n`); chmodSync(f, 0o755); };
+  sh(t.emulator, `require("fs").writeFileSync(${JSON.stringify(envLog)}, JSON.stringify({avd:process.env.ANDROID_AVD_HOME,user:process.env.ANDROID_USER_HOME})); process.exit(1);`);
+  sh(t.adb, `process.stdout.write("List of devices attached\\n"); process.exit(0);`);
+  await h.bootEmulator(PINS.avdName, { timeoutMs: 5000, pollMs: 50 }).catch(() => {});
+  const got = JSON.parse(readFileSync(envLog, "utf8"));
+  assert.equal(got.avd, want.ANDROID_AVD_HOME);
+  assert.equal(got.user, want.ANDROID_USER_HOME);
+  resetDeviceHostRegistry();
+});
+
+test("R3-M6: install verifies each package landed (sdkmanager success alone is not trusted) and reports revisions", async () => {
+  const t = toolPaths(localCtx({}));
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]);
+  const ctx = localCtx({ files, runs: { [t.sdkmanager]: () => ok(), [t.emulator]: () => ok(""), [t.avdmanager]: () => ok() } }); // sdkmanager "succeeds" but installs nothing
+  await assert.rejects(installLocalSdk(ctx), (e) => e.code === "SDKMANAGER_VERIFY_FAILED");
 });

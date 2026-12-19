@@ -49,7 +49,7 @@ check("adb devices through DeviceHost", Array.isArray(before));
 // Known gap: start-server on VS_ADB_SERVER_PORT is loopback-only.
 const srv = await listeners(PORT);
 log(`remote listeners on :${PORT}:`, JSON.stringify(srv));
-check(`adb start-server on ${PORT} binds loopback only`, srv.addrs.length > 0 && srv.addrs.every((a) => /^127\./.test(a) || a === "::1"), srv.addrs.join(","));
+check(`adb start-server on ${PORT} binds loopback only`, srv.code === 0 && srv.addrs.length > 0 && srv.addrs.every((a) => /^127\./.test(a) || a === "::1"), srv.addrs.join(","));
 log("remote adb.exe processes:\n" + (await adbProcs()));
 
 if (!process.argv.includes("--no-boot") && pr.accel.usable) {
@@ -72,7 +72,7 @@ if (emu) {
     const f = await host.forward(emu.id, "localabstract:vs_smoke_probe");
     const l = await listeners(f.localPort);
     log(`DeviceHost.forward -> localPort ${f.localPort}; remote listeners:`, JSON.stringify(l));
-    check("forward listener is loopback only", l.addrs.length > 0 && l.addrs.every((a) => /^127\./.test(a) || a === "::1"), l.addrs.join(","));
+    check("forward listener is loopback only (query succeeded)", l.code === 0 && l.addrs.length > 0 && l.addrs.every((a) => /^127\./.test(a) || a === "::1"), l.addrs.join(","));
     await host.removeForward(emu.id, f.localPort);
     { const after = await listeners(f.localPort); check("forward removed (query succeeded)", after.code === 0 && after.addrs.length === 0); }
   } catch (e) { check("host.forward", false, `${e.code}: ${e.message}`); }

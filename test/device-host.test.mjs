@@ -180,7 +180,7 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
   assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "shutdown", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
-  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "resetDeviceHostRegistry"]);
+  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "isVsLayout", "resetDeviceHostRegistry", "vsAvdEnv"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
   const [d] = await h.listDevices();
   await h.shell(d.id, ["wait-for-device", "-a", "-H10.0.0.5"]);
@@ -760,13 +760,17 @@ if(sc.includes("Get-NetTCPConnection")){ const port=(sc.match(/LocalPort (\\d+)/
   else if(fs.existsSync(fw) && fs.readFileSync(fw,"utf8").split("\\n").includes(port)) process.stdout.write(fs.existsSync(d+"/fwdwild")?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); }
 if(sc.includes("Win32_Process -Filter")){ fs.appendFileSync(log, JSON.stringify({procs:1})+"\\n"); if(fs.existsSync(d+"/launching")||fs.existsSync(srv)) process.stdout.write("999\\n"); process.exit(0); }
 const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString());
-if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")){ fs.writeFileSync(d+"/launching","1"); require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{const f=require('fs');f.writeFileSync("+JSON.stringify(srv)+",'1');f.rmSync("+JSON.stringify(d+"/launching")+",{force:true})},"+fs.readFileSync(d+"/srvdelay","utf8")+")"],{detached:true,stdio:"ignore"}).unref(); } else fs.writeFileSync(srv,"1"); } process.exit(0); }
+if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(fs.existsSync(d+"/cimdrop")){ require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').writeFileSync("+JSON.stringify(srv)+",'1'),1500)"],{detached:true,stdio:"ignore"}).unref(); process.exit(255); }
+if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")){ fs.writeFileSync(d+"/launching","1"); require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{const f=require('fs');f.writeFileSync("+JSON.stringify(srv)+",'1');f.rmSync("+JSON.stringify(d+"/launching")+",{force:true})},"+fs.readFileSync(d+"/srvdelay","utf8")+")"],{detached:true,stdio:"ignore"}).unref(); } else fs.writeFileSync(srv,"1"); } process.exit(0); }
 fs.appendFileSync(log, JSON.stringify({adb:j.args})+"\\n");
 const a=j.args[0]==="-P"?j.args.slice(2):j.args;
+if(j.exe.endsWith("emulator.exe")){ fs.writeFileSync(d+"/emuup","1"); setInterval(()=>{},1000); return; }
+if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"){ process.stdout.write("1\\n"); process.exit(0); }
+if(a[0]==="-s"&&a[2]==="emu"){ fs.appendFileSync(log, JSON.stringify({emu:a})+"\\n"); if(fs.existsSync(d+"/emufail")){ process.stderr.write("emu kill failed\\n"); process.exit(1); } fs.rmSync(d+"/emuup",{force:true}); process.stdout.write("OK\\n"); process.exit(0); }
 if(a[0]==="kill-server"){ if(fs.existsSync(d+"/killfail")) process.exit(1); fs.rmSync(srv,{force:true}); fs.rmSync(fw,{force:true}); process.exit(0); }
 if(a[0]==="start-server"){ process.exit(0); } // plain start over ssh: dies with the session, no listener
 if(!fs.existsSync(srv) && a[0]!=="version") { process.stderr.write("server not running\\n"); process.exit(1); }
-if(a[0]==="devices") process.stdout.write("List of devices attached\\nR1\\tdevice\\n");
+if(a[0]==="devices") process.stdout.write("List of devices attached\\nR1\\tdevice\\n"+(fs.existsSync(d+"/emuup")?"emulator-5554\\tdevice\\n":""));
 if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--no-rebind"){ fs.appendFileSync(fw, a[4].replace("tcp:","")+"\\n"); }
 if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--remove"){ if(fs.existsSync(d+"/rmfail")){process.stderr.write("cannot remove\\n");process.exit(1);} fs.writeFileSync(fw,""); }
 process.exit(0);`);
@@ -853,7 +857,7 @@ test("P1b/M1: shutdown during an in-flight start waits for it; a listener appear
   assert.equal(f.listening(), false);
   const down = await h.shutdown();
   assert.deepEqual(down, { stopped: true });
-  assert.ok(["started", "ADB_FAILED"].includes(await start), "the start settled (its follow-up devices call may lose the race with the stop, which is fine; a start failure code would not be)");
+  assert.ok(["started", "ADB_FAILED", "HOST_SHUTTING_DOWN"].includes(await start), "the start settled (its follow-up devices call is fenced by the pending shutdown; a start failure code would not be)");
   assert.equal(f.listening(), false, "shutdown reported success only with the port empty");
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(f.listening(), false, "nothing appears after shutdown reported success");
@@ -880,24 +884,22 @@ test("P1b/M1: a failed startup (wildcard listener) stops the server and confirms
   } finally { console.error = orig; }
 });
 
-test("P1b/R2-M1: a start queued during shutdown survives it; a second shutdown stops that start too; a queued start after poison is refused", async () => {
+test("P1b/R2-M1: shutdowns queued behind an in-flight start both complete and leave no listener; a shutdown that fails to prove empty poisons", async () => {
   resetDeviceHostRegistry();
   const f = detachedSsh("det9");
+  writeFileSync(join(f.dir, "srvdelay"), "700");
   const h = detachedHost(f);
-  await h.listDevices();
-  assert.ok(f.listening());
-  const a = h.shutdown();                                   // A: takes ~1 s (stable-empty proof)
-  const queued = h.listDevices().then(() => "ok", (e) => e.code); // queued behind A: must start a fresh server after A
-  await new Promise((r) => setTimeout(r, 150));              // let the start reach the queue (A is still proving empty)
-  const b = h.shutdown();                                   // B: queued behind the start; must stop it
+  const start = h.listDevices().then(() => "ok", (e) => e.code); // start pending (server binds 0.7 s after launch)
+  await new Promise((r) => setTimeout(r, 150));
+  const a = h.shutdown();
+  const b = h.shutdown();
   assert.deepEqual(await a, { stopped: true });
   assert.deepEqual(await b, { stopped: true });
-  await queued;
-  assert.equal(f.calls().filter((x) => x.cim).length, 2, "the queued start ran (its record was not dropped)");
-  assert.equal(f.listening(), false, "shutdown B left no listener behind the queued start");
+  await start;
+  assert.equal(f.calls().filter((x) => x.cim).length, 1);
+  assert.equal(f.listening(), false);
   await new Promise((r) => setTimeout(r, 800));
   assert.equal(f.listening(), false);
-  // poison recheck after the wait: shutdown fails to prove empty -> the queued start must not proceed
   resetDeviceHostRegistry();
   const g = detachedSsh("det10");
   const h2 = detachedHost(g);
@@ -905,12 +907,45 @@ test("P1b/R2-M1: a start queued during shutdown survives it; a second shutdown s
   g.flag("killfail");
   const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
   try {
-    const s1 = h2.shutdown().then(() => "ok", (e) => e.code);
-    const st = h2.listDevices().then(() => "ok", (e) => e.code);
-    assert.equal(await s1, "SHUTDOWN_UNCONFIRMED");
-    assert.equal(await st, "HOST_POISONED");
+    assert.equal(await h2.shutdown().then(() => "ok", (e) => e.code), "SHUTDOWN_UNCONFIRMED");
+    await assert.rejects(h2.listDevices(), { code: "HOST_POISONED" });
     assert.equal(g.calls().filter((x) => x.cim).length, 1, "no new launch after poison");
   } finally { console.error = orig; }
+});
+
+test("P1b/R3-M1: adb commands are fenced while a shutdown is pending, including callers that reuse an in-flight start", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det12");
+  writeFileSync(join(f.dir, "srvdelay"), "700");
+  const h = detachedHost(f);
+  const c1 = h.listDevices().then(() => "ok", (e) => e.code);           // in-flight start
+  await new Promise((r) => setTimeout(r, 150));
+  const down = h.shutdown();                                            // queued behind the start
+  const c2 = h.listDevices().then(() => "ok", (e) => e.code);           // arrives after shutdown was requested
+  assert.equal(await c2, "HOST_SHUTTING_DOWN");
+  assert.equal(await c1, "HOST_SHUTTING_DOWN", "the pre-shutdown caller is re-checked right before exec");
+  assert.deepEqual(await down, { stopped: true });
+  assert.ok(!f.calls().some((x) => x.adb?.includes("devices")), "no adb command ran around the shutdown (it could auto-start a daemon)");
+  assert.equal(f.listening(), false);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(f.listening(), false);
+  assert.equal((await h.listDevices()).length, 1, "after the shutdown finished, calls work again (fresh start)");
+});
+
+test("P1b/R3-M2: a launch whose outcome is unknown (ssh dropped mid-CIM) is UNPROVEN: host poisoned even though the port looks empty; the server appears only AFTER the failure", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det13");
+  f.flag("cimdrop");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  const h = detachedHost(f);
+  try {
+    await assert.rejects(h.listDevices(), { code: "TRANSPORT_LOST" });
+    assert.equal(h.poisoned, true, "empty port after an unknown launch is not proof");
+    assert.ok(errs.some((e) => /outcome is unknown/.test(e)));
+    await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+  } finally { console.error = orig; }
+  await new Promise((r) => setTimeout(r, 2000)); // the late server shows up now; the host is already poisoned, nothing trusts it
+  assert.ok(f.listening(), "fixture: the marker really appeared after the failure");
 });
 
 test("P1b/R2-M2: a delayed detached launch after a failed start is tracked to completion (kill-server exit 0 before bind is not proof)", async () => {
@@ -944,4 +979,19 @@ test("P1b/R2-M3: stopEmulator of an emulator we booted still works after the hos
   } finally { console.error = orig; }
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(alive(epid), false, "owned emulator cleaned up despite the poison");
+});
+
+test("P1b/R3-M3: a failed remote emulator stop is surfaced and the ownership record (and our ssh client) is kept; a retry can still stop it", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det14");
+  const h = detachedHost(f);
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 20000, pollMs: 100 });
+  f.flag("emufail");
+  await assert.rejects(h.stopEmulator(id), { code: "EMU_STOP_FAILED" });
+  assert.equal(existsSync(join(f.dir, "emuup")), true, "remote emulator still running");
+  rmSync(join(f.dir, "emufail"));
+  await h.stopEmulator(id); // record was kept, so this reaches emu kill again and now succeeds
+  assert.equal(f.calls().filter((x) => x.emu).length, 2, "two emu kill attempts: the first failure did not discard ownership");
+  assert.equal(existsSync(join(f.dir, "emuup")), false);
+  await assert.rejects(h.stopEmulator(id), { code: "NOT_OURS" });
 });
