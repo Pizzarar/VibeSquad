@@ -1,12 +1,12 @@
 // Wireframe station descriptor (@Dra U2). Body only: the common frame (header, for line, hit bar) is D-6's.
-import WireframeStation from "../WireframeStation";
+import WireframeBody from "./WireframeBody";
 
 import type { StationDescriptor } from "./types";
 
 export const wireframeStation: StationDescriptor = {
   id: "wireframe", n: 5, label: "Wireframe",
   forLine: "Place boxes to show agents the direction a screen should go.",
-  Body: WireframeStation,
+  Body: WireframeBody,
 };
 export default wireframeStation;
 

@@ -20,9 +20,11 @@ const compile = (rel) => {
   let code = transformSync(`${rel}.${ext}`, readFileSync(src(`${rel}.${ext}`), "utf8"), { lang: ext, jsx: { runtime: "classic" } }).code;
   code = `import React from ${reactUrl};\n` + code.replace(/import "\.\/wireframeStation\.css";\n?/, "").replace(/from "react"/g, `from ${reactUrl}`);
   for (const n of NAMES) code = code.replace(new RegExp(`from "(\\.\\.?/)${n.split("/").pop()}"`, "g"), `from "./${n.split("/").pop()}.mjs"`);
+  code = code.replace(/from "\.\/WireframeBody"/g, 'from "./WireframeBody.mjs"'); // descriptor Body wrapper (mock routing is covered by wireframe-body-route)
   writeFileSync(path.join(dir, `${rel.split("/").pop()}.mjs`), code);
 };
 NAMES.forEach(compile);
+writeFileSync(path.join(dir, "WireframeBody.mjs"), 'export { default } from "./WireframeStation.mjs";\n');
 const imp = (n) => import(pathToFileURL(path.join(dir, `${n}.mjs`)).href);
 const L = await imp("wireframeStationLogic"), G = await imp("wireframeGrid"), S = await imp("wireframeSamples"), Body = (await imp("WireframeStation")).default, Desc = await imp("wireframe");
 const Canvas = (await imp("WireframeCanvas")).default;
