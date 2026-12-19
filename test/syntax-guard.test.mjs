@@ -55,9 +55,10 @@ function write(work, rel, text) {
   mkdirSync(dirname(join(work, rel)), { recursive: true });
   writeFileSync(join(work, rel), text);
 }
-function commitAll(work, msg) {
+// noVerify: a broken commit that reached master past pre-commit (review2 L gates master commits), for the pre-push gate to catch.
+function commitAll(work, msg, { noVerify = false } = {}) {
   ok(work, ["add", "-A"]);
-  ok(work, ["commit", "-q", "-m", msg]);
+  ok(work, ["commit", "-q", ...(noVerify ? ["--no-verify"] : []), "-m", msg]);
   return ok(work, ["rev-parse", "HEAD"]);
 }
 
@@ -178,7 +179,7 @@ describe("syntax-guard: the hooks", () => {
     const { work, origin } = freshRepo();
     const before = tipOf(origin);
     write(work, "cli/vs.mjs", BROKEN);
-    commitAll(work, "broken help line");
+    commitAll(work, "broken help line", { noVerify: true });
     const t0 = Date.now();
     const r = run(work, ["push", "origin", "master"]);
     const ms = Date.now() - t0;
@@ -258,7 +259,7 @@ describe("syntax-guard review fixes", () => {
     const commitOne = (rel, text, msg) => {
       write(work, rel, text);
       ok(work, ["add", "--", rel]);
-      ok(work, ["commit", "-q", "-m", msg]);
+      ok(work, ["commit", "-q", "--no-verify", "-m", msg]);
       assert.ok(execFileSync("git", ["ls-tree", "-r", "-z", "HEAD"], { cwd: work, maxBuffer: 64 * 1024 * 1024 }).length > 1024 * 1024, "tip tree stays > 1 MiB");
       return ok(work, ["rev-parse", "HEAD"]);
     };
@@ -367,6 +368,41 @@ describe("syntax-guard review fixes", () => {
     assert.equal(ok(work, ["rev-parse", "HEAD"]), head, `master must not stay on ${m}`);
   });
 
+  test("review2 L: a `git merge --squash` commit (and any direct commit) on master is refused by pre-commit; unit branches and good squashes commit", () => {
+    const { work } = freshRepo();
+    const head = ok(work, ["rev-parse", "HEAD"]);
+    ok(work, ["checkout", "-q", "-b", "unit-sq"]);
+    write(work, "server/x.mjs", BROKEN);
+    commitAll(work, "bad (WIP commit on a unit branch is not gated)");
+    ok(work, ["checkout", "-q", "master"]);
+    const sq = run(work, ["merge", "--squash", "unit-sq"]);
+    assert.equal(sq.code, 0, sq.err);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), head, "--squash does not move HEAD");
+    const c = run(work, ["commit", "-q", "-m", "squash unit-sq"]);
+    assert.notEqual(c.code, 0);
+    assert.match(c.err, /vs syntax gate \(idea-2854\): refusing to commit to refs\/heads\/master/);
+    assert.match(c.err, /server\/x\.mjs:2 {2}SyntaxError/);
+    assert.match(c.err, /stage them, and commit again/);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), head, "nothing landed on master");
+    write(work, "server/x.mjs", GOOD);
+    ok(work, ["add", "server/x.mjs"]);
+    const g = run(work, ["commit", "-q", "-m", "squash unit-sq (fixed)"]);
+    assert.equal(g.code, 0, g.err);
+    assert.notEqual(ok(work, ["rev-parse", "HEAD"]), head);
+  });
+
+  test("review2 L: the master pre-commit gate fails closed on a git error", async () => {
+    const { work } = freshRepo({ hooks: false });
+    const git = (args) => {
+      if (args[0] === "symbolic-ref") return "refs/heads/master\n";
+      throw new Error("fatal: boom");
+    };
+    const r = await checkMergeSyntax({ cwd: work, git, action: "commit to", retry: "Fix and commit again" });
+    assert.equal(r.ok, false);
+    assert.match(r.message, /refusing to commit to refs\/heads\/master: could not check[\s\S]*boom \(fail closed\)/);
+    assert.match(r.message, /Fix and commit again/);
+  });
+
   test("M2: a .js under a package.json with no \"type\" must parse as CommonJS; ESM syntax there is refused with a hint", async () => {
     const { work } = freshRepo({ hooks: false });
     const base = ok(work, ["rev-parse", "HEAD"]);
@@ -413,7 +449,7 @@ describe("syntax-guard review fixes", () => {
     const { work, origin } = freshRepo();
     const name = `-x "q" it.mjs`;
     write(work, `odd/${name}`, BROKEN);
-    const tip = commitAll(work, "odd name");
+    const tip = commitAll(work, "odd name", { noVerify: true });
     const r = run(work, ["-c", `vs.verdictOverride=${tip}`, "push", "origin", "HEAD:refs/heads/main"]);
     assert.notEqual(r.code, 0);
     assert.match(r.err, /refusing to push refs\/heads\/main/);

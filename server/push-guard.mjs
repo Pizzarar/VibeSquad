@@ -661,8 +661,12 @@ export async function checkMergeCommit({ cwd = process.cwd(), env = process.env,
   return { ok: verdict.ok, message: formatVerdictRefusal(verdict, { action: "merge", squads }), verdict, squads };
 }
 
-/** idea-2854: a merge into master/main (pre-merge-commit; pre-commit while MERGE_HEAD exists) whose staged JS fails `node --check`. */
-export async function checkMergeSyntax({ cwd = process.cwd(), git = defaultGit } = {}) {
+/**
+ * idea-2854: a merge into master/main (pre-merge-commit; pre-commit while MERGE_HEAD exists) whose staged JS fails `node --check`.
+ * review2 L: also any other commit on master/main (pre-commit, action "commit to"): `git merge --squash` + `git commit` has no
+ * MERGE_HEAD and is indistinguishable from a direct commit, so every master/main commit is gated.
+ */
+export async function checkMergeSyntax({ cwd = process.cwd(), git = defaultGit, action = "merge into", retry } = {}) {
   let ref = "";
   try {
     ref = git(["symbolic-ref", "-q", "HEAD"], cwd).trim();
@@ -671,7 +675,7 @@ export async function checkMergeSyntax({ cwd = process.cwd(), git = defaultGit }
   }
   if (!GUARDED_REFS.includes(ref)) return { ok: true, message: "" };
   const syntax = await failClosed(() => checkStagedSyntax({ branch: ref.slice("refs/heads/".length), remote: SHARED_REMOTE, cwd, git }), "syntax gate");
-  return { ok: syntax.ok, message: formatSyntaxRefusal(syntax, { action: "merge into", ref }), syntax };
+  return { ok: syntax.ok, message: formatSyntaxRefusal(syntax, { action, ref, ...(retry ? { retry } : {}) }), syntax };
 }
 
 /**
@@ -693,7 +697,7 @@ function madeMergeCommit({ ref, head, cwd, git }) {
 }
 
 export async function checkFastForwardSyntax({ squash = "0", cwd = process.cwd(), git = defaultGit } = {}) {
-  if (String(squash) === "1") return { ok: true, message: "" }; // --squash: HEAD did not move
+  if (String(squash) === "1") return { ok: true, message: "" }; // --squash: HEAD did not move; its later commit is gated by pre-commit
   let ref = "";
   try {
     ref = git(["symbolic-ref", "-q", "HEAD"], cwd).trim();
@@ -829,6 +833,14 @@ export async function main(argv = process.argv.slice(2)) {
     }
     return 0;
   }
+  if (mode === "pre-commit") {
+    const syntax = await checkMergeSyntax({ action: "commit to", retry: "Fix the file(s), stage them, and commit again" });
+    if (!syntax.ok) {
+      process.stderr.write(syntax.message);
+      return 1;
+    }
+    return 0;
+  }
   if (mode === "post-merge") {
     const res = await checkFastForwardSyntax({ squash: remoteName });
     if (!res.ok) {
@@ -842,7 +854,7 @@ export async function main(argv = process.argv.slice(2)) {
     process.stdout.write(res.ok ? `vs push-guard: OK to push HEAD to ${remoteName}/master\n${summarize(res.results)}` : res.message);
     return res.ok ? 0 : 1;
   }
-  process.stderr.write("usage: node server/push-guard.mjs pre-push <remote> <url> | pre-merge-commit | post-merge <squash> | check [remote]\n");
+  process.stderr.write("usage: node server/push-guard.mjs pre-push <remote> <url> | pre-merge-commit | pre-commit | post-merge <squash> | check [remote]\n");
   return 2;
 }
 

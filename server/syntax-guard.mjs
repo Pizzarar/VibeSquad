@@ -247,13 +247,13 @@ export async function checkStagedSyntax({ branch = "master", remote = "origin", 
 }
 
 /** The refusal text naming each file:line. Empty when ok. */
-export function formatSyntaxRefusal(res, { action = "push", ref = "refs/heads/master" } = {}) {
+export function formatSyntaxRefusal(res, { action = "push", ref = "refs/heads/master", retry = `Fix the file(s), commit, and ${action} again` } = {}) {
   if (!res || res.ok) return "";
   const what = res.failures.length ? `${res.failures.length} JS file(s) fail \`node --check\`:` : "could not check the changed JS files:";
   const lines = [`vs syntax gate (idea-2854): refusing to ${action} ${ref}: ${what}`];
   for (const f of res.failures) lines.push(`  ${f.path}${f.line ? `:${f.line}` : ""}  ${f.message}`);
   if (res.error) lines.push(`  ${res.error}`);
-  lines.push(`Fix the file(s), commit, and ${action} again (check one with: node --check <file>).`);
+  lines.push(`${retry} (check one with: node --check <file>).`);
   return `${lines.join("\n")}\n`;
 }
 
