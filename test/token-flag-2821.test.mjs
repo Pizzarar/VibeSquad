@@ -239,6 +239,7 @@ test("a live lead at 100k still gets its nudge, with no owner needs-you; an olde
       listAgents: async () => [...agents.values()],
       getAgent: async (id) => agents.get(id) ?? null,
       setLabels: async (id, labels) => { const a = agents.get(id); a.labels = { ...a.labels, ...labels }; },
+      clearLabelsIf: casLabels(agents),
       sendMessage: async (id, text) => { sent.push({ id, text }); },
       createAgent: async () => { throw new Error("no successor expected"); },
       deleteHeartbeat: async () => {},

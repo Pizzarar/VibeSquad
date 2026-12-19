@@ -10,6 +10,17 @@ import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
 import { workerRepo } from "./helpers/worker-branch.mjs";
 import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
+
+/** idea-2821: the runner's labels-if (Runner.updateLabelsIf) over an in-memory roster: apply only while every listed label matches. */
+const casLabelsOn = (agentOf) => async (id, { labels, ifLabels }) => {
+  const a = agentOf(id);
+  if (!a) throw new Error(`no such agent ${id}`);
+  for (const [k, allowed] of Object.entries(ifLabels)) {
+    if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+  }
+  a.labels = { ...(a.labels ?? {}), ...labels };
+  return { applied: true };
+};
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
@@ -562,6 +573,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
           if (name) cur.title = name;
         }
       },
+      clearLabelsIf: casLabelsOn((id) => agents.get(id)),
       sendMessage: async (id, text, opts) => {
         messages.push({ id, text, ...(opts?.steerOnly ? { steerOnly: true } : {}) });
       },
@@ -1481,6 +1493,7 @@ async function decisionTakeoverFixture(t, overrides = {}) {
     rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath, listAgents,
     getAgent: async (id) => agents.get(id),
     setLabels: async (id, labels) => Object.assign(agents.get(id).labels, labels),
+    clearLabelsIf: casLabelsOn((id) => agents.get(id)),
     createAgent: async ({ labels, prompt }) => {
       const agent = { id: "rn-next-" + agents.size, status: "idle", labels, prompt };
       agents.set(agent.id, agent);

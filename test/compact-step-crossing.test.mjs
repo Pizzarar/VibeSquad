@@ -54,6 +54,16 @@ function makeRunner(mode = "ok") {
       labelWrites.push({ id, labels: { ...labels } });
       if (a && labels) a.labels = { ...a.labels, ...labels };
     },
+    // idea-2821: Runner.updateLabelsIf semantics (compare-and-set in one step); not recorded in labelWrites.
+    async updateLabelsIf(id, { labels, ifLabels }) {
+      const a = agents.get(id);
+      if (!a) throw new Error(`no such agent ${id}`);
+      for (const [k, allowed] of Object.entries(ifLabels)) {
+        if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+      }
+      a.labels = { ...a.labels, ...labels };
+      return { applied: true };
+    },
     async sendAgentPrompt(id, text) {
       sent.push({ id, text });
       if (!text.startsWith("/compact")) return;

@@ -39,7 +39,7 @@ import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createC
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
-import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
+import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch, withoutNeedsYouLabels } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
 import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
@@ -950,6 +950,22 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
   };
 
+  // idea-2821: every token-flag clear is a runner compare-and-clear (deps.clearLabelsIf = RunnerBackend.updateLabelsIf): a group is
+  // cleared only if, at write time, it still holds token-flag text, so an owner ask set after `snapshot` was read survives.
+  // opts.always tries both groups whatever the snapshot shows (retire paths). Best effort: never throws. Returns the applied labels.
+  const clearTokenFlag = async (agentId, snapshot, { always = false, what = "token-flag clear" } = {}) => {
+    const applied = {};
+    if (typeof deps.clearLabelsIf !== "function") return applied;
+    for (const op of tokenFlagClearOps(snapshot, { always })) {
+      try {
+        if ((await deps.clearLabelsIf(agentId, op))?.applied) Object.assign(applied, op.labels);
+      } catch (e) {
+        console.warn(`[vibesquad] ${what} ${agentId}: ${e?.message ?? e}`);
+      }
+    }
+    return applied;
+  };
+
   // opts.steerOnly (idea-169/214): join the target's open turn or drop; never wakes an idle agent.
   const sendMessage = async (agentId, text, opts) => {
     if (typeof deps.sendMessage === "function") {
@@ -1030,7 +1046,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         evicted?.add(prev.successorId);
         // Best-effort: stop the dead successor from being adopted again or counted as a lead.
         if (succ && String(succ.labels?.role ?? "") === "lead") {
-          await setLabels(succ.id, { ...(succ.labels ?? {}), ...tokenFlagClearPatch(succ), role: "former-lead", "vs.handoff-from": "" }).catch(() => {});
+          // Only the keys this changes (labels merge): a fetched snapshot never rewrites a needs-you set since.
+          await setLabels(succ.id, { role: "former-lead", "vs.handoff-from": "" }).catch(() => {});
+          await clearTokenFlag(succ.id, succ, { always: true, what: "evicted successor token-flag clear" });
         }
         return null;
       }
@@ -1061,8 +1079,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
   }
 
   async function retireAndTransfer(rec, labels, items) {
+    // The label map is a snapshot read before this write (often before awaits): its needs-you keys are never re-sent, so an owner
+    // ask set on the old lead meanwhile survives (labels merge per key).
+    await setLabels(rec.oldLeadId, withoutNeedsYouLabels(labels), rec.oldTitle);
     // idea-2821: a retired lead keeps no token-flag needs-you (it would sit on the Desk forever as an "(old)" card).
-    await setLabels(rec.oldLeadId, { ...labels, ...tokenFlagClearPatch(labels) }, rec.oldTitle);
+    await clearTokenFlag(rec.oldLeadId, labels, { always: true, what: "retire token-flag clear" });
     if (!items.length) return;
     try {
       const { transferDecisions } = await import("./decisions.mjs");
@@ -1494,14 +1515,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
       rootDir,
     });
     const nextLabels = {
-      ...(old.labels ?? {}),
-      ...tokenFlagClearPatch(old),
+      ...withoutNeedsYouLabels(old.labels), // a stale snapshot never rewrites a needs-you set since (labels merge)
       role: "former-lead",
       ord: String(oldOrd),
       ...(successorId ? { "handoff-successor": successorId } : {}),
     };
     await deleteHeartbeat(old.id);
     await setLabels(old.id, nextLabels, oldTitle);
+    await clearTokenFlag(old.id, old, { always: true, what: "retire token-flag clear" });
     return { id: old.id, oldTitle: old.title ?? "", newTitle: oldTitle, ord: oldOrd };
   }
 
@@ -1864,11 +1885,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "retired", triggered: false };
     }
     // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
-    const legacyFlag = tokenFlagClearPatch(labels);
-    if (legacyFlag) {
-      labels = { ...labels, ...legacyFlag };
-      await setLabels(lead.id, legacyFlag).catch((e) => console.warn(`[vibesquad] token-flag clear ${lead.id}: ${e?.message ?? e}`));
-    }
+    if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
 
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
@@ -1902,12 +1919,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
       labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1";
     // After an ok compaction / on re-arm the 100k soft flag is stale: clear it (and its nudge stamp, so the next crossing can
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
-    const softFlagClear = () => {
+    // Returns the stamp patch to write; the needs-you goes through clearTokenFlag (compare-and-clear), never this patch.
+    const softFlagClear = async (what) => {
       flagged150.delete(lead.id);
       const patch = {};
       if (labels["handoff-nudged"]) patch["handoff-nudged"] = "";
       if (labels["handoff-flagged"]) patch["handoff-flagged"] = "";
-      Object.assign(patch, tokenFlagClearPatch(labels));
+      if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels, { what })) };
       return patch;
     };
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
@@ -1916,7 +1934,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens]);
       if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
-        const patch = { ...plan.labels, ...softFlagClear() };
+        const patch = { ...plan.labels, ...(await softFlagClear("compact re-arm token-flag clear")) };
         labels = { ...labels, ...patch };
         await setLabels(lead.id, patch).catch((e) => console.warn(`[vibesquad] compact re-arm ${lead.id}: ${e?.message ?? e}`));
       } else if (plan.action === "life-cap") {
@@ -1937,7 +1955,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
           labels = { ...labels, ...plan.labels, [COMPACTED_AT]: new Date().toISOString() };
         }
         if (res?.outcome === "ok") {
-          const patch = softFlagClear();
+          const patch = await softFlagClear("compact soft-flag clear");
           if (Object.keys(patch).length) {
             labels = { ...labels, ...patch };
             await setLabels(lead.id, patch).catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
@@ -1961,7 +1979,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         Boolean(options.forceSynthesize) ||
         autoHandedOff250.has(lead.id);
       await rollbackOnThrow(forced300, lead.id, () => setLabels(lead.id, {
-        ...labels,
+        ...withoutNeedsYouLabels(labels),
         "handoff-flagged": "1",
         "handoff-hard-300": "1",
       }));
@@ -2002,7 +2020,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         writePrompted250.add(lead.id);
         await rollbackOnThrow(writePrompted250, lead.id, async () => {
           await setLabels(lead.id, {
-            ...labels,
+            ...withoutNeedsYouLabels(labels),
             "handoff-flagged": "1",
             "handoff-write-prompted": "1",
           });
@@ -2018,7 +2036,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
       autoHandedOff250.add(lead.id);
       await rollbackOnThrow(autoHandedOff250, lead.id, () => setLabels(lead.id, {
-        ...labels,
+        ...withoutNeedsYouLabels(labels),
         "handoff-flagged": "1",
         "handoff-auto-250": "1",
       }));
@@ -2045,7 +2063,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
       flagged150.add(lead.id);
       const nextLabels = {
-        ...labels,
+        ...withoutNeedsYouLabels(labels),
         "handoff-flagged": "1",
         "handoff-nudged": "1",
       };
@@ -2140,6 +2158,10 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
         if (connected && client && typeof backend.updateAgent === "function") {
           await backend.updateAgent(agentId, { ...(name ? { name } : {}), labels });
         }
+      },
+      async clearLabelsIf(agentId, op) {
+        if (connected && client && typeof backend.updateLabelsIf === "function") return await backend.updateLabelsIf(agentId, op);
+        return { applied: false };
       },
       async sendMessage(agentId, text, opts) {
         if (connected && client && typeof backend.sendAgentPrompt === "function") {

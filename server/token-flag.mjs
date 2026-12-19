@@ -2,6 +2,15 @@
 // Leaf module (no server imports beyond user-settings) so the runner backend's archive path can clear it without an import cycle.
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "./user-settings.mjs";
 
+// Every label key a needs-you card lives in (current + legacy). Writers that re-send a stored label snapshot drop these, so a
+// stale snapshot can never overwrite an owner ask set after it was read (labels merge per key in the runner).
+export const NEEDS_YOU_LABEL_KEYS = Object.freeze(["needs-you", "needs-you-reason", "needs-you-at", LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON]);
+export function withoutNeedsYouLabels(labels) {
+  const out = { ...(labels ?? {}) };
+  for (const k of NEEDS_YOU_LABEL_KEYS) delete out[k];
+  return out;
+}
+
 export const SOFT_FLAG_REASON = "Lead at 100k+ tokens: wrap up and hand off at a good stopping point";
 
 // Older builds set the agent's needs-you label to one of these reasons; they are cleared on retire/archive and by a boot sweep.
@@ -50,10 +59,13 @@ export function tokenFlagClearPatch(agentOrLabels) {
  * Compare-and-clear requests for a token-flag needs-you, one per label group (current keys, legacy keys), or [] when the
  * snapshot carries none. Each is `{ labels, ifLabels }` for RunnerBackend.updateLabelsIf: the runner clears a group only if, at
  * write time, its needs-you is still exact token-flag text (and its reason empty or token-flag text), so an owner ask set after
- * the snapshot survives.
+ * the snapshot survives. opts.always returns both groups' ops whatever the snapshot holds.
  */
-export function tokenFlagClearOps(agentOrLabels) {
-  const patch = tokenFlagClearPatch(agentOrLabels);
+export function tokenFlagClearOps(agentOrLabels, { always = false } = {}) {
+  // always: both groups regardless of the snapshot (retire paths, whose snapshot may predate a flag); the runner still compares.
+  const patch = always
+    ? { "needs-you": "", [LEGACY_NEEDS_LABEL]: "" }
+    : tokenFlagClearPatch(agentOrLabels);
   if (!patch) return [];
   const reasons = [...TOKEN_FLAG_REASONS];
   const ops = [];

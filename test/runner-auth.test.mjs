@@ -1336,5 +1336,8 @@ test("idea-2821 labels-if: admin compare-and-set applies only on a match (one ru
     assert.deepEqual([hit.status, hit.body], [200, { ok: true, applied: true }]);
     assert.equal(runner.status(ids.lead).meta.labels["needs-you"], "");
     assert.equal((await s.call("admin", "POST", `/agents/${ids.lead}/labels-if`, { labels: { x: "" } })).status, 400);
+    // A missing id is 404 like the other agent routes (rn-a6a3155179e6 L), not a 400 from the thrown "no such agent".
+    const gone = await s.call("admin", "POST", "/agents/rn-nope/labels-if", op);
+    assert.deepEqual([gone.status, gone.body], [404, { error: "no such agent" }]);
   } finally { await s.stop(); }
 });
