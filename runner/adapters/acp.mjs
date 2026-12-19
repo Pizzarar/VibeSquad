@@ -1021,10 +1021,15 @@ export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not
 // this call and the turn goes on. reject_always is never picked (Grok saves it as a project rule); a request with no
 // reject_once option is still cancelled. `why` rides in _meta (ACP's extension slot); the model-readable reason is the
 // first-turn READ_ONLY_DENY_NOTE, since Grok shows the model its own fixed reject text.
+// idea-2916 L2: the picked reject_once must name that option alone: a non-empty string optionId no other option carries (an
+// id shared with an allow option could be read as the allow). Only `kind` counts, never the option's name; no such option:
+// cancelled.
+const isUniqueOptionId = (options, o) => typeof o?.optionId === 'string' && o.optionId.trim() !== ''
+  && options.filter((x) => x != null && x.optionId != null && String(x.optionId) === o.optionId).length === 1;
 function permissionOutcome(params, mode, { onceOnly = false, why } = {}) {
   const options = Array.isArray(params?.options) ? params.options : [];
   const refuse = (reason = why) => {
-    const reject = options.find((o) => o?.kind === 'reject_once' && o.optionId != null);
+    const reject = options.find((o) => o?.kind === 'reject_once' && isUniqueOptionId(options, o));
     if (!reject) return { outcome: { outcome: 'cancelled' } };
     return { outcome: { outcome: 'selected', optionId: reject.optionId }, ...(reason ? { _meta: { 'vibesquad/denyReason': String(reason) } } : {}) };
   };

@@ -10,7 +10,7 @@ import test from "node:test";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { createIdleLaneKick, kickText } from "../server/idle-lane-kick.mjs";
 import { isProviderOverQuota } from "../server/provider-failover.mjs";
-import { performLeadHandoffHttp, resetLeadHandoffState } from "../server/lead-handoff.mjs";
+import { listDaemonAgents, performLeadHandoffHttp, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
@@ -509,3 +509,16 @@ for (const [what, rosterFails, withSucc, expectCreated] of [
     if (rosterFails) assert.equal(res.triggered, false);
   });
 }
+
+// L1 contract: listDaemonAgents keeps "unreadable = []" (or the pages read so far) for its janitor/Buddy/handoff callers; only
+// opts.strict throws, on a failed page or a client it cannot list.
+test("idea-2915 L1: listDaemonAgents strict throws on a failed page; the default keeps the pages read", async () => {
+  const pages = [{ entries: [{ agent: { id: "a1" } }], pageInfo: { hasMore: true, nextCursor: "c2" } }];
+  const client = { async fetchAgents({ page }) { if (page.cursor === "c2") throw new Error("page 2 failed"); return pages[0]; } };
+  assert.deepEqual((await listDaemonAgents(client)).map((a) => a.id), ["a1"]);
+  await assert.rejects(listDaemonAgents(client, { strict: true }), /page 2 failed/);
+  assert.deepEqual(await listDaemonAgents({}), []);
+  await assert.rejects(listDaemonAgents({}, { strict: true }), /no fetchAgents/);
+  const ok = { async fetchAgents() { return { entries: [{ agent: { id: "b1" } }], pageInfo: { hasMore: false } }; } };
+  assert.deepEqual((await listDaemonAgents(ok, { strict: true })).map((a) => a.id), ["b1"]);
+});

@@ -524,6 +524,38 @@ test('idea-2913: a deny never picks reject_always and is still cancelled with no
   assert.equal(events.find(e => e.type === 'turn_done')?.stopReason, 'end_turn');
 });
 
+// idea-2916 L2 (Grok rn-84ef4d0aef4e): a deny answers reject_once only by an id that names that option alone: a non-empty
+// string no other option carries. An id shared with allow_once (the provider would read it as the allow), a missing, null,
+// empty or non-string id is answered cancelled. Only `kind` counts: an option named "Reject" whose kind is allow is never picked.
+test('idea-2916 L2: a deny picks reject_once only by a unique non-empty string optionId, else cancelled', async t => {
+  const command = 'vs who lead';
+  const tools = [
+    grokAsk(command, [{ optionId: 'x', kind: 'allow_once' }, { optionId: 'x', kind: 'reject_once' }]),
+    grokAsk(command, [{ optionId: 'x', kind: 'reject_once' }, { optionId: 'x', kind: 'allow_always' }]),
+    grokAsk(command, [{ kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: null, kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: '', kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: 7, kind: 'reject_once' }, { optionId: 'ao', kind: 'allow_once' }]),
+    grokAsk(command, [{ optionId: 'rej', kind: 'allow_once', name: 'Reject' }, { optionId: 'ra', kind: 'reject_always', name: 'Reject' }]),
+    // A colliding first reject_once does not hide a clean one after it.
+    grokAsk(command, [{ optionId: 'x', kind: 'allow_once' }, { optionId: 'x', kind: 'reject_once' }, { optionId: 'ro', kind: 'reject_once' }]),
+    grokAsk('git status', GROK_OPTIONS),
+  ];
+  const { start, messages, events } = fixture(t, { roleModes: null, tools });
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const answers = messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
+  const cancelled = { outcome: 'cancelled' };
+  assert.deepEqual(answers, [
+    cancelled, cancelled, cancelled, cancelled, cancelled, cancelled, cancelled,
+    { outcome: 'selected', optionId: 'ro' }, { outcome: 'selected', optionId: 'ao' },
+  ]);
+  assert.equal(events.find(e => e.type === 'turn_done')?.stopReason, 'end_turn');
+});
+
 test('idea-2913: strict ask mode gets no READ_ONLY_DENY_NOTE', async t => {
   const { start, messages } = fixture(t, { tools: [grokAsk('vs who lead')] });
   const handle = start(review);
