@@ -1,0 +1,192 @@
+// Wireframe station BODY (@Dra U2): STR_WF from the stations mock. Header, for line and hit bar belong to the common frame (D-6).
+// Persistence is localStorage v1 per project+screen (wireframeStationLogic); a server store is a later unit.
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as RKey } from "react";
+import WireframeCanvas from "./WireframeCanvas";
+import "./wireframeStation.css";
+import {
+  ARCH, STEER, archOf, exportBrief, exportJSON, freshId, initState, loadScreen, overlapIds, parseImport, pockets, reduce, sampleIds, saveScreen, screenLabel, usedPct,
+  type Box, type Rect,
+} from "./wireframeStationLogic";
+import type { GridKind } from "./wireframeGrid";
+
+export type WireframeBodyProps = { project: string; screenId?: string; artifactId?: string };
+export const DEFAULT_SCREEN = "settings";
+
+function Mini({ cols, rows, boxes, h }: { cols: number; rows: number; boxes: readonly Box[]; h: number }) {
+  return (
+    <span className="wf-mini" style={{ height: h, aspectRatio: `${cols}/${rows}` }}>
+      {boxes.map((b) => <i key={b.id} style={{ left: `${(b.x / cols) * 100}%`, top: `${(b.y / rows) * 100}%`, width: `${(b.w / cols) * 100}%`, height: `${(b.h / rows) * 100}%`, background: `var(--wf-${archOf(b.kind)[4]})` }} />)}
+    </span>
+  );
+}
+
+function Editor({ project, screenId, artifactId, onScreen }: { project: string; screenId: string; artifactId?: string; onScreen: (id: string) => void }) {
+  const [st, dispatch] = useReducer(reduce, undefined, () => initState(loadScreen(project, screenId)));
+  const first = useRef(st.data);
+  const [view, setView] = useState<string>("yours"); // "yours" or a riff id
+  const [showPk, setShowPk] = useState(false);
+  const [showBrief, setShowBrief] = useState(false);
+  const [briefMode, setBriefMode] = useState<"text" | "json">("text");
+  const [importing, setImporting] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importErr, setImportErr] = useState<string[]>([]);
+  const [copied, setCopied] = useState<string | null>(null);
+  const d = st.data;
+
+  useEffect(() => { if (d !== first.current) saveScreen(project, screenId, d); }, [d, project, screenId]);
+  useEffect(() => { if (!st.toast) return; const t = setTimeout(() => dispatch({ type: "dismissToast" }), 8000); return () => clearTimeout(t); }, [st.toast]);
+
+  const riff = view === "yours" ? null : d.riffs.find((r) => r.id === view) ?? null;
+  const yours = !riff;
+  const shown = riff ? riff.boxes : d.boxes;
+  const sel = yours ? d.boxes.find((b) => b.id === st.sel) ?? null : null;
+  const pk = useMemo(() => (yours && showPk ? pockets(d.cols, d.rows, d.boxes) : []), [yours, showPk, d.cols, d.rows, d.boxes]);
+  const ov = useMemo(() => overlapIds(shown), [shown]);
+  const pct = usedPct(d.cols, d.rows, shown);
+  const name = d.name;
+  const briefText = showBrief ? (briefMode === "json" ? exportJSON(name, d.cols, d.rows, shown) : exportBrief(name, d.cols, d.rows, shown)) : "";
+
+  const add = useCallback((kind: GridKind, at?: [number, number]) => { if (yours) dispatch({ type: "add", kind, id: freshId(d.boxes), at }); }, [yours, d.boxes]);
+  const rect = useCallback((id: string, r: Rect, verb: "Moved" | "Resized") => dispatch({ type: "setRect", id, rect: r, verb }), []);
+  const select = useCallback((id: string) => dispatch({ type: "select", id }), []);
+  const del = useCallback((id: string) => dispatch({ type: "delete", id }), []);
+
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(briefText); setCopied("Copied the agent brief."); } catch { setCopied("Your viewer blocked copying. Select the text instead."); }
+  };
+  const applyImport = () => {
+    const r = parseImport(importText);
+    if (!r.ok) { setImportErr(r.errors); return; }
+    dispatch({ type: "import", name: r.name, cols: r.cols, rows: r.rows, boxes: r.boxes });
+    setView("yours"); setImporting(false); setImportText(""); setImportErr([]);
+  };
+  const onKey = (e: RKey<HTMLDivElement>) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z" && !(e.target as HTMLElement).closest("input,textarea,select")) { e.preventDefault(); dispatch({ type: "undo" }); }
+  };
+
+  const screens = sampleIds().includes(screenId) ? sampleIds() : [...sampleIds(), screenId];
+
+  return (
+    <div className="wf-station" data-testid="wireframe-station" data-project={project} data-screen={screenId} data-artifact={artifactId || undefined} onKeyDown={onKey}>
+      <div className="wf-bar">
+        <select className="wf-in wf-sel" aria-label="Screen" value={screenId} onChange={(e) => onScreen(e.target.value)}>
+          {screens.map((s) => <option key={s} value={s}>{screenLabel(s)}</option>)}
+        </select>
+        <span className="wf-kind">{d.cols === 12 ? "Phone frame" : "Desktop frame"} · {d.cols} × {d.rows}</span>
+        {d.pinned ? <span className="wf-chip landed">Pinned · agents build to it</span> : null}
+        <span className="wf-grow" />
+        <button type="button" className={`wf-btn sm${showPk ? " warn" : ""}`} aria-pressed={showPk} onClick={() => setShowPk(!showPk)}>Empty space {100 - pct}%</button>
+        <button type="button" className="wf-btn sm" disabled title="Mockup vs built diff: coming in a later unit" data-testid="wf-diff">Diff vs built</button>
+        <button type="button" className={`wf-btn sm${showBrief ? " go" : ""}`} aria-pressed={showBrief} onClick={() => setShowBrief(!showBrief)}>Agent brief</button>
+        <button type="button" className="wf-btn sm primary" onClick={() => dispatch({ type: "pin" })}>{d.pinned ? "Unpin" : "Pin as layout"}</button>
+      </div>
+
+      <div className="wf-main">
+        <section className="wf-panel wf-stamps">
+          <div className="wf-ph">Boxes<span className="wf-grow" /><span className="wf-xs dim">click or drag in</span></div>
+          <div className="wf-pb wf-stl">
+            {ARCH.map((a) => (
+              <button key={a[0]} type="button" className="wf-stamp" draggable disabled={!yours} style={{ ["--kc" as string]: `var(--wf-${a[4]})` }} title={`${a[1]}: ${a[2]} × ${a[3]}`}
+                onDragStart={(e) => { e.dataTransfer.setData("text/plain", `stamp:${a[0]}`); e.dataTransfer.effectAllowed = "copy"; }} onClick={() => add(a[0])}>
+                <i />{a[1]}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="wf-panel wf-can">
+          <div className="wf-rw wf-riffs" role="group" aria-label="Views">
+            <button type="button" className={`wf-view${yours ? " on" : ""}`} aria-pressed={yours} onClick={() => setView("yours")}>
+              <Mini cols={d.cols} rows={d.rows} boxes={d.boxes} h={30} /><span><b>Yours</b><em>{d.boxes.length} boxes</em></span>
+            </button>
+            {d.riffs.map((r) => (
+              <button key={r.id} type="button" className={`wf-view${view === r.id ? " on" : ""}`} aria-pressed={view === r.id} title={`${r.model} riff: ${r.name}`} onClick={() => setView(r.id)}>
+                <Mini cols={d.cols} rows={d.rows} boxes={r.boxes} h={30} /><span><b>{r.model}</b><em>{r.name}</em></span>
+              </button>
+            ))}
+            {d.riffs.length === 0 ? <span className="wf-xs dim wf-pad">Riffs from the chat land here.</span> : null}
+          </div>
+          {riff ? (
+            <div className="wf-rw wf-rbar">
+              <span className="wf-sm wf-ell wf-grow"><b>{riff.model} · {riff.name}.</b> {riff.note}</span>
+              <button type="button" className="wf-btn sm go" disabled title="New riffs come from the chat, in a later unit">Riff on this one</button>
+              <button type="button" className="wf-btn sm primary" onClick={() => { dispatch({ type: "adopt", riffId: riff.id }); setView("yours"); }}>Use this layout</button>
+            </div>
+          ) : null}
+          <WireframeCanvas
+            cols={d.cols} rows={d.rows} boxes={shown} selId={sel?.id ?? null} readOnly={!yours} overlaps={ov} pockets={pk}
+            onSelect={select} onDelete={del} onRect={rect} onDraw={(r) => dispatch({ type: "draw", id: freshId(d.boxes), rect: r })}
+            onDrop={(k, x, y) => add(k, [x, y])} onFill={(i) => dispatch({ type: "fill", index: i, id: freshId(d.boxes) })} onPull={(i) => dispatch({ type: "pull", index: i })}
+          />
+          {showBrief ? (
+            <div className="wf-brief" data-testid="wf-brief">
+              <div className="wf-rw">
+                <b className="wf-sm">What agents get</b>
+                <span className="wf-segc" role="group" aria-label="Brief format">
+                  <button type="button" className={briefMode === "text" ? "on" : ""} aria-pressed={briefMode === "text"} onClick={() => setBriefMode("text")}>Brief</button>
+                  <button type="button" className={briefMode === "json" ? "on" : ""} aria-pressed={briefMode === "json"} onClick={() => setBriefMode("json")}>Spec JSON</button>
+                </span>
+                <span className="wf-grow" />
+                <button type="button" className="wf-btn sm" onClick={() => setImporting(!importing)} aria-pressed={importing}>Import JSON</button>
+                <button type="button" className="wf-btn sm" onClick={copy}>Copy</button>
+                <button type="button" className="wf-btn sm go" disabled title="Sending to a lane comes in a later unit">Send to lane</button>
+              </div>
+              {copied ? <span className="wf-xs dim" role="status">{copied}</span> : null}
+              {importing ? (
+                <div className="wf-import">
+                  <textarea className="wf-in" rows={4} aria-label="Spec JSON to import" placeholder='{"screen":"…","grid":[24,16],"boxes":[…]}' value={importText} onChange={(e) => { setImportText(e.target.value); setImportErr([]); }} />
+                  <div className="wf-rw"><button type="button" className="wf-btn sm primary" disabled={!importText.trim()} onClick={applyImport}>Import</button><span className="wf-xs dim">Replaces the layout. Your old one goes to Versions.</span></div>
+                  {importErr.length ? <ul className="wf-err" role="alert">{importErr.slice(0, 5).map((m) => <li key={m}>{m}</li>)}</ul> : null}
+                </div>
+              ) : null}
+              <pre className="wf-log" data-testid="wf-brief-text">{briefText}</pre>
+            </div>
+          ) : null}
+        </section>
+
+        <section className="wf-panel wf-ins">
+          <div className="wf-ph">{sel ? "Selected box" : "Nothing selected"}<span className="wf-grow" />{sel ? <span className="wf-kind">{sel.x + 1},{sel.y + 1} · {sel.w}×{sel.h}</span> : null}</div>
+          <div className="wf-pb wf-scr wf-insb">
+            {sel ? (
+              <>
+                <input key={`t:${sel.id}:${sel.title}`} className="wf-in wf-title" aria-label="Box title" defaultValue={sel.title}
+                  onBlur={(e) => dispatch({ type: "title", id: sel.id, value: e.target.value.trim() })} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+                <select className="wf-in wf-sel" aria-label="What goes in the box" value={sel.kind} onChange={(e) => dispatch({ type: "kind", id: sel.id, value: e.target.value as GridKind })}>
+                  {ARCH.map((a) => <option key={a[0]} value={a[0]}>{a[1]}</option>)}
+                </select>
+                <textarea key={`n:${sel.id}:${sel.intent}`} className="wf-in wf-intent" rows={3} aria-label="Intent for agents" placeholder="What should go here, in a line or two" defaultValue={sel.intent}
+                  onBlur={(e) => dispatch({ type: "intent", id: sel.id, value: e.target.value })} />
+                <div className="wf-lab"><span>Steer tags</span></div>
+                <div className="wf-rw wrap">
+                  {STEER.map((t) => <button key={t} type="button" className={`wf-pre${sel.steer.includes(t) ? " on" : ""}`} aria-pressed={sel.steer.includes(t)} onClick={() => dispatch({ type: "tag", id: sel.id, tag: t })}>{t}</button>)}
+                </div>
+              </>
+            ) : <div className="wf-dim wf-sm">{yours ? "Drag on the canvas to draw a box, or click a box to edit what it’s for." : "This is a riff. Use it to edit the boxes."}</div>}
+            <div className="wf-lab wf-gap"><span>Versions · {name}</span><button type="button" className="wf-lnk" onClick={() => dispatch({ type: "save" })}>Save version</button></div>
+            <div className="wf-rw wrap">
+              {d.versions.length ? d.versions.map((h) => (
+                <button key={h.v} type="button" className={`wf-ver${h.v === d.ver ? " on" : ""}`} title={`v${h.v}: ${h.label}`} onClick={() => { dispatch({ type: "version", v: h.v }); setView("yours"); }}>
+                  <Mini cols={d.cols} rows={d.rows} boxes={h.boxes} h={34} /><span>v{h.v}</span>
+                </button>
+              )) : <span className="wf-dim wf-xs">None saved yet.</span>}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {st.toast ? (
+        <div className="wf-toast" role="status" data-testid="wf-toast" key={st.toast.n}>
+          <span>{st.toast.msg}</span>
+          {st.past.length ? <button type="button" className="wf-lnk" onClick={() => dispatch({ type: "undo" })}>Undo</button> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Station body. `screenId` is the open screen (tab kind `wireframe:<screenId>`); `artifactId` rides along for the `wireframe:mock:<id>` diff tab (U3). */
+export default function WireframeStation({ project, screenId, artifactId }: WireframeBodyProps) {
+  const [scr, setScr] = useState(screenId || DEFAULT_SCREEN);
+  useEffect(() => { if (screenId) setScr(screenId); }, [screenId]);
+  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} artifactId={artifactId} onScreen={setScr} />;
+}
