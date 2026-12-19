@@ -50,6 +50,7 @@ import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
+import { LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "./exp-lead-boot.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -765,6 +766,23 @@ export const isNonClaudeProvider = (provider) => {
   return p !== "" && (PROVIDERS[p]?.needsToolOutputBudget ?? true);
 };
 
+/**
+ * E2: a synthesized packet inlines the full Brainstorm summary. In the clipped arm the summary reaches the successor once, clipped,
+ * in its own block, so the packet copy in the prompt is replaced by a marker (the stored packet file is never touched).
+ */
+function dropPacketSummary(packet) {
+  // Locate the section the synthesizer wrote by structure, not by the current brief text (a retry may reuse a packet synthesized
+  // from an older brief): heading line, body, then an optional trailing "Usage 4-week trend:" line.
+  const m = /^## Lane Brainstorm Summary \(.*\)\n\n/m.exec(packet);
+  if (!m) return packet;
+  const bodyStart = m.index + m[0].length;
+  // The generated footer is only ever the last block (blank line, then the usage-weekly path). Anchor to the end so a footer-like
+  // line inside the brief never counts.
+  const footer = /\n\nUsage 4-week trend: [^\n]*usage-weekly[\\/]latest\.md\s*$/.exec(packet);
+  const bodyEnd = footer && footer.index + 2 >= bodyStart ? footer.index + 2 : packet.length;
+  return packet.slice(0, bodyStart) + "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)\n\n" + packet.slice(bodyEnd);
+}
+
 export function buildSuccessorPrompt({
   laneId,
   laneName,
@@ -776,6 +794,7 @@ export function buildSuccessorPrompt({
   packetPath,
   packetContent,
   summaryPath,
+  summaryFullPath = "",
   summaryContent,
   latestPlan,
   openWorkers = [],
@@ -785,6 +804,7 @@ export function buildSuccessorPrompt({
   alreadyRetired = false,
   provider = "",
   chipsRoster = false,
+  leadBoot = "",
 }) {
   const laneUpper = (laneName || laneId).toUpperCase();
   const workerLines = chipsRoster
@@ -813,11 +833,14 @@ export function buildSuccessorPrompt({
     ...workerLines,
     "",
     `--- BEGIN HANDOFF PACKET (${packetPath}) ---`,
-    defangPromptFences(String(packetContent ?? "").trim()),
+    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim()) : String(packetContent ?? "").trim()),
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
-    defangPromptFences(String(summaryContent ?? "").trim()),
+    // E2: quote fences first, then clip, so the quoting cannot push the clipped text past the cap.
+    leadBoot === "clipped"
+      ? clipSummary(defangPromptFences(String(summaryContent ?? "").trim()), summaryFullPath || summaryPath)
+      : defangPromptFences(String(summaryContent ?? "").trim()),
     `--- END BRAINSTORM SUMMARY ---`,
     ...(String(steer ?? "").trim()
       ? ["", "--- BEGIN OVERLORD STEER ---", defangPromptFences(String(steer).trim().slice(0, 2000)), "--- END OVERLORD STEER ---"]
@@ -1428,6 +1451,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       "",
     ] : [];
 
+    // E2 (@per): lead-boot arm, off unless VS_LEAD_BOOT_ARM is set (exp-lead-boot.mjs); the label carries it down the lead chain.
+    const leadBoot = decideLeadBoot({ mode: deps.leadBootMode ?? process.env.VS_LEAD_BOOT_ARM, oldLead, agents: allAgents, lane: laneId, team: teamId });
     const prompt = buildSuccessorPrompt({
       inheritedQuestions,
       laneId,
@@ -1440,6 +1465,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       packetPath,
       packetContent,
       summaryPath: summary.path,
+      summaryFullPath: summary.fullPath,
       summaryContent: summary.content,
       latestPlan,
       openWorkers: chipsLane ? [] : openWorkers, // pilot: the roster comes from the capped chips only
@@ -1448,6 +1474,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       work: synthesized ? [] : work,
       alreadyRetired: retireNow,
       provider: spawnCfg?.provider,
+      leadBoot,
     });
 
     const newLabels = {
@@ -1461,6 +1488,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       "vs.handoff-from": oldLead.id,
       ...(snapshot ? { "vs.reply-seq": snapshot.sequenceLabel } : {}),
       "vs.handoff-trigger": trigger,
+      ...(leadBoot ? { [LEAD_BOOT_LABEL]: leadBoot } : {}),
       ...(failoverText ? { "vs.failover": failoverText } : {}),
       ...(failover?.from && failover.from !== profileName ? { [FAILOVER_FROM_LABEL]: failover.from } : {}),
     };

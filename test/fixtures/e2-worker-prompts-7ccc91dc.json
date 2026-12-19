@@ -1,0 +1,22 @@
+{
+ "commit": "7ccc91dc",
+ "note": "sha256[:16] of injectedPrefix(role)+notes after dedupe, per worker-role default pack profile, rendered at 7ccc91dc under test/setup/hermetic.mjs (owner name renders 'you', not the real home's name)",
+ "profiles": {
+  "Spec - Opus": "7f847019468e4306",
+  "Planner - Sonnet": "46184b202f8fc073",
+  "Implement - Sonnet": "34d9ccf6c68119e5",
+  "Implement - Opus": "d4c9b0ed9d85fe97",
+  "Work Order - DSP": "20eb4ea4e0d38be3",
+  "Mechanical - DSF": "2cb04e375cbbe372",
+  "Audit - DSF": "7f177c31e3c2bb3a",
+  "Review - Sonnet": "2e49fadcb0233ab2",
+  "Review - Gemini": "70362fcd4f1e1118",
+  "Check - Haiku": "51efb1eae011b238",
+  "Pre-check - Flash": "19b2c89f5609ed58",
+  "Scout - Flash": "7e355392ded0a510",
+  "Art Director - Gemini": "bfce8a11cac69278",
+  "Art Painter - Opus": "a1455e393e5f507a",
+  "Senior Reasoning - DSP": "f5d59f0391037d82",
+  "UX Reviewer - Opus": "1b4912e631b4be07"
+ }
+}
