@@ -7,7 +7,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
-import { assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
+import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
+import { resolvedSince } from "./preview-hits.mjs";
 import { registerVersion } from "./playable-versions.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
@@ -48,23 +49,48 @@ export function readPreview(project, ref, { home } = {}) {
 export function listPreviews(project, { home } = {}) {
   const dir = stateDir(project, home);
   if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")))
+  return readdirSync(dir).filter((f) => f.endsWith(".json") && !f.endsWith(".serve.json")).map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")))
     .map((p) => ({ ...p, running: alive(p.pid) }));
 }
 
+const tipOf = (repoRoot, ref) => {
+  try { return git(repoRoot, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`); } catch { throw new PreviewError("BAD_REF", `unknown ref: ${ref}`); }
+};
+
 /**
- * Build `ref` of the repo at repoRoot in a managed scratch worktree and serve it. Idempotent per ref: an already-running
- * preview at the same sha is returned as is; a moved ref rebuilds (stop + start).
+ * Badge numbers for a pinned preview: `behind` = commits on the branch tip not in the pinned build (rev-list pinned..tip),
+ * `resolved` = hits for this ref resolved on a newer commit than the pin. Never changes the pin.
+ */
+export function previewBadge({ project, ref, repoRoot, pinnedSha, home }) {
+  let tip = null, behind = null;
+  try {
+    tip = tipOf(repoRoot, ref);
+    behind = Number(git(repoRoot, "rev-list", "--count", `${pinnedSha}..${tip}`));
+  } catch { /* ref gone: badge shows unknown */ }
+  return { ref, pinnedSha, tipSha: tip, behind, resolved: resolvedSince(project, ref, pinnedSha, { home }) };
+}
+
+/** Current state of a preview (pinned sha, running, badge) or null when none was started. */
+export function previewStatus({ project, ref, repoRoot, home }) {
+  const rec = readPreview(project, ref, { home });
+  if (!rec) return null;
+  return { ...rec, running: alive(rec.pid), ...previewBadge({ project, ref, repoRoot: repoRoot ?? rec.repoRoot, pinnedSha: rec.pinnedSha, home }) };
+}
+
+/**
+ * Serve `ref` pinned: the first start pins the branch tip's SHA; later calls (and restarts after the server died) serve that
+ * SAME pinned sha and never advance. Only `refresh: true` (an explicit owner action) re-pins to the current tip, rebuilds and
+ * registers a new playable version. The scratch unit carries .vs-keep so the managed-scratch sweep never removes it.
  * Opts: build (test seam, default vite build), registerOpts (playable store opts), root (scratch root), home.
  */
-export async function startPreview({ project, ref, repoRoot, root = resolveManagedScratchRoot(), home, build = defaultBuild, registerOpts, createdBy = null } = {}) {
+export async function startPreview({ project, ref, repoRoot, refresh = false, root = resolveManagedScratchRoot(), home, build = defaultBuild, registerOpts, createdBy = null } = {}) {
   checkRef(ref);
-  let sha;
-  try { sha = git(repoRoot, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`); } catch { throw new PreviewError("BAD_REF", `unknown ref: ${ref}`); }
+  const tip = tipOf(repoRoot, ref);
   const prior = readPreview(project, ref, { home });
+  const sha = prior && !refresh ? prior.pinnedSha : tip;
   if (prior && alive(prior.pid)) {
-    if (prior.sha === sha) return { ...prior, reused: true };
-    await stopPreview({ project, ref, home, root });
+    if (prior.pinnedSha === sha) return { ...prior, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
+    await stopPreview({ project, ref, home, root, keepRecord: true });
   }
   const unit = previewSlug(ref);
   const sc = createLocalScratch({ root, project, unit, branch: ref, repoRoot });
@@ -72,22 +98,27 @@ export async function startPreview({ project, ref, repoRoot, root = resolveManag
   try {
     if (existsSync(join(sc.path, ".git"))) git(sc.path, "checkout", "--detach", "--force", sha);
     else git(repoRoot, "worktree", "add", "--detach", "--force", sc.path, sha);
+    writeFileSync(join(sc.path, SCRATCH_KEEP_MARKER), "ts7 serving preview\n"); // sweep guard: never removed while serving
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    await build(sc.path);
     const dist = join(sc.path, "dist");
+    if (!(prior && prior.pinnedSha === sha && existsSync(join(dist, "index.html")))) await build(sc.path);
     if (!existsSync(join(dist, "index.html"))) throw new PreviewError("BUILD_FAILED", "build produced no dist/index.html");
     const port = await freePort();
-    const child = spawn(process.execPath, [SERVE, dist, String(port)], { detached: true, stdio: "ignore" });
+    mkdirSync(stateDir(project, home), { recursive: true });
+    const cfg = stateFile(project, ref, home).replace(/\.json$/, ".serve.json");
+    writeFileSync(cfg, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, home: home ?? null }));
+    const child = spawn(process.execPath, [SERVE, dist, String(port), cfg], { detached: true, stdio: "ignore" });
     child.unref();
     const url = `http://127.0.0.1:${port}/`;
-    const v = await registerVersion({ project, commit: sha, kind: "worktree", branch: ref, label: `preview ${ref}@${sha.slice(0, 8)}`,
-      runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, port, url } }, registerOpts);
-    const rec = { project, ref, branch: ref, sha, port, url, pid: child.pid, versionId: v.versionId, scratch: sc.path, repoRoot, startedAt: new Date().toISOString() };
-    mkdirSync(stateDir(project, home), { recursive: true });
+    const reuseVersion = prior && prior.pinnedSha === sha ? prior.versionId : null;
+    const versionId = reuseVersion ?? (await registerVersion({ project, commit: sha, kind: "worktree", branch: ref, label: `preview ${ref}@${sha.slice(0, 8)}`,
+      runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, pinned: true, port, url } }, registerOpts)).versionId;
+    const rec = { project, ref, branch: ref, sha, pinnedSha: sha, pinnedAt: prior && prior.pinnedSha === sha ? prior.pinnedAt : new Date().toISOString(),
+      port, url, pid: child.pid, versionId, scratch: sc.path, repoRoot, startedAt: new Date().toISOString() };
     writeFileSync(stateFile(project, ref, home), JSON.stringify(rec, null, 2));
     await waitListening(port);
-    return rec;
+    return { ...rec, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
   } catch (e) {
     cleanupScratch(repoRoot, sc.path);
     throw e;
@@ -117,12 +148,12 @@ function cleanupScratch(repoRoot, scratchPath) {
 }
 
 /** Kill the server, remove the scratch worktree and the state record. The playable-version record stays (history). */
-export async function stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot() } = {}) {
+export async function stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot(), keepRecord = false } = {}) {
   const rec = readPreview(project, ref, { home });
   if (!rec) return { stopped: false };
   if (alive(rec.pid)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
   assertManagedScratchPath(rec.scratch, root);
   cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
-  rmSync(stateFile(project, ref, home), { force: true });
+  if (!keepRecord) { rmSync(stateFile(project, ref, home), { force: true }); rmSync(stateFile(project, ref, home).replace(/\.json$/, ".serve.json"), { force: true }); }
   return { stopped: true, port: rec.port, scratch: rec.scratch };
 }

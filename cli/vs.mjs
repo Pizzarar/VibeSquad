@@ -369,6 +369,8 @@ export function parseArgs(argv) {
     "args",
     "closes",
     "stepTimeout",
+    "hit",
+    "reproJson",
   ]);
   const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
@@ -442,6 +444,11 @@ export function parseArgs(argv) {
       if (inline !== undefined && inline !== "any") throw new Error("--suite accepts only the optional value any");
       if (inline === undefined) i++;
       flags.suite = "any";
+      continue;
+    }
+    // TS7: `vs version preview <branch> --status|--refresh|--verify` are switches (--status is a valued filter elsewhere).
+    if (flags._[0] === "version" && flags._[1] === "preview" && (key === "status" || key === "refresh" || key === "verify") && inline === undefined) {
+      flags[key] = true;
       continue;
     }
     if (booleans.has(key) && !commandValue) {
@@ -703,7 +710,7 @@ Usage:
   vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
     position|park [--object <ref>] [--evidence <evd_id>] [--promise <ref>] [--cursor <text>] [--note <text>] [--context <ref1,ref2>]
     park also accepts --extra-versions <pv1,pv2>. Use resume to return to the saved position.
-    preview <branch> [--stop]: build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA
+    preview <branch> [--stop|--refresh|--status|--hit "<text>" [--repro-json '["node","x"]']|--verify]: pinned preview (advances only on --refresh; badge N commits behind, M hits resolved); build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
@@ -3984,12 +3991,21 @@ async function commandVersion(flags) {
       break;
     case "preview": {
       // TS2: build + serve a branch on its own port; local (no server route): the live runtime is never touched.
-      if (!id || positionalRef) usage("preview <branch> [--stop]");
+      if (!id || positionalRef) usage("preview <branch> [--stop|--refresh|--status|--hit <text> [--repro-json <argv-json>]|--verify]");
       const bp = await import("../server/branch-preview.mjs");
+      const ph = await import("../server/preview-hits.mjs");
       const repoRoot = resolveMainCheckout(ctx.cwd);
-      result = flags.stop ? await bp.stopPreview({ project, ref: id, repoRoot })
-        : await bp.startPreview({ project, ref: id, repoRoot, createdBy: ctx.identity?.agentId ?? null });
-      process.stdout.write((flags.json ? JSON.stringify(result) : result.url ? `${result.url}  ${result.sha.slice(0, 8)}  ${result.versionId}${result.reused ? "  (already running)" : ""}` : result.stopped ? `stopped (port ${result.port} freed)` : "no preview running for that branch") + "\n");
+      let line;
+      if (flags.stop) { result = await bp.stopPreview({ project, ref: id, repoRoot }); line = result.stopped ? `stopped (port ${result.port} freed)` : "no preview running for that branch"; }
+      else if (flags.status) { result = bp.previewStatus({ project, ref: id }); line = result ? `pinned ${result.pinnedSha.slice(0, 8)}  tip ${result.tipSha.slice(0, 8)}  ${result.behind} commits behind, ${result.resolved} hits resolved  (${result.open} open)` : "no preview for that branch"; }
+      else if (flags.hit !== undefined) {
+        let repro = null;
+        if (flags.reproJson !== undefined) { try { repro = JSON.parse(flags.reproJson); } catch { throw new Error("--repro-json must be a JSON array of strings"); } }
+        result = ph.addHit({ project, ref: id, text: flags.hit, repro });
+        line = `hit ${result.id} at ${result.sha.slice(0, 8)} (${result.status})`;
+      } else if (flags.verify) { result = await ph.verifyHits({ project, ref: id, repoRoot }); line = result.map((r) => `${r.id} ${r.outcome}`).join("\n") || "no open hits"; }
+      else { result = await bp.startPreview({ project, ref: id, repoRoot, refresh: !!flags.refresh, createdBy: ctx.identity?.agentId ?? null }); line = `${result.url}  pinned ${result.sha.slice(0, 8)}  ${result.versionId}${result.reused ? "  (already running)" : ""}`; }
+      process.stdout.write((flags.json ? JSON.stringify(result) : line) + "\n");
       return 0;
     }
     default:
