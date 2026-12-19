@@ -2882,7 +2882,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
         }), (waiverId, review, family) => waiverAudited(readLog(identity), {
           id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
-        }));
+        }), { reviewed }); // idea-2834 L1: a covered tip's stamp names the reviewed commit; writers are still checked on tip
     } catch (error) {
       return finish(GATE_EXIT.notReviewer, error.message);
     }

@@ -174,12 +174,27 @@ export function reviewStamp(review, writers) {
   };
 }
 
-export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined) {
+/**
+ * `reviewed`: the commit the review was stamped for. It defaults to `tip`. It may differ only when the caller has already proved
+ * that the review of `reviewed` covers `tip` (idea-2834 L1: `vs verdict` via server/review-equivalence.mjs reviewCoversTip,
+ * after a fast-forward or a clean upstream merge). The stamp then has to match `reviewed`'s own scope, while stakes and writer
+ * evidence are still checked on `tip`. Fail closed: a `reviewed` that is not an ancestor of `tip` refuses.
+ */
+export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined, { reviewed = tip } = {}) {
   const labels = agent.labels ?? {};
-  const review = await inspectReview(cwd, { ...labels, branch: labels["vs.review-branch"] }, tip);
+  const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
+  const review = await inspectReview(cwd, scopeLabels, tip);
   if (!review.elevated) return;
   if (labels.stakes !== review.stakes) throw new Error(`Review requires stakes=${review.stakes}`);
-  if (labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
+  let stamped = review;
+  if (reviewed !== tip) {
+    if (!/^[0-9a-f]{40,64}$/.test(String(reviewed ?? "")) ||
+        (await defaultGit(cwd, ["merge-base", "--is-ancestor", reviewed, tip])) === null) {
+      throw new Error("Tier A requires full-promise review of this individual tip");
+    }
+    stamped = await inspectReview(cwd, scopeLabels, reviewed);
+  }
+  if (labels["vs.review-tip"] !== reviewed || labels["vs.review-base"] !== stamped.base ||
       REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
   const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
   // idea-2834/2817: look writers up from the reviewed unit, never the caller.
@@ -191,9 +206,9 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   // their scope against the CLI target and the server's audited consumption.
   const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
   if (stamp?.mode === "waived") {
-    if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === tip &&
+    if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === reviewed &&
         stamp.model === (agent.model || labels["vs.model"]) && stamp.scope.startsWith("waiver:") &&
-        waiverAudit?.(stamp.scope.slice("waiver:".length), review, reviewer) === true) return;
+        waiverAudit?.(stamp.scope.slice("waiver:".length), stamped, reviewer) === true) return;
     throw new Error("Unverified Tier A review waiver");
   }
   if (!reviewer || writers.includes(reviewer) || String(labels["vs.review-writers"] ?? "").split("+").includes(reviewer)) {
