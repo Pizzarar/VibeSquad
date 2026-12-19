@@ -612,6 +612,29 @@ if (isMain) {
     if (process.env.VS_TOKEN_WATCH !== "0") {
       try { const tw = startTokenWatcher({ rootDir }); server.once("close", () => tw.stop()); } catch (err) { console.warn("token watcher not started:", err?.message ?? err); }
     }
+    // idea-2821: one-shot boot sweep of stale token-flag needs-you labels on retired/archived agents (idempotent; retried while
+    // the runner comes up). Clears only exact token-flag reasons; logs the count as a vibesquad metric.
+    if (process.env.VS_TOKEN_FLAG_SWEEP !== "0" && !underTestRunner()) {
+      let tries = 0;
+      const runSweep = () => {
+        tries += 1;
+        const runner = sharedRunnerBackend();
+        import("./lead-handoff.mjs")
+          .then(({ sweepStaleTokenFlags }) => sweepStaleTokenFlags({
+            listAgents: () => runner.listAgents({ filter: { includeArchived: true } }),
+            setLabels: (id, labels) => runner.updateAgent(id, { labels }),
+            log: (text) => {
+              console.info(`[vibesquad] ${text}`);
+              import("./brainstorm.mjs").then(({ appendVsLogEntry }) => appendVsLogEntry({ teamId: "vibesquad", laneId: "vibesquad", agent: "vibesquad-server", type: "metric", text })).catch(() => {});
+            },
+          }))
+          .catch((err) => {
+            if (tries < 5) setTimeout(runSweep, 60_000).unref?.();
+            else console.warn("token-flag sweep failed:", err?.message ?? err);
+          });
+      };
+      setTimeout(runSweep, 20_000).unref?.();
+    }
     if (process.env.VS_DISK_ALARM !== "0") { try { const da = startDiskAlarm({ rootDir }); server.once("close", () => da.stop()); } catch (err) { console.warn("disk alarm not started:", err?.message ?? err); } }
     if (process.env.VS_IDLE_KICK !== "0") { try { const ik = startIdleLaneKick({ runner: sharedRunnerBackend(), rootDir }); server.once("close", () => ik.stop()); } catch (err) { console.warn("idle lane kick not started:", err?.message ?? err); } }
     // B1 (PLAN_DISK_LIFECYCLE_1121): slow-tick TTL on VS's own "vs-<name>-XXXXXX" Temp scratch dirs; never under a test runner.

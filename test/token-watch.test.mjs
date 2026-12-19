@@ -73,7 +73,7 @@ const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", labels: 
 const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
 const worker = (id) => ({ id, title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
 
-test("lead: one soft nudge + needs-you at 100k without compacting, none again after restart", async () => {
+test("lead: one soft nudge (no owner needs-you, idea-2821) at 100k without compacting, none again after restart", async () => {
   const rootDir = makeRoot();
   const r = makeRunner();
   const attempts = [];
@@ -90,7 +90,8 @@ test("lead: one soft nudge + needs-you at 100k without compacting, none again af
   assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
   assert.equal(r.sent[0].steerOnly, true, "idea-353: the 100k wrap-up first tries a steer (joins an open turn, no new turn)");
   assert.equal(r.agents.get("rn-lead").labels["handoff-flagged"], "1");
-  assert.equal(r.agents.get("rn-lead").labels["needs-you"], "Lead at 100k+ tokens: wrap up and hand off at a good stopping point");
+  assert.equal(r.agents.get("rn-lead").labels["needs-you"], undefined, "idea-2821: the flag is a lead nudge, never an owner needs-you card");
+  assert.equal(r.agents.get("rn-lead").labels["needs-you-reason"], undefined);
   // server restart: new watcher over the same labels, roster replay + more usage
   w.stop();
   w = startTokenWatcher({ runner: r, rootDir, compactor });
@@ -222,6 +223,7 @@ test("Root cause: a lead whose handoff-flagged/needs-you were pre-set by the bro
   await tick();
   assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
   assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+  assert.equal(r.agents.get("rn-lead").labels["needs-you"], "", "idea-2821: the legacy 150k token-flag needs-you is cleared on a live lead");
   w.stop();
 });
 

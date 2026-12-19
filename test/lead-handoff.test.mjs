@@ -9,6 +9,7 @@ import { hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudePro
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
 import { workerRepo } from "./helpers/worker-branch.mjs";
+import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
@@ -316,7 +317,7 @@ test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, 
     assert.equal(firstFlag.triggered, true);
     assert.equal(firstFlag.stage, "flag-150");
     assert.equal(lead.labels["handoff-flagged"], "1");
-    assert.equal(lead.labels["needs-you"], SOFT_FLAG_REASON);
+    assert.equal(lead.labels["needs-you"], undefined, "idea-2821: the 100k flag never raises an owner needs-you");
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, lead.id);
     assert.equal(messages[0].text, SOFT_FLAG_NUDGE);
@@ -365,8 +366,11 @@ test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, 
     assert.equal(createdAgents.length, 1);
 
     // Step 3: 300k -> Forced handoff fires ONCE
+    lead.labels["needs-you"] = "pick a schema"; // idea-2821: an owner ask (not the token flag) survives retirement
     const r300a = await coordinator.evaluateLead(lead, { usedTokens: 300_000 });
     assert.equal(r300a.triggered, true);
+    assert.equal(lead.labels.role, "former-lead");
+    assert.equal(lead.labels["needs-you"], "pick a schema");
     assert.equal(r300a.stage, "hard-300");
     assert.equal(r300a.trigger, "hard-300");
     // The unconfirmed auto-250 successor is adopted (and the old lead retired now), never joined by a second one.
@@ -640,11 +644,19 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
     assert.equal(oldLead.labels.role, "lead");
     assert.equal(coordinator.hasPendingTakeover(succ.id), true);
 
+    // idea-2821: an older build's token-flag needs-you on the old lead (current key + legacy 150k text on the legacy key).
+    Object.assign(oldLead.labels, {
+      "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00.000Z",
+      [LEGACY_NEEDS_LABEL]: "Lead at 150k+ tokens: wrap up and hand off at a good stopping point",
+    });
+
     // 6. Once successor confirms takeover, old lead retires to (old) SITE POLISH ord18 / former-lead
     const confirmed = await coordinator.confirmTakeover(succ.id);
     assert.equal(confirmed.confirmed, true);
     assert.equal(oldLead.title, "(old) Sit18");
     assert.equal(oldLead.labels.role, "former-lead");
+    // idea-2821: retirement clears the token-flag needs-you (no "(old)" card left on the Desk).
+    assert.deepEqual([oldLead.labels["needs-you"], oldLead.labels["needs-you-reason"], oldLead.labels["needs-you-at"], oldLead.labels[LEGACY_NEEDS_LABEL]], ["", "", "", ""]);
     assert.equal(oldLead.labels.ord, "18");
     assert.equal(coordinator.hasPendingTakeover(succ.id), false);
 

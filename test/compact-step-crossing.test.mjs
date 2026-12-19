@@ -423,8 +423,9 @@ test("tracker: re-arm needs a real drop -- 25% under the tried stage as well as 
 test("lead: an ok compaction clears the stale 100k soft flag (needs-you trio, handoff-nudged/-flagged, flagged150); the next crossing nudges again", async () => {
   const { r, w, compactLogs } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
-  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge + needs-you
-  assert.equal(r.agents.get("rn-l").labels["needs-you"], SOFT_FLAG_REASON);
+  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge (idea-2821: no needs-you)
+  assert.equal(r.agents.get("rn-l").labels["needs-you"], undefined);
+  r.agents.set("rn-l", { ...r.agents.get("rn-l"), labels: { ...r.agents.get("rn-l").labels, "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" } }); // an older build's flag
   r.mode = "ok";
   await step(r, "rn-l", AUTO + 5, () => compactLogs() >= 2 && r.agents.get("rn-l").labels["handoff-nudged"] === "" && !compactPending.has("rn-l")); // 250k stage compacts ok
   let l = r.agents.get("rn-l").labels;

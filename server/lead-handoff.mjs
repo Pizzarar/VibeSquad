@@ -39,6 +39,7 @@ import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createC
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
+import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
 import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
@@ -61,9 +62,35 @@ export const LEAD_HARD_CAP_DEFAULT = 300_000;
 export const STALE_PREDECESSOR_MS =
   Number(process.env.VS_STALE_PREDECESSOR_MS) || 30 * 60 * 1000; // 30 min stuck starting/queued
 
-export const SOFT_FLAG_REASON = "Lead at 100k+ tokens: wrap up and hand off at a good stopping point";
+export { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, tokenFlagClearPatch };
 export const SOFT_FLAG_NUDGE =
   "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
+/**
+ * idea-2821 one-shot (idempotent) sweep: clear token-flag needs-you labels on retired or archived agents. Never touches a live
+ * agent or another needs-you. deps: { listAgents (must include archived), setLabels(id, patch), log(text) }. Returns { cleared, ids, failed }.
+ */
+export async function sweepStaleTokenFlags({ listAgents, setLabels, log } = {}) {
+  const all = (await listAgents()) ?? [];
+  const ids = [];
+  let failed = 0;
+  for (const raw of all) {
+    const a = raw?.agent ?? raw;
+    if (!a?.id || !isRetiredAgent(a)) continue;
+    const patch = tokenFlagClearPatch(a);
+    if (!patch) continue;
+    try {
+      await setLabels(a.id, patch);
+      ids.push(a.id);
+    } catch (e) {
+      failed += 1;
+      console.warn(`[vibesquad] token-flag sweep ${a.id}: ${e?.message ?? e}`);
+    }
+  }
+  const text = `token-flag sweep: cleared ${ids.length} stale token-flag needs-you label(s) on retired/archived agents${failed ? `, ${failed} failed` : ""}`;
+  try { (log ?? console.info)(text); } catch { /* logging never blocks the sweep */ }
+  return { cleared: ids.length, ids, failed };
+}
+
 export const WRITE_HANDOFF_PROMPT =
   "Write handoff now: run 'vs handoff --judgment-file <file>' (or '--judgment -') and finish your turn so VS can auto-handoff. Never edit ~/.vibesquad files by hand.";
 export const TAKEOVER_CONFIRM_INSTRUCTION =
@@ -945,7 +972,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         evicted?.add(prev.successorId);
         // Best-effort: stop the dead successor from being adopted again or counted as a lead.
         if (succ && String(succ.labels?.role ?? "") === "lead") {
-          await setLabels(succ.id, { ...(succ.labels ?? {}), role: "former-lead", "vs.handoff-from": "" }).catch(() => {});
+          await setLabels(succ.id, { ...(succ.labels ?? {}), ...tokenFlagClearPatch(succ), role: "former-lead", "vs.handoff-from": "" }).catch(() => {});
         }
         return null;
       }
@@ -975,7 +1002,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
   }
 
   async function retireAndTransfer(rec, labels, items) {
-    await setLabels(rec.oldLeadId, labels, rec.oldTitle);
+    // idea-2821: a retired lead keeps no token-flag needs-you (it would sit on the Desk forever as an "(old)" card).
+    await setLabels(rec.oldLeadId, { ...labels, ...tokenFlagClearPatch(labels) }, rec.oldTitle);
     if (!items.length) return;
     try {
       const { transferDecisions } = await import("./decisions.mjs");
@@ -1408,6 +1436,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     });
     const nextLabels = {
       ...(old.labels ?? {}),
+      ...tokenFlagClearPatch(old),
       role: "former-lead",
       ord: String(oldOrd),
       ...(successorId ? { "handoff-successor": successorId } : {}),
@@ -1775,6 +1804,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
     if (isRetiredAgent(lead)) {
       return { stage: "retired", triggered: false };
     }
+    // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
+    const legacyFlag = tokenFlagClearPatch(labels);
+    if (legacyFlag) {
+      labels = { ...labels, ...legacyFlag };
+      await setLabels(lead.id, legacyFlag).catch((e) => console.warn(`[vibesquad] token-flag clear ${lead.id}: ${e?.message ?? e}`));
+    }
 
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
@@ -1813,7 +1848,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const patch = {};
       if (labels["handoff-nudged"]) patch["handoff-nudged"] = "";
       if (labels["handoff-flagged"]) patch["handoff-flagged"] = "";
-      if (labels["needs-you"] === SOFT_FLAG_REASON) Object.assign(patch, { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" });
+      Object.assign(patch, tokenFlagClearPatch(labels));
       return patch;
     };
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
@@ -1941,6 +1976,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
 
     // Stage 1: >= flagTokens (100k by default), once per lead. The result retains the legacy stage ID.
+    // idea-2821: the flag is a nudge to the lead only (SOFT_FLAG_NUDGE). It never sets needs-you: the owner has nothing to decide,
+    // the 250k auto-handoff follows on its own.
     if (used >= flagTokens) {
       // "handoff-nudged" (not "handoff-flagged") proves the nudge went out: the browser used to pre-set handoff-flagged as a display flag,
       // which silently suppressed the nudge for three leads in a row.
@@ -1950,9 +1987,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
       flagged150.add(lead.id);
       const nextLabels = {
         ...labels,
-        "needs-you": SOFT_FLAG_REASON,
-        "needs-you-reason": SOFT_FLAG_REASON,
-        "needs-you-at": new Date().toISOString(),
         "handoff-flagged": "1",
         "handoff-nudged": "1",
       };

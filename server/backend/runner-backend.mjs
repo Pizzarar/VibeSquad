@@ -28,6 +28,7 @@ import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
+import { tokenFlagClearPatch } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
 
@@ -1629,8 +1630,12 @@ export class RunnerBackend {
   }
 
   async archiveAgent(id, opts = {}) {
-    const lane = (await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane;
+    const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
+    const lane = agent?.labels?.lane;
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, {}, asCaller(opts));
+    // idea-2821: an archived agent keeps no token-flag needs-you card. Server-side write (no caller): best effort, never blocks.
+    const flagClear = tokenFlagClearPatch(agent);
+    if (flagClear) await this.updateAgent(id, { labels: flagClear }).catch((e) => console.warn(`[vibesquad] archive token-flag clear ${id}: ${e?.message ?? e}`));
     await this.deleteHeartbeat(id).catch(() => {}); // an archived agent's self-heartbeats would otherwise fire at it forever
     await this.refreshLaneWhosHere(lane);
     return { archivedAt: new Date().toISOString() };
