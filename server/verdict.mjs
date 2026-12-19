@@ -8,12 +8,19 @@ import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { canonicalFamily } from "./provider-registry.mjs";
 import { FINDING_CATEGORIES } from "./review-rule.mjs";
 import { coalesceReplies } from "./reply-coalesce.mjs";
-const BOLD_MARK = "(?:\\*\\*|__)";
+/** rn-f1a71bf4c7cd M1: the one emphasis-marker set. A PASS line accepts each character doubled (bold `**` / `__`); the FAIL-attempt
+ * check accepts each one single or doubled, so every wrapper a PASS accepts is also a FAIL attempt, for asterisks and underscores alike. */
+export const EMPHASIS_CHARS = Object.freeze(["*", "_"]);
+const reEsc = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const BOLD_MARK = `(?:${EMPHASIS_CHARS.map((c) => reEsc(c + c)).join("|")})`;
 const BOLD = BOLD_MARK + "?";
+/** Any marker the FAIL-attempt check tolerates: a superset of BOLD_MARK (doubled first, so `**` is one marker). */
+const EMPH_MARK = `(?:${EMPHASIS_CHARS.map((c) => `${reEsc(c + c)}|${reEsc(c)}`).join("|")})`;
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
 // rn-41e0d915d4a8 M2: an optional marker owns the whitespace run after it (`(?:**[ \\t]*)?`), never `[ \\t]*(?:**)?[ \\t]*`, so
 // each whitespace run is consumed once and a long near-miss line cannot backtrack polynomially. Callers put `[ \\t]*` first.
-export const VERDICT_PREFIX_SRC = `(?:${BOLD_MARK}[ \\t]*)?(?:VERDICT[ \\t]*:[ \\t]*(?:${BOLD_MARK}[ \\t]*)?)?`;
+const verdictPrefix = (mark) => `(?:${mark}[ \\t]*)?(?:VERDICT[ \\t]*:[ \\t]*(?:${mark}[ \\t]*)?)?`;
+export const VERDICT_PREFIX_SRC = verdictPrefix(BOLD_MARK);
 // Consume the entire target. Never read the base of a malformed range as a reviewed tip.
 const SHA_SRC = "(?:[0-9a-f]{7,40}|[0-9a-f]{64})";
 // Historical scorecard entries end the verdict sentence with a period. Look
@@ -43,22 +50,25 @@ const COMPLETE_LINE_RE = new RegExp(VERDICT_LINE_SRC + BOLD + "[ \\t]*$");
 const ci = (word) => [...word].map((c) => `[${c.toUpperCase()}${c.toLowerCase()}]`).join("");
 const KV_SEP = "(?:[ \\t]*,[ \\t]*|[ \\t]+)";
 const KV_PAIR = `(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})=\\d+`;
-const KV_PREFIX_SRC = `(?:${BOLD_MARK}[ \\t]*)?(?:${ci("verdict")}(?:[ \\t]*:[ \\t]*|[ \\t]+)(?:${BOLD_MARK}[ \\t]*)?)?`;
+const kvPrefix = (mark) => `(?:${mark}[ \\t]*)?(?:${ci("verdict")}(?:[ \\t]*:[ \\t]*|[ \\t]+)(?:${mark}[ \\t]*)?)?`;
+const KV_PREFIX_SRC = kvPrefix(BOLD_MARK);
 const KV_HEAD_SRC = `^[ \\t]*${KV_PREFIX_SRC}(${ci("pass")}|${ci("fail")})(?:[ \\t]*[,:][ \\t]*|[ \\t]+)(${KV_PAIR}(?:${KV_SEP}${KV_PAIR}){2,3})`;
 const KV_LINE_SRC = KV_HEAD_SRC + KV_SEP + "(" + DOCS_SRC + DOCS_BOUNDARY + "|" + TARGET_SRC + ")";
 const KV_PARSE_RE = new RegExp(KV_LINE_SRC);
 const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
 /** A key=value verdict with no target (the rn-a41bb0c6fe01 shape): never a verdict, only a clearer NO-VERDICT reason. */
 const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
-const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
+// rn-f1a71bf4c7cd M1: FAIL may run straight into a closing marker (`__FAIL__`): a marker, not a word character, ends the word.
+const FAIL_END = `(?:${EMPH_MARK}(?![A-Za-z0-9_])|(?![A-Za-z0-9_]))`;
+const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefix(EMPH_MARK) + "FAIL" + FAIL_END, "i");
 // idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks. Only a
 // verdict-shaped tail counts: any key=value / key: shaped token, recognized or not (`crit=`, `high=1`, `severity: major`,
 // `plan:`), so a count clause is a FAIL attempt before its keys are validated (rn-41e0d915d4a8 M1); a known count key before a
 // number (`minor 1`), a number, a letter severity before a sha, a sha, or nothing at all. The clause may follow bold, a comma,
 // colon, semicolon, en/em dash, ` - ` or `(`. Prose such as `Verdict FAIL is not warranted` or `verdict fail-closed` is not an attempt.
 const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})[ \\t]*\\d|\\d|[HhMmLl][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b`;
-const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_PREFIX_SRC + ci("fail") + `(?![A-Za-z0-9_-])(?:${BOLD_MARK})?` +
-  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${BOLD_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${BOLD_MARK}[ \\t]*)?(?:[.!][ \\t]*)?$)`);
+const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + kvPrefix(EMPH_MARK) + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
+  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
 /** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
 const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");

@@ -36,7 +36,7 @@ const { createVibesquadMiddleware, digestLogRecord, verbatimDigestText } = await
 const { STANDING_RULES, renderLessonsDigest } = await import("../server/lessons.mjs");
 const { classifyItem, itemVerdict, verdictBlock } = await import("../server/watch-sets.mjs");
 const { resolveInRepo } = await import("../server/push-guard.mjs");
-const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE } = await import("../server/verdict.mjs");
+const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE, EMPHASIS_CHARS } = await import("../server/verdict.mjs");
 const { LEGACY_PROFILE_ALIASES } = await import("../server/profile-aliases.mjs");
 const { LEGACY_PROFILE_ROLES } = await import("../server/legacy-profile-roles.mjs");
 const { commandVerdict } = await import("../cli/vs.mjs");
@@ -1213,6 +1213,50 @@ test("idea-2827: a colonless FAIL with an unknown first count key still blocks a
   }
 });
 
+// idea-2827 fix round (rn-f1a71bf4c7cd M1): one emphasis-marker set (EMPHASIS_CHARS) drives both parsers. Every wrapper a PASS
+// line accepts (each marker doubled) wraps a FAIL clause into a FAIL attempt too, as does each marker single, so an
+// underscore-bold colonless FAIL blocks a valid PASS exactly like the asterisk one, in either line order.
+test("idea-2827: every emphasis wrapper a PASS accepts also makes a FAIL clause block, asterisks and underscores alike", () => {
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  const rev = { id: "rn-r", title: "Review - Haiku", labels: { profile: "Review - Haiku" } };
+  const plain = "PASS 0/0/1 9c961780";
+  const wrappers = [
+    (m, s) => `${m}${s}${m}`, (m, s) => `${m}VERDICT: ${s}${m}`, (m, s) => `${m}VERDICT:${m} ${s}`,
+    (m, s) => `VERDICT: ${m}${s}${m}`, (m, s) => `${m}VERDICT ${s}${m}`, (m, s) => `${m}Verdict:${m} ${s}`,
+  ];
+  const passes = ["PASS 0/0/1 9c961780", "PASS crit=0 major=0 minor=1 9c961780"];
+  const fails = ["FAIL", "FAIL.", "FAIL crit=1", "FAIL 0/1/0", "FAIL crit=1 major=x minor=0 9c961780", "FAIL high=1", "fail crit=1"];
+  assert.deepEqual([...EMPHASIS_CHARS], ["*", "_"]);
+  const doubled = EMPHASIS_CHARS.map((c) => c + c);
+  // The PASS side of the table: each doubled marker in each wrapper is accepted for at least one PASS form; singles never are.
+  for (const m of doubled) {
+    for (const [i, wrap] of wrappers.entries()) {
+      const ok = passes.filter((p) => reviewVerdict(wrap(m, p))?.verdict === "PASS");
+      assert.ok(ok.length, `wrapper #${i} with ${m} accepts a PASS`);
+      for (const p of ok) assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: wrap(m, p), tip }).code, GATE_EXIT.pass, wrap(m, p));
+    }
+  }
+  for (const c of EMPHASIS_CHARS) assert.equal(reviewVerdict(`${c}${passes[0]}${c}`), null, `single ${c} is not a PASS wrapper`);
+  // The FAIL side: every marker (doubled and single) in every wrapper, around every FAIL clause, next to a valid PASS.
+  for (const m of [...doubled, ...EMPHASIS_CHARS]) {
+    for (const wrap of wrappers) {
+      for (const f of fails) {
+        const clause = wrap(m, f);
+        for (const msg of [`${plain}\n${clause}`, `${clause}\nNotes\n${plain}`]) {
+          assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: msg, tip }).code, GATE_EXIT.noVerdict, msg);
+          assert.equal(reviewVerdict(msg), null, msg);
+          assert.equal(attestedVerdict({ worker: rev, workerText: msg }), null, msg);
+          assert.equal(runnerRecordVerdict({ agent: rev, lastMessage: msg, tip }), null, msg);
+        }
+      }
+    }
+  }
+  // A marker glued to a longer word is still not FAIL: `FAIL_ON_ERROR=1` and `__failsafe__` are prose.
+  for (const prose of ["FAIL_ON_ERROR=1 stays set in CI", "__failsafe__ mode is untouched", "*Verdict fail-closed* is right"]) {
+    assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: `${plain}\n${prose}`, tip }).code, GATE_EXIT.pass, prose);
+  }
+});
+
 // idea-2827 fix round (rn-75f2ed0cadc1 M2): a key=value plan verdict folds before the plan: key, so it agrees with the equal
 // numeric plan line exactly as it does on a commit tip; different counts or plan hashes still conflict.
 test("idea-2827: key=value and numeric plan: verdicts with equal counts agree; different ones conflict", () => {
@@ -1302,6 +1346,9 @@ test("idea-2827: ~50k-char adversarial lines parse in well under 100 ms on every
     "PASS crit=0 major=0 minor=0 low=0" + W + "abc1234" + W + "**" + W + "x",
     "PASS 0/0/0" + W + "x", "PASS 0/0/0" + W + "**" + W + "x", "VERDICT: PASS 0/0/0 abc1234" + W + "**" + W + "x",
     "PASS 0/0/0 " + "a/".repeat(N / 2) + "x", "PASS 0/0/0/" + "0".repeat(N) + "x", "FAIL " + "1/".repeat(N / 2) + "x",
+    // rn-f1a71bf4c7cd M1: single and doubled emphasis markers on the FAIL-attempt paths.
+    "_" + W + "x", "*" + W + "VERDICT:" + W + "_" + W + "x", "VERDICT FAIL_" + W + "x", "VERDICT FAIL*" + W + "_" + W + "x",
+    "__VERDICT FAIL__" + W + "_" + W + "." + W + "x", "VERDICT FAIL" + W + "." + W + "__" + W + "x", "*".repeat(N) + "x", "_".repeat(N) + "x", "FAIL" + "_".repeat(N) + "x",
   ];
   const slow = [];
   const time = (label, fn) => {
