@@ -1794,6 +1794,12 @@ export class Runner {
     return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: parked.prompt ? this._parkedPrompt(id, f) ?? undefined : undefined, resume: parked.sessionId, ...(refused ? { drainNotice: drainNoticeText(refused.drain ?? {}, Array.isArray(refused.work) ? refused.work : []) } : {}), ...(stopped?.work?.length ? { bgStopNotice: bgStopNoticeText(stopped.work) } : {}) };
   }
 
+  // idea-2821: closed and cannot come back in place (server toAgent: exited/lost -> "closed", and resumable false), read now.
+  _closedForGood(id) {
+    const st = this.status(id);
+    return !!st && (st.status === 'exited' || st.status === 'lost') && st.resumable !== true;
+  }
+
   // Whether a closed agent can come back in place (same id + session). Mirrors the resume endpoint's 409 condition
   // (_lostSpec/_parkedSpec): a saved session event, no exit, no archive, and an adapter that can resume. Exposed on the
   // status record so the server can tell "closed (resumable, live)" from "closed (retired, replace it)".
@@ -2453,18 +2459,22 @@ export class Runner {
    * (the token-flag sweep of an archived agent never clears one that was unarchived since it listed). Returns { applied }.
    * The compare reads the labels the server projects (toAgent): a non-empty first-class meta field (role, lane, ...) wins over a
    * stale nested `labels.<key>`, so a role written as meta.role (the normal path) is the role checked. `labels` may not write a
-   * first-class key (it would land in the shadowed nested copy).
+   * first-class key (it would land in the shadowed nested copy). `ifClosed` (optional boolean) requires the agent's closed-for-good
+   * state at write time (status exited/lost with no resumable session: what the server lists as closed and isRetiredAgent
+   * counts retired), so a queued or lost agent that came back since the listing is never treated as retired.
    */
-  updateLabelsIf(id, { labels, ifLabels, ifArchived } = {}) {
+  updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const isMap = (v) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0;
     if (!isMap(labels)) throw new Error('labels required');
     if (!isMap(ifLabels) || !Object.values(ifLabels).every(Array.isArray)) throw new Error('ifLabels must map label keys to lists');
     if (ifArchived !== undefined && typeof ifArchived !== 'boolean') throw new Error('ifArchived must be a boolean');
+    if (ifClosed !== undefined && typeof ifClosed !== 'boolean') throw new Error('ifClosed must be a boolean');
     const firstClass = Object.keys(labels).filter((k) => FIRST_CLASS_LABELS.includes(k));
     if (firstClass.length) throw new Error(`labels-if may not write ${firstClass.join(', ')}`);
     const fold = this._fold(id);
     if (ifArchived !== undefined && Boolean(fold?.archivedAt) !== ifArchived) return { applied: false };
+    if (ifClosed !== undefined && this._closedForGood(id) !== ifClosed) return { applied: false };
     const cur = projectedLabels(fold?.meta);
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };

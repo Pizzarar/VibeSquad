@@ -17,9 +17,10 @@ const CLEAR = { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" };
 
 /** In-memory stand-in for the runner's labels-if (Runner.updateLabelsIf semantics): trimmed current value must be listed; ifArchived must match. */
 function casLabels(agents, writes = []) {
-  return async (id, { labels, ifLabels, ifArchived }) => {
+  return async (id, { labels, ifLabels, ifArchived, ifClosed }) => {
     const a = agents.get(id);
     if (ifArchived !== undefined && Boolean(a.archivedAt) !== ifArchived) return { applied: false };
+    if (ifClosed !== undefined && (a.status === "closed" && a.resumable !== true) !== ifClosed) return { applied: false };
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
     }
@@ -49,7 +50,8 @@ function roster() {
     lead("old-flag", { role: "former-lead", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" }),
     lead("old-flag150", { role: "former-lead", "needs-you": LEGACY_150K }),
     lead("archived-flag", { role: "lead", "needs-you": SOFT_FLAG_REASON }, { archivedAt: "2026-12-02T00:00:00Z", status: "closed" }),
-    // Closed with no session: no runner-side retired pin exists, so only a stamped flag is cleared (rn-08e4ba642d0b low).
+    // Closed with no session: pinned on still closed-for-good at write time (ifClosed), so stamped and unstamped flags clear
+    // (rn-1a3f39c65dcf L).
     lead("dead-flag", { role: "lead", "needs-you-at": "2026-12-01T00:00:00Z", [LEGACY_NEEDS_LABEL]: LEGACY_150K }, { status: "closed", resumable: false }),
     lead("dead-unstamped", { role: "lead", [LEGACY_NEEDS_LABEL]: LEGACY_150K }, { status: "closed", resumable: false }),
     lead("old-owner-ask", { role: "former-lead", "needs-you": "pick a schema", "needs-you-reason": "pick a schema" }),
@@ -69,19 +71,19 @@ test("sweepStaleTokenFlags clears only token-flag labels on retired/archived age
     log: (t) => logs.push(t),
   };
   const res = await sweepStaleTokenFlags(deps);
-  assert.deepEqual(res.ids.sort(), ["archived-flag", "dead-flag", "old-flag", "old-flag150"]);
-  assert.equal(res.cleared, 4);
+  assert.deepEqual(res.ids.sort(), ["archived-flag", "dead-flag", "dead-unstamped", "old-flag", "old-flag150"]);
+  assert.equal(res.cleared, 5);
   assert.equal(res.failed, 0);
-  assert.match(logs[0], /cleared 4 stale token-flag needs-you label\(s\)/);
+  assert.match(logs[0], /cleared 5 stale token-flag needs-you label\(s\)/);
   assert.deepEqual(writes.find((w) => w.id === "old-flag").patch, CLEAR);
   assert.deepEqual(writes.find((w) => w.id === "dead-flag").patch, { [LEGACY_NEEDS_LABEL]: "", [LEGACY_NEEDS_REASON]: "" });
   // Untouched: a non-token needs-you on a retired lead, live / resumable leads (their own evaluateLead clears them), clean agents.
-  for (const id of ["old-owner-ask", "live-flag", "lost-resumable-flag", "old-clean", "dead-unstamped"]) assert.equal(writes.some((w) => w.id === id), false, id);
+  for (const id of ["old-owner-ask", "live-flag", "lost-resumable-flag", "old-clean"]) assert.equal(writes.some((w) => w.id === id), false, id);
   assert.equal(agents.get("old-owner-ask").labels["needs-you"], "pick a schema");
   // Second run: nothing left.
   const again = await sweepStaleTokenFlags(deps);
   assert.equal(again.cleared, 0);
-  assert.equal(writes.length, 4);
+  assert.equal(writes.length, 5);
   assert.match(logs[1], /cleared 0 /);
 });
 
@@ -92,9 +94,9 @@ test("sweepStaleTokenFlags counts a failed write and keeps going", async () => {
     clearLabelsIf: async (id) => { if (id === "old-flag") throw new Error("runner 500"); return { applied: true }; },
     log: (t) => logs.push(t),
   });
-  assert.equal(res.cleared, 3);
+  assert.equal(res.cleared, 4);
   assert.equal(res.failed, 1);
-  assert.match(logs[0], /cleared 3 .*1 failed/);
+  assert.match(logs[0], /cleared 4 .*1 failed/);
 });
 
 test("archiveAgent compare-and-clears a token-flag needs-you after the archive, and leaves other needs-you alone", async () => {
@@ -829,4 +831,118 @@ test("rn-08e4ba642d0b L: an unstamped flag gets a snapshot op only with a retire
   assert.deepEqual(res.ids, ["rn-old"]);
   assert.equal(l2("rn-old")["needs-you"], "");
   assert.equal(l2("rn-back")["needs-you"], "1");
+});
+
+// ---- rn-1a3f39c65dcf round 8 ----
+
+test("rn-1a3f39c65dcf M: a lead retired during the leftover clear is never resurrected by the evaluation's stage write; no nudge", async (t) => {
+  const { runner, labelsOf } = realRunnerMeta(t, { "rn-lead": { role: "lead", labels: { ...LEAD_LABELS } } });
+  const roles = [];
+  const { coord, sent } = raceCoordinator(t, runner, {
+    // The retire lands while the evaluation awaits its legacy-flag cleanup (the normal retire write: meta.role).
+    clearLabelsIf: async (id, op) => {
+      runner.updateMeta(id, { role: "former-lead" });
+      roles.push(runner._fold(id).meta.role);
+      return runner.updateLabelsIf(id, op);
+    },
+  });
+  const snap = { id: "rn-lead", status: "idle", provider: "claude", model: "m", labels: { ...LEAD_LABELS } }; // read as lead
+  const r = await coord.evaluateLead(snap, { usedTokens: 120_000, thresholds: THRESHOLDS });
+  assert.deepEqual(roles[0], "former-lead", "retired during cleanup");
+  assert.equal(r.triggered, false);
+  assert.deepEqual(sent, [], "a retired lead gets no nudge");
+  const f = runner._fold("rn-lead").meta;
+  assert.equal(f.role, "former-lead", "meta.role stays retired");
+  assert.notEqual(labelsOf("rn-lead").role, "lead", "no nested role: lead written from the snapshot");
+  assert.equal(labelsOf("rn-lead")["handoff-nudged"], undefined, "no stamp written on a retired lead");
+});
+
+test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own keys, pinned on role + archived + stamp", async (t) => {
+  for (const [used, stamp] of [[120_000, "handoff-nudged"], [260_000, "handoff-write-prompted"], [310_000, "handoff-hard-300"]]) {
+    const { runner } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+    const ops = [];
+    const setCalls = [];
+    const { coord } = raceCoordinator(t, runner, {
+      setLabels: async (id, labels) => { setCalls.push(labels); runner.updateMeta(id, { labels }); },
+      clearLabelsIf: async (id, op) => { ops.push(op); return runner.updateLabelsIf(id, op); },
+      createAgent: async () => ({ id: "rn-succ", labels: {} }),
+    });
+    const lead = { id: "rn-lead", status: "running", provider: "claude", model: "m", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } };
+    await coord.evaluateLead(lead, { usedTokens: used, thresholds: THRESHOLDS }).catch(() => {}); // a successor spawn may fail in this stub dir
+    const op = ops.find((o) => stamp in o.labels);
+    assert.ok(op, `${stamp} went through labels-if`);
+    assert.deepEqual(Object.keys(op.labels).sort(), ["handoff-flagged", stamp].sort(), "only the stage's own keys");
+    assert.deepEqual(op.ifLabels.role, ["lead"]);
+    assert.deepEqual(op.ifLabels[stamp], [""]);
+    assert.equal(op.ifArchived, false);
+    assert.ok(setCalls.every((l) => !("role" in l) || l.role !== "lead"), "no setLabels re-sent role: lead");
+  }
+});
+
+test("rn-1a3f39c65dcf M: two coordinators racing the same 100k crossing nudge once (the stamp pin)", async (t) => {
+  const { runner } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+  const a = raceCoordinator(t, runner);
+  const b = raceCoordinator(t, runner);
+  const lead = () => ({ id: "rn-lead", status: "idle", provider: "claude", model: "m", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+  const s1 = lead();
+  const s2 = lead(); // both read before either writes
+  await a.coord.evaluateLead(s1, { usedTokens: 120_000, thresholds: THRESHOLDS });
+  await b.coord.evaluateLead(s2, { usedTokens: 120_000, thresholds: THRESHOLDS });
+  assert.equal(a.sent.length + b.sent.length, 1);
+});
+
+test("rn-1a3f39c65dcf M: retire writes send only the retire keys (a stale snapshot never reverts a stamp set since)", async (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-old": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", "vs.compacted-at": "old" } });
+  const setCalls = [];
+  const { coord } = raceCoordinator(t, runner, {
+    setLabels: async (id, labels) => { setCalls.push({ id, labels }); runner.updateMeta(id, { labels }); },
+    listAgents: async () => [{ id: "rn-old", status: "idle", provider: "claude", labels: { ...labelsOf("rn-old") } }],
+  });
+  runner.updateMeta("rn-old", { labels: { "vs.compacted-at": "new" } }); // written after the snapshot
+  const r = await coord.retireStaleLeads({ teamId: "vibesquad", laneId: "vibesquad", force: true });
+  assert.deepEqual(r.retired?.map((x) => x.id), ["rn-old"], JSON.stringify(r));
+  assert.ok(setCalls.some((c) => c.id === "rn-old" && c.labels.role === "former-lead"));
+  for (const c of setCalls.filter((c) => c.id === "rn-old")) {
+    assert.ok(Object.keys(c.labels).every((k) => ["role", "ord", "handoff-successor"].includes(k)), `retire sent only its keys: ${Object.keys(c.labels)}`);
+  }
+  assert.notEqual(labelsOf("rn-old")["vs.compacted-at"], "old");
+});
+
+test("rn-1a3f39c65dcf L: attentionOf never lists a token flag as needs-you (stamped, unstamped marker, legacy key); an owner ask still lists", async () => {
+  const { attentionOf } = await import("../src/teams.ts");
+  const a = (labels) => ({ id: "rn-x", title: "x", status: "idle", labels });
+  assert.equal(attentionOf(a({ "needs-you": "1", "needs-you-reason": SOFT_FLAG_REASON })), null, "unstamped marker (no cleanup op on a live lead)");
+  assert.equal(tokenFlagClearOps({ "needs-you": "1", "needs-you-reason": SOFT_FLAG_REASON }).length, 0, "the case cleanup leaves alone");
+  assert.equal(attentionOf(a({ "needs-you": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" })), null);
+  assert.equal(attentionOf(a({ [LEGACY_NEEDS_LABEL]: ` ${LEGACY_150K} ` })), null);
+  assert.deepEqual(attentionOf(a({ "needs-you": "pick a schema" })), { tone: "needs-you", reason: "pick a schema" });
+  assert.deepEqual(attentionOf(a({ "needs-you": SOFT_FLAG_REASON, "needs-you-reason": "approve the merge" })), { tone: "needs-you", reason: "approve the merge" }, "an owner reason on top still lists (as on the Desk)");
+});
+
+test("rn-1a3f39c65dcf L: the boot sweep's clear on a closed agent requires it still closed for good (runner ifClosed); unstamped closed flags clear", async (t) => {
+  const UNSTAMPED = { "needs-you": "1", "needs-you-reason": SOFT_FLAG_REASON };
+  const { runner, labelsOf } = realRunner(t, {
+    "rn-dead": { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "1", ...UNSTAMPED },
+    "rn-back": { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "2", "needs-you": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" },
+  });
+  // Both read as lost (no child in this process) and not resumable (no session): the server lists them closed.
+  assert.equal(runner.status("rn-dead").status, "lost");
+  assert.equal(runner._closedForGood("rn-back"), true);
+  const listed = ["rn-dead", "rn-back"].map((id) => ({ id, status: "closed", resumable: false, labels: { ...labelsOf(id) } }));
+  const res = await sweepStaleTokenFlags({
+    listAgents: async () => listed,
+    clearLabelsIf: async (id, op) => {
+      assert.equal(op.ifClosed, true, "closed agents carry the runner-side closed pin");
+      // rn-back recovers (queued -> running) between the listing and its clear.
+      if (id === "rn-back") runner.live.set(id, {});
+      return runner.updateLabelsIf(id, op);
+    },
+    log: () => {},
+  });
+  runner.live.delete("rn-back");
+  assert.deepEqual(res.ids, ["rn-dead"], "the unstamped flag on the agent that stayed closed is cleared");
+  assert.equal(res.skipped, 1, "the recovered agent is left alone");
+  assert.equal(labelsOf("rn-dead")["needs-you"], "");
+  assert.equal(labelsOf("rn-back")["needs-you"], SOFT_FLAG_REASON);
+  assert.throws(() => runner.updateLabelsIf("rn-dead", { labels: { x: "" }, ifLabels: { x: [""] }, ifClosed: "yes" }), /ifClosed must be a boolean/);
 });

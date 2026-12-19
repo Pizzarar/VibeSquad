@@ -1953,7 +1953,7 @@ export interface Deps {
    * still holds a listed value, in one runner step. Unset => the handoff coordinator logs and skips the clear (never falls
    * back to an unconditional setLabels write, which could wipe a newer owner ask).
    */
-  clearLabelsIf?(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean }): Promise<{ applied: boolean }>;
+  clearLabelsIf?(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }): Promise<{ applied: boolean }>;
   archiveAgent(agentId: string): Promise<void>;
   deleteHeartbeat?(agentId: string): Promise<void>;
   debounceMs: number;
@@ -2121,7 +2121,7 @@ export function daemonSetLabels(agentId: string, labels: Labels, name?: string):
   return withAgentClient((client) => client.updateAgent(agentId, { ...(name ? { name } : {}), labels }));
 }
 
-export function daemonClearLabelsIf(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean }): Promise<{ applied: boolean }> {
+export function daemonClearLabelsIf(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }): Promise<{ applied: boolean }> {
   if (!AGENT_ID_RE.test(agentId)) return Promise.reject(new Error("invalid agent id"));
   return withAgentClient(async (client) => {
     if (typeof client.updateLabelsIf !== "function") throw new Error("runner client has no labels-if (updateLabelsIf)");
@@ -2346,7 +2346,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const wakeQueue: { team: string; entry: LogEntry }[] = [];
     let wakeTimer: ReturnType<typeof setTimeout> | null = null;
     let paseoApi: Paseo = null;
-    let warnedNoClearLabelsIf = false;
 
     const handoffCoordinator = createLeadHandoffCoordinator({
       rootDir: REPO_ROOT,
@@ -2354,16 +2353,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       ...(deps.usageProviders !== undefined ? { usageProviders: deps.usageProviders } : {}),
       baseHome: () => baseDir(),
       setLabels: (agentId: string, labels: Labels, name?: string) => deps.setLabels(agentId, labels, name),
-      // idea-2821: every token-flag clear (live lead re-arm/compaction, retire, eviction) is a runner compare-and-clear, so an
-      // owner ask set after the snapshot survives. No clearLabelsIf => log once and skip; never an unconditional label write.
-      clearLabelsIf: async (agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean }) => {
-        if (typeof deps.clearLabelsIf !== "function") {
-          if (!warnedNoClearLabelsIf) log("token-flag clear skipped: no clearLabelsIf (runner labels-if) wired for this host");
-          warnedNoClearLabelsIf = true;
-          return { applied: false };
-        }
-        return await deps.clearLabelsIf(agentId, op);
-      },
+      // idea-2821: every token-flag clear (live lead re-arm/compaction, retire, eviction) and every lead-evaluation stamp write
+      // is a runner compare (labels-if), so an owner ask or a retire set after the snapshot survives. Passed only when this host
+      // has one: without it the coordinator logs once, skips token-flag clears and writes stamps key-only (never a snapshot).
+      ...(typeof deps.clearLabelsIf === "function"
+        ? { clearLabelsIf: (agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }) => deps.clearLabelsIf!(agentId, op) }
+        : {}),
       sendMessage: async (agentId: string, text: string, opts?: { steerOnly?: boolean }) => {
         if (!paseoApi) return;
         await paseoApi.agents.ref(agentId).send(text, opts).catch((e: unknown) => log(`handoff message failed: ${e}`));

@@ -1,6 +1,8 @@
 // idea-2821: the lead token flag (100k; older builds said 150k) is a nudge to the lead only, never an owner needs-you card.
-// Leaf module (no server imports beyond user-settings) so the runner backend's archive path can clear it without an import cycle.
+// Leaf module (no server imports beyond user-settings and token-flag-text) so the runner backend's archive path can clear it without an import cycle.
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL } from "./user-settings.mjs";
+import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagText } from "./token-flag-text.mjs";
+export { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagText };
 
 // Every label key a needs-you card lives in (current + legacy), its owner snooze (`-until`) included. Writers that re-send a
 // stored label snapshot drop these, so a stale snapshot can never overwrite an owner ask, clear or snooze set after it was read
@@ -14,18 +16,6 @@ export function withoutNeedsYouLabels(labels) {
   for (const k of NEEDS_YOU_LABEL_KEYS) delete out[k];
   return out;
 }
-
-export const SOFT_FLAG_REASON = "Lead at 100k+ tokens: wrap up and hand off at a good stopping point";
-
-// Older builds set the agent's needs-you label to one of these reasons; they are cleared on retire/archive and by a boot sweep.
-export const TOKEN_FLAG_REASONS = Object.freeze([
-  SOFT_FLAG_REASON,
-  "Lead at 150k+ tokens: wrap up and hand off at a good stopping point",
-]);
-const TOKEN_FLAG_REASON_SET = new Set(TOKEN_FLAG_REASONS);
-// Exact match on the whole reason. The only normalization is the edge .trim() the Decision Desk itself applies when it reads a
-// needs-you label (decisions.mjs labelNeedsYou / norm), so the matcher and the card the owner sees agree on what "the same text" is.
-export const isTokenFlagText = (v) => TOKEN_FLAG_REASON_SET.has(String(v ?? "").trim());
 
 /**
  * A Decision Desk item (or a decision-owners.json transfer snapshot, `{ ask, rawText }`) that is a token-flag needs-you label.
@@ -88,7 +78,8 @@ export function tokenFlagClearPatch(agentOrLabels) {
  * an unstamped flag until it retires (the Desk never shows a token flag, so it costs nothing meanwhile).
  *
  * opts.retiredPin: the runner-side precondition that the agent is still retired at write time, merged into every op: either
- * `{ ifLabels: { role: [<retired role>] } }` or `{ ifArchived: true }`. On a retired or archived agent any token-flag instance is
+ * `{ ifLabels: { role: [<retired role>] } }`, `{ ifArchived: true }` or `{ ifClosed: true }` (closed with no resumable
+ * session). On a retired, archived or closed-for-good agent any token-flag instance is
  * stale, so a re-raise there may be cleared too; an agent re-adopted or unarchived since fails the pin and keeps its labels.
  * A pin that is neither (e.g. `{}`) counts as none.
  *
@@ -122,11 +113,12 @@ export function tokenFlagClearOps(agentOrLabels, { always = false, retiredPin } 
   return ops;
 }
 
-/** A usable retired-state pin ({ ifLabels: { role: [retired role] } } or { ifArchived: true }), normalized; else null. */
+/** A usable retired-state pin ({ ifLabels: { role: [retired role] } }, { ifArchived: true } or { ifClosed: true }), normalized; else null. */
 function retiredPinOf(p) {
   const role = p?.ifLabels?.role;
   if (Array.isArray(role) && role.length === 1 && isRetiredRoleText(role[0])) return { ifLabels: { role: [trimmed(role[0])] } };
   if (p?.ifArchived === true) return { ifArchived: true };
+  if (p?.ifClosed === true) return { ifClosed: true };
   return null;
 }
 // Same rule as server/identity.mjs isRetiredRole (kept local: this is a leaf module).

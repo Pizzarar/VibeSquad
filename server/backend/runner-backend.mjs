@@ -1653,11 +1653,14 @@ export class RunnerBackend {
 
   /**
    * idea-2821 compare-and-set (server-side cleanup only, no caller): the runner applies `labels` only if each `ifLabels[key]`
-   * list holds that label's current trimmed value (and, with `ifArchived`, the archived state matches), in the same step as the
+   * list holds that label's current trimmed value (and, with `ifArchived` / `ifClosed`, the archived / closed-for-good state
+   * matches), in the same step as the
    * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
-  async updateLabelsIf(id, { labels, ifLabels, ifArchived } = {}) {
-    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, { labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}) });
+  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
+      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
+    });
     return { applied: r?.applied === true };
   }
 
