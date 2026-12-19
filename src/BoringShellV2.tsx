@@ -10,6 +10,7 @@ import {
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import "./boringShellV2.css";
+import { ShellV2RightStack } from "./ShellV2RightStack";
 
 const subscribeShell = (notify: () => void) => {
   window.addEventListener(SHELL_EVENT, notify);
@@ -355,6 +356,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
   };
   const cards = (feed.status?.work ?? []).filter(w => (!project || w.project.toLowerCase() === project.id.toLowerCase()) && w.state !== "done");
   return (
+    <>
     <section ref={frame} className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
       <header className="shell-v2-header">
         <span className="shell-v2-slot-mascot" data-weird-slot="mascot" aria-hidden="true" />
@@ -427,5 +429,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
         <span className="shell-v2-slot-stamp" data-weird-slot="stamp" aria-hidden="true" />
       </div>
     </section>
+    <ShellV2RightStack key={project?.id} projectId={project?.id ?? null} onOpenLane={onOpenLane} />
+    </>
   );
 }
