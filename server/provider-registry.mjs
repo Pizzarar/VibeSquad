@@ -1212,7 +1212,7 @@ export function rungFit(row, tier, role, requestedTier = tier) {
 
 // Independent review still observes the weakest line when a family grants
 // no same-family review. Families without lines (Kimi, GLM) have no floor.
-function topReviewAllowed(pool, model) {
+export function topReviewAllowed(pool, model) {
   const family = familyOfProviderModel(pool, model);
   const { lines, reviewLines, weakest, tierAArms } = familyLines(family);
   if (!lines.length) return true;
@@ -1245,6 +1245,8 @@ export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_
     if (tier === "top") return automaticRung(pool, tier, role, model);
     if (role === "review" && tier !== "mid") return false;
   }
+  // M3 (idea-2992): Tier A review weakest-line floor applies to explicit pins on non-shared pools too.
+  if (role === "review" && tier === "top" && !topReviewAllowed(pool, model)) return false;
   const levels = ladder[pool];
   const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r =>
     (ROUTE_POOLS[pool] && r.alternatives) || r.customRows);

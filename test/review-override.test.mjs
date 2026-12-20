@@ -658,3 +658,55 @@ test("idea-2992 M2: log writer refuses overlong auth head and only truncates tra
   assert.ok(nearEntry.text.length <= 240);
   assert.deepEqual(parseReviewOverrideAuth(nearEntry.text), { lanes: `bk-${"b".repeat(152)}*`, until, model, note: "" });
 });
+
+// M3: Tier A weakest-line floor applies to pinned spawns on non-shared pools too (not just automaticRung / shared pools).
+test("idea-2992 M3: Tier A weakest-line floor refuses weakest-line pins on non-shared pools", async t => {
+  const { sharedPoolAllows } = await import("../server/provider-registry.mjs");
+  const haiku = "claude-haiku-5-5";
+  assert.equal(sharedPoolAllows("claude", "top", "review", haiku), false);
+  assert.equal(sharedPoolAllows("claude", "mid", "review", haiku), true);
+  assert.equal(sharedPoolAllows("claude", "top", "review", model), true);
+
+  const bkLane = "bk-a-m3";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-m3", role: "lead", lane: bkLane, team };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const haikuWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${haiku}; bake-off`, new Date(now - 60_000).toISOString());
+  const sonnetWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; bake-off`, new Date(now - 60_000).toISOString());
+
+  // 1. Tier A review pinned to weakest line (haiku) via standing window is refused.
+  await assert.rejects(
+    () => spawn({
+      provider, model: haiku, stakes: "tierA-security", stakesReason: "auth override gate invariant",
+      overrideReason: reason, overrideAuthRef: haikuWin, labels: { lane: bkLane },
+    }),
+    (err) => err?.code === "NO_ROUTE_AVAILABLE" || /inactive-or-role-tier/i.test(String(err?.message ?? "")),
+  );
+  assert.equal(posts.length, 0);
+
+  // 2. Same weakest-line pin at normal stakes is allowed.
+  await spawn({
+    provider, model: haiku, stakes: "normal",
+    overrideReason: reason, overrideAuthRef: haikuWin, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].model, haiku);
+
+  // 3. Tier A review pinned to a non-weakest review line (sonnet) is allowed.
+  await spawn({
+    provider, model, stakes: "tierA-security", stakesReason: "auth override gate invariant",
+    overrideReason: reason, overrideAuthRef: sonnetWin, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].model, model);
+});
