@@ -20,7 +20,6 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-header {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border-inline-end: 1px solid var(--border);
 }
 html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2-right-stack) {
   grid-area: auto;
@@ -30,6 +29,11 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2
   max-height: none;
 }
 .shell-v2-cockpit-grid .shell-v2-right-panels { padding-block: 0; }
+html[data-vibe="boring"] .boring-app[data-cockpit] > .shell-v2-frame [data-weird-slot]:empty,
+html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { display: none; }
+@media (min-width: 1600px) {
+  .shell-v2-cockpit-grid { grid-template-columns: 66px 304px minmax(0, 1fr) 364px; }
+}
 .shell-v2-cockpit-center {
   display: flex;
   flex-direction: column;
@@ -45,7 +49,25 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2
   border-radius: 5px;
   background: var(--surface-1);
 }
-.shell-v2-cockpit-center .shell-v2-try-viewport { height: clamp(180px, 46dvh, 510px); }
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-center:has(> .shell-v2-inspector > .shell-v2-inspector-empty) > .shell-v2-try:has(.shell-v2-try-stage) {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow: auto;
+  }
+  .shell-v2-cockpit-center:has(> .shell-v2-inspector > .shell-v2-inspector-empty) .shell-v2-try-stage {
+    display: flex;
+    flex: 1;
+    justify-content: center;
+    min-height: 180px;
+  }
+  .shell-v2-cockpit-center:has(> .shell-v2-inspector > .shell-v2-inspector-empty) > .shell-v2-try .shell-v2-try-viewport {
+    height: auto;
+    min-height: 0;
+  }
+}
 .shell-v2-stage-actions, .shell-v2-stage-proposal {
   display: flex;
   align-items: baseline;
@@ -59,12 +81,12 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2
 .shell-v2-inspector {
   display: flex;
   flex-direction: column;
-  flex: 1 0 220px;
-  min-height: 220px;
+  flex: 1 0 150px;
+  min-height: 150px;
   font-size: var(--t-small);
   overflow-wrap: anywhere;
 }
-.shell-v2-inspector :is(header, footer) {
+.shell-v2-inspector header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -72,7 +94,6 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2
   padding: 6px 8px;
 }
 .shell-v2-inspector header { border-bottom: 1px solid var(--border); }
-.shell-v2-inspector footer { border-top: 1px solid var(--border); }
 .shell-v2-inspector :is(h2, h3) { margin: 0; font-size: inherit; }
 .shell-v2-inspector-body {
   flex: 1;
@@ -101,8 +122,95 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2
 }
 .shell-v2-inspector-body dd { margin: 0; font-weight: 600; }
 .shell-v2-inspector-activity { min-width: 0; }
-.shell-v2-inspector-empty { flex: 1; padding-inline: 8px; }
-.shell-v2-inspector footer button[aria-current] { border-color: var(--accent); }
+.shell-v2-cockpit-center > .shell-v2-inspector:has(.shell-v2-inspector-empty) {
+  flex: none;
+  flex-direction: row;
+  align-items: baseline;
+  min-height: 0;
+}
+.shell-v2-inspector:has(.shell-v2-inspector-empty) > header { border: 0; background: transparent; }
+.shell-v2-inspector-empty { margin: 0; padding: 6px 8px 6px 0; color: var(--text-2); }
+.shell-v2-lanes {
+  position: sticky;
+  inset-block-end: 0;
+  z-index: 1;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-block-start: auto;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-1);
+  font-size: var(--t-small);
+  white-space: nowrap;
+}
+.shell-v2-lanes-label { color: var(--text-2); }
+.shell-v2-lanes-label > span { margin-inline-start: 4px; color: var(--text-3); }
+.shell-v2-lanes-active {
+  display: flex;
+  flex: 1 1 0;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.shell-v2-cockpit-center .shell-v2-lanes button,
+.shell-v2-lanes summary {
+  box-sizing: border-box;
+  min-width: 24px;
+  min-height: 24px;
+}
+.shell-v2-cockpit-center .shell-v2-lanes button {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  max-width: 26ch;
+  padding: 0 6px;
+  background: var(--surface-sunken);
+}
+.shell-v2-lanes button span { overflow: hidden; text-overflow: ellipsis; }
+.shell-v2-lanes-active button::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--st-run);
+}
+.shell-v2-lanes-active button[data-status="Needs you"]::before { background: var(--st-attn); }
+.shell-v2-cockpit-center .shell-v2-lanes button[aria-current] { border-color: var(--accent); }
+.shell-v2-lanes :is(summary, button):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.shell-v2-lanes-more { flex: none; }
+.shell-v2-lanes-more summary {
+  display: flex;
+  align-items: center;
+  padding-inline: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+}
+.shell-v2-lanes-more ul {
+  position: absolute;
+  inset: auto 0 calc(100% + 4px) auto;
+  width: max-content;
+  max-width: 100%;
+  max-height: min(45dvh, 360px);
+  overflow: auto;
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+}
+.shell-v2-cockpit-center .shell-v2-lanes-more button { width: 100%; max-width: 40ch; }
+.shell-v2-cockpit-center .shell-v2-lanes button:hover,
+.shell-v2-lanes-more summary:hover { background: var(--surface-3); }
 .shell-v2-cockpit-center button:not(.shell-v2-try-picker),
 .shell-v2-cockpit-menu summary,
 .shell-v2-cockpit-stations summary {

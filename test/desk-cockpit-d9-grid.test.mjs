@@ -11,13 +11,22 @@ const skip = browserSkipReason({ pw, exe });
 test("D-9 project cockpit embeds Try above the Inspector and fits desktop, tablet, and phone", { skip, timeout: 90_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
+    const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => ({
+      ...team, lanes: [...team.lanes,
+        ...Array.from({ length: 50 }, (_, index) => ({ id: `idle-${index}`, name: `Idle lane ${index}` })),
+        { id: "active-lane", name: "Active lane" },
+        { id: "swarm-opus", name: "Hidden swarm", hidden: true },
+        { id: "swarm-astra", name: "Archived swarm", state: "done" },
+        { id: "removed", name: "Removed lane", state: "removed" },
+      ],
+    })) };
     const work = [
       { workId: "preview", state: "done", nextAction: "Preview port" },
       { workId: "track", state: "done", nextAction: "Promise cards" },
       { workId: "undo", state: "blocked", nextAction: "Undo toast", spend: { usd: 1.9, tokens: 9600 },
         spendingLimit: { maxUsd: 3 }, promiseRef: "Undo after marking a preview good" },
       { workId: "phone", state: "active", nextAction: "Phone layout" },
-    ].map(item => ({ ...item, project, lane: "vibesquad" }));
+    ].map(item => ({ ...item, project, lane: item.workId === "phone" ? "active-lane" : "vibesquad" }));
     const proposal = { laneId: "vibesquad", authorizationState: "none", proposal: {
       id: "d9-proposal", title: "Auto-rollback guard", status: "open", revision: 1,
       promise: { kind: "deliver", direction: "Check rollback after marking a preview good", spendingLimit: { maxUsd: 3.5 } },
@@ -27,7 +36,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
-        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work, projects: {
           [project]: { waveNumber: 3, kickoffCount: 3, today: { landed: 14, hitsFixed: 2, decided: 4 },
             spendingLimit: { maxUsd: 25 }, agentSpend: [{ agent: "Preview worker", usd: 1.9 }] },
@@ -138,12 +147,44 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await page.setViewportSize({ width: 1920, height: 1080 });
     const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
     const gridShots = process.env.VS_TEST_D9_SHOTS;
-    const header = page.locator(".shell-v2-header");
+    const lanes = grid.getByRole("navigation", { name: "Project lanes" });
+    await lanes.getByText("3 active", { exact: true }).waitFor({ timeout: 3000 });
+    const active = lanes.getByRole("button");
+    assert.equal(await active.first().getAttribute("aria-label"), "VibeSquad · Needs you");
+    assert.equal(await active.last().getAttribute("aria-label"), "Active lane · Building");
+    const more = lanes.getByText("+50 more", { exact: true });
+    await more.focus();
+    await page.keyboard.press("Enter");
+    const idle = lanes.getByRole("button", { name: "Idle lane 49" });
+    await idle.waitFor();
+    assert.equal(await lanes.getByText(/Hidden swarm|Archived swarm|Removed lane/).count(), 0);
+    await idle.focus();
+    await page.keyboard.press("Escape");
+    assert.equal(await idle.isVisible(), false);
+    assert.ok(await more.evaluate(control => control === document.activeElement));
     if (shots || gridShots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
       if (await dismissLan.isVisible()) await dismissLan.click();
-      if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-1920.png"), animations: "disabled" });
     }
+    for (const [width, height] of [[1600, 900], [1920, 1080], [2560, 1369]]) {
+      await page.setViewportSize({ width, height });
+      const bounds = await lanes.boundingBox();
+      const centers = await lanes.locator("button:visible, summary:visible").evaluateAll(controls =>
+        controls.map(control => {
+          const rect = control.getBoundingClientRect();
+          return { width: rect.width, height: rect.height, y: rect.y + rect.height / 2 };
+        }));
+      assert.ok(centers.length >= 3 && centers.every(rect => rect.width >= 24 && rect.height >= 24));
+      assert.ok(centers.every(rect => Math.abs(rect.y - centers[0].y) <= 1));
+      assert.equal((await stack.boundingBox()).width, 364);
+      const selectedPanel = await inspector.boundingBox();
+      assert.ok(selectedPanel.y + selectedPanel.height <= bounds.y);
+      const frame = await grid.boundingBox();
+      assert.ok(Math.abs(frame.y + frame.height - bounds.y - bounds.height - 6) <= 1);
+      if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-${width}.png`), animations: "disabled" });
+    }
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const header = page.locator(".shell-v2-header");
     await page.setViewportSize({ width: 1280, height: 800 });
     if (shots) await page.screenshot({ path: join(shots, "cockpit-1280.png"), animations: "disabled" });
     const stations = page.locator("details.shell-v2-cockpit-stations");
@@ -198,6 +239,10 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await stage.getByRole("button", { name: "Approve", exact: true }).count(), 0);
     await grid.getByRole("button", { name: /^Undo toast ·/ }).click();
     await inspector.getByText("Select a card on the Promise track.").waitFor();
+    await page.setViewportSize({ width: 2560, height: 1369 });
+    assert.ok((await inspector.boundingBox()).height < 70);
+    assert.ok((await stage.locator("iframe").boundingBox()).height > 600);
+    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-empty-inspector.png"), animations: "disabled" });
     for (const [width, height] of [[1440, 900], [1280, 800], [700, 844]]) {
       await page.setViewportSize({ width, height });
       await page.addStyleTag({ content: ".shell-v2-cockpit-grid { padding-inline: 12px; }" });
@@ -216,5 +261,15 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } }));
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } }));
+    await page.setViewportSize({ width: 2560, height: 1369 });
+    await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
+    await stage.getByText("No registered web preview for this project.").waitFor();
+    await inspector.getByText("Select a card on the Promise track.").waitFor();
+    assert.ok((await inspector.boundingBox()).height < 70);
+    assert.equal(await stage.locator("iframe").count(), 0);
+    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-no-preview.png"), animations: "disabled" });
   });
 });
