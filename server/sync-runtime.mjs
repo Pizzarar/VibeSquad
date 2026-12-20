@@ -1,14 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./restart-coord.mjs";
 import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs";
+import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
+
+export { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded };
 
 const rootDir = resolve(import.meta.dirname, "..");
 
@@ -153,14 +156,306 @@ function removeEmptiedDirs(runtimeDir, pruned) {
 
 const describeErr = (err) => String(err?.stderr || "").trim().split("\n")[0] || firstLine(err);
 
+const DIST_INDEX_KEY = "dist/index.html";
+export const DIST_ASSET_HISTORY_FILE = ".dist-asset-history.json";
+export const DIST_OWNED_ASSETS_FILE = ".vs-dist-owned-assets.json";
+export const DIST_KEEP_BUILDS = 5;
+export const DIST_MAX_ASSET_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const isDistIndex = (rel) => pathKey(rel) === DIST_INDEX_KEY;
+const isDistAsset = (rel) => pathKey(rel).startsWith("dist/assets/");
+
+/**
+ * Match strictly Vite-generated hashed asset filenames under `dist/assets/` (e.g. `index-D4f8aK2b.js`,
+ * `style-1a2b3c4d.css`, `chunk-Ab12Cd34.js.map`). Unhashed files like `orphan-old.js` never match.
+ */
+const VITE_HASHED_ASSET_BASENAME_RE = /^.+-(?=[^./]*[0-9A-Z])[A-Za-z0-9_-]{8,}\.(?:[cm]?js|css|js\.map|css\.map|map|woff2?|ttf|eot|otf|svg|png|jpe?g|webp|gif|avif|ico|wasm)$/;
+export function isViteHashedAsset(rel) {
+  const norm = String(rel ?? "").replace(/\\/g, "/");
+  if (!isDistAsset(norm)) return false;
+  const parts = norm.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) return false;
+  return VITE_HASHED_ASSET_BASENAME_RE.test(parts.at(-1));
+}
+
+function isStrictlyInside(parentReal, childReal) {
+  const rel = relative(parentReal, childReal);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/** Walk `dir` without ever following symlinks/junctions; returns `{ rel, abs }[]` for regular files only. */
+function listRegularFilesNoSymlinks(dir, base, out = []) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, e.name);
+    let lst;
+    try { lst = lstatSync(abs); } catch { continue; }
+    if (lst.isSymbolicLink()) continue;
+    if (lst.isDirectory()) listRegularFilesNoSymlinks(abs, base, out);
+    else if (lst.isFile()) out.push({ rel: relative(base, abs).replace(/\\/g, "/"), abs, mtimeMs: lst.mtimeMs });
+  }
+  return out;
+}
+
+/**
+ * Parse asset references under `./assets/` or `/assets/` (or `assets/`) from a built `dist/index.html`
+ * (`src="..."`, `src='...'`, `src=...`, and `href=...`), returning normalized `dist/assets/...` paths.
+ */
+export function extractDistIndexAssetRefs(html) {
+  const refs = new Set();
+  const text = String(html ?? "");
+  for (const m of text.matchAll(/(?:^|\s)(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!raw) continue;
+    const clean = raw.split(/[?#]/, 1)[0];
+    const match = clean.match(/^(?:\.?\/)?(assets\/.+)$/);
+    if (!match) continue;
+    const rel = `dist/${match[1].replace(/\\/g, "/")}`;
+    refs.add(rel);
+  }
+  return [...refs].sort();
+}
+
+/**
+ * Order staged files so `dist/index.html` is always placed strictly last, after all `dist/assets/*` and
+ * other non-index files. Combined with single-rename replacement for `dist/*`, a fresh page load never
+ * sees an index pointing at a missing chunk or a missing index.
+ */
+export function orderSyncFiles(files) {
+  return [...files].sort((a, b) => {
+    const ai = isDistIndex(a) ? 1 : 0;
+    const bi = isDistIndex(b) ? 1 : 0;
+    if (ai !== bi) return ai - bi;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
+function isRegularFileOrMissing(path) {
+  try {
+    const st = lstatSync(path);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch (err) {
+    return err?.code === "ENOENT";
+  }
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function hashRegularFileInside(abs, realAssetsDir) {
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const real = realpathSync(abs);
+    if (!isStrictlyInside(realAssetsDir, real)) return null;
+    return createHash("sha256").update(readFileSync(real)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+function readOwnedDistAssets(ledgerPath) {
+  if (!isRegularFileOrMissing(ledgerPath)) return null;
+  const raw = readJson(ledgerPath);
+  const owned = new Map();
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.assets) ? raw.assets : null;
+  if (list) {
+    // Backward-compatible legacy array format: entries without a recorded SHA-256 hash
+    // are stored as `null` and preserved during pruning until a sync records their hash.
+    for (const item of list) {
+      if (typeof item !== "string") continue;
+      const norm = item.replace(/\\/g, "/");
+      if (isDistAsset(norm)) owned.set(norm, null);
+    }
+    return owned;
+  }
+  if (raw?.assets && typeof raw.assets === "object" && !Array.isArray(raw.assets)) {
+    for (const [key, val] of Object.entries(raw.assets)) {
+      const norm = key.replace(/\\/g, "/");
+      if (!isDistAsset(norm)) continue;
+      if (val === null) owned.set(norm, null);
+      else if (typeof val === "string" && SHA256_HEX_RE.test(val)) owned.set(norm, val.toLowerCase());
+    }
+  }
+  return owned;
+}
+
+function writeRuntimeJsonAtomic(filePath, data, realRuntime) {
+  let realParent;
+  try {
+    realParent = realpathSync(dirname(filePath));
+  } catch {
+    return false;
+  }
+  if (realParent !== realRuntime && !isStrictlyInside(realRuntime, realParent)) return false;
+  if (!isRegularFileOrMissing(filePath)) return false;
+
+  const payload = JSON.stringify(data, null, 2);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  let fd;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    writeFileSync(fd, payload, "utf8");
+    closeSync(fd);
+    fd = undefined;
+    if (!isRegularFileOrMissing(filePath)) {
+      try { rmSync(tmpPath, { force: true }); } catch {}
+      return false;
+    }
+    renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    return false;
+  }
+}
+
+function writeOwnedDistAssets(ledgerPath, ownedMap, at, realRuntime) {
+  const assets = Object.create(null);
+  for (const key of [...ownedMap.keys()].sort()) {
+    assets[key] = ownedMap.get(key);
+  }
+  return writeRuntimeJsonAtomic(
+    ledgerPath,
+    { version: 2, updatedAt: at, assets },
+    realRuntime,
+  );
+}
+
+/**
+ * Bounded prune for old sync-owned build chunks under `dist/assets/` (idea-2975 P2).
+ * Keeps old chunks for open tabs across recent builds while preventing unbounded growth:
+ *  - Tracks sync-owned assets and their SHA-256 hashes in `.vs-dist-owned-assets.json` beside `dist/`.
+ *  - Pruning ONLY deletes files that pass realpath containment inside runtime `dist/assets/` AND are
+ *    recorded in the owned-assets ledger with a matching SHA-256 of the current on-disk file (legacy
+ *    hashless entries without a recorded SHA-256 are preserved until a sync records their hash), AND
+ *    are not referenced by the active `dist/index.html`, AND are not in `currentAssets` or the last
+ *    `keepBuilds` distinct builds, AND are older than `maxAgeMs`. Thus stale unchanged sync-owned
+ *    assets (e.g. `dist/assets/brand.svg`) are pruned cleanly, while locally replaced assets and
+ *    manually placed files (e.g. `brand-20261220.svg`) are NEVER deleted.
+ * Never touches `dist/index.html` or anything outside `dist/assets/`.
+ */
+export function pruneOldDistAssets(runtimeDir, currentAssets, {
+  commit = null,
+  keepBuilds = DIST_KEEP_BUILDS,
+  maxAgeMs = DIST_MAX_ASSET_AGE_MS,
+  now = Date.now,
+} = {}) {
+  const distDir = join(runtimeDir, "dist");
+  const assetsDir = join(distDir, "assets");
+  if (!currentAssets?.length || !existsSync(assetsDir)) return [];
+
+  // Realpath containment: refuse to prune if dist/ or dist/assets/ is a symlink/junction or escapes runtimeDir.
+  let realRuntime;
+  let realAssetsDir;
+  try {
+    if (lstatSync(distDir).isSymbolicLink() || lstatSync(assetsDir).isSymbolicLink()) return [];
+    realRuntime = realpathSync(runtimeDir);
+    const realDistDir = realpathSync(distDir);
+    realAssetsDir = realpathSync(assetsDir);
+    if (!isStrictlyInside(realRuntime, realDistDir) || !isStrictlyInside(realDistDir, realAssetsDir)) return [];
+  } catch {
+    return [];
+  }
+
+  const normalizeAssets = (list) =>
+    [...new Set(list.map((a) => String(a ?? "").replace(/\\/g, "/")).filter(isDistAsset))].sort();
+  const normalized = normalizeAssets(currentAssets);
+  if (!normalized.length) return [];
+
+  const at = new Date(now()).toISOString();
+
+  // Update sync-owned assets ledger: record every asset synced from this Vite build with its SHA-256 hash.
+  const ledgerPath = join(runtimeDir, DIST_OWNED_ASSETS_FILE);
+  const owned = readOwnedDistAssets(ledgerPath);
+  if (owned === null) return [];
+  for (const rel of normalized) {
+    const hash = hashRegularFileInside(join(runtimeDir, rel), realAssetsDir);
+    if (hash) owned.set(rel, hash);
+  }
+  if (!writeOwnedDistAssets(ledgerPath, owned, at, realRuntime)) return [];
+
+  const histPath = join(runtimeDir, DIST_ASSET_HISTORY_FILE);
+  if (!isRegularFileOrMissing(histPath)) return [];
+  const prev = readJson(histPath);
+  const history = Array.isArray(prev)
+    ? prev.filter((e) => e && Array.isArray(e.assets))
+    : [];
+  const limit = Math.max(1, Number.isFinite(keepBuilds) ? Math.floor(keepBuilds) : DIST_KEEP_BUILDS);
+  const buildKey = (assets) => JSON.stringify(assets);
+  const incomingKey = buildKey(normalized);
+  const existing = history.find((entry) => buildKey(normalizeAssets(entry.assets)) === incomingKey);
+  const seenBuildKeys = new Set([incomingKey]);
+  const deduped = [{ commit: commit ?? existing?.commit ?? null, at, assets: normalized }];
+  for (const entry of history) {
+    const entryAssets = normalizeAssets(entry.assets);
+    if (!entryAssets.length) continue;
+    const key = buildKey(entryAssets);
+    if (seenBuildKeys.has(key)) continue;
+    seenBuildKeys.add(key);
+    deduped.push({ ...entry, assets: entryAssets });
+  }
+  const trimmed = deduped.slice(0, limit);
+  if (!writeRuntimeJsonAtomic(histPath, trimmed, realRuntime)) return [];
+
+  const keepKeys = new Set(normalized.map(pathKey));
+  for (const entry of trimmed) {
+    for (const rel of entry.assets) keepKeys.add(pathKey(rel));
+  }
+  // Never prune any asset referenced by the active runtime dist/index.html.
+  const activeIndexPath = join(distDir, "index.html");
+  if (existsSync(activeIndexPath)) {
+    try {
+      const activeHtml = readFileSync(activeIndexPath, "utf8");
+      for (const ref of extractDistIndexAssetRefs(activeHtml)) keepKeys.add(pathKey(ref));
+    } catch {}
+  }
+
+  const cutoff = maxAgeMs > 0 ? now() - maxAgeMs : Infinity;
+  const removed = [];
+  for (const { rel, abs, mtimeMs } of listRegularFilesNoSymlinks(assetsDir, runtimeDir)) {
+    if (!owned.has(rel)) continue;
+    if (keepKeys.has(pathKey(rel))) continue;
+    if (maxAgeMs > 0 && mtimeMs >= cutoff) continue;
+    let realCandidate;
+    try {
+      realCandidate = realpathSync(abs);
+    } catch {
+      continue;
+    }
+    if (!isStrictlyInside(realAssetsDir, realCandidate)) continue;
+    const expectedHash = owned.get(rel);
+    if (typeof expectedHash !== "string" || !SHA256_HEX_RE.test(expectedHash)) continue;
+    let actualHash;
+    try {
+      const st = lstatSync(realCandidate);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      actualHash = createHash("sha256").update(readFileSync(realCandidate)).digest("hex");
+    } catch {
+      continue;
+    }
+    if (actualHash !== expectedHash) continue;
+    try {
+      rmSync(abs, { force: true });
+      removed.push(rel);
+      owned.delete(rel);
+    } catch {}
+  }
+  if (removed.length) {
+    writeOwnedDistAssets(ledgerPath, owned, at, realRuntime);
+  }
+  return removed.sort();
+}
+
 /**
  * Copy the synced commit's runtime files into the live runtime without ever leaving it half-updated: stage them beside it
  * (tracked entries from git at `commit`, dist/ from the working tree), verify the stage, then swap file by file with rename
- * (each replaced file kept in a backup dir), then move stale mirrored files into the same backup. Any failure rolls every
- * step back, leaves build-stamp.json at the old commit and returns `{synced: false, error}`.
+ * (each replaced file kept in a backup dir), then move stale mirrored files into the same backup. `dist/index.html` is
+ * always placed last and replaced in a single rename so fresh page loads never see a missing index or missing chunk.
+ * Any failure rolls every step back, leaves build-stamp.json at the old commit and returns `{synced: false, error}`.
  * `commit` defaults to HEAD; runSync passes the sha it guarded. `ops.rename` is injectable for tests.
  */
-export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}, commit = null, builtFrom = null } = {}) {
+export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}, commit = null, builtFrom = null, distKeepBuilds = DIST_KEEP_BUILDS, distMaxAgeMs = DIST_MAX_ASSET_AGE_MS, now = Date.now } = {}) {
   const rename = ops.rename ?? renameSync;
   const runtimeDir = runtimeDirFor(env);
   const builtRoot = builtFrom ?? repoRoot;
@@ -181,6 +476,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
   const clean = () => { for (const d of [stage, backup, indexFile]) rmSync(d, { recursive: true, force: true }); };
   clean();
   let pruned = [];
+  let stagedDistAssets = [];
   try {
     try {
       stageFromCommit(repoRoot, sha, tracked, stage, indexFile);
@@ -191,14 +487,31 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       const src = join(builtRoot, entry);
       if (existsSync(src)) cpSync(src, join(stage, entry), { recursive: true });
     }
-    const files = existsSync(stage) ? listFiles(stage).sort() : [];
+    const files = existsSync(stage) ? orderSyncFiles(listFiles(stage)) : [];
+    stagedDistAssets = files.filter(isDistAsset);
     const trackedKeys = new Set(tracked.map(pathKey));
     const staged = new Set(files.map(pathKey));
+    const stagedExact = new Set(files);
     for (const rel of tracked) if (!staged.has(pathKey(rel))) throw new Error(`staged copy is missing tracked ${rel}`);
     for (const rel of files) {
       if (trackedKeys.has(pathKey(rel))) continue;
       if (!BUILT_ENTRIES.some((e) => rel.startsWith(`${e}/`))) throw new Error(`staged ${rel} is not tracked at ${short(sha)}`);
       if (statSync(join(stage, rel)).size !== statSync(join(builtRoot, rel)).size) throw new Error(`staged ${rel} does not match the repo copy`);
+    }
+    if (staged.has(DIST_INDEX_KEY)) {
+      const stagedHtml = readFileSync(join(stage, "dist", "index.html"), "utf8");
+      const missingAssets = [];
+      for (const assetRel of extractDistIndexAssetRefs(stagedHtml)) {
+        const parts = assetRel.split("/");
+        if (parts.some((p) => p === "" || p === "." || p === "..") || !stagedExact.has(assetRel)) {
+          missingAssets.push(assetRel);
+        }
+      }
+      if (missingAssets.length) {
+        const shown = missingAssets.slice(0, 5).join(", ");
+        const more = missingAssets.length > 5 ? ` +${missingAssets.length - 5} more` : "";
+        throw new Error(`staged dist/index.html references missing asset(s): ${shown}${more}`);
+      }
     }
     const stale = [];
     for (const dir of MIRRORED_DIRS) {
@@ -207,32 +520,65 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) stale.push(rel);
       }
     }
-    const done = [];
-    try {
-      for (const rel of files) {
-        const dest = join(runtimeDir, rel);
-        mkdirSync(dirname(dest), { recursive: true });
-        const had = existsSync(dest);
-        if (had) {
-          mkdirSync(dirname(join(backup, rel)), { recursive: true });
-          rename(dest, join(backup, rel));
-        }
-        const step = { rel, had, placed: false };
-        done.push(step);
-        rename(join(stage, rel), dest);
-        step.placed = true;
+    const filesIdentical = (a, b) => {
+      try {
+        const sa = lstatSync(a);
+        const sb = lstatSync(b);
+        if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false;
+        if (process.platform !== "win32" && (sa.mode & 0o111) !== (sb.mode & 0o111)) return false;
+        return readFileSync(a).equals(readFileSync(b));
+      } catch {
+        return false;
       }
+    };
+    const nonIndexFiles = files.filter((rel) => !isDistIndex(rel));
+    const indexFiles = files.filter(isDistIndex);
+    const done = [];
+    let indexPublished = false;
+    const placeFile = (rel) => {
+      const stagedPath = join(stage, rel);
+      const dest = join(runtimeDir, rel);
+      mkdirSync(dirname(dest), { recursive: true });
+      const had = existsSync(dest);
+      // P1 H4: if the live target already has byte-for-byte identical content, skip the backup+rename
+      // dance so RR1 never sees a transient missing-file or hash change on unchanged runner files.
+      if (had && filesIdentical(stagedPath, dest)) return;
+      // dist/* files (especially dist/index.html, placed strictly last) are replaced in a single rename
+      // so live HTTP requests never hit a gap where the file is absent on disk.
+      const atomicReplace = rel.startsWith("dist/");
+      if (had) {
+        mkdirSync(dirname(join(backup, rel)), { recursive: true });
+        if (atomicReplace) copyFileSync(dest, join(backup, rel));
+        else rename(dest, join(backup, rel));
+      }
+      const step = { rel, had, placed: false, atomicReplace };
+      done.push(step);
+      rename(stagedPath, dest);
+      step.placed = true;
+    };
+    try {
+      for (const rel of nonIndexFiles) placeFile(rel);
       for (const rel of stale.sort()) {
         mkdirSync(dirname(join(backup, rel)), { recursive: true });
         rename(join(runtimeDir, rel), join(backup, rel));
-        done.push({ rel, had: true, placed: false });
+        done.push({ rel, had: true, placed: false, atomicReplace: false });
       }
       pruned = stale;
+      // Absolute final publication step: swap dist/index.html only after every new chunk and stale move succeeded.
+      for (const rel of indexFiles) {
+        placeFile(rel);
+        indexPublished = true;
+      }
     } catch (err) {
-      for (const { rel, had, placed } of done.reverse()) {
+      for (const { rel, had, placed, atomicReplace } of done.reverse()) {
         try {
-          if (placed) rmSync(join(runtimeDir, rel), { force: true });
-          if (had) renameSync(join(backup, rel), join(runtimeDir, rel));
+          if (atomicReplace && had) {
+            if (placed) renameSync(join(backup, rel), join(runtimeDir, rel));
+          } else {
+            // Never delete newly placed dist/assets chunks if a new index.html was already published.
+            if (placed && !(indexPublished && isDistAsset(rel))) rmSync(join(runtimeDir, rel), { force: true });
+            if (had) renameSync(join(backup, rel), join(runtimeDir, rel));
+          }
         } catch {}
       }
       throw err;
@@ -243,6 +589,17 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
   }
   clean();
   removeEmptiedDirs(runtimeDir, pruned);
+  let prunedDistAssets = [];
+  if (stagedDistAssets.length) {
+    try {
+      prunedDistAssets = pruneOldDistAssets(runtimeDir, stagedDistAssets, {
+        commit: sha,
+        keepBuilds: distKeepBuilds,
+        maxAgeMs: distMaxAgeMs,
+        now,
+      });
+    } catch {}
+  }
   linkNodeModules(repoRoot, runtimeDir); // a first sync into a fresh dir needs the deps too (no-op when the runtime has them)
 
   // The live server serves runtime/dist-desktop/VibeSquad.apk. Ship the staged build only as a verified pair
@@ -294,7 +651,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     writeFileSync(join(vsHome, "stale.json"), JSON.stringify({ stale: null }), "utf8");
   } catch {}
 
-  return { synced: true, runtimeDir, commit: stamp?.commit ?? sha, pruned };
+  return { synced: true, runtimeDir, commit: stamp?.commit ?? sha, pruned, prunedDistAssets };
 }
 
 // --- What a merge needs to go live (PLAN_V03_STABILIZE R1) ----------------------------------------------------------
@@ -372,15 +729,19 @@ export function importGraph(repoRoot) {
 }
 
 const isUiInput = (p, graph) => !isTestFile(p) && (p.startsWith("src/") || p.startsWith("public/") || UI_FILES.has(p) || !!graph?.ui?.has(p));
+const isRunnerHashedMjs = (p) => p.startsWith("runner/") && p.endsWith(".mjs");
 
 /** Fallback for an undeclared merge: what its changed paths need, by directory and by the import graph (importGraph). */
 export function inferLiveNeeds(paths, graph = {}) {
   const out = new Set();
   for (const p of paths) {
+    // Align with RR1 (`runner/server.mjs` hashRunnerFiles): every `runner/**/*.mjs` (including `*.test.mjs`)
+    // and anything in the runner import closure requires a runner restart, so classify before skipping tests.
+    if (isRunnerHashedMjs(p) || graph.runner?.has(p)) out.add("runner-restart");
     if (isTestFile(p)) continue;
     if (isUiInput(p, graph)) out.add("build").add("frontend-reload");
     if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || graph.server?.has(p)) out.add("server-restart");
-    if (p.startsWith("runner/") || graph.runner?.has(p)) out.add("runner-restart");
+    if (p.startsWith("runner/")) out.add("runner-restart");
   }
   return [...out].sort();
 }
@@ -396,12 +757,13 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
   let raw;
   try {
     git(repoRoot, "merge-base", "--is-ancestor", from, to);
-    raw = git(repoRoot, "log", "--first-parent", "--diff-merges=first-parent", "--name-only",
+    raw = git(repoRoot, "log", "--first-parent", "--diff-merges=first-parent", "--name-only", "--no-renames", "-z",
       `--format=%x1e%H%x1f%(trailers:key=${LIVE_NEEDS_TRAILER},valueonly,separator=%x2C,unfold)%x1f`, `${from}..${to}`);
   } catch {
     return { ok: false, reason: `${short(from)} is not an ancestor of ${to}` };
   }
   const needs = {};
+  const declaredNeeds = {};
   const undeclared = [];
   const unknown = [];
   const buildCommits = [];
@@ -409,17 +771,43 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
   for (const chunk of chunks) {
     const [sha, trailer = "", rest = ""] = chunk.split("\x1f");
     const commit = short(sha);
-    const paths = rest.split("\n").map((l) => l.trim()).filter(Boolean);
+    const paths = rest.replace(/^\0+/, "").replace(/^\n+/, "").split("\0").filter(Boolean);
     const inferred = inferLiveNeeds(paths, graph);
     const declared = trailer.trim() ? parseLiveNeeds(trailer) : null;
     for (const value of declared?.unknown ?? []) unknown.push({ commit, value });
     const valid = declared && !declared.unknown.length;
     const got = valid ? declared.needs : [...new Set([...(declared?.needs ?? []), ...inferred])].sort();
     if (!valid) undeclared.push({ commit, inferred });
+    for (const n of declared?.needs ?? []) (declaredNeeds[n] ??= []).push(commit);
     for (const n of got) (needs[n] ??= []).push(commit);
     if (got.includes("build") || inferred.includes("build")) buildCommits.push(commit);
   }
-  return { ok: true, commits: chunks.length, needs, undeclared, unknown, buildCommits };
+  return { ok: true, commits: chunks.length, needs, declaredNeeds, undeclared, unknown, buildCommits };
+}
+
+/**
+ * idea-2975 P2: downgrade inferred `runner-restart` to nothing when no file in the runner's static ESM import
+ * closure (from `runner/server.mjs`) changed between `prev` and `head`. Fails closed on any error, and NEVER
+ * discards an explicit `Live-Needs: runner-restart` trailer.
+ */
+function maybeTrimRunnerRestart(repoRoot, prev, head, live, { git, runnerCheck = runnerRestartNeeded } = {}) {
+  const existing = live?.needs?.["runner-restart"];
+  if (!existing?.length) return live;
+  if (live?.declaredNeeds?.["runner-restart"]?.length) return live;
+  const check = runnerCheck(prev, head, { repoRoot, git });
+  if (check.needed) return live;
+  const needs = { ...live.needs };
+  delete needs["runner-restart"];
+  return {
+    ...live,
+    needs,
+    runnerRestartTrimmed: {
+      trimmed: true,
+      original: existing,
+      reason: check.reason,
+      closureSize: check.closureSize,
+    },
+  };
 }
 
 /**
@@ -427,7 +815,7 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
  * force-push, the merge-base..head merges plus whatever the prev..head diff implies (code rolled back is a change too);
  * with no usable baseline (missing/corrupt stamp, prev not in this repo), assume server-restart + runner-restart.
  */
-export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph = importGraph(repoRoot) } = {}) {
+export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph = importGraph(repoRoot), runnerCheck = runnerRestartNeeded } = {}) {
   const conservative = (why) => ({
     ok: true, commits: 0, undeclared: [], unknown: [], buildCommits: [],
     needs: { "runner-restart": [UNKNOWN_BASELINE], "server-restart": [UNKNOWN_BASELINE] },
@@ -435,12 +823,12 @@ export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph =
   });
   if (!prev || !head) return conservative("no readable previous sync stamp");
   const direct = readLiveNeeds(repoRoot, prev, head, { git, graph });
-  if (direct.ok) return direct;
+  if (direct.ok) return maybeTrimRunnerRestart(repoRoot, prev, head, direct, { git, runnerCheck });
   let base;
   let paths;
   try {
     base = git(repoRoot, "merge-base", prev, head);
-    paths = git(repoRoot, "diff", "--name-only", prev, head).split("\n").map((l) => l.trim()).filter(Boolean);
+    paths = git(repoRoot, "diff", "--name-only", "--no-renames", "-z", prev, head).split("\0").filter(Boolean);
   } catch {
     return conservative(`previous sync ${short(prev)} is not in this repo's history`);
   }
@@ -450,7 +838,7 @@ export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph =
   const diffNeeds = inferLiveNeeds(paths, graph);
   for (const n of diffNeeds) (r.needs[n] ??= []).push(label);
   if (diffNeeds.includes("build")) r.buildCommits.push(label);
-  return { ...r, note: `previous sync ${short(prev)} is not an ancestor of HEAD (rebase/force-push): read from merge-base ${short(base)} plus the ${label} diff` };
+  return maybeTrimRunnerRestart(repoRoot, prev, head, { ...r, note: `previous sync ${short(prev)} is not an ancestor of HEAD (rebase/force-push): read from merge-base ${short(base)} plus the ${label} diff` }, { git, runnerCheck });
 }
 
 /** Hash of the uncommitted UI inputs (tracked edits and untracked files); "" when the UI part of the tree is clean. */
@@ -506,8 +894,24 @@ export function viteBuild(repoRoot, { exec = execFileSync, exists = existsSync }
   }
 }
 
-/** Start time of the newest successful (non-dry) `vs restart`, from ~/.vibesquad/restart-<ts>.json; 0 when none. */
-function lastRestartOkAt(vsHome) {
+function restartRecordCovers(r, target) {
+  if (!r || r.ok !== true || r.dryRun) return false;
+  if (target === "server") {
+    if (typeof r.serverRestarted === "boolean") return r.serverRestarted;
+    return r.mode !== "build-only" && r.mode !== "runner-only";
+  }
+  if (target === "runner") {
+    if (typeof r.runnerRestarted === "boolean") return r.runnerRestarted;
+    return r.mode !== "build-only" && r.mode !== "server-only";
+  }
+  return false;
+}
+
+/**
+ * Start time of the newest successful (non-dry) `vs restart` record that actually restarted `target`
+ * (`"server"` or `"runner"`), from `~/.vibesquad/restart-<ts>.json`; 0 when none.
+ */
+function lastRestartOkAt(vsHome, target = "server") {
   let best = 0;
   let names = [];
   try { names = readdirSync(vsHome); } catch {}
@@ -515,7 +919,7 @@ function lastRestartOkAt(vsHome) {
     if (!/^restart-.*\.json$/.test(name)) continue;
     const r = readJson(join(vsHome, name));
     const at = Date.parse(r?.startedAt ?? "");
-    if (r?.ok === true && !r.dryRun && at > best) best = at;
+    if (restartRecordCovers(r, target) && at > best) best = at;
   }
   return best;
 }
@@ -568,15 +972,29 @@ function coveredByServerStart(repoRoot, startCommit, entryCommit, git) {
   try { git(repoRoot, "merge-base", "--is-ancestor", entryCommit, startCommit); return true; } catch { return false; }
 }
 
-/** Server-restart debt: earlier entries not yet covered by a successful restart or a server start that loaded them, plus this range's. */
+/**
+ * Pending restart debt (server-restart and runner-restart): earlier entries not yet covered by a successful
+ * restart record of a mode that actually restarted that target (or, for server-restart, a server start that
+ * loaded them), plus this range's new needs.
+ */
 function restartDebt(repoRoot, runtimeDir, env, live, at, { git = defaultGit } = {}) {
   const vsHome = vsHomeFor(env);
-  const clearedAt = lastRestartOkAt(vsHome); // a successful vs restart at/after the entry covers it (time-based)
-  const startCommit = lastServerStartCommit(vsHome); // a server start covers it only when it loaded that commit or later
-  const owed = (readJson(join(runtimeDir, LIVE_NEEDS_FILE))?.pending?.["server-restart"] ?? [])
-    .filter((e) => Date.parse(e.at) > clearedAt && !coveredByServerStart(repoRoot, startCommit, e.commit, git));
-  for (const commit of live.needs["server-restart"] ?? []) owed.push({ commit, at });
-  return owed.length ? { "server-restart": owed } : {};
+  const serverClearedAt = lastRestartOkAt(vsHome, "server");
+  const runnerClearedAt = lastRestartOkAt(vsHome, "runner");
+  const startCommit = lastServerStartCommit(vsHome); // a server start covers server-restart only when it loaded that commit or later
+  const prevPending = readJson(join(runtimeDir, LIVE_NEEDS_FILE))?.pending ?? {};
+  const serverOwed = (prevPending["server-restart"] ?? [])
+    .filter((e) => Date.parse(e.at) > serverClearedAt && !coveredByServerStart(repoRoot, startCommit, e.commit, git));
+  for (const commit of live.needs["server-restart"] ?? []) serverOwed.push({ commit, at });
+
+  const runnerOwed = (prevPending["runner-restart"] ?? [])
+    .filter((e) => Date.parse(e.at) > runnerClearedAt);
+  for (const commit of live.needs["runner-restart"] ?? []) runnerOwed.push({ commit, at });
+
+  const pending = {};
+  if (serverOwed.length) pending["server-restart"] = serverOwed;
+  if (runnerOwed.length) pending["runner-restart"] = runnerOwed;
+  return pending;
 }
 
 const ACTION = {
@@ -829,7 +1247,7 @@ export function runSync({
           built = true;
         }
 
-        const res = syncRuntimeDir(repoRoot, { env, commit: tipSha, builtFrom: wtDir });
+        const res = syncRuntimeDir(repoRoot, { env, commit: tipSha, builtFrom: wtDir, now });
         if (!res.synced) return refuse(`${res.error ?? "copy failed"}; build-stamp.json not advanced`, { live, dist });
         const gone = res.pruned?.length ? `, removed ${res.pruned.length} file(s) no longer tracked: ${res.pruned.slice(0, 5).join(" ")}${res.pruned.length > 5 ? ` +${res.pruned.length - 5} more` : ""}` : "";
         log(`[sync-runtime] synced ${res.runtimeDir} (${short(res.commit)}, clean worktree under ${cacheBase}${gone})`);
@@ -859,7 +1277,7 @@ export function runSync({
       built = true;
     }
 
-    const res = syncRuntimeDir(repoRoot, { env, commit: head });
+    const res = syncRuntimeDir(repoRoot, { env, commit: head, now });
     if (!res.synced) return refuse(`${res.error ?? "copy failed"}; build-stamp.json not advanced`, { live, dist });
     const gone = res.pruned?.length ? `, removed ${res.pruned.length} file(s) no longer tracked: ${res.pruned.slice(0, 5).join(" ")}${res.pruned.length > 5 ? ` +${res.pruned.length - 5} more` : ""}` : "";
     log(`[sync-runtime] synced ${res.runtimeDir} (${short(res.commit)}, git-tracked files only${gone})`);
@@ -893,12 +1311,16 @@ function report({ log, range, live, built, dist, pending, dryRun = false }) {
   const needs = new Set(Object.keys(live.needs));
   if (built || (dryRun && dist.stale)) needs.add("build").add("frontend-reload");
   if (pending["server-restart"]?.length) needs.add("server-restart");
+  if (pending["runner-restart"]?.length) needs.add("runner-restart");
   const parts = [...needs].sort().map((n) => {
     if (n === "build") return dryRun && dist.stale ? `build (would build: ${dist.reason})` : built ? "build (applied)" : `build (${dist.reason})`;
-    if (n === "server-restart" && pending[n]?.length) return `server-restart (pending since ${pending[n][0].commit}: ${ACTION[n]})`;
+    if ((n === "server-restart" || n === "runner-restart") && pending[n]?.length) return `${n} (pending since ${pending[n][0].commit}: ${ACTION[n]})`;
     return `${n} (${ACTION[n]})`;
   });
   log(`[sync-runtime] live-needs ${range}: ${parts.length ? parts.join(", ") : "none"}`);
+  if (live.runnerRestartTrimmed?.trimmed) {
+    log(`[sync-runtime] downgraded runner-restart to none: ${live.runnerRestartTrimmed.reason}`);
+  }
   if (live.note) log(`[sync-runtime] note: ${live.note}`);
   if (live.undeclared.length) {
     const shown = live.undeclared.slice(0, 10).map((u) => `${u.commit}=${u.inferred.join("+") || "none"}`).join(" ");
