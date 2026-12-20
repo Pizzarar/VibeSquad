@@ -598,6 +598,7 @@ export function toTimeline(events) {
           ...(e.owner !== undefined ? { owner: e.owner } : {}),
           ...(e.senderId !== undefined ? { senderId: e.senderId } : {}),
           ...(e.origin !== undefined ? { origin: e.origin } : {}),
+          ...(e.resume === true ? { resume: true } : {}),
         } });
         break;
       case "output": {
