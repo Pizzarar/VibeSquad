@@ -2,7 +2,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
-import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
+import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, canonicalClaudeEffort, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
 import { SEAT_LABEL, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
 import { createAcpAdapter, stripProviderEnv, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { providerLimitKind } from './provider-limit.mjs';
@@ -253,6 +253,21 @@ export const attestedModelMatches = (attested, actual, provider = '', { attested
   const got = parseAttestedModel(actual, provider);
   if (!want.base || want.base !== got.base) return false;
   const expectedEffort = normalizeEffort(attestedEffort) ?? want.effort ?? null;
+  // idea-3024 r3 H2: native Claude CLI only passes --effort for a canonical CLAUDE_EFFORTS value;
+  // refuse any attested Claude Review whose effort the adapter would not pass through.
+  if (canon === 'claude' && expectedEffort !== null) {
+    const expectedClaude = canonicalClaudeEffort(expectedEffort);
+    if (!expectedClaude) return false;
+    if (session) {
+      if (got.effort !== null) return got.effort === expectedClaude;
+      const eff = normalizeEffort(actualEffort);
+      return eff === null ? true : canonicalClaudeEffort(eff) === expectedClaude;
+    }
+    const eff = canonicalClaudeEffort(actualEffort);
+    if (eff !== expectedClaude) return false;
+    if (got.effort && got.effort !== expectedClaude) return false;
+    return true;
+  }
   if (session) {
     if (expectedEffort === null) {
       // Cold-catalog / legacy model-only fallback (non-Tier-A only): accept any single effort suffix or bracket on the same base.
@@ -1064,11 +1079,16 @@ export class Runner {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
     requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
+    const cleanMeta = pickMeta(meta);
+    if (canonicalProviderOf(provider) === 'claude' && cleanMeta.thinkingOptionId !== undefined && cleanMeta.thinkingOptionId !== null) {
+      const canonEffort = canonicalClaudeEffort(cleanMeta.thinkingOptionId);
+      if (canonEffort) cleanMeta.thinkingOptionId = canonEffort;
+    }
     this._registerWorktreeRun(() => {
-      validateCreate({ model, cwd, meta });
+      validateCreate({ model, cwd, meta: cleanMeta });
       cwd = path.resolve(cwd);
       this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
-      this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: pickMeta(meta), ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+      this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
     });
     if (prompt) this.store.append(id, 'input', { text: prompt });
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
@@ -2645,15 +2665,21 @@ export class Runner {
   updateMeta(id, patch = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const clean = pickMeta(patch);
-    // idea-3024 H2: refuse (403) a meta write that changes thinkingOptionId or model incompatibly on an attested record.
+    // idea-3024 H2: canonicalize native Claude effort once before validating/persisting, and refuse (403)
+    // a meta write that changes thinkingOptionId or model incompatibly on an attested record.
     if (clean.model !== undefined || clean.thinkingOptionId !== undefined) {
       const f = this._fold(id);
+      const provider = f?.created?.provider;
+      if (clean.thinkingOptionId !== undefined && clean.thinkingOptionId !== null && canonicalProviderOf(provider) === 'claude') {
+        const canonEffort = canonicalClaudeEffort(clean.thinkingOptionId);
+        if (canonEffort) clean.thinkingOptionId = canonEffort;
+      }
       const attested = attestedModelOf(f?.meta);
       if (attested) {
         const attestedEffort = attestedEffortOf(f?.meta, f?.created?.meta);
         const nextModel = clean.model !== undefined ? clean.model : (f.meta?.model ?? f.created?.model);
         const nextEffort = clean.thinkingOptionId !== undefined ? clean.thinkingOptionId : (f.meta?.thinkingOptionId ?? null);
-        if (!attestedModelMatches(attested, nextModel, f.created?.provider, { attestedEffort, actualEffort: nextEffort, tierA: isAttestedTierA(f?.meta) })) {
+        if (!attestedModelMatches(attested, nextModel, provider, { attestedEffort, actualEffort: nextEffort, tierA: isAttestedTierA(f?.meta) })) {
           throw Object.assign(
             new Error(`cannot change model/effort via meta for attested Review agent (attested=${attested}${attestedEffort ? `, effort=${attestedEffort}` : ''}, requested=${nextModel}${nextEffort ? `, effort=${nextEffort}` : ''})`),
             { status: 403 },
@@ -3403,7 +3429,7 @@ function isRetiredLeadMeta(meta) {
 const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;
 
 // Validate Claude CLI values and defer ACP effort validation to the session's advertised options.
-export { CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS };
+export { CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, canonicalClaudeEffort };
 export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, validateEffort) {
   const patch = {};
   const nativeConfig = PROVIDERS[provider]?.nativePermissionConfig;
@@ -3421,8 +3447,11 @@ export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, 
   }
   if (thinkingOptionId !== undefined) {
     if (nativeConfig) {
-      if (thinkingOptionId !== null && !CLAUDE_EFFORTS.includes(thinkingOptionId)) throw new Error(`${provider}: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
-      patch.thinkingOptionId = thinkingOptionId;
+      if (thinkingOptionId !== null) {
+        const canon = canonicalClaudeEffort(thinkingOptionId);
+        if (!canon) throw new Error(`${provider}: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
+        patch.thinkingOptionId = canon;
+      } else patch.thinkingOptionId = null;
     } else if (thinkingOptionId === null) patch.thinkingOptionId = null;
     else {
       if (!validateEffort) throw new Error(`${provider}: thinking level is not supported without a live session advertising effort`);

@@ -1720,3 +1720,101 @@ test("idea-3024 r3 H1: auto-routed normal Neon Review, legacy model-only codex, 
   assert.equal(posts[3].meta.thinkingOptionId, posts[3].meta.labels["vs.attested-effort"]);
   assert.equal(posts[3].meta.labels["vs.attested-tier-a"], "pass");
 });
+
+test("idea-3024 r3 H2: native Claude effort canonicalizes once, persists canonical value, passes --effort, and refuses unsupported attested effort", async t => {
+  const { Runner, attestedModelMatches, canonicalClaudeEffort } = await import("../runner/runner.mjs");
+  const { createClaudeAdapter } = await import("../runner/adapters/claude.mjs");
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-3024-r3-h2-"));
+
+  // 1. Single canonicalizer shared with adapter.
+  assert.equal(canonicalClaudeEffort("High"), "high");
+  assert.equal(canonicalClaudeEffort(" high "), "high");
+  assert.equal(canonicalClaudeEffort("minimal"), null);
+  assert.equal(canonicalClaudeEffort("bogus"), null);
+
+  // Unsupported Claude effort is refused at launch and session verification.
+  assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "minimal", actualEffort: "minimal" }), false);
+  assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "minimal", session: true }), false);
+  assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "high", actualEffort: "High" }), true);
+  assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "high", actualEffort: null }), false);
+
+  // 2. Real createClaudeAdapter with stubbed spawnImpl captures exact CLI argv.
+  const spawnedArgs = [];
+  const fakeSpawn = (cmd, args) => {
+    spawnedArgs.push({ cmd, args: [...args] });
+    const child = new EventEmitter();
+    child.pid = 9900 + spawnedArgs.length;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.stdin.on("data", () => {
+      child.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: `sess-claude-${spawnedArgs.length}`, model: "claude-opus-5-5" }) + "\n");
+      child.stdout.write(JSON.stringify({ type: "result", subtype: "success", result: "ok" }) + "\n");
+    });
+    child.kill = () => { child.emit("exit", 0, null); };
+    return child;
+  };
+  const claudeAdapter = createClaudeAdapter({
+    spawnImpl: fakeSpawn,
+    mcp: false,
+    promptsDir: join(rDir, "prompts"),
+    readySettleMs: 10,
+  });
+  const runner = new Runner({
+    dir: rDir,
+    adapters: { claude: claudeAdapter },
+    parkGraceMs: 60_000,
+    bgProbe: null,
+  });
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  // Raw "High" on create -> persisted canonical "high", launch args carry --effort high.
+  const id = runner.create({
+    provider: "claude", model: "claude-opus-5-5", cwd: rDir, prompt: "first claude review",
+    meta: {
+      team, lane, role: "worker", profile: "Review", thinkingOptionId: "High",
+      labels: { "vs.attested-model": "claude-opus-5-5", "vs.attested-effort": "high", "vs.attested-tier-a": "pass" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(runner.status(id).meta.thinkingOptionId, "high", "create persists canonical effort");
+  assert.equal(spawnedArgs.length, 1);
+  const idx1 = spawnedArgs[0].args.indexOf("--effort");
+  assert.ok(idx1 !== -1 && spawnedArgs[0].args[idx1 + 1] === "high", "launch args carry --effort high");
+
+  // updateMeta with raw " high" -> persisted canonical "high"; resume after park carries --effort high.
+  runner.updateMeta(id, { thinkingOptionId: " high" });
+  const metaEvents = runner.timeline(id).filter((e) => e.type === "meta");
+  assert.equal(metaEvents.at(-1)?.patch?.thinkingOptionId, "high", "updateMeta persists canonical effort");
+  assert.equal(runner.status(id).meta.thinkingOptionId, "high");
+
+  runner.park(id);
+  runner.send(id, "resumed claude review");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(spawnedArgs.length, 2);
+  const idx2 = spawnedArgs[1].args.indexOf("--effort");
+  assert.ok(idx2 !== -1 && spawnedArgs[1].args[idx2 + 1] === "high", "resumed launch args carry --effort high");
+
+  // updateMeta with unsupported Claude effort ("minimal") is refused (403).
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.updateMeta(id, { thinkingOptionId: "minimal" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+
+  // Attested Claude Review whose attested effort is unsupported by Claude CLI ("minimal") is refused before spawning.
+  const spawnsBefore = spawnedArgs.length;
+  const badId = runner.create({
+    provider: "claude", model: "claude-opus-5-5", cwd: rDir, prompt: "unsupported effort review",
+    meta: {
+      team, lane, role: "worker", profile: "Review", thinkingOptionId: "minimal",
+      labels: { "vs.attested-model": "claude-opus-5-5", "vs.attested-effort": "minimal", "vs.attested-tier-a": "pass" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(spawnedArgs.length, spawnsBefore, "unsupported Claude effort never spawns CLI");
+  assert.ok(runner.timeline(badId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+});

@@ -27,6 +27,10 @@ function maskToolInput(name, input) {
 export const DEFAULT_PERMISSION_MODE = 'auto';
 export const CLAUDE_PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'];
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // claude --effort levels
+export const canonicalClaudeEffort = (value) => {
+  const e = String(value ?? '').trim().toLowerCase();
+  return CLAUDE_EFFORTS.includes(e) ? e : null;
+};
 export const effectivePermissionMode = (meta = {}) => (isTextOnlyAgent(meta) ? 'dontAsk' : meta.permissionMode || DEFAULT_PERMISSION_MODE);
 // @Dra M3b fix H1: label vs.tools=none = a text-only seat (mock riffs whose prompt embeds untrusted HTML). The CLI gets
 // `--tools ""` (no built-in tools: init reports tools=[]), --strict-mcp-config with NO --mcp-config (no vibesquad MCP, no
@@ -123,7 +127,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       // @Dra M3b fix2 H1: --no-session-persistence keeps the seat's owner-only transcript out of ~/.claude/projects (a seat is
       // one turn then archived, so nothing ever resumes it).
       if (textOnly) args.push('--tools', '', '--strict-mcp-config', '--no-session-persistence');
-      if (CLAUDE_EFFORTS.includes(meta.thinkingOptionId)) args.push('--effort', meta.thinkingOptionId);
+      const claudeEffort = canonicalClaudeEffort(meta.thinkingOptionId);
+      if (claudeEffort) args.push('--effort', claudeEffort);
       const gitGuard = isWorkerAgent(meta, env);
       const sourceGuard = usesSourceGuard(meta, env);
       if (sourceGuard && !env?.VS_ROLE && (meta.role || meta.labels?.role)) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
