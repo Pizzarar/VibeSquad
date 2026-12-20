@@ -5,6 +5,7 @@ import { isLive, pinsForSquad, quickBugsPinForSquad } from "./pins";
 import { getPaseoState, sendMessage } from "./paseo";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { StationTab } from "./stations/catalog";
+import { StationConceptCard } from "./stations/StationConceptCard";
 import { useStationProject } from "./stations/project";
 import type { StationDescriptor } from "./stations/types";
 import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
@@ -77,7 +78,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         <img src={bustUrl(tab.role)} alt="" width={24} height={24} title={agentName || undefined} />
         <strong>{label}</strong>
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
-        <span className="shell-v2-station-badge">{Body ? "Live" : "Next"}</span>
+        <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
         <span className="shell-v2-station-badge">{projectName}</span>
         <div className="shell-v2-station-actions">
           <button type="button" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>
@@ -101,7 +102,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           }}>{lane}</button>)}
       </div>}
       {pin && <div className="shell-v2-station-for">Click what looks wrong, then tell Bugs below.</div>}
-      <p className="shell-v2-station-for">{station?.forLine ?? tab.forLine}</p>
+      {Body && <p className="shell-v2-station-for">{station?.forLine ?? tab.forLine}</p>}
       <div className="shell-v2-station-body" data-pinning={pin || undefined} onClickCapture={event => {
         if (!pin || !(event.target instanceof Element)) return;
         event.preventDefault();
@@ -112,9 +113,10 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         setPin(false);
         input.current?.focus();
       }}>
-        {Body && (project || tab.id === "usage" || tab.id === "gallery")
-          ? <Body project={project} screenId={screenId} artifactId={artifactId} />
-          : <p className="shell-v2-station-empty">{Body ? "Choose a project to open this station." : "This station is coming next."}</p>}
+        {!Body ? <StationConceptCard description={station?.forLine ?? tab.forLine} />
+          : project || tab.id === "usage" || tab.id === "gallery"
+            ? <Body project={project} screenId={screenId} artifactId={artifactId} />
+            : <p className="shell-v2-station-empty">Choose a project to open this station.</p>}
       </div>
       {result && <p className="shell-v2-station-result" role={result.error ? "alert" : "status"}>{result.text}</p>}
       <form className="shell-v2-station-hit" onSubmit={event => {

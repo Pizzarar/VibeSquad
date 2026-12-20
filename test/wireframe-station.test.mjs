@@ -213,23 +213,34 @@ test("descriptor + tab ids round trip", () => {
 
 // ---- render (server-render, as the repo's other component tests do; no DOM library is installed) ----
 const html = (p) => renderToStaticMarkup(React.createElement(Body, { project: "t", ...p }));
-test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, inspector, live diff + Blueprint buttons", () => {
+test("Fresh Settings draft is empty and keeps editing, diff, and Blueprint controls", () => {
   const h = html({ screenId: "settings" });
-  assert.match(h, /data-testid="wireframe-station"/); assert.match(h, /Desktop frame · 24 × 16/);
+  assert.match(h, /data-testid="wireframe-station"/);
+  assert.match(h, /Desktop frame · 24 × 16/);
   assert.equal((h.match(/class="wf-stamp"/g) || []).length, 12);
-  assert.equal((h.match(/data-box="/g) || []).length, 7);
-  assert.match(h, /aria-label="Box Section rail"/); assert.match(h, /role="button"/); assert.match(h, /tabindex="0"/);
-  assert.match(h, /Delete Provider limits/); assert.match(h, /class="wf-rh"/);
-  assert.match(h, /<em>Hero focus<\/em>/);
-  assert.match(h, /Selected box/); assert.equal((h.match(/class="wf-pre/g) || []).length, 8);
-  assert.match(h, /<button[^>]*aria-pressed="false"[^>]*data-testid="wf-diff"/); assert.doesNotMatch(h, /data-testid="wf-diff"[^>]*disabled/);
-  assert.match(h, /data-testid="wf-blueprint"/); assert.doesNotMatch(h, /data-testid="wf-diff-note"/);
-  assert.match(h, /Empty space \d+%/); assert.match(h, /Riffs from the chat land here/);
-  assert.doesNotMatch(h, /wf-pkt/); assert.doesNotMatch(h, /data-testid="wf-brief"/);
-  for (const k of G.GRID_KINDS) assert.match(h, new RegExp(`<option value="${k}"`));
+  assert.doesNotMatch(h, /data-box=|Section rail|Provider limits|Hero focus/);
+  assert.match(h, /Nothing selected/);
+  assert.match(h, /<button[^>]*aria-pressed="false"[^>]*data-testid="wf-diff"/);
+  assert.match(h, /data-testid="wf-blueprint"/);
+  assert.match(h, /Empty space 100%/);
+  assert.match(h, /No riffs yet/);
 });
+
+test("Wireframe renders a saved draft and starts empty when the stored draft is invalid", (t) => {
+  let saved = JSON.stringify({ v: 1, data: { ...L.sampleData("custom"), name: "Inbox layout", boxes: [box("saved", 0, 0, 5, 3)] } });
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => saved } });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete globalThis.localStorage;
+  });
+  assert.match(html({ screenId: "settings" }), /data-box="saved"/);
+  saved = "malformed";
+  assert.doesNotMatch(html({ screenId: "settings" }), /data-box=/);
+});
+
 test("Body: phone screen uses the phone frame; unknown screen id gets an empty canvas and its own option", () => {
-  const p = html({ screenId: "mobile" }); assert.match(p, /Phone frame · 12 × 20/); assert.match(p, /wf-grid phone/); assert.equal((p.match(/data-box="/g) || []).length, 5);
+  const p = html({ screenId: "mobile" }); assert.match(p, /Phone frame · 12 × 20/); assert.match(p, /wf-grid phone/); assert.doesNotMatch(p, /data-box=/);
   const u = html({ screenId: "my-screen" }); assert.equal((u.match(/data-box="/g) || []).length, 0); assert.match(u, /Nothing selected/); assert.match(u, /<option value="my-screen"/);
   assert.match(html({}), /data-screen="settings"/);
   assert.match(html({ screenId: "blank", artifactId: "a9" }), /data-artifact="a9"/);

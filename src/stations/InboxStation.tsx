@@ -1,21 +1,11 @@
-import { useMemo, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
-import { bustUrl } from "../boringBusts";
+import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { sendInboxCardClient, triageInbox, useInboxCards } from "../IdeaInbox";
 import type { InboxCard } from "../types";
-import { useTheme } from "../useBotFace";
 import { useStationProject } from "./project";
 import "./inbox.css";
 
 type ItemKind = "Proposal" | "Idea";
 type FilterKind = "all" | "proposal" | "idea" | "parked";
-
-interface ProposalDetail {
-  today: string[];
-  proposed: string[];
-  assumptions: string[];
-  dissents: { id: string; name: string; text: string }[];
-  changedIndex?: number;
-}
 
 interface InboxItem {
   id: string;
@@ -24,105 +14,11 @@ interface InboxItem {
   title: string;
   age: string;
   body?: string;
-  proposal?: ProposalDetail;
   parked: boolean;
   approved: boolean;
   sentToLane?: string;
   liveCard?: InboxCard;
 }
-
-const FALLBACK_ITEMS: InboxItem[] = [
-  {
-    id: "p1",
-    lane: "@ui",
-    kind: "Proposal",
-    title: "Stations open full-width by default",
-    age: "2h",
-    parked: false,
-    approved: false,
-    proposal: {
-      today: [
-        "Stations take over the middle area.",
-        "Needs you and Overlord stay visible.",
-        "Blueprint gets about 516 px at 1280 wide.",
-      ],
-      proposed: [
-        "Stations open full-width.",
-        "Needs you and Overlord fold into badges on the right.",
-        "Blueprint gets about 1,140 px at 1280 wide.",
-      ],
-      assumptions: [
-        "You mostly open one station at a time.",
-        "Badges with counts are enough to notice new needs.",
-      ],
-      dissents: [
-        {
-          id: "lin19",
-          name: "Lin19",
-          text: "Agrees for Blueprint, not for Storybook: the review queue wants Overlord in view.",
-        },
-      ],
-      changedIndex: 1,
-    },
-  },
-  {
-    id: "p2",
-    lane: "@tune",
-    kind: "Proposal",
-    title: "Coin rate scales with lap number",
-    age: "1d",
-    parked: false,
-    approved: false,
-    proposal: {
-      today: ["Every lap pays 6 coins."],
-      proposed: ["Lap 1 pays 4, lap 2 pays 6, lap 3 pays 9."],
-      assumptions: ["Players finish 3 laps 80% of the time."],
-      dissents: [
-        {
-          id: "tally",
-          name: "Tally",
-          text: "Pushes coin income past 10 a minute on lap 3.",
-        },
-      ],
-    },
-  },
-  {
-    id: "i1",
-    lane: "@story",
-    kind: "Idea",
-    title: "Marsh King gets a redemption lap",
-    age: "3d",
-    parked: false,
-    approved: false,
-  },
-  {
-    id: "i2",
-    lane: "@art",
-    kind: "Idea",
-    title: "Night track with firefly lights",
-    age: "5d",
-    parked: false,
-    approved: false,
-  },
-  {
-    id: "i3",
-    lane: "@core",
-    kind: "Idea",
-    title: "Blueprint auto-wires obvious Back buttons",
-    age: "6d",
-    parked: false,
-    approved: false,
-  },
-  {
-    id: "i4",
-    lane: "@audio",
-    kind: "Idea",
-    title: "Engine pitch follows drift angle",
-    age: "1w",
-    parked: false,
-    approved: false,
-  },
-];
 
 interface NoticeState {
   text: string;
@@ -175,7 +71,6 @@ function mapLiveCard(card: InboxCard): InboxItem {
 export function InboxStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
   const view = useStationProject(project);
   const liveCards = useInboxCards();
-  const theme = useTheme();
 
   const teamLiveCards = useMemo(() => {
     if (!view) return [];
@@ -187,22 +82,17 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
     );
   }, [view, liveCards]);
 
-  const isSample = view == null;
-
-  const [selectedId, setSelectedId] = useState<string>("p1");
+  const [selectedId, setSelectedId] = useState<string>();
   const [filter, setFilter] = useState<FilterKind>("all");
   const [query, setQuery] = useState<string>("");
   const [parkedMap, setParkedMap] = useState<Record<string, boolean>>({});
   const [archivedMap, setArchivedMap] = useState<Record<string, boolean>>({});
   const [approvedMap, setApprovedMap] = useState<Record<string, boolean>>({});
   const [sentMap, setSentMap] = useState<Record<string, string>>({});
-  const [commentsMap, setCommentsMap] = useState<Record<string, string[]>>({});
-  const [draftComment, setDraftComment] = useState<string>("");
   const [notice, setNotice] = useState<NoticeState | null>(null);
 
   const allItems = useMemo<InboxItem[]>(() => {
-    const base = isSample ? FALLBACK_ITEMS : teamLiveCards.map(mapLiveCard);
-    return base
+    return teamLiveCards.map(mapLiveCard)
       .filter((item) => !archivedMap[item.id])
       .map((item) => ({
         ...item,
@@ -210,7 +100,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
         approved: approvedMap[item.id] ?? item.approved,
         sentToLane: sentMap[item.id] ?? item.sentToLane,
       }));
-  }, [isSample, teamLiveCards, archivedMap, parkedMap, approvedMap, sentMap]);
+  }, [teamLiveCards, archivedMap, parkedMap, approvedMap, sentMap]);
 
   const visibleItems = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -318,27 +208,10 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
     }
   };
 
-  const handleCommentSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    const text = draftComment.trim();
-    if (!text || !selected) return;
-    setCommentsMap((prev) => ({
-      ...prev,
-      [selected.id]: [...(prev[selected.id] ?? []), text],
-    }));
-    setDraftComment("");
-    setNotice({ text: "Comment added." });
-  };
-
   return (
     <div className="ib-root" data-testid="station-inbox-body">
       <div className="ib-bar">
         <div className="ib-bar-counts">
-          {isSample && (
-            <span className="ib-chip c-queued" title="Standalone preview sample items">
-              Sample
-            </span>
-          )}
           <span className="ib-chip c-wait">{proposalCount} proposals</span>
           <span className="ib-chip c-queued">{ideaCount} ideas</span>
           {parkedCount > 0 && <span className="ib-chip c-queued">{parkedCount} parked</span>}
@@ -391,7 +264,6 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
             ) : (
               visibleItems.map((item) => {
                 const isSelected = selected?.id === item.id;
-                const hasChanged = item.proposal?.changedIndex !== undefined && !item.approved;
                 return (
                   <button
                     key={item.id}
@@ -404,11 +276,10 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
                     <span className="ib-ell ib-sm" style={{ flex: 1 }}>
                       {item.title}
                     </span>
-                    {item.kind === "Proposal" && !hasChanged && !item.approved && (
+                    {item.kind === "Proposal" && !item.approved && (
                       <span className="ib-chip c-prop">proposal</span>
                     )}
                     {item.parked && <span className="ib-chip c-queued">parked</span>}
-                    {hasChanged && <span className="ib-chip c-wait">changed</span>}
                     {item.approved && <span className="ib-chip c-landed">approved</span>}
                     <span className="ib-xs ib-dim">{item.age}</span>
                   </button>
@@ -431,73 +302,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
               </div>
 
               <div className="ib-bb ib-scr">
-                {selected.proposal ? (
-                  <>
-                    <div className="ib-tdf">
-                      <div>
-                        <span className="ib-lab">
-                          <span>Today</span>
-                        </span>
-                        {selected.proposal.today.map((line, i) => (
-                          <span key={i}>{line}</span>
-                        ))}
-                      </div>
-                      <div>
-                        <span className="ib-lab">
-                          <span>Proposed</span>
-                        </span>
-                        {selected.proposal.proposed.map((line, i) => (
-                          <span
-                            key={i}
-                            className={selected.proposal?.changedIndex === i ? "ib-chg" : undefined}
-                          >
-                            {line}
-                          </span>
-                        ))}
-                        {selected.proposal.changedIndex !== undefined && (
-                          <span className="ib-xs ib-camber">
-                            Highlighted: changed since you last read
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="ib-lab">
-                      <span>Assumptions</span>
-                    </div>
-                    {selected.proposal.assumptions.map((a, i) => (
-                      <div key={i} className="ib-sm ib-tx2">
-                        • {a}
-                      </div>
-                    ))}
-
-                    <div className="ib-lab">
-                      <span>Dissents</span>
-                    </div>
-                    {selected.proposal.dissents.map((d) => (
-                      <div key={d.id} className="ib-rw ib-sm">
-                        <span className="ib-av" aria-hidden="true">
-                          <img src={bustUrl("worker", theme)} alt="" />
-                        </span>
-                        <b>{d.name}</b>
-                        <span className="ib-tx2">{d.text}</span>
-                      </div>
-                    ))}
-                  </>
-                ) : (
-                  <div className="ib-sm ib-tx2">
-                    {selected.body
-                      ? selected.body
-                      : `Parked idea from the ${selected.lane} lane. Send it to a lane to turn it into a Promise, or archive it.`}
-                  </div>
-                )}
-
-                {(commentsMap[selected.id] ?? []).map((comment, idx) => (
-                  <div key={idx} className="ib-msg o">
-                    {comment}
-                    <time>You</time>
-                  </div>
-                ))}
+                <div className="ib-sm ib-tx2">{selected.body || "No details provided."}</div>
               </div>
 
               <div className="ib-acts">
@@ -540,19 +345,6 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
                   {notice?.text ?? ""}
                 </span>
               </div>
-
-              <form className="ib-chatrow" onSubmit={handleCommentSubmit} autoComplete="off">
-                <input
-                  className="ib-in"
-                  placeholder="Comment"
-                  aria-label="Comment"
-                  value={draftComment}
-                  onChange={(e) => setDraftComment(e.target.value)}
-                />
-                <button type="submit" className="ib-btn sm">
-                  Comment
-                </button>
-              </form>
             </>
           ) : (
             <div className="ib-empty">Inbox is empty.</div>

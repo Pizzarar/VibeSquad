@@ -1,10 +1,9 @@
-// Wireframe station BODY (@Dra U2): STR_WF from the stations mock. Header, for line and hit bar belong to the common frame (D-6).
-// Persistence is localStorage v1 per project+screen (wireframeStationLogic); a server store is a later unit.
+// Wireframe editor with local drafts and server sync per project and screen.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import WireframeCanvas from "./WireframeCanvas";
 import "./wireframeStation.css";
 import {
-  ARCH, STEER, archOf, createScreenSync, exportBrief, exportJSON, freshId, initState, loadScreen, boxesLabel, overlapIds, parseImport, pockets, reduce, sampleIds, screenLabel, specErrors as specErrorsOf, syncChipText, usedPct,
+  ARCH, STEER, archOf, createScreenSync, exportBrief, exportJSON, freshId, initState, boxesLabel, overlapIds, parseImport, parseStored, pockets, reduce, specErrors as specErrorsOf, storageKey, syncChipText, usedPct,
   type Box, type Rect, type SyncState,
 } from "./wireframeStationLogic";
 import { getWireframe, putWireframe } from "./wireframeApi";
@@ -13,6 +12,12 @@ import { builtLayoutFor, builtOnlyNotes, diffLayouts, diffToast, type Mismatch }
 
 export type WireframeBodyProps = { project: string; screenId?: string; artifactId?: string };
 export const DEFAULT_SCREEN = "settings";
+const SCREEN_NAMES = new Map([
+  ["settings", "Settings"],
+  ["cockpit", "Cockpit"],
+  ["mobile", "Phone"],
+  ["blank", "Blank"],
+]);
 const onCls = (b: boolean) => (b ? "on" : "");
 /** A real pane host is mounted when its tab strip is in the document. `openAgent` only edits the panes store, so it cannot tell us (panes.ts is not touched). */
 export const paneHostMounted = (doc: { querySelector(sel: string): unknown } | null | undefined): boolean => !!doc?.querySelector('.pane-tabs[role="tablist"]');
@@ -26,8 +31,25 @@ function Mini({ cols, rows, boxes, h }: { cols: number; rows: number; boxes: rea
   );
 }
 
+function screenName(id: string) {
+  return SCREEN_NAMES.get(id) ?? id;
+}
+
+function loadDraft(project: string, screenId: string) {
+  try {
+    const saved = parseStored(localStorage.getItem(storageKey(project, screenId)));
+    if (saved) return saved;
+  } catch {
+    // The editor still works when local storage is unavailable.
+  }
+  return {
+    name: screenName(screenId), cols: screenId === "mobile" ? 12 : 24, rows: screenId === "mobile" ? 20 : 16,
+    boxes: [], versions: [], riffs: [], pinned: false, ver: null,
+  };
+}
+
 function Editor({ project, screenId, artifactId, onScreen }: { project: string; screenId: string; artifactId?: string; onScreen: (id: string) => void }) {
-  const [st, dispatch] = useReducer(reduce, undefined, () => initState(loadScreen(project, screenId)));
+  const [st, dispatch] = useReducer(reduce, undefined, () => initState(loadDraft(project, screenId)));
   const first = useRef(st.data);
   const [syncState, setSyncState] = useState<SyncState>("syncing");
   const syncRef = useRef<ReturnType<typeof createScreenSync> | null>(null), skipSave = useRef(false);
@@ -119,13 +141,14 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
     const el = rootRef.current?.querySelector<HTMLInputElement>("input.wf-title"); el?.focus(); el?.select();
   }, [st.sel, d.boxes]);
 
-  const screens = sampleIds().includes(screenId) ? sampleIds() : [...sampleIds(), screenId];
+  const screens = [...SCREEN_NAMES.keys()];
+  if (!SCREEN_NAMES.has(screenId)) screens.push(screenId);
 
   return (
     <div className="wf-station" data-testid="wireframe-station" data-project={project} data-screen={screenId} data-artifact={artifactId || undefined} ref={rootRef}>
       <div className="wf-bar">
         <select className="wf-in wf-sel" aria-label="Screen" value={screenId} onChange={(e) => onScreen(e.target.value)}>
-          {screens.map((s) => <option key={s} value={s}>{screenLabel(s)}</option>)}
+          {screens.map((s) => <option key={s} value={s}>{screenName(s)}</option>)}
         </select>
         <span className="wf-kind">{d.cols === 12 ? "Phone frame" : "Desktop frame"} · {d.cols} × {d.rows}</span>
         {d.pinned ? <span className="wf-chip landed">Pinned · agents build to it</span> : null}
@@ -162,12 +185,11 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
                 <Mini cols={d.cols} rows={d.rows} boxes={r.boxes} h={30} /><span><b>{r.model}</b><em>{r.name}</em></span>
               </button>
             ))}
-            {d.riffs.length === 0 ? <span className="wf-xs dim wf-pad">Riffs from the chat land here.</span> : null}
+            {d.riffs.length === 0 ? <span className="wf-xs dim wf-pad">No riffs yet.</span> : null}
           </div>
           {riff ? (
             <div className="wf-rw wf-rbar">
               <span className="wf-sm wf-ell wf-grow"><b>{riff.model} · {riff.name}.</b> {riff.note}</span>
-              <button type="button" className="wf-btn sm go" disabled title="New riffs come from the chat, in a later unit">Riff on this one</button>
               <button type="button" className="wf-btn sm primary" onClick={() => { dispatch({ type: "adopt", riffId: riff.id }); setView("yours"); }}>Use this layout</button>
             </div>
           ) : null}
@@ -196,7 +218,6 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
                 <span className="wf-grow" />
                 <button type="button" className="wf-btn sm" onClick={() => setImporting(!importing)} aria-pressed={importing}>Import JSON</button>
                 <button type="button" className="wf-btn sm" onClick={copy} disabled={specErrors.length > 0} title={specErrors.length ? "Fix the spec first" : undefined}>Copy</button>
-                <button type="button" className="wf-btn sm go" disabled title="Sending to a lane comes in a later unit">Send to lane</button>
               </div>
               {specErrors.length ? <ul className="wf-err" role="alert" data-testid="wf-spec-errors"><li>This spec is not valid yet, so it cannot be copied:</li>{specErrors.slice(0, 5).map((m) => <li key={m}>{m}</li>)}</ul> : null}
               {copied ? <span className="wf-xs dim" role="status">{copied}</span> : null}

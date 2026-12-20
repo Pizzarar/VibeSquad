@@ -6,11 +6,11 @@ import { WIREFRAME_MOCK_TAB_PREFIX, parseWireframeMockTabId, wireframeMockTabId 
 
 export { wireframeMockTabId };
 
-export const wireframeStation: StationDescriptor = {
+export const wireframeStation = {
   id: "wireframe", n: 5, label: "Wireframe",
   forLine: "Place boxes to show agents the direction a screen should go.",
   Body: WireframeBody,
-};
+} satisfies StationDescriptor;
 export default wireframeStation;
 
 const SCREEN_PREFIX = "wireframe:";
