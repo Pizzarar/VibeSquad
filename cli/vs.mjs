@@ -477,7 +477,7 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
     }
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
@@ -807,6 +807,7 @@ Usage:
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
+  vs worktree create <unit> [<base-ref> | --base <ref>] [--json] | sweep [--apply] [--here] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch)
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
@@ -4276,11 +4277,65 @@ function commandWorktree(flags) {
   const repoRoot = cwdIsRepo ? cwdRoot : resolveMainCheckout(scriptRoot);
   const apply = Boolean(flags.apply);
 
+  if (sub === "help" || sub === "-h") {
+    process.stdout.write(
+      "Usage:\n" +
+      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--json]\n" +
+      "  vs worktree sweep [--apply] [--here]\n" +
+      "  vs worktree retention [--apply] [--days N] [--summary] [--here]\n" +
+      "  vs worktree restore <unit> [--repo <path>]\n" +
+      "  vs worktree cleanup-projects [--apply]\n" +
+      "  vs worktree root\n",
+    );
+    return 0;
+  }
+
   if (sub === "create" || sub === "add") {
-    const branch = String(flags._[1] ?? flags.branch ?? "").trim();
-    if (!branch) throw new Error("worktree create needs a branch: vs worktree create <branch>");
-    // idea-1376: base new units on origin/<default> after a bounded fetch (or explicit --base), never the caller's HEAD.
-    const explicitBase = String(flags.base ?? "").trim();
+    const allowedCreateFlags = new Set(["_", "base", "branch", "json", "ref", "alt"]);
+    for (const [k, v] of Object.entries(flags)) {
+      if (!allowedCreateFlags.has(k) || ((k === "ref" || k === "alt") && Array.isArray(v) && v.length > 0)) {
+        const cliFlag = "--" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--json]`);
+      }
+    }
+    const posBranch = flags._[1];
+    const hasFlagBranch = Object.hasOwn(flags, "branch");
+    const flagBranch = hasFlagBranch ? String(flags.branch ?? "").trim() : "";
+    if (hasFlagBranch && !flagBranch) {
+      throw new Error("worktree create: --branch requires a non-empty branch name");
+    }
+    if (posBranch !== undefined && flagBranch) {
+      throw new Error("worktree create: pass either positional <unit> or --branch, not both");
+    }
+    const branch = String(posBranch ?? flagBranch).trim();
+    if (!branch) {
+      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--json]");
+    }
+    if (branch.startsWith("-")) {
+      throw new Error(`unknown option "${branch}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--json]`);
+    }
+    const posBase = flags._[2] !== undefined ? String(flags._[2]).trim() : "";
+    if (flags._[2] !== undefined && !posBase) {
+      throw new Error("worktree create: base ref cannot be empty");
+    }
+    if (posBase.startsWith("-")) {
+      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--json]`);
+    }
+    if (flags._.length > 3) {
+      throw new Error(
+        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--json]`,
+      );
+    }
+    const hasFlagBase = Object.hasOwn(flags, "base");
+    const flagBase = hasFlagBase ? String(flags.base ?? "").trim() : "";
+    if (hasFlagBase && !flagBase) {
+      throw new Error("worktree create: --base requires a non-empty ref");
+    }
+    if (posBase && flagBase) {
+      throw new Error(`worktree create: pass either positional <base-ref> (${posBase}) or --base (${flagBase}), not both`);
+    }
+    // idea-1376 + idea-3000: base new units on origin/<default> after a bounded fetch, or an explicit <base-ref> / --base <ref>.
+    const explicitBase = flagBase || posBase;
     const res = createManagedWorktree(repoRoot, branch, {
       ...(explicitBase ? { baseRef: explicitBase } : {}),
       warn: (line) => process.stderr.write(`${String(line).replace(/[\r\n]+/g, " ").trim()}\n`),

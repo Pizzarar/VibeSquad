@@ -488,17 +488,31 @@ export function createManagedWorktree(
   if (!cleanBranch || cleanBranch.startsWith("-")) {
     throw new Error(`invalid worktree branch: ${JSON.stringify(branch)}`);
   }
+  const hasExplicitBase = baseRef !== undefined && baseRef !== null;
+  const explicitBase = hasExplicitBase ? String(baseRef).trim() : null;
+  if (hasExplicitBase && (!explicitBase || explicitBase.startsWith("-"))) {
+    throw new Error(`invalid worktree baseRef: ${JSON.stringify(baseRef)}`);
+  }
+  let explicitBaseCommit = null;
+  if (explicitBase) {
+    explicitBaseCommit = tryGit(git, ["rev-parse", "--verify", "--quiet", `${explicitBase}^{commit}`], repoRoot)?.trim() || null;
+    if (!explicitBaseCommit) {
+      throw new Error(`worktree baseRef not found: ${JSON.stringify(explicitBase)}`);
+    }
+  }
   const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
-  mkdirSync(dirname(dest), { recursive: true });
   const existingTip = tryGit(git, ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], repoRoot)?.trim() || null;
   if (existingTip) {
+    if (explicitBaseCommit && existingTip !== explicitBaseCommit) {
+      throw new Error(
+        `worktree branch ${JSON.stringify(cleanBranch)} already exists at ${existingTip.slice(0, 8)}, which differs from baseRef ${JSON.stringify(explicitBase)} (${explicitBaseCommit.slice(0, 8)}); omit baseRef to check out the existing branch as-is`,
+      );
+    }
+    mkdirSync(dirname(dest), { recursive: true });
     git(["worktree", "add", dest, cleanBranch], repoRoot);
   } else {
-    const explicitBase = typeof baseRef === "string" && baseRef.trim() ? baseRef.trim() : null;
-    if (explicitBase && explicitBase.startsWith("-")) {
-      throw new Error(`invalid worktree baseRef: ${JSON.stringify(baseRef)}`);
-    }
     const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
+    mkdirSync(dirname(dest), { recursive: true });
     git(["worktree", "add", "--no-track", "-b", cleanBranch, dest, resolvedBase], repoRoot);
   }
   let nodeModules = "none";
