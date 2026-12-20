@@ -1014,7 +1014,17 @@ export function createWatchEngine({
   const authorKinds = new Map(); // author id -> "digest" | "manager" | "other"
   const lastSnap = new Map(); // agent id -> ms of the last getAgent
   const lastOffer = new Map(); // ping key -> ms of the last deliver call
+  const RAW_FALLBACK_MAX = 4096;
   const rawFallback = new Set(); // ping key -> already offered via raw fallback (retries stay raw, never spawn a digest)
+  function rememberRawFallback(key) {
+    if (rawFallback.has(key)) rawFallback.delete(key);
+    rawFallback.add(key);
+    while (rawFallback.size > RAW_FALLBACK_MAX) {
+      const oldest = rawFallback.values().next().value;
+      if (oldest === undefined) break;
+      rawFallback.delete(oldest);
+    }
+  }
   const restartCache = new Map(); // file name -> { mtimeMs, rec }
   let ticking = false;
 
@@ -1478,10 +1488,16 @@ export function createWatchEngine({
         if (ping.attemptedAt) continue;
         const key = pingKeyOf(set, ping);
         if (t - (lastOffer.get(key) ?? -Infinity) < retryMs) continue; // not offered this tick: no cancel re-check needed
-        if (isCancelled(key)) break; // cancelled while an earlier offer awaited: the cache is stale
-        const merge = spawnDigest && ping.text.length > DIGEST_MERGE_MAX;
+        const liveSet = reload().sets.find((x) => x.id === set.id);
+        if (!liveSet || liveSet.cancelledAt) break; // cancelled while an earlier offer awaited: the cache is stale
+        const livePing = (liveSet.pings ?? []).find((p) => p.key === ping.key);
+        if (!livePing || livePing.attemptedAt || livePing.deliveredAt) continue; // claimed/delivered while an earlier offer awaited
+        // M2: recheck the source lane per-ping (a lane hold applied while an earlier offer awaited must hold this ping too,
+        // rather than letting a paused digest role look like a one-chat fallback or letting an Overlord escalation slip through).
+        if (isAsleep(liveSet.team, liveSet.lane)) break;
+        const merge = spawnDigest && livePing.text.length > DIGEST_MERGE_MAX;
         lastOffer.set(key, t);
-        const d = { key, setId: set.id, pingKey: ping.key, text: ping.text, ...(ping.detail ? { detail: ping.detail } : {}), ...(ping.finalRefs ? { finalRefs: ping.finalRefs } : {}), owner: set.owner, team: set.team, lane: set.lane, ...(ping.target ? { target: ping.target } : {}), set: structuredClone(set) };
+        const d = { key, setId: liveSet.id, pingKey: livePing.key, text: livePing.text, ...(livePing.detail ? { detail: livePing.detail } : {}), ...(livePing.finalRefs ? { finalRefs: livePing.finalRefs } : {}), owner: liveSet.owner, team: liveSet.team, lane: liveSet.lane, ...(livePing.target ? { target: livePing.target } : {}), set: structuredClone(liveSet) };
         if (merge) {
           // W4: a too-long ping is merged by one Pre-check - Flash worker, which sends the digest to the owner. The one-ping
           // guarantee holds: attemptedAt is persisted BEFORE the spawn, so the ping is never offered (spawned) twice. At most
@@ -1490,31 +1506,40 @@ export function createWatchEngine({
           // merge worker and deliver the truncated raw fallback directly (with verdictBlock first, idea-883) so the watch wakes
           // its owner instead of stalling forever. Once a ping commits to raw fallback (rawFallback), retries keep the raw path
           // even if the lane switches back to classic before the lead finishes its turn, preventing a raw + digest double-wake.
-          if (!set.digestSpawnedAt && !rawFallback.has(key) && !isAsleep(set.team, set.lane, "digest")) {
-            await markDigestSpawned(set.id);
-            await markAttempted([key], d.owner);
-            let merged = false;
-            try {
-              merged = Boolean(await spawnDigest(d));
-            } catch (e) {
-              log(`watch ${set.id} digest merge spawn failed: ${e?.message ?? e}`);
+          let claimed = false;
+          if (!liveSet.digestSpawnedAt && !rawFallback.has(key) && !isAsleep(liveSet.team, liveSet.lane, "digest")) {
+            const claim = await claimDigestSpawn(liveSet.id, key, d.owner);
+            if (claim.alreadyHandled) continue;
+            claimed = claim.claimed;
+            if (claimed) {
+              let merged = false;
+              try {
+                merged = Boolean(await spawnDigest(d));
+              } catch (e) {
+                log(`watch ${liveSet.id} digest merge spawn failed: ${e?.message ?? e}`);
+              }
+              if (merged) continue; // the Flash worker delivered the merged digest to the owner
             }
-            if (merged) continue; // the Flash worker delivered the merged digest to the owner
           }
+          // Re-check live state & source lane right before raw fallback (a hold, cancel, or delivery may have landed during await).
+          const currentSet = reload().sets.find((x) => x.id === liveSet.id);
+          if (!currentSet || currentSet.cancelledAt || isAsleep(currentSet.team, currentSet.lane)) break;
+          const currentPing = (currentSet.pings ?? []).find((p) => p.key === livePing.key);
+          if (!currentPing || currentPing.deliveredAt || (!claimed && currentPing.attemptedAt)) continue;
           // Fallback: a failed spawn, paused digest role (one-chat), or a later over-long ping gets the raw text truncated, so the owner always gets something.
-          rawFallback.add(key);
+          rememberRawFallback(key);
           try {
             // idea-883: the code-built verdict block leads, so truncation never drops a verdict.
-            const vb = verdictBlock(set);
-            await deliver({ ...d, text: (vb ? `${vb}\n` : "") + ping.text.slice(0, DIGEST_MERGE_MAX) + `(+${ping.text.length - DIGEST_MERGE_MAX} chars, see vs log)` });
+            const vb = verdictBlock(currentSet);
+            await deliver({ ...d, text: (vb ? `${vb}\n` : "") + currentPing.text.slice(0, DIGEST_MERGE_MAX) + `(+${currentPing.text.length - DIGEST_MERGE_MAX} chars, see vs log)` });
           } catch (e) {
-            log(`watch ${set.id} fallback delivery failed: ${e?.message ?? e}`);
+            log(`watch ${currentSet.id} fallback delivery failed: ${e?.message ?? e}`);
           }
         } else {
           try {
             await deliver(d);
           } catch (e) {
-            log(`watch ${set.id} delivery failed: ${e?.message ?? e}`);
+            log(`watch ${liveSet.id} delivery failed: ${e?.message ?? e}`);
           }
         }
       }
@@ -1536,18 +1561,31 @@ export function createWatchEngine({
     reload();
   }
 
-  /** W4: mark a set as having had its one Flash merge spawned, so later over-long pings on it fall back instead of spawning again. */
-  async function markDigestSpawned(setId) {
+  /** W4 + M1: atomically claim a set's one Flash digest merge before spawning, checking live ping/set state so an already-claimed, delivered, cancelled, or raw-fallback ping can never spawn Flash. */
+  async function claimDigestSpawn(setId, key, owner) {
+    let claimed = false;
+    let alreadyHandled = false;
     try {
       await mutate((doc) => {
         const s = doc.sets.find((x) => x.id === setId);
-        if (s && !s.digestSpawnedAt) s.digestSpawnedAt = iso(now());
+        const p = s?.pings?.find((x) => pingKeyOf(s, x) === key);
+        if (!s || s.cancelledAt || !p || p.attemptedAt || p.deliveredAt) {
+          alreadyHandled = true;
+          return;
+        }
+        if (s.digestSpawnedAt || rawFallback.has(key)) return;
+        const ts = iso(now());
+        s.digestSpawnedAt = ts;
+        p.attemptedAt = ts;
+        p.to = owner;
+        claimed = true;
       });
     } catch (e) {
-      log(`watch digest-spawn mark failed: ${e?.message ?? e}`);
+      log(`watch ${setId} digest-spawn claim failed: ${e?.message ?? e}`);
     }
     cacheStamp = "";
     reload();
+    return { claimed, alreadyHandled };
   }
 
   /**
@@ -1603,8 +1641,6 @@ export function createWatchEngine({
     markPings(keys, (p) => {
       p.deliveredAt ??= iso(now());
       p.to = to;
-    }).then(() => {
-      for (const k of keys ?? []) rawFallback.delete(k);
     });
   const markFailed = (keys, error) =>
     markPings(keys, (p) => {
