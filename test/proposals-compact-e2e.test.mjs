@@ -30,10 +30,11 @@ const registry = {
 
 async function api(route, state) {
   const req = route.request();
-  const { pathname } = new URL(req.url());
+  const { pathname, searchParams } = new URL(req.url());
   if (pathname === "/api/teams") return route.fulfill({ json: registry });
   if (pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, localAccess: state.access } });
   if (pathname === "/__vibesquad/proposals" && req.method() === "GET") {
+    assert.equal(searchParams.has("scope"), false);
     return route.fulfill({ json: { ok: true, proposals: state.proposals, stage: state.stage } });
   }
   if (pathname === "/__vibesquad/lessons") return route.fulfill({ json: { ok: true, lessons: [] } });
@@ -181,6 +182,96 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await guestView.getByRole("button", { name: "Since last read", exact: true }).count(), 0);
       assert.deepEqual(guestState.authorizationWrites, []);
       await guestContext.close();
+    });
+  });
+}
+
+for (const width of [1920, 320]) {
+  test(`Desk Proposals keep same-ID lane rows and actions independent at ${width}px`, { timeout: 120_000, skip }, async t => {
+    const hub = { ...eligible, laneId: "studio", title: "Hub promise" };
+    let feature = { ...eligible, laneId: "design", title: "Design promise" };
+    const writes = [];
+    let failEdit = true;
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const { page, context } = await openPage({
+        url: baseUrl + "/?team=studio&focus=needs-you",
+        routes: null,
+        routeHandlers: [[/\/(api|__vibesquad)\//, async route => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const path = url.pathname;
+          if (path === "/__vibesquad/proposals" && req.method() === "GET") {
+            assert.equal(url.searchParams.get("lane"), "studio");
+            assert.equal(url.searchParams.get("team"), "studio");
+            assert.equal(url.searchParams.get("scope"), "team");
+            return route.fulfill({ json: { ok: true, scope: "team", teamId: "studio", laneId: "studio", proposals: [hub, { ...feature, authorizationState: feature.buildAuthorization?.revokedAt ? "revoked" : feature.buildAuthorization ? "authorized" : "none" }] } });
+          }
+          if (path.startsWith("/__vibesquad/proposals") && req.method() === "POST") {
+            const body = req.postDataJSON();
+            writes.push({ path, body });
+            if (path.endsWith("/authorize")) feature = { ...feature, buildAuthorization: authorized.buildAuthorization };
+            else if (path.endsWith("/revoke-authorization")) feature = {
+              ...feature, buildAuthorization: { ...feature.buildAuthorization, revokedAt: timestamp },
+            };
+            else if (failEdit) {
+              failEdit = false;
+              return route.fulfill({ status: 409, json: { ok: false, error: "Save conflict" } });
+            } else feature = { ...feature, ...body.patch, revision: 2 };
+            const { laneId, authorizationState, ...record } = feature;
+            return route.fulfill({ json: { ok: true, doc: { laneId, proposals: [record] } } });
+          }
+          return api(route, { access: "owner" });
+        }]],
+        contextOptions: { viewport: { width, height: width === 320 ? 740 : 1080 } },
+        initScript: 'localStorage.setItem("vs.vibePicked", "1")',
+      });
+      const insets = width === 320 ? { top: 24, right: 8, bottom: 20, left: 8 } : { top: 0, right: 0, bottom: 0, left: 0 };
+      if (width === 320) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+      }
+      await page.locator('html[data-vibe="boring"]').waitFor();
+      const openDesk = async () => {
+        await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:open-brief", {
+          detail: { squadId: "studio", laneId: "studio", laneName: "Desk" },
+        })));
+        await page.getByRole("dialog", { name: "Brief · Desk" }).getByRole("button", { name: "Proposals", exact: true }).click();
+      };
+      await openDesk();
+      const dialog = page.getByRole("dialog", { name: "Proposals · Desk" });
+      const hubRow = row(dialog, hub.title);
+      const featureRow = row(dialog, feature.title);
+      await hubRow.getByText("Lane · studio", { exact: true }).waitFor();
+      await featureRow.getByText("Lane · design", { exact: true }).waitFor();
+      const bounds = await dialog.boundingBox();
+      assert.ok(bounds.x >= insets.left && bounds.x + bounds.width <= width - insets.right);
+      assert.ok(bounds.y >= insets.top && bounds.y + bounds.height <= page.viewportSize().height - insets.bottom);
+      await disclosure(featureRow).click();
+      assert.equal(await disclosure(hubRow).getAttribute("aria-expanded"), "false");
+      const authorize = featureRow.getByRole("button", { name: "Authorize build (rev 1)" });
+      await authorize.evaluate(button => { button.click(); button.click(); });
+      const revoke = featureRow.getByRole("button", { name: "Revoke", exact: true });
+      await revoke.click();
+      await featureRow.getByText("Revoked", { exact: true }).waitFor();
+      await featureRow.getByRole("button", { name: "Edit proposal", exact: true }).click();
+      const editor = featureRow.getByRole("form", { name: "Edit proposal" });
+      await editor.getByLabel(/^Title/).fill("Updated design promise");
+      const save = editor.getByRole("button", { name: "Save changes" });
+      await save.click();
+      await dialog.getByText("Save conflict", { exact: true }).waitFor();
+      assert.equal(await editor.getByLabel(/^Title/).inputValue(), "Updated design promise");
+      await save.click();
+      await row(dialog, "Updated design promise").waitFor();
+      await hubRow.waitFor();
+      assert.deepEqual(writes.map(({ path, body }) => [path.split("/").at(-1), body.lane, body.team, body.proposalId]), [
+        ["authorize", "design", "studio", eligible.id], ["revoke-authorization", "design", "studio", eligible.id],
+        ["proposals", "design", "studio", eligible.id], ["proposals", "design", "studio", eligible.id],
+      ]);
+      await dialog.getByRole("button", { name: "Close", exact: true }).last().click();
+      await dialog.waitFor({ state: "hidden" });
+      await openDesk();
+      await row(dialog, "Updated design promise").waitFor();
+      await hubRow.waitFor();
     });
   });
 }

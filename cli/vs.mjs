@@ -3361,7 +3361,8 @@ async function commandPref(flags) {
 }
 
 function proposalLine(proposal) {
-  return `${proposal.id} [${proposal.status}, revision ${proposal.revision}] ${proposal.title}`;
+  const lane = proposal.laneId ? `${proposal.laneId} · ` : "";
+  return `${lane}${proposal.id} [${proposal.status}, revision ${proposal.revision}] ${proposal.title}`;
 }
 
 function proposalDetails(proposal) {
@@ -3386,7 +3387,8 @@ function proposalDetails(proposal) {
 function proposalAuthStatus(result) {
   const eastern = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" });
   const proposals = result.proposals ?? [result.proposal];
-  const lines = [`Lane ${result.laneId} · stage ${result.stage}`];
+  const lines = [result.scope === "team" ? "Project proposals" : `Lane ${result.laneId} · stage ${result.stage}`];
+  if (result.unreadableLanes?.length) lines.push(`Could not load proposals for ${result.unreadableLanes.join(", ")}.`);
   for (const proposal of proposals) {
     lines.push(`${proposalLine(proposal)} · ${proposal.authorizationState}`);
     const auth = proposal.buildAuthorization;

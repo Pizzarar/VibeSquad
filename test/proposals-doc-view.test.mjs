@@ -176,10 +176,16 @@ test("proposal filters only set React state and never drive fetching or agent me
   assert.match(view, /aria-pressed=\{currentMode === view\} onClick=\{\(\) => setMode\(view\)\}/);
   assert.equal([...view.matchAll(/setMode\(/g)].length, 2);
   assert.doesNotMatch(view, /\bsendMessage\b/);
-  assert.match(view, /\}, \[lane, team\]\);/);
+  assert.match(view, /\}, \[lane, team, teamScope\]\);/);
   assert.match(view, /filterProposalsForView\(data\?\.proposals \?\? \[\], currentMode\)/);
   assert.match(view, /"lessons\?category=presentation"/);
   assert.match(view, /useState<ProposalViewMode>\(DEFAULT_PROPOSAL_VIEW_MODE\)/);
+});
+
+test("only the owner’s hub proposal view requests the project list", () => {
+  assert.match(view, /const teamScope = owner && .*isHubLane\(hit.team, hit.lane\)/);
+  assert.match(view, /const query = docQuery\(lane, teamScope \|\| team\);\s*if \(teamScope\) query.set\("scope", "team"\);\s*request<ProposalResponse>/);
+  assert.match(view, /filterProposalsForView\(data\?\.proposals \?\? \[\], currentMode\)/);
 });
 
 test("brief saves preserve the write guard and notify only when the owner opts in", () => {
@@ -210,12 +216,12 @@ test("brief entry point retains existing test IDs and both documents share the r
 
 test("proposal editing and explicit owner authorization have separate write paths", () => {
   const save = view.slice(view.indexOf("const saveEdit ="), view.indexOf("const changeAuthorization ="));
-  assert.match(save, /mutate\("proposals", \{\s*action: `upsert-\$\{edit.kind\}`, proposalId: edit.proposalId, patch:/);
+  assert.match(save, /mutate\("proposals", \{\s*action: `upsert-\$\{edit.kind\}`, proposalId: edit.proposal\?\.id, patch:/);
   assert.doesNotMatch(save, /authorize|sendMessage|changeAuthorization/);
-  assert.match(view, /post<MutationResponse>\(path, \{ lane, team, \.\.\.payload \}\)/);
+  assert.match(view, /post<MutationResponse>\(path, \{ lane: laneId \?\? data\?\.laneId \?\? lane, team: data\?\.teamId \?\? team, \.\.\.payload \}\)/);
   assert.match(view, /if \(!owner \|\| busy \|\| edit \|\| !buildEligible\(proposal\)\) return/);
-  assert.match(view, /mutate\("proposals\/authorize", \{ proposalId: proposal.id, revision: proposal.revision \}\)/);
-  assert.match(view, /mutate\("proposals\/revoke-authorization", \{ proposalId: proposal.id \}\)/);
+  assert.match(view, /mutate\("proposals\/authorize", \{\s*proposalId: proposal.id, revision: proposal.revision, targetSha: proposal.targetSha,\s*\}, proposal.laneId\)/);
+  assert.match(view, /mutate\("proposals\/revoke-authorization", \{ proposalId: proposal.id \}, proposal.laneId\)/);
   assert.match(view, /changeAuthorization\(details, false\)\}>Authorize build \(rev \{revision\}\)/);
   assert.match(view, /changeAuthorization\(details, true\)\}>Revoke<\/button>/);
 });

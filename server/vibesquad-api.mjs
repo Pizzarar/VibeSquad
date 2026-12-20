@@ -21,6 +21,7 @@ import { attestedVerdict, digestVerdictText, isReviewerAgent, reviewTurnText, VE
 import { drainedLogRefusal, isDrainedFeedback } from "./restart-coord.mjs";
 import { abortRestartRequest, createRestartRequest, formatRequestStatus, readRestartRequest, syncRepoRoot } from "./restart-request.mjs";
 import { isHubLane } from "./lane-pure.mjs";
+import { loadRegistry, resolveTeam as resolveRegistryTeam } from "./registry-resolve.mjs";
 import { handleTerminalsApi, isTerminalsPath } from "./terminals-api.mjs";
 import { handleGitApi, isGitPath } from "./git-api.mjs";
 import { handleProvidersApi, reconcilePoolSpend } from "./providers-catalog.mjs";
@@ -1466,6 +1467,25 @@ function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
 
+function listTeamProposals(req, res, team, laneId, rootDir) {
+  const lanes = new Map((team.lanes ?? []).filter(lane => !isRemovedLane(lane)).map(lane => [lane.id, lane]));
+  if (!lanes.has(laneId)) lanes.set(laneId, { id: laneId });
+
+  const proposals = [];
+  const unreadableLanes = [];
+  for (const [id, lane] of lanes) {
+    if (typeof id !== "string" || !TEAM_ID.test(id)) continue;
+    // Resolve each lane against its own project checkout, with the same lane-then-team
+    // path precedence used by the single-lane store. A configured checkout may be offline.
+    const hasPaths = lane.path || lane.paths?.length || team.paths?.length;
+    const baseDir = hasPaths ? laneWorkingDir(team.id, id, rootDir, [{ ...team, lanes: [lane] }]) : rootDir;
+    const doc = baseDir && readLaneProposals(team.id, id, rootDir, baseDir);
+    if (!doc || doc.unreadable) unreadableLanes.push(id);
+    else for (const proposal of doc.proposals) proposals.push({ ...withAuthorizationState(proposal), laneId: id });
+  }
+  return sendFor(req, res, 200, { ok: true, scope: "team", teamId: team.id, laneId, proposals, unreadableLanes }, rootDir);
+}
+
 export async function handleProposals(req, res, caller, rootDir, operation, opts = {}) {
   const dispatchCheck = operation === "dispatch-check";
   const apply = operation === "apply";
@@ -1500,19 +1520,46 @@ export async function handleProposals(req, res, caller, rootDir, operation, opts
     if (typeof teamId !== "string" || typeof lane !== "string" || !lane.trim()) {
       return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
     }
+    const teamScope = body.scope === "team";
+    if (teamScope && !owner) return sendJson(res, 403, { ok: false, error: "forbidden" });
+    if (teamScope && (!read || dispatchCheck || body.id !== undefined || !TEAM_ID.test(teamId))) {
+      return sendJson(res, 400, { ok: false, error: "Expected a team proposal list request" });
+    }
     if (!owner) {
       // Registry lookup treats team as a preference. Bind it first, and require even a hub lead to be on-lane.
       teamId = bindAgentTeam(caller, teamId, "proposals");
       assertAgentOnLane({ ...caller, overlord: false }, { teamId, lane }, rootDir, ["brainstorm", "lead"], "proposals");
       lane = caller.lane; // Never use an alias or the request's spelling as an artifact directory.
+      if (!TEAM_ID.test(teamId) || !TEAM_ID.test(lane)) {
+        return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
+      }
     } else {
-      const hit = findLaneInRegistry(lane, loadTeamsRegistry(rootDir), teamId);
+      const teams = loadTeamsRegistry(rootDir, { rewriteBom: false });
+      const registry = loadRegistry(teams);
+      const resolved = resolveRegistryTeam(registry, teamId);
+      const scopedTeam = resolved.kind === "found" ? resolved.team : undefined;
+      const list = read && !dispatchCheck && body.id === undefined;
+      const deskAlias = list && scopedTeam && (lane === "_desk" || sameId(lane, scopedTeam.id)) &&
+        !scopedTeam.lanes?.some(item => sameId(item.id, lane));
+      const hit = teamScope || deskAlias ? null : findLaneInRegistry(lane, teams, teamId);
       if (hit && teamId && !sameId(teamId, hit.team.id) && !sameId(teamId, hit.team.name)) {
         return sendJson(res, 400, { ok: false, error: "Lane belongs to another Squad" });
       }
       if (hit) {
         teamId = hit.team.id;
         lane = hit.lane.id;
+      }
+      if ((teamId && !TEAM_ID.test(teamId)) || (!TEAM_ID.test(lane) && !(dispatchCheck && lane.startsWith("@")))) {
+        return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
+      }
+      if (teamScope || deskAlias) {
+        if (registry.faulted) return sendJson(res, 409, { ok: false, error: "Ambiguous registry" });
+        if (!scopedTeam) return sendJson(res, 404, { ok: false, error: "Unknown Squad" });
+        const hub = scopedTeam.lanes?.find(item => !isRemovedLane(item) && isHubLane(scopedTeam, item));
+        const hubId = hub?.id ?? scopedTeam.id;
+        if (teamScope) return listTeamProposals(req, res, scopedTeam, hubId, rootDir);
+        teamId = scopedTeam.id;
+        lane = hubId;
       }
     }
 
