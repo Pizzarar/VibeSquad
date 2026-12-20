@@ -1283,16 +1283,17 @@ export function useOwnerActionItems(): DecisionItem[] {
  * Phone Decide surface with the shared OwnerActionCard approval flow.
  * The cockpit also shows the other open decisions counted by its tab badge.
  */
-export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false, showAllDecisions = false }: {
+export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false, showAllDecisions = false, decisions }: {
   onWaiverAvailability?: (available: boolean) => void;
   slideConfirm?: boolean;
   showAllDecisions?: boolean;
+  decisions?: DecisionItem[];
   views?: TeamView[]; teamIds?: readonly string[]; nameOf?: (teamId: string) => string } = {}) {
   useDecisionRefresh();
   const proposalTotal = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
   const visibleIds = useMemo(() => new Set(teamIds.map((t) => t.toLowerCase())), [teamIds.join("|")]);  // eslint-disable-line react-hooks/exhaustive-deps
   const openDecisions = useOpenDecisions();
-  const items = showAllDecisions ? openDecisions : openDecisions.filter((item) => classifyDecisionRow(item) === "action");
+  const items = showAllDecisions ? (decisions ?? openDecisions) : openDecisions.filter((item) => classifyDecisionRow(item) === "action");
   const [lastGrant, setLastGrant] = useState<WaiverResult | null>(null);
   const [notes, setNotes] = useState<{ id: number; text: string; warn?: string }[]>([]);
   const note = (text: string, warn?: string) => setNotes((rows) => [...rows, { id: rows.length ? rows[rows.length - 1].id + 1 : 1, text, warn }]);
@@ -2074,7 +2075,7 @@ export function BoringDecisionDesk({
   const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => (
     <div key={grp.squad} className="boring-decision-squad-group" data-testid={`${testId}-${grp.squad}`}>
       <div className="boring-decision-squad-label">
-        <span>{grp.squadName}</span>
+        <span>{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
         <span className="boring-decision-squad-count">{grp.items.length}</span>
       </div>
       <div className="boring-decision-cards">

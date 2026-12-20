@@ -792,7 +792,7 @@ test("D1: type + colour tokens, no vw type, flat canvas, measure and row density
   assert.ok(css.includes("--surface-0: #f7f6f3; --surface-1: #ffffff"), "neutral light surfaces");
   assert.ok(css.includes("--measure-col: clamp(880px, 90%, 1680px)") && css.includes("--measure-prose: min(100%, 960px)"));
   assert.ok(css.includes("--row-h: 32px"));
-  assert.ok(css.includes("@media (pointer: coarse) { html[data-vibe=\"boring\"] { --row-h: 40px; } }"));
+  assert.match(css, /@media \(pointer: coarse\) \{\s*html\[data-vibe="boring"\] \{ --row-h: 40px; \}\s*html\[data-vibe="boring"\] \.boring-needs-head \.boring-kbd \{ display: none; \}/);
   assert.ok(/\.boring-app::before \{[^}]*height: 2px; background: var\(--titlebar\)/.test(css));
   assert.ok(!/--boring-sunset|--boring-wash/.test(css));
   for (const g of ["run", "attn", "err", "stalled", "idle", "done"]) assert.ok(css.includes(`.boring-dot.st-${g}`), g);

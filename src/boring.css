@@ -658,7 +658,10 @@ html[data-vibe="boring"] {
   --measure-col: clamp(880px, 90%, 1680px);
   --measure-prose: min(100%, 960px);
 }
-@media (pointer: coarse) { html[data-vibe="boring"] { --row-h: 40px; } }
+@media (pointer: coarse) {
+  html[data-vibe="boring"] { --row-h: 40px; }
+  html[data-vibe="boring"] .boring-needs-head .boring-kbd { display: none; }
+}
 
 /* 4.6 semantic colour tokens. Dark: Midnight Mall tinted surfaces. */
 html[data-vibe="boring"],
@@ -863,6 +866,7 @@ html[data-vibe="boring"] .boring-needs-rows > .boring-needs-item { flex: none; m
 html[data-vibe="boring"] .boring-needs-rows .boring-needs-menu { top: 0; right: 100%; margin-right: 4px; flex-direction: row; gap: 0; min-width: 0; white-space: nowrap; }
 html[data-vibe="boring"] .boring-needs-head { display: flex; align-items: center; gap: 6px; text-transform: none; letter-spacing: 0; font-weight: 700; color: var(--st-attn); }
 html[data-vibe="boring"] .boring-needs-head .boring-kbd { margin-left: auto; }
+html[data-vibe="boring"] .boring-needs-item .boring-conv-age { white-space: nowrap; flex: none; }
 html[data-vibe="boring"] .boring-needs-rows,
 html[data-vibe="boring"] .boring-done-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 html[data-vibe="boring"] .boring-needs-item { display: grid; align-content: start; gap: 1px; padding: 4px 8px; background: var(--st-attn-bg); border-left: 2px solid var(--st-attn); }

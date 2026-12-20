@@ -75,13 +75,18 @@ html[data-vibe="boring"] .shell-v2-decide-body .boring-decision-bar:has(.boring-
 
 .shell-v2-phone-tabs {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr) minmax(0, .75fr) minmax(0, 1.35fr) minmax(0, 1.2fr) minmax(0, 1.1fr);
   flex: none;
   padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   border-top: 1px solid var(--border, var(--line));
   background: var(--surface-1, var(--panel));
 }
 .shell-v2-phone-tabs button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  white-space: nowrap;
   min-height: 52px;
   min-width: 0;
   padding: 2px;
@@ -90,6 +95,7 @@ html[data-vibe="boring"] .shell-v2-decide-body .boring-decision-bar:has(.boring-
   background: transparent;
   color: var(--text-2, var(--muted));
   font: inherit;
+  font-size: clamp(11px, 3vw, 13px);
   font-weight: 650;
 }
 .shell-v2-phone-tabs button[aria-selected="true"] {
@@ -163,7 +169,7 @@ html[data-vibe="boring"] .shell-v2-decide-body .boring-decision-bar:has(.boring-
   .shell-v2-decide-sheet { width: calc(100% - 12px); }
 }
 
-#shell-v2-phone-tab-direction .shell-v2-decide-count { display: table; margin: 2px auto 0; }
+.shell-v2-phone-tabs .shell-v2-decide-count { flex: none; margin-inline-start: 0; }
 .shell-v2-direction-body { min-width: 0; padding: 8px; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .shell-v2-direction-body .boring-decision-bar-actions {
   flex-shrink: 1;
@@ -172,4 +178,9 @@ html[data-vibe="boring"] .shell-v2-direction-body .boring-decision-bar-actions {
 html[data-vibe="boring"] .shell-v2-direction-body .boring-decision-note-input {
   min-width: min(160px, 100%);
   max-width: 100%;
+}
+
+@media (max-width: 480px) {
+  html[data-vibe="boring"] .shell-v2-direction-body .boring-decision-bar { position: static; }
+  html[data-vibe="boring"] .boring-decision-feed .boring-decision-section-head > h2 { white-space: nowrap; }
 }
