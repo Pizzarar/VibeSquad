@@ -1361,7 +1361,16 @@ const mk = (id, role, lane = "vibesquad", extra = {}) => ({ id, title: id, cwd: 
 async function pluginHarness(sb, agents, extra = {}) {
   const { createPlugin } = await import("../server/hooks/agent-duties.ts");
   const sent = [];
-  const server = { before: () => () => {}, on: () => () => {} };
+  const listeners = new Map();
+  const server = {
+    before: () => () => {},
+    on: (ev, fn) => {
+      const list = listeners.get(ev) ?? [];
+      list.push(fn);
+      listeners.set(ev, list);
+      return () => {};
+    },
+  };
   const stop = createPlugin({
     startWatcher: false,
     briefRoot: sb.dir,
@@ -1391,7 +1400,10 @@ async function pluginHarness(sb, agents, extra = {}) {
     },
   };
   stop.setPaseo(paseo);
-  return { stop, sent, watch: stop.watchSets, scanLogs: stop.scanLogs };
+  const emit = async (ev, payload) => {
+    for (const fn of listeners.get(ev) ?? []) await fn(payload, { paseo });
+  };
+  return { stop, sent, watch: stop.watchSets, scanLogs: stop.scanLogs, emit };
 }
 
 function withPluginEnv(fn) {
@@ -3957,6 +3969,188 @@ test(
       await wait(120);
       assert.equal(h.sent.length, 2, `woken Squad must deliver held watch ping, got: ${JSON.stringify(h.sent)}`);
       assert.match(h.sent[1].text, new RegExp(`Watch ${asleepWatchId}`));
+    } finally {
+      h.stop();
+    }
+  }),
+);
+
+// ---- idea-3047: long (>1500 char) watch pings in one-chat lanes fall back to verdict-first truncated raw text ----
+
+test(
+  "idea-3047: long (>1500 char) watch ping in a one-chat lane skips Flash digest spawn and wakes lead with verdict-first truncated fallback",
+  withPluginEnv(async (sb) => {
+    const teamsFile = join(sb.home, "teams.json");
+    const writeTeams = (folder) =>
+      writeFileSync(
+        teamsFile,
+        JSON.stringify({
+          folders: [{ name: "Sleep", asleep: true }],
+          teams: [
+            {
+              id: "vibesquad",
+              name: "VibeSquad",
+              ...(folder ? { folder } : {}),
+              lanes: [{ id: "model-agnostic-ops", name: "Mod", controller: "one-chat", paths: ["VibeSquad"] }],
+              paths: ["VibeSquad"],
+            },
+          ],
+        }),
+        "utf8",
+      );
+    writeTeams(undefined);
+
+    const clock = { t: Date.now() };
+    const lead = mk("mod-lead", "lead", "model-agnostic-ops");
+    const refs = ["w-1", "w-2", "w-3", "w-4", "w-5", "w-6"];
+    const agents = new Map([["mod-lead", lead]]);
+    for (const ref of refs) {
+      agents.set(ref, { ...mk(ref, "worker", "model-agnostic-ops"), status: "closed", archivedAt: new Date(clock.t + 1000).toISOString() });
+    }
+    let digestSpawns = 0;
+    const h = await pluginHarness(sb, agents, {
+      watchSets: { now: () => clock.t },
+      create: async () => {
+        digestSpawns++;
+        return { id: "unexpected-digest" };
+      },
+      timelineFor: (id) => {
+        if (id === "w-1") return [{ item: { type: "assistant_message", text: `FAIL 1/0/0 deadbeef\n${"detail ".repeat(60)}` }, turnEnd: true }];
+        if (id === "w-2") return [{ item: { type: "assistant_message", text: `PASS 0/0/0 cafebabe\n${"detail ".repeat(60)}` }, turnEnd: true }];
+        if (refs.includes(id) || id.startsWith("asleep-")) {
+          return [{ item: { type: "assistant_message", text: `PASS 0/0/0 12345678\n${"detail ".repeat(60)}` }, turnEnd: true }];
+        }
+        return [];
+      },
+    });
+    try {
+      // 1) Long (>1500 char) watch ping in an awake one-chat lane: must NOT stall on digest pause, must NOT spawn Flash digest,
+      //    and must wake the lead with the verdict-first truncated raw fallback.
+      const { id: watchId } = addWatch(
+        { owner: "mod-lead", team: "vibesquad", lane: "model-agnostic-ops", items: refs.map((ref) => ({ kind: "agent", ref })) },
+        { home: sb.home, now: clock.t },
+      );
+      clock.t += 2000;
+      await h.watch.tick();
+      await wait(120);
+      const fired = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId);
+      assert.ok((fired?.pings?.[0]?.text?.length ?? 0) > DIGEST_MERGE_MAX, `expected ping > ${DIGEST_MERGE_MAX} chars`);
+      assert.equal(digestSpawns, 0, "one-chat lane must not spawn a Flash digest worker");
+      assert.ok(!fired?.digestSpawnedAt, "digestSpawnedAt must remain unset");
+      assert.equal(h.sent.length, 1, `expected truncated fallback watch ping to wake one-chat lead, got: ${JSON.stringify(h.sent)}`);
+      assert.equal(h.sent[0].to, "mod-lead");
+      assert.match(h.sent[0].text, /^Verdicts \(read in code/, "verdict block must lead the fallback (idea-883)");
+      assert.match(h.sent[0].text, /- agent w-1: FAIL 1\/0\/0 deadbeef/);
+      assert.match(h.sent[0].text, /- agent w-2: PASS 0\/0\/0 cafebabe/);
+      assert.match(h.sent[0].text, /\(\+\d+ chars, see vs log\)/, "fallback must include truncation note");
+      assert.ok(fired?.pings?.[0]?.attemptedAt, "attemptedAt must be persisted");
+      assert.ok(fired?.pings?.[0]?.deliveredAt, "deliveredAt must be persisted");
+
+      // Re-tick must not re-deliver or spawn digest.
+      clock.t += 60_000;
+      await h.watch.tick();
+      await wait(80);
+      assert.equal(h.sent.length, 1);
+      assert.equal(digestSpawns, 0);
+
+      // 2) When the Squad is genuinely asleep (Sleep folder), a >1500 char watch ping is held unattempted until wake.
+      writeTeams("Sleep");
+      const asleepRefs = ["asleep-1", "asleep-2", "asleep-3", "asleep-4", "asleep-5", "asleep-6"];
+      for (const ref of asleepRefs) {
+        agents.set(ref, { ...mk(ref, "worker", "model-agnostic-ops"), status: "closed", archivedAt: new Date(clock.t + 1000).toISOString() });
+      }
+      const { id: asleepWatchId } = addWatch(
+        { owner: "mod-lead", team: "vibesquad", lane: "model-agnostic-ops", items: asleepRefs.map((ref) => ({ kind: "agent", ref })) },
+        { home: sb.home, now: clock.t },
+      );
+      clock.t += 2000;
+      await h.watch.tick();
+      await wait(120);
+      assert.equal(h.sent.length, 1, "asleep Squad must hold >1500 char watch ping");
+      assert.equal(digestSpawns, 0);
+      const held = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === asleepWatchId);
+      assert.ok((held?.pings?.[0]?.text?.length ?? 0) > DIGEST_MERGE_MAX);
+      assert.ok(!held?.pings?.[0]?.attemptedAt, "asleep Squad ping must stay unattempted");
+
+      // Wake the Squad -> held long ping delivers once via truncated fallback.
+      writeTeams(undefined);
+      clock.t += 5000;
+      await h.watch.tick();
+      await wait(120);
+      assert.equal(h.sent.length, 2, "woken Squad must deliver held long watch ping");
+      assert.equal(digestSpawns, 0);
+      assert.match(h.sent[1].text, /^Verdicts \(read in code/);
+      assert.match(h.sent[1].text, new RegExp(`Watch ${asleepWatchId} complete`));
+    } finally {
+      h.stop();
+    }
+  }),
+);
+
+test(
+  "idea-3047 L1: watch ping queued in pendingWake while one-chat lead is mid-turn drops unattempted if Squad sleeps, then redelivers on wake",
+  withPluginEnv(async (sb) => {
+    const teamsFile = join(sb.home, "teams.json");
+    const writeTeams = (folder) =>
+      writeFileSync(
+        teamsFile,
+        JSON.stringify({
+          folders: [{ name: "Sleep", asleep: true }],
+          teams: [
+            {
+              id: "vibesquad",
+              name: "VibeSquad",
+              ...(folder ? { folder } : {}),
+              lanes: [{ id: "model-agnostic-ops", name: "Mod", controller: "one-chat", paths: ["VibeSquad"] }],
+              paths: ["VibeSquad"],
+            },
+          ],
+        }),
+        "utf8",
+      );
+    writeTeams(undefined);
+
+    const clock = { t: Date.now() };
+    const lead = { ...mk("mod-lead", "lead", "model-agnostic-ops"), status: "running" };
+    const w1 = { ...mk("w-1", "worker", "model-agnostic-ops"), status: "closed", archivedAt: new Date(clock.t + 1000).toISOString() };
+    const agents = new Map([["mod-lead", lead], ["w-1", w1]]);
+    const h = await pluginHarness(sb, agents, {
+      watchSets: { now: () => clock.t },
+      timelineFor: (id) => (id === "w-1" ? [{ item: { type: "assistant_message", text: "PASS 0/0/0 deadbeef" }, turnEnd: true }] : []),
+    });
+    try {
+      const { id: watchId } = addWatch(
+        { owner: "mod-lead", team: "vibesquad", lane: "model-agnostic-ops", items: [{ kind: "agent", ref: "w-1" }] },
+        { home: sb.home, now: clock.t },
+      );
+      // 1) Watch fires while lead is mid-turn: queued in pendingWake, not sent yet, not attempted.
+      clock.t += 2000;
+      await h.watch.tick();
+      await wait(100);
+      assert.equal(h.sent.length, 0, "mid-turn lead holds watch ping in pendingWake");
+      assert.ok(!listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId)?.pings?.[0]?.attemptedAt);
+
+      // 2) Squad goes to sleep before lead finishes turn; turn_ended triggers flushWake -> drops queued ping without markAttempted.
+      writeTeams("Sleep");
+      lead.status = "idle";
+      await h.emit("agent.turn_ended", { agent: lead, turnId: "t-1", outcome: { kind: "completed" } });
+      await wait(120);
+      assert.equal(h.sent.length, 0, "asleep Squad must not deliver mid-turn queued watch ping");
+      assert.ok(!listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId)?.pings?.[0]?.attemptedAt, "dropped ping must stay unattempted");
+
+      // 3) Squad wakes -> pendingWake is empty (another turn_ended alone sends nothing), and watch.tick() re-offers and delivers once.
+      writeTeams(undefined);
+      await h.emit("agent.turn_ended", { agent: lead, turnId: "t-2", outcome: { kind: "completed" } });
+      await wait(80);
+      assert.equal(h.sent.length, 0, "dropped pendingWake entry must already be cleared before watch.tick()");
+      clock.t += 5000;
+      await h.watch.tick();
+      await wait(120);
+      assert.equal(h.sent.length, 1, "woken Squad must redeliver dropped watch ping");
+      assert.match(h.sent[0].text, new RegExp(`Watch ${watchId} complete`));
+      const done = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId);
+      assert.ok(done?.pings?.[0]?.attemptedAt, "attemptedAt must be persisted after redelivery");
+      assert.ok(done?.pings?.[0]?.deliveredAt, "deliveredAt must be persisted after redelivery");
     } finally {
       h.stop();
     }

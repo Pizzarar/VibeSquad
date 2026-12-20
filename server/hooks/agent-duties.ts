@@ -6652,7 +6652,8 @@ ${detail}` : text, refs: [d.setId] };
           const laneBlocked = teamAsleep(sleepTeam, liveLead.labels?.lane);
           const keep = held.filter((e) => isOwnerWake(e) || (!laneBlocked && watchKeyOf.has(e)));
           if (keep.length !== held.length) {
-            log(`wake for ${leadId}: dropped ${held.length - keep.length} queued event(s); Squad ${sleepTeam} asleep`);
+            const why = laneBlocked ? `Squad ${sleepTeam} asleep` : `lane ${liveLead.labels?.lane || "?"} paused (one-chat)`;
+            log(`wake for ${leadId}: dropped ${held.length - keep.length} queued event(s); ${why}`);
             if (keep.length) pendingWake.set(leadId, keep);
             else {
               pendingWake.delete(leadId);

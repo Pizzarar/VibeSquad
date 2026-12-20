@@ -118,17 +118,22 @@ test("token watch evaluates a one-chat pilot lead and running WF1 worker while d
   for (const role of ["worker", "lead", "digest"]) assert.equal((await evaluate(role)).asleep, true);
 });
 
-test("a pending watch digest stays unclaimed in one-chat and runs once after Reject", async t => {
+test("a long watch ping in one-chat skips Flash digest spawn and delivers truncated raw fallback; project hold still holds unclaimed", async t => {
   const { opts, flip } = setup(t);
   const home = opts.homeDir;
   const items = Array.from({ length: 6 }, (_, i) => ({ kind: "agent", ref: "worker-" + i }));
   const now = Date.now();
   const { id } = addWatch({ owner: "lead", team: "site", lane: "art", items }, { home, now });
   let spawns = 0;
+  const delivered = [];
   const engine = createWatchEngine({
     home, tmpdir: home, now: () => now + 2000,
     asleep: (project, lane, role) => isWorkWakeBlocked({ project, lane, role }, opts),
-    spawnDigest: () => { spawns++; return true; }, deliver: () => assert.fail("unexpected raw ping"),
+    spawnDigest: () => { spawns++; return true; },
+    deliver: async (d) => {
+      delivered.push(d);
+      await engine.markAttempted([d.key], d.owner);
+    },
   });
   await flip("one-chat");
   engine.start();
@@ -139,12 +144,27 @@ test("a pending watch digest stays unclaimed in one-chat and runs once after Rej
   }
   await engine.tick();
   assert.ok(engine.get(id).pings[0].text.length > DIGEST_MERGE_MAX);
-  assert.ok(!engine.get(id).pings[0].attemptedAt);
+  assert.equal(spawns, 0, "digest worker must not spawn in one-chat");
+  assert.equal(delivered.length, 1, "truncated raw fallback must wake the one-chat lead");
+  assert.match(delivered[0].text, /^Verdicts \(read in code/);
+  assert.match(delivered[0].text, /\(\+\d+ chars, see vs log\)$/);
+  assert.ok(engine.get(id).pings[0].attemptedAt);
+  assert.ok(!engine.get(id).digestSpawnedAt);
+
+  // Project hold still holds both digest spawn and raw fallback unclaimed.
+  await holdHere({ project: scope.project }, opts);
+  const items2 = Array.from({ length: 6 }, (_, i) => ({ kind: "agent", ref: "held-worker-" + i }));
+  const { id: heldId } = addWatch({ owner: "lead", team: "site", lane: "art", items: items2 }, { home, now });
+  for (const { ref } of items2) {
+    engine.onRunnerEvent({ kind: "status", agentId: ref, agent: { id: ref, status: "idle", labels: { role: "worker" } } });
+    engine.onLogEntry("site", { ts: new Date(now + 1000).toISOString(), agent: ref, lane: "art",
+      type: "done", text: ref + " PASS " + "detail ".repeat(45), refs: [] });
+  }
+  await engine.tick();
+  assert.ok(engine.get(heldId).pings[0].text.length > DIGEST_MERGE_MAX);
+  assert.ok(!engine.get(heldId).pings[0].attemptedAt);
   assert.equal(spawns, 0);
-  await flip("classic");
-  await engine.tick();
-  await engine.tick();
-  assert.equal(spawns, 1);
+  assert.equal(delivered.length, 1);
 });
 
 test("one-chat pauses lead and digest wakes only in its own lane, Reject resets the idle episode", async t => {

@@ -1479,15 +1479,16 @@ export function createWatchEngine({
         if (t - (lastOffer.get(key) ?? -Infinity) < retryMs) continue; // not offered this tick: no cancel re-check needed
         if (isCancelled(key)) break; // cancelled while an earlier offer awaited: the cache is stale
         const merge = spawnDigest && ping.text.length > DIGEST_MERGE_MAX;
-        // A paused digest must neither claim the ping nor start its retry delay.
-        if (merge && !set.digestSpawnedAt && isAsleep(set.team, set.lane, "digest")) continue;
         lastOffer.set(key, t);
         const d = { key, setId: set.id, pingKey: ping.key, text: ping.text, ...(ping.detail ? { detail: ping.detail } : {}), ...(ping.finalRefs ? { finalRefs: ping.finalRefs } : {}), owner: set.owner, team: set.team, lane: set.lane, ...(ping.target ? { target: ping.target } : {}), set: structuredClone(set) };
         if (merge) {
           // W4: a too-long ping is merged by one Pre-check - Flash worker, which sends the digest to the owner. The one-ping
           // guarantee holds: attemptedAt is persisted BEFORE the spawn, so the ping is never offered (spawned) twice. At most
           // one Flash worker per set: any later over-long ping on the same set falls straight to the truncated raw fallback.
-          if (!set.digestSpawnedAt) {
+          // idea-3047: when only the digest role is paused (e.g. a one-chat lane whose lead is awake), skip spawning the Flash
+          // merge worker and deliver the truncated raw fallback directly (with verdictBlock first, idea-883) so the watch wakes
+          // its owner instead of stalling forever.
+          if (!set.digestSpawnedAt && !isAsleep(set.team, set.lane, "digest")) {
             await markDigestSpawned(set.id);
             await markAttempted([key], d.owner);
             let merged = false;
@@ -1498,7 +1499,7 @@ export function createWatchEngine({
             }
             if (merged) continue; // the Flash worker delivered the merged digest to the owner
           }
-          // Fallback: a failed spawn (or a later over-long ping) gets the raw text truncated, so the owner always gets something.
+          // Fallback: a failed spawn, paused digest role (one-chat), or a later over-long ping gets the raw text truncated, so the owner always gets something.
           try {
             // idea-883: the code-built verdict block leads, so truncation never drops a verdict.
             const vb = verdictBlock(set);
