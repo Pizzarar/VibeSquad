@@ -252,6 +252,28 @@
   outline-offset: 2px;
 }
 
+.st-phone .phonef:focus-visible {
+  outline: 2px solid var(--ph-sky);
+  outline-offset: 2px;
+}
+
+.st-phone .phonef.pin-active:focus-visible {
+  outline: 2px solid var(--ph-sky);
+  outline-offset: 4px;
+}
+
+.st-phone-pin-cursor {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  margin-top: -9px;
+  border-radius: 50%;
+  border: 2px solid var(--ph-sky);
+  box-shadow: 0 0 0 1px #0a0b14;
+  pointer-events: none;
+}
+
 .st-phone-hud {
   position: absolute;
   padding: 4px 9px;
