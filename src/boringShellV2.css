@@ -552,6 +552,16 @@ html[data-vibe="boring"] .shell-v2-selected-card {
   background: var(--surface-0);
 }
 html[data-vibe="boring"] .shell-v2-selected-card h3 { margin: 8px 0; font-size: var(--t-body); }
+html[data-vibe="boring"] .shell-v2-inspector-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+html[data-vibe="boring"] .shell-v2-inspector-summary dl > :last-child { grid-column: 1 / -1; }
+html[data-vibe="boring"] .shell-v2-inspector-guidance { padding: 8px; }
+html[data-vibe="boring"] .shell-v2-inspector-guidance p { margin-block: 4px 0; color: var(--text-2); }
+@media (min-width: 1091px) {
+  html[data-vibe="boring"] .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-stage)
+    > .shell-v2-inspector:has(.shell-v2-inspector-summary) {
+    flex-basis: 28%;
+  }
+}
 html[data-vibe="boring"] .shell-v2-selected-card p { margin: 0 0 8px; color: var(--text-2); }
 html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-state { padding-inline-end: 76px; text-transform: capitalize; }
 html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-reference { font-family: var(--mono); }
