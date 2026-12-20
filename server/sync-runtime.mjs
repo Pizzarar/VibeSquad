@@ -153,14 +153,101 @@ function removeEmptiedDirs(runtimeDir, pruned) {
 
 const describeErr = (err) => String(err?.stderr || "").trim().split("\n")[0] || firstLine(err);
 
+const DIST_INDEX_KEY = "dist/index.html";
+const DIST_ASSET_HISTORY_FILE = ".dist-asset-history.json";
+export const DIST_KEEP_BUILDS = 5;
+export const DIST_MAX_ASSET_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const isDistIndex = (rel) => pathKey(rel) === DIST_INDEX_KEY;
+const isDistAsset = (rel) => pathKey(rel).startsWith("dist/assets/");
+
+/**
+ * Order staged files so `dist/index.html` is always placed strictly last, after all `dist/assets/*` and
+ * other non-index files. Combined with single-rename replacement for `dist/*`, a fresh page load never
+ * sees an index pointing at a missing chunk or a missing index.
+ */
+export function orderSyncFiles(files) {
+  return [...files].sort((a, b) => {
+    const ai = isDistIndex(a) ? 1 : 0;
+    const bi = isDistIndex(b) ? 1 : 0;
+    if (ai !== bi) return ai - bi;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
+/**
+ * Bounded prune for old hashed chunks under `dist/assets/` (idea-2975 P2).
+ * Keeps old chunks for open tabs across recent builds while preventing unbounded growth:
+ * retains every asset in `currentAssets`, every asset referenced by the last `keepBuilds` distinct builds
+ * (recorded in `.dist-asset-history.json` beside `dist/`), and every file younger than `maxAgeMs`.
+ * Never touches `dist/index.html` or anything outside `dist/assets/`.
+ */
+export function pruneOldDistAssets(runtimeDir, currentAssets, {
+  commit = null,
+  keepBuilds = DIST_KEEP_BUILDS,
+  maxAgeMs = DIST_MAX_ASSET_AGE_MS,
+  now = Date.now,
+} = {}) {
+  const assetsDir = join(runtimeDir, "dist", "assets");
+  if (!currentAssets?.length || !existsSync(assetsDir)) return [];
+  const normalized = [...new Set(currentAssets.filter(isDistAsset))].sort();
+  if (!normalized.length) return [];
+
+  const histPath = join(runtimeDir, DIST_ASSET_HISTORY_FILE);
+  const prev = readJson(histPath);
+  const history = Array.isArray(prev)
+    ? prev.filter((e) => e && Array.isArray(e.assets))
+    : [];
+  const at = new Date(now()).toISOString();
+  const limit = Math.max(1, Number.isFinite(keepBuilds) ? Math.floor(keepBuilds) : DIST_KEEP_BUILDS);
+  const sameAsTop = history.length > 0 &&
+    history[0].assets.length === normalized.length &&
+    history[0].assets.every((v, i) => pathKey(v) === pathKey(normalized[i]));
+  if (sameAsTop) {
+    history[0] = { commit: commit ?? history[0].commit ?? null, at, assets: normalized };
+  } else {
+    history.unshift({ commit: commit ?? null, at, assets: normalized });
+  }
+  const trimmed = history.slice(0, limit);
+  try {
+    writeFileSync(histPath, JSON.stringify(trimmed, null, 2), "utf8");
+  } catch {}
+
+  const keepKeys = new Set(normalized.map(pathKey));
+  for (const entry of trimmed) {
+    for (const rel of entry.assets) keepKeys.add(pathKey(rel));
+  }
+
+  const cutoff = maxAgeMs > 0 ? now() - maxAgeMs : Infinity;
+  const removed = [];
+  for (const rel of listFiles(assetsDir, runtimeDir)) {
+    if (!isDistAsset(rel)) continue;
+    if (keepKeys.has(pathKey(rel))) continue;
+    const abs = join(runtimeDir, rel);
+    if (maxAgeMs > 0) {
+      try {
+        const st = statSync(abs);
+        if (st.mtimeMs >= cutoff) continue;
+      } catch {
+        continue;
+      }
+    }
+    try {
+      rmSync(abs, { force: true });
+      removed.push(rel);
+    } catch {}
+  }
+  return removed.sort();
+}
+
 /**
  * Copy the synced commit's runtime files into the live runtime without ever leaving it half-updated: stage them beside it
  * (tracked entries from git at `commit`, dist/ from the working tree), verify the stage, then swap file by file with rename
- * (each replaced file kept in a backup dir), then move stale mirrored files into the same backup. Any failure rolls every
- * step back, leaves build-stamp.json at the old commit and returns `{synced: false, error}`.
+ * (each replaced file kept in a backup dir), then move stale mirrored files into the same backup. `dist/index.html` is
+ * always placed last and replaced in a single rename so fresh page loads never see a missing index or missing chunk.
+ * Any failure rolls every step back, leaves build-stamp.json at the old commit and returns `{synced: false, error}`.
  * `commit` defaults to HEAD; runSync passes the sha it guarded. `ops.rename` is injectable for tests.
  */
-export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}, commit = null, builtFrom = null } = {}) {
+export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}, commit = null, builtFrom = null, distKeepBuilds = DIST_KEEP_BUILDS, distMaxAgeMs = DIST_MAX_ASSET_AGE_MS, now = Date.now } = {}) {
   const rename = ops.rename ?? renameSync;
   const runtimeDir = runtimeDirFor(env);
   const builtRoot = builtFrom ?? repoRoot;
@@ -181,6 +268,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
   const clean = () => { for (const d of [stage, backup, indexFile]) rmSync(d, { recursive: true, force: true }); };
   clean();
   let pruned = [];
+  let stagedDistAssets = [];
   try {
     try {
       stageFromCommit(repoRoot, sha, tracked, stage, indexFile);
@@ -191,7 +279,8 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       const src = join(builtRoot, entry);
       if (existsSync(src)) cpSync(src, join(stage, entry), { recursive: true });
     }
-    const files = existsSync(stage) ? listFiles(stage).sort() : [];
+    const files = existsSync(stage) ? orderSyncFiles(listFiles(stage)) : [];
+    stagedDistAssets = files.filter(isDistAsset);
     const trackedKeys = new Set(tracked.map(pathKey));
     const staged = new Set(files.map(pathKey));
     for (const rel of tracked) if (!staged.has(pathKey(rel))) throw new Error(`staged copy is missing tracked ${rel}`);
@@ -213,11 +302,15 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         const dest = join(runtimeDir, rel);
         mkdirSync(dirname(dest), { recursive: true });
         const had = existsSync(dest);
+        // dist/* files (especially dist/index.html, placed last) are replaced in a single rename
+        // so live HTTP requests never hit a gap where the file is absent on disk.
+        const atomicReplace = rel.startsWith("dist/");
         if (had) {
           mkdirSync(dirname(join(backup, rel)), { recursive: true });
-          rename(dest, join(backup, rel));
+          if (atomicReplace) copyFileSync(dest, join(backup, rel));
+          else rename(dest, join(backup, rel));
         }
-        const step = { rel, had, placed: false };
+        const step = { rel, had, placed: false, atomicReplace };
         done.push(step);
         rename(join(stage, rel), dest);
         step.placed = true;
@@ -225,14 +318,18 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       for (const rel of stale.sort()) {
         mkdirSync(dirname(join(backup, rel)), { recursive: true });
         rename(join(runtimeDir, rel), join(backup, rel));
-        done.push({ rel, had: true, placed: false });
+        done.push({ rel, had: true, placed: false, atomicReplace: false });
       }
       pruned = stale;
     } catch (err) {
-      for (const { rel, had, placed } of done.reverse()) {
+      for (const { rel, had, placed, atomicReplace } of done.reverse()) {
         try {
-          if (placed) rmSync(join(runtimeDir, rel), { force: true });
-          if (had) renameSync(join(backup, rel), join(runtimeDir, rel));
+          if (atomicReplace && had) {
+            if (placed) renameSync(join(backup, rel), join(runtimeDir, rel));
+          } else {
+            if (placed) rmSync(join(runtimeDir, rel), { force: true });
+            if (had) renameSync(join(backup, rel), join(runtimeDir, rel));
+          }
         } catch {}
       }
       throw err;
@@ -243,6 +340,17 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
   }
   clean();
   removeEmptiedDirs(runtimeDir, pruned);
+  let prunedDistAssets = [];
+  if (stagedDistAssets.length) {
+    try {
+      prunedDistAssets = pruneOldDistAssets(runtimeDir, stagedDistAssets, {
+        commit: sha,
+        keepBuilds: distKeepBuilds,
+        maxAgeMs: distMaxAgeMs,
+        now,
+      });
+    } catch {}
+  }
   linkNodeModules(repoRoot, runtimeDir); // a first sync into a fresh dir needs the deps too (no-op when the runtime has them)
 
   // The live server serves runtime/dist-desktop/VibeSquad.apk. Ship the staged build only as a verified pair
@@ -294,7 +402,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     writeFileSync(join(vsHome, "stale.json"), JSON.stringify({ stale: null }), "utf8");
   } catch {}
 
-  return { synced: true, runtimeDir, commit: stamp?.commit ?? sha, pruned };
+  return { synced: true, runtimeDir, commit: stamp?.commit ?? sha, pruned, prunedDistAssets };
 }
 
 // --- What a merge needs to go live (PLAN_V03_STABILIZE R1) ----------------------------------------------------------
@@ -829,7 +937,7 @@ export function runSync({
           built = true;
         }
 
-        const res = syncRuntimeDir(repoRoot, { env, commit: tipSha, builtFrom: wtDir });
+        const res = syncRuntimeDir(repoRoot, { env, commit: tipSha, builtFrom: wtDir, now });
         if (!res.synced) return refuse(`${res.error ?? "copy failed"}; build-stamp.json not advanced`, { live, dist });
         const gone = res.pruned?.length ? `, removed ${res.pruned.length} file(s) no longer tracked: ${res.pruned.slice(0, 5).join(" ")}${res.pruned.length > 5 ? ` +${res.pruned.length - 5} more` : ""}` : "";
         log(`[sync-runtime] synced ${res.runtimeDir} (${short(res.commit)}, clean worktree under ${cacheBase}${gone})`);
@@ -859,7 +967,7 @@ export function runSync({
       built = true;
     }
 
-    const res = syncRuntimeDir(repoRoot, { env, commit: head });
+    const res = syncRuntimeDir(repoRoot, { env, commit: head, now });
     if (!res.synced) return refuse(`${res.error ?? "copy failed"}; build-stamp.json not advanced`, { live, dist });
     const gone = res.pruned?.length ? `, removed ${res.pruned.length} file(s) no longer tracked: ${res.pruned.slice(0, 5).join(" ")}${res.pruned.length > 5 ? ` +${res.pruned.length - 5} more` : ""}` : "";
     log(`[sync-runtime] synced ${res.runtimeDir} (${short(res.commit)}, git-tracked files only${gone})`);
