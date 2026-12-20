@@ -7,9 +7,9 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { connect } from "node:tls";
 import { after, before, test } from "node:test";
 
@@ -138,9 +138,22 @@ const godot = process.env.GODOT_BIN || (win && (process.env.GODOT_PATH || proces
 const [probeCmd, probeArgs, probeOpts] = godotCmd(godot, ["--version"]);
 const hasGodot = spawnSync(probeCmd, probeArgs, { windowsHide: true, ...probeOpts }).status === 0;
 test("Godot addon: pinned HTTPRequest to the listener succeeds (result 0, HTTP 200)", { skip: !hasGodot && "godot not on PATH (set GODOT_BIN)", timeout: 180000 }, async () => {
-  const proj = resolve(import.meta.dirname, "..", "godot");
-  // Connect to 127.0.0.1 directly (mux binds 127.0.0.1 only; on Windows `localhost` resolves ::1 first and times out).
-  const [cmd, args, opts] = godotCmd(godot, ["--headless", "--path", proj, "-s", "tests/pinned_https_probe.gd", "--", caFile, `https://127.0.0.1:${port}/ca.crt`]);
-  const out = await run(cmd, args, 120000, opts);
-  assert.match(out, /PROBE result=0 http=200/, out);
+  const repoProj = resolve(import.meta.dirname, "..", "godot");
+  const vsStoryDir = join(repoProj, "addons", "vs_story");
+  const beforeVsStory = readdirSync(vsStoryDir).sort();
+  const stage = mkdtempSync(join(tmpdir(), "vs-mesh-godot-"));
+  const tmpProj = join(stage, "godot");
+  try {
+    // Run Godot in a temp copy so it never writes .gd.uid sidecars or .godot/ state into the repo checkout (idea-2979).
+    cpSync(repoProj, tmpProj, { recursive: true, filter: (src) => basename(src) !== ".godot" });
+    // Connect to 127.0.0.1 directly (mux binds 127.0.0.1 only; on Windows `localhost` resolves ::1 first and times out).
+    const [cmd, args, opts] = godotCmd(godot, ["--headless", "--path", tmpProj, "-s", "tests/pinned_https_probe.gd", "--", caFile, `https://127.0.0.1:${port}/ca.crt`]);
+    const out = await run(cmd, args, 120000, opts);
+    assert.match(out, /PROBE result=0 http=200/, out);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+  const afterVsStory = readdirSync(vsStoryDir).sort();
+  assert.deepEqual(afterVsStory, beforeVsStory, "repo godot/addons/vs_story/ must not gain untracked files");
+  assert.deepEqual(afterVsStory.filter((f) => f.endsWith(".gd.uid")), [], "repo godot/addons/vs_story/ must stay free of .gd.uid files");
 });
