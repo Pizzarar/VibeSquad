@@ -20,10 +20,12 @@ const subscribeCompact = (onChange: () => void) => {
 };
 const readCompactOnServer = () => false;
 
-export function ShellV2StationStrip({ project, owner, direction, openAttention, renderCockpit }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
+  directionRequested: boolean;
+  onDirectionOpened: () => void;
   openAttention: (row: NeedsYouRow) => void;
   renderCockpit?: (controls: ReactNode, station: ReactNode) => ReactNode;
 }) {
@@ -65,6 +67,11 @@ export function ShellV2StationStrip({ project, owner, direction, openAttention, 
   const route = resolveTabKind(routeId);
   const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
   if (selection && selection.routeId !== routeId) setSelection(undefined);
+  useLayoutEffect(() => {
+    if (!directionRequested || !direction.canDecide) return;
+    setSelection({ id: "direction", routeId });
+    onDirectionOpened();
+  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened]);
   const [host, setHost] = useState<Element | null>(null);
   const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
   const tab = stationTabs.find(item => item.id === selected) ?? stationTabs[0];

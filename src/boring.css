@@ -2178,6 +2178,8 @@ html[data-vibe="boring"] .boring-decision-sub {
   color: var(--text-3);
 }
 html[data-vibe="boring"] .boring-decision-refresh {
+  white-space: nowrap;
+  flex: none;
   padding: 5px 11px;
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -3103,6 +3105,7 @@ html[data-vibe="boring"] .proposal-apply-card.state-revoked { border-color: var(
 
 /* Decide: Proposals waiting for you (@desk A4 idea-2694) */
 html[data-vibe="boring"] .boring-proposals-waiting { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+html[data-vibe="boring"] .boring-proposals-waiting > .boring-decision-section-head { flex-wrap: wrap; }
 html[data-vibe="boring"] .boring-proposals-waiting-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 html[data-vibe="boring"] .boring-proposals-waiting-squad { margin: 0; font-size: 13px; color: var(--text-2); }
 html[data-vibe="boring"] .boring-proposals-waiting-row { min-width: 0; }

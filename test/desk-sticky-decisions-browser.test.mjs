@@ -59,6 +59,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false, localAccess, allowedTeams: ["vibesquad", "other"] } })],
         ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: openLogs } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
         ["**/__vibesquad/runner/agents/rn-overlord/input", route => {
           const { text } = route.request().postDataJSON();
@@ -270,19 +271,60 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await direction.click();
     await panel.getByText(independent.ask, { exact: true }).waitFor();
     assert.equal(await panel.getByText(otherProject.ask, { exact: true }).count(), 0);
+    // Only chat and live agent attention remain in this project and the portfolio.
+    openLogs.length = 0;
+    entries.push(row(decision("Chat-only choice", "Try it", "Hold it"), entries.length));
+    await page.reload();
+    await page.waitForFunction(() => typeof window.emitRunner === "function");
+    await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
+    const decide = page.getByTestId("shell-v2-decide-open");
+    await decide.locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
+    await decide.click();
+    const sheet = page.getByTestId("shell-v2-decide-sheet");
+    await sheet.getByText("2 items in Direction queue", { exact: true }).waitFor({ timeout: 3_000 });
+    assert.equal(await sheet.getByText(/No open decisions/).count(), 0);
+    await sheet.getByRole("button", { name: "Open Direction queue" }).click();
+    await sheet.waitFor({ state: "detached" });
+    await panel.getByText("Chat-only choice", { exact: true }).waitFor();
+    await panel.getByText("Confirm the follow-up", { exact: true }).waitFor();
+    await page.locator("#station-tab-try").click();
+    await panel.waitFor({ state: "detached" });
+    await decide.click();
+    await sheet.getByRole("button", { name: "Open Direction queue" }).click();
+    await panel.getByText("Chat-only choice", { exact: true }).waitFor();
+
+    await page.setViewportSize({ width: 320, height: 700 });
+    const phoneDecide = page.getByRole("tab", { name: /Decide/ });
+    await phoneDecide.click();
+    await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
+    await phoneDecide.locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
+    const actions = phone.getByTestId("phone-actions");
+    await actions.getByText("2 items in Direction queue", { exact: true }).waitFor();
+    assert.equal(await actions.getByText("No open decisions.", { exact: true }).count(), 0);
+    await actions.getByRole("button", { name: "Open Direction queue" }).click();
+    await phone.getByRole("region", { name: "Direction queue" }).getByText("Chat-only choice", { exact: true }).waitFor();
+
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    openLogs.push(independent);
     localAccess = "read-only";
     await page.reload();
     await direction.click();
     await panel.getByText(/available to the owner/).waitFor();
     assert.equal(await panel.getByRole("button").count(), 0);
     assert.equal(await directionBadge.count(), 0);
+    assert.equal(await decide.count(), 0);
 
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     await page.getByRole("tab", { name: /Direction/ }).click();
-    await phone.getByText(/available to the owner/).waitFor();
+    await phone.getByRole("region", { name: "Direction queue" }).getByText(/available to the owner/).waitFor();
     assert.equal(await phone.getByRole("region", { name: "Direction queue" }).getByRole("button").count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    await phoneDecide.click();
+    await phone.getByText("Decide is available to the owner with editing enabled.").waitFor();
+    assert.equal(await phone.getByRole("tabpanel").getByRole("button").count(), 0);
+    assert.equal(await phoneDecide.locator(".shell-v2-decide-count").count(), 0);
 
     localAccess = "bug-tester";
     await page.reload();

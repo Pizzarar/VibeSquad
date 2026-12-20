@@ -1,4 +1,4 @@
-import { ShellV2DirectionQueue, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { DirectionQueueSummary, ShellV2DirectionQueue, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
@@ -652,7 +652,16 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
           } : null}>
             <div key="decide" style={{ display: activeTab === "Decide" ? "flex" : "none", flexDirection: "column" }}>
-              <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={shellV2} decisions={shellV2 ? attention.items : undefined} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
+              {shellV2 && !attention.canDecide
+                ? <p className="shell-v2-station-empty">Decide is available to the owner with editing enabled.</p>
+                : <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={shellV2}
+                    decisions={shellV2 ? attention.items : undefined} views={views} onWaiverAvailability={setHasWaivers}
+                    teamIds={teamIds} nameOf={teamName}
+                    queueSummary={shellV2 && attention.queueOnly.size > 0 ? <DirectionQueueSummary counts={attention.queueOnly}
+                      projectId={view?.team.id} onOpen={id => {
+                        if (id !== view?.team.id) onSquad(id);
+                        pickShellTab("Direction");
+                      }} /> : undefined} />}
             </div>
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
             {!shellV2 && shown !== "decide" && body}

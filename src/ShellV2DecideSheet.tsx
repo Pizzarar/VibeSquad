@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { DirectionQueueSummary } from "./ShellV2DirectionQueue";
 import { BoringDecisionDesk, type DecisionItem } from "./BoringDecisionDesk";
 import { buildDecisionPills, filterDecisionItems, visibleSquadIds, type DecisionFilterOverrides } from "./decisionFilter";
 import { APPLY_DELAY_MS } from "./proposalApplyLogic";
@@ -8,7 +9,13 @@ import { UNASSIGNED } from "./teams";
 import { derived } from "./ui";
 import "./shellV2Cockpit.css";
 
-export function ShellV2DecideSheet({ count, children }: { count: number; children: ReactNode }) {
+export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOpenQueue }: {
+  count: number;
+  children: ReactNode;
+  queueOnly: ReadonlyMap<string, number>;
+  projectId?: string;
+  onOpenQueue: (id: string) => void;
+}) {
   const [open, setOpen] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -41,14 +48,23 @@ export function ShellV2DecideSheet({ count, children }: { count: number; childre
             {count > 0 && <span>{count} open across all projects</span>}
             <button type="button" className="btn" autoFocus onClick={close}>Close</button>
           </header>
-          <div className="shell-v2-decide-body">{children}</div>
+          <div className="shell-v2-decide-body">
+            <DirectionQueueSummary counts={queueOnly} projectId={projectId} onOpen={id => { close(); onOpenQueue(id); }} />
+            {children}
+          </div>
         </div>
       </dialog>, document.body)}
   </>;
 }
 
 /** Use the Decision Desk’s existing approval cards, decision delivery and Undo controls in the cockpit. */
-export function ShellV2Decide({ items, count }: { items: DecisionItem[]; count: number }) {
+export function ShellV2Decide({ items, count, queueOnly, projectId, onOpenQueue }: {
+  items: DecisionItem[];
+  count: number;
+  queueOnly: ReadonlyMap<string, number>;
+  projectId?: string;
+  onOpenQueue: (id: string) => void;
+}) {
   const allViews = derived().views;
   const views = useMemo(() => allViews.filter(view => view.team.id !== UNASSIGNED.id), [allViews]);
   const proposals = useProposalCounts();
@@ -59,8 +75,8 @@ export function ShellV2Decide({ items, count }: { items: DecisionItem[]; count: 
   const waitingProposals = [...visibleIds].reduce((total, id) => total + (proposals[id] ?? 0), 0);
   const totalProposals = Object.values(proposals).reduce((total, count) => total + count, 0);
 
-  return <ShellV2DecideSheet count={count}>
-    <BoringDecisionDesk views={views} inWorkspace now={Date.now()} undoMs={APPLY_DELAY_MS}
+  return <ShellV2DecideSheet count={count} queueOnly={queueOnly} projectId={projectId} onOpenQueue={onOpenQueue}>
+    <BoringDecisionDesk views={views} inWorkspace hasQueueAttention={queueOnly.size > 0} now={Date.now()} undoMs={APPLY_DELAY_MS}
       scope={{ overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems: items, waitingProposals, totalProposals }} />
   </ShellV2DecideSheet>;
 }
