@@ -383,6 +383,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   let order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
     if (!p || order.includes(p)) continue;
+    if (!legacy && (p === skipHostedPool || (directClaude && ROUTE_POOLS[p]?.direct))) continue;
     if (disabled.has(p)) { exclusions[p] = "disabled"; continue; }
     if (legacy) {
       const hop = hops.find(h => routeProviderFamily(h.provider) === p);

@@ -590,3 +590,26 @@ test(
     }
   }),
 );
+
+// Case 15 (idea-3042): a saved Planner chain containing agy-claude must not defeat a direct-Claude pin (pinDirectRoute)
+// when direct Claude is capped; both skipHostedPool and directClaude filter saved agy-claude entries -> antigravity-cli.
+test(
+  "R10-15: saved Planner chain with agy-claude respects direct-Claude pin when direct claude is capped",
+  withEnv(async () => {
+    const h = harness({
+      usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW }),
+      cappedProviders: { [C]: { capped: true } },
+    });
+    try {
+      const out = await h.spawn(
+        { provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" },
+        { labels: LABELS("Planner") },
+      );
+      assert.equal(out.config.provider, A);
+      assert.equal(out.config.model, "gemini-4-neon");
+      assert.doesNotMatch(out.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
+    } finally {
+      h.stop?.();
+    }
+  }, USER_PROFILES, { planner: { providers: [AGY_CLAUDE_FAMILY, C, A] } }),
+);

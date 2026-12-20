@@ -379,4 +379,18 @@ test("idea-3039: agy-claude is accepted in Review/UX Review/Planner chains and r
 
   const claudeBlocked = roleSpawnProfile("Review", { roles, stakes: "tierA-security", writerFamilies: ["claude"], caps: ["antigravity-cli", "codex"] });
   assert.equal(claudeBlocked.profile, null, "Claude-written Tier A review refuses rather than using agy-claude");
+
+  // idea-3042: a saved Planner chain containing agy-claude must still respect skipHostedPool and directClaude when direct claude is capped.
+  const plannerAgySaved = { ...roles, planner: { ...roles.planner, providers: ["agy-claude", "claude", "antigravity-cli"] } };
+  const plannerSkip = roleSpawnProfile("Planner", {
+    roles: plannerAgySaved, stakes: "normal", caps: ["claude"], prefer: "claude", skipHostedPool: "agy-claude",
+  });
+  assert.equal(plannerSkip.route.provider, "antigravity-cli", "skipHostedPool filters saved agy-claude when direct claude is capped");
+  assert.ok(!plannerSkip.route.walk.includes("agy-claude"), "skipHostedPool removes saved agy-claude from walk");
+
+  const plannerDirect = roleSpawnProfile("Planner", {
+    roles: plannerAgySaved, stakes: "normal", caps: ["claude"], directClaude: true,
+  });
+  assert.equal(plannerDirect.route.provider, "antigravity-cli", "directClaude filters saved agy-claude when direct claude is capped");
+  assert.ok(!plannerDirect.route.walk.includes("agy-claude"), "directClaude removes saved agy-claude from walk");
 });
