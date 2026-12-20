@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -512,4 +512,49 @@ test("idea-2975 P1 H4: identical target files skip backup+rename so unchanged ru
     true,
     "changed server/serve.mjs must still be promoted",
   );
+});
+
+test("idea-2975 P2 r3 H2: pruneOldDistAssets refuses symlinked owned-assets ledger and aborts cleanly", () => {
+  const outside = tmp();
+  const outsideFile = join(outside, "precious.json");
+  writeFileSync(outsideFile, '{"keep":"untouched"}');
+
+  const rt = tmp();
+  mkdirSync(join(rt, "dist", "assets"), { recursive: true });
+  const oldAsset = join(rt, "dist", "assets", "old-DeadBeef1.js");
+  writeFileSync(oldAsset, "old-chunk");
+  const ledgerPath = join(rt, DIST_OWNED_ASSETS_FILE);
+  symlinkSync(outsideFile, ledgerPath);
+
+  const pruned = pruneOldDistAssets(rt, ["dist/assets/app-A1b2C3d4.js"], { keepBuilds: 1, maxAgeMs: 0 });
+  assert.deepEqual(pruned, [], "pruning must abort cleanly when ledger is a symlink");
+  assert.equal(readFileSync(outsideFile, "utf8"), '{"keep":"untouched"}', "symlink target must never be overwritten");
+  assert.equal(lstatSync(ledgerPath).isSymbolicLink(), true, "symlinked ledger must not be replaced");
+  assert.equal(existsSync(oldAsset), true, "old asset must not be pruned when ledger update aborts");
+  assert.equal(
+    readdirSync(rt).some((name) => name.includes(".tmp-")),
+    false,
+    "no leftover temp ledger files after abort",
+  );
+});
+
+test("idea-2975 P2 r3 M1: extractDistIndexAssetRefs ignores data-href and data-src attributes", () => {
+  assert.deepEqual(
+    extractDistIndexAssetRefs(
+      '<a data-href="/assets/absent.svg" data-src="/assets/absent.png" href="/assets/real-Ab12Cd34.css">x</a><script src="/assets/app-Ef56Gh78.js"></script>',
+    ),
+    ["dist/assets/app-Ef56Gh78.js", "dist/assets/real-Ab12Cd34.css"],
+  );
+
+  const dir = makeRepo();
+  const { runtime, env } = makeEnv();
+  put(dir, "dist/assets/app-V1a2B3c4.js", "v1");
+  put(
+    dir,
+    "dist/index.html",
+    '<div data-href="/assets/absent.svg" data-src="/assets/absent.png"></div><script src="/assets/app-V1a2B3c4.js"></script>',
+  );
+  const res = syncRuntimeDir(dir, { env });
+  assert.equal(res.synced, true, "data-href/data-src pointing to absent assets must not fail staged asset verification");
+  assert.equal(existsSync(join(runtime, "dist", "index.html")), true);
 });

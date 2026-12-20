@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -202,7 +202,7 @@ function listRegularFilesNoSymlinks(dir, base, out = []) {
 export function extractDistIndexAssetRefs(html) {
   const refs = new Set();
   const text = String(html ?? "");
-  for (const m of text.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
+  for (const m of text.matchAll(/(?:^|\s)(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
     const raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
     if (!raw) continue;
     const clean = raw.split(/[?#]/, 1)[0];
@@ -228,7 +228,17 @@ export function orderSyncFiles(files) {
   });
 }
 
+function isRegularFileOrMissing(path) {
+  try {
+    const st = lstatSync(path);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch (err) {
+    return err?.code === "ENOENT";
+  }
+}
+
 function readOwnedDistAssets(ledgerPath) {
+  if (!isRegularFileOrMissing(ledgerPath)) return null;
   const raw = readJson(ledgerPath);
   const list = Array.isArray(raw) ? raw : Array.isArray(raw?.assets) ? raw.assets : [];
   const owned = new Set();
@@ -240,15 +250,36 @@ function readOwnedDistAssets(ledgerPath) {
   return owned;
 }
 
-function writeOwnedDistAssets(ledgerPath, ownedSet, at) {
-  const payload = JSON.stringify({ version: 1, updatedAt: at, assets: [...ownedSet].sort() }, null, 2);
-  const tmpPath = `${ledgerPath}.tmp-${process.pid}`;
+function writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime) {
+  let realParent;
   try {
-    writeFileSync(tmpPath, payload, "utf8");
-    renameSync(tmpPath, ledgerPath);
+    realParent = realpathSync(dirname(ledgerPath));
   } catch {
+    return false;
+  }
+  if (realParent !== realRuntime && !isStrictlyInside(realRuntime, realParent)) return false;
+  if (!isRegularFileOrMissing(ledgerPath)) return false;
+
+  const payload = JSON.stringify({ version: 1, updatedAt: at, assets: [...ownedSet].sort() }, null, 2);
+  const tmpPath = `${ledgerPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  let fd;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    writeFileSync(fd, payload, "utf8");
+    closeSync(fd);
+    fd = undefined;
+    if (!isRegularFileOrMissing(ledgerPath)) {
+      try { rmSync(tmpPath, { force: true }); } catch {}
+      return false;
+    }
+    renameSync(tmpPath, ledgerPath);
+    return true;
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
     try { rmSync(tmpPath, { force: true }); } catch {}
-    try { writeFileSync(ledgerPath, payload, "utf8"); } catch {}
+    return false;
   }
 }
 
@@ -293,8 +324,9 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
   // Update sync-owned assets ledger: record every asset synced from this Vite build.
   const ledgerPath = join(runtimeDir, DIST_OWNED_ASSETS_FILE);
   const ownedSet = readOwnedDistAssets(ledgerPath);
+  if (ownedSet === null) return [];
   for (const rel of normalized) ownedSet.add(rel);
-  writeOwnedDistAssets(ledgerPath, ownedSet, at);
+  if (!writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime)) return [];
 
   const histPath = join(runtimeDir, DIST_ASSET_HISTORY_FILE);
   const prev = readJson(histPath);
@@ -348,7 +380,7 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     } catch {}
   }
   if (removed.length) {
-    writeOwnedDistAssets(ledgerPath, ownedSet, at);
+    writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime);
   }
   return removed.sort();
 }
@@ -634,15 +666,19 @@ export function importGraph(repoRoot) {
 }
 
 const isUiInput = (p, graph) => !isTestFile(p) && (p.startsWith("src/") || p.startsWith("public/") || UI_FILES.has(p) || !!graph?.ui?.has(p));
+const isRunnerHashedMjs = (p) => p.startsWith("runner/") && p.endsWith(".mjs");
 
 /** Fallback for an undeclared merge: what its changed paths need, by directory and by the import graph (importGraph). */
 export function inferLiveNeeds(paths, graph = {}) {
   const out = new Set();
   for (const p of paths) {
+    // Align with RR1 (`runner/server.mjs` hashRunnerFiles): every `runner/**/*.mjs` (including `*.test.mjs`)
+    // and anything in the runner import closure requires a runner restart, so classify before skipping tests.
+    if (isRunnerHashedMjs(p) || graph.runner?.has(p)) out.add("runner-restart");
     if (isTestFile(p)) continue;
     if (isUiInput(p, graph)) out.add("build").add("frontend-reload");
     if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || graph.server?.has(p)) out.add("server-restart");
-    if (p.startsWith("runner/") || graph.runner?.has(p)) out.add("runner-restart");
+    if (p.startsWith("runner/")) out.add("runner-restart");
   }
   return [...out].sort();
 }
@@ -658,7 +694,7 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
   let raw;
   try {
     git(repoRoot, "merge-base", "--is-ancestor", from, to);
-    raw = git(repoRoot, "log", "--first-parent", "--diff-merges=first-parent", "--name-only",
+    raw = git(repoRoot, "log", "--first-parent", "--diff-merges=first-parent", "--name-only", "-z",
       `--format=%x1e%H%x1f%(trailers:key=${LIVE_NEEDS_TRAILER},valueonly,separator=%x2C,unfold)%x1f`, `${from}..${to}`);
   } catch {
     return { ok: false, reason: `${short(from)} is not an ancestor of ${to}` };
@@ -672,7 +708,7 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
   for (const chunk of chunks) {
     const [sha, trailer = "", rest = ""] = chunk.split("\x1f");
     const commit = short(sha);
-    const paths = rest.split("\n").map((l) => l.trim()).filter(Boolean);
+    const paths = rest.replace(/^\0+/, "").replace(/^\n+/, "").split("\0").filter(Boolean);
     const inferred = inferLiveNeeds(paths, graph);
     const declared = trailer.trim() ? parseLiveNeeds(trailer) : null;
     for (const value of declared?.unknown ?? []) unknown.push({ commit, value });
@@ -729,7 +765,7 @@ export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph =
   let paths;
   try {
     base = git(repoRoot, "merge-base", prev, head);
-    paths = git(repoRoot, "diff", "--name-only", prev, head).split("\n").map((l) => l.trim()).filter(Boolean);
+    paths = git(repoRoot, "diff", "--name-only", "--no-renames", "-z", prev, head).split("\0").filter(Boolean);
   } catch {
     return conservative(`previous sync ${short(prev)} is not in this repo's history`);
   }

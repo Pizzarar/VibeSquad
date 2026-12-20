@@ -359,3 +359,56 @@ test("idea-2975 P2: sync-runtime downgrades inferred unnecessary runner-restart,
   const liveNoBase = liveNeedsSince(dir, null, tip2);
   assert.ok(liveNoBase.needs["runner-restart"]?.length, "missing baseline must fail closed and keep runner-restart");
 });
+
+test("idea-2975 P2 r3 H1: JS line terminators (\\r, \\u2028, \\u2029) end // comments before computed import()", () => {
+  for (const [label, sep] of [
+    ["bare CR (\\r)", "\r"],
+    ["LINE SEPARATOR (\\u2028)", "\u2028"],
+    ["PARAGRAPH SEPARATOR (\\u2029)", "\u2029"],
+  ]) {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, `line-comment ${label}`, {
+      "runner/runner.mjs": `// comment${sep}export async function load(expr) { return await import(expr); }\nexport const run = 1;\n`,
+    });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true, `${label}: must require runner restart`);
+    assert.equal(r.failClosed, true, `${label}: must fail closed on computed import(expr)`);
+    assert.match(r.reason, /computed\/dynamic import/);
+
+    const tipBetween = commit(dir, `line-comment between import and paren ${label}`, {
+      "runner/runner.mjs": `export async function load(expr) { return await import // note${sep}(expr); }\nexport const run = 1;\n`,
+    });
+    const rBetween = runnerRestartNeeded(tip, tipBetween, { repoRoot: dir });
+    assert.equal(rBetween.needed, true, `${label} between import and (: must require runner restart`);
+    assert.equal(rBetween.failClosed, true, `${label} between import and (: must fail closed`);
+    assert.match(rBetween.reason, /computed\/dynamic import/);
+  }
+});
+
+test("idea-2975 P2 r3 M2: non-ASCII runner/résumé.mjs (NUL-delimited git paths) and runner/sample.test.mjs require runner-restart", () => {
+  const { dir, base } = makeRunnerRepo();
+
+  // 1. Non-ASCII path `runner/résumé.mjs` must not be C-quoted by git diff / git log
+  const tipUnicode = commit(dir, "add unicode runner file", {
+    "runner/résumé.mjs": "export const resume = 1;\n",
+  });
+  const rUnicode = runnerRestartNeeded(base, tipUnicode, { repoRoot: dir });
+  assert.equal(rUnicode.needed, true, "runner/résumé.mjs must require runner restart");
+  assert.deepEqual(rUnicode.changed, ["runner/résumé.mjs"]);
+
+  const liveUnicode = liveNeedsSince(dir, base, tipUnicode);
+  assert.ok(liveUnicode.needs["runner-restart"]?.length, "liveNeedsSince must require runner-restart for runner/résumé.mjs");
+  assert.equal(liveUnicode.runnerRestartTrimmed, undefined);
+
+  // 2. `runner/sample.test.mjs` is hashed by RR1 (runner/**/*.mjs) and must trigger runner-restart in liveNeedsSince
+  const tipRunnerTest = commit(dir, "add runner test mjs", {
+    "runner/sample.test.mjs": "export const t = 1;\n",
+  });
+  const rTest = runnerRestartNeeded(tipUnicode, tipRunnerTest, { repoRoot: dir });
+  assert.equal(rTest.needed, true, "runner/sample.test.mjs must require runner restart");
+  assert.deepEqual(rTest.changed, ["runner/sample.test.mjs"]);
+
+  const liveTest = liveNeedsSince(dir, tipUnicode, tipRunnerTest);
+  assert.ok(liveTest.needs["runner-restart"]?.length, "liveNeedsSince must require runner-restart for runner/sample.test.mjs");
+  assert.equal(liveTest.runnerRestartTrimmed, undefined);
+});

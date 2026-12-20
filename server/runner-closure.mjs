@@ -57,6 +57,7 @@ export function defaultGitCatFileBatch(repoRoot, specs) {
 const STATIC_IMPORT_RE = /(?:^|[\s;{}])(?:import\s+(?:type\s+)?(?:[^;'"`]*?\s+from\s+)?|export\s+(?:type\s+)?(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s+from\s+)["'](\.\.?\/[^"']+)["']/g;
 
 const IDENT_CHAR_RE = /[\w$]/;
+const isLineTerminator = (ch) => ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
 const NON_CALL_PREV_WORDS = new Set(["function", "const", "let", "var", "class", "async", "get", "set"]);
 const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
 const REGEX_PREV_KEYWORDS = new Set([
@@ -96,10 +97,10 @@ function scanModuleSource(source) {
     let i = idx;
     while (i < n) {
       const c = s[i];
-      if (c === " " || c === "\t" || c === "\r" || c === "\n") { i++; continue; }
+      if (c === " " || c === "\t" || isLineTerminator(c)) { i++; continue; }
       if (c === "/" && s[i + 1] === "/") {
         i += 2;
-        while (i < n && s[i] !== "\n") i++;
+        while (i < n && !isLineTerminator(s[i])) i++;
         continue;
       }
       if (c === "/" && s[i + 1] === "*") {
@@ -160,13 +161,13 @@ function scanModuleSource(source) {
 
   while (i < n) {
     const c = s[i];
-    if (c === " " || c === "\t" || c === "\r" || c === "\n") { i++; continue; }
+    if (c === " " || c === "\t" || isLineTerminator(c)) { i++; continue; }
 
     // Line comment
     if (c === "/" && s[i + 1] === "/") {
       const start = i;
       i += 2;
-      while (i < n && s[i] !== "\n") i++;
+      while (i < n && !isLineTerminator(s[i])) i++;
       markCommentRange(start, i);
       continue;
     }
@@ -201,9 +202,9 @@ function scanModuleSource(source) {
         let closed = false;
         while (i < n) {
           const ch = s[i];
-          if (ch === "\n" || ch === "\r") break;
+          if (isLineTerminator(ch)) break;
           if (ch === "\\") {
-            if (i + 1 >= n || s[i + 1] === "\n" || s[i + 1] === "\r") break;
+            if (i + 1 >= n || isLineTerminator(s[i + 1])) break;
             i += 2;
             continue;
           }
@@ -421,7 +422,7 @@ function scanModuleSource(source) {
       }
       return false;
     };
-    const RAW_CALL_RE = /(?:^|[^\w$])(import|require)(?=\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\n]*\n\s*)*\()/g;
+    const RAW_CALL_RE = /(?:^|[^\w$])(import|require)(?=\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]\s*)*\()/g;
     for (const m of s.matchAll(RAW_CALL_RE)) {
       const word = m[1];
       const pos = m.index + m[0].length - word.length;
@@ -634,7 +635,7 @@ export function runnerRestartNeeded(fromSha, toSha, {
 
   let diffOut;
   try {
-    diffOut = git(repoRoot, "diff", "--name-only", "--no-renames", from, to);
+    diffOut = git(repoRoot, "diff", "--name-only", "--no-renames", "-z", from, to);
   } catch (err) {
     return {
       needed: true,
@@ -645,7 +646,7 @@ export function runnerRestartNeeded(fromSha, toSha, {
     };
   }
 
-  const diffPaths = diffOut.split("\n").map((l) => l.trim()).filter(Boolean);
+  const diffPaths = diffOut.split("\0").filter(Boolean);
 
   const manifestChanges = diffPaths.filter((p) => DEP_MANIFEST_RE.test(p)).sort();
   if (manifestChanges.length) {
