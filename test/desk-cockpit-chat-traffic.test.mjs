@@ -46,6 +46,12 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     { type: "input", text: identicalText, owner: true },
     // This arrived during the owner's turn, so its turnOwner is also "owner".
     { type: "input", text: identicalText, senderId: "rn-feature-lead" },
+    { type: "thought", text: "Compare the two changes." },
+    { type: "tool", phase: "call", id: "read", name: "Read", input: { path: "changes.md" } },
+    { type: "tool", phase: "result", id: "read" },
+    { type: "tool", phase: "call", id: "test", name: "Bash", input: { command: "npm test" } },
+    { type: "tool", phase: "result", id: "test" },
+    { type: "error", message: "Visible timeline error" },
     { type: "output", text: "I’ll review the changes." },
     { type: "turn_done" },
     { type: "input", text: "Lane review complete", senderId: "rn-feature-buddy" },
@@ -54,6 +60,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     { type: "input", text: "Background work completed", owner: true, origin: "bg-wake" },
     { type: "input", text: "Watch w-abcdef12 complete", owner: true, serverPing: true },
     { type: "input", text: "Watch w-abcdef12 complete", owner: true },
+    { type: "output", text: "```vs:decision\nsummary: Review these changes?\ndo: Approve\n```" },
   ].map((event, seq) => ({ ...event, seq, ts: 1700000000000 + seq }));
 
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
@@ -93,6 +100,27 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     await matchingBubbles.first().waitFor();
     assert.equal(await matchingBubbles.count(), 1);
     assert.ok(await chat.getByText("I’ll review the changes.").isVisible());
+    await chat.getByTestId("decision-card-pin").getByText("Review these changes?").waitFor();
+    assert.ok(await chat.getByText("Visible timeline error").isVisible());
+    const work = chat.getByRole("button", { name: "Thinking & 2 tools", exact: true });
+    const thinking = chat.getByTestId("tl-reasoning-row");
+    const tools = chat.locator(".shell-v2-chat-tool > summary");
+    assert.equal(await work.count(), 1);
+    assert.equal(await work.getAttribute("aria-expanded"), "false");
+    assert.equal(await thinking.count(), 0);
+    assert.equal(await tools.count(), 0);
+    await work.click();
+    assert.equal(await work.getAttribute("aria-expanded"), "true");
+    assert.equal(await thinking.count(), 1);
+    assert.equal(await tools.count(), 2);
+    await work.click();
+    assert.equal(await work.getAttribute("aria-expanded"), "false");
+    assert.equal(await thinking.count(), 0);
+    assert.equal(await tools.count(), 0);
+    await work.press("Space");
+    assert.equal(await work.getAttribute("aria-expanded"), "true");
+    await work.press("Enter");
+    assert.equal(await work.getAttribute("aria-expanded"), "false");
     const watchBubbles = chat.locator(".tl-user").filter({ hasText: "Watch w-abcdef12 complete" });
     assert.equal(await watchBubbles.count(), 1);
     assert.equal(await fold.getAttribute("aria-expanded"), "false");

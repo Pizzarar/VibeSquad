@@ -38,7 +38,7 @@ import { noteTimelineOffers, useLooksDoneId } from "./PinGrid";
 import { isDecisionDismissed, refreshDismissedCards, dismissedVersion, subscribeDismissed } from "./pinActions";
 import { CouncilGuestCard } from "./CouncilGuestCard";
 import { placeGuests, type CouncilAsk } from "./councilAsk";
-import { decodeChatTransfer, findContextEntry, logDecisionCommand, messageSourceRef } from "./contextChipLogic";
+import { decodeChatTransfer, findContextEntry, messageSourceRef } from "./contextChipLogic";
 import { useContextAnswer } from "./chatContext";
 import { SourceChatChip } from "./ContextChip";
 import { openApplyToPromise } from "./ApplyToPromiseSheet";
@@ -1502,20 +1502,26 @@ function ToolRunRow({
   }, [pendingJumpSeq, run]);
   const firstSeq = run.entries[0]?.seqStart ?? run.startIndex;
   const boring = useBoringTimeline();
-  const toolSummary = boring ? summarizeTools(run.entries.map((x) => x.item)) : run.label;
+  const tools = run.entries.filter(({ item }) => item?.type === "tool_call");
+  const thinking = tools.length < run.count;
+  const toolCount = `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
+  const compactSummary = thinking ? (tools.length ? `Thinking & ${toolCount}` : "Thinking") : toolCount;
+  const toolSummary = compactOverlordChat ? compactSummary : boring ? summarizeTools(tools.map((x) => x.item)) : run.label;
+  const Toggle = compactOverlordChat ? "button" : "div";
   return (
     <>
       {!expanded && <i hidden data-tl-seq={firstSeq} />}
-      <div
+      <Toggle
+        type={compactOverlordChat ? "button" : undefined}
         data-testid="tl-tool-run"
         data-vs-run={run.entries.map((x) => String(x.seqStart ?? x.timestamp ?? x.item?.callId ?? "").replace(/\s/g, "")).join(" ")}
-        role="button"
-        tabIndex={0}
+        role={compactOverlordChat ? undefined : "button"}
+        tabIndex={compactOverlordChat ? undefined : 0}
         aria-expanded={expanded}
         title={compactOverlordChat ? toolSummary : undefined}
         className="tl tl-tool tl-cursor"
         onClick={onToggle}
-        onKeyDown={(ev) => {
+        onKeyDown={compactOverlordChat ? undefined : (ev) => {
           if (toolRunToggleKey(ev.key)) {
             ev.preventDefault();
             onToggle();
@@ -1523,7 +1529,9 @@ function ToolRunRow({
         }}
       >
         <span aria-hidden="true" className="tl-cursor">{expanded ? "▾" : "▸"}</span>{" "}
-        {boring ? (
+        {compactOverlordChat ? (
+          <span className="boring-toolgroup-summary">{toolSummary}</span>
+        ) : boring ? (
           <span className="boring-toolgroup-summary" data-testid="boring-toolgroup-summary">
             {run.entries.some((x) => isFailedTool(x.item, x.item?.detail ?? {})) ? null : <span className="bt-sum-ok" aria-label="all ok">✓ </span>}
             {toolSummary.split(" · ").map((seg, i) => (
@@ -1536,7 +1544,7 @@ function ToolRunRow({
             {run.truncatedNames && <span className="muted"> · {run.truncatedNames}</span>}
           </>
         )}
-      </div>
+      </Toggle>
       {expanded &&
         run.entries.map((entry, k) => {
           const idx = run.startIndex + k;
@@ -1572,7 +1580,6 @@ type BackstageRun = { key: string; count: number };
 
 function hasOwnerCallout({ item }: Entry): boolean {
   if (["needs-you", "needs_you", "decision"].includes(item?.type)) return true;
-  if (item?.type === "tool_call" && logDecisionCommand(item.detail)) return true;
   const text = item?.text;
   return typeof text === "string" && /vs:/i.test(text) && tokenizeMarkdown(text).some(
     (token) => token.type === "code_block" && (
@@ -1581,7 +1588,7 @@ function hasOwnerCallout({ item }: Entry): boolean {
   );
 }
 
-function backstageRuns(entries: Entry[]): Map<Entry, BackstageRun> {
+function backstageRuns(entries: Entry[], compactOverlordChat: boolean): Map<Entry, BackstageRun> {
   const runs = new Map<Entry, BackstageRun>();
   let run: BackstageRun | undefined;
   const providerSwitch = entries.findIndex((entry) => entry.item?.type === "provider_switch");
@@ -1594,7 +1601,8 @@ function backstageRuns(entries: Entry[]): Map<Entry, BackstageRun> {
       run = undefined;
     } else {
       const turn = entries.slice(start, end);
-      if (turn.some(hasOwnerCallout)) {
+      if (turn.some(entry => hasOwnerCallout(entry) || (compactOverlordChat &&
+        (entry.item?.type === "error" || isFailedTool(entry.item))))) {
         run = undefined;
       } else {
         run ??= { key: `${start < providerSwitch ? "previous" : "current"}:${first.seqStart ?? start}`, count: 0 };
@@ -1687,7 +1695,7 @@ export function Timeline({
   const filtered = useMemo(() => filterEntries(base, filter), [base, filter]);
   const backstage = useMemo(() => {
     if (!backstageEnabled) return null;
-    const runs = backstageRuns(base);
+    const runs = backstageRuns(base, compactOverlordChat);
     if (compactOverlordChat) {
       for (const entry of runs.keys()) {
         if (agentTrafficSender(entry)) runs.delete(entry);
@@ -1697,6 +1705,7 @@ export function Timeline({
   }, [backstageEnabled, base, compactOverlordChat]);
   const shown = useMemo(() => groupToolRuns(filtered, compactOverlordChat || collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
+    compactOverlordChat,
   ), [filtered, collapseTools, backstage, compactOverlordChat]);
   const agentTraffic = shown.flatMap((row, index) =>
     compactOverlordChat && row.kind === "entry" && agentTrafficSender(row.entry) ? [index] : [],

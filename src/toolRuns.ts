@@ -1,4 +1,4 @@
-// Pure helpers for folding consecutive successful tool_call entries into a single compact run (PLAN_CHAT_ROOM C1).
+// Pure helpers for folding consecutive successful tool calls, plus thinking in compact chat.
 // Only finished-OK tool calls (completed/done/success/no status, non-failed, non-sub-agent) are eligible to fold;
 // any running, in-progress, pending, awaiting-permission, waiting, or queued call stays visible and breaks the run.
 
@@ -111,21 +111,23 @@ export function groupToolRuns<E extends ToolEntry>(
   collapseToolCalls = true,
   maxNames = 3,
   sameGroup?: (first: E, next: E) => boolean,
+  includeReasoning = false,
 ): ToolRunGroup<E>[] {
   if (!collapseToolCalls) {
     return entries.map((entry, index) => ({ kind: "entry", entry, index }));
   }
+  const isFoldable = (entry: E) => (includeReasoning && entry?.item?.type === "reasoning") || isFoldableToolEntry(entry);
   const out: ToolRunGroup<E>[] = [];
   let i = 0;
   while (i < entries.length) {
-    if (!isFoldableToolEntry(entries[i])) {
+    if (!isFoldable(entries[i])) {
       out.push({ kind: "entry", entry: entries[i], index: i });
       i++;
       continue;
     }
     const startIndex = i;
     const run: E[] = [];
-    while (i < entries.length && isFoldableToolEntry(entries[i]) &&
+    while (i < entries.length && isFoldable(entries[i]) &&
       (i === startIndex || !sameGroup || sameGroup(entries[startIndex], entries[i]))) {
       run.push(entries[i]);
       i++;
@@ -133,7 +135,7 @@ export function groupToolRuns<E extends ToolEntry>(
     if (run.length === 1) {
       out.push({ kind: "entry", entry: run[0], index: startIndex });
     } else {
-      const names = uniqueToolNames(run);
+      const names = uniqueToolNames(run.filter(entry => entry.item?.type === "tool_call"));
       const truncatedNames = formatToolNames(names, maxNames);
       const label = formatToolRunLabel(run.length, names, maxNames);
       out.push({
