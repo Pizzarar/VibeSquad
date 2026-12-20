@@ -9,10 +9,14 @@ import {
 } from "./wireframeStationLogic";
 import { getWireframe, putWireframe } from "./wireframeApi";
 import type { GridKind } from "./wireframeGrid";
+import { builtLayoutFor, builtOnlyNotes, diffLayouts, diffToast, type Mismatch } from "./wireframeDiff";
 
 export type WireframeBodyProps = { project: string; screenId?: string; artifactId?: string };
 export const DEFAULT_SCREEN = "settings";
 const onCls = (b: boolean) => (b ? "on" : "");
+/** A real pane host is mounted when its tab strip is in the document. `openAgent` only edits the panes store, so it cannot tell us (panes.ts is not touched). */
+export const paneHostMounted = (doc: { querySelector(sel: string): unknown } | null | undefined): boolean => !!doc?.querySelector('.pane-tabs[role="tablist"]');
+export const BP_NO_HOST = "No pane is open to show Blueprint here.";
 
 function Mini({ cols, rows, boxes, h }: { cols: number; rows: number; boxes: readonly Box[]; h: number }) {
   return (
@@ -34,6 +38,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const [importing, setImporting] = useState(false);
   const [importText, setImportText] = useState("");
   const [importErr, setImportErr] = useState<string[]>([]);
+  const [diff, setDiff] = useState<{ on: boolean; nobuilt: boolean; dismissed: boolean }>({ on: false, nobuilt: false, dismissed: false });
   const [copied, setCopied] = useState<string | null>(null);
   const d = st.data;
   const rootRef = useRef<HTMLDivElement>(null), titleFocus = useRef(false);
@@ -63,6 +68,25 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const specErrors = useMemo(() => (showBrief && briefMode === "json" ? specErrorsOf(name, d.cols, d.rows, shown) : []), [showBrief, briefMode, name, d.cols, d.rows, shown]);
   const briefText = showBrief ? (briefMode === "json" ? exportJSON(name, d.cols, d.rows, shown) : exportBrief(name, d.cols, d.rows, shown)) : "";
 
+  const built = useMemo(() => (diff.on ? builtLayoutFor(screenId, d.boxes, d.cols, d.rows) : null), [diff.on, screenId, d.boxes, d.cols, d.rows]);
+  const mism = useMemo<Mismatch[] | null>(() => (built ? diffLayouts(d.boxes, built) : null), [built, d.boxes]);
+  const diffs = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.note])) : undefined), [mism, yours]);
+  const diffNotes = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.notes])) : undefined), [mism, yours]);
+  const builtOnly = useMemo(() => builtOnlyNotes(mism), [mism]);
+  // The sentence is derived on every render, so the mismatch count follows edits made while diff is on.
+  const diffNote = !yours || diff.dismissed ? null : diff.nobuilt ? diffToast(name, null) : mism ? diffToast(name, mism) : null;
+  const showBanner = !!diffNote || (diff.on && yours && !diff.dismissed && builtOnly.length > 0);
+  const [bpMsg, setBpMsg] = useState<string | null>(null);
+  const openBlueprint = () => {
+    if (!paneHostMounted(typeof document === "undefined" ? null : document)) { setBpMsg(BP_NO_HOST); return; } // standalone ?wireframe: nothing could show it
+    void import("./panes").then((m) => { m.openAgent("station:blueprint"); setBpMsg(m.isShown(m.getPanes(), "station:blueprint") ? null : BP_NO_HOST); }, () => setBpMsg("Could not open Blueprint."));
+  };
+  // The box carrying the screenId can be deleted while diff is on: built goes null, so drop the diff state rather than leave the button pressed.
+  useEffect(() => { if (diff.on && !built) setDiff({ on: false, nobuilt: false, dismissed: false }); }, [diff.on, built]);
+  const toggleDiff = () => {
+    if (diff.on) { setDiff({ on: false, nobuilt: false, dismissed: false }); return; }
+    setDiff(builtLayoutFor(screenId, d.boxes, d.cols, d.rows) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false });
+  };
   const add = useCallback((kind: GridKind, at?: [number, number]) => { if (yours) dispatch({ type: "add", kind, id: freshId(d.boxes), at }); }, [yours, d.boxes]);
   const rect = useCallback((id: string, r: Rect, verb: "Moved" | "Resized") => dispatch({ type: "setRect", id, rect: r, verb }), []);
   const select = useCallback((id: string) => dispatch({ type: "select", id }), []);
@@ -108,11 +132,13 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
         <span className={`wf-chip wf-sync ${syncState === "synced" ? "landed" : syncState === "unsaved" ? "err" : "local"}`} data-testid="wf-sync">{syncChipText(syncState)}</span>
         <span className="wf-grow" />
         <button type="button" className={`wf-btn sm${showPk ? " warn" : ""}`} aria-pressed={showPk} onClick={() => setShowPk(!showPk)}>Empty space {100 - pct}%</button>
-        <button type="button" className="wf-btn sm" disabled title="Mockup vs built diff: coming in a later unit" data-testid="wf-diff">Diff vs built</button>
+        <button type="button" className={`wf-btn sm${diff.on ? " danger" : ""}`} aria-pressed={diff.on} onClick={toggleDiff} data-testid="wf-diff">Diff vs built</button>
+        <button type="button" className="wf-btn sm" onClick={openBlueprint} title="Open the Blueprint station: the live map of screens" data-testid="wf-blueprint">Open in Blueprint</button>
         <button type="button" className={`wf-btn sm${showBrief ? " go" : ""}`} aria-pressed={showBrief} onClick={() => setShowBrief(!showBrief)}>Agent brief</button>
         <button type="button" className="wf-btn sm primary" onClick={() => dispatch({ type: "pin" })}>{d.pinned ? "Unpin" : "Pin as layout"}</button>
       </div>
 
+      {bpMsg ? <div className="wf-toast top" role="status" data-testid="wf-bp-toast"><span>{bpMsg}</span><button type="button" className="wf-lnk" onClick={() => setBpMsg(null)}>Dismiss</button></div> : null}
       <div className="wf-main">
         <section className="wf-panel wf-stamps">
           <div className="wf-ph">Boxes<span className="wf-grow" /><span className="wf-xs dim">click or drag in</span></div>
@@ -145,8 +171,17 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
               <button type="button" className="wf-btn sm primary" onClick={() => { dispatch({ type: "adopt", riffId: riff.id }); setView("yours"); }}>Use this layout</button>
             </div>
           ) : null}
+          {showBanner ? (
+            <div className="wf-dban" role="status" data-testid="wf-diff-toast">
+              <div className="wf-dbt">
+                {diffNote ? <span>{diffNote}</span> : null}
+                {diff.on && builtOnly.length ? <ul data-testid="wf-diff-builtonly"><li className="wf-dlab">Only in the build:</li>{builtOnly.map((n, i) => <li key={`${i}:${n}`}>{n}</li>)}</ul> : null}
+              </div>
+              <button type="button" className="wf-lnk" onClick={() => setDiff({ ...diff, dismissed: true })}>Dismiss</button>
+            </div>
+          ) : null}
           <WireframeCanvas
-            cols={d.cols} rows={d.rows} boxes={shown} selId={sel?.id ?? null} readOnly={!yours} overlaps={ov} pockets={pk}
+            cols={d.cols} rows={d.rows} boxes={shown} selId={sel?.id ?? null} readOnly={!yours} overlaps={ov} pockets={pk} diffs={diffs} diffNotes={diffNotes}
             onSelect={select} onDelete={del} onRect={rect} onDraw={(r) => { titleFocus.current = true; dispatch({ type: "draw", id: freshId(d.boxes), rect: r }); }}
             onDrop={(k, x, y) => add(k, [x, y])} onFill={(i) => dispatch({ type: "fill", index: i, id: freshId(d.boxes) })} onPull={(i) => dispatch({ type: "pull", index: i })}
           />
@@ -189,6 +224,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
                 </select>
                 <textarea key={`n:${sel.id}:${sel.intent}`} className="wf-in wf-intent" rows={3} aria-label="Intent for agents" placeholder="What should go here, in a line or two" defaultValue={sel.intent}
                   onBlur={(e) => dispatch({ type: "intent", id: sel.id, value: e.target.value })} />
+                {diffNotes?.get(sel.id) ? <ul className="wf-dnotes" data-testid="wf-diff-inspector"><li className="wf-dlab">Differs in the build:</li>{diffNotes.get(sel.id)!.map((n) => <li key={n}>{n}</li>)}</ul> : null}
                 <div className="wf-lab"><span>Steer tags</span></div>
                 <div className="wf-rw wrap">
                   {STEER.map((t) => <button key={t} type="button" className={`wf-pre${sel.steer.includes(t) ? " on" : ""}`} aria-pressed={sel.steer.includes(t)} onClick={() => dispatch({ type: "tag", id: sel.id, tag: t })}>{t}</button>)}

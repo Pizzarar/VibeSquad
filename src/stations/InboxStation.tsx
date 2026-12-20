@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import { bustUrl } from "../boringBusts";
 import { sendInboxCardClient, triageInbox, useInboxCards } from "../IdeaInbox";
 import type { InboxCard } from "../types";
@@ -124,6 +124,25 @@ const FALLBACK_ITEMS: InboxItem[] = [
   },
 ];
 
+interface NoticeState {
+  text: string;
+  isError?: boolean;
+}
+
+function rollbackKey<T>(
+  setter: Dispatch<SetStateAction<Record<string, T>>>,
+  key: string,
+  prevHad: boolean,
+  prevVal: T,
+) {
+  setter((prev) => {
+    const next = { ...prev };
+    if (prevHad) next[key] = prevVal;
+    else delete next[key];
+    return next;
+  });
+}
+
 function formatAge(iso: string): string {
   const ms = Date.now() - Date.parse(iso);
   if (!Number.isFinite(ms) || ms < 0) return "now";
@@ -168,7 +187,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
     );
   }, [view, liveCards]);
 
-  const useLive = Boolean(view && teamLiveCards.length > 0);
+  const isSample = view == null;
 
   const [selectedId, setSelectedId] = useState<string>("p1");
   const [filter, setFilter] = useState<FilterKind>("all");
@@ -179,10 +198,10 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
   const [sentMap, setSentMap] = useState<Record<string, string>>({});
   const [commentsMap, setCommentsMap] = useState<Record<string, string[]>>({});
   const [draftComment, setDraftComment] = useState<string>("");
-  const [notice, setNotice] = useState<string>("");
+  const [notice, setNotice] = useState<NoticeState | null>(null);
 
   const allItems = useMemo<InboxItem[]>(() => {
-    const base = useLive ? teamLiveCards.map(mapLiveCard) : FALLBACK_ITEMS;
+    const base = isSample ? FALLBACK_ITEMS : teamLiveCards.map(mapLiveCard);
     return base
       .filter((item) => !archivedMap[item.id])
       .map((item) => ({
@@ -191,7 +210,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
         approved: approvedMap[item.id] ?? item.approved,
         sentToLane: sentMap[item.id] ?? item.sentToLane,
       }));
-  }, [useLive, teamLiveCards, archivedMap, parkedMap, approvedMap, sentMap]);
+  }, [isSample, teamLiveCards, archivedMap, parkedMap, approvedMap, sentMap]);
 
   const visibleItems = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -217,34 +236,53 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
   const parkedCount = allItems.filter((i) => i.parked).length;
 
   const handleApprove = async (item: InboxItem) => {
+    if (item.approved) return;
+    const prevHad = item.id in approvedMap;
+    const prevVal = approvedMap[item.id];
     setApprovedMap((prev) => ({ ...prev, [item.id]: true }));
-    setNotice("Build approved. It goes to the lane as a Promise.");
+    setNotice({ text: "Build approved. It goes to the lane as a Promise." });
     if (item.liveCard) {
       try {
         await triageInbox({ action: "update", cardId: item.id, patch: { status: "accepted" } });
-      } catch {
-        /* keep optimistic local state */
+      } catch (err) {
+        rollbackKey(setApprovedMap, item.id, prevHad, prevVal);
+        setNotice({
+          text: `Failed to approve: ${err instanceof Error ? err.message : "request failed"}`,
+          isError: true,
+        });
       }
     }
   };
 
   const handleSendToLane = async (item: InboxItem) => {
+    if (item.sentToLane) return;
+    const prevParkedHad = item.id in parkedMap;
+    const prevParkedVal = parkedMap[item.id];
+    const prevSentHad = item.id in sentMap;
+    const prevSentVal = sentMap[item.id];
     setParkedMap((prev) => ({ ...prev, [item.id]: false }));
     setSentMap((prev) => ({ ...prev, [item.id]: item.lane }));
-    setNotice(`Sent to ${item.lane}.`);
+    setNotice({ text: `Sent to ${item.lane}.` });
     if (item.liveCard) {
       try {
         await sendInboxCardClient({ cardId: item.id });
-      } catch {
-        /* keep optimistic local state */
+      } catch (err) {
+        rollbackKey(setParkedMap, item.id, prevParkedHad, prevParkedVal);
+        rollbackKey(setSentMap, item.id, prevSentHad, prevSentVal);
+        setNotice({
+          text: `Failed to send to ${item.lane}: ${err instanceof Error ? err.message : "request failed"}`,
+          isError: true,
+        });
       }
     }
   };
 
   const handlePark = async (item: InboxItem) => {
     const nextParked = !item.parked;
+    const prevHad = item.id in parkedMap;
+    const prevVal = parkedMap[item.id];
     setParkedMap((prev) => ({ ...prev, [item.id]: nextParked }));
-    setNotice(nextParked ? "Parked. It stays here without a nudge." : "Unparked.");
+    setNotice({ text: nextParked ? "Parked. It stays here without a nudge." : "Unparked." });
     if (item.liveCard) {
       try {
         await triageInbox({
@@ -252,20 +290,30 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
           cardId: item.id,
           patch: { parkedAt: nextParked ? new Date().toISOString() : undefined },
         });
-      } catch {
-        /* keep optimistic local state */
+      } catch (err) {
+        rollbackKey(setParkedMap, item.id, prevHad, prevVal);
+        setNotice({
+          text: `Failed to ${nextParked ? "park" : "unpark"}: ${err instanceof Error ? err.message : "request failed"}`,
+          isError: true,
+        });
       }
     }
   };
 
   const handleArchive = async (item: InboxItem) => {
+    const prevHad = item.id in archivedMap;
+    const prevVal = archivedMap[item.id];
     setArchivedMap((prev) => ({ ...prev, [item.id]: true }));
-    setNotice("Archived.");
+    setNotice({ text: "Archived." });
     if (item.liveCard) {
       try {
         await triageInbox({ action: "archive", cardId: item.id });
-      } catch {
-        /* keep optimistic local state */
+      } catch (err) {
+        rollbackKey(setArchivedMap, item.id, prevHad, prevVal);
+        setNotice({
+          text: `Failed to archive: ${err instanceof Error ? err.message : "request failed"}`,
+          isError: true,
+        });
       }
     }
   };
@@ -279,13 +327,18 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
       [selected.id]: [...(prev[selected.id] ?? []), text],
     }));
     setDraftComment("");
-    setNotice("Comment added.");
+    setNotice({ text: "Comment added." });
   };
 
   return (
     <div className="ib-root" data-testid="station-inbox-body">
       <div className="ib-bar">
         <div className="ib-bar-counts">
+          {isSample && (
+            <span className="ib-chip c-queued" title="Standalone preview sample items">
+              Sample
+            </span>
+          )}
           <span className="ib-chip c-wait">{proposalCount} proposals</span>
           <span className="ib-chip c-queued">{ideaCount} ideas</span>
           {parkedCount > 0 && <span className="ib-chip c-queued">{parkedCount} parked</span>}
@@ -332,7 +385,9 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
           </div>
           <div className="ib-bb ib-scr">
             {visibleItems.length === 0 ? (
-              <div className="ib-empty">No matching items.</div>
+              <div className="ib-empty">
+                {allItems.length === 0 ? "No items in inbox." : "No matching items."}
+              </div>
             ) : (
               visibleItems.map((item) => {
                 const isSelected = selected?.id === item.id;
@@ -446,10 +501,11 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
               </div>
 
               <div className="ib-acts">
-                {selected.proposal && (
+                {selected.kind === "Proposal" && (
                   <button
                     type="button"
                     className="ib-btn sm primary"
+                    disabled={selected.approved}
                     onClick={() => void handleApprove(selected)}
                   >
                     {selected.approved ? "Approved ✓" : "Approve the build"}
@@ -458,6 +514,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
                 <button
                   type="button"
                   className="ib-btn sm go"
+                  disabled={!!selected.sentToLane}
                   onClick={() => void handleSendToLane(selected)}
                 >
                   {selected.sentToLane ? `Sent to ${selected.sentToLane}` : "Send to lane"}
@@ -476,7 +533,12 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
                 >
                   Archive
                 </button>
-                {notice && <span className="ib-notice">{notice}</span>}
+                <span
+                  className={`ib-notice${notice?.isError ? " is-error" : ""}`}
+                  aria-live="polite"
+                >
+                  {notice?.text ?? ""}
+                </span>
               </div>
 
               <form className="ib-chatrow" onSubmit={handleCommentSubmit} autoComplete="off">

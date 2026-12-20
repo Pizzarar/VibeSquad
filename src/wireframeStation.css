@@ -23,6 +23,7 @@
 .wf-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 3px; font-size: 11.5px; font-weight: 650; white-space: nowrap; }
 .wf-chip.landed { background: var(--wf-mint-bg); color: var(--wf-mint); }
 .wf-chip.local { background: var(--wf-amber-bg); color: var(--wf-amber); }
+.wf-chip.err { background: var(--wf-coral-bg); color: var(--wf-coral); }
 .wf-sync { font-weight: 600; }
 .wf-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 4px; border: 1px solid var(--wf-line); background: var(--wf-p3); color: var(--wf-tx); font-weight: 600; cursor: pointer; box-shadow: var(--bevel); }
 .wf-btn:hover:not(:disabled) { filter: brightness(1.12); }
@@ -68,6 +69,7 @@
 .wf-ver { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--wf-line); border-radius: 4px; background: var(--wf-p1); color: var(--wf-tx2); font-size: 11px; cursor: pointer; }
 .wf-ver.on { border-color: var(--wf-mint); color: var(--wf-tx); }
 
+.wf-can { position: relative; }
 .wf-wrap { flex: 1 1 0; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 8px; background: var(--wf-inset); overflow: hidden; }
 .wf-grid { position: relative; flex: none; border: 1px solid var(--wf-line); border-radius: 4px; background-color: var(--wf-p1);
   background-image: linear-gradient(var(--wf-line) 1px, transparent 1px), linear-gradient(90deg, var(--wf-line) 1px, transparent 1px);
@@ -80,6 +82,19 @@
 .wf-box:hover { border-color: var(--wf-tx3); border-left-color: var(--kc); }
 .wf-box.on { border-color: var(--wf-mint); border-left-color: var(--kc); box-shadow: 0 0 0 1px var(--wf-mint); z-index: 3; }
 .wf-box.ovl { border-color: var(--wf-coral); border-left-color: var(--wf-coral); }
+.wf-box.dif { outline: 2px dashed var(--wf-coral); outline-offset: -4px; }
+.wf-box.dif:focus-visible { outline: 2px solid var(--wf-mint); outline-offset: 1px; }
+.wf-btn.danger { border-color: var(--wf-coral); color: var(--wf-coral); box-shadow: none; }
+.wf-btn.danger[aria-pressed="true"] { background: var(--wf-coral-bg); }
+/* The diff badge lives in the box header flow (never absolute), so it cannot cover the size label, note or tag pills. */
+.wf-diff { flex: none; min-width: 0; font-size: 11px; font-weight: 700; line-height: 16px; padding: 0 5px; border-radius: 3px; background: var(--wf-coral); color: var(--bg, #111); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 55%; }
+.wf-diff .wf-dt { display: none; }
+.wf-sz { flex: none; }
+.wf-dban { flex: none; display: flex; align-items: flex-start; gap: 10px; max-height: 72px; padding: 4px 10px; border-bottom: 1px solid var(--wf-line); background: var(--wf-p3); font-size: 12.5px; }
+.wf-dbt { flex: 1 1 auto; min-width: 0; max-height: 64px; overflow-y: auto; }
+.wf-dban .wf-lnk { flex: none; }
+.wf-dban ul, .wf-dnotes { margin: 0; padding-left: 16px; font-size: 11.5px; color: var(--wf-tx2); }
+.wf-dlab { list-style: none; margin-left: -16px; font-weight: 700; color: var(--wf-coral); }
 .wf-box.live { z-index: 4; opacity: .92; }
 .wf-bh { display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px 2px 3px; font-size: 12px; flex: none; background: linear-gradient(var(--wf-p3), transparent); }
 .wf-bh b { flex: 1 1 auto; font-weight: 650; }
@@ -118,6 +133,7 @@
 
 .wf-toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 20; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 24px); padding: 7px 12px; border-radius: 5px; border: 1px solid var(--wf-line); background: var(--wf-p3); box-shadow: var(--hard); font-size: 12.5px; }
 .wf-toast.top { bottom: auto; top: 44px; }
+/* Diff banner (.wf-dban) sits in flow above the canvas with a capped height (the list scrolls inside), so it never covers a box; the canvas refits under it. */
 
 @container wfst (max-width: 760px) {
   .wf-main { grid-template-columns: minmax(0, 1fr) 170px; grid-template-rows: auto minmax(0, 1fr); grid-template-areas: "stamps stamps" "can ins"; }
@@ -132,9 +148,15 @@
   .wf-main { flex: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto; grid-template-areas: "stamps" "can" "ins"; }
   .wf-wrap { flex: none; height: min(56vh, 360px); } /* the canvas keeps its height when the brief opens below it */
   .wf-ins { min-height: 220px; }
+  .wf-btn, .wf-btn.sm, .wf-sel, .wf-lnk { min-height: 44px; } /* touch targets; stamps and box handles stay small so the canvas keeps its density */
+  .wf-dban { max-height: 52px; } .wf-dbt { max-height: 44px; font-size: 11.5px; line-height: 1.25; }
   .wf-insb { flex: none; overflow: visible; }
 }
 @container wfbox (max-height: 64px) { .wf-note, .wf-tags { display: none; } }
+/* Big enough box: the badge spells out the first difference next to the chip (full text always in its title and the Inspector). */
+@container wfbox (min-height: 90px) and (min-width: 220px) { .wf-diff { flex: 0 1 auto; } .wf-diff .wf-dt { display: inline; } }
+@media (pointer: coarse) { .wf-btn, .wf-btn.sm, .wf-sel, .wf-lnk { min-height: 44px; } }
+.wf-pkt .wf-btn { min-height: 0; } /* pocket buttons stay compact on touch/narrow (after the 44px rules) */
 .wf-insb .wf-in { flex: none; }
 .wf-insb .wf-sel { height: 28px; }
 .wf-brief .wf-rw { flex-wrap: wrap; }

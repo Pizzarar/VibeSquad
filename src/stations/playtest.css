@@ -231,6 +231,7 @@
   color: var(--pt-tx3);
 }
 
+.ptgame:focus-visible,
 .pt-in:focus-visible,
 .pt-btn:focus-visible,
 .pt-item:focus-visible {
