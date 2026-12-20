@@ -154,7 +154,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const titleId = useId();
   const exploringTitle = useId();
   return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
-    data-empty={(empty && !exploring.length) || undefined} data-compact-error={(workspace && loadError && empty && !exploring.length) || undefined}>
+    data-empty={(empty && !exploring.length) || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
     <div className="shell-v2-track-heading">
       <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}>Promise track</h2>
