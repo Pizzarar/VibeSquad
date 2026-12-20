@@ -124,9 +124,9 @@ test("exhaustive: every legacy name and alias x every cap set x every stakes val
 test("golden rows and hop pins match the shipped profile definitions", () => {
   for (const [name, hop] of Object.entries(LEGACY_HOP_PROFILES)) {
     const p = DEFAULT_PACK_PROFILES.find((x) => x.name === name);
-    if (name === "Implement - Gemini (trial)") {
-      assert.equal(p, undefined); // user-file only
-      const g = GOLDEN.find((x) => x.name === name);
+    if (name === "Implement - Gemini" || name === "Implement - Gemini (trial)") {
+      assert.equal(p, undefined); // fallback/user-file only
+      const g = GOLDEN.find((x) => x.name === "Implement - Gemini (trial)");
       assert.deepEqual(hop, row(g.provider, g.model, g.effort, g.modeId));
       continue;
     }
@@ -243,8 +243,9 @@ test("cheap text ranks each role independently of direct caps", () => {
   assert.equal(DEFAULT_TIER_LADDER.opencode, undefined);
   for (const role of ["Implement", "Pre-check", "Work Order"]) {
     const cheap = caps => resolveRoute({ role, stakes: "mechanical", caps });
-    assert.equal(cheap([O, "deepseek"]).model, "gemini-helium-medium");
-    assert.equal(cheap([go]).model, "gemini-helium-medium");
+    const want = role === "Pre-check" ? "gemini-4-hydrogen-low" : "gemini-helium-medium";
+    assert.equal(cheap([O, "deepseek"]).model, want);
+    assert.equal(cheap([go]).model, want);
     assert.equal(cheap([go, A, "codex"]).model, "claude-haiku-5-5");
     assert.equal(cheap([go, A, C, "codex"]).capped, true);
   }
@@ -268,7 +269,8 @@ test("cheap Gemini stays in its pool through model caps and catalog fallbacks", 
       const route = roleSpawnProfile(role, {
         stakes: "mechanical", ...quota, advertisedModels: { [A]: { models: available.map(id => ({ id })) } },
       });
-      assert.deepEqual([route.profile.provider, route.profile.model], [A, expected], role);
+      const want = role === "Pre-check" && expected === helium ? hydrogen : expected;
+      assert.deepEqual([route.profile.provider, route.profile.model], [A, want], role);
     }
   }
   const capped = roleSpawnProfile("Pre-check", { caps: [A], advertisedModels: {} });
@@ -309,7 +311,7 @@ test("R1: ROLE_TABLE.providers reads the role-keyed failover chains; old-name ch
   assert.deepEqual(ROLE_PROVIDER_CHAINS["work-order"], [A, C, "codex", "opencode-go"]);
   // Old names keep their own hop tables (read-only until R5): unchanged by the role table.
   assert.equal(COUNTERPART_PROFILES["Work Order - DSP"], "Implement - Sonnet");
-  assert.deepEqual(ROLE_FAILOVER_CHAINS["Implement - Sonnet"], ["Brainstorm - Gemini", "Work Order - DSP"]);
+  assert.deepEqual(ROLE_FAILOVER_CHAINS["Implement - Sonnet"], ["Implement - Gemini", "Work Order - DSP"]);
 });
 
 test("unknown role -> null; unknown role with an explicit provider still routes", () => {

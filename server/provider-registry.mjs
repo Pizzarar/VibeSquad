@@ -711,14 +711,14 @@ const providerEntries = {
         ...prior(89, "2026-11-10", { implement: 68 }, 23, { "implement|normal|mid": measured1216(69, 40) }),
         bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
       { id: "gemini-helium", routeId: "gemini-helium-medium", fallbackId: "gemini-4-hydrogen-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null,
-        ...webPrior("docs/lanes/usage/MODEL_RESEARCH_1218B.md#L32", "2026-12-18", { "pre-check": 70, implement: 71, planner: 67, review: 63 }),
+        ...webPrior("docs/lanes/usage/MODEL_RESEARCH_1218B.md#L32", "2026-12-18", { "pre-check": 69, implement: 71, planner: 67, review: 63, lead: 67, "work-order": 67 }),
         bestRoles: roles(["*", "cheap", "medium"], ["*", "mechanical", "medium"]), source: "Owner idea-2824: activate Helium as the Flash successor" },
-      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", fallbackOnly: true, family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
+      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", preferredFor: ["pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
         ...prior(90, "2026-11-12", {
           lead: 66, brainstorm: 65, planner: 66, implement: 70, "work-order": 66,
-          review: 62, "ux-review": 62, "pre-check": 67, "art-director": 59, "art-painter": 55,
+          review: 62, "ux-review": 62, "pre-check": 70, "art-director": 59, "art-painter": 55,
         }),
-        bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, retained as the first Helium fallback" },
+        bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "Owner idea-3050 / LEAD_BAKEOFF_1219: default Gemini Pre-check rung (gemini-4-hydrogen-low); also first Helium fallback" },
       { id: "gemini-4-hydrogen-medium", listed: false, family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
         ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30", "2026-12-20", { lead: 80 }),
         bestRoles: roles(["lead", "top", "medium"], ["lead", "tierA-security", "medium"], ["lead", "tierA-invariant", "medium"]),
@@ -2018,9 +2018,9 @@ const PACK_WORKERS = [
     name: "Pre-check - Flash",
     icon: "search",
     color: "emerald",
-    modelKey: "GEMINI_CHEAP_MODEL",
+    modelId: "gemini-4-hydrogen",
     modeId: "default",
-    thinkingOptionId: "medium",
+    thinkingOptionId: "low",
     featureValues: {
       approvalPolicy: "skip",
     },
@@ -2082,8 +2082,8 @@ const PACK_WORKERS = [
 ];
 
 const packModelRows = new Map(registry.filter(row => row.key).map(row => [row.key, row]));
-export const PACK_WORKER_PROFILES = deepFreeze(PACK_WORKERS.flatMap(({ modelKey, ...profile }) => {
-  const row = packModelRows.get(modelKey);
+export const PACK_WORKER_PROFILES = deepFreeze(PACK_WORKERS.flatMap(({ modelKey, modelId, ...profile }) => {
+  const row = modelKey ? packModelRows.get(modelKey) : registryRow(modelId);
   return row ? [{ ...profile, role: "worker", provider: row.provider, model: routeId(row) }] : [];
 }));
 

@@ -66,6 +66,15 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const ladder = opts.ladder ?? loadStakesLadder();
   const family = normalizeProviderFamily(provider);
   let rung = ladder[family]?.[s];
+  // idea-3050: legacy Gemini Lead at Tier A keeps gemini-4-hydrogen-medium (medium) unless overridden by a custom stakes ladder;
+  // legacy Gemini pre-check profiles on gemini-4-hydrogen-low at mechanical keep gemini-4-hydrogen-low (low).
+  if (family === "antigravity-cli" && rung?.model === DEFAULT_STAKES_LADDER[family]?.[s]?.model) {
+    if (profile?.role === "lead" && stakesTier(s) === "top") {
+      rung = { model: "gemini-4-hydrogen-medium", effort: "medium" };
+    } else if (profile?.model === "gemini-4-hydrogen-low" && stakesTier(s) === "cheap") {
+      rung = { model: "gemini-4-hydrogen-low", effort: "low" };
+    }
+  }
   if (opts.review && stakesTier(s) === "top") {
     const eligible = (candidate) => candidate?.model && automaticRung(family, "top", "review", candidate.model);
     // Preserve profile-only routes and effort-only overrides unless the legacy model is ineligible.

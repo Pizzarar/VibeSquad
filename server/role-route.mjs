@@ -10,7 +10,7 @@ import { isRegistryOrder, rankRoleWalk, rankSpill, roleRungs } from "./headroom-
 // (failover hop profiles + the old per-stakes ladder), with the Review ceiling applied to legacy model defaults.
 import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
-import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
+import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
 import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import {
@@ -66,9 +66,11 @@ export const ROLE_TABLE = deepFreeze({
 // including for retired models. The user-file-only trial shared the lead's settings.
 const packPins = DEFAULT_PACK_PROFILES.filter(p => Object.hasOwn(LEGACY_PROFILE_ROLES, p.name));
 const pin = p => ({ provider: p.provider, model: p.model, effort: p.thinkingOptionId, modeId: p.modeId });
+const implementGeminiPin = { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" };
 export const LEGACY_HOP_PROFILES = deepFreeze({
   ...Object.fromEntries(packPins.map(p => [p.name, pin(p)])),
-  "Implement - Gemini (trial)": pin(packPins.find(p => p.name === "Brainstorm - Gemini")),
+  "Implement - Gemini": implementGeminiPin,
+  "Implement - Gemini (trial)": implementGeminiPin,
 });
 
 // Only shipped pins can replay an old profile hop. Walk the registry in historical role
@@ -382,6 +384,13 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     }
     return choices.get(pool);
   }
+  const legacyLeadTop = (p) => {
+    if (found?.key !== "lead" || p !== "antigravity-cli" || stakesTier(s) !== "top") return null;
+    if (stakesLadder?.[p]?.[s]?.model && stakesLadder[p][s].model !== DEFAULT_STAKES_LADDER[p]?.[s]?.model) return null;
+    return roleRungs(p, "top", "lead", rungs[p]?.top, {
+      routingModes, explicit: false, writers, modality, now, lookup, stakes: s,
+    })[0] ?? null;
+  };
   const exclusions = {};
   let order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
@@ -393,8 +402,9 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       const review = REVIEW_ROLES.has(found?.key);
       const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER, review });
       const mid = review && legacyReviewMidRung(p, hop.model, s);
-      const target = migrateProviderModelId(p, mid?.model || (sr.apply && sr.model) || hop.model);
-      if (selectCheap(p, target, mid?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
+      const leadTop = legacyLeadTop(p);
+      const target = migrateProviderModelId(p, mid?.model || leadTop?.model || (sr.apply && sr.model) || hop.model);
+      if (selectCheap(p, target, mid?.effort || leadTop?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
       if (routingMode(p, hop.model, routingModes) !== "active" || routingMode(p, target, routingModes) !== "active") { exclusions[p] = "disabled"; continue; }
     } else if (!choice(p)) {
       exclusions[p] = "inactive-or-role-tier";
@@ -506,8 +516,9 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       review,
     });
     const reviewMid = review && legacyReviewMidRung(hop.provider, hop.model, s);
-    model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model);
-    effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;
+    const leadTop = legacyLeadTop(provider);
+    model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : leadTop ? leadTop.model : (sr.apply && sr.model) || hop.model);
+    effort = reviewMid ? reviewMid.effort : leadTop ? leadTop.effort : (sr.apply && sr.effort) || hop.effort;
     if (reviewMid) tier = "mid";
     if (!exModel && !exProvider) model = selectCheap(provider, model, effort);
     modeId = hop.modeId;

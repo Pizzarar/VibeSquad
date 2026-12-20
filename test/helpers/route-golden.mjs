@@ -19,7 +19,7 @@ export const GOLDEN = [
   ["Work Order - DSP", "worker", O, "deepseek/deepseek-v4-pro", "high", "build"],
   ["Review - Gemini", "worker", A, "gemini-4-neon", "medium", "default"],
   ["Review - Sonnet", "worker", C, "claude-sonnet-5-5", "medium", "auto"],
-  ["Pre-check - Flash", "worker", A, "gemini-helium-medium", "medium", "default"],
+  ["Pre-check - Flash", "worker", A, "gemini-4-hydrogen-low", "low", "default"],
   ["Art Director - Gemini", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Art Painter - Opus", "worker", C, "claude-opus-5-5", "medium", "auto"],
   ["Implement - Gemini (trial)", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
@@ -64,10 +64,14 @@ export function today(name, caps, stakes) {
     return today("Implement - Sonnet", [], stakes);
   }
   let model = pinnedModel === "gemini-4-neon-low" ? "gemini-helium-medium" : pinnedModel;
-  // idea-3050 (owner 12-20): Gemini Lead default rung switched from gemini-4-neon to gemini-4-hydrogen-medium.
+  // idea-3050 (owner 12-20): Gemini Lead default rung switched from gemini-4-neon to gemini-4-hydrogen-medium (including Tier A);
+  // Pre-check - Flash / Fast default rung switched from gemini-helium-medium to gemini-4-hydrogen-low.
   const isTierA = typeof stakes === "string" && stakes.startsWith("tierA-");
-  if (provider === A && model === "gemini-4-neon" && !isTierA && LEAD_GEMINI_HOP_NAMES.has(name)) {
+  if (provider === A && model === "gemini-4-neon" && LEAD_GEMINI_HOP_NAMES.has(name)) {
     model = "gemini-4-hydrogen-medium";
+  }
+  if (provider === A && model === "gemini-helium-medium" && PRECHECK_GEMINI_HOP_NAMES.has(name)) {
+    model = "gemini-4-hydrogen-low";
   }
   if (stakes === "mechanical" && provider === C) {
     if (pinnedModel !== A2_CLAUDE_MECHANICAL_FROM || effort !== "low") {
@@ -78,9 +82,10 @@ export function today(name, caps, stakes) {
   // medium-all r2 H2 (owner 12-19): a legacy writer / coordinator name at tierA-* drops the old ladder's /high to medium;
   // legacy Review names keep high.
   const tierAWriterHigh = isTierA && effort === "high" && !LEGACY_REVIEW_NAMES.has(name);
-  return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : tierAWriterHigh ? "medium" : effort, modeId };
+  return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : model === "gemini-4-hydrogen-low" ? "low" : tierAWriterHigh ? "medium" : effort, modeId };
 }
 const LEAD_GEMINI_HOP_NAMES = new Set(["Lead", "Lead - Claude", "Lead - Gemini", "Lead - Opus", "Builder - Gemini"]);
+const PRECHECK_GEMINI_HOP_NAMES = new Set(["Pre-check - Flash", "Fast"]);
 const LEGACY_REVIEW_NAMES = new Set(["Review - Gemini", "Review - Sonnet", "Reviewer - Gemini", "Reviewer", "UX Reviewer - Opus"]);
 
 // A2 (idea-986): old names that pin DeepSeek (server/spawn-route.mjs LEGACY_DEEPSEEK_PIN_ROUTES; "Coder" reaches

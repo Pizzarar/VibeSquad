@@ -705,6 +705,31 @@ function upgradeCheapDefaults(profiles) {
   return changed;
 }
 
+// idea-3050: upgrade unmodified previous shipped Lead - Gemini (gemini-4-neon -> gemini-4-hydrogen-medium),
+// while preserving user-edited notes or deliberate model pins.
+function upgradeLeadGeminiDefault(profiles) {
+  const def = DEFAULT_PACK_PROFILES.find(
+    (p) => p.role === "lead" && p.provider === "antigravity-cli" && p.model === "gemini-4-hydrogen-medium",
+  );
+  if (!def) return false;
+  let changed = false;
+  for (const profile of profiles) {
+    if (
+      profile.role !== "lead" ||
+      profile.provider !== "antigravity-cli" ||
+      profile.model !== "gemini-4-neon" ||
+      !matchesProfileIdentity(def, profile) ||
+      !isKnownDefaultNote(profile.notes)
+    ) {
+      continue;
+    }
+    profile.model = def.model;
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
 export function loadProfiles(profilesPath, options = {}) {
   const targetPath = getProfilesPath(profilesPath);
   const paseoInfo =
@@ -733,6 +758,7 @@ export function loadProfiles(profilesPath, options = {}) {
         let dirty = upgradeStaleDefaultNotes(profiles);
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
+        if (upgradeLeadGeminiDefault(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
         const normalizedPaseo = paseoInfo.agentProfiles.map(normalizeProfile).filter(Boolean);
         if (
@@ -780,6 +806,7 @@ export function loadProfiles(profilesPath, options = {}) {
   if (paseoInfo.agentProfiles.length > 0) {
     const imported = importPaseoProfiles(paseoInfo.agentProfiles);
     upgradeCheapDefaults(imported.profiles);
+    upgradeLeadGeminiDefault(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {
       const mergedProfiles = [...imported.profiles];
       if (options.mergeDefaultPack !== false) {

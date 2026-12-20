@@ -34,8 +34,16 @@ const USER_PROFILES = FIXTURE_DATA.profiles;
 // The routing oracle reads the file as the server sees it after the N1 load-time migration (gemini-4-argon -> gemini-4-neon,
 // server/profiles.mjs migrateRetiredProfileModels); the raw fixture stays the v2-migration input.
 const LIVE_PROFILES = USER_PROFILES.map(p => {
-  const model = p.name === "Lead - Gemini" ? "gemini-4-hydrogen-medium" : migrateModelId(p.model);
-  return { ...p, model, thinkingOptionId: model === "gemini-helium-medium" ? "medium" : p.thinkingOptionId };
+  const model = p.name === "Lead - Gemini"
+    ? "gemini-4-hydrogen-medium"
+    : p.name === "Pre-check - Flash"
+      ? "gemini-4-hydrogen-low"
+      : migrateModelId(p.model);
+  return {
+    ...p,
+    model,
+    thinkingOptionId: model === "gemini-helium-medium" ? "medium" : model === "gemini-4-hydrogen-low" ? "low" : p.thinkingOptionId,
+  };
 });
 
 const C = "claude";
@@ -72,7 +80,7 @@ const P5B_ROLES = {
   "Audit - DSF": "pre-check",
   "Scout - Flash": "pre-check",
 };
-const ALL_ROLES = { ...P5A_ROLES, ...P5B_ROLES, "Lead - Sonnet": "lead", "Brainstorm - Sonnet": "brainstorm" };
+const ALL_ROLES = { ...P5A_ROLES, ...P5B_ROLES, "Lead - Sonnet": "lead", "Brainstorm - Sonnet": "brainstorm", "Implement - Gemini": "implement" };
 
 function tmp(t) {
   const dir = mkdtempSync(join(tmpdir(), "vs-p5b-"));
@@ -272,7 +280,7 @@ test("migrated real-pack roles: sources, prompts, tools, and routing identical t
       }
     }
   }
-  assert.equal(n, (10 + 23) * 8 * (STAKES_VALUES.length + 1));
+  assert.equal(n, (10 + 24) * 8 * (STAKES_VALUES.length + 1));
 });
 
 test("user edits flow into the role: a changed mode, custom profiles kept but unmapped, renamed alias profile found", () => {

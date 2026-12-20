@@ -45,10 +45,10 @@ test("1. QUOTA_FAILOVER_THRESHOLD and COUNTERPART_PROFILES mappings", () => {
   assert.equal(counterpartProfileName("Pre-check - Flash"), "Check - Haiku");
   assert.equal(counterpartProfileName("Art Painter - Opus"), "Art Director - Gemini");
   assert.equal(counterpartProfileName("Art Director - Gemini"), "Art Painter - Opus");
-  assert.equal(counterpartProfileName("Implement - Sonnet"), "Brainstorm - Gemini");
-  assert.equal(counterpartProfileName("Implement - Opus"), "Brainstorm - Gemini");
-  assert.equal(counterpartProfileName("Planner - Sonnet"), "Brainstorm - Gemini");
-  assert.equal(counterpartProfileName("Spec - Opus"), "Brainstorm - Gemini");
+  assert.equal(counterpartProfileName("Implement - Sonnet"), "Implement - Gemini");
+  assert.equal(counterpartProfileName("Implement - Opus"), "Implement - Gemini");
+  assert.equal(counterpartProfileName("Planner - Sonnet"), "Implement - Gemini");
+  assert.equal(counterpartProfileName("Spec - Opus"), "Implement - Gemini");
 
   // Generic suffix replacement
   assert.equal(counterpartProfileName("Custom - Claude"), "Custom - Gemini");
@@ -117,8 +117,9 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   const impRes = resolveProfileWithFailover("Implement - Sonnet", DEFAULT_PACK_PROFILES, claudeOver);
   assert.equal(impRes.failedOver, true);
   assert.equal(impRes.fromProfile, "Implement - Sonnet");
-  assert.equal(impRes.toProfile, "Brainstorm - Gemini");
-  assert.equal(impRes.profile.name, "Brainstorm - Gemini");
+  assert.equal(impRes.toProfile, "Implement - Gemini");
+  assert.equal(impRes.profile.name, "Implement - Gemini");
+  assert.equal(impRes.profile.role, "worker");
 
   // Vice-versa when Gemini is >= 95% and Claude has headroom
   const geminiOver = [

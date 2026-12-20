@@ -423,9 +423,9 @@ export const DEFAULT_PROFILES: Profile[] = [
     icon: "search",
     color: "emerald",
     provider: ANTIGRAVITY_PROVIDER_ID,
-    model: GEMINI_CHEAP_MODEL,
+    model: "gemini-4-hydrogen-low",
     modeId: "default",
-    thinkingOptionId: "medium",
+    thinkingOptionId: "low",
     featureValues: { approvalPolicy: "skip" },
     notes: note(
       "Checks a worker's report before the lead reads it. Read-only. In the worker's worktree, check that:\n1. Raw output is present for every claimed command.\n2. `git diff --stat` is present and matches the brief's scope, with nothing extra.\n3. The claimed commits exist on the branch.\n4. Test counts are present with 0 failures and meet any floor the repo defines.\n5. Every stop condition the worker hit was reported, not worked around.\n\nOutput exactly PASS or FAIL, one evidence line per check, then ≤5 summary lines. Apply the cause-vs-symptom gate below; otherwise don't judge design. On provider caps, Pre-check follows the configured role chain.\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",

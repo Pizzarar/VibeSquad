@@ -12,7 +12,8 @@ import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { createPlugin, leadFallbackPack } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
-import { DEFAULT_PACK_PROFILES, TIER_A_PRECHECK_RULE } from "../server/profiles.mjs";
+import { DEFAULT_PACK_PROFILES, TIER_A_PRECHECK_RULE, loadProfiles } from "../server/profiles.mjs";
+import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
@@ -42,10 +43,127 @@ test("Lever 1: Gemini Lead defaults to gemini-4-hydrogen-medium (medium), keepin
   const highHel = resolveRoute({ role: "lead", explicit: { provider: "antigravity-cli", model: "gemini-helium-high", effort: "high" }, ...HERMETIC });
   assert.deepEqual([highHel.provider, highHel.model, highHel.effort], ["antigravity-cli", "gemini-helium-high", "high"]);
 
-  // Implement, Review, and Pre-check rungs stay intact.
+  // Implement and Review keep gemini-4-neon; Pre-check and Pre-check - Flash default to gemini-4-hydrogen-low.
   assert.equal(resolveRoute({ role: "implement", explicit: { provider: "antigravity-cli" }, ...HERMETIC }).model, "gemini-4-neon");
   assert.equal(resolveRoute({ role: "review", explicit: { provider: "antigravity-cli" }, ...HERMETIC }).model, "gemini-4-neon");
-  assert.equal(resolveRoute({ role: "pre-check", explicit: { provider: "antigravity-cli" }, ...HERMETIC }).model, "gemini-helium-medium");
+  const pc = resolveRoute({ role: "pre-check", explicit: { provider: "antigravity-cli" }, ...HERMETIC });
+  assert.deepEqual([pc.provider, pc.model, pc.effort], ["antigravity-cli", "gemini-4-hydrogen-low", "low"]);
+  const pcDef = resolveRoute({ role: "pre-check", ...HERMETIC });
+  assert.deepEqual([pcDef.provider, pcDef.model, pcDef.effort], ["antigravity-cli", "gemini-4-hydrogen-low", "low"]);
+  const pcFlash = resolveRoute({ role: "Pre-check - Flash", ...HERMETIC });
+  assert.deepEqual([pcFlash.provider, pcFlash.model, pcFlash.effort], ["antigravity-cli", "gemini-4-hydrogen-low", "low"]);
+
+  // Legacy Tier A Lead routes on antigravity-cli also select gemini-4-hydrogen-medium while preserving explicit model pins.
+  for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
+    const leg = resolveRoute({ role: "Lead - Gemini", stakes, ...HERMETIC });
+    assert.deepEqual([leg.provider, leg.model, leg.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"], `legacy Lead - Gemini/${stakes}`);
+    const fo = resolveRoute({ ...HERMETIC, role: "Lead - Claude", stakes, caps: ["claude"] });
+    assert.deepEqual([fo.provider, fo.model, fo.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"], `legacy Lead - Claude failover/${stakes}`);
+  }
+  const legPin = resolveRoute({ role: "Lead - Gemini", stakes: "tierA-security", explicit: { model: "gemini-4-neon" }, ...HERMETIC });
+  assert.deepEqual([legPin.provider, legPin.model], ["antigravity-cli", "gemini-4-neon"], "legacy Lead explicit model pin preserved");
+});
+
+test("M1 regression: loadProfiles upgrades unmodified previous shipped Lead - Gemini (gemini-4-neon -> gemini-4-hydrogen-medium) and preserves deliberate pins", (t) => {
+  const dir = mkdtempSync(join(TMP, "bakeoff-lead-mig-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const profilesPath = join(dir, "profiles.json");
+  const shippedLead = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const prevShipped = { ...shippedLead, model: "gemini-4-neon", thinkingOptionId: "medium" };
+  const customNoteLead = { ...shippedLead, id: "custom-lead-note", name: "Lead - Gemini", model: "gemini-4-neon", notes: "Custom lead instructions" };
+  const pinnedModelLead = { ...shippedLead, id: "custom-lead-pin", name: "Lead - Gemini", model: "gemini-4-hydrogen-high", thinkingOptionId: "high" };
+  writeFileSync(profilesPath, JSON.stringify({ profiles: [prevShipped, customNoteLead, pinnedModelLead] }), "utf8");
+
+  const loaded = loadProfiles(profilesPath, { paseoProfiles: [], autoSeed: false }).profiles;
+  assert.deepEqual([loaded[0].model, loaded[0].thinkingOptionId], ["gemini-4-hydrogen-medium", "medium"], "unmodified previous shipped Lead - Gemini upgraded");
+  assert.equal(loaded[1].model, "gemini-4-neon", "user-edited note Lead - Gemini preserved");
+  assert.deepEqual([loaded[2].model, loaded[2].thinkingOptionId], ["gemini-4-hydrogen-high", "high"], "deliberate model pin preserved");
+
+  const persisted = JSON.parse(readFileSync(profilesPath, "utf8")).profiles;
+  assert.equal(persisted[0].model, "gemini-4-hydrogen-medium", "upgraded model persisted");
+});
+
+test("M3 regression: Implement/Planner/Spec/Work Order/Senior Reasoning failover preserves worker role and prompt (never Buddy)", async (t) => {
+  const claudeCapped = [
+    { id: "claude", status: "ok", usedPct: 99, remainingPct: 1 },
+    { id: "antigravity-cli", status: "ok", usedPct: 20, remainingPct: 80 },
+  ];
+  for (const name of ["Implement - Sonnet", "Implement - Opus", "Planner - Sonnet", "Spec - Opus", "Senior Reasoning - DSP"]) {
+    const usage = name.endsWith("- DSP")
+      ? [{ id: "opencode", status: "ok", usedPct: 99, remainingPct: 1 }, { id: "antigravity-cli", status: "ok", usedPct: 20, remainingPct: 80 }]
+      : claudeCapped;
+    const orig = DEFAULT_PACK_PROFILES.find((p) => p.name === name);
+    const fo = resolveProfileWithFailover(name, DEFAULT_PACK_PROFILES, usage);
+    assert.equal(fo.failedOver, true, `${name} fails over`);
+    assert.equal(fo.toProfile, "Implement - Gemini", `${name} -> Implement - Gemini`);
+    assert.equal(fo.profile.provider, "antigravity-cli", `${name} provider`);
+    assert.equal(fo.profile.model, "gemini-4-neon", `${name} model`);
+    assert.equal(fo.profile.role, "worker", `${name} stays worker`);
+    assert.equal(fo.profile.notes, orig.notes, `${name} preserves own prompt notes`);
+    assert.ok(!/brainstorm on gemini|you are.*buddy/i.test(fo.profile.notes || ""), `${name} has no Buddy prompt`);
+    if (name !== "Planner - Sonnet" && name !== "Spec - Opus") {
+      assert.ok(!/never edit source/i.test(fo.profile.notes || ""), `${name} has no never-edit-source`);
+    }
+  }
+  const woFo = resolveProfileWithFailover("Work Order - DSP", DEFAULT_PACK_PROFILES, [
+    { id: "opencode", status: "ok", usedPct: 99, remainingPct: 1 },
+    { id: "claude", status: "ok", usedPct: 99, remainingPct: 1 },
+    { id: "antigravity-cli", status: "ok", usedPct: 20, remainingPct: 80 },
+  ]);
+  assert.equal(woFo.toProfile, "Implement - Gemini");
+  assert.equal(woFo.profile.role, "worker");
+  assert.ok(!/never edit source/i.test(woFo.profile.notes || ""));
+
+  // End-to-end through before("agent.create") with Claude capped: both omitted role and explicit role=worker.
+  const dir = mkdtempSync(join(TMP, "bakeoff-impl-fo-"));
+  const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+  const prev = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const teams = join(dir, "teams.json");
+  const profilesFile = join(dir, "profiles.json");
+  writeFileSync(teams, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  writeFileSync(profilesFile, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }), "utf8");
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: dir,
+    VIBESQUAD_TEAMS_FILE: teams,
+    VIBESQUAD_PROFILES_PATH: profilesFile,
+    VIBESQUAD_CAPPED_PROVIDERS_PATH: join(dir, "capped.json"),
+  });
+
+  const before = new Map();
+  const server = { before: (n, fn) => (before.set(n, fn), () => before.delete(n)), on: () => () => {} };
+  let tNow = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => (tNow += 10), ttlMs: 1 }),
+    startWatcher: false,
+    cappedProviders: { claude: { until: "2999-01-01T00:00:00Z", reason: "capped" } },
+    setLabels: async () => {},
+    archiveAgent: async () => {},
+    applyAgentSettings: async () => {},
+    refuseAgent: async () => {},
+  })(server);
+  t.after(() => stop?.());
+
+  const runHook = routingFixture(before.get("agent.create"));
+  for (const explicitRole of [undefined, "worker"]) {
+    const labels = { profile: "Implement - Sonnet", team: "vibesquad", lane: "vibesquad", ...(explicitRole ? { role: explicitRole } : {}) };
+    const out = await runHook({
+      request: {
+        config: { cwd: "/projects/VibeSquad/.worktrees/bakeoff-m3", provider: "claude" },
+        labels,
+      },
+    });
+    assert.equal(out.config.provider, "antigravity-cli", `role=${explicitRole} provider`);
+    assert.equal(out.config.model, "gemini-4-neon", `role=${explicitRole} model`);
+    assert.equal(out.labels.role, "worker", `role=${explicitRole} stays worker`);
+    assert.notEqual(out.labels.profile, "Brainstorm - Gemini", `role=${explicitRole} never Brainstorm - Gemini`);
+    const sys = String(out.config.systemPrompt ?? "");
+    assert.ok(!/never edit source/i.test(sys), `role=${explicitRole} prompt has no Buddy never-edit-source`);
+    assert.ok(sys.includes("Role: worker."), `role=${explicitRole} gets worker prompt`);
+  }
 });
 
 test("Lever 2: Implement defaults to medium at normal, rework, and tierA-* across providers; explicit high escalates; Tier A Review keeps high", async () => {
@@ -129,7 +247,7 @@ test("Lever 3: Tier A Review Pre-check rule is synced across LEAD_PACK, profiles
   assert.ok(leadRulesMd.includes("Tier A Review Pre-check") && leadRulesMd.includes("claude-haiku-5-5"), "LEAD_RULES.md documents Tier A Pre-check");
 });
 
-test("Lever 3: before(agent.create) emits non-blocking advisory on Tier A Review without recent Pre-check, and clears once Pre-check runs", async (t) => {
+test("Lever 3 / M4: Tier A Review advisory is scoped to a COMPLETED Pre-check in the same cwd (and matching tip), always non-blocking", async (t) => {
   const dir = mkdtempSync(join(TMP, "bakeoff-precheck-adv-"));
   const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
   const prev = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -138,18 +256,30 @@ test("Lever 3: before(agent.create) emits non-blocking advisory on Tier A Review
     rmSync(dir, { recursive: true, force: true });
   });
   const teams = join(dir, "teams.json");
+  const profilesFile = join(dir, "profiles.json");
   writeFileSync(teams, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  writeFileSync(profilesFile, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }), "utf8");
   Object.assign(process.env, {
     VIBESQUAD_HOME: dir,
     VIBESQUAD_TEAMS_FILE: teams,
-    VIBESQUAD_PROFILES_PATH: join(dir, "profiles.json"),
+    VIBESQUAD_PROFILES_PATH: profilesFile,
     VIBESQUAD_CAPPED_PROVIDERS_PATH: join(dir, "capped.json"),
   });
 
   const before = new Map();
-  const server = { before: (n, fn) => (before.set(n, fn), () => before.delete(n)), on: () => () => {} };
+  const listeners = new Map();
+  const server = {
+    before: (n, fn) => (before.set(n, fn), () => before.delete(n)),
+    on: (n, fn) => {
+      const list = listeners.get(n) ?? [];
+      list.push(fn);
+      listeners.set(n, list);
+      return () => {};
+    },
+  };
+  let tNow = 0;
   const stop = createPlugin({
-    dispatchSlots: createDispatchSlots({ clock: () => 0, ttlMs: 1 }),
+    dispatchSlots: createDispatchSlots({ clock: () => (tNow += 10), ttlMs: 1 }),
     startWatcher: false,
     cappedProviders: {},
     setLabels: async () => {},
@@ -160,19 +290,30 @@ test("Lever 3: before(agent.create) emits non-blocking advisory on Tier A Review
   t.after(() => stop?.());
 
   const runHook = routingFixture(before.get("agent.create"));
-  const cwd = "/projects/VibeSquad/.worktrees/bakeoff-3050";
+  const emitTurnEnded = async (agent, outcome = { kind: "completed" }) => {
+    const fakePaseo = {
+      agents: {
+        ref: () => ({ refresh: async () => ({ agent }) }),
+      },
+    };
+    for (const fn of listeners.get("agent.turn_ended") ?? []) {
+      await fn({ agent, turnId: "t1", outcome }, { paseo: fakePaseo });
+    }
+  };
+  const cwdA = "/projects/VibeSquad/.worktrees/bakeoff-3050-a";
+  const cwdB = "/projects/VibeSquad/.worktrees/bakeoff-3050-b";
 
-  // 1. Tier A Review with NO prior Pre-check -> allowed (non-blocking), stamps vs.precheck-gate=advisory, logs [vibesquad] advisory.
   const logs = [];
   const origLog = console.log;
   const origErr = console.error;
   console.log = (...a) => logs.push(a.join(" "));
   console.error = (...a) => logs.push(a.join(" "));
   try {
+    // 1. Tier A Review with NO prior Pre-check -> allowed (non-blocking), stamps vs.precheck-gate=advisory.
     const rev1 = await runHook({
       request: {
-        config: { cwd, provider: "claude" },
-        labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-security" },
+        config: { cwd: cwdA, provider: "claude" },
+        labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-security", "vs.review-tip": "tip-111" },
         env: { VS_WRITER_FAMILY: "glm" },
       },
     });
@@ -180,26 +321,65 @@ test("Lever 3: before(agent.create) emits non-blocking advisory on Tier A Review
     assert.equal(rev1.labels["vs.precheck-gate"], "advisory");
     assert.ok(logs.some((l) => l.includes("[vibesquad]") && l.includes("tierA-precheck-advisory")), "emits [vibesquad] advisory warning");
 
-    // 2. Run a Pre-check worker in the same lane/cwd.
+    // 2. Spawn an in-flight Pre-check in cwdA (not yet completed) -> MUST NOT suppress advisory.
     await runHook({
       request: {
-        config: { cwd, provider: "antigravity-cli" },
+        config: { cwd: cwdA, provider: "antigravity-cli" },
         labels: { profile: "Pre-check", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "normal" },
       },
     });
-
-    // 3. Subsequent Tier A Review in the same lane/cwd -> no advisory label or warning.
     logs.length = 0;
-    const rev2 = await runHook({
+    const revInFlight = await runHook({
       request: {
-        config: { cwd, provider: "claude" },
-        labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant" },
+        config: { cwd: cwdA, provider: "claude" },
+        labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant", "vs.review-tip": "tip-111" },
         env: { VS_WRITER_FAMILY: "glm" },
       },
     });
-    assert.ok(rev2);
-    assert.equal(rev2.labels["vs.precheck-gate"], undefined, "no advisory once Pre-check ran");
-    assert.ok(!logs.some((l) => l.includes("tierA-precheck-advisory")), "no advisory warning once Pre-check ran");
+    assert.ok(revInFlight, "non-blocking while Pre-check is in-flight");
+    assert.equal(revInFlight.labels["vs.precheck-gate"], "advisory", "in-flight Pre-check does not suppress advisory");
+
+    // 3. Complete Pre-check in cwdA on tip-111 -> MUST NOT suppress advisory in cwdB (different worktree on same lane)!
+    await emitTurnEnded({
+      id: "rn-pc-a",
+      cwd: cwdA,
+      labels: { profile: "Pre-check", team: "vibesquad", lane: "vibesquad", role: "worker", "vs.tip": "tip-111" },
+    });
+    logs.length = 0;
+    const revOtherCwd = await runHook({
+      request: {
+        config: { cwd: cwdB, provider: "claude" },
+        labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant", "vs.review-tip": "tip-111" },
+        env: { VS_WRITER_FAMILY: "glm" },
+      },
+    });
+    assert.ok(revOtherCwd, "non-blocking in different cwd");
+    assert.equal(revOtherCwd.labels["vs.precheck-gate"], "advisory", "Pre-check in cwdA does not suppress advisory in cwdB");
+
+    // 4. Tier A Review in cwdA on a NEW tip (tip-222 != tip-111) -> advisory still emitted (non-blocking).
+    logs.length = 0;
+    const revNewTip = await runHook({
+      request: {
+        config: { cwd: cwdA, provider: "claude" },
+        labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant", "vs.review-tip": "tip-222" },
+        env: { VS_WRITER_FAMILY: "glm" },
+      },
+    });
+    assert.ok(revNewTip, "non-blocking on stale tip");
+    assert.equal(revNewTip.labels["vs.precheck-gate"], "advisory", "Pre-check on old tip does not suppress advisory for new tip");
+
+    // 5. Tier A Review in cwdA on matching tip-111 -> advisory IS suppressed!
+    logs.length = 0;
+    const revMatched = await runHook({
+      request: {
+        config: { cwd: cwdA, provider: "claude" },
+        labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant", "vs.review-tip": "tip-111" },
+        env: { VS_WRITER_FAMILY: "glm" },
+      },
+    });
+    assert.ok(revMatched);
+    assert.equal(revMatched.labels["vs.precheck-gate"], undefined, "completed Pre-check in same cwd + matching tip suppresses advisory");
+    assert.ok(!logs.some((l) => l.includes("tierA-precheck-advisory")), "no advisory warning once matching Pre-check completed");
   } finally {
     console.log = origLog;
     console.error = origErr;

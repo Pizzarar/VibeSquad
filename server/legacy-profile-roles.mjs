@@ -19,6 +19,7 @@ export const LEGACY_PROFILE_ROLES = Object.freeze({
   "Brainstorm - Gemini": "brainstorm",
   "Implement - Sonnet": "implement",
   "Implement - Opus": "implement",
+  "Implement - Gemini": "implement",
   "Implement - Gemini (trial)": "implement",
   "Spec - Opus": "planner",
   "Planner - Sonnet": "planner",

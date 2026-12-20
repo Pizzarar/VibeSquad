@@ -2667,21 +2667,36 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const claudeCrossQueued = new Set<string>();
     /** Spawns before(agent.create) routed by the stakes ladder: key (agent id or title::cwd) -> time. enforceProfileAfterSpawn keeps their model/effort. */
     const ladderSpawns = new Map<string, number>();
-    /** idea-3050: recent non-digest Pre-check spawns by lane/cwd -> timestamp (ms), for the non-blocking Tier A Review advisory. */
-    const recentPrechecks = new Map<string, number>();
+    /** idea-3050: completed non-digest Pre-check runs by resolved cwd -> { at, branch, tip }, for the non-blocking Tier A Review advisory. */
+    const completedPrechecks = new Map<string, { at: number; branch: string; tip: string }>();
     const PRECHECK_ADVISORY_WINDOW_MS = 60 * 60 * 1000;
-    const recordRecentPrecheck = (laneName: string, dirPath: string) => {
-      const now = Date.now();
-      for (const [k, ts] of recentPrechecks) if (now - ts > PRECHECK_ADVISORY_WINDOW_MS) recentPrechecks.delete(k);
-      if (laneName) recentPrechecks.set(`lane:${laneName.toLowerCase()}`, now);
-      if (dirPath) recentPrechecks.set(`cwd:${path.resolve(dirPath)}`, now);
+    const readPrecheckGitRef = async (dirPath: string): Promise<{ branch: string; tip: string }> => {
+      if (!dirPath) return { branch: "", tip: "" };
+      try {
+        const dirs = await gitDirsFs(dirPath);
+        if (!dirs) return { branch: "", tip: "" };
+        const head = await readHeadFs(dirs);
+        return { branch: String(head?.branch ?? "").trim(), tip: String(head?.sha ?? "").trim() };
+      } catch {
+        return { branch: "", tip: "" };
+      }
     };
-    const hasRecentPrecheck = (laneName: string, dirPath: string): boolean => {
+    const recordCompletedPrecheck = (dirPath: string, branch = "", tip = "") => {
+      if (!dirPath) return;
       const now = Date.now();
-      const laneTs = laneName ? recentPrechecks.get(`lane:${laneName.toLowerCase()}`) : undefined;
-      if (laneTs !== undefined && now - laneTs <= PRECHECK_ADVISORY_WINDOW_MS) return true;
-      const cwdTs = dirPath ? recentPrechecks.get(`cwd:${path.resolve(dirPath)}`) : undefined;
-      return cwdTs !== undefined && now - cwdTs <= PRECHECK_ADVISORY_WINDOW_MS;
+      for (const [k, v] of completedPrechecks) if (now - v.at > PRECHECK_ADVISORY_WINDOW_MS) completedPrechecks.delete(k);
+      completedPrechecks.set(path.resolve(dirPath), { at: now, branch: String(branch ?? "").trim(), tip: String(tip ?? "").trim() });
+    };
+    const hasCompletedPrecheck = (dirPath: string, branch = "", tip = ""): boolean => {
+      if (!dirPath) return false;
+      const now = Date.now();
+      const entry = completedPrechecks.get(path.resolve(dirPath));
+      if (!entry || now - entry.at > PRECHECK_ADVISORY_WINDOW_MS) return false;
+      const wantTip = String(tip ?? "").trim();
+      if (entry.tip && wantTip) return entry.tip === wantTip;
+      const wantBranch = String(branch ?? "").trim();
+      if (entry.branch && wantBranch) return entry.branch === wantBranch;
+      return true;
     };
     /**
      * P5c: the tier before(agent.create) routed a named spawn at: key (agent id or title::cwd) -> {tier, at}. Env/config-only
@@ -4810,9 +4825,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // launch, and check adapter-reported concrete model variants at session start.
         const attestedReview = admission.review && Boolean(finalModel);
         const precheckLane = String(crunchLane || spawnLoc?.lane || reqLabels.lane || env?.VS_LANE || "").trim();
-        if (key === "pre-check" && !reqLabels.digestFor) {
-          recordRecentPrecheck(precheckLane, cwd);
-        }
         if (attestedReview) {
           const tierA = /^tierA/i.test(String(admission.stakes ?? "")) || Boolean(risk?.elevated);
           const attestedFamily = normalizeProviderFamily(launch.provider);
@@ -4851,21 +4863,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             "vs.attested-tier-a": tierA ? "pass" : "na",
           };
           if (!attestedEffort) delete nextReqLabels["vs.attested-effort"];
-          if (tierA && !hasRecentPrecheck(precheckLane, cwd)) {
-            // idea-3050 (non-blocking per R0): advise running a cheap Pre-check before Tier A Review; never refuse.
-            nextReqLabels["vs.precheck-gate"] = "advisory";
-            if (config.labels) next.labels = nextReqLabels;
-            log(
-              `tierA-precheck-advisory: spawning Tier A Review (${finalModel}) without a recent Pre-check in ` +
-              `lane=${precheckLane || "unknown"} cwd=${cwd || "unknown"} — run a cheap Pre-check ` +
-              `(claude-haiku-5-5 / gemini-4-hydrogen-low) first (non-blocking)`,
-            );
-            logProfileMetric(
-              reqLabels,
-              cwd,
-              `tierA-precheck-advisory: precheckGate=advisory lane=${precheckLane || "unknown"} model=${finalModel} stakes=${admission.stakes || "tierA"}`,
-              reqAgentId ? [reqAgentId] : [],
-            );
+          if (tierA) {
+            const gitRef = await readPrecheckGitRef(cwd);
+            const reviewBranch = String(risk?.branch || reqLabels["vs.review-branch"] || reqLabels.branch || reqLabels.unit || reviewWriter?.branch || gitRef.branch || "").trim();
+            const reviewTip = String(risk?.tip || reqLabels["vs.review-tip"] || gitRef.tip || "").trim();
+            if (!hasCompletedPrecheck(cwd, reviewBranch, reviewTip)) {
+              // idea-3050 (non-blocking per R0): advise running a cheap Pre-check before Tier A Review; never refuse.
+              nextReqLabels["vs.precheck-gate"] = "advisory";
+              if (config.labels) next.labels = nextReqLabels;
+              log(
+                `tierA-precheck-advisory: spawning Tier A Review (${finalModel}) without a completed Pre-check in ` +
+                `cwd=${cwd || "unknown"} lane=${precheckLane || "unknown"} — run a cheap Pre-check ` +
+                `(claude-haiku-5-5 / gemini-4-hydrogen-low) first (non-blocking)`,
+              );
+              logProfileMetric(
+                reqLabels,
+                cwd,
+                `tierA-precheck-advisory: precheckGate=advisory lane=${precheckLane || "unknown"} cwd=${cwd || "unknown"} model=${finalModel} stakes=${admission.stakes || "tierA"}`,
+                reqAgentId ? [reqAgentId] : [],
+              );
+            }
           }
           changed = true;
         }
@@ -5274,6 +5291,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
             const { snap: me, labels } = seen;
             if (isDigestAgent(labels)) return;
+            const precheckProfile = String(labels.profile || (me as any)?.profile || agent?.profile || "").trim();
+            const precheckRoleKey = routeRoleKeyOf(precheckProfile) || (/\brole=pre-check\b/.test(String(labels[ROUTE_LABEL] ?? "")) ? "pre-check" : "");
+            if (precheckRoleKey === "pre-check" && !labels.digestFor) {
+              const pcCwd = String(agent?.cwd || (me as any)?.cwd || "").trim();
+              const gitRef = await readPrecheckGitRef(pcCwd);
+              const pcBranch = String(labels.branch || labels.unit || gitRef.branch || "").trim();
+              const pcTip = String(labels["vs.tip"] || gitRef.tip || "").trim();
+              recordCompletedPrecheck(pcCwd, pcBranch, pcTip);
+            }
             await relayFromFormerLead(paseo, agent, labels);
 
             const role = effectiveAgentRole({ labels });
