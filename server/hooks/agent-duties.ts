@@ -1453,14 +1453,25 @@ async function countBranchReviewFails(
   readReviewTurn: (p: Paseo, id: string, completedOnly?: boolean) => Promise<string>,
   teams: ReturnType<typeof loadTeams>,
 ): Promise<number> {
-  const want = normReviewBranch(branch).toLowerCase();
+  const want = normReviewBranch(branch);
   if (!want || !team) return 0;
   const agentById = new Map<string, any>();
   for (const a of agents) if (a?.id) agentById.set(String(a.id), a);
   const failed = new Set<string>();
   const seenLog = new Set<string>();
-  const branchOfAgent = (a: any) =>
-    normReviewBranch(a?.labels?.["vs.review-branch"] || reviewBranchOf(a?.labels, a?.cwd)).toLowerCase();
+  const cwdBranches = new Map<string, string>();
+  const branchOfAgent = async (a: any): Promise<string> => {
+    const labeled = normReviewBranch(a?.labels?.["vs.review-branch"] || a?.labels?.branch || a?.labels?.unit);
+    if (labeled) return labeled;
+    const cwd = String(a?.cwd ?? "").trim();
+    if (!cwd) return "";
+    if (!cwdBranches.has(cwd)) {
+      const dirs = await gitDirsFs(cwd).catch(() => null);
+      const head = dirs ? await readHeadFs(dirs).catch(() => null) : null;
+      cwdBranches.set(cwd, normReviewBranch(head?.branch));
+    }
+    return cwdBranches.get(cwd) ?? "";
+  };
 
   if (fs.existsSync(logPath(team))) {
     const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
@@ -1470,12 +1481,12 @@ async function countBranchReviewFails(
         let row: any;
         try { row = JSON.parse(line); } catch { continue; }
         const v = entryVerdict(row);
-        if (!v) continue;
+        if (!v || v.hash.startsWith("plan:")) continue;
         seenLog.add(v.reviewer);
         if (v.verdict !== "FAIL") continue;
         const ag = agentById.get(v.reviewer);
         if (ag ? (!isReviewerAgent(ag) || isBusy(ag)) : (row.verdict?.profile && !isReviewerAgent({ profile: row.verdict.profile }))) continue;
-        const entryBranch = normReviewBranch(row.verdict?.branch).toLowerCase() || (ag ? branchOfAgent(ag) : "");
+        const entryBranch = normReviewBranch(row.verdict?.branch) || (ag ? await branchOfAgent(ag) : "");
         if (entryBranch === want) failed.add(v.reviewer);
       }
     } catch { /* unreadable log: fall through to agent check */ }
@@ -1487,9 +1498,10 @@ async function countBranchReviewFails(
       const id = String(a?.id ?? "").trim();
       if (!id || seenLog.has(id) || failed.has(id) || !isReviewerAgent(a) || isBusy(a)) continue;
       if (a.labels?.team && teamIdOf(a.labels.team, teams) !== team) continue;
-      if (branchOfAgent(a) !== want) continue;
+      if (await branchOfAgent(a) !== want) continue;
       const text = await readReviewTurn(paseo, id, true).catch(() => "");
-      if (reviewVerdict(text)?.verdict === "FAIL") failed.add(id);
+      const rv = reviewVerdict(text);
+      if (rv?.verdict === "FAIL" && rv.kind === "code") failed.add(id);
     }
   }
   return failed.size;
@@ -3328,6 +3340,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             logProfileMetric(reqLabels, cwd, risk.metric, paths);
           }
         }
+        let cachedReviewAgents: Promise<any[]> | null = null;
+        const loadAgents = () => (cachedReviewAgents ??= (async () => {
+          if (!paseoApi) return [];
+          const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, ...(risk?.elevated ? {} : { page: { limit: 500 } }) } as any);
+          return ((res?.entries ?? []) as any[]).map(e => e.agent);
+        })());
         if (reviewSpawn) {
           const callerModel = splitProviderModel(provider, configuredCallerModel).model;
           const blocked = [routeOverride?.model, configuredCallerModel, callerModel, rawCallerModel]
@@ -3338,12 +3356,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...parseWriterFamilies(env?.[WRITER_FAMILY_ENV] || ""),
           ];
           const writerLabels = stamped.length ? { ...reqLabels, [WRITER_FAMILY_LABEL]: [...new Set(stamped)].join("+") } : reqLabels;
-          let cachedAgents: Promise<any[]> | null = null;
-          const loadAgents = () => (cachedAgents ??= (async () => {
-            if (!paseoApi) return [];
-            const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, ...(risk?.elevated ? {} : { page: { limit: 500 } }) } as any);
-            return ((res?.entries ?? []) as any[]).map(e => e.agent);
-          })());
           let promise = null;
           if (risk?.elevated && risk.tip) {
             try {
@@ -3408,29 +3420,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               : "writer family unknown. Relabel the writer run with the reviewed branch or unit, or supply reviewRange=base..tip with author credits.";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer-family-unknown invalid=${invalidWriter.map((t) => t || "?").join("+")} writer=${got.families.join("+") || "unknown"} source=${got.source}`, []);
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
-          }
-          // idea-3041: cap code Review spawns after 2 completed FAIL rounds on the same branch unless an Overlord/owner override ref is supplied.
-          const codeReviewSpawn = !uxReviewSpawn && isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
-          const roundBranch = normReviewBranch(risk?.branch || reviewWriter?.branch || reviewWriter?.tipBranch);
-          if (codeReviewSpawn && roundBranch) {
-            const roundScope = reviewOverrideScope ?? teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || "", lane: reqLabels.lane || env?.VS_LANE || "" }, cwd);
-            const roundTeam = roundScope?.team || UNASSIGNED_TEAM_ID;
-            const failCount = await countBranchReviewFails(paseoApi, roundTeam, roundBranch, await loadAgents(), isWorkerBusy, lastReviewTurn, currentTeams());
-            if (failCount >= REVIEW_ROUND_CAP) {
-              const ref = String(reqLabels[OVERRIDE_AUTH_REF] || reqLabels.overrideRef || reqLabels.overrideDecision || env?.VS_OVERRIDE_AUTH_REF || env?.VS_OVERRIDE_REF || "").trim();
-              const caller = ref ? await reviewCaller?.().catch(() => null) : null;
-              const callerId = caller?.kind === "agent" ? caller.id : "";
-              const roundLane = caller?.kind === "agent"
-                ? (caller.overlord ? (String(reqLabels.lane || env?.VS_LANE || "").trim() || caller.lane || "") : (caller.lane || ""))
-                : String(reqLabels.lane || env?.VS_LANE || roundScope?.lane || "").trim();
-              const auth = ref ? await independentDecision(paseoApi, roundTeam, roundLane, ref, callerId, "") : null;
-              if (!auth) {
-                throw Object.assign(
-                  new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}. Split into smaller reviewed slices or log \`vs log needs-you\` (or pass an Overlord/owner override ref).`),
-                  { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
-                );
-              }
-            }
           }
         }
         // idea-1798 claude-cross: a Claude reviewer on a Claude-written scope only on a model line no Claude writer used, and
@@ -4221,6 +4210,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           modality: config.modality ?? reqLabels.modality,
           reserveProfile: Boolean(matchedProfile && (wasExplicit || legacySpill)),
         });
+
+        // idea-3041: cap code Review spawns after 2 completed FAIL rounds on the same branch unless an Overlord/owner override ref is supplied.
+        if (reviewSpawn && !uxReviewSpawn && isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
+          const roundBranch = normReviewBranch(
+            risk?.branch || reqLabels["vs.review-branch"] || reqLabels.branch || reqLabels.unit || reviewWriter?.branch || reviewWriter?.tipBranch,
+          );
+          if (roundBranch) {
+            const roundScope = reviewOverrideScope ?? teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || "", lane: reqLabels.lane || env?.VS_LANE || "" }, cwd);
+            const roundTeam = roundScope?.team || UNASSIGNED_TEAM_ID;
+            const failCount = await countBranchReviewFails(paseoApi, roundTeam, roundBranch, await loadAgents(), isWorkerBusy, lastReviewTurn, currentTeams());
+            if (failCount >= REVIEW_ROUND_CAP) {
+              const ref = String(reqLabels[OVERRIDE_AUTH_REF] || reqLabels.overrideRef || reqLabels.overrideDecision || env?.VS_OVERRIDE_AUTH_REF || env?.VS_OVERRIDE_REF || "").trim();
+              const caller = ref ? await reviewCaller?.().catch(() => null) : null;
+              const callerId = caller?.kind === "agent" ? caller.id : "";
+              const roundLane = caller?.kind === "agent"
+                ? (caller.overlord ? (String(reqLabels.lane || env?.VS_LANE || "").trim() || caller.lane || "") : (caller.lane || ""))
+                : String(reqLabels.lane || env?.VS_LANE || roundScope?.lane || "").trim();
+              const roundModel = String(admission.model || next.model || "").trim();
+              const auth = ref ? await independentDecision(paseoApi, roundTeam, roundLane, ref, callerId, roundModel) : null;
+              if (!auth) {
+                throw Object.assign(
+                  new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}. Split into smaller reviewed slices or log \`vs log needs-you\` (or pass an Overlord/owner override ref).`),
+                  { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
+                );
+              }
+            }
+          }
+        }
 
         // P1 (idea-223): stamp the workflow arm at dispatch from the final provider/model (after failover + stakes route); the
         // caller's `wf` label / VS_WF wins. It rides the spawn labels into the runner's `created` meta; label-less spawns get

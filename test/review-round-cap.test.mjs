@@ -1,6 +1,7 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
@@ -71,9 +72,9 @@ function makeRoster(agents, timelines = {}) {
   };
 }
 
-function rig(t, branch, record = lead) {
+function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false } = {}) {
   resetLog();
-  const cwd = `/home/u/.vibesquad/worktrees/VibeSquad/${branch}`;
+  const cwd = customCwd ?? `/home/u/.vibesquad/worktrees/VibeSquad/${branch}`;
   const handlers = new Map();
   let now = 0;
   const stop = createPlugin({
@@ -115,7 +116,7 @@ function rig(t, branch, record = lead) {
     title: `Review ${branch}`,
     profile: "Review",
     prompt: "Check changes",
-    labels: { branch, "vs.writer-family": "claude", ...(opts.labels ?? {}) },
+    labels: { ...(omitBranchLabel ? {} : { branch }), "vs.writer-family": "claude", ...(opts.labels ?? {}) },
     ...(opts.overrideAuthRef ? { overrideAuthRef: opts.overrideAuthRef } : {}),
     ...(opts.profile ? { profile: opts.profile } : {}),
   });
@@ -268,4 +269,137 @@ test("valid Overlord/owner override ref allows round 3+; invalid or missing ref 
   });
   await spawnReview({ labels: { overrideRef: ownerRef } });
   assert.equal(posts.length, 2);
+});
+
+test("M1: reviewer without branch label resolves actual Git branch from cwd even when folder name differs", async t => {
+  const repoDir = join(home, "m1-repo");
+  const wtDir = join(home, "worktrees", "folder-differs-from-branch");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(join(home, "worktrees"), { recursive: true });
+  const git = (cwd, args) => execFileSync("git", args, {
+    cwd,
+    env: { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@t" },
+    stdio: "pipe",
+  });
+  git(repoDir, ["init", "-b", "master"]);
+  writeFileSync(join(repoDir, "a.txt"), "init\n");
+  git(repoDir, ["add", "a.txt"]);
+  git(repoDir, ["commit", "-m", "init"]);
+  git(repoDir, ["worktree", "add", "-b", "unit-real-branch", wtDir]);
+  writeFileSync(join(wtDir, "a.txt"), "change\n");
+  git(wtDir, ["add", "a.txt"]);
+  git(wtDir, ["commit", "-m", "change"]);
+
+  const { posts, spawnReview, setPaseo, writer } = rig(t, "unit-real-branch", lead, { cwd: wtDir, omitBranchLabel: true });
+  // Normal Review log snapshot omits verdict.branch, and historical reviewer runs omit branch/unit labels.
+  appendFileSync(logFile, JSON.stringify({
+    ts: nextIso(),
+    type: "done",
+    agent: "rn-m1-log",
+    lane,
+    text: "FAIL 1/0/0 aaaaaaa",
+    refs: ["rn-m1-log"],
+    verdict: { reviewer: "rn-m1-log", profile: "Review - Gemini", line: "FAIL 1/0/0 aaaaaaa", writer_family: "claude", findings: [] },
+  }) + "\n");
+  const agents = [
+    hubAgent,
+    writer,
+    { id: "rn-m1-log", cwd: wtDir, status: "idle", labels: { role: "worker", profile: "Review", team, lane } },
+    { id: "rn-m1-live", cwd: wtDir, status: "idle", labels: { role: "worker", profile: "Review", team, lane } },
+  ];
+  const timelines = {
+    "rn-m1-live": "FAIL 0/1/0 bbbbbbb",
+  };
+  setPaseo(makeRoster(agents, timelines));
+
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  assert.equal(posts.length, 0);
+});
+
+test("M2: plan-review FAIL verdicts (plan:<sha256>) do NOT count against code Review rounds", async t => {
+  const branch = "unit-cap-plan-excluded";
+  const planSha1 = "a".repeat(64);
+  const planSha2 = "b".repeat(64);
+  const { posts, spawnReview, setPaseo, writer, cwd } = rig(t, branch);
+
+  // Two plan FAIL verdicts in team log
+  logVerdict({ reviewer: "rn-plan-log-1", branch, line: `FAIL 1/0/0 plan:${planSha1}` });
+  logVerdict({ reviewer: "rn-plan-log-2", branch, line: `FAIL 0/2/0 plan:${planSha2}` });
+
+  // Two plan FAIL verdicts in runner timelines (undigested)
+  const agents = [
+    hubAgent,
+    writer,
+    { id: "rn-plan-live-1", cwd, status: "idle", labels: { role: "worker", profile: "Review", team, lane, branch } },
+    { id: "rn-plan-live-2", cwd, status: "idle", labels: { role: "worker", profile: "Review", team, lane, branch } },
+  ];
+  const timelines = {
+    "rn-plan-live-1": `FAIL 1/0/0 plan:${planSha1}`,
+    "rn-plan-live-2": `FAIL 0/1/0 plan:${planSha2}`,
+  };
+  setPaseo(makeRoster(agents, timelines));
+
+  await spawnReview();
+  assert.equal(posts.length, 1);
+});
+
+test("M3: model-restricted owner override window matching the routed model allows round 3", async t => {
+  const branch = "unit-cap-model-window";
+  const { posts, spawnReview, setPaseo, writer } = rig(t, branch);
+  setPaseo(makeRoster([hubAgent, writer]));
+
+  // Observe the model selected by routing for Review
+  await spawnReview();
+  assert.equal(posts.length, 1);
+  const routedModel = posts[0].model;
+  assert.ok(routedModel, "expected routing to select a model");
+
+  logVerdict({ reviewer: "rn-m3-1", branch, line: "FAIL 1/0/0 aaaaaaa" });
+  logVerdict({ reviewer: "rn-m3-2", branch, line: "FAIL 0/1/0 bbbbbbb" });
+
+  // Window restricted to a different model -> refused
+  const wrongModelRef = logDecision({
+    agent: "owner",
+    text: formatReviewOverrideWindowAuth({
+      lanes: "bug*",
+      until: new Date(Date.now() + 3_600_000).toISOString(),
+      model: "other-model-id",
+      note: "wrong model",
+    }),
+  });
+  await assert.rejects(() => spawnReview({ overrideAuthRef: wrongModelRef }), { code: "REVIEW_ROUND_CAP" });
+  assert.equal(posts.length, 1);
+
+  // Window restricted to the actual routed model -> allowed
+  const matchingModelRef = logDecision({
+    agent: "owner",
+    text: formatReviewOverrideWindowAuth({
+      lanes: "bug*",
+      until: new Date(Date.now() + 3_600_000).toISOString(),
+      model: routedModel,
+      note: "routed model ok",
+    }),
+  });
+  await spawnReview({ overrideAuthRef: matchingModelRef });
+  assert.equal(posts.length, 2);
+});
+
+test("L1: branch comparison is case-sensitive (unit-Case FAILs do NOT block unit-case)", async t => {
+  const { posts, spawnReview, setPaseo, writer } = rig(t, "unit-case");
+  const upperCwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-Case";
+
+  // 1 FAIL in log + 1 FAIL in timeline on `unit-Case`
+  logVerdict({ reviewer: "rn-case-log", branch: "unit-Case", line: "FAIL 1/0/0 aaaaaaa" });
+  const agents = [
+    hubAgent,
+    writer,
+    { id: "rn-case-live", cwd: upperCwd, status: "idle", labels: { role: "worker", profile: "Review", team, lane, branch: "unit-Case" } },
+  ];
+  const timelines = {
+    "rn-case-live": "FAIL 0/1/0 bbbbbbb",
+  };
+  setPaseo(makeRoster(agents, timelines));
+
+  await spawnReview();
+  assert.equal(posts.length, 1);
 });
