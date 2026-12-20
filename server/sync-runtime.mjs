@@ -295,8 +295,9 @@ function writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime) {
  * Bounded prune for old sync-owned build chunks under `dist/assets/` (idea-2975 P2).
  * Keeps old chunks for open tabs across recent builds while preventing unbounded growth:
  *  - Tracks sync-owned assets in `.vs-dist-owned-assets.json` beside `dist/`.
- *  - Pruning ONLY deletes files explicitly recorded in the owned-assets ledger (so manually placed
- *    files like `dist/assets/brand-20261220.svg` are NEVER deleted), AND not referenced by the
+ *  - Pruning ONLY deletes files that are BOTH explicitly recorded in the owned-assets ledger AND
+ *    match `isViteHashedAsset` (so manually placed files like `dist/assets/brand-20261220.svg` and
+ *    unhashed files like `dist/assets/brand.svg` are NEVER deleted), AND not referenced by the
  *    active `dist/index.html`, AND not in `currentAssets` or the last `keepBuilds` distinct builds,
  *    AND older than `maxAgeMs`, AND passing realpath containment inside runtime `dist/assets/`.
  * Never touches `dist/index.html` or anything outside `dist/assets/`.
@@ -343,15 +344,13 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     ? prev.filter((e) => e && Array.isArray(e.assets))
     : [];
   const limit = Math.max(1, Number.isFinite(keepBuilds) ? Math.floor(keepBuilds) : DIST_KEEP_BUILDS);
-  const sameAsTop = history.length > 0 &&
-    history[0].assets.length === normalized.length &&
-    history[0].assets.every((v, i) => v === normalized[i]);
-  if (sameAsTop) {
-    history[0] = { commit: commit ?? history[0].commit ?? null, at, assets: normalized };
-  } else {
-    history.unshift({ commit: commit ?? null, at, assets: normalized });
-  }
-  const trimmed = history.slice(0, limit);
+  const sameAssets = (entry) =>
+    entry.assets.length === normalized.length &&
+    entry.assets.every((v, i) => v === normalized[i]);
+  const existing = history.find(sameAssets);
+  const deduped = history.filter((entry) => !sameAssets(entry));
+  deduped.unshift({ commit: commit ?? existing?.commit ?? null, at, assets: normalized });
+  const trimmed = deduped.slice(0, limit);
   if (!writeRuntimeJsonAtomic(histPath, trimmed, realRuntime)) return [];
 
   const keepKeys = new Set(normalized.map(pathKey));
@@ -370,7 +369,7 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
   const cutoff = maxAgeMs > 0 ? now() - maxAgeMs : Infinity;
   const removed = [];
   for (const { rel, abs, mtimeMs } of listRegularFilesNoSymlinks(assetsDir, runtimeDir)) {
-    if (!ownedSet.has(rel)) continue;
+    if (!ownedSet.has(rel) || !isViteHashedAsset(rel)) continue;
     if (keepKeys.has(pathKey(rel))) continue;
     let realCandidate;
     try {
@@ -470,6 +469,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         const sa = lstatSync(a);
         const sb = lstatSync(b);
         if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false;
+        if (process.platform !== "win32" && (sa.mode & 0o111) !== (sb.mode & 0o111)) return false;
         return readFileSync(a).equals(readFileSync(b));
       } catch {
         return false;

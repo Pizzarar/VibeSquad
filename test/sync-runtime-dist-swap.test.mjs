@@ -588,3 +588,124 @@ test("idea-2975 P2 r4 H1: pruneOldDistAssets refuses symlinked .dist-asset-histo
     "no leftover temp history files after abort",
   );
 });
+
+test("idea-2975 P2 r5 H1: unhashed dist/assets/brand.svg is never deleted even if previously synced into owned ledger", () => {
+  const dir = makeRepo();
+  const { runtime, env } = makeEnv();
+  const baseTime = Date.parse("2026-12-20T00:00:00Z");
+
+  // Build 1 includes an unhashed asset (brand.svg) alongside a Vite-hashed chunk.
+  put(dir, "dist/assets/brand.svg", "<svg>v1-synced</svg>");
+  put(dir, "dist/assets/app-H1a2B3c4.js", "v1");
+  put(dir, "dist/index.html", '<script src="/assets/app-H1a2B3c4.js"></script>');
+  assert.equal(syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime }).synced, true);
+
+  // Confirm brand.svg was recorded in the owned ledger when synced.
+  const ledgerBefore = JSON.parse(readFileSync(join(runtime, DIST_OWNED_ASSETS_FILE), "utf8"));
+  assert.equal(ledgerBefore.assets.includes("dist/assets/brand.svg"), true);
+
+  // Replace brand.svg locally in the live runtime.
+  const liveBrand = join(runtime, "dist", "assets", "brand.svg");
+  writeFileSync(liveBrand, "<svg>local-replacement</svg>");
+
+  // Sync a newer build that no longer contains brand.svg (aggressive prune: keepBuilds=1, maxAgeMs=0).
+  rmSync(join(dir, "dist"), { recursive: true, force: true });
+  put(dir, "dist/assets/app-H2a2B3c4.js", "v2");
+  put(dir, "dist/index.html", '<script src="/assets/app-H2a2B3c4.js"></script>');
+  const res = syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime + 60_000 });
+  assert.equal(res.synced, true);
+  assert.deepEqual(res.prunedDistAssets, ["dist/assets/app-H1a2B3c4.js"]);
+  assert.equal(existsSync(liveBrand), true, "unhashed dist/assets/brand.svg must never be deleted");
+  assert.equal(readFileSync(liveBrand, "utf8"), "<svg>local-replacement</svg>");
+});
+
+test("idea-2975 P2 r5 M1: build history deduplicates across full retained history (A -> B -> C -> B retains [B, C, A])", () => {
+  const dir = makeRepo();
+  const { runtime, env } = makeEnv();
+  const baseTime = Date.parse("2026-12-20T00:00:00Z");
+
+  const syncBuild = (hash, step) => {
+    rmSync(join(dir, "dist"), { recursive: true, force: true });
+    put(dir, `dist/assets/app-${hash}.js`, `build-${hash}`);
+    put(dir, "dist/index.html", `<script src="/assets/app-${hash}.js"></script>`);
+    const res = syncRuntimeDir(dir, {
+      env,
+      distKeepBuilds: 3,
+      distMaxAgeMs: 0,
+      now: () => baseTime + step * 60_000,
+    });
+    assert.equal(res.synced, true);
+    return res;
+  };
+
+  const A = "Aa11Bb22";
+  const B = "Bb33Cc44";
+  const C = "Cc55Dd66";
+
+  assert.deepEqual(syncBuild(A, 1).prunedDistAssets, []);
+  assert.deepEqual(syncBuild(B, 2).prunedDistAssets, []);
+  assert.deepEqual(syncBuild(C, 3).prunedDistAssets, []);
+  // Re-syncing B (rollback/bounce) must move B to the front without duplicating it or evicting A.
+  assert.deepEqual(syncBuild(B, 4).prunedDistAssets, []);
+
+  const hist = JSON.parse(readFileSync(join(runtime, DIST_ASSET_HISTORY_FILE), "utf8"));
+  assert.deepEqual(
+    hist.map((e) => e.assets),
+    [
+      [`dist/assets/app-${B}.js`],
+      [`dist/assets/app-${C}.js`],
+      [`dist/assets/app-${A}.js`],
+    ],
+  );
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${A}.js`)), true, "build A must still be retained");
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${B}.js`)), true);
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${C}.js`)), true);
+});
+
+test("idea-2975 P2 r5 M2: byte-identical promotion shortcut does not skip chmod +x/-x changes", { skip: process.platform === "win32" }, () => {
+  const dir = makeRepo();
+  put(dir, "cli/tool.mjs", "#!/usr/bin/env node\nconsole.log('tool');\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-qm", "add non-exec tool");
+  const { runtime, env } = makeEnv();
+
+  assert.equal(syncRuntimeDir(dir, { env }).synced, true);
+  const liveTool = join(runtime, "cli", "tool.mjs");
+  assert.equal(lstatSync(liveTool).mode & 0o111, 0, "initial tool should be non-executable");
+
+  // Flip +x in git with identical file bytes.
+  git(dir, "update-index", "--chmod=+x", "cli/tool.mjs");
+  git(dir, "commit", "-qm", "chmod +x tool");
+
+  const promotedPlus = [];
+  const resPlus = syncRuntimeDir(dir, {
+    env,
+    ops: {
+      rename: (src, dst) => {
+        promotedPlus.push(dst.replace(/\\/g, "/"));
+        renameSync(src, dst);
+      },
+    },
+  });
+  assert.equal(resPlus.synced, true);
+  assert.equal(promotedPlus.some((d) => d.endsWith("/cli/tool.mjs")), true, "chmod +x change must not be skipped");
+  assert.notEqual(lstatSync(liveTool).mode & 0o111, 0, "live tool must now have executable bit set");
+
+  // Flip -x in git with identical file bytes.
+  git(dir, "update-index", "--chmod=-x", "cli/tool.mjs");
+  git(dir, "commit", "-qm", "chmod -x tool");
+
+  const promotedMinus = [];
+  const resMinus = syncRuntimeDir(dir, {
+    env,
+    ops: {
+      rename: (src, dst) => {
+        promotedMinus.push(dst.replace(/\\/g, "/"));
+        renameSync(src, dst);
+      },
+    },
+  });
+  assert.equal(resMinus.synced, true);
+  assert.equal(promotedMinus.some((d) => d.endsWith("/cli/tool.mjs")), true, "chmod -x change must not be skipped");
+  assert.equal(lstatSync(liveTool).mode & 0o111, 0, "live tool must now have executable bit cleared");
+});
