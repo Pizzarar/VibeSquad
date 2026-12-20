@@ -37,7 +37,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isWeakestReviewLine } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -332,14 +332,29 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     route = { ...retry, reasons: [...retry.reasons, "failover"] };
     explicit = null;
   }
+  // Same-family Tier A pins on the weakest line (e.g. Claude Haiku) still refuse,
+  // but via the reviewWaits / crossLineRoute path so crossReason reports `tierA-no-<line>`.
+  const weakestTierAReviewPin = Boolean(
+    isReviewRole(found.key) &&
+    route.tier === "top" &&
+    explicit &&
+    writers.length &&
+    ovModel &&
+    writers.includes(reviewFamilyOf(ovProvider, ovModel)) &&
+    isWeakestReviewLine(ovProvider || ovModelFam, ovModel),
+  );
   if (route.reason === "inactive-or-role-tier" || route.reason === "region-blocked") {
-    return { profile: null, route, explicitCapped: false, override: null,
-      refusal: spillRefusal(found.key, route.spill.exclusions, route.reason === "region-blocked" ? route.reason : undefined) };
+    if (!(route.reason === "inactive-or-role-tier" && weakestTierAReviewPin)) {
+      return { profile: null, route, explicitCapped: false, override: null,
+        refusal: spillRefusal(found.key, route.spill.exclusions, route.reason === "region-blocked" ? route.reason : undefined) };
+    }
   }
   const callerPool = modelDropped ? undefined : registryRow(explicitModel)?.pool;
   if (callerPool && !sharedPoolAllows(callerPool, route.tier, found.key, explicitModel, rungs)) {
-    return { profile: null, route: null, explicitCapped: false, override: null,
-      refusal: spillRefusal(found.key, { [callerPool]: "inactive-or-role-tier" }) };
+    if (!(weakestTierAReviewPin && (!explicitModel || explicitModel === ovModel))) {
+      return { profile: null, route: null, explicitCapped: false, override: null,
+        refusal: spillRefusal(found.key, { [callerPool]: "inactive-or-role-tier" }) };
+    }
   }
   if (route?.reason === "modality") {
     return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, { [route.provider]: "modality" }) };
@@ -365,7 +380,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   };
   // A fully disabled independent chain can still qualify for the existing
   // cross-line verdict. Never return a disabled route as the all-capped pick.
-  if (!route?.provider && !(writers.length && order.some(p => reviewDisabled.has(routeProviderFamily(p))))) {
+  if (!route?.provider && !weakestTierAReviewPin && !(writers.length && order.some(p => reviewDisabled.has(routeProviderFamily(p))))) {
     if (writers.length && !explicit) {
       return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: independentReviewWait(route?.spill?.exclusions) };
     }
