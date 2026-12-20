@@ -374,7 +374,8 @@ function readProviderBlock(targetPath) {
 }
 
 /** Top-level keys a save keeps, in file order (between `version` and `profiles`). */
-const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "providers", "providerIcons", "roles"];
+// roleEffortPolicy: profiles-v2.mjs ROLE_EFFORT_POLICY (medium-all r2 M1); dropping it would re-run the one-time migration.
+const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "roleEffortPolicy", "providers", "providerIcons", "roles"];
 
 /**
  * profiles.json body in the one key order every writer uses (version, schemaVersion, providers, providerIcons, roles,

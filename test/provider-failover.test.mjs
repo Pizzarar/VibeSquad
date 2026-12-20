@@ -159,7 +159,7 @@ test("named Lead and Buddy profiles fall back to Codex when Gemini and Claude ar
       });
       assert.equal(result.failedOver, true);
       const { provider, model, thinkingOptionId } = result.profile;
-      assert.deepEqual([provider, model, thinkingOptionId], ["codex", "gpt-6.3-astra", "high"]);
+      assert.deepEqual([provider, model, thinkingOptionId], ["codex", "gpt-6.3-astra", "medium"]);
     }
   }
 });

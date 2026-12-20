@@ -14,6 +14,10 @@ process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 // Host-independent EXP6 state (review r2 M1): an empty temp home (no verdict, no caps) and an end date far out, so the
 // EXP6 pick neither reads the real ~/.vibesquad nor flips when the default end date passes.
 const EMPTY_HOME = mkdtempSync(join(tmpdir(), "spawn-roles-home-"));
+// idea-2953: roleSpawnConfig reads the stored role table, routing modes and model cache through process.env, not ctx.env.
+// Without these the owner's live ~/.vibesquad/profiles.json (its own lead provider order) decided the lead route.
+process.env.VIBESQUAD_HOME = EMPTY_HOME;
+process.env.VIBESQUAD_PROFILES_PATH = join(EMPTY_HOME, "profiles.json");
 const TEAMS = [{ id: "mx", name: "Matrix", paths: ["matrix"], lanes: [{ id: "feat", name: "Feat" }, { id: "hub", name: "Hub", hub: true }] }];
 
 function ctxFor(identity = { agentId: "rn-bud1", team: "mx", lane: "feat", role: "brainstorm" }) {
@@ -70,7 +74,7 @@ test("role name + stakes tierA-invariant pre-fills the top rung (the hook re-rou
   await spawn(ctx, { profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
   assert.equal(creates[0].config.provider, "antigravity-cli");
   assert.equal(creates[0].config.model, "gemini-4-neon");
-  assert.equal(creates[0].config.thinkingOptionId, "high");
+  assert.equal(creates[0].config.thinkingOptionId, "medium");
   assert.equal(creates[0].labels.stakes, "tierA-invariant");
   assert.equal(creates[0].labels["vs.profile-derived"], "model,thinking");
 });
@@ -120,7 +124,7 @@ test("a Buddy spawns its lane lead by the lead ROLE (profile 'lead'), labelled l
     assert.equal(creates[0].labels.lead, "feat");
     assert.equal(creates[0].config.provider, "antigravity-cli");
     assert.equal(creates[0].config.model, "gemini-4-neon");
-    assert.equal(creates[0].config.thinkingOptionId, "high");
+    assert.equal(creates[0].config.thinkingOptionId, "medium");
   }
   {
     const { ctx, creates } = ctxFor();

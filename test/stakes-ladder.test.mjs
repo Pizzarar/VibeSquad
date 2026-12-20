@@ -7,9 +7,17 @@ import { DEFAULT_STAKES_LADDER, loadStakesLadder, normalizeStakes, resolveStakes
 
 const claudeProfile = { model: "claude-sonnet-5-5", thinkingOptionId: "medium" };
 
-test("tierA-security on claude -> opus-5-5 / high", () => {
-  const r = resolveStakesRoute("claude", claudeProfile, "tierA-security", false);
-  assert.deepEqual([r.model, r.effort, r.reason, r.apply], ["claude-opus-5-5", "high", "ladder", true]);
+test("tierA-security on claude -> opus-5-5 / medium for a writer (medium-all r2 H2), high for a Review", () => {
+  const r = resolveStakesRoute("claude", claudeProfile, "tierA-security", false, { ladder: DEFAULT_STAKES_LADDER });
+  assert.deepEqual([r.model, r.effort, r.reason, r.apply], ["claude-opus-5-5", "medium", "ladder", true]);
+  const rev = resolveStakesRoute("claude", claudeProfile, "tierA-security", false, { ladder: DEFAULT_STAKES_LADDER, review: true });
+  assert.equal(rev.effort, "high");
+  // A user stakes-ladder.json rung at high is capped the same way (role names cap any top /high rung).
+  const user = { claude: { "tierA-security": { model: "claude-opus-5-5", effort: "high" } } };
+  assert.equal(resolveStakesRoute("claude", claudeProfile, "tierA-security", false, { ladder: user }).effort, "medium");
+  assert.equal(resolveStakesRoute("claude", claudeProfile, "tierA-security", false, { ladder: user, review: true }).effort, "high");
+  // An explicit caller effort is kept.
+  assert.equal(resolveStakesRoute("claude", claudeProfile, "tierA-security", { effort: true }, { ladder: user }).effort, undefined);
 });
 
 test("tierA-invariant claude -> opus high; mechanical -> haiku low (A2 idea-986, was sonnet low)", () => {
@@ -20,7 +28,7 @@ test("tierA-invariant claude -> opus high; mechanical -> haiku low (A2 idea-986,
 
 test("gemini rungs and opencode keeps the profile model", () => {
   const g = resolveStakesRoute("antigravity-cli", { model: "x" }, "tierA-security", false);
-  assert.deepEqual([g.model, g.effort], ["gemini-4-neon", "high"]);
+  assert.deepEqual([g.model, g.effort], ["gemini-4-neon", "medium"]);
   assert.equal(resolveStakesRoute("antigravity-cli", { model: "x", thinkingOptionId: "medium" }, "mechanical", false).model, "gemini-helium-medium");
   const o = resolveStakesRoute("opencode", { model: "deepseek/deepseek-v4-pro", thinkingOptionId: "default" }, "tierA-invariant", false);
   assert.deepEqual([o.model, o.effort], ["deepseek/deepseek-v4-pro", "default"]);
@@ -52,10 +60,10 @@ test("unknown provider has no rung -> default", () => {
   assert.equal(resolveStakesRoute("unknown-provider", { model: "m" }, "tierA-security", false).apply, false);
 });
 
-test("Codex legacy stakes ladder selects Astra at both Tier A stakes", () => {
+test("Codex legacy stakes ladder selects Astra at both Tier A stakes (medium for a writer, medium-all r2 H2)", () => {
   for (const stakes of ["tierA-security", "tierA-invariant"]) {
     const { model, effort } = resolveStakesRoute("codex", { model: "gpt-6.2-sol" }, stakes, false, { ladder: DEFAULT_STAKES_LADDER });
-    assert.deepEqual([model, effort], ["gpt-6.3-astra", "high"]);
+    assert.deepEqual([model, effort], ["gpt-6.3-astra", "medium"]);
   }
 });
 

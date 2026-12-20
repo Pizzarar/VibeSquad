@@ -142,6 +142,10 @@ The POST to `/__vibesquad/providers/chain` shares the provider mode authorizatio
 
 A custom chain takes precedence over capability rank for automatic role spawns and role-based successors. Setting the exact current registry order restores capability ranking for known rungs. Explicit picks and inherited named profiles retain their existing behavior. Modes, tier and Review eligibility, hosted pools, quota and available headroom still affect the result. Inspect the saved order with `vs profiles --roles`. The example leaves Pre-check unchanged.
 
+## Effort rule (medium-all, owner 12-19 11:44 AM ET)
+
+Lead/Brainstorm resolve `coordinator.effort` (medium on every pool, codex included) and tierA Implement/Planner/other non-review writers drop the shared top rung's `/high` to medium (same top model); only tierA Review and UX Review keep high; normal/mechanical and explicit effort are unchanged. Code: `server/role-route.mjs` `topHigh` block in `resolveRoute`; tests `test/medium-all-effort.test.mjs`.
+
 ## Open
 
 - Prompt shrink: R6/R10/R19 text still reads in full in all rule sources (agent-duties.ts, profiles.mjs, src/profiles.ts, `docs/profiles/*`, sync tests `test/r10-rule-sync.test.mjs`, `test/profiles.test.mjs`). Shrinking needs one scripted edit across them; `server/profiles.mjs` is B1's file, so it waits for B1 to land.

@@ -169,9 +169,10 @@ export function rpcErrorText(err, stderrTail = []) {
 }
 // The one line (stderr event, session error, exit reason) for a profile model the session does not advertise. Names provider, requested id and
 // the advertised ids (capped), so the log shows which id to fix.
-export function modelUnavailableMessage(provider, model, ids) {
+// `effort` (medium-all r2 H1): set when the model is advertised only at another effort, so the line says which variant is missing.
+export function modelUnavailableMessage(provider, model, ids, effort) {
   const shown = ids.slice(0, 30).join(', ');
-  return `model unavailable: ${provider} does not offer "${model}" (advertised ${ids.length}: ${shown}${ids.length > 30 ? ', ...' : ''})`;
+  return `model unavailable: ${provider} does not offer "${model}"${effort ? ` at effort "${effort}"` : ''} (advertised ${ids.length}: ${shown}${ids.length > 30 ? ', ...' : ''})`;
 }
 export const PROVIDER_ALIASES = { agy: 'antigravity-cli', antigravity: 'antigravity-cli' };
 export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
@@ -694,7 +695,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
           if (!id) {
             const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-            modelUnavailable = modelUnavailableMessage(provider, model, ids);
+            // Advertised only at another effort: name the routed effort instead of launching that variant.
+            const otherEffort = meta.thinkingOptionId && resolveModelRequest(model, candidates) ? meta.thinkingOptionId : undefined;
+            modelUnavailable = modelUnavailableMessage(provider, model, ids, otherEffort);
             emit('stderr', { line: modelUnavailable });
             throw new Error(modelUnavailable);
           }

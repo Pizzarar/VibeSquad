@@ -1506,14 +1506,47 @@ test('codex real shape: a level the model does not list is named on stderr and f
   assert.ok(r.tl.some((e) => e.type === 'stderr' && /effort "max" not offered for gpt-6.3-astra \(low, medium, high\); using gpt-6.3-astra\[medium\]/.test(e.line)));
 });
 
-test('pickModel: effort honours bracketed and dash-suffixed variants, falls back to medium when unlisted, preserves slash ids', () => {
+test('pickModel: an advertised dash variant follows the effort (medium-all H1, idea-2995); a missing one is null, not another effort; slash ids ignore it', () => {
   const gem = [{ modelId: 'gemini-4-neon-low' }, { modelId: 'gemini-4-neon-medium' }, { modelId: 'gemini-4-neon-high' }];
-  assert.equal(pickModel('gemini-4-neon', gem, 'max'), 'gemini-4-neon-medium');
+  // medium-all r2 H1: never launch another effort's variant.
+  assert.equal(pickModel('gemini-4-neon', gem, 'max'), null);
   assert.equal(pickModel('gemini-4-neon', gem, 'low'), 'gemini-4-neon-low');
   assert.equal(pickModel('gemini-4-neon', gem, 'high'), 'gemini-4-neon-high');
   assert.equal(pickModel('gemini-4-neon', gem), 'gemini-4-neon-medium');
   assert.equal(pickModel('deepseek/flash', [{ modelId: 'deepseek/flash' }], 'high'), 'deepseek/flash');
   assert.equal(pickModel('m', [{ modelId: 'm[low]' }, { modelId: 'm[medium]' }, { modelId: 'm[max]' }], 'max'), 'm[max]');
+});
+
+// medium-all r2 H1: a fake ACP agent advertising one effort variant. The routed effort must launch its own variant or
+// fail with a model-unavailable message naming the catalog, never set_model another effort.
+const oneVariantRun = async (model, thinkingOptionId, advertised) => {
+  const provider = 'antigravity-cli';
+  const spawnImpl = fakeSpawn((m, child) => {
+    const reply = result => child.push({ jsonrpc: '2.0', id: m.id, result });
+    if (m.method === 'initialize') reply({ protocolVersion: 1 });
+    if (m.method === 'session/new') reply({ sessionId: 'S', models: { currentModelId: 'gemini-helium-medium', availableModels: advertised.map(modelId => ({ modelId })) } });
+    if (m.method === 'session/set_model') reply({});
+    if (m.method === 'session/prompt') reply({ stopReason: 'end_turn' });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+  const id = runner.create({ provider, model, meta: { thinkingOptionId }, cwd: '.' });
+  await tick(); await tick(); await tick(); await tick();
+  return { sets: spawnImpl.last.written.filter(m => m.method === 'session/set_model').map(m => m.params.modelId), tl: runner.timeline(id) };
+};
+
+test('ACP one variant: a Tier A writer routed medium never launches claude-opus-5-5-high when only High is advertised', async () => {
+  const r = await oneVariantRun('claude-opus-5-5-high', 'medium', ['claude-opus-5-5-high']);
+  assert.deepEqual(r.sets, []);
+  assert.ok(r.tl.some(e => e.type === 'stderr' && /model unavailable: .*"claude-opus-5-5-high" at effort "medium"/.test(e.line)), JSON.stringify(r.tl.filter(e => e.type === 'stderr')));
+  // The advertised sibling for the routed effort still launches.
+  assert.deepEqual((await oneVariantRun('claude-opus-5-5-high', 'medium', ['claude-opus-5-5-high', 'claude-opus-5-5-medium'])).sets, ['claude-opus-5-5-medium']);
+});
+
+test('ACP one variant: a Tier A Review routed high never launches gemini-4-neon-medium when only Medium is advertised', async () => {
+  const r = await oneVariantRun('gemini-4-neon', 'high', ['gemini-4-neon-medium']);
+  assert.deepEqual(r.sets, []);
+  assert.ok(r.tl.some(e => e.type === 'stderr' && /"gemini-4-neon" at effort "high"/.test(e.line)));
+  assert.deepEqual((await oneVariantRun('gemini-4-neon', 'high', ['gemini-4-neon-medium', 'gemini-4-neon-high'])).sets, ['gemini-4-neon-high']);
 });
 
 test('Antigravity resumes a stored retired Flash model on Hydrogen Low', async () => {

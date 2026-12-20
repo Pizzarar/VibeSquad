@@ -109,7 +109,8 @@ function today(name, caps, stakes) {
   if (p.name === "UX Reviewer - Opus" && stakes !== "tierA-security" && stakes !== "tierA-invariant") {
     return { provider: p.provider, model: "claude-sonnet-5-5", effort: "medium", modeId: p.modeId };
   }
-  const sr = resolveStakesRoute(p.provider, p, stakes, false, { ladder: DEFAULT_STAKES_LADDER });
+  // medium-all r2 H2: Review names keep the tierA /high, writer names drop to medium (as the live hook passes review).
+  const sr = resolveStakesRoute(p.provider, p, stakes, false, { ladder: DEFAULT_STAKES_LADDER, review: /Review/.test(name) });
   return {
     provider: p.provider,
     model: (sr.apply && sr.model) || p.model,

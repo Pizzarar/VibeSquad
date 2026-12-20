@@ -148,7 +148,8 @@ test("4. line + effort resolves to concrete suffixed id for spawn, switch, and l
   assert.equal(resolveModelRequest("gemini-4-neon", offered, "high"), "gemini-4-neon-high");
   assert.equal(resolveModelRequest("gemini-4-neon", offered, "xhigh"), "gemini-4-neon-xhigh");
   assert.equal(resolveModelRequest("gemini-4-carbon", offered, "low"), "gemini-4-carbon-low");
-  assert.equal(resolveModelRequest("gemini-4-carbon", offered, "xhigh"), "gemini-4-carbon-medium");
+  // medium-all r2 H1: an effort Carbon does not advertise is unavailable (null), never another effort's variant.
+  assert.equal(resolveModelRequest("gemini-4-carbon", offered, "xhigh"), null);
   assert.equal(resolveModelRequest("gemini-helium", offered, "low"), "gemini-helium-low");
   assert.equal(resolveModelRequest("gemini-4-hydrogen", offered, "medium"), "gemini-4-hydrogen-medium");
 });
@@ -442,12 +443,11 @@ test("8. M3: cold catalog keeps base model and effort separate in staged switch 
   assert.equal(staged.model, "gemini-4-carbon", "cold catalog keeps bare base model in staged switch");
   assert.equal(staged.thinkingOptionId, "xhigh", "cold catalog keeps requested effort in thinkingOptionId");
 
-  // At spawn, resolveModelRequest resolves base + xhigh against the destination's advertised ids to -medium:
+  // At spawn, resolveModelRequest resolves base + effort against the destination's advertised ids. medium-all r2 H1:
+  // xhigh is not advertised for Carbon, so it is unavailable (null; the ACP launch names the catalog), never -medium.
   const advertised = REAL_AGY_IDS.map((modelId) => ({ modelId }));
-  assert.equal(
-    resolveModelRequest(staged.model, advertised, staged.thinkingOptionId, "antigravity-cli"),
-    "gemini-4-carbon-medium",
-  );
+  assert.equal(resolveModelRequest(staged.model, advertised, staged.thinkingOptionId, "antigravity-cli"), null);
+  assert.equal(resolveModelRequest(staged.model, advertised, "high", "antigravity-cli"), "gemini-4-carbon-high");
 });
 
 test("9. M4: Lead staged provider switch carries selected model and Think level through handoff to spawn", async () => {

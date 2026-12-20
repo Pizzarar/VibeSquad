@@ -132,7 +132,7 @@ test(
       assert.match(normal.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
 
       const tierA = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(tierA), { provider: A, model: AGY_CLAUDE_TOP_MODEL, effort: "high", modeId: "accept-edits" });
+      assert.deepEqual(landed(tierA), { provider: A, model: AGY_CLAUDE_TOP_MODEL, effort: "medium", modeId: "accept-edits" });
       assert.match(tierA.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
     } finally {
       h.stop?.();

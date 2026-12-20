@@ -106,7 +106,7 @@ function makeTempEnv() {
   };
 }
 
-test("Lead handoff uses Codex Astra high for named and role profiles when Gemini and Claude are blocked", (t) => {
+test("Lead handoff uses Codex Astra medium (medium-all) for named and role profiles when Gemini and Claude are blocked", (t) => {
   const { profilesPath, cleanup } = makeTempEnv();
   t.after(cleanup);
   const stored = JSON.parse(readFileSync(profilesPath, "utf8"));
@@ -126,7 +126,7 @@ test("Lead handoff uses Codex Astra high for named and role profiles when Gemini
         cappedProviders: disabled ? [] : blocked,
         cappedProvidersPath: join(dirname(profilesPath), "capped-providers.json"),
       });
-      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.3-astra", "high"]);
+      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.3-astra", "medium"]);
     }
   }
 });

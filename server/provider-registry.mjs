@@ -564,7 +564,8 @@ const providerEntries = {
     commandHook: "config",
     acpResumeConfigEnv: "CODEX_CONFIG",
     catalog: { probe: "acp-package", models: "account-cache" },
-    coordinator: { effort: "high", upgradeNegotiatedModel: true },
+    // retiredEffort: the shipped Lead/Brainstorm effort before medium-all (12-19); profiles-v2.mjs migrates a stored copy once.
+    coordinator: { effort: "medium", retiredEffort: "high", upgradeNegotiatedModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
     setup: {
       installUrl: "https://github.com/agentclientprotocol/codex-acp",
@@ -1205,24 +1206,38 @@ export function resolveSuffixedModelId(modelOrBase, effort = "", available = [])
 
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
 // ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-// `effort`: bracketed families (codex-acp: `${want}[${effort}]`) and thinkingSuffixes providers (agy: `${want}-${effort}`)
-// honour a requested effort when listed; otherwise (no effort, or not listed) the medium-first pick applies.
+// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
+// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
+// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
+// medium-all H1: a routed effort also picks the dash variant ("gemini-4-neon" + high -> "gemini-4-neon-high"), and an
+// effort-bound registry id (agy-claude "claude-opus-5-5-high", whose row id carries the suffix) swaps to its advertised
+// sibling for that effort, so the routed effort, the model id and the launched variant agree.
+// medium-all r2 H1: when the routed effort's dash variant / sibling is not advertised, the answer is null (model unavailable:
+// routing walks to the next rung, the ACP launch names the catalog), never another effort's variant. Codex brackets keep
+// their astra-a0 rule (a missing level is named on stderr and the reasoning_effort option is left as is).
+// idea-2995 M1: the dash pick and the null rule apply only to thinkingSuffixes providers (agy), from `provider` or the
+// requested row; other providers (opencode "x-low" ids) ignore a dash effort and take the medium-first pick.
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
 export function resolveModelRequest(want, available = [], effort = '', provider = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
+  const bound = effort && rowsById.get(String(want ?? '').toLowerCase());
+  const suffix = bound && bound.id === want && !bound.routeId && want.match(EFFORT_SUFFIX);
+  if (suffix && suffix[1] !== effort) {
+    const sibling = `${want.slice(0, -suffix[0].length)}-${effort}`;
+    return ids.includes(sibling) ? sibling : null;
+  }
   if (ids.includes(want)) return want;
   const row = rowsById.get(want);
+  const effectiveProvider = provider
+    ? (PROVIDERS[provider] ? provider : normalizeProviderFamily(provider))
+    : (row?.provider ?? registryRow(want)?.provider ?? "");
+  const dashEffort = Boolean(effort) && providerUsesThinkingSuffixes(effectiveProvider);
+  if (dashEffort && ids.includes(`${want}-${effort}`)) return `${want}-${effort}`;
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
-  if (effort) {
-    if (variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
-    const effectiveProvider = provider
-      ? (PROVIDERS[provider] ? provider : normalizeProviderFamily(provider))
-      : (row?.provider ?? registryRow(want)?.provider ?? "");
-    if (providerUsesThinkingSuffixes(effectiveProvider) && variants.includes(`${want}-${effort}`)) {
-      return `${want}-${effort}`;
-    }
-  }
+  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+  if (dashEffort && variants.some((i) => EFFORT_SUFFIX.test(i) && i.lastIndexOf('-') === want.length)) return null;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 

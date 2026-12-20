@@ -76,7 +76,11 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
     }
   }
   const model = keep.model || isRegionGated(rung?.model) ? undefined : rung?.model || undefined;
-  const effort = keep.effort ? undefined : rung?.effort || undefined;
+  // medium-all r2 H2 (owner 12-19): legacy writer and coordinator names (Lead, Brainstorm, Implement - Sonnet...) at tierA
+  // drop a /high rung to medium, like their role names (role-route.mjs launchEffort caps any top /high rung, shipped or
+  // from stakes-ladder.json); Review/UX Review names keep high. An explicit caller effort (keep.effort) still wins.
+  const topHigh = !opts.review && stakesTier(s) === "top" && rung?.effort === "high";
+  const effort = keep.effort ? undefined : topHigh ? "medium" : rung?.effort || undefined;
   if (!model && !effort) return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
   return { stakes: s, model, effort, reason: keep.model || keep.effort ? "explicit+ladder" : "ladder", apply: true };
 }
