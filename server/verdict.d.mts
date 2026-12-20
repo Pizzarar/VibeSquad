@@ -43,6 +43,13 @@ export function attestedVerdict(args: {
   worker: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
   workerText: unknown;
 }): AttestedVerdict | null;
+export function entryVerdict(entry: unknown): {
+  verdict: "PASS" | "FAIL";
+  hash: string;
+  line: string;
+  reviewer: string;
+  v: NonNullable<ReturnType<typeof parseVerdictLine>>;
+} | null;
 export const GATE_EXIT: { pass: 0; fail: 1; noVerdict: 2; staleHash: 3; notReviewer: 4; noBranch: 5 };
 export function evaluateVerdictGate(args: {
   agent: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
