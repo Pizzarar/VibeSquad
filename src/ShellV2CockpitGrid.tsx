@@ -50,6 +50,23 @@ type CockpitCenterProps = {
 
 const readViews = () => derived().views;
 
+function InspectorLaneActivity({ projectId, laneId, children }: {
+  projectId: string;
+  laneId: string;
+  children?: ReactNode;
+}) {
+  const [showMetrics, setShowMetrics] = useState(false);
+  return <div className="shell-v2-inspector-activity">
+    <div className="shell-v2-inspector-activity-heading">
+      <h3>Lane activity</h3>
+      <button type="button" aria-pressed={showMetrics} data-testid="shell-v2-inspector-metrics-toggle"
+        onClick={() => setShowMetrics(show => !show)}>Show metrics</button>
+    </div>
+    {children}
+    <FeedTab teamId={projectId} laneId={laneId} scrollLabel="Lane activity" excludeMetrics={!showMetrics} />
+  </div>;
+}
+
 function LaneInspector({ projectId, status, lanes, selectedLaneId, onOpenLane }: CockpitCenterProps) {
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const projectKey = projectId.toLowerCase();
@@ -104,10 +121,7 @@ function LaneInspector({ projectId, status, lanes, selectedLaneId, onOpenLane }:
       </dl>
       <button type="button" onClick={() => onOpenLane(projectId, lane.id)}>Open lane</button>
     </div>
-    <div className="shell-v2-inspector-activity">
-      <h3>Lane activity</h3>
-      <FeedTab key={lane.id} teamId={projectId} laneId={lane.id} scrollLabel="Lane activity" />
-    </div>
+    <InspectorLaneActivity key={lane.id} projectId={projectId} laneId={lane.id} />
   </div>;
 }
 
@@ -228,11 +242,9 @@ function CockpitCenter(props: CockpitCenterProps) {
           </div>)}</dl>
           <button type="button" onClick={() => onOpenLane(projectId, slot.work.lane)}>Open lane</button>
         </div>
-        <div className="shell-v2-inspector-activity">
-          <h3>Lane activity</h3>
+        <InspectorLaneActivity key={slot.work.lane} projectId={projectId} laneId={slot.work.lane}>
           {slot.now.map(row => <p key={row.agent}><strong>{row.agent}</strong> · {row.text}</p>)}
-          <FeedTab key={slot.work.lane} teamId={projectId} laneId={slot.work.lane} scrollLabel="Lane activity" />
-        </div>
+        </InspectorLaneActivity>
       </div> : <LaneInspector {...props} />}
     </section>
     <LaneStrip projectId={projectId} lanes={lanes} status={status} work={work} onOpenLane={onOpenLane} />

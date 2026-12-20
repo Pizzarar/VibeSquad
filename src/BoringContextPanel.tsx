@@ -131,12 +131,18 @@ function PlanTab({ entries }: { entries: Entry[] }) {
   );
 }
 
-export function FeedTab({ teamId, laneId, scrollLabel }: { teamId: string; laneId: string; scrollLabel?: string }) {
+export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }: {
+  teamId: string;
+  laneId: string;
+  scrollLabel?: string;
+  excludeMetrics?: boolean;
+}) {
   const [entries, setEntries] = useState<FeedEntry[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
     let dead = false;
     const query = new URLSearchParams({ team: teamId, lane: laneId });
+    if (excludeMetrics) query.set("excludeMetrics", "1");
     const load = () => {
       const p = DEMO ? Promise.resolve(demoLog()) : fetch(`/__vibesquad/log?${query}`).then((r) => (r.ok ? (r.json() as Promise<FeedEntry[]>) : Promise.reject(new Error(`log fetch failed (${r.status})`))));
       p.then((e) => { if (!dead) { setEntries(e); setError(""); } }).catch((e) => !dead && setError(String(e)));
@@ -145,10 +151,15 @@ export function FeedTab({ teamId, laneId, scrollLabel }: { teamId: string; laneI
     if (DEMO) return () => { dead = true; };
     const t = setInterval(() => document.hidden || load(), 10_000);
     return () => { dead = true; clearInterval(t); };
-  }, [teamId, laneId]);
-  const rows = entries.filter((e) => !e.lane || e.lane.toLowerCase() === laneId.toLowerCase()).sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, 40);
+  }, [teamId, laneId, excludeMetrics]);
+  const rows = entries
+    .filter(e => (!excludeMetrics || e.type !== "metric") && (!e.lane || e.lane.toLowerCase() === laneId.toLowerCase()))
+    .sort((a, b) => b.ts.localeCompare(a.ts))
+    .slice(0, 40);
   if (error) return <div className="boring-ctx-empty" role="alert">{error}</div>;
-  if (rows.length === 0) return <div className="boring-ctx-empty" data-testid="boring-ctx-feed-empty">No log events for this lane yet.</div>;
+  if (rows.length === 0) return <div className="boring-ctx-empty" data-testid="boring-ctx-feed-empty">
+    {excludeMetrics ? "No non-metric events for this lane yet." : "No log events for this lane yet."}
+  </div>;
   return (
     <div className="boring-ctx-list" data-testid="boring-ctx-feed"
       role={scrollLabel ? "region" : undefined} aria-label={scrollLabel} tabIndex={scrollLabel ? 0 : undefined}>

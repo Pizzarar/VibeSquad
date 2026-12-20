@@ -12,13 +12,16 @@ test("read-only Desk activity keeps exact lane entries beyond the busy Squad tai
   mkdirSync(team, { recursive: true });
   const decision = { lane: "desk", type: "decision", text: "Use the full Try panel" };
   const newerDecision = { ...decision, text: "Keep the activity feed scrollable" };
+  const metrics = Array.from({ length: 150 }, (_, index) => ({
+    lane: "desk", type: "metric", text: `Metric ${index}`,
+  }));
   const siblings = Array.from({ length: 250 }, (_, index) => ({
     lane: index % 2 ? "desk-preview" : "bk-d-t2",
     type: "metric",
     text: "Sibling lane activity",
   }));
   writeFileSync(join(team, "log.jsonl"), [
-    decision, ...siblings, newerDecision, ...siblings, { text: "Unscoped" }, "{bad json",
+    decision, ...siblings, newerDecision, ...metrics, ...siblings, { text: "Unscoped" }, "{bad json",
   ].map(row => typeof row === "string" ? row : JSON.stringify(row)).join("\n"));
 
   const api = createVibesquadMiddleware();
@@ -33,8 +36,13 @@ test("read-only Desk activity keeps exact lane entries beyond the busy Squad tai
     return response.json();
   };
 
-  assert.deepEqual(await read("&lane=desk"), [decision, newerDecision]);
+  assert.deepEqual(await read("&lane=desk"), metrics.slice(-40));
+  assert.deepEqual(await read("&lane=desk&excludeMetrics=0"), metrics.slice(-40));
+  assert.deepEqual(await read("&lane=desk&excludeMetrics=1"), [decision, newerDecision]);
+  assert.deepEqual(await read("&excludeMetrics=1"), [decision, newerDecision, { text: "Unscoped" }]);
+  assert.deepEqual(await read("&lane=missing&excludeMetrics=1"), []);
   assert.deepEqual(await read("&lane=missing"), []);
   assert.equal((await read()).length, 99);
+  assert.deepEqual(await read("&lane="), await read());
   assert.equal((await read()).some(row => row.lane === "desk"), false);
 });

@@ -49,7 +49,7 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
     await inspector.getByRole("heading", { name: "Lane activity" }).waitFor();
     await inspector.getByText("No lead assigned").waitFor();
     await inspector.getByText("No activity yet").waitFor();
-    await inspector.getByText("No log events for this lane yet.").or(inspector.getByTestId("boring-ctx-feed")).waitFor();
+    await inspector.getByText("No non-metric events for this lane yet.").or(inspector.getByTestId("boring-ctx-feed")).waitFor();
     assert.equal(await inspector.locator("dt", { hasText: "In flight" }).locator("+ dd").innerText(), "0");
     await inspector.getByRole("button", { name: "Open lane" }).waitFor();
     assert.equal(await inspector.getByTestId("shell-v2-selected-card").count(), 0);
@@ -111,6 +111,75 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
       assert.ok(await stage.isVisible() && await inspector.getByRole("heading", { name: "Lane activity" }).isVisible());
       if (shots) await page.screenshot({ path: join(shots, `cockpit-empty-${width}.png`), animations: "disabled" });
     }
+  });
+});
+
+test("Inspector hides metrics by default and can show and hide them again", { skip, timeout: 35_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const lane = { id: "desk", name: "Desk" };
+    const entries = [
+      { type: "decision", text: "Keep the activity feed compact" },
+      { type: "done", text: "Verified the activity feed" },
+      { type: "metric", text: "Worker timing sample" },
+    ].map(entry => ({ ...entry, lane: lane.id, agent: "worker", ts: "2026-12-19T22:00:00Z" }));
+    const requests = [];
+    let metricOnly = false;
+    const { page } = await openPage({
+      url: baseUrl + "/?team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: { ...TEAMS_REGISTRY, teams: [
+          { ...TEAMS_REGISTRY.teams[0], lanes: [lane] },
+        ] } })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } })],
+        ["**/__vibesquad/log?*", route => {
+          const query = new URL(route.request().url()).searchParams;
+          if (query.get("lane") !== lane.id) return route.fulfill({ json: [] });
+          requests.push(query.get("excludeMetrics"));
+          // Simulate a cached response from an older server to exercise the defensive filter.
+          return route.fulfill({ json: metricOnly ? entries.slice(-1) : entries });
+        }],
+      ],
+    });
+    const inspector = page.getByTestId("shell-v2-inspector");
+    const toggle = inspector.getByTestId("shell-v2-inspector-metrics-toggle");
+    const decision = inspector.getByText(entries[0].text);
+    const metric = inspector.getByText(entries[2].text);
+    await decision.waitFor({ timeout: 5000 });
+    await inspector.getByText(entries[1].text).waitFor();
+    assert.equal(await metric.count(), 0);
+    assert.equal(requests[0], "1");
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+
+    const waitForLog = exclude => page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === "/__vibesquad/log" && url.searchParams.get("lane") === lane.id
+        && url.searchParams.get("excludeMetrics") === exclude;
+    });
+    let loaded = waitForLog(null);
+    await toggle.click();
+    await loaded;
+    await metric.waitFor();
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+
+    loaded = waitForLog("1");
+    await toggle.press("Space");
+    await loaded;
+    await metric.waitFor({ state: "detached" });
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.ok(await decision.isVisible());
+
+    metricOnly = true;
+    loaded = waitForLog("1");
+    await page.reload();
+    await loaded;
+    await inspector.getByText("No non-metric events for this lane yet.").waitFor();
+    await toggle.click();
+    await metric.waitFor();
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   });
 });
 

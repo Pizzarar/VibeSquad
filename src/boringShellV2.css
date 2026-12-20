@@ -614,6 +614,15 @@ html[data-vibe="boring"] .shell-v2-selected-card {
   background: var(--surface-0);
 }
 html[data-vibe="boring"] .shell-v2-selected-card h3 { margin: 8px 0; font-size: var(--t-body); }
+html[data-vibe="boring"] .shell-v2-inspector-activity-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+html[data-vibe="boring"] .shell-v2-inspector-activity-heading button[aria-pressed="true"] {
+  border-color: var(--focus);
+}
 html[data-vibe="boring"] .shell-v2-inspector-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 html[data-vibe="boring"] .shell-v2-inspector-summary dl > :last-child { grid-column: 1 / -1; }
 html[data-vibe="boring"] .shell-v2-inspector-guidance { display: block; }
