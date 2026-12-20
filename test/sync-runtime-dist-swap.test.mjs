@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DIST_KEEP_BUILDS,
+  DIST_OWNED_ASSETS_FILE,
   extractDistIndexAssetRefs,
   isViteHashedAsset,
   orderSyncFiles,
@@ -275,20 +276,29 @@ test("idea-2975 P2 H3: bounded prune keeps chunks from last N distinct builds an
   }
   assert.equal(existsSync(join(runtime, "dist", "assets", `app-${hashes[2]}.js`)), true, "same-build re-syncs must not evict previous distinct build");
 
-  // Age retention + hashed-only restriction:
-  // - young Vite-hashed file is retained (within maxAgeMs)
-  // - old Vite-hashed file is pruned (beyond maxAgeMs and keepBuilds)
-  // - old UNHASHED file (`orphan-old.js`) is NEVER pruned
-  const hashedYoung = join(runtime, "dist", "assets", "chunk-Young1234.js");
-  const hashedOld = join(runtime, "dist", "assets", "chunk-DeadBeef1.js");
+  // Age retention + owned-assets ledger restriction:
+  // - young owned asset is retained (within maxAgeMs)
+  // - old owned asset is pruned (beyond maxAgeMs and keepBuilds)
+  // - old manually placed files (`orphan-old.js` AND `brand-20261220.svg` which looks hash-like) are NEVER pruned
+  const ownedYoung = join(runtime, "dist", "assets", "chunk-Young1234.js");
+  const ownedOld = join(runtime, "dist", "assets", "chunk-DeadBeef1.js");
   const unhashedOld = join(runtime, "dist", "assets", "orphan-old.js");
-  writeFileSync(hashedYoung, "young");
-  writeFileSync(hashedOld, "old-hashed");
+  const manualBrand = join(runtime, "dist", "assets", "brand-20261220.svg");
+  writeFileSync(ownedYoung, "young");
+  writeFileSync(ownedOld, "old-owned");
   writeFileSync(unhashedOld, "old-unhashed");
+  writeFileSync(manualBrand, "<svg>brand</svg>");
+  // Record ONLY the sync-owned chunks in the owned-assets ledger (manual files are never recorded)
+  const ledgerPath = join(runtime, DIST_OWNED_ASSETS_FILE);
+  const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
+  ledger.assets.push("dist/assets/chunk-Young1234.js", "dist/assets/chunk-DeadBeef1.js");
+  writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), "utf8");
+
   const nowMs = baseTime + 20 * DAY;
-  utimesSync(hashedYoung, (nowMs - 2 * DAY) / 1000, (nowMs - 2 * DAY) / 1000);
-  utimesSync(hashedOld, (nowMs - 10 * DAY) / 1000, (nowMs - 10 * DAY) / 1000);
+  utimesSync(ownedYoung, (nowMs - 2 * DAY) / 1000, (nowMs - 2 * DAY) / 1000);
+  utimesSync(ownedOld, (nowMs - 10 * DAY) / 1000, (nowMs - 10 * DAY) / 1000);
   utimesSync(unhashedOld, (nowMs - 30 * DAY) / 1000, (nowMs - 30 * DAY) / 1000);
+  utimesSync(manualBrand, (nowMs - 30 * DAY) / 1000, (nowMs - 30 * DAY) / 1000);
 
   const pruned = pruneOldDistAssets(runtime, [`dist/assets/app-${hashes[3]}.js`], {
     keepBuilds: 2,
@@ -296,11 +306,51 @@ test("idea-2975 P2 H3: bounded prune keeps chunks from last N distinct builds an
     now: () => nowMs,
   });
   assert.deepEqual(pruned, ["dist/assets/chunk-DeadBeef1.js"]);
-  assert.equal(existsSync(hashedYoung), true, "young hashed file within maxAgeMs is retained");
-  assert.equal(existsSync(hashedOld), false, "old hashed file beyond maxAgeMs and keepBuilds is pruned");
-  assert.equal(existsSync(unhashedOld), true, "unhashed file must NEVER be pruned");
+  assert.equal(existsSync(ownedYoung), true, "young owned file within maxAgeMs is retained");
+  assert.equal(existsSync(ownedOld), false, "old owned file beyond maxAgeMs and keepBuilds is pruned");
+  assert.equal(existsSync(unhashedOld), true, "unowned unhashed file must NEVER be pruned");
+  assert.equal(existsSync(manualBrand), true, "manually placed brand-20261220.svg must NEVER be pruned");
   assert.equal(existsSync(join(runtime, "dist", "index.html")), true, "index.html is never pruned");
   assert.ok(DIST_KEEP_BUILDS >= 2, "default keepBuilds keeps at least 2 builds");
+});
+
+test("idea-2975 P2 r2 H2: manually placed dist/assets/brand-20261220.svg is never in owned-assets ledger and never deleted across syncs", () => {
+  const dir = makeRepo();
+  const { runtime, env } = makeEnv();
+  const baseTime = Date.parse("2026-12-20T00:00:00Z");
+  const DAY = 24 * 60 * 60 * 1000;
+
+  // Seed build 1 and manually place dist/assets/brand-20261220.svg in the live runtime
+  put(dir, "dist/assets/app-B1a2C3d4.js", "v1");
+  put(dir, "dist/index.html", '<script src="/assets/app-B1a2C3d4.js"></script>');
+  assert.equal(syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime }).synced, true);
+
+  const manualSvg = join(runtime, "dist", "assets", "brand-20261220.svg");
+  writeFileSync(manualSvg, "<svg>manual-brand</svg>");
+  utimesSync(manualSvg, (baseTime - 30 * DAY) / 1000, (baseTime - 30 * DAY) / 1000);
+
+  // Sync 3 more distinct builds with keepBuilds=1, maxAgeMs=0 (aggressive prune)
+  for (const [i, hash] of ["B2a2C3d4", "B3a2C3d4", "B4a2C3d4"].entries()) {
+    rmSync(join(dir, "dist"), { recursive: true, force: true });
+    put(dir, `dist/assets/app-${hash}.js`, `v${i + 2}`);
+    put(dir, "dist/index.html", `<script src="/assets/app-${hash}.js"></script>`);
+    const res = syncRuntimeDir(dir, {
+      env,
+      distKeepBuilds: 1,
+      distMaxAgeMs: 0,
+      now: () => baseTime + (i + 1) * DAY,
+    });
+    assert.equal(res.synced, true);
+    assert.equal(res.prunedDistAssets.includes("dist/assets/brand-20261220.svg"), false);
+  }
+
+  // Old synced builds were pruned, latest build and manually placed brand-20261220.svg remain
+  assert.equal(existsSync(join(runtime, "dist", "assets", "app-B1a2C3d4.js")), false);
+  assert.equal(existsSync(join(runtime, "dist", "assets", "app-B4a2C3d4.js")), true);
+  assert.equal(existsSync(manualSvg), true, "manually placed dist/assets/brand-20261220.svg must NEVER be deleted");
+  const ledger = JSON.parse(readFileSync(join(runtime, DIST_OWNED_ASSETS_FILE), "utf8"));
+  assert.equal(ledger.assets.includes("dist/assets/brand-20261220.svg"), false);
+  assert.deepEqual(ledger.assets, ["dist/assets/app-B4a2C3d4.js"]);
 });
 
 test("idea-2975 P2 H3: pruneOldDistAssets enforces realpath containment and refuses symlinks/junctions", () => {
@@ -332,6 +382,11 @@ test("idea-2975 P2 H3: pruneOldDistAssets enforces realpath containment and refu
   mkdirSync(join(rt3, "dist", "assets"), { recursive: true });
   const realOld = join(rt3, "dist", "assets", "real-DeadBeef7.js");
   writeFileSync(realOld, "old");
+  // Record real-DeadBeef7.js and even link-DeadBeef6.js in the owned ledger to prove symlinks are still refused
+  writeFileSync(
+    join(rt3, DIST_OWNED_ASSETS_FILE),
+    JSON.stringify({ version: 1, assets: ["dist/assets/real-DeadBeef7.js", "dist/assets/link-DeadBeef6.js"] }),
+  );
   symlinkSync(outsideFile, join(rt3, "dist", "assets", "link-DeadBeef6.js"));
   symlinkSync(outside, join(rt3, "dist", "assets", "escape-dir"), "dir");
   const pruned3 = pruneOldDistAssets(rt3, ["dist/assets/app-A1b2C3d4.js"], { keepBuilds: 1, maxAgeMs: 0 });

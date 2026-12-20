@@ -158,6 +158,7 @@ const describeErr = (err) => String(err?.stderr || "").trim().split("\n")[0] || 
 
 const DIST_INDEX_KEY = "dist/index.html";
 const DIST_ASSET_HISTORY_FILE = ".dist-asset-history.json";
+export const DIST_OWNED_ASSETS_FILE = ".vs-dist-owned-assets.json";
 export const DIST_KEEP_BUILDS = 5;
 export const DIST_MAX_ASSET_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const isDistIndex = (rel) => pathKey(rel) === DIST_INDEX_KEY;
@@ -227,11 +228,38 @@ export function orderSyncFiles(files) {
   });
 }
 
+function readOwnedDistAssets(ledgerPath) {
+  const raw = readJson(ledgerPath);
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.assets) ? raw.assets : [];
+  const owned = new Set();
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const norm = item.replace(/\\/g, "/");
+    if (isDistAsset(norm)) owned.add(norm);
+  }
+  return owned;
+}
+
+function writeOwnedDistAssets(ledgerPath, ownedSet, at) {
+  const payload = JSON.stringify({ version: 1, updatedAt: at, assets: [...ownedSet].sort() }, null, 2);
+  const tmpPath = `${ledgerPath}.tmp-${process.pid}`;
+  try {
+    writeFileSync(tmpPath, payload, "utf8");
+    renameSync(tmpPath, ledgerPath);
+  } catch {
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    try { writeFileSync(ledgerPath, payload, "utf8"); } catch {}
+  }
+}
+
 /**
- * Bounded prune for old hashed chunks under `dist/assets/` (idea-2975 P2).
+ * Bounded prune for old sync-owned build chunks under `dist/assets/` (idea-2975 P2).
  * Keeps old chunks for open tabs across recent builds while preventing unbounded growth:
- * retains every asset in `currentAssets`, every asset referenced by the last `keepBuilds` distinct builds
- * (recorded in `.dist-asset-history.json` beside `dist/`), and every file younger than `maxAgeMs`.
+ *  - Tracks sync-owned assets in `.vs-dist-owned-assets.json` beside `dist/`.
+ *  - Pruning ONLY deletes files explicitly recorded in the owned-assets ledger (so manually placed
+ *    files like `dist/assets/brand-20261220.svg` are NEVER deleted), AND not referenced by the
+ *    active `dist/index.html`, AND not in `currentAssets` or the last `keepBuilds` distinct builds,
+ *    AND older than `maxAgeMs`, AND passing realpath containment inside runtime `dist/assets/`.
  * Never touches `dist/index.html` or anything outside `dist/assets/`.
  */
 export function pruneOldDistAssets(runtimeDir, currentAssets, {
@@ -257,19 +285,26 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     return [];
   }
 
-  const normalized = [...new Set(currentAssets.filter(isDistAsset))].sort();
+  const normalized = [...new Set(currentAssets.map((a) => String(a ?? "").replace(/\\/g, "/")).filter(isDistAsset))].sort();
   if (!normalized.length) return [];
+
+  const at = new Date(now()).toISOString();
+
+  // Update sync-owned assets ledger: record every asset synced from this Vite build.
+  const ledgerPath = join(runtimeDir, DIST_OWNED_ASSETS_FILE);
+  const ownedSet = readOwnedDistAssets(ledgerPath);
+  for (const rel of normalized) ownedSet.add(rel);
+  writeOwnedDistAssets(ledgerPath, ownedSet, at);
 
   const histPath = join(runtimeDir, DIST_ASSET_HISTORY_FILE);
   const prev = readJson(histPath);
   const history = Array.isArray(prev)
     ? prev.filter((e) => e && Array.isArray(e.assets))
     : [];
-  const at = new Date(now()).toISOString();
   const limit = Math.max(1, Number.isFinite(keepBuilds) ? Math.floor(keepBuilds) : DIST_KEEP_BUILDS);
   const sameAsTop = history.length > 0 &&
     history[0].assets.length === normalized.length &&
-    history[0].assets.every((v, i) => pathKey(v) === pathKey(normalized[i]));
+    history[0].assets.every((v, i) => v === normalized[i]);
   if (sameAsTop) {
     history[0] = { commit: commit ?? history[0].commit ?? null, at, assets: normalized };
   } else {
@@ -284,11 +319,19 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
   for (const entry of trimmed) {
     for (const rel of entry.assets) keepKeys.add(pathKey(rel));
   }
+  // Never prune any asset referenced by the active runtime dist/index.html.
+  const activeIndexPath = join(distDir, "index.html");
+  if (existsSync(activeIndexPath)) {
+    try {
+      const activeHtml = readFileSync(activeIndexPath, "utf8");
+      for (const ref of extractDistIndexAssetRefs(activeHtml)) keepKeys.add(pathKey(ref));
+    } catch {}
+  }
 
   const cutoff = maxAgeMs > 0 ? now() - maxAgeMs : Infinity;
   const removed = [];
   for (const { rel, abs, mtimeMs } of listRegularFilesNoSymlinks(assetsDir, runtimeDir)) {
-    if (!isViteHashedAsset(rel)) continue;
+    if (!ownedSet.has(rel)) continue;
     if (keepKeys.has(pathKey(rel))) continue;
     let realCandidate;
     try {
@@ -301,7 +344,11 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     try {
       rmSync(abs, { force: true });
       removed.push(rel);
+      ownedSet.delete(rel);
     } catch {}
+  }
+  if (removed.length) {
+    writeOwnedDistAssets(ledgerPath, ownedSet, at);
   }
   return removed.sort();
 }
