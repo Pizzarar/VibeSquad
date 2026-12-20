@@ -31,6 +31,19 @@ test("right stack excludes daemon alerts while retaining owner requests and lega
   assert.deepEqual(rightStackDecisions(items, null), items.slice(5));
 });
 
+test("raw health notices stay out even when attributed to an agent or rewritten", () => {
+  const scratch = { squad: "Studio", askerId: "rn-lead", ask: "Scratch budget exceeded (Studio): old builds" };
+  const items = [
+    scratch,
+    { ...scratch, askerId: "vs-cli", lane: "usage", ask: "Claude 5h 4% left, resets 2026-12-20T08:00:00Z" },
+    { ...scratch, askerId: "plugin", lane: "security", ask: "No eligible pool for Review" },
+    { ...scratch, inferred: true, rawText: "Disk low on C: 2.0 GB free (4%).", ask: "Clear old builds?", kind: "yesno", lean: "Clear builds" },
+    { ...scratch, askerId: "vibesquad-server", action: { verb: "sweep-apply", args: { project: "Studio" } } },
+    { ...scratch, kind: "answer", ask: "Disk low on C: which builds should I keep?", decides: "Which builds to preserve" },
+  ];
+  assert.deepEqual(rightStackDecisions(items, "studio"), items.slice(4));
+});
+
 test("one-tap results require an acknowledgement for the selected decision", () => {
   assert.equal(rightStackAnswerError("1", { results: [{ id: "1", status: "delivered" }] }), null);
   assert.equal(rightStackAnswerError("1", { results: [{ id: "1", already: true }] }), null);

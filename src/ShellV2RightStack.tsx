@@ -99,6 +99,7 @@ function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; open
   const [attempt, setAttempt] = useState(0);
 
   function retry() {
+    setOpen(true);
     setFailed(false);
     setAttempt(value => value + 1);
   }

@@ -10,7 +10,14 @@ const skip = browserSkipReason({ pw, exe });
 test("right stack shares Decision Desk state after a failed send and a successful retry", { skip, timeout: 120_000 }, async t => {
   const decision = { id: "d3", squad: "vibesquad", lane: "desk", ask: "Which review goes first?", kind: "yesno",
     decides: "Sets the next review in the queue.", lean: "B", alts: ["A: Review audio", "B: Review layout"], ts: Date.now() };
-  const alert = { id: "disk", squad: "vibesquad", lane: "vibesquad", askerId: "vibesquad-server", ask: "Disk low on C", ts: Date.now() };
+  const alerts = [
+    { id: "disk", askerId: "vibesquad-server", ask: "Disk low on C: 2.0 GB free (4%)." },
+    { id: "scratch", askerId: "rn-lead", ask: "Scratch budget exceeded (studio): old builds" },
+    { id: "pool", askerId: "plugin", lane: "security", ask: "No eligible pool for Review." },
+  ].map(alert => ({ squad: "vibesquad", lane: "vibesquad", ts: Date.now(), ...alert }));
+  const action = { ...alerts[1], id: "sweep", ask: "Review scratch cleanup", kind: "action",
+    action: { verb: "sweep-apply", args: { project: "studio" } } };
+  const proposal = { ...decision, id: "proposal", askerId: "plugin", cardType: "proposal", ask: "Apply the layout proposal?" };
   const additional = Array.from({ length: 6 }, (_, index) => ({
     ...decision, id: `d3-${index}`, ask: `Review request ${index + 1}`,
   }));
@@ -25,6 +32,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     ...decision, id: "blank-lean", ask: "Review with no suggestion?", lean: " ", alts: [" ", "Review layout"],
   };
   let inboxAvailable = false;
+  const retryResponse = Promise.withResolvers();
   let showQueue = false;
   let delivered = false;
   const answers = [];
@@ -32,11 +40,13 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
-        ["**/__vibesquad/inbox?teamId=vibesquad", route => inboxAvailable
-          ? route.fulfill({ json: { ok: true, cards: [] } })
-          : route.fulfill({ status: 503 })],
+        ["**/__vibesquad/inbox?teamId=vibesquad", async route => {
+          if (!inboxAvailable) return route.fulfill({ status: 503 });
+          await retryResponse.promise;
+          return route.fulfill({ json: { ok: true, cards: [] } });
+        }],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: {
-          items: showQueue ? [alert, fourOptions, duplicateLean, blankLean, ...additional] : delivered ? [alert] : [alert, decision],
+          items: showQueue ? [...alerts, fourOptions, duplicateLean, blankLean, action, proposal, ...additional] : delivered ? alerts : [...alerts, decision],
         } })],
         ["**/__vibesquad/decisions/answer", async route => {
           answers.push(route.request().postDataJSON().answers);
@@ -57,7 +67,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await option.waitFor();
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
     assert.match(await needs.getByRole("listitem").first().innerText(), /Sets the next review in the queue/);
-    assert.equal(await needs.getByText(alert.ask).count(), 0);
+    for (const alert of alerts) assert.equal(await needs.getByText(alert.ask).count(), 0);
     const hits = stack.getByRole("region", { name: "Bugs hits" });
     const hitsToggle = hits.getByRole("button", { name: "Bugs hits", exact: true });
     const hitsError = hits.getByRole("alert").filter({ hasText: "Could not load preview hits." });
@@ -65,10 +75,13 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.equal(await hitsToggle.getAttribute("aria-expanded"), "true");
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
     inboxAvailable = true;
-    await hitsError.getByRole("button", { name: "Retry" }).click();
-    await hits.getByText("No hits yet.", { exact: false }).waitFor({ state: "attached" });
-    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "false");
-    await hitsToggle.click();
+    try {
+      await hitsError.getByRole("button", { name: "Retry" }).click();
+      await hits.getByRole("status").filter({ hasText: "Loading preview hits" }).waitFor({ timeout: 3000 });
+    } finally {
+      retryResponse.resolve();
+    }
+    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "true");
     await hits.getByRole("status").filter({ hasText: "No hits yet." }).waitFor();
     assert.equal(await hitsError.count(), 0);
     await option.click();
@@ -103,10 +116,12 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await page.reload();
     await stack.waitFor();
     if (await toggle.isVisible()) await toggle.click();
-    await needs.getByRole("link", { name: "4 more" }).waitFor();
+    await needs.getByRole("link", { name: "6 more" }).waitFor();
     assert.equal(await needs.getByRole("listitem").count(), 5);
-    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 9", exact: true }).count(), 1);
-    assert.equal(await needs.getByText(alert.ask).count(), 0);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 11", exact: true }).count(), 1);
+    for (const alert of alerts) assert.equal(await needs.getByText(alert.ask).count(), 0);
+    await needs.getByRole("heading", { name: action.ask }).waitFor();
+    await needs.getByRole("heading", { name: proposal.ask }).waitFor();
     await stack.evaluate(element => Object.assign(element.style, { width: "304px", boxSizing: "border-box" }));
     const choices = needs.getByRole("group", { name: fourOptions.ask });
     const buttons = await choices.getByRole("button").evaluateAll(elements => elements.map(element => {
