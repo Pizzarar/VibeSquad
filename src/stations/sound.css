@@ -71,7 +71,8 @@
 }
 
 .sound-station button:focus-visible,
-.sound-station input:focus-visible {
+.sound-station input:focus-visible,
+.sound-station svg:focus-visible {
   outline: 2px solid var(--so-sky);
   outline-offset: 1px;
 }
@@ -117,7 +118,7 @@
   color: var(--so-tx);
 }
 
-.so-btn {
+.so-root .so-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -134,26 +135,26 @@
   box-shadow: inset 1px 1px 0 var(--so-hi), inset -1px -1px 0 var(--so-lo);
 }
 
-.so-btn:hover {
+.so-root .so-btn:hover {
   background: var(--so-p3);
 }
 
-.so-btn:active {
+.so-root .so-btn:active {
   transform: translateY(1px);
 }
 
-.so-btn.primary {
+.so-root .so-btn.primary {
   background: var(--so-mint);
   border-color: var(--so-mint);
   color: var(--so-on);
   box-shadow: none;
 }
 
-.so-btn.primary:hover {
+.so-root .so-btn.primary:hover {
   filter: brightness(1.08);
 }
 
-.so-btn.go {
+.so-root .so-btn.go {
   background: var(--so-lilac-bg);
   border-color: var(--so-lilac);
   color: var(--so-lilac);
@@ -180,7 +181,7 @@
   container-name: so-st;
 }
 
-.sog {
+.so-root .sog {
   display: grid;
   gap: 8px;
   flex: 1 1 0;
@@ -190,18 +191,18 @@
 }
 
 @container so-st (max-width: 760px) {
-  .sog {
+  .so-root .sog {
     grid-template-columns: minmax(0, 1fr) 200px;
     grid-template-rows: auto minmax(0, 1fr);
   }
-  .sog > .so-box:first-child {
+  .so-root .sog > .so-box:first-child {
     grid-column: 1 / -1;
   }
-  .sog > .so-box:first-child .so-bb {
+  .so-root .sog > .so-box:first-child .so-bb {
     flex-direction: row;
     flex-wrap: wrap;
   }
-  .sog > .so-box:first-child .so-item {
+  .so-root .sog > .so-box:first-child .so-item {
     width: auto;
   }
 }
@@ -373,8 +374,27 @@
 .so-rw {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+}
+
+.so-range-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.so-num {
+  width: 44px;
+  height: 22px;
+  padding: 0 3px;
+  border: 1px solid var(--so-line);
+  border-radius: 3px;
+  background: var(--so-p1s);
+  color: var(--so-tx);
+  font-size: 11px;
+  text-align: right;
 }
 
 .so-kind {
