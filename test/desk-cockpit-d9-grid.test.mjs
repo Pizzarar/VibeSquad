@@ -199,7 +199,6 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-${width}.png`), animations: "disabled" });
     }
     await page.setViewportSize({ width: 1920, height: 1080 });
-    const header = page.locator(".shell-v2-header");
     await page.setViewportSize({ width: 1280, height: 800 });
     if (shots) await page.screenshot({ path: join(shots, "cockpit-1280.png"), animations: "disabled" });
     const stations = page.locator("details.shell-v2-cockpit-stations");
