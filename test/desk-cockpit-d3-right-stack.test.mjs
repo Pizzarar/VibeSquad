@@ -6,7 +6,19 @@ test("right stack rows and their count use the same case-insensitive project sco
   const items = [{ id: "1", squad: "Studio" }, { id: "2", squad: "Other" }];
   assert.deepEqual(rightStackDecisions(items, "studio"), [items[0]]);
   assert.deepEqual(rightStackDecisions(items, "unknown"), []);
-  assert.equal(rightStackDecisions(items, null), items);
+  assert.deepEqual(rightStackDecisions(items, null), items);
+});
+
+test("right stack excludes daemon alerts while retaining owner requests and legacy agent asks", () => {
+  const items = [
+    { squad: "Studio", askerId: "vibesquad-server", ask: "Scratch budget exceeded (Studio)" },
+    { squad: "Studio", askerId: "vibesquad-server", ask: "Disk low on C" },
+    { squad: "Studio", askerId: "plugin", ask: "No eligible pool for Review" },
+    { squad: "Studio", askerId: "rn-lead", kind: "yesno", ask: "Ship the fix?" },
+    { squad: "Studio", askerId: "rn-old", ask: "What cap should we use?" },
+  ];
+  assert.deepEqual(rightStackDecisions(items, "studio"), items.slice(3));
+  assert.deepEqual(rightStackDecisions(items, null), items.slice(3));
 });
 
 test("one-tap results require an acknowledgement for the selected decision", () => {

@@ -48,7 +48,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         }] } })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [{
           id: "d9-decision", squad: project, lane: "desk", kind: "yesno", ask: "Ship wave 3 after the phone smoke check?",
-          alts: ["Yes, ship", "No, wait"], lean: "Yes, ship", ts: Date.now(),
+          decides: "Sets when wave 3 ships.", alts: ["Yes, ship", "No, wait"], lean: "Yes, ship", ts: Date.now(),
         }] } })],
       ],
     });
@@ -67,6 +67,11 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.ok(textarea.width >= .75 * bounds.width, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
       assert.ok(queue.x >= bounds.x && queue.x + queue.width <= bounds.x + bounds.width);
       assert.ok(await stack.evaluate(node => node.scrollWidth <= node.clientWidth));
+      assert.ok(await stack.evaluate(node => {
+        const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
+        return panels.length === 3 && panels.every((panel, index) => !index || panel.top >= panels[index - 1].bottom);
+      }));
+      assert.equal(await toggle.isVisible(), false);
       t.diagnostic(`${viewportWidth}px viewport: ${Math.round(textarea.width)}px draft / ${Math.round(bounds.width)}px right column`);
     }
     const stage = grid.getByTestId("shell-v2-try-monitor");
@@ -84,12 +89,20 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
     await stage.getByRole("button", { name: "Approve", exact: true }).waitFor();
     await stage.getByText("Your hits (1)").waitFor();
+    const needs = stack.getByRole("region", { name: "Needs you" });
+    assert.equal(await needs.getByRole("button", { name: "Yes, ship", exact: true }).count(), 1);
     await checkComposer(1920);
     const footer = page.locator(".shell-v2-station-footer");
     const desktopStrip = footer.getByTestId("shell-v2-station-strip");
     assert.equal(await desktopStrip.getByRole("button").count(), 15);
     assert.ok((await footer.boundingBox()).y >= (await grid.boundingBox()).y + (await grid.boundingBox()).height);
 
+    const chat = stack.getByRole("region", { name: "Overlord chat" });
+    const draft = chat.getByPlaceholder(/^Message /);
+    await draft.fill("Keep this draft.");
+    await chat.getByRole("button", { name: "Focus on hits", exact: true }).click();
+    assert.equal(await draft.inputValue(), "Keep this draft.\nFocus on the preview hits.");
+    await draft.clear();
     const shots = process.env.VS_TEST_D9_SHOTS;
     if (shots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
@@ -122,11 +135,14 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await stage.getByRole("button", { name: "Approve", exact: true }).count(), 0);
     await grid.getByRole("button", { name: /^Undo toast ·/ }).click();
     await inspector.getByText("Select a card on the Promise track.").waitFor();
-    for (const [width, height] of [[1280, 800], [700, 844]]) {
+    for (const [width, height] of [[1440, 900], [1280, 800], [700, 844]]) {
       await page.setViewportSize({ width, height });
       await page.addStyleTag({ content: ".shell-v2-cockpit-grid { padding-inline: 12px; }" });
       await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
-      if (width === 1280) await checkComposer(width);
+      if (width > 1090) {
+        await checkComposer(width);
+        if (shots) await page.screenshot({ path: join(shots, `cockpit-${width}.png`), animations: "disabled" });
+      }
       assert.ok(await grid.evaluate(node => node.scrollWidth <= node.clientWidth));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }

@@ -1,9 +1,12 @@
 import type { AnswerResultItem, DecisionItem } from "./BoringDecisionDesk";
 
+const systemAskers = new Set(["plugin", "vibesquad-server"]);
+export const RIGHT_STACK_DECISION_LIMIT = 5;
+
 export function rightStackDecisions(items: readonly DecisionItem[], projectId: string | null): readonly DecisionItem[] {
-  if (projectId === null) return items;
-  const project = projectId.toLowerCase();
-  return items.filter(item => item.squad.toLowerCase() === project);
+  const project = projectId?.toLowerCase();
+  return items.filter(item => !systemAskers.has(item.askerId ?? item.asker?.id ?? "")
+    && (project === undefined || item.squad.toLowerCase() === project));
 }
 
 export function rightStackAnswerError(id: string, response: { results: AnswerResultItem[]; error?: string }): string | null {
