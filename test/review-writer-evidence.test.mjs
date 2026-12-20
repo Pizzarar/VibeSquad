@@ -2156,3 +2156,21 @@ test("idea-2950 A r2 (rn-1db3cb58c13a): Tier A (cumulativeWriters) ignores host 
   const risk = readFileSync(new URL("../server/review-risk.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(risk, /observe|observedFor/);
 });
+
+test("idea-2990: inspectReview elevateOnPaths=false skips path elevation on FF-landed tips but still enforces explicit Tier A", withRepo(async ({ repo, root }) => {
+  const tip = commitFile(repo, "auth.ts", T0 + 5 * MIN);
+  git(repo, ["update-ref", "refs/remotes/origin/master", tip]);
+  const labels = { stakes: "normal", reviewRange: `${root}..${tip}` };
+  // Default (code Review): elevates on path risk and refuses missing full branch base.
+  await assert.rejects(inspectReview(repo, labels), /verifiable full branch base/);
+  // UX Review (elevateOnPaths=false) at normal stakes: does not elevate on path risk, preserves tip.
+  const ux = await inspectReview(repo, labels, "", { elevateOnPaths: false });
+  assert.equal(ux.elevated, false);
+  assert.equal(ux.stakes, "normal");
+  assert.equal(ux.base, "");
+  assert.equal(ux.tip, tip);
+  // Explicit Tier A stakes or vs.min-stakes still require a verifiable full branch base even when elevateOnPaths=false.
+  await assert.rejects(inspectReview(repo, { ...labels, stakes: "tierA-security" }, "", { elevateOnPaths: false }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { ...labels, "vs.min-stakes": "tierA-invariant" }, "", { elevateOnPaths: false }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { ...labels, "vs.min-stakes": "bogus" }, "", { elevateOnPaths: false }), /Invalid vs\.min-stakes/);
+}));
