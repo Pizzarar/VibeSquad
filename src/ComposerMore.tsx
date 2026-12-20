@@ -14,7 +14,7 @@ export type ComposerMoreItem = {
   onSelect: () => void;
 };
 
-export function ComposerMore({ items }: { items: ComposerMoreItem[] }) {
+export function ComposerMore({ items, compact }: { items: ComposerMoreItem[]; compact?: boolean }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const tab = useRef<HTMLButtonElement>(null);
@@ -88,7 +88,7 @@ export function ComposerMore({ items }: { items: ComposerMoreItem[] }) {
         data-testid="composer-more-tab"
         onClick={() => (open ? close() : setOpen(true))}
       >
-        ◂
+        {compact ? "⋯" : "◂"}
       </button>
       {open &&
         createPortal(

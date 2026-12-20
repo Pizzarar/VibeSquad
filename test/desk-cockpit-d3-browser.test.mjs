@@ -52,6 +52,8 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     });
     const stack = page.getByTestId("shell-v2-right-stack");
     const needs = stack.getByRole("region", { name: "Needs you" });
+    const disclosure = needs.getByRole("button", { name: /^Needs you/ });
+    await disclosure.click();
     const option = needs.getByRole("button", { name: "B: Review layout" });
     await option.waitFor();
     assert.match(await needs.getByRole("listitem").first().innerText(), /Sets the next review in the queue/);
@@ -65,7 +67,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.equal(await hitsError.count(), 0);
     await option.click();
     await needs.getByRole("alert").filter({ hasText: "Recipient offline" }).waitFor();
-    assert.match(await needs.getByRole("heading", { level: 2 }).innerText(), /Needs you 1/);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 1" }).count(), 1);
     await option.click();
     await needs.getByText("No open decisions.").waitFor();
     assert.deepEqual(answers, [[{ id: "d3", choice: "alt:1" }], [{ id: "d3", choice: "alt:1" }]]);
@@ -92,6 +94,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await page.reload();
     await stack.waitFor();
     if (await toggle.isVisible()) await toggle.click();
+    await disclosure.click();
     await needs.getByRole("link", { name: "4 more" }).waitFor();
     assert.equal(await needs.getByRole("listitem").count(), 5);
     assert.match(await needs.getByRole("heading", { level: 2 }).innerText(), /Needs you 9/);

@@ -8,7 +8,7 @@ const more = readFileSync(new URL("../src/ComposerMore.tsx", import.meta.url), "
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 test("composer-slim: Stop is an icon button rendered only while running", () => {
-  const m = /\{agent\.status === "running" && \(\s*<button\s+className="btn ghost composer-stop-btn"[\s\S]*?<\/button>\s*\)\}/.exec(comp);
+  const m = /\{running && !compactOverlordChat && \(\s*<button\s+className="btn ghost composer-stop-btn"[\s\S]*?<\/button>\s*\)\}/.exec(comp);
   assert.ok(m);
   assert.match(m[0], /aria-label="Stop"/);
   assert.match(m[0], /data-testid="composer-stop-btn"/);
@@ -23,7 +23,7 @@ test("composer-slim: attach, secret and park-inbox live in the menu, not the row
     assert.ok(!comp.includes(`data-testid="${id}"`), `${id} no longer a bare row button`);
   }
   assert.match(menu, /isBs/);
-  assert.match(comp, /<button className="btn" disabled=\{busy/); // Send/Queue unchanged
+  assert.match(comp, /<button className=\{compactOverlordChat \? "btn shell-v2-chat-send" : "btn"\} disabled=\{busy/);
 });
 
 test("composer-slim: menu is a keyboard-reachable portaled popover", () => {
