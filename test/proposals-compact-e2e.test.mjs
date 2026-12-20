@@ -190,6 +190,7 @@ for (const width of [1920, 320]) {
   test(`Desk Proposals keep same-ID lane rows and actions independent at ${width}px`, { timeout: 120_000, skip }, async t => {
     const hub = { ...eligible, laneId: "studio", title: "Hub promise" };
     let feature = { ...eligible, laneId: "design", title: "Design promise" };
+    const stale = { ...eligible, id: "stale", laneId: "retired", title: "Retired lane promise" };
     const writes = [];
     let failEdit = true;
     await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
@@ -204,7 +205,7 @@ for (const width of [1920, 320]) {
             assert.equal(url.searchParams.get("lane"), "studio");
             assert.equal(url.searchParams.get("team"), "studio");
             assert.equal(url.searchParams.get("scope"), "team");
-            return route.fulfill({ json: { ok: true, scope: "team", teamId: "studio", laneId: "studio", proposals: [hub, { ...feature, authorizationState: feature.buildAuthorization?.revokedAt ? "revoked" : feature.buildAuthorization ? "authorized" : "none" }] } });
+            return route.fulfill({ json: { ok: true, scope: "team", teamId: "studio", laneId: "studio", proposals: [hub, stale, { ...feature, authorizationState: feature.buildAuthorization?.revokedAt ? "revoked" : feature.buildAuthorization ? "authorized" : "none" }] } });
           }
           if (path.startsWith("/__vibesquad/proposals") && req.method() === "POST") {
             const body = req.postDataJSON();
@@ -241,8 +242,9 @@ for (const width of [1920, 320]) {
       const dialog = page.getByRole("dialog", { name: "Proposals · Desk" });
       const hubRow = row(dialog, hub.title);
       const featureRow = row(dialog, feature.title);
-      await hubRow.getByText("Lane · studio", { exact: true }).waitFor();
-      await featureRow.getByText("Lane · design", { exact: true }).waitFor();
+      await hubRow.getByText("Lane · Desk", { exact: true }).waitFor();
+      await featureRow.getByText("Lane · Design", { exact: true }).waitFor();
+      await row(dialog, stale.title).getByText("Lane · retired", { exact: true }).waitFor();
       const bounds = await dialog.boundingBox();
       assert.ok(bounds.x >= insets.left && bounds.x + bounds.width <= width - insets.right);
       assert.ok(bounds.y >= insets.top && bounds.y + bounds.height <= page.viewportSize().height - insets.bottom);

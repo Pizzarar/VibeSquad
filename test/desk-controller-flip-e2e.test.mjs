@@ -96,6 +96,26 @@ test("project flip at 320px survives remount and keeps its label after a rejecte
   });
 });
 
+test("phone lane flip names the lane in both directions beside the project action", { skip, timeout: 180_000 }, async t => {
+  await desk(t, async open => {
+    const { page, patches } = await open({ width: 320, lane: true });
+    const more = page.getByTestId("phone-more");
+    await more.click();
+    await page.getByTestId("phone-lane-ui-bois").click();
+    await more.click();
+    const flip = page.getByTestId("lane-controller-flip-btn");
+    const project = page.getByTestId("project-controller-flip-btn");
+    assert.equal(await project.innerText(), "Flip project to One Chat");
+    await flip.filter({ hasText: /^Flip UI Bois to One Chat$/ }).click({ timeout: 3_000 });
+    await flip.filter({ hasText: /^Back to Classic · UI Bois$/ }).click();
+    await flip.filter({ hasText: /^Flip UI Bois to One Chat$/ }).waitFor();
+    assert.deepEqual(patches.map(({ op, laneId, controller }) => [op, laneId, controller]), [
+      ["setLaneController", "ui-bois", "one-chat"],
+      ["setLaneController", "ui-bois", "classic"],
+    ]);
+  });
+});
+
 test("read-only views hide the lane and project flips", { skip, timeout: 180_000 }, async t => {
   await desk(t, async open => {
     for (const lane of [false, true]) {

@@ -3,6 +3,9 @@ import { saveController, type LaneDef, type TeamDef } from "./teams";
 
 export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDef; lane?: LaneDef; phone?: boolean }) {
   const oneChat = (lane?.controller ?? team.controller) === "one-chat";
+  const laneName = lane?.name || lane?.id;
+  const label = oneChat ? "Back to Classic" : lane ? "Flip to One Chat" : "Flip project to One Chat";
+  const phoneLaneLabel = oneChat ? `Back to Classic · ${laneName}` : `Flip ${laneName} to One Chat`;
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -28,7 +31,7 @@ export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDe
         data-testid={lane ? "lane-controller-flip-btn" : "project-controller-flip-btn"}
         title={lane ? `${lane.name} controller` : "Project default controller. Lane overrides stay in effect."}
         onClick={() => void flip()}>
-        {busy ? "Saving…" : oneChat ? "Back to Classic" : lane ? "Flip to One Chat" : "Flip project to One Chat"}
+        {busy ? "Saving…" : phone && lane ? phoneLaneLabel : label}
       </button>
       {error && <span role="alert">{error}</span>}
     </span>

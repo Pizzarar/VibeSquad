@@ -380,7 +380,7 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   };
 }
 
-// One Chat W2-6: "Revert project controller…". The count mirrors the server's effective-controller rule (a lane's own
+// One Chat W2-6: "Revert One Chat". The count mirrors the server's effective-controller rule (a lane's own
 // `controller` wins, else the Squad default, else classic) and the control calls the W2-1 revert-all endpoint:
 // PATCH /api/teams {op:"revertAllControllers", teamId, revision?} -> 200 {ok, teamId, reverted: string[], cleared: string[], revision}.
 export type ControllerKind = "classic" | "one-chat";
@@ -404,7 +404,7 @@ export function oneChatLaneIds(team: ControllerTeam | null | undefined): string[
 }
 
 export const revertLabel = (count: number): string =>
-  `Revert project controller… · ${count} One Chat ${count === 1 ? "lane" : "lanes"}`;
+  `Revert One Chat (${count})`;
 
 /** What the revert control offers: enabled whenever the server has something to clear (a lane override or a one-chat default). */
 export function revertState(team: ControllerTeam | null | undefined, name: string): { count: number; enabled: boolean; title: string } {

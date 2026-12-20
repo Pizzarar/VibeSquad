@@ -309,7 +309,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     const grid = page.getByTestId("shell-v2-cockpit-grid");
     const header = page.locator(".shell-v2-header");
     await header.getByTestId("shell-v2-ship-wave").waitFor();
-    assert.equal(await header.getByText(/^(Stations|Navigate|Back to Classic|Revert project controller.*)$/).count(), 0);
+    assert.equal(await header.getByText(/^(Stations|Navigate|Back to Classic|Revert One Chat.*)$/).count(), 0);
     await header.getByText("Wave 3", { exact: true }).waitFor();
     await header.getByRole("switch", { checked: true }).waitFor();
     await header.getByText(/^3h 1[12]m left$/).waitFor();
@@ -335,10 +335,10 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       await picker.waitFor({ timeout: 5000 });
       const pickerBox = await picker.boundingBox();
       assert.ok(pickerBox.width >= 24 && pickerBox.height >= 24);
-      assert.ok(Math.abs(pickerBox.y + pickerBox.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
+      assert.ok(pickerBox.y >= textarea.y + textarea.height);
       assert.ok(textarea.width >= 98, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
       assert.ok(send.x >= bounds.x && send.x + send.width <= bounds.x + bounds.width);
-      assert.ok(Math.abs(send.y + send.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
+      assert.ok(Math.abs(send.y + send.height / 2 - (pickerBox.y + pickerBox.height / 2)) <= 1);
       const messages = await chat.locator(".timeline").boundingBox();
       const chatBounds = await chat.boundingBox();
       assert.ok(messages.height >= 180, `${viewportWidth}px viewport: ${messages.height}px available for chat messages`);
@@ -657,6 +657,14 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
     await page.getByText("Navigate", { exact: true }).click();
+    const revert = page.getByTestId("shell-v2-revert-classic");
+    assert.match(await revert.innerText(), /^Revert One Chat \(\d+\)$/);
+    assert.ok(await revert.evaluate(button => {
+      const text = document.createRange();
+      text.selectNodeContents(button);
+      const bounds = button.getBoundingClientRect();
+      return text.getClientRects().length === 1 && text.getBoundingClientRect().right <= bounds.right;
+    }));
     await page.getByRole("button", { name: "Usage", exact: true }).click();
     await page.getByTestId("boring-station-bar").waitFor();
     assert.equal(await grid.count(), 0);
