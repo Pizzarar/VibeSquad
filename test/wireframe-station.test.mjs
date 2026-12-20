@@ -26,7 +26,7 @@ const compile = (rel) => {
 NAMES.forEach(compile);
 writeFileSync(path.join(dir, "WireframeBody.mjs"), 'export { default } from "./WireframeStation.mjs";\n');
 const imp = (n) => import(pathToFileURL(path.join(dir, `${n}.mjs`)).href);
-const L = await imp("wireframeStationLogic"), G = await imp("wireframeGrid"), S = await imp("wireframeSamples"), Body = (await imp("WireframeStation")).default, Desc = await imp("wireframe");
+const L = await imp("wireframeStationLogic"), G = await imp("wireframeGrid"), S = await imp("wireframeSamples"), Station = await imp("WireframeStation"), Body = Station.default, Desc = await imp("wireframe");
 const Canvas = (await imp("WireframeCanvas")).default;
 rmSync(dir, { recursive: true, force: true });
 
@@ -387,10 +387,36 @@ test("@Dra U3 ux fixes: badge title carries every note; compact chip keeps text 
   const fb = renderToStaticMarkup(React.createElement(Canvas, { ...props, diffNotes: undefined }));
   assert.match(fb, /title="A is wider \(\+1 more\)"/);
   const css = readFileSync(new URL("../src/wireframeStation.css", import.meta.url), "utf8");
-  assert.match(css, /@container wfbox \(max-height: 48px\)[^}]*\.wf-diff[^}]*\}[^}]*\.wf-dt\s*\{\s*display:\s*none/);
+  assert.match(css, /\.wf-diff \.wf-dt \{ display: none; \}/);
   assert.match(css, /\.wf-box\.dif\s*\{\s*outline:\s*2px dashed var\(--wf-coral\);\s*outline-offset:\s*-4px/);
   assert.match(css, /\.wf-btn\.danger\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--wf-coral-bg\)/);
   assert.match(css, /@container wfst \(max-width: 480px\)[\s\S]*min-height: 44px/);
   assert.match(css, /@media \(pointer: coarse\)[^}]*min-height: 44px/);
-  assert.match(css, /\.wf-dban\s*\{[^}]*position:\s*absolute/);
+  assert.doesNotMatch(css, /\.wf-dban\s*\{[^}]*position:\s*absolute/);
+});
+
+test("@Dra U3 round3: banner in flow with a cap, badge in header flow, focus ring on .dif, compact pocket buttons, pane-host detection", () => {
+  const css = readFileSync(new URL("../src/wireframeStation.css", import.meta.url), "utf8");
+  const rule = (sel) => css.split("\n").find((l) => l.startsWith(sel + " {")) ?? "";
+  assert.match(rule(".wf-dban"), /flex: none/); assert.match(rule(".wf-dban"), /max-height: 72px/);
+  assert.doesNotMatch(rule(".wf-dban"), /absolute|transform/);
+  assert.match(rule(".wf-dbt"), /overflow-y: auto/);
+  assert.doesNotMatch(rule(".wf-diff"), /absolute/);
+  assert.ok(css.indexOf(".wf-box.dif:focus-visible") > css.indexOf(".wf-box.dif {"), "focus ring rule after .dif");
+  assert.match(css, /\.wf-box\.dif:focus-visible \{ outline: 2px solid/);
+  assert.ok(css.lastIndexOf(".wf-pkt .wf-btn { min-height: 0; }") > css.lastIndexOf("min-height: 44px"), "pocket compact rule wins by order");
+  // the badge renders inside .wf-bh, before the size label
+  const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4)], selId: null, readOnly: false, overlaps: new Set(), pockets: [], diffs: new Map([["a", "x"]]), onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
+  const h = renderToStaticMarkup(React.createElement(Canvas, props));
+  assert.match(h, /class="wf-bh">.*data-testid="wf-diff-note".*wf-sz">6×4/);
+  // pane host detection: tab strip present = host; none (standalone ?wireframe) = toast path
+  assert.equal(Station.paneHostMounted({ querySelector: (q) => (q.includes("pane-tabs") ? {} : null) }), true);
+  assert.equal(Station.paneHostMounted({ querySelector: () => null }), false);
+  assert.equal(Station.paneHostMounted(null), false);
+  const ssrDiffOff = renderToStaticMarkup(React.createElement(Body, { project: "p", screenId: "settings" }));
+  assert.doesNotMatch(ssrDiffOff, /wf-dban/);
+  const st = readFileSync(new URL("../src/WireframeStation.tsx", import.meta.url), "utf8");
+  assert.match(st, /const diffNote = !yours \|\| diff\.dismissed \? null/); // live count, hidden in riff view
+  assert.doesNotMatch(st, /note: diffToast/); // no snapshot at toggle time
+  assert.match(st, /key=\{`\$\{i\}:\$\{n\}`\}/);
 });

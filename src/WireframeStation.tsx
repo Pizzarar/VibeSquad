@@ -13,6 +13,9 @@ import { builtLayoutFor, builtOnlyNotes, diffLayouts, diffToast, type Mismatch }
 export type WireframeBodyProps = { project: string; screenId?: string; artifactId?: string };
 export const DEFAULT_SCREEN = "settings";
 const onCls = (b: boolean) => (b ? "on" : "");
+/** A real pane host is mounted when its tab strip is in the document. `openAgent` only edits the panes store, so it cannot tell us (panes.ts is not touched). */
+export const paneHostMounted = (doc: { querySelector(sel: string): unknown } | null | undefined): boolean => !!doc?.querySelector('.pane-tabs[role="tablist"]');
+export const BP_NO_HOST = "No pane is open to show Blueprint here.";
 
 function Mini({ cols, rows, boxes, h }: { cols: number; rows: number; boxes: readonly Box[]; h: number }) {
   return (
@@ -32,7 +35,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const [importing, setImporting] = useState(false);
   const [importText, setImportText] = useState("");
   const [importErr, setImportErr] = useState<string[]>([]);
-  const [diff, setDiff] = useState<{ on: boolean; note: string | null; list?: boolean }>({ on: false, note: null });
+  const [diff, setDiff] = useState<{ on: boolean; nobuilt: boolean; dismissed: boolean }>({ on: false, nobuilt: false, dismissed: false });
   const [copied, setCopied] = useState<string | null>(null);
   const d = st.data;
   const rootRef = useRef<HTMLDivElement>(null), titleFocus = useRef(false);
@@ -57,17 +60,19 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const diffs = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.note])) : undefined), [mism, yours]);
   const diffNotes = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.notes])) : undefined), [mism, yours]);
   const builtOnly = useMemo(() => builtOnlyNotes(mism), [mism]);
-  const showBanner = !!diff.note || (diff.on && yours && diff.list !== false && builtOnly.length > 0);
+  // The sentence is derived on every render, so the mismatch count follows edits made while diff is on.
+  const diffNote = !yours || diff.dismissed ? null : diff.nobuilt ? diffToast(name, null) : mism ? diffToast(name, mism) : null;
+  const showBanner = !!diffNote || (diff.on && yours && !diff.dismissed && builtOnly.length > 0);
   const [bpMsg, setBpMsg] = useState<string | null>(null);
   const openBlueprint = () => {
-    void import("./panes").then((m) => { m.openAgent("station:blueprint"); if (!m.isShown(m.getPanes(), "station:blueprint")) setBpMsg("No pane is open to show Blueprint here."); else setBpMsg(null); }, () => setBpMsg("Could not open Blueprint."));
+    if (!paneHostMounted(typeof document === "undefined" ? null : document)) { setBpMsg(BP_NO_HOST); return; } // standalone ?wireframe: nothing could show it
+    void import("./panes").then((m) => { m.openAgent("station:blueprint"); setBpMsg(m.isShown(m.getPanes(), "station:blueprint") ? null : BP_NO_HOST); }, () => setBpMsg("Could not open Blueprint."));
   };
   // The box carrying the screenId can be deleted while diff is on: built goes null, so drop the diff state rather than leave the button pressed.
-  useEffect(() => { if (diff.on && !built) setDiff({ on: false, note: null }); }, [diff.on, built]);
+  useEffect(() => { if (diff.on && !built) setDiff({ on: false, nobuilt: false, dismissed: false }); }, [diff.on, built]);
   const toggleDiff = () => {
-    if (diff.on) { setDiff({ on: false, note: null }); return; }
-    const m = (() => { const b = builtLayoutFor(screenId, d.boxes, d.cols, d.rows); return b ? diffLayouts(d.boxes, b) : null; })();
-    setDiff(m ? { on: true, note: diffToast(name, m), list: true } : { on: false, note: diffToast(name, null) });
+    if (diff.on) { setDiff({ on: false, nobuilt: false, dismissed: false }); return; }
+    setDiff(builtLayoutFor(screenId, d.boxes, d.cols, d.rows) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false });
   };
   const add = useCallback((kind: GridKind, at?: [number, number]) => { if (yours) dispatch({ type: "add", kind, id: freshId(d.boxes), at }); }, [yours, d.boxes]);
   const rect = useCallback((id: string, r: Rect, verb: "Moved" | "Resized") => dispatch({ type: "setRect", id, rect: r, verb }), []);
@@ -154,9 +159,11 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
           ) : null}
           {showBanner ? (
             <div className="wf-dban" role="status" data-testid="wf-diff-toast">
-              {diff.note ? <span>{diff.note}</span> : null}
-              {diff.on && yours && diff.list !== false && builtOnly.length ? <ul data-testid="wf-diff-builtonly"><li className="wf-dlab">Only in the build:</li>{builtOnly.map((n) => <li key={n}>{n}</li>)}</ul> : null}
-              <button type="button" className="wf-lnk" onClick={() => setDiff({ on: diff.on, note: null, list: false })}>Dismiss</button>
+              <div className="wf-dbt">
+                {diffNote ? <span>{diffNote}</span> : null}
+                {diff.on && builtOnly.length ? <ul data-testid="wf-diff-builtonly"><li className="wf-dlab">Only in the build:</li>{builtOnly.map((n, i) => <li key={`${i}:${n}`}>{n}</li>)}</ul> : null}
+              </div>
+              <button type="button" className="wf-lnk" onClick={() => setDiff({ ...diff, dismissed: true })}>Dismiss</button>
             </div>
           ) : null}
           <WireframeCanvas

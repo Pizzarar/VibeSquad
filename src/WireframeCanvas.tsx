@@ -143,7 +143,7 @@ export default function WireframeCanvas(p: CanvasProps) {
               {...(readOnly ? {} : { role: "button", tabIndex: 0, "aria-label": `Box ${b.title}`, "aria-pressed": on, onKeyDown: (e: RKey<HTMLDivElement>) => boxKey(e, src), onFocus: () => p.onSelect(b.id) })}
             >
               <div className="wf-bh">
-                <i className="wf-grip" /><b className="wf-ell">{b.title}</b><span className="wf-xs dim">{b.w}×{b.h}</span>
+                <i className="wf-grip" /><b className="wf-ell">{b.title}</b>{p.diffs?.has(b.id) ? <span className="wf-diff" data-testid="wf-diff-note" title={(p.diffNotes?.get(b.id) ?? [p.diffs.get(b.id)]).join("; ")}>≠<span className="wf-dt"> {p.diffs.get(b.id)}</span></span> : null}<span className="wf-xs dim wf-sz">{b.w}×{b.h}</span>
                 {!readOnly && <button type="button" className="wf-x" aria-label={`Delete ${b.title}`} onClick={() => p.onDelete(b.id)}>×</button>}
               </div>
               <div className="wf-bb">
@@ -151,7 +151,6 @@ export default function WireframeCanvas(p: CanvasProps) {
                 {b.intent ? <span className="wf-note">{b.intent}</span> : null}
                 {b.steer.length ? <span className="wf-tags">{b.steer.map((t) => <em key={t}>{t}</em>)}</span> : null}
               </div>
-              {p.diffs?.has(b.id) ? <span className="wf-diff" data-testid="wf-diff-note" title={(p.diffNotes?.get(b.id) ?? [p.diffs.get(b.id)]).join("; ")}>≠<span className="wf-dt"> {p.diffs.get(b.id)}</span></span> : null}
               {!readOnly && <span className="wf-rh" aria-hidden="true" />}
             </div>
           );
