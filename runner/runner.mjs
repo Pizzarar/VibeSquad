@@ -208,6 +208,7 @@ const attestedModelOf = (meta) => {
   const m = String(meta?.labels?.['vs.attested-model'] ?? '').trim();
   return m || null;
 };
+const isAttestedTierA = (meta) => String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
 const normalizeAttestedModel = (m, provider = '') => {
   let s = String(m ?? '').trim();
   if (!s) return '';
@@ -1032,7 +1033,7 @@ export class Runner {
         this._requireCwd(cwd); // idea-1198: before _makeRoom, so a doomed create never parks another agent for a slot it cannot use
         this._makeRoom(id, { owner: job.owner === true }); // a coalesced owner send makes the queued create an owner job
         const entry = this._start(id, { provider, model: launchModel, cwd, meta: cur, systemPrompt });
-        if (job.text) { this._noteOverCap(job, entry); this._deliver(entry, job.text, job.images ?? []); } // job.text: a send may have coalesced into the queued create
+        if (job.text && !entry.killOnStart) { this._noteOverCap(job, entry); this._deliver(entry, job.text, job.images ?? []); } // job.text: a send may have coalesced into the queued create
       },
     };
     this._admit(job);
@@ -1175,10 +1176,15 @@ export class Runner {
         entry.sessionId = data.sessionId;
         entry.setupText = undefined;
         const attested = attestedModelOf(meta);
-        if (attested && data.model && !attestedModelMatches(attested, data.model, provider)) {
-          const msg = `refused session start: adapter selected model "${data.model}" does not match server-attested model "${attested}"`;
+        const reportedModel = String(data.model ?? '').trim();
+        if (attested && (!reportedModel ? isAttestedTierA(meta) : !attestedModelMatches(attested, reportedModel, provider))) {
+          const missing = !reportedModel;
+          const code = missing ? 'ATTESTED_MODEL_UNVERIFIED' : 'ATTESTED_MODEL_MISMATCH';
+          const msg = missing
+            ? `refused session start: adapter omitted session model for attested Tier A Review (attested="${attested}")`
+            : `refused session start: adapter selected model "${reportedModel}" does not match server-attested model "${attested}"`;
           entry.cancelled = true;
-          this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
+          this.store.append(id, 'error', { message: msg, code });
           if (entry.handle) { try { entry.handle.kill(); } catch { /* best effort */ } }
           else entry.killOnStart = true;
           return;
@@ -2360,6 +2366,7 @@ export class Runner {
   // Hands a prompt to a live agent: from now it holds a turn slot until its turn's idle.
   _deliver(entry, text, images = []) {
     if (!entry?.handle) throw new Error('agent is not running');
+    if (entry.killOnStart) return;
     clearTimeout(entry.parkTimer);
     entry.parkTimer = null;
     // inflight counts OPEN TURNS (one per agent at a time), not prompts. A fresh turn takes its slot here — and marks

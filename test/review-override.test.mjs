@@ -1002,3 +1002,67 @@ test("idea-2992 R3 H1: runner enforces server-attested model at config, queued l
   const acpEvents = runner2.timeline(acpRevId);
   assert.ok(acpEvents.some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
 });
+
+// Round 4 H1: missing session model fails closed for attested Tier A Review, accepted for non-attested.
+test("idea-2992 R4 H1: missing session model is refused for attested Tier A Review and accepted for non-attested", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-r4-h1-"));
+  t.after(() => rmDir(rDir, { recursive: true, force: true }));
+
+  const runs = new Map();
+  const omitModelAdapter = {
+    canPark: false,
+    start({ id, emit, onExit }) {
+      const rec = { killed: false, promptRan: false };
+      runs.set(id, rec);
+      let readyResolve;
+      const ready = new Promise((r) => { readyResolve = r; });
+      setImmediate(() => {
+        emit("session", { sessionId: `sess-${id}` });
+        readyResolve();
+      });
+      return {
+        pid: 9100 + runs.size,
+        send() {
+          ready.then(() => {
+            if (rec.killed) return;
+            rec.promptRan = true;
+            emit("status", { status: "running" });
+            emit("status", { status: "idle" });
+            onExit({ code: 0 });
+          });
+        },
+        cancel() {},
+        kill() { rec.killed = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  };
+
+  const runner = new Runner({ dir: rDir, adapters: { codex: omitModelAdapter }, bgProbe: null });
+  t.after(() => runner.shutdown());
+
+  // 1. Attested Tier A Review without a reported session model -> fail closed and kill before prompt runs.
+  const tierAId = runner.create({
+    provider: "codex", model: "gpt-6.2-sol", cwd: rDir, prompt: "tier-a review",
+    meta: { team, lane, role: "worker", profile: "Review", labels: { "vs.attested-model": "gpt-6.2-sol", "vs.attested-tier-a": "pass" } },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(runs.get(tierAId)?.killed, true);
+  assert.equal(runs.get(tierAId)?.promptRan, false);
+  const tierAEvents = runner.timeline(tierAId);
+  assert.ok(tierAEvents.some((e) => e.type === "error" && (e.code === "ATTESTED_MODEL_UNVERIFIED" || e.code === "ATTESTED_MODEL_MISMATCH")));
+
+  // 2. Non-attested agent without a reported session model -> accepted and runs normally.
+  const plainId = runner.create({
+    provider: "codex", model: "gpt-6.2-sol", cwd: rDir, prompt: "plain work",
+    meta: { team, lane, role: "worker", labels: {} },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(runs.get(plainId)?.killed, false);
+  assert.equal(runs.get(plainId)?.promptRan, true);
+  const plainEvents = runner.timeline(plainId);
+  assert.ok(!plainEvents.some((e) => e.type === "error" && (e.code === "ATTESTED_MODEL_UNVERIFIED" || e.code === "ATTESTED_MODEL_MISMATCH")));
+  assert.ok(plainEvents.some((e) => e.type === "session" && e.sessionId === `sess-${plainId}`));
+});
