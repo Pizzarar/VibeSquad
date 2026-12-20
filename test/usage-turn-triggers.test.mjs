@@ -85,6 +85,10 @@ test('classifyTurnTrigger: structured runner fields and anchored server headers 
     [doneText('2026-11-25T13:00:00Z'), 'restart-done'],
     [rr, 'restart-request'],
     [kickText('usa-63'), 'idle-kick'],
+    ['/compact keep the plan', 'compact'],
+    [SOFT_FLAG_NUDGE, 'wrap-up'],
+    [WRITE_HANDOFF_PROMPT, 'wrap-up'],
+    [BRAINSTORM_WARN_NUDGE, 'wrap-up'],
   ]) {
     assert.equal(classifyTurnTrigger({ owner: true, serverPing: true, text }), trigger);
   }

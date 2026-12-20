@@ -91,7 +91,7 @@ export function startTokenWatcher({
   const idleUnarmedSeen = new Set();
   async function sendLeadNotice(id, text) {
     heldNotices.delete(id);
-    const r = await runner.sendAgentPrompt(id, text, { steerOnly: true });
+    const r = await runner.sendAgentPrompt(id, text, { steerOnly: true, serverPing: true });
     if (r?.delivered !== false) {
       idleUnarmedSeen.delete(id);
       return r;
@@ -99,7 +99,7 @@ export function startTokenWatcher({
     if (!armedWatch(id)) {
       if (idleUnarmedSeen.has(id)) {
         idleUnarmedSeen.delete(id);
-        return runner.sendAgentPrompt(id, text);
+        return runner.sendAgentPrompt(id, text, { serverPing: true });
       }
       idleUnarmedSeen.add(id);
     }
@@ -140,7 +140,7 @@ export function startTokenWatcher({
       // idea-2821 labels-if (token-flag clears + key-only lead stamp writes), only when this runner client has it (as runner-hooks).
       ...(typeof runner.updateLabelsIf === "function" ? { clearLabelsIf: (id, op) => runner.updateLabelsIf(id, op) } : {}),
       sendMessage: (id, text, opts) =>
-        text === SOFT_FLAG_NUDGE && !opts ? sendLeadNotice(id, text) : opts ? runner.sendAgentPrompt(id, text, opts) : runner.sendAgentPrompt(id, text),
+        text === SOFT_FLAG_NUDGE && !opts ? sendLeadNotice(id, text) : runner.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
       createAgent: (p) =>
         runner.createAgent({
           config: p.config,
@@ -163,7 +163,7 @@ export function startTokenWatcher({
     createWorkerContextGuard({
       rootDir,
       baseHome,
-      sendMessage: (id, text, opts) => runner.sendAgentPrompt(id, text, opts),
+      sendMessage: (id, text, opts) => runner.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
       listAgents: async () => [...live.values()],
       getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch(() => null))?.agent ?? null,
       lastMessage: (id) => lastAssistantMessage(runner, id),
@@ -176,7 +176,7 @@ export function startTokenWatcher({
     warned.add(agent.id);
     briefPending.set(agent.id, Date.now());
     await runner.updateAgent(agent.id, { labels: { ...labels, [WARN_LABEL]: "1" } });
-    await runner.sendAgentPrompt(agent.id, BRAINSTORM_WARN_NUDGE);
+    await runner.sendAgentPrompt(agent.id, BRAINSTORM_WARN_NUDGE, { serverPing: true });
   }
 
   // G1: Buddies over the cap whose restart waits for the open turn to end (turn_ended re-evaluates them, even if the idle upsert

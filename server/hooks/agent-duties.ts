@@ -2486,7 +2486,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         : {}),
       sendMessage: async (agentId: string, text: string, opts?: { steerOnly?: boolean }) => {
         if (!paseoApi) return;
-        await paseoApi.agents.ref(agentId).send(text, opts).catch((e: unknown) => log(`handoff message failed: ${e}`));
+        await paseoApi.agents.ref(agentId).send(text, { ...opts, serverPing: true }).catch((e: unknown) => log(`handoff message failed: ${e}`));
       },
       createAgent: async (payload: any) => {
         if (!paseoApi) return null;
@@ -5327,9 +5327,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               return metric("result=skipped reason=agent-changed");
             }
           }
-          await paseo.agents.ref(agent.id).send(rateLimited
+          const retryPrompt = rateLimited
             ? "The provider temporarily rate-limited the previous turn. Please continue where you left off."
-            : "The previous turn failed on a transient network error. Please continue where you left off.");
+            : "The previous turn failed on a transient network error. Please continue where you left off.";
+          await paseo.agents.ref(agent.id).send(retryPrompt, { serverPing: true });
         } catch (e) {
           metric("result=send-failed");
           log(`retry send failed: ${e}`);
@@ -6086,7 +6087,7 @@ ${detail}` : text, refs: [d.setId] };
       if (senderId) {
         await paseo.agents
           .ref(senderId)
-          .send(notice)
+          .send(notice, { serverPing: true })
           .catch(() => {});
       }
       return {
@@ -6153,7 +6154,7 @@ ${detail}` : text, refs: [d.setId] };
               (e: any) => {
                 log(`turn_started redirect failed: ${e}`);
                 if (/ is retired and no live /.test(String(e?.message ?? ""))) {
-                  paseo.agents.ref(msg.senderId).send(String(e.message)).catch(() => {});
+                  paseo.agents.ref(msg.senderId).send(String(e.message), { serverPing: true }).catch(() => {});
                 }
               },
             );

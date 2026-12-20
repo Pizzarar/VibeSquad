@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
@@ -31,6 +31,11 @@ test("timeline preserves server ping provenance on owner-priority inputs", () =>
   assert.equal(ping.item.serverPing, true);
   assert.equal(ping.item.owner, true);
   assert.equal(owner.item.serverPing, undefined);
+});
+
+test("Council guest cards stay in the thread when their adjacent row is folded", async () => {
+  const timeline = await readFile(new URL("../src/Timeline.tsx", import.meta.url), "utf8");
+  assert.match(timeline, /shown\.flatMap\(\(e, i\) => \[\s*\.\.\.\(guestSlots\.before\[i\] \?\? \[\]\)\.map.*CouncilGuestCard.*\n\s*\.\.\.\(agentTrafficRows\.has\(i\) \? \[\] : \[renderShownRow\(e, i\)\]\)/);
 });
 
 test("compact Overlord chat folds inputs by sender and structured runtime markers", {
@@ -98,6 +103,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     await page.screenshot({ path: join(shots, "overlord-collapsed.png") });
     await fold.press("Enter");
     assert.equal(await fold.getAttribute("aria-expanded"), "true");
+    assert.ok(await chat.getByTestId("tl-jump-bottom").isVisible());
     assert.equal(await matchingBubbles.count(), 2);
     assert.ok(await chat.getByText("rn-feature-lead", { exact: false }).isVisible());
     assert.ok(await chat.getByText("rn-feature-buddy", { exact: false }).isVisible());
@@ -115,7 +121,10 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     await page.addStyleTag({ content: ".shell-v2-right-stack { padding-inline: 24px; padding-block-end: 20px; }" });
     assert.ok((await fold.boundingBox()).height >= 24);
     assert.ok(await chat.locator(".timeline").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await fold.click();
+    assert.equal(await fold.getAttribute("aria-expanded"), "true");
     await page.setViewportSize({ width: 320, height: 844 });
+    await page.reload();
     await page.getByTestId("phone-cockpit").waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   });

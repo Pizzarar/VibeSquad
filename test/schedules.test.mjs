@@ -14,7 +14,7 @@ const fakeBackend = () => {
   return {
     calls,
     async createAgent(a) { calls.push(["create", a]); return { id: "rn-new1" }; },
-    async sendAgentPrompt(id, t) { calls.push(["send", id, t]); },
+    async sendAgentPrompt(id, t, opts) { calls.push(["send", id, t, opts]); },
   };
 };
 const mk = (over = {}) => {
@@ -98,7 +98,7 @@ test("agent and self targets send a message", async () => {
   const h = store.create({ prompt: "beat", cadence: every, target: { type: "self", agentId: "rn-b" } });
   await store.runOnce(a.id);
   await store.runOnce(h.id);
-  assert.deepEqual(backend.calls, [["send", "rn-a", "ping"], ["send", "rn-b", "beat"]]);
+  assert.deepEqual(backend.calls, [["send", "rn-a", "ping", undefined], ["send", "rn-b", "beat", undefined]]);
 });
 
 test("run-once leaves cadence alone and writes a per-schedule log", async () => {

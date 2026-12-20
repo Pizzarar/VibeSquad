@@ -197,7 +197,7 @@ function harness(
   const appliedSettings: Array<{ agentId: string; patch: AgentSettingsPatch }> = [];
   const refusedIds: string[] = [];
   const archivedIds: string[] = [];
-  const sent: Array<{ to: string; text: string }> = [];
+  const sent: Array<{ to: string; text: string; serverPing?: boolean }> = [];
   const timelineByAgent = opts.timelineByAgent ?? new Map<string, any[]>();
 
   const server = {
@@ -263,8 +263,8 @@ function harness(
             }
             return a ? { agent: a } : null;
           },
-          async send(text: string) {
-            sent.push({ to: id, text });
+          async send(text: string, opts?: { serverPing?: boolean }) {
+            sent.push({ to: id, text, ...opts });
           },
           async detach() {
             detachedIds.push(id);
@@ -416,7 +416,7 @@ test(
       assert.match(result.prompt, /unreadable-worker/);
       assert.equal(notices.length, 1);
       assert.match(notices[0].text, /Report to/);
-      assert.deepEqual(notices[0].opts, { steerOnly: true });
+      assert.deepEqual(notices[0].opts, { steerOnly: true, serverPing: true });
     } finally {
       h.stop();
     }
@@ -2392,7 +2392,7 @@ test(
       await h.onTurnEnded(w, { kind: "failed", error: { message: "unexpected EOF" } }, "t-R1");
       await wait(40);
       assert.ok(
-        h.sent.some((m: any) => m.to === "w-retry" && /transient network error/.test(m.text)),
+        h.sent.some((m) => m.to === "w-retry" && /transient network error/.test(m.text) && m.serverPing === true),
         "A4 transient retry sent to the worker",
       );
       assert.deepEqual(logLines(), [], "no [done] or UNVERIFIED logged on failed transient turn");

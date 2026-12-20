@@ -254,6 +254,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       });
       return { agentId: agent?.id ?? null, message: `${trigger}: started agent ${agent?.id ?? "?"}` };
     }
+    // Existing-agent schedules deliver owner-authored prompts. The seeded system audit creates a new agent above.
     await backend.sendAgentPrompt(tg.agentId, s.prompt);
     return { agentId: tg.agentId, message: `${trigger}: sent prompt to ${tg.agentId}` };
   }

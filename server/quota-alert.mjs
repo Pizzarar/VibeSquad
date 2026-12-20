@@ -228,7 +228,7 @@ async function deliverTripwire({ text, tag, url, extra, push, pushEnabled, runVs
   }
   const id = await resolveOverlord(runVs);
   if (id) {
-    const r = await Promise.resolve(runVs(["send", id, `${text}. ${extra}`])).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+    const r = await Promise.resolve(runVs(["send", id, `${text}. ${extra}`, "--server-ping"])).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
     if (!r?.ok) log(`tripwire send failed: ${r?.error}`);
   } else log("tripwire: no live hub Overlord to notify");
   const r = await Promise.resolve(runVs(["log", "metric", `usage-tripwire ${text}`, "--team", "vibesquad", "--lane", "usage"])).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
