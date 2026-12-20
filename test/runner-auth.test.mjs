@@ -1020,6 +1020,84 @@ async function miniVsServer(serverBackend) {
   return { srv, port, seen };
 }
 
+test("clientMsgId dedupes concurrent composer POSTs through both servers", async () => {
+  const s = await squad();
+  let vs;
+  try {
+    const home = tmp();
+    writeDiscovery(home, { port: s.port, token: ADMIN });
+    const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }) });
+    vs = await miniVsServer(backend);
+    const send = async (id, body) => {
+      const res = await fetch(`http://127.0.0.1:${vs.port}/__vibesquad/runner/agents/${id}/input`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { ok: true });
+    };
+    const texts = id => s.runner.timeline(id).filter(e => e.type === "input").map(e => e.text);
+    const msg = { text: "hello", clientMsgId: "abc-1_2" };
+    await Promise.all([send(s.ids.worker, msg), send(s.ids.worker, msg)]);
+    assert.deepEqual(texts(s.ids.worker), ["hello"]);
+    await send(s.ids.worker2, msg);
+    assert.deepEqual(texts(s.ids.worker2), ["hello"]);
+
+    for (const clientMsgId of [undefined, null, 123, "", "bad\n", "a".repeat(65)]) {
+      const input = { text: "repeat", clientMsgId };
+      await send(s.ids.worker, input);
+      await send(s.ids.worker, input);
+    }
+    assert.deepEqual(texts(s.ids.worker), ["hello", ...Array(12).fill("repeat")]);
+  } finally {
+    if (vs) await close(vs.srv);
+    await s.stop();
+  }
+});
+
+test("clientMsgId replays the original queue acknowledgement after the queue moves", async () => {
+  const s = await squad();
+  try {
+    const id = s.ids.worker;
+    const route = `/agents/${id}/input`;
+    await s.call("admin", "POST", route, { text: "HOLD: active" });
+    const msg = { text: "/compact", clientMsgId: "a".repeat(64) };
+    const first = await s.call("admin", "POST", route, msg);
+    assert.deepEqual(first.body, { ok: true, queued: true, ahead: 0 });
+    s.fake.starts.find(start => start.id === id).emit("status", { status: "idle" });
+    assert.deepEqual(s.runner.queuePosition(id), { queued: false });
+    const replay = await s.call("admin", "POST", route, msg);
+    assert.equal(replay.status, 202);
+    assert.deepEqual(replay.body, first.body);
+    assert.equal(s.runner.timeline(id).filter(e => e.type === "input" && e.text === msg.text).length, 1);
+  } finally {
+    await s.stop();
+  }
+});
+
+test("clientMsgId receipts expire from the original send and are scoped to the sender", async t => {
+  const s = await squad();
+  try {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const id = s.ids.worker;
+    const route = `/agents/${id}/input`;
+    const msg = { text: "hello", clientMsgId: "retry" };
+    const inputCount = () => s.runner.timeline(id).filter(e => e.type === "input").length;
+    assert.equal((await s.call("admin", "POST", route, msg)).status, 202);
+    assert.equal((await s.call(s.as(s.ids.foreign), "POST", route, msg)).status, 403);
+    assert.equal((await s.call(s.as(s.ids.lead), "POST", route, msg)).status, 202);
+    assert.equal(inputCount(), 2);
+    now = 599_999;
+    assert.equal((await s.call("admin", "POST", route, msg)).status, 202);
+    assert.equal(inputCount(), 2);
+    now = 600_000;
+    assert.equal((await s.call("admin", "POST", route, msg)).status, 202);
+    assert.equal(inputCount(), 3);
+  } finally {
+    await s.stop();
+  }
+});
+
 test("idea-1214 #7/#8: an agent process's createAgent goes to the VS server (never the runner); the server runs the hook once and calls the runner with bearer + that agent's headers; a body caller is ignored", async () => {
   const s = await squad();
   let vs;

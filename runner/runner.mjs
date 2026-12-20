@@ -31,6 +31,14 @@ import path from 'node:path';
 // squad/team/lane/role/ord/profile are plain meta fields, first-class on the agent record.
 const META_FIELDS = ['squad', 'team', 'lane', 'role', 'ord', 'profile', 'title', 'permissionMode', 'acpMode', 'thinkingOptionId', 'featureValues', 'labels', 'model'];
 
+// Retry receipts are scoped to this runner process and expire from the original send.
+const INPUT_RECEIPT_TTL_MS = 10 * 60_000;
+const MAX_INPUT_RECEIPTS = 4096;
+
+export function isClientMsgId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[^\w-]/.test(value);
+}
+
 // Child/provider noise that is not turn progress: it must not refresh `lastEvent` or clear `quiet` (only assistant
 // output, tool activity, status and the like count as a turn still making progress).
 const NON_PROGRESS_EVENTS = new Set(['stderr', 'raw', 'limit', 'steer_dropped']);
@@ -599,6 +607,8 @@ const ROSTER_WATCH_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_ROSTER_WATCH_GUARD_MS = 5000;
 
 export class Runner {
+  #inputReceipts = new Map();
+
   // limitsFile: where limit-window records go (default: limits.jsonl next to the agents dir, i.e. the runner home).
   // pollAgy: after antigravity-cli turns, poll `agy -p /usage` (ACP carries no quota); only the real server turns it on.
   // codexUsage: local rollout polling options. Only the real server enables it by default.
@@ -2331,6 +2341,24 @@ export class Runner {
   // Returns { queued, ahead? }: over the family's turn cap the prompt is logged now and delivered FIFO when a slot frees.
   // opts.steerOnly: see _sendSteerOnly (never starts, resumes or queues a turn; returns { queued: false, delivered, reason? }).
   send(id, text, opts = {}) {
+    const { clientMsgId } = opts;
+    if (!isClientMsgId(clientMsgId)) return this._sendInput(id, text, opts);
+
+    // An authenticated agent's IDs cannot collide with the owner's or another sender's.
+    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId]);
+    const receipts = this.#inputReceipts;
+    const previous = receipts.get(key);
+    if (previous && previous.expiresAt > performance.now()) return { ...previous.ack };
+
+    // Admission and receipt storage are synchronous, so concurrent HTTP retries see the completed receipt.
+    const ack = this._sendInput(id, text, opts);
+    receipts.delete(key); // A reused, expired key goes to the back of the eviction order.
+    receipts.set(key, { ack: { ...ack }, expiresAt: performance.now() + INPUT_RECEIPT_TTL_MS });
+    if (receipts.size > MAX_INPUT_RECEIPTS) receipts.delete(receipts.keys().next().value);
+    return ack;
+  }
+
+  _sendInput(id, text, opts) {
     const senderId = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, senderId);
     // Persist the receipt in the very same event as the accepted input.
