@@ -68,8 +68,8 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
         },
       });
 
-      await page.getByTestId("phone-more").click();
       await page.getByTestId("phone-settings-btn").click();
+      await page.getByTestId("settings-nav-runner").click();
       const section = page.getByTestId("model-modes-section");
       await section.getByRole("heading", { name: "Fixture pool" }).waitFor();
       assert.match(await section.innerText(), /Route pool · fixture-runner · fixture-family/);

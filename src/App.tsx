@@ -2170,7 +2170,7 @@ export function App() {
       {modal === "new-agent" && view && <NewAgentModal view={view} onClose={() => setModal(null)} onCreated={selectAgent} />}
       {modal === "settings" && (
         <SettingsHome
-          initialSection={phoneShell ? "runner" : undefined}
+          autoFocusSearch={!phoneShell}
           onClose={() => setModal(null)}
           onDiagnostics={openDiagnostics}
           onLicenses={openAbout}

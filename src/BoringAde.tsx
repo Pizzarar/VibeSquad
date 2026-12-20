@@ -1362,7 +1362,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
       {shellV2 && <BoringShellV2 openAttention={openNeedsYou} project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
-        onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined}
+        onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
@@ -1386,7 +1386,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               <button type="button" onClick={() => openOverlay("palette")}>Search</button>
               <button type="button" onClick={() => openOverlay("search")}>Search chats</button>
               <button type="button" onClick={() => setMode("usage")}>Usage</button>
-              <button type="button" onClick={onSettings}>Settings</button>
+              <button type="button" className="shell-v2-cockpit-menu-settings" onClick={onSettings}>Settings</button>
               {ownerCanLeave && <button type="button" onClick={event => openShellDialog("leave", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>Before you leave</button>}
               {owner && <button type="button" onClick={event => openShellDialog("return", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>While you were away</button>}
               <button type="button" onClick={() => setProjectOverview(true)}>Project overview</button>

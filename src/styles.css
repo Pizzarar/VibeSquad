@@ -6510,7 +6510,9 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   box-shadow: 0 1px 0 var(--violet-dim), 0 6px 14px -8px var(--hot-pink-dim);
 }
 .phone-bar-spacer { flex: 1; }
+.phone-more.phone-settings-btn { flex: none; padding-inline: 8px; font-size: 0.875rem; }
 .phone-squad-pill {
+  min-width: 0;
   min-height: 40px;
   max-width: 55%;
   padding: 0 14px;
@@ -6607,7 +6609,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-provider-row-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .phone-provider-row[aria-pressed="true"] { border-color: var(--violet); background: var(--violet-dim); }
 .phone-provider-row:disabled { color: var(--muted); }
-.phone-settings-btn, .phone-restart .btn, .phone-pair-slot .btn, .phone-storybook-btn { min-height: 44px; width: 100%; }
+.phone-restart .btn, .phone-pair-slot .btn, .phone-storybook-btn { min-height: 44px; width: 100%; }
 .phone-storybook-btn { display: flex; align-items: center; gap: 4px; }
 .phone-storybook-label { white-space: nowrap; }
 .phone-storybook-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

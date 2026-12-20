@@ -51,7 +51,7 @@ export function requestSettingsTarget(id: string): void {
   window.dispatchEvent(new CustomEvent("vs:settings-target", { detail: id }));
 }
 
-export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => void; onLicenses: () => void; onChecklist: () => void; initialSection?: HomeSection }) {
+export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => void; onLicenses: () => void; onChecklist: () => void; initialSection?: HomeSection; autoFocusSearch?: boolean }) {
   const initialSection = props.initialSection ?? "app";
   const [section, setSection] = useState<HomeSection>(initialSection);
   const [visited, setVisited] = useState<Set<HomeSection>>(() => new Set([initialSection]));
@@ -130,7 +130,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
       }
     >
       <nav className="settings-nav" aria-label="Settings sections">
-        <input data-testid="settings-search" autoFocus={!props.initialSection} placeholder="Search settings…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search settings" />
+        <input data-testid="settings-search" autoFocus={!props.initialSection && props.autoFocusSearch !== false} placeholder="Search settings…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search settings" />
         {NAV.map((n) => (
           <button
             key={n.id}

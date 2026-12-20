@@ -232,7 +232,7 @@ test("build still obeys project and studio caps, Hold here, Park and asleep fold
     ["PROJECT_PAUSED", opts => setProjectPosture({ project, posture: "park" }, opts)],
     ["PROJECT_PAUSED", opts => setMode(opts, "build", { hold: { at: now, by: "owner" } })],
     ["PROJECT_PAUSED", opts => setMode(opts, "build", { priority: "park" })],
-    ["PROJECT_PAUSED", opts => setMode(opts, "build", {}, { folder: "Backlog" })],
+    ["PROJECT_PAUSED", opts => setMode(opts, "build", {}, { folder: "Sleep" })],
   ]) {
     const opts = setup("build");
     await authorize(opts);

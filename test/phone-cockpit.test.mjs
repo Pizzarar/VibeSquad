@@ -152,7 +152,7 @@ test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, registry provider switch
     assert.ok(c.includes(id), `PhoneCockpit includes ${id}`);
   }
   assert.doesNotMatch(c, /phone-vibe|Corpo/); // B9: vibe toggle moved to Settings > About (Legacy: Psycho mode)
-  assert.match(c, /⚙ Settings/);
+  assert.match(c, /<header className="phone-bar"[^]*data-testid="phone-settings-btn"[^]*>Settings<\/button>[^]*<\/header>/);
   assert.match(c, /coordinatorProviderRows\(/);
   assert.match(src("PhoneProviderList.tsx"), /data-testid=\{`phone-provider-\$\{provider\}`\}/);
   assert.match(c, /triggerBrainstormRestart/);
