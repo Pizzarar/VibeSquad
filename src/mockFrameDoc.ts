@@ -16,8 +16,18 @@
 // webrtc 'block' (CSP3): WebRTC ICE/STUN/TURN traffic is not covered by default-src/connect-src, so a mock could
 // otherwise send UDP to any host. Enforced only where the browser implements the directive. MEASURED GAP: Chromium 159
 // logs "Unrecognized Content-Security-Policy directive 'webrtc'" and still sends STUN packets
-// (test/mock-frame-sandbox-e2e.test.mjs, "KNOWN GAP" test). Kept for forward compatibility; WEBRTC_OFF_SCRIPT below is
-// the only Chromium-side measure and it is a speed bump, not a boundary.
+// (test/mock-frame-sandbox-e2e.test.mjs, "WebRTC control" test). Kept for forward compatibility.
+// Browser-level WebRTC policy (idea-2938), by surface:
+//   - Windows desktop (Tauri/WebView2): PROTECTED for UDP. src-tauri/tauri.conf.json additionalBrowserArgs carries
+//     --webrtc-ip-handling-policy=disable_non_proxied_udp: no host/srflx candidates, no STUN, no TURN-over-UDP, from any
+//     frame (browser-wide). Measured with Chromium 159 launched with the exact config args (e2e "desktop policy" test);
+//     the switch string is present in WebView2 159 msedge.dll, but a run inside real WebView2 is still an owner follow-up.
+//     (--force-webrtc-ip-handling-policy, the older name, is absent from both 159 builds.)
+//   - Windows desktop, residual: TURN over TCP/TLS still connects directly to a host:port the mock names (no proxy to
+//     route through; no Chromium switch turns it off). e2e "KNOWN GAP" todo.
+//   - NOT covered: the web UI in a normal browser (Chrome/Edge/Firefox ignore CSP webrtc), Android (System WebView gets
+//     no args), and Linux WebKitGTK (wry 0.57.1 leaves enable-webrtc at WebKitGTK's default, which is off; not measured).
+// WEBRTC_OFF_SCRIPT below is a JS speed bump on every surface, not a boundary.
 export const MOCK_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; " +
   "form-action 'none'; base-uri 'none'; webrtc 'block'";
@@ -54,8 +64,9 @@ const CSP_META = `<meta http-equiv="Content-Security-Policy" content="${MOCK_CSP
  * Defence in depth for the WebRTC gap above, NOT a security boundary: runs before any mock byte and pins the WebRTC
  * constructors on the mock's window to undefined (non-configurable, so the mock cannot redefine them). Stops naive or
  * library use of RTCPeerConnection. A deliberately hostile mock can still create a srcdoc child frame, whose fresh realm
- * has RTCPeerConnection (measured in the e2e KNOWN GAP test); only browser enforcement of webrtc 'block' (or a
- * browser-level WebRTC policy) closes it.
+ * has RTCPeerConnection (measured in the e2e "WebRTC control" test); only browser enforcement of webrtc 'block' or the
+ * desktop shell's browser-level WebRTC policy (MOCK_CSP note above) closes it. A frame-level guard (e.g. removing nested
+ * iframes) was not added: shadow roots and declarative shadow DOM make it another denylist, not a boundary.
  */
 export const WEBRTC_OFF_SCRIPT =
   `<script>(()=>{for(const k of ["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel","RTCIceCandidate",` +
