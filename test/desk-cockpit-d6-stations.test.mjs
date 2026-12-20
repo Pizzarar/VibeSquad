@@ -92,6 +92,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&agent=wireframe%3Amock%3Aartifact-1");
     try {
       await panel.getByText("Looking at Mock artifact-1").waitFor();
+      assert.equal(new URL(page.url()).searchParams.get("agent"), "wireframe:mock:artifact-1");
     } catch (error) {
       t.diagnostic(JSON.stringify({ url: page.url(), selected: await strip.locator("[aria-pressed=true]").allTextContents(),
         panel: (await panel.allTextContents()).map(text => text.slice(0, 300)) }));

@@ -6,7 +6,7 @@
 // the pin focused with "Start fresh Brainstorm" (src/pinFocusLogic.ts has the rules).
 import { useSyncExternalStore } from "react";
 import { isRetiredAgent } from "./identity";
-import { closeTab, getPanes, openAgent, openAgentInTab, subscribePanes, toggleSplit } from "./panes";
+import { closeTab, getPanes, openAgent, openAgentInTab, resolveTabKind, subscribePanes, toggleSplit } from "./panes";
 import { getPaseoState, subscribePaseo } from "./paseo";
 import { openPin } from "./PinGrid";
 import { focusDrawerOpen, hubOpenAgent } from "./ctxMenuLogic";
@@ -394,7 +394,7 @@ function tryRestore() {
   // snapshot, and a partial map makes a late-sorting ?agent= look stale (closeTab → Overview).
   if (!ps.rosterLoaded) return;
   restored = true;
-  if (state.focus) return;
+  if (state.focus || resolveTabKind(initialUrlAgent)) return; // Station tabs have no agent roster entry.
   if (state.home && state.squadsHome) return; // ?view=squads in the URL wins over the saved pin
   const savedFocus = loadSavedFocus(store);
   const saved = savedFocusForUrl(savedFocus, { team: initialUrlTeam, agent: initialUrlAgent, normal: getPref("app.vibe") === "boring" });

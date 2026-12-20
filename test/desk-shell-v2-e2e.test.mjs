@@ -188,17 +188,14 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await page.locator('.shell-v2-track-row[data-state="held"]').count(), 2);
         await shot("v2-held");
 
-        // With no scheduled cards the track shows only the concept card.
+        // With no scheduled cards the track shows the existing project lanes.
         status = { projects: {}, work: [] };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
         const emptyTrack = id("shell-v2-track");
-        const concept = emptyTrack.getByTestId("station-concept");
-        await concept.getByRole("heading", { name: "Concept: coming later" }).waitFor();
-        await emptyTrack.getByText("Concept", { exact: true }).waitFor();
+        await emptyTrack.getByTestId("shell-v2-live-lane").first().waitFor();
+        await emptyTrack.locator(".shell-v2-track-heading").getByText("Live", { exact: true }).waitFor();
         assert.equal(await emptyTrack.getByRole("region", { name: "Exploring" }).count(), 0);
         assert.equal(await emptyTrack.getByTestId("shell-v2-promise-slot").count(), 0);
-        const emptyHeight = (await box(concept))[1];
-        assert.ok(emptyHeight <= 96, `Empty schedule status is ${emptyHeight}px tall`);
         await checkSpend("—");
         await shot("v2-empty");
 

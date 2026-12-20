@@ -1,4 +1,6 @@
 import { Fragment, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+import type { FeedEntry } from "./demo";
+import { agentDisplayName } from "./identity";
 import type { SchedulerFeed } from "./BoringShellV2";
 import type { StudioLaneStages } from "./laneStage";
 import { ProposalApplyCard } from "./ProposalApplyCard";
@@ -6,7 +8,7 @@ import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import type { WaitingRow } from "./proposalsWaiting";
 import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 import { StationConceptCard } from "./stations/StationConceptCard";
-import { countsAsNeedsYou, isHiddenLane } from "./teams";
+import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 
 const readViews = () => derived().views;
@@ -118,7 +120,41 @@ export function ApprovalDialog({ slot, close, refresh }: { slot: ProposedSlot; c
   </dialog>;
 }
 
-export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld }: {
+const laneUrgency = ["Needs you", "Running", "Error", "Idle"] as const;
+
+function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry[]>) {
+  return views.flatMap(({ team, lanes }) => {
+    if (team.id === UNASSIGNED.id) return [];
+    const events = new Map<string, FeedEntry>();
+    for (const entry of logs[team.id] ?? []) {
+      if (entry.type === "metric" || !entry.lane || !entry.text?.trim()) continue;
+      const key = entry.lane.replace(/^@/, "").toLowerCase();
+      const previous = events.get(key);
+      if (!previous || entry.ts >= previous.ts) events.set(key, entry);
+    }
+    return lanes.flatMap(({ lane, lead, members }) => {
+      const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
+      if (lane.id === "_other" || definition.state === "removed" || isHiddenLane(team, definition)) return [];
+      const live = members.filter(({ kind, agent }) => kind !== "old-lead" && !agent.archivedAt && !agent.archived);
+      const blockers = live.filter(countsAsNeedsYou);
+      const workers = live.filter(({ kind, agent }) => kind === "worker" && agent.status === "running");
+      const running = workers.length > 0 || live.some(({ kind, agent }) => kind === "lead" && agent.status === "running");
+      const state: typeof laneUrgency[number] = blockers.length ? "Needs you" : running ? "Running"
+        : live.some(({ agent }) => agent.status === "error") ? "Error" : "Idle";
+      const currentLead = lead && live.includes(lead) && lead.agent.status !== "closed" ? lead.agent : null;
+      const job = currentLead?.labels?.job?.trim();
+      const name = currentLead && agentDisplayName(currentLead, { hub: isHubLane(team, definition) });
+      const leadLabel = job && name !== job && !name?.endsWith(` · ${job}`) ? [name, job].filter(Boolean).join(" · ") : name;
+      return [{ projectId: team.id, laneId: lane.id, state, running, leadLabel, workers,
+        reasons: [...new Set(blockers.flatMap(({ attention }) => attention?.reason?.trim() || []))],
+        event: [lane.id, definition.code?.replace(/^@/, ""), ...(definition.aliases ?? [])]
+          .map(id => events.get(id?.toLowerCase() ?? ""))
+          .reduce<FeedEntry | undefined>((latest, entry) => entry && (!latest || entry.ts > latest.ts) ? entry : latest, undefined) }];
+    });
+  }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));
+}
+
+export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {} }: {
   owner: boolean;
   project: { id: string; name: string } | null;
   pending: ReturnType<typeof usePendingPromises>;
@@ -130,13 +166,15 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   laneLabel: (projectId: string, laneId: string) => string;
   projectLabel?: (projectId: string) => string;
   projectHeld: boolean;
+  awakeViews?: readonly TeamView[];
+  projectLogs?: Record<string, FeedEntry[]>;
 }) {
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const hasScheduledWork = track.slots.some(slot => slot.state !== "proposed");
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
-  const liveLanes = hasScheduledWork ? views.flatMap(({ team, lanes }) => {
+  const activeExplorations = hasScheduledWork ? views.flatMap(({ team, lanes }) => {
     if (project && project.id.toLowerCase() !== team.id.toLowerCase()) return [];
     return lanes.flatMap(({ lane, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
@@ -146,10 +184,15 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       return state ? [{ projectId: team.id, laneId: lane.id, state }] : [];
     });
   }) : [];
-  const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, liveLanes) : [];
-  const empty = track.slots.length === 0;
+  const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations) : [];
+  const showSlots = track.slots.length > 0;
+  const liveLanes = owner && !showSlots ? liveLaneRows(project
+    ? views.filter(({ team }) => team.id.toLowerCase() === project.id.toLowerCase())
+    : awakeViews, projectLogs) : [];
+  const live = liveLanes.length > 0;
+  const empty = !showSlots && !live;
   const concept = owner && empty && !!feed.status && !feed.error;
-  const loadError = owner && feed.error && !feed.status;
+  const loadError = owner && !live && feed.error && !feed.status;
   const kickoffLabel = `kickoff scope above, ${track.growth} added since`;
   const spendTop = track.agentSpend[0]?.usd || 1;
   const titleId = useId();
@@ -159,17 +202,17 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     <div className="shell-v2-track-heading">
       <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}>Promise track</h2>
-      {concept ? <span className="shell-v2-station-badge">Concept</span>
+      {live || concept ? <span className="shell-v2-station-badge">{live ? "Live" : "Concept"}</span>
         : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
     </div>
-    {owner && feed.status && !empty && <div className="shell-v2-tiles">
+    {owner && feed.status && showSlots && <div className="shell-v2-tiles">
       <Tile label="Built" title="Share of scheduled cards landed" value={track.accepted ? `${Math.round(track.done / track.accepted * 100)}%` : null} />
       <Tile label="Cards" value={`${track.done}/${track.accepted}`} />
       <Tile label="Scope" title={track.growth === null ? "Kickoff scope unavailable" : "Cards added since kickoff"}
         value={track.growth === null ? null : track.growth ? `+${track.growth}` : "±0"} />
       <Tile label="Live" title="Active cards" value={track.active} />
     </div>}
-    {concept ? <StationConceptCard description="Live lane jobs and blockers will appear here when connected." />
+    {concept ? <StationConceptCard description="Lane jobs and Promise cards will appear here as work is added." />
       : empty && <div className="shell-v2-track-empty">
         <span data-testid="shell-v2-track-empty">
           {!owner ? "Promise progress is shown to the owner."
@@ -182,7 +225,39 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       {feed.error && <button type="button" onClick={feed.refresh}>{loadError ? "Retry" : "Retry progress refresh"}</button>}
       {pending.error && <button type="button" onClick={pending.refresh}>Retry proposals</button>}
     </div>}
-    {!empty && <ol className="shell-v2-slots" aria-label="Promise cards" onKeyDown={moveSlotFocus}>
+    {live && <>
+      <div className="shell-v2-tiles">
+        <Tile label="Lanes" value={liveLanes.length} />
+        <Tile label="Active" title="Lanes with running leads or workers" value={liveLanes.filter(lane => lane.running).length} />
+        <Tile label="Workers" title="Workers in flight" value={liveLanes.reduce((count, lane) => count + lane.workers.length, 0)} />
+        <Tile label="Blocked" title="Lanes that need you" value={liveLanes.filter(lane => lane.state === "Needs you").length} />
+      </div>
+      <ol className="shell-v2-slots shell-v2-live-lanes" aria-label="Live lanes" onKeyDown={moveSlotFocus}>
+        {liveLanes.map(({ projectId, laneId, state, leadLabel, workers, reasons, event }) => {
+          const key = exploringLaneKey(projectId, laneId);
+          const pressed = selected === key;
+          const name = [laneLabel(projectId, laneId), !project && (projectLabel?.(projectId) ?? projectId)].filter(Boolean).join(" · ");
+          const workerSummary = workers.length ? `${workers.length} ${workers.length === 1 ? "worker" : "workers"} in flight` : "";
+          const workerTitles = workers.map(({ agent }) => agentDisplayName(agent)).filter(Boolean).join(" · ");
+          const detail = [leadLabel, workerSummary].filter(Boolean).join(" · ");
+          return <li key={key} className="shell-v2-track-row" data-state={state} data-open={pressed || undefined}
+            data-testid="shell-v2-live-lane">
+            <button type="button" className="shell-v2-slot-toggle" aria-pressed={pressed} title={name}
+              onClick={() => setSelected(pressed ? null : key)}>
+              <span className="shell-v2-slot-title">{name}</span>
+              <span className="shell-v2-slot-chip">{state}</span>
+            </button>
+            {(detail || reasons.length > 0 || event) && <div className="shell-v2-live-lane-detail">
+              {detail && <p title={detail}>{detail}</p>}
+              {pressed && workerTitles && <p>{workerTitles}</p>}
+              {reasons.map(reason => <p key={reason} title={reason}>{reason}</p>)}
+              {event && <p title={event.text}>{event.text}</p>}
+            </div>}
+          </li>;
+        })}
+      </ol>
+    </>}
+    {showSlots && <ol className="shell-v2-slots" aria-label="Promise cards" onKeyDown={moveSlotFocus}>
       {track.kickoffAfter === null && (track.growth ?? 0) > 0 && <li className="shell-v2-kickoff">{kickoffLabel}</li>}
       {track.slots.map((slot, index) => {
         const expanded = slot.state === "proposed" ? !selected && proposalKey === slot.key : selected === slot.work.workId;

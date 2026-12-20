@@ -79,7 +79,7 @@ test("Inspector supports lane selection beside scheduled work and shows lane act
     assert.equal(await second.getAttribute("aria-pressed"), "false");
 
     lanes = [];
-    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } }));
+    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ status: 503 }));
     await page.reload();
     await inspector.getByRole("heading", { name: "No lanes to inspect yet" }).waitFor();
     const emptyGrid = page.getByTestId("shell-v2-cockpit-grid");
@@ -90,9 +90,15 @@ test("Inspector supports lane selection beside scheduled work and shows lane act
     ]);
     assert.ok(Math.abs(trackBox.height - centerBox.height) <= 1, "A track with no lanes still fills its column");
     await inspector.getByText(/Details appear here/).waitFor();
+    await emptyTrack.getByText("Could not load Promise progress.").waitFor();
+    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } }));
+    await emptyTrack.getByRole("button", { name: "Retry", exact: true }).click();
+    await emptyTrack.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    assert.equal(await emptyTrack.getByTestId("shell-v2-live-lane").count(), 0);
+
 
     await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
-    await grid.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    await grid.getByTestId("shell-v2-track").getByText("Live", { exact: true }).waitFor();
     assert.equal(await exploring.count(), 0);
     await inspector.getByRole("heading", { name: "Lane activity" }).waitFor();
     const stage = grid.getByText("No registered web preview for this project.");
@@ -701,8 +707,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.getByText("No recent merges in the project log.").waitFor({ timeout: 4000 });
     assert.ok((await stage.boundingBox()).height > 500);
     const track = grid.getByTestId("shell-v2-track");
-    await track.getByRole("heading", { name: "Concept: coming later" }).waitFor();
-    await track.getByText("Concept", { exact: true }).waitFor();
+    await track.getByText("Live", { exact: true }).waitFor();
     assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
     assert.equal(await track.getByRole("region", { name: "Exploring" }).count(), 0);
     const history = [

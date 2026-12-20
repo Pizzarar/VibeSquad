@@ -764,3 +764,17 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
     grid-template-columns: 66px 304px minmax(0, 1fr) 12px var(--cockpit-chat-width, 260px);
   }
 }
+
+html[data-vibe="boring"] .shell-v2-live-lanes [data-state="Needs you"] { --slot-accent: var(--st-attn); }
+html[data-vibe="boring"] .shell-v2-live-lanes [data-state="Running"] { --slot-accent: var(--track-building); }
+html[data-vibe="boring"] .shell-v2-live-lanes [data-state="Error"] { --slot-accent: var(--st-err); }
+html[data-vibe="boring"] .shell-v2-live-lane-detail {
+  padding: 0 8px 5px 10px;
+  color: var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-live-lane-detail p { margin: 0; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .shell-v2-live-lanes :not([data-open]) > .shell-v2-live-lane-detail p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

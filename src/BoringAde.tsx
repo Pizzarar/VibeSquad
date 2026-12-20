@@ -12,10 +12,10 @@ import { BoringInbox, needsYouReason, needsYouRows, type NeedsYouRow } from "./B
 import { laneCtxItems, openContextMenu, openOverlay, parseUrlState, type UrlSlot, type UrlTab } from "./CommandPalette";
 import { RemoveTeamDialog } from "./PinRemove";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
-import { demoLog } from "./demo";
+import { demoLog, type FeedEntry } from "./demo";
 import { DEMO } from "./demoFlag";
 import { IdeaInbox, refreshInboxCards, useFocusedInboxCard, useInboxCards } from "./IdeaInbox";
-import { clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, setActivePane, toggleSplit, usePanes } from "./panes";
+import { clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
 import { sendMessage, usePaseo } from "./paseo";
 import { createQuickBugsPin } from "./pinActions";
 import { setBoringLandedGen, setBoringScreenKeys, setBoringShownAgent, spinUpPin } from "./pinFocus";
@@ -641,21 +641,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       setOverviewTab("inbox");
     }
   }, [focusedInboxCard]);
-  const [feedCount, setFeedCount] = useState<number>(() => (globalThis as { __feedCount?: number }).__feedCount ?? 0);
-  const [feedRows, setFeedRows] = useState<{ lane: string; text: string; ts: string; type?: string }[]>([]);
+  const [projectLogs, setProjectLogs] = useState<Record<string, FeedEntry[]>>({});
+  const feedRows = projectLogs[view?.team.id ?? ""] ?? [];
+  const feedCount = projectLogs[view?.team.id ?? ""]?.length ?? (globalThis as { __feedCount?: number }).__feedCount ?? 0;
   useEffect(() => {
-    if (mode !== "chat" && mode !== "project") return;
-    void refreshInboxCards?.();
-    const teamId = view?.team.id;
-    if (!teamId || typeof fetch !== "function") return;
-    // ?demo is a fixed cast: never read the real squad log (its verdict lines would show up as lane "Last event").
-    if (DEMO) { const rows = demoLog(); setFeedCount(rows.length); setFeedRows(rows as typeof feedRows); return; }
-    let live = true;
-    fetch(`/__vibesquad/log?team=${encodeURIComponent(teamId)}`)
-      .then((r) => r.json())
-      .then((rows: unknown) => { if (live && Array.isArray(rows)) { setFeedCount(rows.length); setFeedRows(rows as typeof feedRows); } })
-      .catch(() => {});
-    return () => { live = false; };
+    if (mode === "chat" || mode === "project") void refreshInboxCards?.();
   }, [mode, view?.team.id]);
   const { agents, rosterLoaded } = usePaseo();
   const panes = usePanes();
@@ -883,7 +873,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const agent = agentId ? agents.get(agentId) : undefined;
   // R5-4: App's URL sync names the agent on screen: every way back to Overview or usage (project row, breadcrumb, drawer
   // close) drops ?agent=, and a lane's resolved Buddy/Lead or the hub fallback is named even when it is not the pane's tab.
-  const urlAgent = boringUrlAgent({
+  const stationAgent = shellV2 && resolveTabKind(activeAgentId) ? activeAgentId : null;
+  const urlAgent = stationAgent ?? boringUrlAgent({
     rosterLoaded: !!rosterLoaded,
     landingPending: activeLandable && landedFor !== activeAgentId,
     activeAgentId,
@@ -946,6 +937,44 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   }, [view?.team.id]);
   const sel = splitEmptyActive ? { ...selRaw, teamId: activeTeamId, rowKey: null, laneId: null, role: null, workerId: null, agentLabel: null } : selRaw;
   const selView = allViews.find((v) => v.team.id === sel.teamId) ?? view;
+  const shellProject = mode === "home" || !selView ? null : { id: selView.team.id, name: selView.team.name || selView.team.id };
+  const awakeViews = filterAwakeViews(allViews, folders);
+  const hasScheduledWork = schedulerFeed.status?.work.some(work =>
+    !shellProject || work.project.toLowerCase() === shellProject.id.toLowerCase());
+  const liveTrack = shellV2 && owner && !hasScheduledWork;
+  const logScope = [...new Set([
+    ...(view && (mode === "chat" || mode === "project") ? [view.team.id] : []),
+    ...(liveTrack ? shellProject ? [shellProject.id] : awakeViews.map(({ team }) => team.id) : []),
+  ])].filter(id => id !== UNASSIGNED.id).join("|");
+  useEffect(() => {
+    if (!logScope) return;
+    let active = true;
+    let revision = 0;
+    const load = () => {
+      const at = ++revision;
+      for (const id of logScope.split("|")) {
+        // The demo cast and its log belong to VibeSquad.
+        const store = (rows: unknown) => {
+          if (active && at === revision && Array.isArray(rows)) {
+            setProjectLogs(previous => ({ ...previous, [id]: rows }));
+          }
+        };
+        if (DEMO) {
+          if (id === "vibesquad") store(demoLog());
+        } else if (typeof fetch === "function") {
+          void fetch(`/__vibesquad/log?team=${encodeURIComponent(id)}`)
+            .then(response => response.ok === false ? undefined : response.json())
+            .then(store).catch(() => {});
+        }
+      }
+    };
+    load();
+    if (liveTrack && !DEMO) window.addEventListener("focus", load);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", load);
+    };
+  }, [logScope, liveTrack]);
   const selModel = selView === view ? model : boringSidebarModel(selView, now);
   const laneLabel =
     sel.laneId === "_overlord" || sel.laneId === "_riffbot" || sel.laneId === "_desk" ? "Desk" : sel.laneId === "_bugs" ? "Bugs" : selModel.conversations.find((c) => c.laneId === sel.laneId)?.name ?? null;
@@ -1235,7 +1264,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     openContextMenu(event, laneCtxItems(view, bugsPin, { displayName: core.bugs.label })) : undefined;
   const decisionScope = useDecisionScope(allViews, folders, shownDecisionProject);
   const decisionRefreshError = useDecisionRefreshError();
-  const awakeViews = filterAwakeViews(allViews, folders);
   const attentionRows = needsYouRows(awakeViews, now);
   const withoutDecisionAskers = (decisions: DecisionItem[]) => {
     const askersByProject = new Map<string, Set<string>>();
@@ -1256,7 +1284,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const decideCount = pendingAttention.length + decisionScope.portfolioItems.length;
   // B13b: the living sky reacts to Squad state; an asleep project is always idle.
   // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
-  const shellProject = mode === "home" || !selView ? null : { id: selView.team.id, name: selView.team.name || selView.team.id };
   const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
   const controllerTeam = selView?.team.id !== UNASSIGNED.id ? selView?.team : undefined;
   const controllerLane = controllerTeam?.lanes?.find(lane => lane.id === shellLaneId && !lane.dynamic);
@@ -1274,8 +1301,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     && shellProject.id !== UNASSIGNED.id;
   const exploration = parseExploringLaneKey(shellCardId);
   const isExploration = exploration !== null;
+  const explorationViews = liveTrack && !shellProject ? awakeViews : allViews;
   const explorationView = exploration && (!shellProject || shellProject.id.toLowerCase() === exploration.projectId)
-    ? allViews.find(({ team }) => team.id.toLowerCase() === exploration.projectId) : undefined;
+    ? explorationViews.find(({ team }) => team.id.toLowerCase() === exploration.projectId) : undefined;
   const explorationLaneView = explorationView?.lanes.find(({ lane }) => lane.id.toLowerCase() === exploration?.laneId);
   const registeredExplorationLane = explorationView?.team.lanes.find(lane => lane.id.toLowerCase() === exploration?.laneId);
   const explorationLane = registeredExplorationLane ?? explorationLaneView?.lane;
@@ -1285,7 +1313,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       ? "Running" : null;
   const validExploration = !!(exploration && explorationView && explorationLane && explorationLane.state !== "removed"
     && !isHiddenLane(explorationView.team, explorationLane)
-    && (!laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+    && (liveTrack || !laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
       explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
       .some(lane => lane.laneId.toLowerCase() === exploration.laneId)));
   const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
@@ -1361,7 +1389,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         }}
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
-      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
