@@ -302,6 +302,19 @@ test("X1a: POST /agents from an agent (via the VS server, idea-1214): lead spawn
   } finally { await s.stop(); }
 });
 
+test("runner resume requires the VS server bearer for an in-scope agent", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { lead, worker } = s.ids;
+  const route = `/agents/${worker}/resume`;
+  for (const caller of [s.as(lead), { id: lead, via: "wrong-bearer" }]) {
+    const denied = await s.call(caller, "POST", route, {});
+    assert.equal(denied.status, 403);
+    assert.match(denied.body.error, /resume via the VS server/);
+  }
+  assert.equal((await s.call(s.via(lead), "POST", route, {})).status, 202);
+});
+
 test("X1a: archive/unarchive/resume/meta/config scope: a lead on a lane worker spawned by another lead → 202; a worker on its lead → 403; worker effort on self → 202, model → 403", async () => {
   const s = await squad();
   try {
@@ -315,7 +328,7 @@ test("X1a: archive/unarchive/resume/meta/config scope: a lead on a lane worker s
     assert.equal((await s.call(s.as(ids.lead), "POST", `/agents/${ids.uiWorker}/archive`, {})).status, 403, "another lane's worker");
     assert.equal((await s.call(s.as(ids.overlord), "POST", `/agents/${ids.uiWorker}/archive`, {})).status, 202, "the Overlord on any Squad worker");
     assert.equal((await s.call(s.as(ids.overlord), "POST", `/agents/${ids.lead}/archive`, {})).status, 403, "but not on a lead");
-    assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.lead}/resume`, {})).status, 403);
+    assert.equal((await s.call(s.via(ids.worker), "POST", `/agents/${ids.lead}/resume`, {})).status, 403);
     assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.lead}/config`, { model: "m" })).status, 403);
     assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.worker}/config`, { model: "m" })).status, 403, "model is writer provenance");
     assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.worker}/config`, { thinkingOptionId: "medium" })).status, 202, "effort on self");
@@ -980,7 +993,7 @@ test("idea-1214 #6: authHeadersFor viaServer = bearer + agent headers, refused (
   assert.throws(() => authHeadersFor({ id: "rn-a", token: "t", viaServer: true }, "", {}), (e) => e.status === 403);
   assert.throws(() => authHeadersFor({ id: "rn-a", token: "", viaServer: true }, ADMIN, {}), (e) => e.status === 403, "incomplete pair");
   for (const env of [{ VS_AGENT_ID: "rn-me", VS_AGENT_TOKEN: "x" }, { VS_AGENT_TOKEN: "leftover" }, { PASEO_AGENT_ID: "rn-p" }]) {
-    assert.throws(() => authHeadersFor({ id: "rn-a", token: "t", viaServer: true }, ADMIN, env), (e) => e instanceof RunnerHttpError && e.status === 403 && /spawn via the VS server/.test(e.message), `client env ${JSON.stringify(env)}`);
+    assert.throws(() => authHeadersFor({ id: "rn-a", token: "t", viaServer: true }, ADMIN, env), (e) => e instanceof RunnerHttpError && e.status === 403 && /an agent shell never sends the runner's admin bearer/.test(e.message), `client env ${JSON.stringify(env)}`);
   }
   const saved = { id: process.env.VS_AGENT_ID, token: process.env.VS_AGENT_TOKEN };
   process.env.VS_AGENT_ID = "rn-shell";

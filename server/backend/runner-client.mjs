@@ -56,8 +56,8 @@ export function agentCallerFromEnv(env = process.env) {
  * Request headers for a caller: agent headers for a complete { id, token }; the bearer only for null/undefined (admin,
  * an explicit choice by the VS server or restart-runtime). An incomplete pair throws a 403 RunnerHttpError: nothing is
  * sent, and it is never the bearer.
- * idea-1214: { id, token, viaServer: true } = the VS server spawning for a verified agent after it ran the spawn hook
- * itself: the bearer AND the agent headers (the runner's only accepted agent POST /agents). Refused (403, nothing sent)
+ * idea-1214: { id, token, viaServer: true } = the VS server forwarding a verified agent after admission. It sends
+ * the bearer AND the agent headers (required for agent spawn and resume). Refused (403, nothing sent)
  * in a process whose env carries an agent identity: an agent shell never sends the bearer (X1d R1 H1), so it cannot
  * claim "via server" for itself.
  */
@@ -69,8 +69,8 @@ export function authHeadersFor(caller, bearer, env = process.env) {
   const headers = { "x-vs-agent-id": id, "x-vs-agent-token": token };
   if (caller.viaServer !== true) return headers;
   const self = agentCallerFromEnv(process.env) ?? agentCallerFromEnv(env ?? {});
-  if (self) throw new RunnerHttpError(403, `403: ${self.id || "(no VS_AGENT_ID)"} may not spawn "via the VS server" from an agent process (an agent shell never sends the runner's admin bearer; spawn via the VS server)`);
-  if (!clean(bearer)) throw new RunnerHttpError(403, "403: no runner admin bearer to forward an agent spawn with (runner discovery not read)");
+  if (self) throw new RunnerHttpError(403, `403: ${self.id || "(no VS_AGENT_ID)"} may not forward a request "via the VS server" from an agent process (an agent shell never sends the runner's admin bearer)`);
+  if (!clean(bearer)) throw new RunnerHttpError(403, "403: no runner admin bearer to forward an agent request with (runner discovery not read)");
   return { authorization: `Bearer ${bearer}`, ...headers };
 }
 

@@ -176,7 +176,8 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             if (targetTeam && targetTeam !== caller.team) assertTeamCanStart(targetTeam, rootDir);
           }
           // Reopens a lost/parked agent in place (same id and history); status stays "closed" when it is not resumable.
-          return sendJson(res, 200, { ok: true, agent: await backend.refreshAgent(id, as) });
+          const resumeAs = agent ? { caller: { ...as.caller, viaServer: true } } : as;
+          return sendJson(res, 200, { ok: true, agent: await backend.refreshAgent(id, resumeAs) });
         }
         else if (action === "meta") await backend.updateAgent(id, body, as);
         else if (action === "config") {

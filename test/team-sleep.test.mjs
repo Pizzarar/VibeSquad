@@ -621,13 +621,37 @@ test("Sleep refuses agent.create and admits the same request after moving out", 
   }
 }));
 
-test("spawn admission checks the authenticated agent team on both sides of slot reservation", () => {
-  const source = readFileSync(new URL("../server/hooks/agent-duties.ts", import.meta.url), "utf8");
-  const admission = source.slice(source.indexOf("const studioCaller ="), source.indexOf("if (admission.replaceModel)"));
-  assert.match(admission, /const callerTeam = studioCaller\?\.kind === "agent" \? studioCaller\.team : undefined/);
-  assert.match(admission, /assertTeamCanStart\(callerTeam, REPO_ROOT\)[\s\S]*assertStudioSpawn[\s\S]*slots\.reserve[\s\S]*assertTeamCanStart\(callerTeam, REPO_ROOT\)/);
-  assert.match(admission, /team: studioTeam, lane:/);
-});
+test("spawn admission refuses an authenticated sleeping agent targeting an awake Squad", withDutiesEnv(async sb => {
+  const teamsFile = join(sb.home, "teams.json");
+  const registry = readJson(teamsFile);
+  registry.teams.push({ id: "garden", name: "Garden", folder: "Sleep" });
+  writeJson(teamsFile, registry);
+
+  const h = dutiesHarness(sb, new Map(), { asleep: false });
+  try {
+    const create = h.before.get("agent.create");
+    const admit = async (caller) => {
+      let cleanup;
+      try {
+        await create({
+          request: {
+            config: { title: "Sleep fixture", cwd: DUTIES_CWD, provider: "claude" },
+            labels: { team: "vibesquad", lane: "vibesquad", role: "utility" },
+          },
+          reviewCaller: async () => caller,
+          onDispatch: settle => { cleanup = settle; },
+        });
+      } finally {
+        await cleanup?.();
+      }
+    };
+    await admit({ kind: "owner" });
+    const sleepingCaller = { kind: "agent", id: "rn-fixture", role: "lead", team: "garden", lane: "garden" };
+    await assert.rejects(() => admit(sleepingCaller), { code: "TEAM_ASLEEP", status: 409 });
+  } finally {
+    h.stop();
+  }
+}));
 
 test("runner resume observes Sleep for agents and permits explicit owner resumes", withEnv(async ({ repo, teamsFile }) => {
   writeJson(teamsFile, { teams: [{ id: "garden", folder: "Sleep" }, { id: "vibesquad" }] });
@@ -662,7 +686,7 @@ test("runner resume observes Sleep for agents and permits explicit owner resumes
   assert.equal((await resume(activeCaller, "vibesquad")).status, 200);
   assert.equal((await resume({ kind: "owner" }, "garden")).status, 200);
   assert.deepEqual(resumes, [
-    { targetId: id, as: { caller: { id: activeCaller.id, token: activeCaller.token } } },
+    { targetId: id, as: { caller: { id: activeCaller.id, token: activeCaller.token, viaServer: true } } },
     { targetId: id, as: {} },
   ]);
 }));
