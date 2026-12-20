@@ -248,6 +248,7 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
 .shell-v2-station-bar > .shell-v2-cockpit-menu:not([open]) > div { display: none; }
 .shell-v2-station-bar > .shell-v2-cockpit-menu > div {
   inset-block-start: calc(100% + 4px);
+  inset-inline-end: max(8px, env(safe-area-inset-right));
   width: min(17rem, calc(100vw - 24px));
   max-height: 65vh;
 }

@@ -129,6 +129,9 @@ for (const theme of ["dark", "light"]) {
         // The Inspector auto-selects an active card. Hold Card is in the top Navigate menu.
         const navigation = page.locator(".shell-v2-cockpit-menu > summary");
         await navigation.click();
+        const navigationPanel = page.locator(".shell-v2-cockpit-menu > div");
+        assert.equal(await navigationPanel.locator(":scope > div").first().evaluate(node => getComputedStyle(node).display), "grid");
+        assert.equal(await navigationPanel.locator(".shell-v2-hold").evaluate(node => getComputedStyle(node).flexWrap), "wrap");
         assert.equal(await id("shell-v2-hold-card").isEnabled(), true);
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
@@ -149,7 +152,7 @@ for (const theme of ["dark", "light"]) {
           });
           assert.equal(styles.border, styles.accent, "Held menu button uses the amber border");
           assert.equal(styles.outline, "2px", "Keyboard focus is visible on menu buttons");
-          await page.locator(".shell-v2-cockpit-menu > div").screenshot({
+          await navigationPanel.screenshot({
             path: join(screenshots, `v2-navigation-${tag}.png`), animations: "disabled",
           });
         }
@@ -157,7 +160,7 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await id("shell-v2-lift-confirm").count(), 0);
         // Lifting asks first; Keep held sends nothing.
         await id("shell-v2-hold-card").click();
-        await id("shell-v2-lift-confirm").waitFor();
+        assert.equal(await id("shell-v2-lift-confirm").evaluate(node => getComputedStyle(node).position), "static");
         assert.equal(await id("shell-v2-lift-no").evaluate(node => node === document.activeElement), true);
         await shot("v2-lift-confirm");
         await id("shell-v2-lift-no").click();

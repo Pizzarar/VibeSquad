@@ -24,10 +24,6 @@ html[data-vibe="boring"] .shell-v2-frame :is(.shell-v2-cockpit-stations, .shell-
   white-space: nowrap;
 }
 
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations {
-  inset-block-start: 10px;
-}
-
 .shell-v2-transport-bar,
 .shell-v2-transport-controls,
 .shell-v2-transport-metrics {
@@ -339,10 +335,6 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-exposure button {
   padding: 0;
 }
 
-.boring-app[data-cockpit] > .shell-v2-station-footer {
-  padding-inline-end: calc(94px + env(safe-area-inset-right));
-}
-
 .boring-app[data-cockpit] > .shell-v2-cockpit-menu {
   grid-area: 3 / 1;
   justify-self: end;
@@ -359,18 +351,18 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-exposure button {
   overflow: auto;
 }
 
-.boring-app[data-cockpit] > .shell-v2-cockpit-menu > div > div:first-child {
+.shell-v2-station-bar > .shell-v2-cockpit-menu > div > div:first-child {
   display: grid;
   gap: 4px;
 }
 
-.boring-app[data-cockpit] > .shell-v2-cockpit-menu :is(.shell-v2-lift, .shell-v2-hold-error, .shell-v2-revert-note) {
+.shell-v2-station-bar > .shell-v2-cockpit-menu :is(.shell-v2-lift, .shell-v2-hold-error, .shell-v2-revert-note) {
   position: static;
   width: auto;
   max-width: 100%;
 }
 
-.boring-app[data-cockpit] > .shell-v2-cockpit-menu :is(.shell-v2-hold, .shell-v2-revert) { flex-wrap: wrap; }
+.shell-v2-station-bar > .shell-v2-cockpit-menu :is(.shell-v2-hold, .shell-v2-revert) { flex-wrap: wrap; }
 
 @container boring-shell (width > 68rem) {
   .shell-v2-header[data-cockpit] .shell-v2-keep-detail { display: inline; }
