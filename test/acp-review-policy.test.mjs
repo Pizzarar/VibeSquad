@@ -127,10 +127,13 @@ async function runAcpPermissions(t, {
 }
 
 test('isReviewProfile and isReviewWorkerEnv identify Review / UX Review workers and read-only workers', () => {
-  for (const p of ['Review', 'review', 'UX Review', 'ux-review', 'ux_review', 'UXReview', '  ux  review  ']) {
+  for (const p of [
+    'Review', 'review', 'Reviewer', 'Review - Gemini', 'Review - Sonnet', 'Reviewer - Gemini',
+    'UX Review', 'ux-review', 'ux_review', 'UXReview', '  ux  review  ', 'UX Reviewer - Opus', 'UXReview - Opus',
+  ]) {
     assert.equal(isReviewProfile(p), true, `expected review profile: ${p}`);
   }
-  for (const p of ['', null, undefined, 'Implement', 'Pre-check', 'Lead', 'Buddy', 'review-lead']) {
+  for (const p of ['', null, undefined, 'Implement', 'Pre-check', 'Lead', 'Buddy', 'code-review-helper', 'reviewing']) {
     assert.equal(isReviewProfile(p), false, `expected non-review profile: ${String(p)}`);
   }
 
@@ -349,13 +352,25 @@ test('reviewFetchRefusal rejects malformed input, non-GET/HEAD, headers/body/upl
     { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', credentials: 'include' } },
     { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', files: ['/etc/passwd'] } },
     { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', formData: { f: '1' } } },
+    // M1 allowlist bypass cases: unknown keys, nested objects/arrays, duplicate URL/method fields
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', json: { a: 1 } } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', cookie: 's=1' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', httpMethod: 'POST' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', options: { method: 'POST', body: 'x' } } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', uri: 'file:///etc/passwd' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', URL: 'file:///etc/passwd' } },
+    { kind: 'fetch', rawInput: { URL: 'file:///etc/passwd', method: 'GET' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', METHOD: 'POST' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', prompt: { text: 'nested' } } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', format: ['markdown'] } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', timeout: null } },
   ]) {
     assert.match(reviewFetchRefusal(tool) ?? '', /^vs review read-only:/, JSON.stringify(tool));
   }
 
   assert.equal(reviewFetchRefusal({ kind: 'fetch', rawInput: { url: 'https://example.com/docs', method: 'GET' } }), null);
   assert.equal(reviewFetchRefusal({ kind: 'fetch', args: { Url: 'http://example.com/ok', Method: 'HEAD' } }), null);
-  assert.equal(reviewFetchRefusal({ kind: 'fetch', tool_input: { url: 'https://example.com', method: 'get' } }), null);
+  assert.equal(reviewFetchRefusal({ kind: 'fetch', tool_input: { url: 'https://example.com', method: 'get', format: 'markdown', timeout: 30, prompt: 'summarize' } }), null);
 });
 
 test('reviewToolKind enforces explicit kind precedence (null/empty/unknown fail closed) and falls back only when kind is omitted', () => {
@@ -379,6 +394,18 @@ test('reviewToolKind enforces explicit kind precedence (null/empty/unknown fail 
     assert.match(reviewToolRefusal(tool) ?? '', /^vs review read-only:/, JSON.stringify(tool));
   }
 
+  // M2: when kind is omitted and input carries command/cmd/CommandLine/Command, classify as 'execute' regardless of title
+  for (const tool of [
+    { title: 'read', rawInput: { command: 'rm -rf server' } },
+    { title: 'cat', rawInput: { command: 'git commit -am x' } },
+    { title: 'read', rawInput: { cmd: 'rm -rf server' } },
+    { title: 'search', args: { CommandLine: 'rm -rf server' } },
+    { title: 'webfetch', tool_input: { Command: 'rm -rf server' } },
+  ]) {
+    assert.equal(reviewToolKind(tool), 'execute', JSON.stringify(tool));
+    assert.match(reviewToolRefusal(tool) ?? '', /^vs review read-only:/, JSON.stringify(tool));
+  }
+
   // Omitted or undefined kind falls back to tool_name / name / title
   assert.equal(reviewToolKind({ tool_name: 'read_file' }), 'read');
   assert.equal(reviewToolKind({ kind: undefined, tool_name: 'read_file' }), 'read');
@@ -391,4 +418,44 @@ test('reviewToolKind enforces explicit kind precedence (null/empty/unknown fail 
   assert.equal(reviewToolRefusal({ tool_name: 'read_file', tool_input: { path: 'README.md' } }), null);
   assert.equal(reviewToolRefusal({ kind: undefined, tool_name: 'read_file', tool_input: { path: 'README.md' } }), null);
   assert.equal(reviewToolRefusal({ title: 'webfetch', rawInput: { url: 'https://example.com', method: 'GET' } }), null);
+});
+
+test('non-readOnly ACP Review and UX Review sessions enforce own-session, onceOnly, and strict fetch while allowing vs and UX review docs', async (t) => {
+  for (const profile of ['Review - Gemini', 'UX Reviewer - Opus']) {
+    const { byId } = await runAcpPermissions(t, {
+      provider: 'opencode',
+      meta: { role: 'worker', profile },
+      requests: [
+        // 100: foreign session -> refused
+        { sessionId: 'other-sess', toolCall: { toolCallId: 't0', kind: 'execute', rawInput: { command: 'vs who lead' } } },
+        // 101: allow_always only -> refused (onceOnly)
+        {
+          toolCall: { toolCallId: 't1', kind: 'execute', rawInput: { command: 'vs who lead' } },
+          options: [{ optionId: 'aa', kind: 'allow_always' }, { optionId: 'ro', kind: 'reject_once' }],
+        },
+        // 102: bad fetch (POST / unknown key) -> refused by reviewFetchRefusal
+        { toolCall: { toolCallId: 't2', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'POST' } } },
+        // 103: fetch with unknown key -> refused by reviewFetchRefusal
+        { toolCall: { toolCallId: 't3', title: 'webfetch', rawInput: { url: 'https://example.com', method: 'GET', json: { a: 1 } } } },
+        // 104: valid GET fetch -> allowed (allow_once)
+        { toolCall: { toolCallId: 't4', kind: 'fetch', rawInput: { url: 'https://example.com/docs', method: 'GET' } } },
+        // 105: `vs who lead` -> allowed (allow_once) via workerToolRefusal
+        { toolCall: { toolCallId: 't5', kind: 'execute', rawInput: { command: 'vs who lead' } } },
+        // 106: write_file to docs/UX_REVIEW_mod_R1.md -> allowed (allow_once) via workerToolRefusal
+        { toolCall: { toolCallId: 't6', name: 'write_file', args: { Path: 'docs/UX_REVIEW_mod_R1.md' } } },
+      ],
+    });
+
+    assert.equal(byId.get(100)?.outcome?.optionId, 'ro', `${profile}: foreign session`);
+    assert.match(byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /another session/);
+    assert.equal(byId.get(101)?.outcome?.optionId, 'ro', `${profile}: allow_always only`);
+    assert.match(byId.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+    assert.equal(byId.get(102)?.outcome?.optionId, 'ro', `${profile}: POST fetch`);
+    assert.match(byId.get(102)?._meta?.['vibesquad/denyReason'] ?? '', /^vs review read-only:/);
+    assert.equal(byId.get(103)?.outcome?.optionId, 'ro', `${profile}: fetch unknown key`);
+    assert.match(byId.get(103)?._meta?.['vibesquad/denyReason'] ?? '', /^vs review read-only:/);
+    assert.equal(byId.get(104)?.outcome?.optionId, 'ao', `${profile}: valid GET fetch`);
+    assert.equal(byId.get(105)?.outcome?.optionId, 'ao', `${profile}: vs who lead`);
+    assert.equal(byId.get(106)?.outcome?.optionId, 'ao', `${profile}: write_file UX review doc`);
+  }
 });
