@@ -84,9 +84,22 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
     const manage = rail.getByRole("button", { name: "Manage Studio folder" });
     await manage.focus();
     await page.keyboard.press("Enter");
+    const editCount = edits.length;
+    await dialog.getByRole("button", { name: "Rename", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(edits.length, editCount);
+
+    const studio = rail.getByRole("button", { name: /^Studio folder/ });
+    await studio.click();
+    await manage.click();
     await dialog.getByRole("textbox").fill("Lab");
     await dialog.getByRole("button", { name: "Rename", exact: true }).click();
-    await rail.getByRole("button", { name: /^Lab folder/ }).waitFor();
+    const lab = rail.getByRole("button", { name: /^Lab folder/ });
+    await lab.waitFor();
+    assert.equal(await lab.getAttribute("aria-expanded"), "false");
+    const collapsePreferences = await page.evaluate(() => JSON.parse(localStorage.getItem("vs.rail.collapsedFolders")));
+    assert.equal(Object.hasOwn(collapsePreferences, "Studio"), false);
+    assert.equal(collapsePreferences.Lab, true);
 
     const { page: reader } = await open("read-only");
     const readerRail = reader.getByRole("navigation", { name: "Projects", exact: true });

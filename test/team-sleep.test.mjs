@@ -27,6 +27,7 @@ import { addWatch, createWatchEngine } from "../server/watch-sets.mjs";
 import { dropAsleepLeads, stepRequest } from "../server/restart-request.mjs";
 import { _deliverTesterCardForTest, createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { readInboxCards, writeInboxCards } from "../server/inbox.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { LEGACY_USER_TYPE } from "../server/user-settings.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
@@ -618,6 +619,52 @@ test("Sleep refuses agent.create and admits the same request after moving out", 
   } finally {
     h.stop();
   }
+}));
+
+test("spawn admission checks the authenticated agent team on both sides of slot reservation", () => {
+  const source = readFileSync(new URL("../server/hooks/agent-duties.ts", import.meta.url), "utf8");
+  const admission = source.slice(source.indexOf("const studioCaller ="), source.indexOf("if (admission.replaceModel)"));
+  assert.match(admission, /const callerTeam = studioCaller\?\.kind === "agent" \? studioCaller\.team : undefined/);
+  assert.match(admission, /assertTeamCanStart\(callerTeam, REPO_ROOT\)[\s\S]*assertStudioSpawn[\s\S]*slots\.reserve[\s\S]*assertTeamCanStart\(callerTeam, REPO_ROOT\)/);
+  assert.match(admission, /team: studioTeam, lane:/);
+});
+
+test("runner resume observes Sleep for agents and permits explicit owner resumes", withEnv(async ({ repo, teamsFile }) => {
+  writeJson(teamsFile, { teams: [{ id: "garden", folder: "Sleep" }, { id: "vibesquad" }] });
+  const id = "rn-worker";
+  const activeCaller = { kind: "agent", id: "rn-lead", team: "vibesquad", token: "fixture" };
+  const sleepingCaller = { ...activeCaller, team: "garden" };
+  const resumes = [];
+  const resume = (caller, team) => {
+    const target = { id, labels: { team } };
+    const backend = {
+      fetchAgent: async targetId => {
+        assert.equal(targetId, id);
+        return { agent: target };
+      },
+      refreshAgent: async (targetId, as) => {
+        resumes.push({ targetId, as });
+        return target;
+      },
+    };
+    return handleRunnerApi({ method: "POST", url: `/__vibesquad/runner/agents/${id}/resume` }, {}, {
+      caller, backend, rootDir: repo, readBody: async () => ({}),
+      sendJson: (_res, status, body) => ({ status, body }),
+    });
+  };
+
+  for (const [caller, team] of [[sleepingCaller, "garden"], [activeCaller, "garden"], [sleepingCaller, "vibesquad"]]) {
+    const refused = await resume(caller, team);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "TEAM_ASLEEP");
+  }
+  assert.deepEqual(resumes, []);
+  assert.equal((await resume(activeCaller, "vibesquad")).status, 200);
+  assert.equal((await resume({ kind: "owner" }, "garden")).status, 200);
+  assert.deepEqual(resumes, [
+    { targetId: id, as: { caller: { id: activeCaller.id, token: activeCaller.token } } },
+    { targetId: id, as: {} },
+  ]);
 }));
 
 test("Sleep stays asleep and grouping is atomic under the registry revision", withEnv(async ({ repo, teamsFile }) => {

@@ -4590,15 +4590,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         // Recheck the actual route with the runner identity, never the request labels.
         const studioCaller = await reviewCaller?.();
-        const admittedTeam = spawnTeamId || envOrReqLabels.team || studioCaller?.team;
-        assertTeamCanStart(admittedTeam, REPO_ROOT);
+        const requestedTeam = spawnTeamId || envOrReqLabels.team;
+        const callerTeam = studioCaller?.kind === "agent" ? studioCaller.team : undefined;
+        const studioTeam = studioCaller?.kind === "agent"
+          ? (callerTeam ? teamIdOf(callerTeam, currentTeams()) : UNASSIGNED_TEAM_ID)
+          : requestedTeam;
+        if (callerTeam) assertTeamCanStart(callerTeam, REPO_ROOT);
+        assertTeamCanStart(requestedTeam, REPO_ROOT);
         const studioPromise = reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF;
         const studioWork = assertStudioSpawn({
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
           callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
           profile: writerTarget, targetRole: key,
           tier: admission.tier, model: finalModel || "", requestedModel: routeOverride?.model || rawCallerModel || undefined,
-          team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
+          team: studioTeam, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
           promiseRef: studioPromise, dispatchAttempt: reqLabels["vs.scheduler-attempt"],
           // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
@@ -4676,7 +4681,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             await matchReviewWaiver(reviewWaivers, {
               reviewCaller: async () => studioCaller, labels: reqLabels, env, cwd, review: null,
             }) !== writerWaiver)) refuseSpawnRoute(reviewerRefusal(finalFam, "no-independent-reviewer"));
-        assertTeamCanStart(admittedTeam, REPO_ROOT);
+        if (callerTeam) assertTeamCanStart(callerTeam, REPO_ROOT);
+        assertTeamCanStart(requestedTeam, REPO_ROOT);
         if (admission.replaceModel) {
           next.model = finalModel;
           changed = true;

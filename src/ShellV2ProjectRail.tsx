@@ -193,9 +193,15 @@ export function ShellV2ProjectRail({ projects, folders, activeId, onProject, onN
       return;
     }
     const from = dialog.folder.name;
-    if (name !== from) void save({ op: "renameFolder", name: from, newName: name }, () => {
+    if (name === from) {
+      dialogRef.current?.close();
+      return;
+    }
+    void save({ op: "renameFolder", name: from, newName: name }, () => {
       migrateLastFolder(from, name);
-      rememberCollapsed({ ...collapsed, [from]: false, [name]: isCollapsed(from) });
+      const next = { ...collapsed, [name]: isCollapsed(from) };
+      delete next[from];
+      rememberCollapsed(next);
     });
   };
 

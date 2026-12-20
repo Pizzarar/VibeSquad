@@ -3999,7 +3999,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleDesktopUpdateJson(req, res, rootDir);
     }
     if (!path.startsWith("/__vibesquad/")) return next?.();
-    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, testerTeams: null, ...(opts.backend ? { backend: opts.backend } : {}) });
+    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, rootDir, testerTeams: null, ...(opts.backend ? { backend: opts.backend } : {}) });
     if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return handleSchedulesApi(req, res, { readBody, sendJson });
     // idea-343: gh-repos / gh-clone (git-api NO_CWD_ACTIONS) need the owner, by the same gate as every git route and as runner
     // spawn above: GET gh-repos is a gated read (isGatedRead -> isGitPath), POST gh-clone a write, so a local-token owner,
@@ -4247,7 +4247,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (path === "/api/teams" || path === "/__vibesquad/teams") return handleTesterTeams(req, res, ctx);
     if (path.startsWith("/__vibesquad/runner/")) {
-      return handleRunnerApi(req, res, { readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson, caller, backend, testerTeams: () => testerTeamsOf(caller, rootDir) });
+      return handleRunnerApi(req, res, { readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson, caller, backend, rootDir, testerTeams: () => testerTeamsOf(caller, rootDir) });
     }
     if (path === "/__vibesquad/tester/report") return handleTesterReport(req, res, ctx);
     if (path === "/__vibesquad/tester/thread") return handleTesterThread(req, res, ctx);
