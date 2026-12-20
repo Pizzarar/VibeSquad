@@ -1177,7 +1177,9 @@ export function splitThinkingSuffix(modelId) {
   return { base: id.slice(0, match.index), effort: match[1].toLowerCase() };
 }
 
-/** Resolve a base model line + effort to the concrete suffixed id offered by a thinkingSuffixes provider. */
+/** Resolve a base model line + effort to the concrete suffixed id offered by a thinkingSuffixes provider.
+ *  When no advertised variants are available yet (cold catalog), returns the bare base id so base and effort
+ *  stay separate until the destination advertises its models and resolves at spawn. */
 export function resolveSuffixedModelId(modelOrBase, effort = "", available = []) {
   const raw = String(modelOrBase ?? "").trim();
   if (!raw) return "";
@@ -1196,10 +1198,7 @@ export function resolveSuffixedModelId(modelOrBase, effort = "", available = [])
     if (variants.includes(`${base}-medium`)) return `${base}-medium`;
     return variants[0];
   }
-  if (ids.includes(base)) return base;
-  if (wantEffort) return `${base}-${wantEffort}`;
-  const row = registryRow(base);
-  return row?.routeId ?? base;
+  return base;
 }
 
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids

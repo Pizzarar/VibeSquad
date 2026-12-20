@@ -59,8 +59,8 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const [modeBusy, setModeBusy] = useState(false);
   const [modelValue, setModelValue] = useState(agent.model ?? "");
   const [customModelMode, setCustomModelMode] = useState(false);
-  const [liveModels, setLiveModels] = useState<Array<{ id: string }>>(
-    () => providerModelsCache.get(agent.provider) ?? [],
+  const [liveModelsState, setLiveModelsState] = useState<{ provider: string; models: Array<{ id: string }> }>(
+    () => ({ provider: agent.provider, models: providerModelsCache.get(agent.provider) ?? [] }),
   );
   const modelSubmittedRef = useRef<string | null>(null);
   const [modelError, setModelError] = useState("");
@@ -75,6 +75,9 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   };
   const effectiveProvider = staged ? staged.provider : agent.provider;
   const effectiveProv = providerSpec(effectiveProvider);
+  const liveModels = liveModelsState.provider === effectiveProvider
+    ? liveModelsState.models
+    : (providerModelsCache.get(effectiveProvider) ?? []);
   const submitModel = (next: string) => {
     modelSubmittedRef.current = next;
     setModelError("");
@@ -111,10 +114,10 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     const cacheKey = effectiveProvider;
     const cached = providerModelsCache.get(cacheKey);
     if (cached && cached.length > 0) {
-      setLiveModels(cached);
+      setLiveModelsState({ provider: cacheKey, models: cached });
       return;
     }
-    setLiveModels([]);
+    setLiveModelsState({ provider: cacheKey, models: [] });
     if (DEMO || !effectiveProvider) return;
     let cancelled = false;
     listProviderModels(effectiveProvider)
@@ -126,7 +129,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
         if (list.length > 0) {
           providerModelsCache.set(cacheKey, list);
         }
-        setLiveModels(list);
+        setLiveModelsState({ provider: cacheKey, models: list });
       })
       .catch(() => {});
     return () => {
@@ -324,9 +327,10 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                 if (usesThinkingSuffixes) {
                   const base = selectedModelValue || modelOptions[0] || "";
                   const resolved = resolveSuffixedModelId(base, nextEffort, rawAvailableModels);
+                  const resolvedEffort = splitThinkingSuffix(resolved).effort ?? (nextEffort || null);
                   setModelValue(resolved);
                   if (staged) {
-                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: nextEffort || null });
+                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort });
                     return;
                   }
                   if (resolved && resolved !== (agent.model ?? "") && resolved !== modelSubmittedRef.current) {
