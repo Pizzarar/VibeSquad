@@ -87,7 +87,12 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       const textarea = await draft.boundingBox();
       const bounds = await stack.boundingBox();
       const send = await chat.getByRole("button", { name: "Send", exact: true }).boundingBox();
-      assert.ok(textarea.width >= .55 * bounds.width, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
+      const picker = chat.getByRole("button", { name: /Model:.*Thinking:/ });
+      await picker.waitFor({ timeout: 5000 });
+      const pickerBox = await picker.boundingBox();
+      assert.ok(pickerBox.width >= 24 && pickerBox.height >= 24);
+      assert.ok(Math.abs(pickerBox.y + pickerBox.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
+      assert.ok(textarea.width >= 98, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
       assert.ok(send.x >= bounds.x && send.x + send.width <= bounds.x + bounds.width);
       assert.ok(Math.abs(send.y + send.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
       const messages = await chat.locator(".timeline").boundingBox();
@@ -178,7 +183,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         }), "Squad fits in the desktop station strip at 1600px");
       }
       if (chatShots) {
-        await stack.screenshot({ path: join(chatShots, `chat-${width}x${height}.png`), animations: "disabled" });
+        await chat.locator(".composer-row").screenshot({ path: join(chatShots, `chat-${width}x${height}.png`), animations: "disabled" });
       }
     }
     await page.setViewportSize({ width: 1920, height: 1080 });
@@ -196,6 +201,43 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       }
     });
     assert.ok(emptyHeight > 0 && emptyHeight <= 100, `empty timeline height: ${emptyHeight}px`);
+    const picker = chat.getByRole("button", { name: /Model:.*Thinking:/ });
+    await draft.focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await picker.evaluate(button => document.activeElement === button));
+    await page.keyboard.press("Enter");
+    const config = page.getByRole("dialog", { name: "Composer controls" });
+    const model = config.getByRole("combobox", { name: "Model" });
+    const effort = config.getByRole("combobox", { name: "Thinking" });
+    assert.ok(await model.evaluate(select => document.activeElement === select));
+    for (const control of [model, effort]) {
+      const { width, height } = await control.boundingBox();
+      assert.ok(width >= 24 && height >= 24);
+    }
+    const newModel = await model.locator("option:not([value='__custom__'])").evaluateAll(options =>
+      options.find(option => !option.selected)?.value);
+    assert.ok(newModel);
+    await model.selectOption(newModel);
+    await effort.selectOption("high");
+    assert.ok((await picker.getAttribute("aria-label")).includes(newModel));
+    assert.match(await picker.getAttribute("aria-label"), /Thinking: high$/);
+    await page.keyboard.press("Escape");
+    assert.equal(await config.count(), 0);
+    assert.ok(await picker.evaluate(button => document.activeElement === button));
+    await picker.click();
+    assert.equal(await model.inputValue(), newModel);
+    assert.equal(await effort.inputValue(), "high");
+    await model.selectOption("__custom__");
+    await config.getByTestId("drawer-model-input").fill("discard-this-model");
+    await page.keyboard.press("Escape");
+    await model.waitFor();
+    assert.ok((await picker.getAttribute("aria-label")).includes(newModel));
+    await model.focus();
+    await page.keyboard.press("Escape");
+    await chat.getByRole("button", { name: "Hide chat" }).click();
+    await chat.getByRole("button", { name: "Open chat" }).click();
+    assert.ok((await picker.getAttribute("aria-label")).includes(newModel));
+    assert.match(await picker.getAttribute("aria-label"), /Thinking: high$/);
     const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
     const gridShots = process.env.VS_TEST_D9_SHOTS;
     const lanes = grid.getByRole("navigation", { name: "Project lanes" });

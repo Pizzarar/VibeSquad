@@ -215,6 +215,45 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .composer-more-tab
   font-size: 17px;
 }
 
+html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-config-toggle {
+  width: clamp(72px, calc(10vw - 56px), 104px);
+  padding-inline: 5px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-align: start;
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.shell-v2-chat-config-toggle > span {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.shell-v2-chat-config-fields {
+  display: grid;
+  gap: 6px;
+  width: min(240px, calc(100vw - 24px));
+  box-sizing: border-box;
+  padding: 6px 12px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.shell-v2-chat-config-fields > label {
+  display: grid;
+  grid-template-columns: 8ch minmax(0, 1fr);
+  align-items: center;
+}
+
+.shell-v2-chat-config-fields .drawer-cfg-ctl.drawer-cfg-ctl {
+  width: 100%;
+  min-width: 24px;
+  height: 26px;
+  box-sizing: border-box;
+}
+
 html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.shell-v2-chat-send {
   flex: none;
   min-height: 40px;
