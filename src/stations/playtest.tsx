@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import type { StationDescriptor } from "./types";
 import "./playtest.css";
 
@@ -11,6 +11,7 @@ type PlaytestHit = {
   sha: string;
   t: string;
   st: HitStatus;
+  box: { x: number; y: number };
 };
 
 type AnnotBox = {
@@ -20,6 +21,18 @@ type AnnotBox = {
   h: number;
 };
 
+const BOX_W = 22;
+const BOX_H = 26;
+const MAX_BOX_X = 100 - BOX_W;
+const MAX_BOX_Y = 100 - BOX_H;
+
+function clampBoxCoords(x: number, y: number): { x: number; y: number } {
+  return {
+    x: Math.max(0, Math.min(MAX_BOX_X, x)),
+    y: Math.max(0, Math.min(MAX_BOX_Y, y)),
+  };
+}
+
 const STATUS_META: Record<HitStatus, { chipClass: string; label: string }> = {
   open: { chipClass: "c-hit", label: "Open" },
   fixed: { chipClass: "c-landed", label: "Fixed" },
@@ -27,9 +40,9 @@ const STATUS_META: Record<HitStatus, { chipClass: string; label: string }> = {
 };
 
 const INITIAL_HITS: PlaytestHit[] = [
-  { id: "h1", scene: "track_bog.tscn", ts: "00:42.18", sha: "a3f9c21", t: "Kart clips through the reed wall", st: "open" },
-  { id: "h2", scene: "lap_hud.tscn", ts: "01:58.40", sha: "a3f9c21", t: "Lap counter shows 4 of 3", st: "fixed" },
-  { id: "h3", scene: "track_bog.tscn", ts: "02:31.07", sha: "9e0b7d2", t: "Coin sparkle stays after pickup", st: "broken" },
+  { id: "h1", scene: "track_bog.tscn", ts: "00:42.18", sha: "a3f9c21", t: "Kart clips through the reed wall", st: "open", box: { x: 52, y: 52 } },
+  { id: "h2", scene: "lap_hud.tscn", ts: "01:58.40", sha: "a3f9c21", t: "Lap counter shows 4 of 3", st: "fixed", box: { x: 6, y: 8 } },
+  { id: "h3", scene: "track_bog.tscn", ts: "02:31.07", sha: "9e0b7d2", t: "Coin sparkle stays after pickup", st: "broken", box: { x: 34, y: 58 } },
 ];
 
 const SLIMEDRIFT_SPRITE = [
@@ -91,7 +104,7 @@ function SlimeKartSprite({ size }: { size: number }) {
 export function PlaytestStationBody(_props: { project: string; screenId?: string; artifactId?: string }) {
   const [hits, setHits] = useState<PlaytestHit[]>(INITIAL_HITS);
   const [selectedId, setSelectedId] = useState<string>("h1");
-  const [box, setBox] = useState<AnnotBox>({ x: 52, y: 52, w: 22, h: 26 });
+  const [box, setBox] = useState<AnnotBox>({ x: INITIAL_HITS[0].box.x, y: INITIAL_HITS[0].box.y, w: BOX_W, h: BOX_H });
   const [note, setNote] = useState("");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const noteInputRef = useRef<HTMLInputElement>(null);
@@ -104,13 +117,38 @@ export function PlaytestStationBody(_props: { project: string; screenId?: string
     if (rect.width <= 0 || rect.height <= 0) return;
     const xPct = ((e.clientX - rect.left) / rect.width) * 100;
     const yPct = ((e.clientY - rect.top) / rect.height) * 100;
+    const clamped = clampBoxCoords(xPct - BOX_W / 2, yPct - BOX_H / 2);
     setBox({
-      x: Math.max(0, Math.min(78, xPct - 11)),
-      y: Math.max(0, Math.min(74, yPct - 13)),
-      w: 22,
-      h: 26,
+      ...clamped,
+      w: BOX_W,
+      h: BOX_H,
     });
     noteInputRef.current?.focus();
+  }
+
+  function handleFrameKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    const step = e.shiftKey ? 8 : 2;
+    let dx = 0;
+    let dy = 0;
+    if (e.key === "ArrowLeft") dx = -step;
+    else if (e.key === "ArrowRight") dx = step;
+    else if (e.key === "ArrowUp") dy = -step;
+    else if (e.key === "ArrowDown") dy = step;
+    else return;
+
+    e.preventDefault();
+    setBox((prev) => ({
+      ...prev,
+      ...clampBoxCoords(prev.x + dx, prev.y + dy),
+    }));
+  }
+
+  function handleSelectHit(hit: PlaytestHit) {
+    setSelectedId(hit.id);
+    setBox((prev) => ({
+      ...prev,
+      ...clampBoxCoords(hit.box.x, hit.box.y),
+    }));
   }
 
   function handleSubmitHit(e: FormEvent<HTMLFormElement>) {
@@ -124,6 +162,7 @@ export function PlaytestStationBody(_props: { project: string; screenId?: string
       sha: "a3f9c21",
       t: trimmed || "Something looks off in the box",
       st: "open",
+      box: { x: box.x, y: box.y },
     };
     setHits((prev) => [nextHit, ...prev]);
     setSelectedId(id);
@@ -162,7 +201,14 @@ export function PlaytestStationBody(_props: { project: string; screenId?: string
             <span className="pt-kind">track_bog.tscn · 00:42.18</span>
           </div>
           <div className="pt-bb">
-            <div className="ptgame" data-tag="Playtest frame" onClick={handleFrameClick}>
+            <div
+              className="ptgame"
+              data-tag="Playtest frame"
+              tabIndex={0}
+              aria-label="Playtest frame: use arrow keys to move the annotation box, Shift plus arrow keys for larger steps, or click to place"
+              onClick={handleFrameClick}
+              onKeyDown={handleFrameKeyDown}
+            >
               <GameSceneSvg />
               <span className="pt-hud pt-hud-left">Lap 2 of 3 · 00:42.18</span>
               <span className="pt-kart">
@@ -209,11 +255,12 @@ export function PlaytestStationBody(_props: { project: string; screenId?: string
                   type="button"
                   className={`pt-item${isSelected ? " on" : ""}`}
                   data-tag={`Playtest hit: ${h.t}`}
-                  onClick={() => setSelectedId(h.id)}
+                  aria-pressed={isSelected}
+                  onClick={() => handleSelectHit(h)}
                 >
                   <span className="pt-thumb">
                     <GameSceneSvg />
-                    <span className="pt-thumb-annot" />
+                    <span className="pt-thumb-annot" style={{ left: `${h.box.x}%`, top: `${h.box.y}%` }} />
                   </span>
                   <span className="pt-hit-meta">
                     <b className="pt-hit-title pt-ell">{h.t}</b>
