@@ -14,13 +14,6 @@
   overflow: hidden;
 }
 
-@media (min-width: 1091px) {
-  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat) {
-    /* Keep spare height between panels so short threads stay next to the composer. */
-    margin-block-start: auto;
-  }
-}
-
 .shell-v2-right-panels > .shell-v2-right-chat-panel > header {
   justify-content: start;
   flex-wrap: nowrap;
@@ -86,6 +79,19 @@ html[data-vibe="boring"] .shell-v2-right-chat > .drawer {
 html[data-vibe="boring"] .shell-v2-right-chat > .drawer > .drawer-shell,
 html[data-vibe="boring"] .shell-v2-right-chat .timeline {
   flex: 0 1 auto;
+}
+
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat),
+  .shell-v2-cockpit-grid .shell-v2-right-chat,
+  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer > .drawer-shell,
+  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat .timeline {
+    flex: 1 1 auto;
+  }
+
+  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat .timeline {
+    justify-content: safe flex-end;
+  }
 }
 
 html[data-vibe="boring"] .shell-v2-right-chat .timeline {
