@@ -1009,7 +1009,6 @@ test("idea-2992 R4 H1: missing session model is refused for attested Tier A Revi
   const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
   const { tmpdir: osTmp } = await import("node:os");
   const rDir = mkTmp(join(osTmp(), "vs-r4-h1-"));
-  t.after(() => rmDir(rDir, { recursive: true, force: true }));
 
   const runs = new Map();
   const omitModelAdapter = {
@@ -1041,7 +1040,7 @@ test("idea-2992 R4 H1: missing session model is refused for attested Tier A Revi
   };
 
   const runner = new Runner({ dir: rDir, adapters: { codex: omitModelAdapter }, bgProbe: null });
-  t.after(() => runner.shutdown());
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
 
   // 1. Attested Tier A Review without a reported session model -> fail closed and kill before prompt runs.
   const tierAId = runner.create({
@@ -1065,4 +1064,66 @@ test("idea-2992 R4 H1: missing session model is refused for attested Tier A Revi
   const plainEvents = runner.timeline(plainId);
   assert.ok(!plainEvents.some((e) => e.type === "error" && (e.code === "ATTESTED_MODEL_UNVERIFIED" || e.code === "ATTESTED_MODEL_MISMATCH")));
   assert.ok(plainEvents.some((e) => e.type === "session" && e.sessionId === `sess-${plainId}`));
+});
+
+// Round 4 M1: incompatible model change is refused (403) even after first launch, and resume keeps attested model.
+test("idea-2992 R4 M1: incompatible model change is refused after first launch and resume keeps attested model", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-r4-m1-"));
+
+  const starts = [];
+  const parkableAdapter = {
+    canPark: true,
+    start({ id, model: m, resume, emit, onExit }) {
+      starts.push({ id, model: m, resume: resume ?? null });
+      let killed = false;
+      return {
+        pid: 9200 + starts.length,
+        send() {
+          if (killed) return;
+          emit("status", { status: "running" });
+          emit("session", { sessionId: resume || `sess-${id}`, model: m });
+          emit("status", { status: "idle" });
+        },
+        cancel() {},
+        kill() { killed = true; onExit({ code: 0 }); },
+      };
+    },
+  };
+
+  const runner = new Runner({ dir: rDir, adapters: { claude: parkableAdapter }, parkGraceMs: 60_000, bgProbe: null });
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  // Ordinary Review (vs.attested-tier-a: "na") also carries vs.attested-model.
+  const revId = runner.create({
+    provider: "claude", model, cwd: rDir, prompt: "initial review",
+    meta: { team, lane, role: "worker", profile: "Review", labels: { "vs.attested-model": model, "vs.attested-tier-a": "na" } },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].model, model);
+
+  // Refused (403) while live after first launch, before persisting.
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.setConfig(revId, { model: "claude-haiku-5-5" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+  assert.ok(!runner.timeline(revId).some((e) => e.type === "meta" && e.patch?.model === "claude-haiku-5-5"));
+
+  // Park and also verify refused (403) while parked.
+  runner.park(revId);
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.setConfig(revId, { model: "claude-haiku-5-5" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+
+  // Resume after the refused changes still launches with the attested model and is not killed.
+  runner.send(revId, "follow-up check");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].resume, `sess-${revId}`);
+  assert.equal(starts[1].model, model);
+  assert.ok(!runner.timeline(revId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
 });

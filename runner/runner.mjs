@@ -2620,14 +2620,12 @@ export class Runner {
     const f = this._fold(id);
     const provider = f.created.provider;
     const e = this.live.get(id);
-    // idea-2992 H1: block model changes for a Review agent with a server-attested grant until it has launched.
+    // idea-2992: block incompatible model changes for a Review agent with a server-attested model at any time.
     if (model !== undefined) {
       const attested = attestedModelOf(f.meta);
-      const hasLaunched = Boolean(f.sessionId || f.park || e || (f.status && f.status !== 'queued' && f.status !== 'created'));
-      const createQueued = this.queue.some((j) => j.id === id && j.kind === 'create');
-      if (attested && (!hasLaunched || createQueued) && !attestedModelMatches(attested, model, provider)) {
+      if (attested && !attestedModelMatches(attested, model, provider)) {
         throw Object.assign(
-          new Error(`cannot change model for attested Review agent before first launch (attested=${attested}, requested=${model})`),
+          new Error(`cannot change model for attested Review agent (attested=${attested}, requested=${model})`),
           { status: 403 },
         );
       }
