@@ -572,8 +572,9 @@ export function toTimeline(events) {
   const entries = [];
   const toolIdx = new Map();
   let turnOwner;
+  let lostOwner; // owner of a turn cut by status: "lost", inherited by a following resume: true Continue input
   const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
-  const whoOf = (e) => (e.owner === true ? "owner" : e.senderId || e.origin || "owner");
+  const whoOf = (e) => (e.serverPing === true ? "server" : e.resume === true ? (lostOwner ?? "resume") : e.owner === true ? "owner" : e.senderId || e.origin || "owner");
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
@@ -581,16 +582,21 @@ export function toTimeline(events) {
     // An input tagged ownTurn waits for a turn of its own: it is owned at delivery (inputs-consumed), not at log time.
     let rowOwner;
     if (e.type === "input") {
-      if (e.ownTurn === true && turnOwner !== undefined) { queued.push({ seq: e.seq, who: whoOf(e) }); rowOwner = whoOf(e); }
-      else if (turnOwner !== "owner") turnOwner = whoOf(e);
+      const who = whoOf(e);
+      lostOwner = undefined;
+      if (e.ownTurn === true && turnOwner !== undefined) { queued.push({ seq: e.seq, who }); rowOwner = who; }
+      else if (turnOwner !== "owner") turnOwner = who;
     } else if (e.type === "inputs-consumed") {
       const done = queued.filter((q) => !Number.isSafeInteger(e.upTo) || q.seq <= e.upTo);
-      for (const q of done) { queued.splice(queued.indexOf(q), 1); if (turnOwner !== "owner") turnOwner = q.who; }
-    } else if (e.type === "exit" || (e.type === "status" && e.status === "lost")) queued.length = 0; // a runner/process boundary drops what was queued
+      for (const q of done) { queued.splice(queued.indexOf(q), 1); if (e.how !== "dropped" && turnOwner !== "owner") { turnOwner = q.who; lostOwner = undefined; } }
+    } else if (e.type === "exit") queued.length = 0; // a process exit drops what was queued; status: lost still re-delivers or drops via inputs-consumed
     const own = rowOwner ?? turnOwner;
     const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(own ? { turnOwner: own } : {}) };
     const last = entries[entries.length - 1];
-    if (endsTurn(e)) turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
+    if (endsTurn(e)) {
+      lostOwner = e.type === "status" && e.status === "lost" ? turnOwner : undefined;
+      turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
+    }
     switch (e.type) {
       case "input":
         entries.push({ ...base, item: {
@@ -1586,7 +1592,7 @@ export class RunnerBackend {
   async sendAgentPrompt(id, text, opts = {}) {
     const as = "caller" in opts ? { caller: opts.caller } : {};
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
-    if (opts.senderId) {
+    if (opts.senderId && !opts.skipRedirect) {
       const host = await this.hookHost();
       const res = host
         ? await host.before("send_agent_prompt", { agentId: id, senderAgentId: opts.senderId, prompt: text }).catch((err) => {
@@ -1600,6 +1606,7 @@ export class RunnerBackend {
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
     if (opts.owner) body.owner = true;
+    if (opts.senderId) body.senderId = opts.senderId;
     if (opts.serverPing === true) body.serverPing = true;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
@@ -1692,11 +1699,11 @@ export class RunnerBackend {
       // joins across a barrier, so the cut-off head of the window cannot change them.
       const b = entries.findIndex((e) => e.item.type !== "assistant_message" && e.item.type !== "reasoning");
       if (b < 0) continue;
-      // Only a turn-ending event (endsTurn: turn_done, exit, idle / lost / parked) resets ownership, so it is the one
-      // boundary a window can trust: a first input may be an agent relay inside an owner turn that began before the window. A queued
-      // owner input consumed after it but logged before the window is unknown too; an inputs-consumed with no upTo consumes all queued
-      // (the full rebuild's rule), so it counts as reaching below the window.
-      const boundary = r.events.find(endsTurn);
+      // Only a full turn-ending event (endsTurn except status: "lost", which carries lostOwner into a following resume turn)
+      // resets all ownership state, so it is the one boundary a window can trust: a first input may be an agent relay inside an
+      // owner turn that began before the window. A queued owner input consumed after it but logged before the window is unknown too;
+      // an inputs-consumed with no upTo consumes all queued (the full rebuild's rule), so it counts as reaching below the window.
+      const boundary = r.events.find((e) => endsTurn(e) && !(e.type === "status" && e.status === "lost"));
       if (!boundary) continue;
       if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from))) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));

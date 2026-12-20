@@ -6385,7 +6385,9 @@ ${detail}` : text, refs: [d.setId] };
         staleSendersLogged.add(staleKey);
         log(`stale-id send: sender=${senderId || "?"} used retired ${oldShort} (${target.id}); redirected to ${currentLead.id}`);
       }
-      await paseo.agents.ref(currentLead.id).send(promptText);
+      await (senderId
+        ? paseo.agents.ref(currentLead.id).send(promptText, { senderId })
+        : paseo.agents.ref(currentLead.id).send(promptText));
       if (senderId) {
         await paseo.agents
           .ref(senderId)
