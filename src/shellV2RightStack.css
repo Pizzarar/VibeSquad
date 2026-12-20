@@ -49,16 +49,40 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   background: var(--st-attn-bg);
 }
 .shell-v2-right-panels > section > p,
+.shell-v2-right-disclosure-body > p,
 .shell-v2-right-decision {
   margin: 0;
   padding: 8px;
 }
-.shell-v2-right-panels > section > ul {
+.shell-v2-right-disclosure-body > ul {
   list-style: none;
   padding: 0;
   margin: 0;
-  max-height: 34dvh;
+}
+.shell-v2-right-disclosure-body {
+  max-height: min(24dvh, 180px);
   overflow: auto;
+}
+.shell-v2-right-disclosure {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.shell-v2-right-chevron::before {
+  content: "▸";
+  margin-inline-end: 5px;
+}
+.shell-v2-right-disclosure[aria-expanded="true"] .shell-v2-right-chevron::before {
+  content: "▾";
+}
+.shell-v2-right-panels > section:has(.shell-v2-right-disclosure[aria-expanded="false"]) > header {
+  border-bottom: 0;
 }
 .shell-v2-right-decision + .shell-v2-right-decision {
   border-top: 1px solid var(--border);
@@ -90,55 +114,17 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 .shell-v2-right-error {
   color: var(--st-err);
 }
-.shell-v2-right-prompts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
-}
-.shell-v2-right-prompts button {
-  min-height: 28px;
-}
-.shell-v2-right-chat {
-  display: flex;
-  height: 320px;
-  min-width: 0;
-  overflow: hidden;
-}
-.shell-v2-right-chat > .drawer {
-  flex: 1 1 auto;
-  width: 100%;
-  min-width: 0;
-}
-/* Keep the chat-only composer controls from competing with the draft for width. */
-html[data-vibe="boring"] .shell-v2-right-chat .composer {
-  padding-inline: 8px;
-}
-html[data-vibe="boring"] .shell-v2-right-chat .composer-row {
-  flex-wrap: wrap;
-  align-items: center;
-  padding-inline: 8px;
-}
-.shell-v2-right-chat .composer-row > textarea {
-  flex: 1 1 100%;
-  min-width: 0;
-  box-sizing: border-box;
-}
-.shell-v2-right-chat .composer-row > .composer-more-tab {
-  align-self: center;
-  min-width: 32px;
-  min-height: 40px;
-  margin-inline-end: auto;
-}
 @media (max-width: 64rem) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
     grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   }
 }
 @media (min-width: 1600px) {
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] {
+    --shell-v2-right-width: 364px;
+  }
   html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
-    grid-template: auto auto minmax(0, 1fr) / 310px minmax(0, 1fr) clamp(18rem, 19vw, 24rem);
+    grid-template: auto auto minmax(0, 1fr) / 310px minmax(0, 1fr) var(--shell-v2-right-width);
   }
   html[data-vibe="boring"] .shell-v2-right-stack {
     grid-area: 3 / 3;
@@ -149,24 +135,20 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row {
   .shell-v2-right-toggle {
     display: none;
   }
+  .boring-app > .shell-v2-right-stack .shell-v2-right-panels {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
 }
 @media (min-width: 1091px) {
   .shell-v2-cockpit-grid .shell-v2-right-toggle {
     display: none;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels {
-    min-height: 100%;
+    height: 100%;
     display: flex;
     flex-direction: column;
-  }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section:has(> .shell-v2-right-chat) {
-    display: flex;
-    flex: 1 0 auto;
-    flex-direction: column;
-  }
-  .shell-v2-cockpit-grid .shell-v2-right-chat {
-    flex: 1 0 320px;
-    height: auto;
   }
 }
 

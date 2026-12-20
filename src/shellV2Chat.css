@@ -1,0 +1,231 @@
+.shell-v2-right-panels > section {
+  flex-shrink: 0;
+}
+
+.shell-v2-right-panels > .shell-v2-right-chat-panel {
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+}
+
+.shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat) {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.shell-v2-right-panels > .shell-v2-right-chat-panel > header {
+  justify-content: start;
+  flex-wrap: nowrap;
+  flex: none;
+}
+
+.shell-v2-right-chat-panel h2 {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.shell-v2-right-chat-panel h2 img {
+  border-radius: 5px;
+  background: var(--surface-3);
+}
+
+.shell-v2-right-chat-lanes {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.shell-v2-right-chat-panel > header > button {
+  margin-inline-start: auto;
+  flex: none;
+}
+
+.shell-v2-right-chat {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+@media (max-width: 1090px) {
+  .shell-v2-right-chat {
+    flex-basis: 300px;
+  }
+}
+
+@media (min-width: 1091px) and (max-width: 1599px) {
+  .boring-app > .shell-v2-right-stack .shell-v2-right-chat {
+    flex-basis: 300px;
+  }
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat > .drawer {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  box-shadow: none;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .timeline {
+  gap: 8px;
+  padding: 10px;
+  background: var(--surface-sunken);
+  font-size: 13px;
+  line-height: 1.45;
+  overscroll-behavior-y: contain;
+}
+
+.shell-v2-right-chat .timeline::before {
+  content: "";
+  margin-block-start: auto;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.tl-user, .tl-assistant) {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 90%;
+  margin: 0;
+  padding: 7px 10px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 9px 9px 9px 3px;
+  background: var(--surface-2);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .timeline .tl-user {
+  align-self: flex-end;
+  border-radius: 9px 9px 3px 9px;
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-2));
+}
+
+.shell-v2-right-chat .tl-assistant p {
+  margin-block: 0 0.5em;
+}
+
+.shell-v2-right-chat .tl-assistant p:last-child {
+  margin-block-end: 0;
+}
+
+.shell-v2-right-chat .shell-v2-chat-meta {
+  margin-block-start: 3px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool, .tl-tool, .tl-reasoning, .tl-backstage) {
+  min-height: 0;
+  padding: 1px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool > summary, .tl-tool[aria-expanded]) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  cursor: pointer;
+}
+
+.shell-v2-right-chat .timeline :is(.shell-v2-chat-tool > summary > span, .tl-tool[aria-expanded] > .boring-toolgroup-summary) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shell-v2-right-chat .shell-v2-chat-tool > summary::before {
+  content: "▸ ";
+}
+
+.shell-v2-right-chat .shell-v2-chat-tool[open] > summary::before {
+  content: "▾ ";
+}
+
+.shell-v2-right-chat .shell-v2-right-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-block-end: 5px;
+}
+
+.shell-v2-right-chat .shell-v2-right-prompts button {
+  min-height: 24px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-sunken);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat > .drawer > .composer {
+  flex: none;
+  gap: 0;
+  padding: 6px 7px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-1);
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .composer-row {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  background: none;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .composer-row > textarea {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 40px;
+  height: 40px;
+  box-sizing: border-box;
+  padding: 9px 8px;
+  resize: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .composer-more-tab {
+  align-self: center;
+  min-width: 32px;
+  min-height: 40px;
+  padding: 0;
+  font-size: 17px;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.shell-v2-chat-send {
+  flex: none;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid #59dec0;
+  border-radius: 6px;
+  background: #59dec0;
+  color: #0d2520;
+  font-size: 13px;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.shell-v2-chat-send:disabled {
+  cursor: default;
+  opacity: .72;
+}
