@@ -20,6 +20,7 @@ import {
   requestAskText,
   requestPath,
   notUpdatedNote,
+  notUpdatedNeedsYouText,
   fitLog,
   LOG_MAX,
   runSyncAsync,
@@ -519,6 +520,31 @@ test("idea-398 / Hub4 #4: a long refusal reason still fits vs log's 240-char lim
   assert.ok(w.logs().find((t) => t.startsWith("sync-refused")).includes(head));
   assert.equal(fitLog("x".repeat(300)).length, LOG_MAX);
   assert.equal(fitLog("short"), "short");
+});
+
+test("idea-3055: notUpdatedNeedsYouText budgets long notes at a word boundary and never chops the trailing action", () => {
+  const req = { id: "rr-20261220123456-abcd", tip: "abc1234def" };
+  const longReason = "refused: working tree has uncommitted changes across server/restart-request.mjs server/decisions.mjs cli/vs.mjs and more files";
+  const note = notUpdatedNote({ sha: "1111111aaaa", behind: 3, tip: req.tip, reason: longReason });
+  const text = notUpdatedNeedsYouText(req, note);
+  assert.ok(text.length <= LOG_MAX, `length ${text.length} > ${LOG_MAX}: ${text}`);
+  assert.ok(text.startsWith(`restart-request ${req.id} refused before restart (old runtime kept): `), text);
+  assert.ok(text.endsWith("Fix the reason, request again."), `trailing action was chopped: ${text}`);
+  assert.ok(!text.includes("...."), `double ellipsis/period: ${text}`);
+  // The cut before "..." must land on a whole word from the note (never mid-word like "ch..." or "Fix the rea...").
+  const beforeEllipsis = text.slice(text.indexOf("runtime NOT updated:"), text.indexOf("..."));
+  assert.ok(note.startsWith(beforeEllipsis), `expected prefix of note: ${beforeEllipsis}`);
+  const nextChar = note[beforeEllipsis.length];
+  assert.ok(nextChar === undefined || /[\s,;:.]/.test(nextChar), `cut mid-word before "${nextChar}" in: ${text}`);
+
+  // Boundary case: rawNote without trailing period that would be LOG_MAX + 1 with ". " still stays <= LOG_MAX.
+  const prefix = `restart-request ${req.id} refused before restart (old runtime kept): `;
+  const action = "Fix the reason, request again.";
+  const exactBudget = LOG_MAX - prefix.length - 1 - action.length;
+  const edgeNote = ("word ".repeat(40)).slice(0, exactBudget).trimEnd().padEnd(exactBudget, "x");
+  const edgeText = notUpdatedNeedsYouText(req, edgeNote);
+  assert.ok(edgeText.length <= LOG_MAX, `edge length ${edgeText.length} > ${LOG_MAX}: ${edgeText}`);
+  assert.ok(edgeText.endsWith(action), edgeText);
 });
 
 test("idea-398: a clean sync adds no NOT-updated note and no needs-you; the owner as requester gets no send", async () => {

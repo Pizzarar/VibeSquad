@@ -1270,7 +1270,7 @@ export function runtimeLagAsync(req, { env = process.env, repoRoot = syncRepoRoo
 
 /** The 11-20 02:54 regression guard: the one phrase every restart-done line and watch ping carries after a skipped sync. */
 export function notUpdatedNote({ sha = null, behind = null, tip = "?", reason = "unknown" } = {}) {
-  return `runtime NOT updated: still ${sha ? String(sha).slice(0, 7) : "?"}, ${Number.isInteger(behind) ? behind : "?"} behind ${tip}, reason ${fitLog(clean(reason, 1000), NOTE_REASON_MAX)}`;
+  return `runtime NOT updated: still ${sha ? String(sha).slice(0, 7) : "?"}, ${Number.isInteger(behind) ? behind : "?"} behind ${tip}, reason ${fitLogWord(clean(reason, 1000), NOTE_REASON_MAX)}`;
 }
 
 /** vs log rejects text over 240 chars (cli/vs.mjs MAX_TEXT, vibesquad-api POST /log): an over-long line is lost, not cut. */
@@ -1281,6 +1281,23 @@ const NOTE_REASON_MAX = 80; // keeps 'restart-done <tip> (restart-request <id>);
 export function fitLog(text, max = LOG_MAX) {
   const t = String(text ?? "");
   return t.length <= max ? t : `${t.slice(0, max - 3).trimEnd()}...`;
+}
+
+/** Word-boundary head-preserving cut to `max` chars (falls back to hard slice only for a single overlong token). */
+function fitLogWord(text, max = LOG_MAX) {
+  const t = String(text ?? "").trim();
+  if (max <= 0) return "";
+  if (t.length <= max) return t;
+  if (max <= 3) return t.slice(0, max);
+  const limit = max - 3;
+  let cut = t.slice(0, limit);
+  if (!/\s/.test(t[limit] ?? "")) {
+    const sp = cut.lastIndexOf(" ");
+    if (sp > Math.floor(limit / 2)) cut = cut.slice(0, sp);
+  }
+  cut = cut.replace(/[\s,;:.]+$/, "");
+  if (!cut) cut = t.slice(0, limit).trimEnd();
+  return `${cut}...`;
 }
 
 /** The restart-feedback line for a pre-fire sync outcome (idea-398). */
@@ -1297,7 +1314,18 @@ export function syncFeedbackText(req, r) {
 
 /** The needs-you line for the Overlord's lane when the restart is refused before stopping/swapping (Hub4 #4). */
 export function notUpdatedNeedsYouText(req, note) {
-  return fitLog(`restart-request ${req.id} refused before restart (old runtime kept): ${note}. Fix the reason, request again.`);
+  const prefix = `restart-request ${req?.id ?? "?"} refused before restart (old runtime kept): `;
+  const action = "Fix the reason, request again.";
+  const rawNote = String(note ?? "").replace(/\s+/g, " ").trim();
+  const sep = /[.!?]$/.test(rawNote) ? " " : ". ";
+  const full = rawNote ? `${prefix}${rawNote}${sep}${action}` : `${prefix}${action}`;
+  if (full.length <= LOG_MAX) return full;
+  // idea-3055: budget the variable note first so the request id, core status, and trailing action are never chopped mid-word.
+  const maxTruncated = LOG_MAX - prefix.length - 1 - action.length;
+  if (maxTruncated <= 3) return fitLog(`${prefix}${action}`, LOG_MAX);
+  const fitted = fitLogWord(rawNote, Math.min(maxTruncated, rawNote.length - 1));
+  const joiner = /[.!?]$/.test(fitted) ? " " : ". ";
+  return `${prefix}${fitted}${joiner}${action}`;
 }
 
 const VS_CLI = path.resolve(import.meta.dirname, "..", "cli", "vs.mjs");
