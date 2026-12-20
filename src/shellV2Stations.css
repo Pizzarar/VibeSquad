@@ -106,6 +106,27 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   padding: 6px 8px;
   overflow-wrap: anywhere;
 }
+.shell-v2-station-concept {
+  max-inline-size: 38rem;
+  margin: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.shell-v2-track > .shell-v2-station-concept {
+  margin: 6px;
+  padding: 6px 8px;
+}
+.shell-v2-station-concept h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+.shell-v2-station-concept p {
+  margin: 4px 0 0;
+  color: var(--text-2);
+}
 .shell-v2-station-result[role="alert"] { color: var(--st-err); }
 .shell-v2-station-body {
   flex: 1 1 auto;

@@ -5,5 +5,5 @@ export type StationDescriptor = {
   n: number;
   label: string;
   forLine: string;
-  Body: ComponentType<{ project: string; screenId?: string; artifactId?: string }>;
+  Body?: ComponentType<{ project: string; screenId?: string; artifactId?: string }>;
 };

@@ -8,7 +8,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("Inspector shows lane activity when the project has only exploring lanes", { skip, timeout: 35_000 }, async t => {
+test("Inspector supports lane selection beside scheduled work and shows lane activity with an empty track", { skip, timeout: 35_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "inspector-test";
     const exploringLanes = [
@@ -30,7 +30,10 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
           ...TEAMS_REGISTRY.teams.map(team => ({ ...team, lanes: [...team.lanes, ...exploringLanes] })),
           { id: project, name: "Inspector test", color: "#b07cf5", lanes },
         ] } })],
-        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: {
+          work: [{ workId: "inspector-job", project, lane: "first-look", state: "queued", nextAction: "Review the preview" }],
+          projects: {},
+        } })],
         ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { stages: {
           vibesquad: Object.fromEntries(shotLaneIds.map(id => [id, { stage: "exploring" }])),
           [project]: Object.fromEntries(lanes.filter(({ id }) => showSecond || id !== "second-look")
@@ -76,6 +79,7 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
     assert.equal(await second.getAttribute("aria-pressed"), "false");
 
     lanes = [];
+    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } }));
     await page.reload();
     await inspector.getByRole("heading", { name: "No lanes to inspect yet" }).waitFor();
     const emptyGrid = page.getByTestId("shell-v2-cockpit-grid");
@@ -88,12 +92,8 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
     await inspector.getByText(/Details appear here/).waitFor();
 
     await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
-    await grid.getByText(/No (scheduled|authorized) work in VibeSquad/).waitFor();
-    await exploring.getByText("+8 more", { exact: true }).waitFor();
-    const dynamicLane = exploring.getByRole("button", { name: /@ui-bois/ });
-    await dynamicLane.click();
-    await inspector.locator('[data-lane-id="ui-bois"]').waitFor();
-    await dynamicLane.click();
+    await grid.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    assert.equal(await exploring.count(), 0);
     await inspector.getByRole("heading", { name: "Lane activity" }).waitFor();
     const stage = grid.getByText("No registered web preview for this project.");
     await stage.waitFor();
@@ -701,11 +701,10 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.getByText("No recent merges in the project log.").waitFor({ timeout: 4000 });
     assert.ok((await stage.boundingBox()).height > 500);
     const track = grid.getByTestId("shell-v2-track");
-    await track.getByTestId("shell-v2-track-empty").getByText(/No (authorized|scheduled) work/).waitFor();
+    await track.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    await track.getByText("Concept", { exact: true }).waitFor();
     assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
-    const exploringList = track.getByRole("region", { name: "Exploring" });
-    await exploringList.getByText("+8 more", { exact: true }).waitFor({ timeout: 5000 });
-    assert.equal(await exploringList.getByRole("button").count(), 8);
+    assert.equal(await track.getByRole("region", { name: "Exploring" }).count(), 0);
     const history = [
       ["user", "Can you summarize what is ready to try and what is still waiting on a decision?"],
       ["assistant", "The cockpit layout is ready for a look. The build lane is working through the tablet smoke check and will share a preview when it lands. The activity panel still has one open question about how to show lanes with no recent updates."],
@@ -838,7 +837,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
           const panels = [
             [box(".shell-v2-try"), box(tryBody)],
             [box(".shell-v2-inspector"), box(".shell-v2-inspector-body")],
-            [box(".shell-v2-track"), box(".shell-v2-exploring")],
+            [box(".shell-v2-track")],
           ];
           const [[tryPanel], [inspector], [trackPanel]] = panels;
           const center = box(".shell-v2-cockpit-center");
@@ -853,7 +852,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
             gridHeight: node.getBoundingClientRect().height,
             tryShare: tryPanel.height / center.height,
             inspectorShare: inspector.height / center.height,
-            fill: panels.map(([panel, body]) => body ? body.height / panel.height : 0),
+            fill: panels.slice(0, 2).map(([panel, body]) => body ? body.height / panel.height : 0),
           };
         }, tryBody);
         const percent = 100 * layout.voidPx / layout.gridHeight;
@@ -863,7 +862,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       }
       for (const { width, percent, fill, tryShare, inspectorShare } of layouts) {
         assert.ok(tryShare >= 0.50 && inspectorShare >= 0.32, `${width}px ${state}: Try and Inspector fill the center`);
-        assert.ok(fill.every(value => value >= 0.30), `${width}px ${state}: Try/Inspector/Promise body fill ${fill.join("/")}`);
+        assert.ok(fill.every(value => value >= 0.30), `${width}px ${state}: Try/Inspector body fill ${fill.join("/")}`);
         assert.ok(percent < 12, `${width}px ${state}: ${percent.toFixed(1)}% unused grid height`);
       }
     };
@@ -879,9 +878,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await measureReader("error", ".shell-v2-try-fallback");
     await stage.getByText("Land the cockpit shell", { exact: false }).waitFor();
     await stage.getByRole("heading", { name: "Recently landed" }).waitFor();
-    await exploringList.getByText("+8 more", { exact: true }).waitFor();
-    assert.equal(await exploringList.getByRole("button").count(), 0);
-    assert.ok(await exploringList.locator('[data-state="Running"], [data-state="Needs you"]').count() > 0);
+    assert.equal(await track.getByRole("region", { name: "Exploring" }).count(), 0);
     assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
     const feed = inspector.getByTestId("boring-ctx-feed");
     await feed.waitFor();

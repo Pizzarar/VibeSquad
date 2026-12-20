@@ -39,7 +39,7 @@ test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, ski
     await home.waitFor();
     await t.test("Home and Project keep an empty track compact", async () => {
       const checkTrack = async () => {
-        await id("shell-v2-track-empty").waitFor();
+        await id("shell-v2-track").getByRole("heading", { name: "Concept: coming later" }).waitFor();
         const bounds = await id("shell-v2-frame").boundingBox();
         assert.ok(bounds.height <= 110, `Shell frame is ${bounds.height}px tall`);
       };

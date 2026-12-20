@@ -188,14 +188,16 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await page.locator('.shell-v2-track-row[data-state="held"]').count(), 2);
         await shot("v2-held");
 
-        // With no scheduled cards the status stays compact and the exploring lane remains visible.
+        // With no scheduled cards the track shows only the concept card.
         status = { projects: {}, work: [] };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-        await id("shell-v2-track-empty").waitFor();
-        assert.match(await id("shell-v2-track-empty").innerText(), /^No scheduled work in VibeSquad yet$/);
-        const exploring = id("shell-v2-track").getByRole("region", { name: "Exploring" });
-        await exploring.getByRole("button", { name: /@riffbot.*Exploring/ }).waitFor();
-        const emptyHeight = (await box(id("shell-v2-track-empty")))[1];
+        const emptyTrack = id("shell-v2-track");
+        const concept = emptyTrack.getByTestId("station-concept");
+        await concept.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+        await emptyTrack.getByText("Concept", { exact: true }).waitFor();
+        assert.equal(await emptyTrack.getByRole("region", { name: "Exploring" }).count(), 0);
+        assert.equal(await emptyTrack.getByTestId("shell-v2-promise-slot").count(), 0);
+        const emptyHeight = (await box(concept))[1];
         assert.ok(emptyHeight <= 96, `Empty schedule status is ${emptyHeight}px tall`);
         await checkSpend("—");
         await shot("v2-empty");

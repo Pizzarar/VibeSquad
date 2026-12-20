@@ -60,7 +60,7 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { tim
     assert.equal(bustsRes.ok(), true);
     await panel.getByText("Live", { exact: true }).waitFor();
     const galleryBody = panel.getByTestId("station-gallery-body");
-    await galleryBody.waitFor();
+    await galleryBody.getByRole("listitem").first().waitFor();
     assert.ok((await galleryBody.getByRole("listitem").count()) >= 6, "Gallery should show core mascot cast");
     await galleryBody.getByRole("button", { name: "Light", exact: true }).click();
     assert.equal(await galleryBody.getByRole("button", { name: "Light", exact: true }).getAttribute("aria-pressed"), "true");
@@ -68,6 +68,18 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { tim
     assert.match(firstLightSrc ?? "", /-light\.png$/);
     await galleryBody.getByText("Palettes", { exact: true }).waitFor();
     await galleryBody.getByText("Art rules", { exact: true }).waitFor();
+
+    await galleryBody.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    assert.equal(await galleryBody.getByRole("button", { name: /Riff 3 more/ }).count(), 0);
+    assert.doesNotMatch(await galleryBody.innerText(), /Moth|Quill|Brick/);
+
+    await page.route("**/ui/busts/busts.json", (route) => route.fulfill({ status: 503 }));
+    await page.locator(".shell-v2-cockpit-stations summary").click();
+    await strip.getByRole("button", { name: "Try", exact: true }).click();
+    await page.locator(".shell-v2-cockpit-stations summary").click();
+    await galleryTab.click();
+    await galleryBody.getByText("Could not load the mascot cast.").waitFor();
+    assert.equal(await galleryBody.getByRole("listitem").count(), 0);
 
     // Usage: Live in D-6 frame
     await page.locator(".shell-v2-cockpit-stations summary").click();

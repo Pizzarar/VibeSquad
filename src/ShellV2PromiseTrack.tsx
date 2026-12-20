@@ -4,7 +4,8 @@ import type { StudioLaneStages } from "./laneStage";
 import { ProposalApplyCard } from "./ProposalApplyCard";
 import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import type { WaitingRow } from "./proposalsWaiting";
-import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, promiseTrack, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
+import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
+import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane } from "./teams";
 import { derived, subscribeTree } from "./ui";
 
@@ -133,9 +134,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
-  const context = promiseTrack(feed.status, project?.id ?? null, stages);
+  const hasScheduledWork = track.slots.some(slot => slot.state !== "proposed");
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
-  const liveLanes = views.flatMap(({ team, lanes }) => {
+  const liveLanes = hasScheduledWork ? views.flatMap(({ team, lanes }) => {
     if (project && project.id.toLowerCase() !== team.id.toLowerCase()) return [];
     return lanes.flatMap(({ lane, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
@@ -144,21 +145,22 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       const state = members.some(countsAsNeedsYou) ? "Needs you" as const : running ? "Running" as const : null;
       return state ? [{ projectId: team.id, laneId: lane.id, state }] : [];
     });
-  });
-  const exploring = exploringLanes(feed.status, project?.id ?? null, stages, liveLanes);
-  const scope = project?.name ?? "all projects";
+  }) : [];
+  const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, liveLanes) : [];
   const empty = track.slots.length === 0;
+  const concept = owner && empty && !!feed.status && !feed.error;
   const loadError = owner && feed.error && !feed.status;
   const kickoffLabel = `kickoff scope above, ${track.growth} added since`;
   const spendTop = track.agentSpend[0]?.usd || 1;
   const titleId = useId();
   const exploringTitle = useId();
   return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
-    data-read-only={!owner || undefined} data-empty={(empty && !exploring.length) || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
+    data-read-only={!owner || undefined} data-empty={empty || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
     <div className="shell-v2-track-heading">
       <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}>Promise track</h2>
-      <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>
+      {concept ? <span className="shell-v2-station-badge">Concept</span>
+        : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
     </div>
     {owner && feed.status && !empty && <div className="shell-v2-tiles">
       <Tile label="Built" title="Share of scheduled cards landed" value={track.accepted ? `${Math.round(track.done / track.accepted * 100)}%` : null} />
@@ -167,14 +169,14 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         value={track.growth === null ? null : track.growth ? `+${track.growth}` : "±0"} />
       <Tile label="Live" title="Active cards" value={track.active} />
     </div>}
-    {empty && <div className="shell-v2-track-empty">
-      <span data-testid="shell-v2-track-empty">
-        {!owner ? "Promise progress is shown to the owner."
-          : loadError ? "Could not load Promise progress."
-          : !feed.status ? "Loading Promise progress…"
-          : context.noAuthorizedWork ? `No authorized work in ${scope}` : `No scheduled work in ${scope} yet`}
-      </span>
-    </div>}
+    {concept ? <StationConceptCard description="Live lane jobs and blockers will appear here when connected." />
+      : empty && <div className="shell-v2-track-empty">
+        <span data-testid="shell-v2-track-empty">
+          {!owner ? "Promise progress is shown to the owner."
+            : feed.error ? "Could not load Promise progress."
+            : "Loading Promise progress…"}
+        </span>
+      </div>}
     {owner && (feed.error || pending.error || projectHeld) && <div className="shell-v2-track-notice">
       {projectHeld && <span>All held</span>}
       {feed.error && <button type="button" onClick={feed.refresh}>{loadError ? "Retry" : "Retry progress refresh"}</button>}
@@ -218,9 +220,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         </Fragment>;
       })}
     </ol>}
-    {(exploring.length > 0 || (empty && (owner ? feed.status : project))) && <section className="shell-v2-exploring" aria-labelledby={exploringTitle}>
+    {exploring.length > 0 && <section className="shell-v2-exploring" aria-labelledby={exploringTitle}>
       <h3 id={exploringTitle}>Exploring</h3>
-      {exploring.length ? <ul>
+      <ul>
         {exploring.slice(0, EXPLORING_VISIBLE).map(({ projectId, laneId, stage, state }) => {
           const key = exploringLaneKey(projectId, laneId);
           const name = laneLabel(projectId, laneId);
@@ -234,15 +236,15 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>
           </>;
           return <li key={key}>
-            {owner ? <button type="button" className="shell-v2-exploring-card" data-state={state}
+            <button type="button" className="shell-v2-exploring-card" data-state={state}
               aria-pressed={selected === key} title={title}
               onClick={() => { setProposalKey(null); setSelected(selected === key ? null : key); }}>
               {card}
-            </button> : <div className="shell-v2-exploring-card" data-state={state} title={title}>{card}</div>}
+            </button>
           </li>;
         })}
         {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">+{exploring.length - EXPLORING_VISIBLE} more</li>}
-      </ul> : <p>{stages ? "No lanes exploring." : "Lane stages unavailable."}</p>}
+      </ul>
     </section>}
     {owner && !empty && <footer className="shell-v2-track-spend">
       <h3>Today</h3>

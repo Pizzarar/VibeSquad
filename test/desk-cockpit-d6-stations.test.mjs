@@ -32,7 +32,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("station takeover preserves the track and attention, renders all 15 stations Live, pins a hit, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
+test("station takeover preserves the track and attention, labels concepts, pins a hit, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
@@ -43,6 +43,11 @@ test("station takeover preserves the track and attention, renders all 15 station
     });
     const strip = page.getByTestId("shell-v2-station-strip");
     await strip.waitFor();
+    const insets = await strip.locator("..").evaluate(node => {
+      const style = getComputedStyle(node);
+      return [parseFloat(style.paddingInlineStart), parseFloat(style.paddingInlineEnd)];
+    });
+    assert.ok(insets.every(inset => inset >= 4), "The station strip keeps its minimum safe-area padding");
     assert.equal(await strip.getByRole("button").count(), 16);
     assert.equal(await strip.getByRole("button", { name: /, Next$/ }).count(), 0);
     const panel = page.getByTestId("shell-v2-station-panel");
@@ -54,14 +59,20 @@ test("station takeover preserves the track and attention, renders all 15 station
     assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
     assert.equal(await attention.isVisible(), true);
     assert.equal(await monitor.isVisible(), false);
-    const release = strip.getByRole("button", { name: "Release", exact: true }); // All 15 stations are now live
-    await release.click();
-    await panel.getByText("Live", { exact: true }).waitFor();
-    const stub = panel.getByText("Choose a project to open this station.");
-    await stub.waitFor();
+    for (const name of ["Release", "Playtest", "Phone play", "Dial Room", "Soundboard"]) {
+      await strip.getByRole("button", { name, exact: true }).click();
+      const body = panel.locator(".shell-v2-station-body");
+      const card = body.getByTestId("station-concept");
+      await card.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+      await panel.locator("header").getByText("Concept", { exact: true }).waitFor();
+      assert.equal(await panel.getByText("Live", { exact: true }).count(), 0);
+      assert.equal(await body.locator(":scope > *").count(), 1);
+      assert.equal(await body.locator("button, input, li, tr, [role=listitem]").count(), 0);
+      assert.doesNotMatch(await body.innerText(), /\d/);
+    }
     await panel.getByRole("button", { name: "Pin a hit" }).click();
-    await stub.click();
-    await panel.getByText("Looking at Choose a project to open this station.").waitFor();
+    await panel.getByRole("heading", { name: "Concept: coming later" }).click();
+    await panel.getByText("Looking at Concept: coming later").waitFor();
     await panel.getByRole("button", { name: "Looks wrong" }).click();
     assert.equal(await panel.getByRole("textbox").inputValue(), "Looks wrong");
     assert.equal(await panel.getByRole("button", { name: "Send hit" }).isDisabled(), true);
@@ -115,10 +126,10 @@ test("project cockpit stations replace the Try workspace beneath the top strip",
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
     assert.ok((await strip.boundingBox()).y < (await center.boundingBox()).y, "Station tabs appear above the workspace");
 
-    for (const name of ["Storybook", "Wireframe", "Inbox", "Gallery"]) {
+    for (const name of ["Storybook", "Blueprint", "Darkroom", "Wireframe", "Conference", "Inbox", "Gallery", "Squad"]) {
       const tab = strip.getByRole("button", { name, exact: true });
       await tab.click();
-      await panel.getByText("Live", { exact: true }).waitFor();
+      await panel.locator(".shell-v2-station-header").getByText("Live", { exact: true }).waitFor();
       assert.equal(await tab.getAttribute("aria-pressed"), "true");
       assert.equal(await monitor.isVisible(), false);
       assert.equal(await inspector.isVisible(), false);
