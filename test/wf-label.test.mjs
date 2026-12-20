@@ -157,7 +157,7 @@ test(
       // tierA routes Sonnet up to Opus (ladder unchanged): the stamp follows the model the agent will actually run.
       out = await h.spawn({ provider: "claude" }, { labels: LABELS({ stakes: "tierA-security" }) });
       assert.equal(out.config.model, "claude-opus-5-5");
-      assert.equal(out.config.thinkingOptionId, "high");
+      assert.equal(out.config.thinkingOptionId, "medium", "medium-all r2 H2: legacy writer name at tierA");
       assert.equal(out.labels.wf, "opus");
       out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS({ profile: "Pre-check - Flash" }) });
       assert.equal(out.config.model, "gemini-helium-medium");

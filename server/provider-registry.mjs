@@ -562,7 +562,8 @@ const providerEntries = {
     commandHook: "config",
     acpResumeConfigEnv: "CODEX_CONFIG",
     catalog: { probe: "acp-package", models: "account-cache" },
-    coordinator: { effort: "medium", upgradeNegotiatedModel: true },
+    // retiredEffort: the shipped Lead/Brainstorm effort before medium-all (12-19); profiles-v2.mjs migrates a stored copy once.
+    coordinator: { effort: "medium", retiredEffort: "high", upgradeNegotiatedModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
     setup: {
       installUrl: "https://github.com/agentclientprotocol/codex-acp",
@@ -1169,6 +1170,9 @@ export function isRegionGated(rowOrModelId) {
 // medium-all H1: a routed effort also picks the dash variant ("gemini-4-neon" + high -> "gemini-4-neon-high"), and an
 // effort-bound registry id (agy-claude "claude-opus-5-5-high", whose row id carries the suffix) swaps to its advertised
 // sibling for that effort, so the routed effort, the model id and the launched variant agree.
+// medium-all r2 H1: when the routed effort's dash variant / sibling is not advertised, the answer is null (model unavailable:
+// routing walks to the next rung, the ACP launch names the catalog), never another effort's variant. Codex brackets keep
+// their astra-a0 rule (a missing level is named on stderr and the reasoning_effort option is left as is).
 const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
 export function resolveModelRequest(want, available = [], effort = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
@@ -1176,7 +1180,7 @@ export function resolveModelRequest(want, available = [], effort = '') {
   const suffix = bound && bound.id === want && !bound.routeId && want.match(EFFORT_SUFFIX);
   if (suffix && suffix[1] !== effort) {
     const sibling = `${want.slice(0, -suffix[0].length)}-${effort}`;
-    if (ids.includes(sibling)) return sibling;
+    return ids.includes(sibling) ? sibling : null;
   }
   if (ids.includes(want)) return want;
   if (effort && ids.includes(`${want}-${effort}`)) return `${want}-${effort}`;
@@ -1185,6 +1189,7 @@ export function resolveModelRequest(want, available = [], effort = '') {
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
   if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+  if (effort && variants.some((i) => EFFORT_SUFFIX.test(i) && i.lastIndexOf('-') === want.length)) return null;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 

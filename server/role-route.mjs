@@ -326,6 +326,17 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     .map(h => ({ ...h, model: migrateProviderModelId(h.provider, h.model) }));
   const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
     && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
+  // medium-all (owner 12-19): the shared top rung carries /high for writers and reviewers alike. Coordinators take the
+  // registry coordinator.effort (the role's mode); tierA writers drop to medium; tierA Review/UX Review keep high.
+  // r2 H1: applied to the availability check too (choice / pinned below), so the variant looked up is the one launched.
+  const modeOf = pool => roleDef?.modes?.[pool] ?? (ROUTE_POOLS[pool] ? roleDef?.modes?.[ROUTE_POOLS[pool].runner] : undefined) ?? {};
+  const launchEffort = (pool, rungEffort) => {
+    const topHigh = rungEffort === "high" && tier === "top";
+    return topHigh && coordinator ? modeOf(pool).effort ?? "medium"
+      : topHigh && forced && !REVIEW_ROLES.has(found?.key) ? "medium"
+      : rungEffort ?? modeOf(pool).effort;
+  };
+  const checkEffort = (pool, rungEffort) => exEffort || launchEffort(pool, rungEffort);
   const callerPool = callerModel && spawnFamily(callerModel.provider, callerModel.model);
   const choices = new Map();
   function choice(pool) {
@@ -333,7 +344,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
       const options = { routingModes, writers, modality, now, lookup, stakes: s };
-      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => (t === "cheap" ? selectCheap : select)(pool, model, effort) })[0];
+      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => (t === "cheap" ? selectCheap : select)(pool, model, checkEffort(pool, effort)) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
         const defaultPick = roleRungs(pool, t, found?.key, rung, {
@@ -483,19 +494,13 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
     const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: true, writers, modality, now, lookup, stakes: s, selectModel: (model, effort) => select(provider, model, effort) })[0];
+      { routingModes, explicit: true, writers, modality, now, lookup, stakes: s, selectModel: (model, effort) => select(provider, model, checkEffort(provider, effort)) })[0];
     const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
-    const roleMode = roleDef?.modes?.[provider] ?? (ROUTE_POOLS[provider] ? roleDef?.modes?.[ROUTE_POOLS[provider].runner] : undefined) ?? {};
     model = rung.model;
-    // medium-all (owner 12-19): the shared top rung carries /high for writers and reviewers alike.
-    // Coordinators take the registry coordinator.effort; tierA writers drop to medium; tierA Review/UX Review keep high.
-    const topHigh = rung.effort === "high" && tier === "top";
-    effort = topHigh && coordinator ? roleMode.effort ?? "medium"
-      : topHigh && forced && !REVIEW_ROLES.has(found?.key) ? "medium"
-      : rung.effort ?? roleMode.effort;
-    modeId = roleMode.modeId;
+    effort = launchEffort(provider, rung.effort);
+    modeId = modeOf(provider).modeId;
   }
   if (!disabledOverride) {
     model = exModel ?? model ?? undefined;

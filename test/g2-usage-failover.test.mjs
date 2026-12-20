@@ -255,7 +255,7 @@ test(
     const codex = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders });
     assert.equal(codex.profileName, "Lead - Codex");
     assert.equal(codex.spawnCfg.model, "gpt-6.3-astra");
-    assert.equal(codex.spawnCfg.thinkingOptionId, "high");
+    assert.equal(codex.spawnCfg.thinkingOptionId, "medium", "medium-all: Lead - Codex ships coordinator.effort medium");
     assert.throws(() => resolveLeadProfile(oldClaudeLead(), profilesPath, {
       ...noDisk, cappedProviders: ["antigravity-cli", "codex"], usageProviders,
     }), { code: "NO_ELIGIBLE_POOL" });

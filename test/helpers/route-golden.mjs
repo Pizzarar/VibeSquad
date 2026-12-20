@@ -70,8 +70,12 @@ export function today(name, caps, stakes) {
     }
     model = A2_CLAUDE_MECHANICAL_MODEL;
   }
-  return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : effort, modeId };
+  // medium-all r2 H2 (owner 12-19): a legacy writer / coordinator name at tierA-* drops the old ladder's /high to medium;
+  // legacy Review names keep high.
+  const tierAWriterHigh = typeof stakes === "string" && stakes.startsWith("tierA-") && effort === "high" && !LEGACY_REVIEW_NAMES.has(name);
+  return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : tierAWriterHigh ? "medium" : effort, modeId };
 }
+const LEGACY_REVIEW_NAMES = new Set(["Review - Gemini", "Review - Sonnet", "Reviewer - Gemini", "Reviewer", "UX Reviewer - Opus"]);
 
 // A2 (idea-986): old names that pin DeepSeek (server/spawn-route.mjs LEGACY_DEEPSEEK_PIN_ROUTES; "Coder" reaches
 // Work Order - DSP) run in the spawn hook as Implement while opencode is capped: tierA-* stakes kept (top rung, the
@@ -89,8 +93,8 @@ const A2_TOP = {
   [C]: row(C, "claude-opus-5-5", "medium", "auto"),
   [A]: row(A, "gemini-4-neon", "medium", "accept-edits"),
 };
-// medium-all: a legacy coordinator name landing on Codex replays the Lead - Codex pin (coordinator.effort medium); like
-// every legacy name, the old stakes ladder still lifts tierA-* to high (legacy names are frozen replays).
+// medium-all: a legacy coordinator name landing on Codex replays the Lead - Codex pin (coordinator.effort medium), at
+// every stakes value (r2 H2: the old ladder's tierA-* /high is capped to medium for coordinators too).
 const CODEX_COORDINATOR = row("codex", "gpt-6.3-astra", "medium", "default");
 const A2_CHEAP = { [A]: row(A, "gemini-helium-medium", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
 
@@ -107,7 +111,7 @@ export function todayHook(name, caps, stakes) {
   const tierA = typeof stakes === "string" && stakes.startsWith("tierA-");
   if (CODEX_COORDINATOR_NAMES.has(name) && caps.includes(C) && caps.includes(A)
       && !caps.includes("codex") && stakes !== "mechanical") {
-    return { ...CODEX_COORDINATOR, ...(tierA ? { effort: "high" } : {}) };
+    return { ...CODEX_COORDINATOR };
   }
   if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
   if (!tierA && (caps.includes(A) || caps.includes(C)) && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");

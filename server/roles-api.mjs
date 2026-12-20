@@ -19,7 +19,7 @@ import { liveQuotaUsage } from "./limits-read.mjs";
 import { reviewableWriterFamilies } from "./review-eligibility.mjs";
 import { quotaSnapshot, disabledRoutes } from "./spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES, getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
-import { backupProfilesFile, buildRolesFromProfiles, loadRoles, migrateProfilesData, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
+import { ROLE_EFFORT_POLICY, backupProfilesFile, buildRolesFromProfiles, loadRoles, migrateProfilesData, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
 import { ROLE_TABLE, isHiddenRole } from "./role-route.mjs";
 import { DEFAULT_TIER_LADDER, TIERS, cleanRung, loadTierLadder, routeProviderFamily, stakesLadderPath } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
@@ -233,7 +233,7 @@ export function saveProviderChain({ roles, providers }, profilesPath, lock) {
     throw httpError(409, "Cannot migrate profiles.json safely. Check its schema and roles before editing chains.");
   }
   const doc = migration.data;
-  const current = normalizeRoles(doc.roles, { profiles: doc.profiles });
+  const current = normalizeRoles(doc.roles, { profiles: doc.profiles, effortPolicy: doc.roleEffortPolicy });
   const before = {};
   const after = {};
   for (const rawKey of roles) {
@@ -275,7 +275,8 @@ export function saveRoles(patch, profilesPath) {
     throw httpError(500, /invalid JSON|newer than/.test(String(mig.error)) ? `refusing to save: profiles.json ${mig.error}. Fix or restore it first.` : "profiles.json migration failed; see the server log");
   }
   const parsed = readJson(path);
-  const next = normalizeRoles(parsed.roles, { profiles: parsed.profiles });
+  // r2 M1: an unmarked file drops the retired Codex coordinator copy here, once; the write below stamps the marker.
+  const next = normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy });
   for (const [rawKey, raw] of Object.entries(patch)) {
     const key = roleKeyOf(rawKey);
     if (!ROLE_KEY_RE.test(key) || RESERVED_KEYS.has(key)) throw bad(`Role key "${rawKey}" is not allowed (a-z, 0-9 and -)`);
@@ -289,7 +290,7 @@ export function saveRoles(patch, profilesPath) {
     if (!role) throw bad(`Role "${rawKey}" needs a name, a tier and at least one provider`);
     next[key] = role;
   }
-  writeSettingsAtomic(path, profilesFileBody({ ...parsed, schemaVersion: 2, roles: next }, parsed.profiles));
+  writeSettingsAtomic(path, profilesFileBody({ ...parsed, schemaVersion: 2, roleEffortPolicy: ROLE_EFFORT_POLICY, roles: next }, parsed.profiles));
   return next;
 }
 

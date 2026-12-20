@@ -291,7 +291,11 @@ export function upgradeStaleRolePrompts(key, role) {
 // medium-all H2 (owner 12-19): before it, Codex shipped Lead/Brainstorm as { modeId: "default", effort: "high" } and
 // Settings saves persisted that copy. A stored mode equal to the retired default is not a user choice: drop its effort so
 // the current registry coordinator.effort applies. Any other effort (or another modeId) is a deliberate pick and wins.
-const RETIRED_COORDINATOR_EFFORT = { codex: "high" };
+// r2 M1: the drop runs only on a file without the ROLE_EFFORT_POLICY marker. The first Settings save normalizes (drops the
+// retired copy), writes the result and stamps the marker, so a high the user saves from then on is kept on every reload.
+export const ROLE_EFFORT_POLICY = "medium-all-1219";
+const RETIRED_COORDINATOR_EFFORT = Object.fromEntries(Object.entries(PROVIDERS)
+  .filter(([, p]) => p.coordinator?.retiredEffort).map(([id, p]) => [id, p.coordinator.retiredEffort]));
 function withoutRetiredCoordinatorEffort(key, fill, def) {
   if ((key !== "lead" && key !== "brainstorm") || !isObj(fill?.modes)) return fill;
   let modes = fill.modes;
@@ -304,7 +308,7 @@ function withoutRetiredCoordinatorEffort(key, fill, def) {
   return modes === fill.modes ? fill : { ...fill, modes };
 }
 
-export function normalizeRoles(rawRoles, { profiles } = {}) {
+export function normalizeRoles(rawRoles, { profiles, effortPolicy } = {}) {
   const src = isObj(rawRoles) ? rawRoles : {};
   const byKey = {};
   for (const [k, v] of Object.entries(src)) {
@@ -327,8 +331,8 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
       fill = { ...fill, providers: def.providers };
     }
     if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles).roles)[key];
-    fill = withoutRetiredCoordinatorEffort(key, fill, def);
-    out[key] =upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
+    if (effortPolicy !== ROLE_EFFORT_POLICY) fill = withoutRetiredCoordinatorEffort(key, fill, def);
+    out[key] = upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
   }
   for (const [key, v] of Object.entries(byKey)) {
     if (out[key]) continue;
@@ -458,7 +462,7 @@ export function loadRoles(filePath) {
   }
   const version = parsed ? profilesSchemaVersion(parsed) : 0;
   if (version >= PROFILES_SCHEMA_VERSION && hasRoles(parsed.roles)) {
-    return { schemaVersion: version, roles: normalizeRoles(parsed.roles, { profiles: parsed.profiles }), source: "v2" };
+    return { schemaVersion: version, roles: normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy }), source: "v2" };
   }
   const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.profiles) ? parsed.profiles : null;
   if (list?.length) {

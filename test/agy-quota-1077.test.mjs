@@ -138,7 +138,7 @@ test("1077-5: a capped agy-claude pool routes a ladder Claude spawn to native cl
   const capped = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [...topCaps, AGY_CLAUDE_FAMILY] });
   assert.equal(capped.provider, "claude");
   assert.equal(capped.model, "claude-opus-5-5");
-  assert.equal(capped.effort, "high");
+  assert.equal(capped.effort, "medium", "medium-all: a tierA writer keeps Opus at medium after failover");
   assert.ok(capped.reasons.includes("failover"));
   const mid = resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY], quota: { claude: { usedPct: 10, hard: 95 } } });
   assert.equal(mid.provider, "claude");

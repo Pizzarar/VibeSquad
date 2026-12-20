@@ -80,14 +80,14 @@ const routeMetrics = (vsHome) => {
 };
 
 test(
-  "hook: claude + tierA-security -> opus-5-5/high, route metric reason=ladder",
+  "hook: claude + tierA-security -> opus-5-5/medium (medium-all r2 H2), route metric reason=ladder",
   withEnv(async ({ vsHome }) => {
     const h = harness();
     try {
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS({ stakes: "tierA-security" }) });
       assert.equal(out.config.model, "claude-opus-5-5");
-      assert.equal(out.config.thinkingOptionId, "high");
-      assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-opus-5-5 effort=high reason=ladder+legacy-name tier=top role=implement"]);
+      assert.equal(out.config.thinkingOptionId, "medium");
+      assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-opus-5-5 effort=medium reason=ladder+legacy-name tier=top role=implement"]);
     } finally {
       h.stop?.();
     }
@@ -116,8 +116,8 @@ test(
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS({ stakes: "tierA-invariant" }) });
       assert.equal(out.config.provider, "antigravity-cli");
       assert.equal(out.config.model, "gemini-4-neon");
-      assert.equal(out.config.thinkingOptionId, "high");
-      assert.match(routeMetrics(vsHome)[0], /stakes=tierA-invariant model=gemini-4-neon effort=high reason=ladder/);
+      assert.equal(out.config.thinkingOptionId, "medium");
+      assert.match(routeMetrics(vsHome)[0], /stakes=tierA-invariant model=gemini-4-neon effort=medium reason=ladder/);
     } finally {
       h.stop?.();
     }
@@ -236,8 +236,8 @@ test(
       );
       assert.equal(out.config.provider, "antigravity-cli");
       assert.equal(out.config.model, "gemini-4-neon");
-      assert.equal(out.config.thinkingOptionId, "high");
-      assert.match(routeMetrics(vsHome)[0], /model=gemini-4-neon effort=high reason=ladder/);
+      assert.equal(out.config.thinkingOptionId, "medium");
+      assert.match(routeMetrics(vsHome)[0], /model=gemini-4-neon effort=medium reason=ladder/);
     } finally {
       h.stop?.();
     }
@@ -264,14 +264,14 @@ async function viaSpawnWorker(h, args) {
 }
 
 test(
-  "e2e spawn_worker: profile + stakes tierA-security, no explicit -> opus-5-5/high, reason=ladder",
+  "e2e spawn_worker: profile + stakes tierA-security, no explicit -> opus-5-5/medium (medium-all r2 H2), reason=ladder",
   withEnv(async ({ vsHome }) => {
     const h = harness();
     try {
       const out = await viaSpawnWorker(h, { stakes: "tierA-security", stakesReason: "auth relay token check" });
       assert.equal(out.config.model, "claude-opus-5-5");
-      assert.equal(out.config.thinkingOptionId, "high");
-      assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-opus-5-5 effort=high reason=ladder+legacy-name tier=top role=implement"]);
+      assert.equal(out.config.thinkingOptionId, "medium");
+      assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-opus-5-5 effort=medium reason=ladder+legacy-name tier=top role=implement"]);
     } finally {
       h.stop?.();
     }
@@ -332,8 +332,8 @@ test(
     try {
       const out = await viaSpawnWorker(h, { stakes: "tierA-security", stakesReason: "auth relay token check", provider: "claude", model: "claude-haiku-5-5" });
       assert.equal(out.config.model, "claude-haiku-5-5");
-      assert.equal(out.config.thinkingOptionId, "high");
-      assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-haiku-5-5 effort=high reason=explicit+ladder+legacy-name tier=top role=implement"]);
+      assert.equal(out.config.thinkingOptionId, "medium");
+      assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-haiku-5-5 effort=medium reason=explicit+ladder+legacy-name tier=top role=implement"]);
     } finally {
       h.stop?.();
     }
