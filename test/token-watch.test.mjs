@@ -6,7 +6,7 @@ import test, { afterEach, beforeEach } from "node:test";
 import { createWork, isWorkWakeBlocked } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
-import { SOFT_FLAG_NUDGE, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, resetLeadHandoffState } from "../server/lead-handoff.mjs";
+import { SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
@@ -958,4 +958,138 @@ test("idea-3040: one-chat pilot Claude lead still compacts at 150k and hard-caps
   const resAsleep = await wAsleep.evaluate(mod33Over);
   assert.equal(resAsleep.role, "skip");
   assert.equal(resAsleep.asleep, true);
+});
+
+// idea-3051: 80-turn lead rotation works for both classic and one-chat pilot leads (respecting idle/packet guards and
+// never double-triggering), while workers and Buddies at >= 80 turns are untouched.
+test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low tokens, never mid-turn, and never double-trigger", async (t) => {
+  const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
+  delete process.env.VS_LEAD_TURN_HANDOFF;
+  t.after(() => {
+    if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF;
+    else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
+  });
+
+  // 1) Classic lead: 79 turns -> no trigger; 80 turns (no packet) -> write prompt; idle + packet -> turn-rotation successor.
+  const classicRoot = makeRoot();
+  const classicHome = join(classicRoot, "home");
+  const rClassic = makeRunner();
+  const classicLead = {
+    ...lead("rn-classic-lead"),
+    status: "idle",
+    turns: LEAD_TURN_HANDOFF_DEFAULT - 1,
+    lastUsage: { contextWindowUsedTokens: 40_000, inputTokens: 40_000 },
+  };
+  rClassic.agents.set(classicLead.id, classicLead);
+  const wClassic = startTokenWatcher({ runner: rClassic, rootDir: classicRoot, baseHome: classicHome });
+  t.after(() => wClassic.stop());
+
+  const c79 = await wClassic.evaluate(classicLead);
+  assert.equal(c79.result?.stage, "none");
+  assert.equal(rClassic.sent.length, 0);
+  assert.equal(rClassic.created.length, 0);
+
+  classicLead.turns = LEAD_TURN_HANDOFF_DEFAULT;
+  const c80Prompt = await wClassic.evaluate(classicLead);
+  assert.equal(c80Prompt.result?.stage, "turn-rotation-prompt");
+  assert.equal(c80Prompt.result?.triggered, true);
+  assert.equal(rClassic.sent[0]?.text, WRITE_HANDOFF_PROMPT);
+  assert.equal(rClassic.created.length, 0);
+
+  const packetPath = getHandoffPacketPath("t", "l", classicHome);
+  mkdirSync(join(classicHome, "teams", "t"), { recursive: true });
+  writeFileSync(packetPath, "# Handoff packet\n", "utf8");
+  const c80Spawn = await wClassic.evaluate(rClassic.agents.get(classicLead.id));
+  assert.equal(c80Spawn.result?.stage, "turn-rotation");
+  assert.equal(c80Spawn.result?.triggered, true);
+  assert.equal(rClassic.created.length, 1);
+  assert.equal(rClassic.created[0].labels["vs.handoff-trigger"], "turn-rotation");
+  assert.equal(rClassic.agents.get(classicLead.id).labels[TURN_ROTATION_LABEL], "1");
+
+  // Re-evaluate -> guarded, no duplicate successor.
+  const c80Dup = await wClassic.evaluate(rClassic.agents.get(classicLead.id));
+  assert.equal(c80Dup.result?.stage, "turn-rotation");
+  assert.equal(c80Dup.result?.triggered, false);
+  assert.equal(rClassic.created.length, 1);
+
+  // 2) One-chat pilot lead: 79 turns -> no trigger; 80 turns while running -> defers (never interrupts mid-turn); idle -> rotates.
+  const pilotRoot = mkTmp();
+  writeFileSync(join(pilotRoot, "teams.json"), JSON.stringify({
+    teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L", controller: "one-chat" }] }],
+  }));
+  const rPilot = makeRunner();
+  const pilotLead = {
+    id: "rn-pilot-lead",
+    title: "★ L1",
+    provider: "claude",
+    status: "idle",
+    cwd: "/x",
+    turns: LEAD_TURN_HANDOFF_DEFAULT - 1,
+    labels: { role: "lead", team: "t", lane: "l", ord: "1" },
+    lastUsage: { contextWindowUsedTokens: 35_000, inputTokens: 35_000 },
+  };
+  rPilot.agents.set(pilotLead.id, pilotLead);
+  const wPilot = startTokenWatcher({ runner: rPilot, rootDir: pilotRoot, baseHome: pilotRoot });
+  t.after(() => wPilot.stop());
+
+  const p79 = await wPilot.evaluate(pilotLead);
+  assert.equal(p79.result?.stage, "none");
+  assert.equal(rPilot.created.length, 0);
+
+  pilotLead.status = "running";
+  pilotLead.turns = LEAD_TURN_HANDOFF_DEFAULT;
+  const p80Running = await wPilot.evaluate(pilotLead);
+  assert.equal(p80Running.result?.stage, "turn-rotation");
+  assert.equal(p80Running.result?.triggered, false);
+  assert.equal(p80Running.result?.waitingForIdle, true);
+  assert.equal(rPilot.created.length, 0, "must not interrupt a running one-chat lead mid-turn");
+
+  pilotLead.status = "idle";
+  const p80Idle = await wPilot.evaluate(pilotLead);
+  assert.equal(p80Idle.result?.stage, "turn-rotation");
+  assert.equal(p80Idle.result?.triggered, true);
+  assert.equal(rPilot.created.length, 1);
+  assert.equal(rPilot.created[0].labels["vs.handoff-trigger"], "turn-rotation");
+
+  const p80Dup = await wPilot.evaluate(rPilot.agents.get(pilotLead.id));
+  assert.equal(p80Dup.result?.triggered, false);
+  assert.equal(rPilot.created.length, 1);
+});
+
+test("idea-3051: workers and Buddies at >= 80 turns with low tokens are NOT rotated or restarted", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  const restarts = [];
+  const w = startTokenWatcher({
+    runner: r,
+    rootDir,
+    baseHome: join(rootDir, "home"),
+    restartBuddy: async (body) => { restarts.push(body); },
+  });
+  t.after(() => w.stop());
+
+  const bud = {
+    ...buddy("rn-buddy-80"),
+    status: "idle",
+    turns: 120,
+    lastUsage: { contextWindowUsedTokens: 20_000, inputTokens: 20_000 },
+  };
+  const work = {
+    id: "rn-worker-80",
+    title: "Worker 80",
+    provider: "claude",
+    status: "idle",
+    cwd: "/x",
+    turns: 120,
+    labels: { role: "worker", team: "t", lane: "l", "vs.parent": "rn-lead" },
+    lastUsage: { contextWindowUsedTokens: 20_000, inputTokens: 20_000 },
+  };
+  r.agents.set(bud.id, bud);
+  r.agents.set(work.id, work);
+
+  await w.evaluate(bud);
+  await w.evaluate(work);
+  assert.equal(restarts.length, 0, "Buddy is unaffected by lead turn-rotation threshold");
+  assert.equal(r.sent.length, 0, "no nudge sent to Buddy or worker");
+  assert.equal(r.created.length, 0, "no successor spawned for Buddy or worker");
 });

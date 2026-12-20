@@ -5,9 +5,10 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, leadTurns, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
-import { scanLogProgress } from "../server/backend/runner-backend.mjs";
+import { ROSTER_FOLD, finishFold, scanLogProgress, toAgent } from "../server/backend/runner-backend.mjs";
+import { foldEvent, loadFold, newFold, saveFold } from "../runner/fold-index.mjs";
 import { workerRepo } from "./helpers/worker-branch.mjs";
 import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
 
@@ -248,6 +249,7 @@ test("Done-when #1: simulated lead stepping flag -> 250k -> 300k triggers flag, 
       flagTokens: LEAD_FLAG_DEFAULT,
       autoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT,
       hardCapTokens: LEAD_HARD_CAP_DEFAULT,
+      turnHandoff: LEAD_TURN_HANDOFF_DEFAULT,
     });
 
     const agents = new Map();
@@ -2165,4 +2167,115 @@ test("idea-2880: a non-Claude lead with no compact path (no-compact skip) still 
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
     env.cleanup();
   }
+});
+
+test("idea-3051: lead turn-rotation threshold default (80), VS_LEAD_TURN_HANDOFF env override, and disable via 0", (t) => {
+  const env = makeTempEnv();
+  const prev = process.env.VS_LEAD_TURN_HANDOFF;
+  t.after(() => {
+    if (prev === undefined) delete process.env.VS_LEAD_TURN_HANDOFF;
+    else process.env.VS_LEAD_TURN_HANDOFF = prev;
+    env.cleanup();
+  });
+  delete process.env.VS_LEAD_TURN_HANDOFF;
+  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 80);
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 80);
+
+  process.env.VS_LEAD_TURN_HANDOFF = "45";
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 45);
+
+  process.env.VS_LEAD_TURN_HANDOFF = "0";
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
+
+  assert.equal(leadTurns({ turns: 79 }), 79);
+  assert.equal(leadTurns({ turns: 12, labels: { "vs.mock-turns": "82" } }), 82);
+  assert.equal(leadTurns({ turns: 12 }, 90), 90);
+});
+
+test("idea-3051: classic lead at 79 turns does not rotate; at >= 80 turns prompts for packet, rotates once idle, and never double-triggers", async (t) => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  delete process.env.VS_LEAD_TURN_HANDOFF;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF; else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
+    env.cleanup();
+  });
+
+  let compactCalls = 0;
+  const h = compactFirstCoordinator(env, async () => { compactCalls += 1; return { outcome: "ok", after: 40_000 }; });
+  const lead = h.addLead("lead-turn-1", {}, "claude");
+  lead.status = "idle";
+  lead.turns = 79;
+
+  // 79 turns with low tokens -> no trigger.
+  const r79 = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
+  assert.equal(r79.stage, "none");
+  assert.equal(r79.triggered, false);
+  assert.equal(h.messages.length, 0);
+  assert.equal(h.created.length, 0);
+
+  // 80 turns with low tokens, running and no packet -> sends WRITE_HANDOFF_PROMPT once and waits.
+  lead.status = "running";
+  lead.turns = 80;
+  const r80Prompt = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
+  assert.equal(r80Prompt.stage, "turn-rotation-prompt");
+  assert.equal(r80Prompt.triggered, true);
+  assert.equal(r80Prompt.waitingForIdleOrPacket, true);
+  assert.equal(h.messages.length, 1);
+  assert.equal(h.messages[0].text, WRITE_HANDOFF_PROMPT);
+  assert.equal(h.created.length, 0);
+
+  // Repeat while still running -> no duplicate prompt.
+  const r80Repeat = await h.coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: 45_000 });
+  assert.equal(r80Repeat.stage, "turn-rotation-prompt");
+  assert.equal(r80Repeat.triggered, false);
+  assert.equal(h.messages.length, 1);
+
+  // Lead writes packet and finishes turn (idle) -> spawns successor with trigger=turn-rotation.
+  const packetPath = getHandoffPacketPath("vibesquad", "vibesquad", env.vsHome);
+  mkdirSync(dirname(packetPath), { recursive: true });
+  writeFileSync(packetPath, "# Handoff packet\n", "utf8");
+  const idleLead = h.agents.get(lead.id);
+  idleLead.status = "idle";
+  idleLead.turns = 81;
+  const r81 = await h.coordinator.evaluateLead(idleLead, { usedTokens: 160_000 });
+  assert.equal(r81.stage, "turn-rotation");
+  assert.equal(r81.triggered, true);
+  assert.equal(compactCalls, 0, "turn rotation skips wasted compaction");
+  assert.equal(h.created.length, 1);
+  assert.equal(h.created[0].labels["vs.handoff-trigger"], "turn-rotation");
+  assert.equal(h.agents.get(lead.id).labels[TURN_ROTATION_LABEL], "1");
+
+  // Re-evaluating after rotation -> guarded, no second successor.
+  const r82 = await h.coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: 50_000, turns: 82 });
+  assert.equal(r82.stage, "turn-rotation");
+  assert.equal(r82.triggered, false);
+  assert.equal(h.created.length, 1);
+});
+
+test("idea-3051: runner fold and ROSTER_FOLD / toAgent track completed turns from turn_done events", () => {
+  const st = newFold();
+  foldEvent(st, { seq: 1, ts: 1000, type: "created", provider: "claude", model: "claude-opus-5-5", cwd: "/x", meta: { labels: { role: "lead" } } });
+  foldEvent(st, { seq: 2, ts: 1100, type: "status", status: "running" });
+  foldEvent(st, { seq: 3, ts: 1200, type: "turn_done", stopReason: "end_turn" });
+  foldEvent(st, { seq: 4, ts: 1300, type: "status", status: "idle" });
+  foldEvent(st, { seq: 5, ts: 1400, type: "turn_done", stopReason: "end_turn" });
+  st.offset = 128;
+  assert.equal(st.turns, 2);
+
+  const reloaded = loadFold(saveFold(st));
+  assert.equal(reloaded.turns, 2);
+  assert.throws(() => loadFold({ ...saveFold(st), turns: undefined }), /bad fold turns/);
+
+  const rf = ROSTER_FOLD.init();
+  ROSTER_FOLD.feed(rf, JSON.stringify({ seq: 1, ts: 1000, type: "created", provider: "claude", model: "claude-opus-5-5", cwd: "/x", meta: { labels: { role: "lead" } } }));
+  ROSTER_FOLD.feed(rf, JSON.stringify({ seq: 2, ts: 1200, type: "turn_done" }));
+  ROSTER_FOLD.feed(rf, JSON.stringify({ seq: 3, ts: 1300, type: "turn_done" }));
+  ROSTER_FOLD.feed(rf, JSON.stringify({ seq: 4, ts: 1400, type: "status", status: "idle" }));
+  const snap = finishFold("rn-turns-test", rf, undefined, undefined, { alive: true, startedAt: 500 });
+  assert.equal(snap.turns, 2);
+  assert.equal(toAgent({ id: "rn-x", provider: "claude", cwd: "/x", status: "idle", turns: 80 }).turns, 80);
 });
