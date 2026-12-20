@@ -9,13 +9,15 @@ const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 
 test("Q1: queued indicator renders at the tail (after the transcript) and queuedAhead re-pins scroll", () => {
   const timeline = read("src/Timeline.tsx");
-  // The queued spinner must come AFTER the transcript (shown.map) so stickToBottom keeps it on-screen.
+  // The queued spinner must come AFTER the transcript (renderShownRow) so stickToBottom keeps it on-screen.
   // On master it rendered ABOVE the transcript and scrolled out of view under a long handoff brief.
   const queuedIdx = timeline.indexOf('data-testid="tl-queued"');
-  const mapIdx = timeline.indexOf("{shown.map((e, i) => (");
+  const rowsIdx = timeline.indexOf("{shown.flatMap((e, i) => [");
+  const renderIdx = timeline.indexOf("[renderShownRow(e, i)]", rowsIdx);
+  const tailIdx = timeline.indexOf("{guestSlots.tail.map", renderIdx);
   assert.ok(queuedIdx !== -1, "tl-queued spinner exists");
-  assert.ok(mapIdx !== -1, "transcript shown.map exists");
-  assert.ok(queuedIdx > mapIdx, "the queued spinner renders after the transcript (tail), not above it");
+  assert.ok(rowsIdx >= 0 && rowsIdx < renderIdx && renderIdx < tailIdx, "transcript rows and tail guest cards are rendered");
+  assert.ok(tailIdx < queuedIdx, "the queued spinner renders after the transcript and its tail guest cards");
   // queuedAhead participates in tailSig, so a queue change re-runs the stick-to-bottom effect.
   const tailSig = timeline.slice(timeline.indexOf("const tailSig = ["), timeline.indexOf('].join("|")'));
   assert.match(tailSig, /queuedAhead/);

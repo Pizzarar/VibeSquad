@@ -93,13 +93,13 @@ test("ProjectTabs: Blueprint is available from Code and closes with Back semanti
 
 // ── StorybookView present probe + ?sb= round-trip (structural: StorybookView.tsx imports a CSS file, so it is
 //    verified as source text, the same technique the probe-notify test in storybook-view-logic.test.mjs uses) ──
-test("useStorybookPresent: known 2xx -> present; 404/error/unknown stay hidden; one HEAD per project", () => {
+test("useStorybookPresent: known present -> visible; 204/404/error/unknown stay hidden; one HEAD per project", () => {
   const s = src("StorybookView.tsx");
   // One status map behind both hooks; present is only ever set from a HEAD 2xx (r.ok), never optimistically.
   assert.ok(s.includes('const probe = new Map<string, "unknown" | "present" | "missing">();'), "single status map");
   assert.ok(s.includes('probe.set(projectId, "unknown");'), "first read starts unknown");
   assert.ok(s.includes("else if (r.ok) { probe.set(projectId, \"present\"); probeEmit(); }"), "2xx -> present + notify");
-  assert.ok(s.includes('if (r.status === 404) { probe.set(projectId, "missing"); probeEmit(); }'), "404 -> missing + notify");
+  assert.ok(s.includes('if (r.status === 204 || r.status === 404) { probe.set(projectId, "missing"); probeEmit(); }'), "204 and legacy 404 -> missing + notify");
   assert.ok(s.includes('probe.get(projectId) === "present"'), "present hook reads present status");
   // The guard means a second probe of the same project never re-fetches: one HEAD per project until an error clears it.
   assert.ok(s.includes("if (!probe.has(projectId))"), "one HEAD per project (guarded)");

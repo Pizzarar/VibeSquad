@@ -7,7 +7,7 @@ import {
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
 import { assembleDarkroomSendPayload, assembleMissingSlotBrief, assembleNewTakeBrief, resolveDarkroomTargets } from "./darkroomDispatch";
-import { DEMO, sendMessage } from "./paseo";
+import { DEMO, prepareMessage, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { useSelectedId } from "./ui";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
@@ -1115,8 +1115,11 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump, control
   const [sent, setSent] = useState<{ agent: Agent; omitted: number }>();
   const [error, setError] = useState("");
   const target = choice ? [...artAgents, ...otherAgents].find(a => a.id === choice) : defaultTarget;
+  const sendingNow = useRef(false);
+  const failedSend = useRef<{ agentId: string; text: string; images: ReturnType<typeof assembleDarkroomSendPayload>["images"]; send: () => Promise<void> }>(null);
   const send = async () => {
-    if (!target || sending || DEMO) return;
+    if (!target || sendingNow.current || DEMO) return;
+    sendingNow.current = true;
     setChoice(target.id); // Keep retries on this recipient even if the roster changes.
     setSending(true);
     setError("");
@@ -1124,11 +1127,19 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump, control
     try {
       const payload = buildExport();
       const { text, images } = assembleDarkroomSendPayload(payload);
-      await sendMessage(target.id, text, images);
+      const previous = failedSend.current;
+      const sameSend = previous?.agentId === target.id && previous.text === text
+        && previous.images.length === images.length
+        && previous.images.every((image, i) => image.mimeType === images[i].mimeType && image.data === images[i].data);
+      const sendPrepared = sameSend ? previous.send : prepareMessage(target.id, text, images);
+      failedSend.current = { agentId: target.id, text, images, send: sendPrepared };
+      await sendPrepared();
+      failedSend.current = null;
       setSent({ agent: target, omitted: payload.crops.length + 1 - images.length });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      sendingNow.current = false;
       setSending(false);
     }
   };

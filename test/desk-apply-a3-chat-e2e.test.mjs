@@ -424,6 +424,10 @@ test("A3 Shell v2: waiting row and chat fence share one Apply card", { timeout: 
       releasePending();
       await row.waitFor();
       assert.equal(await card.count(), 1, "the waiting row shares the fence's Apply owner");
+      const contextPanel = page.getByTestId("boring-context-panel");
+      if (await contextPanel.getAttribute("data-open") === "true") {
+        await contextPanel.getByTestId("boring-context-toggle").click();
+      }
       await apply.click();
       await row.getByRole("button", { name: `View ${OK}`, exact: true }).click();
       const undo = card.getByTestId("proposal-apply-undo");
