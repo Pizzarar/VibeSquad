@@ -198,23 +198,93 @@ test("runnerRestartNeeded fails closed when baseline/target is missing, diff fai
   assert.match(batchErr.reason, /cat-file exploded/);
 });
 
-test("idea-2975 P2: sync-runtime downgrades unnecessary runner-restart with logged reason, and keeps it when runner closure changed or baseline missing", () => {
+test("idea-2975 P2 H1: runnerRestartNeeded fails closed on manifest/lockfile, computed import/require, invalid syntax, and unclassified runner files/config", () => {
+  // (a) Dependency manifest / lockfile changes -> fail closed
+  for (const manifestFile of ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]) {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, `touch ${manifestFile}`, { [manifestFile]: '{"name":"x"}\n' });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true, `${manifestFile} must require runner restart`);
+    assert.equal(r.failClosed, true, `${manifestFile} must fail closed`);
+    assert.match(r.reason, /manifest\/lockfile/);
+  }
+
+  // (b1) Computed/dynamic import(expr) -> fail closed
+  {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, "computed dynamic import", {
+      "runner/runner.mjs": 'export async function load(name) { return await import(name); }\nexport const run = 1;\n',
+    });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true);
+    assert.equal(r.failClosed, true);
+    assert.match(r.reason, /computed\/dynamic import/);
+  }
+
+  // (b2) Computed/dynamic require(expr) -> fail closed
+  {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, "computed dynamic require", {
+      "server/leaf.mjs": 'export function load(mod) { return require(mod); }\nexport const leaf = 1;\n',
+    });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true);
+    assert.equal(r.failClosed, true);
+    assert.match(r.reason, /computed\/dynamic import/);
+  }
+
+  // (c) Invalid module syntax -> fail closed
+  {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, "invalid syntax in closure", {
+      "server/leaf.mjs": "export const leaf = (((;\n",
+    });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true);
+    assert.equal(r.failClosed, true);
+    assert.match(r.reason, /invalid syntax/);
+  }
+
+  // (d) Unclassified runner file / runner config -> fail closed
+  for (const cfgFile of ["runner/config.json", "runner/agy-gate/.agents/hooks.json", "runner/unknown-hook.mjs", "runner-config.json"]) {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, `change ${cfgFile}`, { [cfgFile]: '{"ok":true}\n' });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true, `${cfgFile} must require runner restart`);
+    assert.equal(r.failClosed, true, `${cfgFile} must fail closed`);
+    assert.match(r.reason, /unclassified runner file\/config/);
+  }
+});
+
+test("idea-2975 P2: sync-runtime downgrades inferred unnecessary runner-restart, NEVER discards explicit Live-Needs: runner-restart, and keeps when closure changed or baseline missing", () => {
   const { dir, base } = makeRunnerRepo();
   put(dir, "dist/index.html", "ui");
   writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: base, dirty: false }));
 
-  // Merge declares runner-restart, but ONLY touches server/serve.mjs (outside runner closure)
-  const tip1 = merge(dir, "unit-server-only", "Merge unit-server-only\n\nLive-Needs: server-restart, runner-restart", {
+  // 1. Explicit `Live-Needs: server-restart, runner-restart` trailer MUST NEVER be discarded even when only server/serve.mjs changed
+  const tipExplicit = merge(dir, "unit-explicit-runner", "Merge unit-explicit-runner\n\nLive-Needs: server-restart, runner-restart", {
     "server/serve.mjs": "export const serve = 'v2';\n",
   });
-  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tip1, dirty: false }));
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tipExplicit, dirty: false }));
 
   const { runtime, env } = makeInstall(base);
+  const linesExplicit = [];
+  const resExplicit = runSync({ repoRoot: dir, env, log: (l) => linesExplicit.push(l), build: () => assert.fail("no build needed") });
+  assert.equal(resExplicit.synced, true);
+  assert.ok(resExplicit.live.needs["runner-restart"]?.length, "explicit Live-Needs: runner-restart trailer must NEVER be discarded");
+  assert.equal(resExplicit.live.runnerRestartTrimmed, undefined);
+  assert.doesNotMatch(linesExplicit.join("\n"), /downgraded runner-restart/);
+
+  // 2. Undeclared merge touching only unimported runner/measure.mjs -> inferred runner-restart IS downgraded to none
+  const tipInferred = merge(dir, "unit-inferred-bench", "Merge unit-inferred-bench", {
+    "runner/measure.mjs": "export const bench = 2;\n",
+  });
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tipInferred, dirty: false }));
+
   const lines1 = [];
   const res1 = runSync({ repoRoot: dir, env, log: (l) => lines1.push(l), build: () => assert.fail("no build needed") });
   assert.equal(res1.synced, true);
-  assert.equal(res1.live.needs["runner-restart"], undefined, "runner-restart must be downgraded to nothing");
-  assert.ok(res1.live.needs["server-restart"]?.length, "server-restart must be kept");
+  assert.equal(res1.live.needs["runner-restart"], undefined, "inferred runner-restart must be downgraded to nothing");
   assert.equal(res1.live.runnerRestartTrimmed?.trimmed, true);
   assert.match(lines1.join("\n"), /downgraded runner-restart to none: no file in runner import closure/);
   assert.doesNotMatch(lines1.join("\n"), /live-needs [0-9a-f]{7}\.\.[0-9a-f]{7}:.*runner-restart/);
@@ -224,8 +294,8 @@ test("idea-2975 P2: sync-runtime downgrades unnecessary runner-restart with logg
   assert.equal(persisted.live.needs["runner-restart"], undefined);
   assert.equal(persisted.live.runnerRestartTrimmed?.trimmed, true);
 
-  // Next merge touches server/shared.mjs (inside runner closure) -> runner-restart MUST be kept
-  const tip2 = merge(dir, "unit-shared", "Merge unit-shared\n\nLive-Needs: server-restart, runner-restart", {
+  // 3. Undeclared merge touches server/shared.mjs (inside runner closure) -> runner-restart MUST be kept
+  const tip2 = merge(dir, "unit-shared", "Merge unit-shared", {
     "server/shared.mjs": 'import { leaf } from "./leaf.mjs";\nexport const shared = leaf + 1;\n',
   });
   writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tip2, dirty: false }));
@@ -237,7 +307,7 @@ test("idea-2975 P2: sync-runtime downgrades unnecessary runner-restart with logg
   assert.doesNotMatch(lines2.join("\n"), /downgraded runner-restart/);
   assert.match(lines2.join("\n"), /runner-restart/);
 
-  // Missing baseline -> fail closed (keep runner-restart)
+  // 4. Missing baseline -> fail closed (keep runner-restart)
   const liveNoBase = liveNeedsSince(dir, null, tip2);
   assert.ok(liveNoBase.needs["runner-restart"]?.length, "missing baseline must fail closed and keep runner-restart");
 });

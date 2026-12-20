@@ -513,6 +513,7 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
     return { ok: false, reason: `${short(from)} is not an ancestor of ${to}` };
   }
   const needs = {};
+  const declaredNeeds = {};
   const undeclared = [];
   const unknown = [];
   const buildCommits = [];
@@ -527,19 +528,22 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
     const valid = declared && !declared.unknown.length;
     const got = valid ? declared.needs : [...new Set([...(declared?.needs ?? []), ...inferred])].sort();
     if (!valid) undeclared.push({ commit, inferred });
+    for (const n of declared?.needs ?? []) (declaredNeeds[n] ??= []).push(commit);
     for (const n of got) (needs[n] ??= []).push(commit);
     if (got.includes("build") || inferred.includes("build")) buildCommits.push(commit);
   }
-  return { ok: true, commits: chunks.length, needs, undeclared, unknown, buildCommits };
+  return { ok: true, commits: chunks.length, needs, declaredNeeds, undeclared, unknown, buildCommits };
 }
 
 /**
- * idea-2975 P2: downgrade `runner-restart` to nothing when no file in the runner's static ESM import
- * closure (from `runner/server.mjs`) changed between `prev` and `head`. Fails closed on any error.
+ * idea-2975 P2: downgrade inferred `runner-restart` to nothing when no file in the runner's static ESM import
+ * closure (from `runner/server.mjs`) changed between `prev` and `head`. Fails closed on any error, and NEVER
+ * discards an explicit `Live-Needs: runner-restart` trailer.
  */
 function maybeTrimRunnerRestart(repoRoot, prev, head, live, { git, runnerCheck = runnerRestartNeeded } = {}) {
   const existing = live?.needs?.["runner-restart"];
   if (!existing?.length) return live;
+  if (live?.declaredNeeds?.["runner-restart"]?.length) return live;
   const check = runnerCheck(prev, head, { repoRoot, git });
   if (check.needed) return live;
   const needs = { ...live.needs };
