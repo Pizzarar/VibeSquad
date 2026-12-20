@@ -22,7 +22,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
-import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
 
 // ── Deterministic teams registry ─────────────────────────────────────────────
 // The demo cast (`src/demo.tsx`) maps its VibeSquad agents to the `vibesquad` team/lane
@@ -248,8 +247,8 @@ test("U11: live click-through of the 5 core UI flows", { skip, timeout: 180000 }
       );
 
       // ── Flow 3 ──────────────────────────────────────────────────────────────
-      await t.test("flow 3: Model ▾ changes while staged on Gemini", () =>
-        step("flow 3: Model changes while staged on Gemini", async () => {
+      await t.test("flow 3: Model ▾ + Think ▾ change while staged on Gemini and resolve line + effort", () =>
+        step("flow 3: Model + Think changes while staged on Gemini", async () => {
           resetErrors();
 
           // Re-stage Gemini (flow 2 already committed its switch, so stage again).
@@ -262,9 +261,39 @@ test("U11: live click-through of the 5 core UI flows", { skip, timeout: 180000 }
           await model.waitFor({ timeout: 15000 });
           assert.equal(await model.inputValue(), "gemini-4-neon", "staged model should default to gemini-4-neon");
 
-          await model.selectOption(GEMINI_CHEAP_MODEL);
-          await waitFor(async () => (await model.inputValue()) === GEMINI_CHEAP_MODEL, 10000, "model to update");
-          assert.equal(await model.inputValue(), GEMINI_CHEAP_MODEL, "selected model should update in place");
+          await model.selectOption("gemini-4-carbon");
+          await waitFor(async () => (await model.inputValue()) === "gemini-4-carbon", 10000, "model to update to base line");
+          assert.equal(await model.inputValue(), "gemini-4-carbon", "selected base line should update in place");
+
+          const configBtn = page.locator('[data-testid="drawer-config-menu-btn"]');
+          await configBtn.waitFor({ timeout: 15000 });
+          await configBtn.click();
+
+          const thinking = page.locator('[data-testid="drawer-thinking-select"]');
+          await thinking.waitFor({ timeout: 15000 });
+          await thinking.selectOption("high");
+          await waitFor(async () => (await thinking.inputValue()) === "high", 10000, "thinking to update to high");
+          assert.equal(await thinking.inputValue(), "high", "selected Think effort should update in place");
+          assert.equal(await model.inputValue(), "gemini-4-carbon", "base line should stay selected after Think change");
+
+          // Commit the staged switch and verify the restart payload resolves line + effort.
+          const restartCountBefore = restartBodies.length;
+          const msg = "smoke-test-gemini-line-effort-43";
+          const composer = page.locator('textarea[placeholder^="Message"]');
+          await composer.waitFor({ timeout: 15000 });
+          await composer.fill(msg);
+          await composer.press("Enter");
+
+          await waitFor(() => restartBodies.length > restartCountBefore, 15000, "/__vibesquad/brainstorm-restart for line+effort");
+          const body = restartBodies[restartBodies.length - 1];
+          assert.equal(body.reason, "provider-switch");
+          assert.ok(
+            body.model === "gemini-4-carbon" || body.model === "gemini-4-carbon-high",
+            `staged model should resolve to gemini-4-carbon (or suffixed high); got: ${JSON.stringify(body.model)}`,
+          );
+          assert.equal(body.thinkingOptionId, "high", "staged switch should carry Think effort 'high'");
+
+          await sleep(400);
           assertNoErrors();
         }, 45_000),
       );

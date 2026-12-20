@@ -445,7 +445,15 @@ export async function spawnTeamAgent(req: SpawnRequest): Promise<{ id: string; c
 
   await Promise.race([runnerStatusLoaded, new Promise((r) => setTimeout(r, 3000))]); // the first click must not race the status probe
   const agent = await runnerSpawn({
-    config: { provider: req.provider, model: req.model, cwd: req.cwd, title: req.title, modeId: req.modeId, ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}) },
+    config: {
+      provider: req.provider,
+      model: req.model,
+      cwd: req.cwd,
+      title: req.title,
+      modeId: req.modeId,
+      ...(req.thinkingOptionId ? { thinkingOptionId: req.thinkingOptionId } : {}),
+      ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}),
+    },
     initialPrompt: req.prompt || undefined,
     labels: req.labels,
     env: spawnEnvFor(req.labels), // role/profile/stakes/route-override twins: the spawn hook may see only {config, env}
