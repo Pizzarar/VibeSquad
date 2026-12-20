@@ -103,11 +103,13 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await chat.getByRole("button", { name: "Focus on hits", exact: true }).click();
     assert.equal(await draft.inputValue(), "Keep this draft.\nFocus on the preview hits.");
     await draft.clear();
-    const shots = process.env.VS_TEST_D9_SHOTS;
-    if (shots) {
+    const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
+    const gridShots = process.env.VS_TEST_D9_SHOTS;
+    const header = page.locator(".shell-v2-header");
+    if (shots || gridShots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
       if (await dismissLan.isVisible()) await dismissLan.click();
-      await page.screenshot({ path: join(shots, "cockpit-1920.png"), animations: "disabled" });
+      if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-1920.png"), animations: "disabled" });
     }
     await page.setViewportSize({ width: 1280, height: 800 });
     if (shots) await page.screenshot({ path: join(shots, "cockpit-1280.png"), animations: "disabled" });
@@ -128,6 +130,34 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await page.keyboard.press("Escape");
     assert.equal(await stations.evaluate(node => node.open), false);
     assert.equal(await stationsToggle.evaluate(node => document.activeElement === node), true);
+    for (const width of [1920, 1440, 1280]) {
+      await page.setViewportSize({ width, height: 1080 });
+      if (shots) {
+        await page.getByTestId("shell-v2-frame").screenshot({
+          path: join(shots, `cockpit-header-${width}.png`), animations: "disabled",
+        });
+      }
+      await header.getByText("Metrics", { exact: true }).waitFor({ state: width <= 1440 ? "visible" : "hidden" });
+      const geometry = await page.getByTestId("shell-v2-frame").evaluate(frame =>
+        [...frame.querySelectorAll(".shell-v2-header button, .shell-v2-header summary, .shell-v2-cockpit-stations summary")]
+          .filter(control => control.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }) && !control.closest("details:not([open]) :not(summary)"))
+          .map(control => {
+            const { x, y, width, height, right } = control.getBoundingClientRect();
+            const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+            return { label: control.textContent, centerY: y + height / 2, width, height,
+              reachable: x >= 0 && right <= innerWidth && control.contains(hit) };
+          }));
+      for (const { label, width: targetWidth, height, reachable } of geometry) {
+        assert.ok(targetWidth >= 24 && height >= 24 && reachable, `${width}px: ${label} target ${targetWidth}×${height}, reachable=${reachable}`);
+      }
+      assert.ok(Math.max(...geometry.map(item => item.centerY)) - Math.min(...geometry.map(item => item.centerY)) <= 2,
+        `${width}px: the header controls must share a row`);
+    }
+    const metrics = header.getByText("Metrics", { exact: true });
+    await metrics.click();
+    await header.getByText("Spend $1.90 / $25", { exact: true }).filter({ visible: true }).waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await metrics.evaluate(summary => document.activeElement === summary), true);
     await page.setViewportSize({ width: 1920, height: 1080 });
     await stage.getByText("Your hits (1)").click();
     await stage.getByText("Undo timer jumps").waitFor();
