@@ -286,8 +286,8 @@ test('strictMode allows validated HTTP(S) GET/HEAD fetch for own session and ref
       { toolCall: { toolCallId: 'r1', kind: 'read', rawInput: { path: 'README.md' } } },
       // 104: non-fetch (execute) in strictMode -> refused
       { toolCall: { toolCallId: 'e1', kind: 'execute', rawInput: { command: 'git status' } } },
-      // 105: fetch missing method -> refused
-      { toolCall: { toolCallId: 'f4', kind: 'fetch', rawInput: { url: 'https://example.com' } } },
+      // 105: fetch with empty method -> refused
+      { toolCall: { toolCallId: 'f4', kind: 'fetch', rawInput: { url: 'https://example.com', method: '' } } },
       // 106: fetch POST -> refused
       { toolCall: { toolCallId: 'f5', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'POST' } } },
       // 107: fetch OPTIONS -> refused
@@ -331,8 +331,10 @@ test('reviewFetchRefusal rejects malformed input, non-GET/HEAD, headers/body/upl
     { kind: 'fetch', rawInput: [] },
     { kind: 'fetch', rawInput: 'https://example.com' },
     { kind: 'fetch', rawInput: {} },
-    { kind: 'fetch', rawInput: { url: 'https://example.com' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: null } },
     { kind: 'fetch', rawInput: { url: 'https://example.com', method: '' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: '   ' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 123 } },
     { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'POST' } },
     { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'PUT' } },
     { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'DELETE' } },
@@ -371,6 +373,11 @@ test('reviewFetchRefusal rejects malformed input, non-GET/HEAD, headers/body/upl
   assert.equal(reviewFetchRefusal({ kind: 'fetch', rawInput: { url: 'https://example.com/docs', method: 'GET' } }), null);
   assert.equal(reviewFetchRefusal({ kind: 'fetch', args: { Url: 'http://example.com/ok', Method: 'HEAD' } }), null);
   assert.equal(reviewFetchRefusal({ kind: 'fetch', tool_input: { url: 'https://example.com', method: 'get', format: 'markdown', timeout: 30, prompt: 'summarize' } }), null);
+  // Real provider fetch tools omit `method` (defaults to GET)
+  assert.equal(reviewFetchRefusal({ kind: 'fetch', title: 'webfetch', rawInput: { url: 'https://example.com', format: 'markdown', timeout: 30 } }), null);
+  assert.equal(reviewFetchRefusal({ kind: 'fetch', name: 'read_url_content', args: { Url: 'https://example.com' } }), null);
+  assert.equal(reviewToolRefusal({ title: 'webfetch', rawInput: { url: 'https://example.com', format: 'markdown', timeout: 30 } }), null);
+  assert.equal(reviewToolRefusal({ name: 'read_url_content', args: { Url: 'https://example.com' } }), null);
 });
 
 test('reviewToolKind enforces explicit kind precedence (null/empty/unknown fail closed) and falls back only when kind is omitted', () => {
@@ -443,6 +450,14 @@ test('non-readOnly ACP Review and UX Review sessions enforce own-session, onceOn
         { toolCall: { toolCallId: 't5', kind: 'execute', rawInput: { command: 'vs who lead' } } },
         // 106: write_file to docs/UX_REVIEW_mod_R1.md -> allowed (allow_once) via workerToolRefusal
         { toolCall: { toolCallId: 't6', name: 'write_file', args: { Path: 'docs/UX_REVIEW_mod_R1.md' } } },
+        // 107: real opencode webfetch (no method) -> allowed (allow_once)
+        { toolCall: { toolCallId: 't7', kind: 'fetch', title: 'webfetch', rawInput: { url: 'https://example.com', format: 'markdown', timeout: 30 } } },
+        // 108: real agy read_url_content (no method) -> allowed (allow_once)
+        { toolCall: { toolCallId: 't8', name: 'read_url_content', args: { Url: 'https://example.com' } } },
+        // 109: explicit null method -> refused
+        { toolCall: { toolCallId: 't9', kind: 'fetch', rawInput: { url: 'https://example.com', method: null } } },
+        // 110: explicit empty method -> refused
+        { toolCall: { toolCallId: 't10', kind: 'fetch', rawInput: { url: 'https://example.com', method: '' } } },
       ],
     });
 
@@ -457,5 +472,11 @@ test('non-readOnly ACP Review and UX Review sessions enforce own-session, onceOn
     assert.equal(byId.get(104)?.outcome?.optionId, 'ao', `${profile}: valid GET fetch`);
     assert.equal(byId.get(105)?.outcome?.optionId, 'ao', `${profile}: vs who lead`);
     assert.equal(byId.get(106)?.outcome?.optionId, 'ao', `${profile}: write_file UX review doc`);
+    assert.equal(byId.get(107)?.outcome?.optionId, 'ao', `${profile}: opencode webfetch without method`);
+    assert.equal(byId.get(108)?.outcome?.optionId, 'ao', `${profile}: agy read_url_content without method`);
+    assert.equal(byId.get(109)?.outcome?.optionId, 'ro', `${profile}: fetch with method: null`);
+    assert.match(byId.get(109)?._meta?.['vibesquad/denyReason'] ?? '', /^vs review read-only:/);
+    assert.equal(byId.get(110)?.outcome?.optionId, 'ro', `${profile}: fetch with method: ''`);
+    assert.match(byId.get(110)?._meta?.['vibesquad/denyReason'] ?? '', /^vs review read-only:/);
   }
 });

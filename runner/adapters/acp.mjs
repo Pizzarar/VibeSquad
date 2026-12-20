@@ -313,7 +313,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
-      // strictMode: a readOnlyModes mode (grok ask) is confirmed before any prompt and denies every ACP permission.
+      // strictMode: a readOnlyModes mode (grok ask) is confirmed before any prompt and denies every ACP permission
+      // except a validated HTTP(S) GET/HEAD `fetch` for its own session.
       // Other readOnlyWorker modes (grok default for Review/Pre-check, idea-2839) keep the shell; reviewToolRefusal and
       // the read-only git shim (applyReadOnlyGitShim) deny file and git writes.
       let strictMode = false;

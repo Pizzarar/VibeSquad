@@ -754,8 +754,8 @@ export function reviewToolKind(tool) {
 }
 
 /** Hardened ACP fetch validation for Review workers: requires an object input with only allowlisted scalar top-level keys
- * (`url`, `method`, `format`, `timeout`, `prompt`), no duplicate keys or nested objects/arrays, an explicit GET/HEAD method,
- * and an explicit HTTP(S) URL with a hostname and no embedded credentials. */
+ * (`url`, `method`, `format`, `timeout`, `prompt`), no duplicate keys or nested objects/arrays, an optional GET/HEAD method
+ * (omitted defaults to GET), and an explicit HTTP(S) URL with a hostname and no embedded credentials. */
 export function reviewFetchRefusal(tool) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -780,10 +780,13 @@ export function reviewFetchRefusal(tool) {
     if (norm === 'url') rawUrl = value;
     if (norm === 'method') rawMethod = value;
   }
-  if (typeof rawMethod !== 'string' || !rawMethod.trim()) {
-    return 'vs review read-only: refused a fetch request with no explicit HTTP method (must be GET or HEAD).';
+  let method = 'GET';
+  if (rawMethod !== undefined) {
+    if (typeof rawMethod !== 'string' || !rawMethod.trim()) {
+      return 'vs review read-only: refused a fetch request with an invalid HTTP method (must be GET or HEAD).';
+    }
+    method = rawMethod.trim().toUpperCase();
   }
-  const method = rawMethod.trim().toUpperCase();
   if (!READ_METHODS.has(method)) {
     return `vs review read-only: refused a ${method} fetch (a network post). Reviewers may fetch (GET/HEAD) but never send; put it in your report.`;
   }
