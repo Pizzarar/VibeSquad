@@ -3,8 +3,8 @@
 Generated: 2026-12-20T15:30Z (10:30 AM ET)
 Scope: Read-only analysis of all 8 bake-off lanes (`bk-a-t1b`, `bk-a-t2`, `bk-b-t1`, `bk-b-t2`, `bk-c-t1`, `bk-c-t2`, `bk-d-t1`, `bk-d-t2`) plus the aborted first `bk-a-t1` attempt.
 Data sources:
-- `/home/brimblebean/.vibesquad/runner/roster-index.json` + `/home/brimblebean/.vibesquad/runner/agents/rn-*.jsonl` (977 `bk-*` runs, **0 missing transcripts**)
-- `/home/brimblebean/.vibesquad/scratch/VibeSquad/mod-bakeoff-1219/` (`READY_PAYLOADS.json`, `runs/*`, `hidden-tests/T2`)
+- `~/.vibesquad/runner/roster-index.json` + `~/.vibesquad/runner/agents/rn-*.jsonl` (977 `bk-*` runs, **0 missing transcripts**)
+- `~/.vibesquad/scratch/VibeSquad/mod-bakeoff-1219/` (`READY_PAYLOADS.json`, `runs/*`, `hidden-tests/T2`)
 - Cross-check vs Hub44 telemetry:
   - Codex since 12-19 reset: 1.30B total, 71% on `bk-*` (~923M) → **our exact sum: 924.5M (378 runs, 0.16% delta)**
   - Gemini since 12-19 reset: 887M total, 40% on `bk-*` (~355M), top lead ~85M → **our exact sum: 365.2M (7 runs), top lead `bk-c-t1` 86.3M (218 turns)**
