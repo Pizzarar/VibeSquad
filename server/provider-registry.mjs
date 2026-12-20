@@ -1163,19 +1163,66 @@ export function isRegionGated(rowOrModelId) {
   return Boolean(row?.regionGated);
 }
 
+export const THINKING_SUFFIX_ORDER = Object.freeze(["minimal", "low", "medium", "high", "xhigh", "max"]);
+export const THINKING_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+
+/** Whether a provider encodes thinking/effort as a dash suffix on its model ids (e.g. agy: gemini-4-neon-high). */
+export function providerUsesThinkingSuffixes(provider) {
+  return Boolean(PROVIDERS[provider]?.modelDrift?.thinkingSuffixes);
+}
+
+/** Split an effort-suffixed model id ("gemini-4-neon-high") into { base: "gemini-4-neon", effort: "high" }. */
+export function splitThinkingSuffix(modelId) {
+  const id = String(modelId ?? "").trim();
+  const match = THINKING_SUFFIX_RE.exec(id);
+  if (!match) return { base: id, effort: null };
+  return { base: id.slice(0, match.index), effort: match[1].toLowerCase() };
+}
+
+/** Resolve a base model line + effort to the concrete suffixed id offered by a thinkingSuffixes provider.
+ *  When no advertised variants are available yet (cold catalog), returns the bare base id so base and effort
+ *  stay separate until the destination advertises its models and resolves at spawn. */
+export function resolveSuffixedModelId(modelOrBase, effort = "", available = []) {
+  const raw = String(modelOrBase ?? "").trim();
+  if (!raw) return "";
+  const { base, effort: inlineEffort } = splitThinkingSuffix(raw);
+  const wantEffort = String(effort ?? "").trim().toLowerCase() || inlineEffort || "";
+  const ids = (Array.isArray(available) ? available : [])
+    .map((m) => (typeof m === "string" ? m : m?.modelId ?? m?.id))
+    .map((id) => String(id ?? "").trim())
+    .filter(Boolean);
+  const variants = ids.filter((id) => {
+    const parsed = splitThinkingSuffix(id);
+    return parsed.effort !== null && parsed.base === base;
+  });
+  if (variants.length) {
+    if (wantEffort && variants.includes(`${base}-${wantEffort}`)) return `${base}-${wantEffort}`;
+    if (variants.includes(`${base}-medium`)) return `${base}-medium`;
+    return variants[0];
+  }
+  return base;
+}
+
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
 // ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
-// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
-// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
-export function resolveModelRequest(want, available = [], effort = '') {
+// `effort`: bracketed families (codex-acp: `${want}[${effort}]`) and thinkingSuffixes providers (agy: `${want}-${effort}`)
+// honour a requested effort when listed; otherwise (no effort, or not listed) the medium-first pick applies.
+export function resolveModelRequest(want, available = [], effort = '', provider = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
   const row = rowsById.get(want);
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
-  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+  if (effort) {
+    if (variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+    const effectiveProvider = provider
+      ? (PROVIDERS[provider] ? provider : normalizeProviderFamily(provider))
+      : (row?.provider ?? registryRow(want)?.provider ?? "");
+    if (providerUsesThinkingSuffixes(effectiveProvider) && variants.includes(`${want}-${effort}`)) {
+      return `${want}-${effort}`;
+    }
+  }
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 
@@ -1186,7 +1233,7 @@ export function resolveRegisteredModel(provider, model, effort) {
   const runner = ROUTE_POOLS[route]?.runner ?? route;
   // Keep explicit region-gated pins visible to admission, but skip them for prefix requests.
   const catalog = registry.filter(row => row.provider === runner && (!isRegionGated(row) || routeId(row) === request));
-  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
+  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort, runner);
   const resolved = id || request;
   const row = registryRow(resolved);
   return { model: resolved, row: row?.provider === runner ? row : undefined };

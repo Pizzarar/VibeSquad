@@ -23,25 +23,41 @@ ${stripTypeScriptTypes(slice("export function effectiveStagedSwitch", "export fu
 
 const OFFERED = ["gemini-4-neon-high", "gemini-4-neon-low", "claude-opus-5-5-high", "claude-sonnet-5-5-low"];
 
+const REAL_AGY_MODELS = [
+  "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low",
+  "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-carbon-low",
+  "gemini-helium-high", "gemini-helium-xhigh", "gemini-helium-medium", "gemini-helium-low",
+  "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+  "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator",
+  "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+  "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+];
+
 for (const prov of ["antigravity-cli", "gemini", "antigravity"]) {
-  test(`a. ${prov} model list holds no Claude ids`, async () => {
+  test(`a. ${prov} model list collapses effort suffixes to 4 base lines and excludes Claude + watch/drift rows`, async () => {
     const { buildProviderModelOptions } = await load();
-    const out = buildProviderModelOptions(prov, "gemini-4-neon-high", [{ id: "claude-opus-5-5" }], OFFERED);
+    const out = buildProviderModelOptions(prov, "gemini-4-neon-high", REAL_AGY_MODELS.map((id) => ({ id })), REAL_AGY_MODELS);
+    assert.deepEqual(out, ["gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen"]);
     assert.deepEqual(out.filter((m) => /^claude/i.test(m)), []);
-    assert.ok(out.includes("gemini-4-neon-high") && out.includes("gemini-4-neon-low"));
+    assert.deepEqual(out.filter((m) => /orchestrator/i.test(m)), []);
   });
 }
 
-test("a. an agent's own current agy-claude model stays listed; Claude provider unaffected", async () => {
+test("a. an agent's own current agy-claude model stays listed (collapsed); Claude provider unaffected", async () => {
   const { buildProviderModelOptions } = await load();
-  assert.ok(buildProviderModelOptions("antigravity-cli", "claude-opus-5-5-high", null, OFFERED).includes("claude-opus-5-5-high"));
+  assert.ok(buildProviderModelOptions("antigravity-cli", "claude-opus-5-5-high", null, OFFERED).includes("claude-opus-5-5"));
   assert.ok(buildProviderModelOptions("claude", "claude-opus-5-5").includes("claude-sonnet-5-5"));
 });
 
-test("b. one effort control: Gemini gets no Think picker (effort is in the model id), Claude keeps Think", async () => {
+test("b. one effort control: Gemini exposes per-line effort levels in the single Think picker; Claude keeps Think; other ACP providers have none", async () => {
   const { thinkingLevelsFor } = await load();
-  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli"), [], "staged/fallback Gemini: no Think");
-  assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [] }, false, "antigravity-cli"), []);
+  const live = REAL_AGY_MODELS.map((id) => ({ id }));
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli"), ["low", "medium", "high", "xhigh"], "staged/fallback Gemini: default effort levels");
+  assert.deepEqual(thinkingLevelsFor({ offered: { models: REAL_AGY_MODELS } }, false, "antigravity-cli", "gemini-4-neon-medium", live), ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(thinkingLevelsFor({ offered: { models: REAL_AGY_MODELS } }, false, "antigravity-cli", "gemini-4-carbon-medium", live), ["low", "medium", "high"], "Carbon omits xhigh");
+  assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [] }, false, "codex"), []);
+  assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [] }, false, "opencode"), []);
+  assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [] }, false, "grok"), []);
   assert.deepEqual(thinkingLevelsFor({}, true, "claude"), ["low", "medium", "high"]);
   assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [{ id: "high" }] }, false, "claude"), ["high"]);
 });

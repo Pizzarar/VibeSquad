@@ -63,7 +63,7 @@ test("buttons call their handlers; running swaps Send for Queue and adds Stop + 
 const hookSrc = transformSync("useAgentConfig.tsx", read("src", "useAgentConfig.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code
   .replace(/^import type .*$/gm, "")
   .replace(/^import \{[^}]*\} from "react";$/m, 'const { useState, useRef, useEffect } = globalThis.__shim;')
-  .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, resolveProviderSwitchTarget, setModeHelper, setModelHelper, setThinkingHelper, thinkingLevelsFor } = globalThis.__dh;")
+  .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh;")
   .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs.${mod};`);
 writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 const calls = { fetch: 0, listen: 0 };
@@ -77,7 +77,7 @@ globalThis.__stubs = {
 globalThis.__dh = {
   providerSwitchOptions: () => [{ provider: "claude", label: "Claude" }, { provider: "gemini", label: "Gemini" }], buildProviderModelOptions: () => ["m1"], configNote: () => "",
   effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => true, modesFor: () => [{ id: "auto", label: "Auto" }], nextModeInCycle: () => "auto", normalizeProviderId: (x) => x, nextProviderSwitchTarget: () => ({ provider: "gemini", label: "Gemini" }),
-  providerModelsCache: new Map(), resolveProviderSwitchTarget: () => null, setModeHelper() {}, setModelHelper() {}, setThinkingHelper() {}, thinkingLevelsFor: () => ["low", "high"],
+  providerModelsCache: new Map(), providerUsesThinkingSuffixes: () => false, resolveProviderSwitchTarget: () => null, resolveSuffixedModelId: (m) => m, setModeHelper() {}, setModelHelper() {}, setThinkingHelper() {}, splitThinkingSuffix: (m) => ({ base: m, effort: null }), thinkingLevelsFor: () => ["low", "high"],
 };
 globalThis.window = { addEventListener: () => { calls.listen++; }, removeEventListener() {} };
 const runHook = async (args) => {

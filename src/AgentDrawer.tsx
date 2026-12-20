@@ -429,6 +429,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
                 snapshot.onSpawned();
                 if (stagedSwitchByAgent.get(agent.id) === switchTarget) setStagedSwitch(null);
               },
+              ...(switchTarget.model ? { model: switchTarget.model } : {}),
+              ...(switchTarget.thinkingOptionId !== undefined ? { thinkingOptionId: switchTarget.thinkingOptionId } : {}),
+              ...(switchTarget.modeId ? { modeId: switchTarget.modeId } : {}),
             });
             return true;
           }
