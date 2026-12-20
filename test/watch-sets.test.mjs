@@ -2277,6 +2277,113 @@ test(
   }),
 );
 
+test("idea-3037: engine never sends the worker-only idle nudge to role=lead or role=brainstorm, while idle workers still get it", async () => {
+  const sb = sandbox();
+  try {
+    addWatch(
+      {
+        owner: "overlord",
+        team: "vibesquad",
+        lane: "vibesquad",
+        items: [
+          { kind: "agent", ref: "lead-idle" },
+          { kind: "agent", ref: "buddy-idle" },
+          { kind: "agent", ref: "worker-idle" },
+        ],
+      },
+      { home: sb.home, now: T0 },
+    );
+    const { engine, clock, nudges } = escEngine(sb);
+    engine.onRunnerEvent({
+      kind: "roster",
+      agents: [
+        { id: "lead-idle", status: "idle", labels: { role: "lead" } },
+        { id: "buddy-idle", status: "idle", labels: { role: "brainstorm" } },
+        { id: "worker-idle", status: "idle", labels: { role: "worker" } },
+      ],
+    });
+    await engine.tick();
+    clock.t = T0 + 16 * MIN;
+    await engine.tick(); // stall ping
+    clock.t += 26 * MIN;
+    await engine.tick(); // esc1 + worker-only nudge
+    assert.deepEqual(
+      nudges.map((n) => n.ref),
+      ["worker-idle"],
+      `only worker should be nudged, got: ${JSON.stringify(nudges)}`,
+    );
+    const items = Object.fromEntries(engine.list()[0].items.map((i) => [i.ref, i]));
+    assert.equal(items["lead-idle"].nudgeDueAt, undefined);
+    assert.equal(items["lead-idle"].nudgeSentAt, undefined);
+    assert.equal(items["buddy-idle"].nudgeDueAt, undefined);
+    assert.equal(items["buddy-idle"].nudgeSentAt, undefined);
+    assert.ok(items["worker-idle"].nudgeSentAt);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3037: sendNudges clears a persisted nudgeDueAt for a role=lead discovered via getAgent without nudging or setting nudgeSentAt", async () => {
+  const sb = sandbox();
+  try {
+    addWatch({ owner: "overlord", team: "vibesquad", lane: "vibesquad", items: [{ kind: "agent", ref: "lead-late" }] }, { home: sb.home, now: T0 });
+    const { engine, clock, nudges } = escEngine(sb, {
+      getAgent: async (id) => (id === "lead-late" ? { id, status: "idle", labels: { role: "lead" } } : null),
+    });
+    // Simulate a watch set already carrying a persisted nudgeDueAt from before this fix (no labels in memory yet).
+    const file = watchesPath({ home: sb.home });
+    const doc = JSON.parse(readFileSync(file, "utf8"));
+    doc.sets[0].items[0].state = "stalled";
+    doc.sets[0].items[0].reason = "idle-no-report";
+    doc.sets[0].items[0].phase = "idle";
+    doc.sets[0].items[0].stallFiredAt = new Date(T0 + 16 * MIN).toISOString();
+    doc.sets[0].items[0].esc1At = new Date(T0 + 42 * MIN).toISOString();
+    doc.sets[0].items[0].nudgeDueAt = new Date(T0 + 42 * MIN).toISOString();
+    writeFileSync(file, JSON.stringify(doc, null, 2) + "\n");
+    clock.t = T0 + 43 * MIN;
+    await engine.tick();
+    assert.equal(nudges.length, 0, JSON.stringify(nudges));
+    const item = engine.list()[0].items[0];
+    assert.equal(item.nudgeDueAt, undefined);
+    assert.equal(item.nudgeSentAt, undefined);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test(
+  "idea-3037 plugin: idle role=lead and role=brainstorm never receive the worker-only idle nudge (including on live role re-check)",
+  withPluginEnv(async (sb) => {
+    for (const role of ["lead", "brainstorm"]) {
+      const agents = new Map([
+        ["own", ag("own", "efi", "efi", "lead")],
+        ["target", ag("target", "efi", "design", role)],
+      ]);
+      const { sent } = await escalateInPlugin(sb, agents, { team: "efi", lane: "design", worker: "target" });
+      assert.equal(
+        sent.filter((x) => x.to === "target" && /WIP-commit|went idle without a report/.test(x.text)).length,
+        0,
+        `${role} must never receive worker-only idle nudge: ${JSON.stringify(sent)}`,
+      );
+    }
+    // Defense-in-depth: even if the agent was relabeled to role=lead right before nudgeIdleWorker's live re-read, it is skipped.
+    const agents = new Map([
+      ["own", ag("own", "efi", "efi", "lead")],
+      ["target", ag("target", "efi", "design", "worker")],
+    ]);
+    let reads = 0;
+    const onRefresh = (id) => {
+      if (id === "target" && ++reads >= 4) agents.get("target").labels = { team: "efi", lane: "design", role: "lead" };
+    };
+    const { sent } = await escalateInPlugin(sb, agents, { team: "efi", lane: "design", worker: "target", onRefresh });
+    assert.equal(
+      sent.filter((x) => x.to === "target" && /WIP-commit|went idle without a report/.test(x.text)).length,
+      0,
+      `relabeled lead must not be nudged at send time: ${JSON.stringify(sent)}`,
+    );
+  }),
+);
+
 test("idea-209/210: a cancelled set never fires again (stall or completion), also after a restart; list hides closed sets; prune at 24h", async () => {
   const sb = sandbox();
   try {

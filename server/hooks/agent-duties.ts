@@ -5853,11 +5853,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return owner;
     }
 
-    /** idea-160: the one auto-nudge for a worker idle without a report. Re-checks it is idle and live: never interrupts a running turn. */
+    /** idea-160 / idea-3037: the one auto-nudge for a worker idle without a report. Re-checks it is an idle, live worker (never a lead/brainstorm/coordinator) and never interrupts a running turn. */
     async function nudgeIdleWorker(id: string, text: string) {
       if (!paseoApi) return;
       const w = await snap(paseoApi, id);
       if (!w || w.archivedAt || w.status !== "idle" || !isLiveAgent(w)) return;
+      const rawRole = String(w.labels?.role ?? "").trim().toLowerCase();
+      if (effectiveAgentRole(w) !== "worker" || rawRole === "overlord") return;
       await paseoApi.agents.ref(id).send(text, { serverPing: true }).catch((e: unknown) => log(`watch idle nudge to ${id} failed: ${e}`));
     }
 

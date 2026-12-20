@@ -68,6 +68,14 @@ export const COVER_AFTER_FIRE_MS = 600_000;
 export const COVER_UNKNOWN_TURN_MS = 120_000;
 const MANAGER_ROLES = new Set(["lead", "brainstorm", "buddy", "overlord"]);
 
+/** idea-3037: worker-only idle-no-report nudge never targets coordinators (lead/brainstorm/buddy/overlord) or retired/digest agents. */
+function isNonWorkerNudgeTarget(agent) {
+  if (!agent || typeof agent !== "object") return false;
+  const labels = agent.labels && typeof agent.labels === "object" ? agent.labels : {};
+  const role = String(labels.role ?? agent.role ?? "").trim().toLowerCase();
+  return MANAGER_ROLES.has(role) || isRetiredRole(role) || isDigestAgent(labels);
+}
+
 const vsHome = (home) => path.resolve(home || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"));
 export const watchesPath = ({ home } = {}) => path.join(vsHome(home), "watches.json");
 
@@ -950,7 +958,7 @@ function escalateIdle(set, ctx, at) {
   };
   for (const i of step1) {
     i.esc1At = at;
-    if (set.nudge !== false) i.nudgeDueAt = at;
+    if (set.nudge !== false && !isNonWorkerNudgeTarget(ctx.agents.get(i.ref))) i.nudgeDueAt = at;
   }
   for (const i of step2) i.esc2At = at;
   push(step1, 1, "owner", "escalation 1/2");
@@ -1406,6 +1414,32 @@ export function createWatchEngine({
     const due = openSets().flatMap((s) => s.items.filter((i) => i.nudgeDueAt && !i.nudgeSentAt).map((i) => ({ set: s, item: i })));
     for (const { set, item } of due) {
       if (isAsleep(set.team, set.lane)) continue; // B11a: unclaimed, so the nudge still goes after a wake
+      let obs = agents.get(item.ref);
+      if (!obs?.labels && getAgent) {
+        try {
+          const snap = await getAgent(item.ref);
+          if (snap) {
+            observe({ ...snap, id: snap.id ?? item.ref }, now(), false);
+            obs = agents.get(item.ref);
+          }
+        } catch {
+          /* runner hiccup: fall through to the caller's live check */
+        }
+      }
+      if (isNonWorkerNudgeTarget(obs)) {
+        try {
+          await mutate((doc) => {
+            const s = doc.sets.find((x) => x.id === set.id);
+            const it = s?.items.find((x) => x.kind === item.kind && x.ref === item.ref);
+            if (s && it && isOpen(s) && !it.nudgeSentAt) delete it.nudgeDueAt;
+          });
+        } catch (e) {
+          log(`watch nudge clear failed: ${e?.message ?? e}`);
+        }
+        cacheStamp = "";
+        reload();
+        continue;
+      }
       let claimed = false;
       try {
         await mutate((doc) => {
