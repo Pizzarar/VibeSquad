@@ -349,8 +349,8 @@ const DIFF_SHORT_L = /^-[^-CUWFxXSID]*l/;
 // idea-2832 census commands (sort, file, uniq): guarded read-only options/operands.
 const SORT_REFUSED_LONG = ['output', 'compress-program', 'temporary-directory'];
 const SORT_SHORT_OT = /^-[^-ktSTo]*[oT]/;
-const FILE_REFUSED_LONG = ['compile', 'uncompress', 'uncompress-noreport'];
-const FILE_SHORT_REFUSED = /^-[^-mefFP]*[CzZ]/;
+const FILE_REFUSED_LONG = ['compile', 'uncompress', 'uncompress-noreport', 'preserve-date'];
+const FILE_SHORT_REFUSED = /^-[^-mefFP]*[CzZp]/;
 const GREP_VALUED = {
   short: 'efmABCDd',
   long: ['regexp', 'file', 'max-count', 'after-context', 'before-context', 'context', 'devices', 'directories',
@@ -364,7 +364,6 @@ const READ_VALUED_OPTS = {
     short: 'CUWFxXSID',
     long: ['width', 'show-function-line', 'exclude', 'exclude-from', 'starting-file', 'ignore-matching-lines',
       'ifdef', 'label', 'from-file', 'to-file'],
-    optionalLong: ['unified', 'context'],
   },
   sort: {
     short: 'ktSTo',
@@ -414,14 +413,15 @@ function uniqRefused(args, argWords) {
 }
 
 // Walk a guarded read command's args token-by-token so a `--` consumed as a preceding option's value does not
-// terminate option scanning (idea-2832 r1 H3). Returns `{ opts, end }`: `end` is the index of a standalone
-// end-of-options `--` (or -1), and `opts` holds non-value tokens before `end` plus any DYNAMIC_TARGET before `end`.
-function scanReadOptions(name, args) {
+// terminate option scanning (idea-2832 r1 H3), and refuse any unquoted glob before `--` (r2 H1) since pathname
+// expansion could synthesize options. Returns `{ opts, end }`: `end` is the index of a standalone end-of-options `--`
+// (or -1), and `opts` holds non-value tokens before `end` plus any DYNAMIC_TARGET / pre-`--` glob before `end`.
+function scanReadOptions(name, args, argWords) {
   const spec = READ_VALUED_OPTS[name] ?? { short: '', long: [] };
   const opts = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === DYNAMIC_TARGET) { opts.push(a); continue; }
+    if (a === DYNAMIC_TARGET || argWords?.[i]?.glob) { opts.push(DYNAMIC_TARGET); continue; }
     if (a === '--') return { opts, end: i };
     opts.push(a);
     if (a.startsWith('--')) {
@@ -429,10 +429,10 @@ function scanReadOptions(name, args) {
         const optName = a.slice(2);
         if (spec.long.includes(optName)) {
           if (i + 1 < args.length) {
-            if (args[i + 1] === DYNAMIC_TARGET) opts.push(DYNAMIC_TARGET);
+            if (args[i + 1] === DYNAMIC_TARGET || argWords?.[i + 1]?.glob) opts.push(DYNAMIC_TARGET);
             i++;
           }
-        } else if ((longPrefixOf(a, spec.long) || (spec.optionalLong && longPrefixOf(a, spec.optionalLong))) && args[i + 1] === '--') {
+        } else if (longPrefixOf(a, spec.long) && args[i + 1] === '--') {
           i++;
         }
       }
@@ -442,7 +442,7 @@ function scanReadOptions(name, args) {
       for (let j = 1; j < a.length; j++) {
         if (spec.short.includes(a[j])) {
           if (j + 1 === a.length && i + 1 < args.length) {
-            if (args[i + 1] === DYNAMIC_TARGET) opts.push(DYNAMIC_TARGET);
+            if (args[i + 1] === DYNAMIC_TARGET || argWords?.[i + 1]?.glob) opts.push(DYNAMIC_TARGET);
             i++;
           }
           break;
@@ -455,11 +455,11 @@ function scanReadOptions(name, args) {
 
 /**
  * 1219C-G grok r10 H1: true when a read-only Review command's options (the words before a real end-of-options `--`) hold
- * one that writes a file or runs a program, or an option computed at run time. The others on the list have none (audit:
- * docs/lanes/model-agnostic-ops/SPEC.md Grok row).
+ * one that writes a file or runs a program, or an option computed at run time (or an unquoted glob before `--`). The
+ * others on the list have none (audit: docs/lanes/model-agnostic-ops/SPEC.md Grok row).
  */
-function readOptionRefused(name, args) {
-  const { opts } = scanReadOptions(name, args);
+function readOptionRefused(name, args, argWords) {
+  const { opts } = scanReadOptions(name, args, argWords);
   if (opts.includes(DYNAMIC_TARGET)) return true;
   if (GREPS.includes(name)) {
     return opts.some(a => /^-[^-efmABCDd]*O/.test(a) || a.startsWith('---') || longPrefixOf(a, GREP_REFUSED_LONG, ['file']));
@@ -480,15 +480,15 @@ const OPTION_CHECKED = [...GREPS, 'diff'];
 // The refusal for a command xargs or find -exec would run, or null when it is a read. A path must be a system bin dir
 // (a same-named script elsewhere could do anything), and a word holding a replace string is computed at run time.
 // `args` are the literal words after the command word; `stdin` = xargs (it appends stdin words, or substitutes them).
-function wrappedReadRefusal(word, replace = [], args = [], stdin = false) {
+function wrappedReadRefusal(word, replace = [], args = [], stdin = false, argWords = undefined) {
   const name = path.basename(word).toLowerCase().replace(/\.exe$/, '');
   const ok = WRAPPED_READ_COMMANDS.includes(name) && !replace.some(r => !r || word.includes(r))
     && (!word.includes('/') || /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/.test(word));
   if (!ok) return `vs review read-only: xargs and find -exec may only run read commands (${WRAPPED_READ_COMMANDS.filter(Boolean).join(', ')}); refused \`${word.slice(0, 40)}\`. Run it on literal paths instead.`;
   if (!OPTION_CHECKED.includes(name)) return null;
-  const { end } = scanReadOptions(name, args);
+  const { end } = scanReadOptions(name, args, argWords);
   const beforeEnd = end < 0 ? args : args.slice(0, end);
-  if (readOptionRefused(name, args) || (stdin && beforeEnd.some(a => replace.some(r => r && a.includes(r)))) || (stdin && end < 0)) {
+  if (readOptionRefused(name, args, argWords) || (stdin && beforeEnd.some(a => replace.some(r => r && a.includes(r)))) || (stdin && end < 0)) {
     return `vs review read-only: ${name} under xargs or find -exec may not take an option that runs a program or writes a file (grep -O / --open-files-in-pager, diff -l / --paginate / --output) or one computed at run time; under xargs put a literal \`--\` before the stdin words (\`xargs ${name} -n pat --\`).`;
   }
   return null;
@@ -626,11 +626,11 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check,
   const refused = `vs review read-only: \`${cmd}\` with these options is refused in a read-only Review (it can run a program or write a file, or an option is computed at run time). Ask your lead if you need it.`;
   switch (cmd) {
     case 'grep': case 'egrep': case 'fgrep': case 'diff':
-      return readOptionRefused(cmd, args)
+      return readOptionRefused(cmd, args, ws.slice(1))
         ? `vs review read-only: ${cmd} may not take an option that runs a program or writes a file (grep -O / --open-files-in-pager, ugrep --filter/--pager/--view/--config; diff -l / --paginate / --output) or one computed at run time; put a literal \`--\` before a computed pattern.`
         : null;
     case 'sort': case 'file':
-      return readOptionRefused(cmd, args) ? refused : null;
+      return readOptionRefused(cmd, args, ws.slice(1)) ? refused : null;
     case 'uniq':
       return uniqRefused(args, ws.slice(1)) ? refused : null;
     case 'test': case '[': case '[[':
@@ -737,7 +737,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       return 'vs review read-only: refused a command whose name or script is computed at run time ($(...), `...`, an unset $var). Spell the command out.';
     }
     if (check.dynamic && appended) {
-      const why = wrappedReadRefusal(ws[0]?.text ?? '', replace, args, true);
+      const why = wrappedReadRefusal(ws[0]?.text ?? '', replace, args, true, ws.slice(1));
       if (why) return why;
     }
     if (check.dynamic && ['cd', 'pushd', 'popd', 'set-location', 'chdir'].includes(cmd)) cwd = reviewCwd(cmd, args, cwd, stack, env);
