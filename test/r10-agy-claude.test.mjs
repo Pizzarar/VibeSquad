@@ -583,8 +583,8 @@ test(
         { labels: LABELS("Lead", { role: "lead", stakes: "tierA-invariant" }) },
       );
       assert.equal(out.config.provider, A);
-      assert.equal(out.config.model, "gemini-4-neon");
-      assert.equal(out.config.thinkingOptionId, "low", "caller effort 'low' kept instead of overwritten by tierA top rung 'high'");
+      assert.equal(out.config.model, "gemini-4-hydrogen-low");
+      assert.equal(out.config.thinkingOptionId, "low", "caller effort 'low' kept instead of overwritten by tierA top rung 'medium'");
     } finally {
       h.stop?.();
     }

@@ -92,11 +92,17 @@ test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Neo
     for (let i = 0; i < before.profiles.length; i++) {
       const b = before.profiles[i];
       const a = after.profiles[i];
-      const want = argon.includes(b.name) ? { ...b, model: "gemini-4-neon" } : b.model === "gemini-3.8-flash" ? { ...b, model: GEMINI_CHEAP_MODEL } : b; // r2: a stored flash profile moves to the cheap tier
+      const want = b.name === "Lead - Gemini"
+        ? { ...b, model: "gemini-4-hydrogen-medium" } // idea-3050: unmodified Lead - Gemini upgrades Argon -> Neon -> Hydrogen Medium
+        : argon.includes(b.name) ? { ...b, model: "gemini-4-neon" }
+        : b.model === "gemini-3.8-flash" ? { ...b, model: GEMINI_CHEAP_MODEL } : b; // r2: a stored flash profile moves to the cheap tier
       assert.deepEqual({ ...a, notes: undefined }, { ...want, notes: undefined }, b.name);
     }
     assert.ok(!readFileSync(file, "utf8").includes("gemini-4-argon"));
-    assert.deepEqual(res.profiles.filter((p) => argon.includes(p.name)).map((p) => p.model), argon.map(() => "gemini-4-neon"));
+    assert.deepEqual(
+      res.profiles.filter((p) => argon.includes(p.name)).map((p) => p.model),
+      argon.map((name) => (name === "Lead - Gemini" ? "gemini-4-hydrogen-medium" : "gemini-4-neon")),
+    );
     // Thinking/mode/featureValues kept: the effort still rides on thinkingOptionId.
     const lead = after.profiles.find((p) => p.name === "Lead - Gemini");
     assert.deepEqual([lead.provider, lead.thinkingOptionId, lead.modeId], ["antigravity-cli", "medium", "accept-edits"]);
