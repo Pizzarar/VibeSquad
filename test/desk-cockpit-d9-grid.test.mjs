@@ -106,6 +106,16 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await stack.getByRole("region", { name: "Bugs hits" })
       .getByRole("button", { name: "Bugs hits", exact: true }).getAttribute("aria-expanded"), "false");
     await checkComposer(1920);
+    const log = stack.getByRole("region", { name: "Overlord chat" }).locator(".timeline");
+    const tools = log.locator(".shell-v2-chat-tool > summary, .tl-tool[aria-expanded]");
+    await tools.first().waitFor();
+    const targets = stack.locator(".shell-v2-right-disclosure, .shell-v2-chat-tool > summary, .tl-tool[aria-expanded]");
+    const targetHeights = await targets.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+    assert.ok(targetHeights.length > 2 && targetHeights.every(height => height >= 24),
+      `disclosure targets must be at least 24px high: ${targetHeights.join(", ")}`);
+    assert.equal(await log.getAttribute("role"), "log");
+    assert.equal(await log.getAttribute("aria-live"), "polite");
+    assert.equal(await log.getAttribute("aria-relevant"), "additions");
     const footer = page.locator(".shell-v2-station-footer");
     const desktopStrip = footer.getByTestId("shell-v2-station-strip");
     assert.equal(await desktopStrip.getByRole("button").count(), 15);

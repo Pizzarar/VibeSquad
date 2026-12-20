@@ -1068,9 +1068,11 @@ export function TimelineItem({
 
       if (compactOverlordChat) {
         const subagentKey = d.subAgentId ?? d.agentId ?? it.callId ?? "";
+        const status = failed ? "failed" : it.status;
+        const summary = `${it.name || "Tool"}${status ? ` · ${status}` : ""}`;
         return (
           <details className="tl shell-v2-chat-tool" data-vs-msg={msgId} onToggle={ev => setExpanded(ev.currentTarget.open)}>
-            <summary>{it.name || "Tool"}{failed ? " · failed" : it.status ? ` · ${it.status}` : ""}</summary>
+            <summary title={summary}><span>{summary}</span></summary>
             {expanded && (isSubAgent
               ? <SubAgentBody agentId={agentId} subagentKey={subagentKey} d={d} />
               : <ToolDetail it={it} d={d} />)}
@@ -1170,8 +1172,9 @@ export function TimelineItem({
           {t.completed || t.status === "completed" ? "☑" : t.status === "in_progress" ? "◐" : "☐"} {formatToolError(t.text)}
         </div>
       ));
+      const summary = `Plan / Tasks (${tasks.length})`;
       return compactOverlordChat
-        ? <details className="tl shell-v2-chat-tool"><summary>Plan / Tasks ({tasks.length})</summary>{tasks}</details>
+        ? <details className="tl shell-v2-chat-tool"><summary title={summary}><span>{summary}</span></summary>{tasks}</details>
         : <div className="tl tl-todo">{tasks}</div>;
     }
 
@@ -1488,6 +1491,7 @@ function ToolRunRow({
   }, [pendingJumpSeq, run]);
   const firstSeq = run.entries[0]?.seqStart ?? run.startIndex;
   const boring = useBoringTimeline();
+  const toolSummary = boring ? summarizeTools(run.entries.map((x) => x.item)) : run.label;
   return (
     <>
       {!expanded && <i hidden data-tl-seq={firstSeq} />}
@@ -1497,6 +1501,7 @@ function ToolRunRow({
         role="button"
         tabIndex={0}
         aria-expanded={expanded}
+        title={compactOverlordChat ? toolSummary : undefined}
         className="tl tl-tool tl-cursor"
         onClick={onToggle}
         onKeyDown={(ev) => {
@@ -1510,7 +1515,7 @@ function ToolRunRow({
         {boring ? (
           <span className="boring-toolgroup-summary" data-testid="boring-toolgroup-summary">
             {run.entries.some((x) => isFailedTool(x.item, x.item?.detail ?? {})) ? null : <span className="bt-sum-ok" aria-label="all ok">✓ </span>}
-            {summarizeTools(run.entries.map((x) => x.item)).split(" · ").map((seg, i) => (
+            {toolSummary.split(" · ").map((seg, i) => (
               <Fragment key={i}>{i > 0 && " · "}{/ failed$/.test(seg) ? <span className="bt-sum-err">{seg}</span> : seg}</Fragment>
             ))}
           </span>
@@ -2038,6 +2043,9 @@ export function Timeline({
       </div>}
       <div
         className="timeline"
+        role={compactOverlordChat ? "log" : undefined}
+        aria-live={compactOverlordChat ? "polite" : undefined}
+        aria-relevant={compactOverlordChat ? "additions" : undefined}
         ref={timelineRef}
         onClick={(ev) => {
           if (ev.target === ev.currentTarget) setSelectedEntryKey(null);

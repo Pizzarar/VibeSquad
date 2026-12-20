@@ -163,6 +163,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
   const overlord = skyZonesFor(view).overlord.member?.agent;
   const laneCount = view?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
+  const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
   const bugs = quickBugsPinForSquad(view);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -198,8 +199,8 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
             </button></h2>
             <a href="?view=decisions">All projects</a>
           </header>
+          {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
           <div id={needsId} className="shell-v2-right-disclosure-body" hidden={openPanel !== "needs"}>
-            {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
             {decisions.length > 0 ? <>
               <ul aria-label="Open decisions">
                 {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
@@ -223,7 +224,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
         <section className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
             <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>
-            {overlord && <span className="shell-v2-right-chat-lanes">directing {laneCount} {laneCount === 1 ? "lane" : "lanes"}</span>}
+            {overlord && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
             {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
               {chatClosed ? "Open chat" : "Hide chat"}
             </button>}

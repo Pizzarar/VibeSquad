@@ -46,7 +46,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.equal(await needs.getByText(alert.ask).count(), 0);
     await option.click();
     await needs.getByRole("alert").filter({ hasText: "Recipient offline" }).waitFor();
-    assert.match(await needs.getByRole("heading", { level: 2 }).innerText(), /Needs you 1/);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 1" }).count(), 1);
     await option.click();
     await needs.getByText("No open decisions.").waitFor();
     assert.deepEqual(answers, [[{ id: "d3", choice: "alt:1" }], [{ id: "d3", choice: "alt:1" }]]);
@@ -76,7 +76,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await disclosure.click();
     await needs.getByRole("link", { name: "1 more" }).waitFor();
     assert.equal(await needs.getByRole("listitem").count(), 5);
-    assert.match(await needs.getByRole("heading", { level: 2 }).innerText(), /Needs you 6/);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 6" }).count(), 1);
     assert.equal(await needs.getByText(alert.ask).count(), 0);
   });
 });

@@ -133,12 +133,19 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool,
   font-size: 11px;
 }
 
-.shell-v2-right-chat .timeline :is(.shell-v2-chat-tool > summary, .tl-tool[aria-expanded]) {
-  display: block;
+html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool > summary, .tl-tool[aria-expanded]) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  cursor: pointer;
+}
+
+.shell-v2-right-chat .timeline :is(.shell-v2-chat-tool > summary > span, .tl-tool[aria-expanded] > .boring-toolgroup-summary) {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  cursor: pointer;
 }
 
 .shell-v2-right-chat .shell-v2-chat-tool > summary::before {

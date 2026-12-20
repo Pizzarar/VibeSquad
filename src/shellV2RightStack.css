@@ -64,6 +64,9 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   overflow: auto;
 }
 .shell-v2-right-disclosure {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
   padding: 0;
   border: 0;
   background: none;
