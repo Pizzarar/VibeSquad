@@ -1,0 +1,243 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  extractRelativeImports,
+  runnerImportClosure,
+  runnerRestartNeeded,
+} from "../server/runner-closure.mjs";
+import {
+  DIST_STAMP,
+  liveNeedsSince,
+  runSync,
+  runnerRestartNeeded as reexportedRunnerRestartNeeded,
+} from "../server/sync-runtime.mjs";
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: "t",
+  GIT_AUTHOR_EMAIL: "t@t",
+  GIT_COMMITTER_NAME: "t",
+  GIT_COMMITTER_EMAIL: "t@t",
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "commit.gpgsign",
+  GIT_CONFIG_VALUE_0: "false",
+};
+const git = (cwd, ...a) => execFileSync("git", ["-C", cwd, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: GIT_ENV }).trim();
+
+const tmpDirs = [];
+test.after(() => { for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), "vs-runner-closure-")); tmpDirs.push(d); return d; };
+const put = (dir, rel, text) => {
+  mkdirSync(join(dir, rel, ".."), { recursive: true });
+  writeFileSync(join(dir, rel), text);
+};
+const commit = (dir, msg, files = {}) => {
+  for (const [rel, text] of Object.entries(files)) put(dir, rel, text);
+  git(dir, "add", "-A");
+  git(dir, "commit", "-qm", msg);
+  return git(dir, "rev-parse", "HEAD");
+};
+const merge = (dir, branch, msg, files) => {
+  git(dir, "checkout", "-qb", branch);
+  commit(dir, `${branch} work`, files);
+  git(dir, "checkout", "-q", "master");
+  git(dir, "merge", "-q", "--no-ff", branch, "-m", msg);
+  return git(dir, "rev-parse", "HEAD");
+};
+
+function makeRunnerRepo() {
+  const dir = tmp();
+  git(dir, "init", "-q", "-b", "master");
+  const base = commit(dir, "init", {
+    ".gitignore": "dist/\n",
+    "runner/server.mjs": 'import { run } from "./runner.mjs";\nimport { shared } from "../server/shared.mjs";\nexport const s = [run, shared];\n',
+    "runner/runner.mjs": 'export { helper } from "../cli/helper.mjs";\nexport const run = 1;\n',
+    "runner/measure.mjs": "export const bench = 1;\n", // not imported by runner/server.mjs
+    "server/shared.mjs": 'import { leaf } from "./leaf.mjs";\nexport const shared = leaf;\n',
+    "server/leaf.mjs": "export const leaf = 42;\n",
+    "server/serve.mjs": 'import { onlyServer } from "./only-server.mjs";\nexport const serve = onlyServer;\n',
+    "server/only-server.mjs": "export const onlyServer = true;\n",
+    "cli/helper.mjs": "export const helper = 'h';\n",
+    "docs/readme.md": "hello\n",
+  });
+  return { dir, base };
+}
+
+function makeInstall(lastSynced) {
+  const lad = tmp();
+  const runtime = join(lad, "VibeSquad", "runtime");
+  mkdirSync(runtime, { recursive: true });
+  if (lastSynced) writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: lastSynced, repo: "x", builtAt: "t" }));
+  const home = tmp();
+  return { runtime, home, env: { LOCALAPPDATA: lad, VIBESQUAD_HOME: home, VIBESQUAD_RUNTIME_DIR: runtime } };
+}
+
+test("extractRelativeImports handles static, multi-line, side-effect, re-export, and dynamic imports while ignoring comments and bare specifiers", () => {
+  const src = `
+    import http from "node:http";
+    import pkg from "some-pkg";
+    // import { nope } from "./commented-out.mjs";
+    /* export { nope2 } from "../block-comment.mjs"; */
+    import {
+      a,
+      b,
+    } from "./multi-line.mjs";
+    import "./side-effect.mjs";
+    export { x } from "../server/reexport.mjs";
+    export * as ns from "./star.mjs";
+    async function load() {
+      return await import("./dyn.mjs");
+    }
+    const url = "https://example.com/not-a-comment";
+  `;
+  assert.deepEqual(extractRelativeImports(src).sort(), [
+    "../server/reexport.mjs",
+    "./dyn.mjs",
+    "./multi-line.mjs",
+    "./side-effect.mjs",
+    "./star.mjs",
+  ]);
+});
+
+test("runnerRestartNeeded is re-exported from sync-runtime.mjs", () => {
+  assert.equal(reexportedRunnerRestartNeeded, runnerRestartNeeded);
+});
+
+test("runnerImportClosure computes exact static ESM closure from runner/server.mjs", () => {
+  const { dir, base } = makeRunnerRepo();
+  const c = runnerImportClosure(dir, base);
+  assert.equal(c.ok, true);
+  assert.deepEqual([...c.files].sort(), [
+    "cli/helper.mjs",
+    "runner/runner.mjs",
+    "runner/server.mjs",
+    "server/leaf.mjs",
+    "server/shared.mjs",
+  ]);
+  assert.equal(c.files.has("server/serve.mjs"), false);
+  assert.equal(c.files.has("server/only-server.mjs"), false);
+  assert.equal(c.files.has("runner/measure.mjs"), false);
+});
+
+test("runnerRestartNeeded: runner-imported shared file counts; server-only file does not", () => {
+  const { dir, base } = makeRunnerRepo();
+
+  // 1. Server-only file changed -> runner restart NOT needed
+  const serverOnly = commit(dir, "server-only change", { "server/serve.mjs": "export const serve = 'v2';\n" });
+  const r1 = runnerRestartNeeded(base, serverOnly, { repoRoot: dir });
+  assert.equal(r1.needed, false);
+  assert.equal(r1.failClosed, false);
+  assert.deepEqual(r1.changed, []);
+  assert.equal(r1.closureSize, 5);
+  assert.match(r1.reason, /no file in runner import closure/);
+
+  // 2. Transitive shared file imported by runner (server/leaf.mjs) changed -> runner restart NEEDED
+  const sharedChange = commit(dir, "shared leaf change", { "server/leaf.mjs": "export const leaf = 99;\n" });
+  const r2 = runnerRestartNeeded(serverOnly, sharedChange, { repoRoot: dir });
+  assert.equal(r2.needed, true);
+  assert.equal(r2.failClosed, false);
+  assert.deepEqual(r2.changed, ["server/leaf.mjs"]);
+
+  // 3. Re-exported cli/helper.mjs changed -> runner restart NEEDED
+  const cliChange = commit(dir, "cli helper change", { "cli/helper.mjs": "export const helper = 'h2';\n" });
+  const r3 = runnerRestartNeeded(sharedChange, cliChange, { repoRoot: dir });
+  assert.equal(r3.needed, true);
+  assert.equal(r3.failClosed, false);
+  assert.deepEqual(r3.changed, ["cli/helper.mjs"]);
+
+  // 4. Unimported runner/measure.mjs + docs changed -> runner restart NOT needed
+  const unimported = commit(dir, "bench + docs", { "runner/measure.mjs": "export const bench = 2;\n", "docs/readme.md": "v2\n" });
+  const r4 = runnerRestartNeeded(cliChange, unimported, { repoRoot: dir });
+  assert.equal(r4.needed, false);
+  assert.equal(r4.failClosed, false);
+});
+
+test("runnerRestartNeeded fails closed when baseline/target is missing, diff fails, or closure cannot be computed", () => {
+  const { dir, base } = makeRunnerRepo();
+
+  // Missing fromSha / toSha / unknown-baseline
+  for (const [a, b] of [[null, base], [base, null], ["", base], ["unknown-baseline", base]]) {
+    const r = runnerRestartNeeded(a, b, { repoRoot: dir });
+    assert.equal(r.needed, true);
+    assert.equal(r.failClosed, true);
+  }
+
+  // Bad commit SHA -> git diff fails -> fail closed
+  const badDiff = runnerRestartNeeded("0".repeat(40), base, { repoRoot: dir });
+  assert.equal(badDiff.needed, true);
+  assert.equal(badDiff.failClosed, true);
+  assert.match(badDiff.reason, /cannot diff/);
+
+  // Dangling import in runner/server.mjs -> closure fails -> fail closed
+  const broken = commit(dir, "broken import", {
+    "runner/server.mjs": 'import { missing } from "./does-not-exist.mjs";\nexport const x = missing;\n',
+  });
+  const badClosure = runnerRestartNeeded(base, broken, { repoRoot: dir });
+  assert.equal(badClosure.needed, true);
+  assert.equal(badClosure.failClosed, true);
+  assert.match(badClosure.reason, /missing runner\/does-not-exist\.mjs/);
+
+  // Missing entry file -> fail closed
+  const missingEntry = runnerRestartNeeded(base, base, { repoRoot: dir, entry: "runner/nonexistent.mjs" });
+  assert.equal(missingEntry.needed, true);
+  assert.equal(missingEntry.failClosed, true);
+  assert.match(missingEntry.reason, /missing entry/);
+
+  // gitBatch throws -> fail closed
+  const batchErr = runnerRestartNeeded(base, base, {
+    repoRoot: dir,
+    gitBatch: () => { throw new Error("cat-file exploded"); },
+  });
+  assert.equal(batchErr.needed, true);
+  assert.equal(batchErr.failClosed, true);
+  assert.match(batchErr.reason, /cat-file exploded/);
+});
+
+test("idea-2975 P2: sync-runtime downgrades unnecessary runner-restart with logged reason, and keeps it when runner closure changed or baseline missing", () => {
+  const { dir, base } = makeRunnerRepo();
+  put(dir, "dist/index.html", "ui");
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: base, dirty: false }));
+
+  // Merge declares runner-restart, but ONLY touches server/serve.mjs (outside runner closure)
+  const tip1 = merge(dir, "unit-server-only", "Merge unit-server-only\n\nLive-Needs: server-restart, runner-restart", {
+    "server/serve.mjs": "export const serve = 'v2';\n",
+  });
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tip1, dirty: false }));
+
+  const { runtime, env } = makeInstall(base);
+  const lines1 = [];
+  const res1 = runSync({ repoRoot: dir, env, log: (l) => lines1.push(l), build: () => assert.fail("no build needed") });
+  assert.equal(res1.synced, true);
+  assert.equal(res1.live.needs["runner-restart"], undefined, "runner-restart must be downgraded to nothing");
+  assert.ok(res1.live.needs["server-restart"]?.length, "server-restart must be kept");
+  assert.equal(res1.live.runnerRestartTrimmed?.trimmed, true);
+  assert.match(lines1.join("\n"), /downgraded runner-restart to none: no file in runner import closure/);
+  assert.doesNotMatch(lines1.join("\n"), /live-needs [0-9a-f]{7}\.\.[0-9a-f]{7}:.*runner-restart/);
+
+  // Verify live-needs.json reflects the downgrade too
+  const persisted = JSON.parse(readFileSync(join(runtime, "live-needs.json"), "utf8"));
+  assert.equal(persisted.live.needs["runner-restart"], undefined);
+  assert.equal(persisted.live.runnerRestartTrimmed?.trimmed, true);
+
+  // Next merge touches server/shared.mjs (inside runner closure) -> runner-restart MUST be kept
+  const tip2 = merge(dir, "unit-shared", "Merge unit-shared\n\nLive-Needs: server-restart, runner-restart", {
+    "server/shared.mjs": 'import { leaf } from "./leaf.mjs";\nexport const shared = leaf + 1;\n',
+  });
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tip2, dirty: false }));
+  const lines2 = [];
+  const res2 = runSync({ repoRoot: dir, env, log: (l) => lines2.push(l), build: () => assert.fail("no build needed") });
+  assert.equal(res2.synced, true);
+  assert.ok(res2.live.needs["runner-restart"]?.length, "runner-restart must be kept when closure file changed");
+  assert.equal(res2.live.runnerRestartTrimmed, undefined);
+  assert.doesNotMatch(lines2.join("\n"), /downgraded runner-restart/);
+  assert.match(lines2.join("\n"), /runner-restart/);
+
+  // Missing baseline -> fail closed (keep runner-restart)
+  const liveNoBase = liveNeedsSince(dir, null, tip2);
+  assert.ok(liveNoBase.needs["runner-restart"]?.length, "missing baseline must fail closed and keep runner-restart");
+});

@@ -9,6 +9,9 @@ import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./restart-coord.mjs";
 import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs";
+import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
+
+export { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded };
 
 const rootDir = resolve(import.meta.dirname, "..");
 
@@ -531,11 +534,34 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
 }
 
 /**
+ * idea-2975 P2: downgrade `runner-restart` to nothing when no file in the runner's static ESM import
+ * closure (from `runner/server.mjs`) changed between `prev` and `head`. Fails closed on any error.
+ */
+function maybeTrimRunnerRestart(repoRoot, prev, head, live, { git, runnerCheck = runnerRestartNeeded } = {}) {
+  const existing = live?.needs?.["runner-restart"];
+  if (!existing?.length) return live;
+  const check = runnerCheck(prev, head, { repoRoot, git });
+  if (check.needed) return live;
+  const needs = { ...live.needs };
+  delete needs["runner-restart"];
+  return {
+    ...live,
+    needs,
+    runnerRestartTrimmed: {
+      trimmed: true,
+      original: existing,
+      reason: check.reason,
+      closureSize: check.closureSize,
+    },
+  };
+}
+
+/**
  * Live needs since the last synced commit, never silently empty. prev..head when prev is an ancestor; after a rebase or
  * force-push, the merge-base..head merges plus whatever the prev..head diff implies (code rolled back is a change too);
  * with no usable baseline (missing/corrupt stamp, prev not in this repo), assume server-restart + runner-restart.
  */
-export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph = importGraph(repoRoot) } = {}) {
+export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph = importGraph(repoRoot), runnerCheck = runnerRestartNeeded } = {}) {
   const conservative = (why) => ({
     ok: true, commits: 0, undeclared: [], unknown: [], buildCommits: [],
     needs: { "runner-restart": [UNKNOWN_BASELINE], "server-restart": [UNKNOWN_BASELINE] },
@@ -543,7 +569,7 @@ export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph =
   });
   if (!prev || !head) return conservative("no readable previous sync stamp");
   const direct = readLiveNeeds(repoRoot, prev, head, { git, graph });
-  if (direct.ok) return direct;
+  if (direct.ok) return maybeTrimRunnerRestart(repoRoot, prev, head, direct, { git, runnerCheck });
   let base;
   let paths;
   try {
@@ -558,7 +584,7 @@ export function liveNeedsSince(repoRoot, prev, head, { git = defaultGit, graph =
   const diffNeeds = inferLiveNeeds(paths, graph);
   for (const n of diffNeeds) (r.needs[n] ??= []).push(label);
   if (diffNeeds.includes("build")) r.buildCommits.push(label);
-  return { ...r, note: `previous sync ${short(prev)} is not an ancestor of HEAD (rebase/force-push): read from merge-base ${short(base)} plus the ${label} diff` };
+  return maybeTrimRunnerRestart(repoRoot, prev, head, { ...r, note: `previous sync ${short(prev)} is not an ancestor of HEAD (rebase/force-push): read from merge-base ${short(base)} plus the ${label} diff` }, { git, runnerCheck });
 }
 
 /** Hash of the uncommitted UI inputs (tracked edits and untracked files); "" when the UI part of the tree is clean. */
@@ -1007,6 +1033,9 @@ function report({ log, range, live, built, dist, pending, dryRun = false }) {
     return `${n} (${ACTION[n]})`;
   });
   log(`[sync-runtime] live-needs ${range}: ${parts.length ? parts.join(", ") : "none"}`);
+  if (live.runnerRestartTrimmed?.trimmed) {
+    log(`[sync-runtime] downgraded runner-restart to none: ${live.runnerRestartTrimmed.reason}`);
+  }
   if (live.note) log(`[sync-runtime] note: ${live.note}`);
   if (live.undeclared.length) {
     const shown = live.undeclared.slice(0, 10).map((u) => `${u.commit}=${u.inferred.join("+") || "none"}`).join(" ");
