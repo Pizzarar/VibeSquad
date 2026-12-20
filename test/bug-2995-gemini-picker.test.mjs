@@ -449,3 +449,46 @@ test("8. M3: cold catalog keeps base model and effort separate in staged switch 
     "gemini-4-carbon-medium",
   );
 });
+
+test("9. M4: Lead staged provider switch carries selected model and Think level through handoff to spawn", async () => {
+  const handoffDraft = await import("../src/handoffDraft.ts");
+  assert.equal(typeof handoffDraft.handoffSpawnOverrides, "function", "handoffSpawnOverrides helper exists");
+
+  const leadProfile = { name: "Lead - Gemini", model: "gemini-4-neon", modeId: "accept-edits", thinkingOptionId: "medium" };
+  const otherProfile = { name: "Lead - Codex", model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high" };
+  const draft = {
+    text: "take over",
+    onSpawned() {},
+    model: "gemini-4-carbon",
+    thinkingOptionId: "high",
+    modeId: "plan",
+  };
+
+  // Matching profile preserves staged model, effort, and mode:
+  assert.deepEqual(
+    handoffDraft.handoffSpawnOverrides(leadProfile, "default", draft, "Lead - Gemini"),
+    { model: "gemini-4-carbon", modeId: "plan", thinkingOptionId: "high" },
+  );
+
+  // Switching to a different profile inside HandoffModal drops the previous profile's staged model/effort:
+  assert.deepEqual(
+    handoffDraft.handoffSpawnOverrides(otherProfile, "default", draft, "Lead - Gemini"),
+    { model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high" },
+  );
+
+  // Verify AgentDrawer, HandoffModal, and paseo.ts wire model + thinkingOptionId end-to-end:
+  const agentDrawerSrc = readFileSync(resolve(ROOT, "src", "AgentDrawer.tsx"), "utf8");
+  assert.match(
+    agentDrawerSrc,
+    /openHandoff\(switchTarget\.profile,\s*\{[\s\S]*?switchTarget\.model[\s\S]*?switchTarget\.thinkingOptionId/,
+    "AgentDrawer openHandoff carries staged model and thinkingOptionId",
+  );
+  const handoffModalSrc = readFileSync(resolve(ROOT, "src", "HandoffModal.tsx"), "utf8");
+  assert.match(handoffModalSrc, /handoffSpawnOverrides\(/, "HandoffModal applies handoffSpawnOverrides");
+  const paseoSrc = readFileSync(resolve(ROOT, "src", "paseo.ts"), "utf8");
+  assert.match(
+    paseoSrc,
+    /runnerSpawn\(\{\s*config:\s*\{[\s\S]*?thinkingOptionId:\s*req\.thinkingOptionId/,
+    "spawnTeamAgent forwards req.thinkingOptionId to runnerSpawn",
+  );
+});

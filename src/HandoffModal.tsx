@@ -1,4 +1,4 @@
-import { createSuccessorSpawn, type HandoffDraft } from "./handoffDraft";
+import { createSuccessorSpawn, handoffSpawnOverrides, type HandoffDraft } from "./handoffDraft";
 import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
 import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -87,6 +87,7 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
   const hasDestination = choices.some(choice => choice.profile.provider !== currentProvider);
   const nextChoice = nextProviderChoice(choices, profile?.provider ?? "", choice => choice.profile.provider);
   const defaults = profile && defaultSpawnConfigFor(profile.provider);
+  const effectiveSpawn = profile ? handoffSpawnOverrides(profile, defaults?.modeId, draft, initialProfileName) : null;
   const next = buildName({
     team: team.id,
     laneId,
@@ -146,9 +147,9 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
       setStep("Spawning successor…");
       const r = await spawnOnce((prompt) => spawnTeamAgent({
         provider: profile.provider,
-        model: profile.model,
-        modeId: profile.modeId ?? defaults.modeId,
-        thinkingOptionId: profile.thinkingOptionId,
+        model: effectiveSpawn?.model,
+        modeId: effectiveSpawn?.modeId,
+        thinkingOptionId: effectiveSpawn?.thinkingOptionId,
         featureValues: profile.featureValues,
         notes: profile.notes,
         approvalPolicy: defaults.approvalPolicy,
@@ -226,7 +227,7 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
           </Field>
           <div className="pills" style={{ margin: "8px 0", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
             {(!pickProvider || profile) && <span className="chip">
-              {profile ? `${profile.model ? `${profile.provider}/${profile.model}` : profile.provider} (${profile.name})` : "No active Lead provider"}
+              {profile ? `${(effectiveSpawn?.model ?? profile.model) ? `${profile.provider}/${effectiveSpawn?.model ?? profile.model}` : profile.provider}${effectiveSpawn?.thinkingOptionId ? ` · ${effectiveSpawn.thinkingOptionId}` : ""} (${profile.name})` : "No active Lead provider"}
             </span>}
             {!pickProvider && profile && nextChoice && (
               <button
