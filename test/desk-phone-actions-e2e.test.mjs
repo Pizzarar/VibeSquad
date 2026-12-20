@@ -7,9 +7,9 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
+import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, shotsDir, cleanupShotsDir, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
 
-const SHOTS = process.env.PHONE_ACTIONS_SHOTS_DIR || path.join(REPO_ROOT, "docs", "shots", "phone-actions");
+const SHOTS = shotsDir("phone-actions");
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 let pw, exe, server, baseUrl, browser, unavailable;
 
@@ -32,7 +32,10 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   browser = await withStepTimeout("chromium.launch", () => pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 }), 47_000);
 });
-after(async () => { await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]); });
+after(async () => {
+  cleanupShotsDir(SHOTS);
+  await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]);
+});
 
 // Hashes must satisfy the real validator (server/owner-actions.mjs validateOwnerActionApproval: 64 lowercase hex).
 const H1 = "a".repeat(64), H2 = "b".repeat(64), H3 = "c".repeat(64);
