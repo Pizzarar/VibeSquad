@@ -293,11 +293,13 @@ function cliHarness(t, teams) {
   const file = join(homeDir, "teams.json");
   writeFileSync(file, JSON.stringify({ teams }, null, 2) + "\n");
   const bodies = [];
+  const requests = [];
   const server = createServer(async (req, res) => {
     let raw = "";
     for await (const c of req) raw += c;
     const body = JSON.parse(raw);
     bodies.push(body);
+    requests.push({ method: req.method, path: req.url });
     const r = await patchTeamsRegistryAsync(body, homeDir);
     res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify(r.body));
   });
@@ -313,7 +315,7 @@ function cliHarness(t, teams) {
     assert.equal(await commandController(flags, { env }, s => { text += s; }), 0);
     return text;
   };
-  return { file, bodies, cli, registry: () => JSON.parse(readFileSync(file, "utf8")) };
+  return { file, bodies, requests, cli, registry: () => JSON.parse(readFileSync(file, "utf8")) };
 }
 
 test("review MEDIUM: --team matches the exact Squad id before a display name; ambiguous names error", async t => {
@@ -417,4 +419,22 @@ test("review MEDIUM3 (sol 4ae872db): implicit --team (VS_TEAM id) resolves exact
   await cli("set-project", "one-chat");
   assert.equal(bodies.at(-1).teamId, "site");
   assert.equal(laneControllerOf("other", "art", registry()), "one-chat");
+});
+
+test("controller set-lane writes an explicit override or restores inheritance", async t => {
+  const { bodies, cli, file, registry, requests } = cliHarness(t, [
+    { id: "site", name: "Website", controller: "one-chat", lanes: [{ id: "art" }] },
+  ]);
+  for (const [value, controller] of [["one_chat", "one-chat"], ["classic", "classic"], ["inherit", null]]) {
+    const revision = teamsRevision(file);
+    const args = value === "classic" ? ["classic", "--lane", "@art"] : ["@art", value];
+    const result = JSON.parse(await cli("set-lane", ...args, "--team", "Website", "--revision", revision, "--json"));
+    assert.deepEqual(requests.at(-1), { method: "PATCH", path: "/api/teams" });
+    assert.deepEqual(bodies.at(-1), { op: "setLaneController", teamId: "site", laneId: "art", controller, revision });
+    assert.equal(result.controller, controller);
+    assert.equal(registry().teams[0].lanes[0].controller, controller ?? undefined);
+  }
+  await assert.rejects(cli("set-lane", "art", "invalid", "--team", "site"), /classic.*one-chat.*inherit/);
+  await assert.rejects(cli("set-lane", "art", "classic", "--lane", "other"), /lane/);
+  assert.equal(bodies.length, 3);
 });

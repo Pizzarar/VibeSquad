@@ -295,7 +295,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -308,6 +308,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   laneLabel: (projectId: string, laneId: string) => string;
   projectLabel?: (projectId: string) => string;
   owner: boolean;
+  controllerFlip?: ReactNode;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;
   workspace: boolean;
@@ -376,6 +377,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
         </div>
         {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
         {owner && <ShellV2Decide />}
+        {!cockpit && controllerFlip}
         {!cockpit && revert}
         {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
         <ShellV2TransportBar key={`transport:${project?.id ?? ""}`} project={project} status={feed.status} error={feed.error}
@@ -404,6 +406,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
       <summary>Navigate</summary>
       <div>
         {cockpit.navigation}
+        {controllerFlip}
         {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
         {revert}
         {classic}

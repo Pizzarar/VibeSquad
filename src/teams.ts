@@ -338,6 +338,35 @@ export async function saveTeamDirection(teamId: string, direction: TeamDirection
   if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Could not save direction.");
 }
 
+/** Flip the project default or pin a lane to the opposite of its current effective controller. */
+export async function saveController(teamId: string, laneId: string | undefined, controller: "classic" | "one-chat"): Promise<void> {
+  if (snapshotTeams().revision === "unknown") await refreshTeams();
+  const { teams, revision } = snapshotTeams();
+  if (revision === "unknown") throw new Error("Project settings are unavailable. Try again.");
+  const team = teams.find(team => team.id === teamId);
+  const lane = laneId === undefined ? undefined : team?.lanes?.find(lane => lane.id === laneId);
+  if (!team || (laneId !== undefined && !lane)) throw new Error("Project or lane settings are unavailable.");
+  const current = lane?.controller ?? team.controller ?? "classic";
+  if (current === controller) return;
+
+  const body = lane ? { op: "setLaneController", teamId, laneId, controller, revision }
+    : { op: "setProjectController", teamId, controller, revision };
+  const res = await fetch("/api/teams", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.ok || res.status === 409) {
+    saveSeq++;
+    await refreshTeams();
+  }
+  if (res.status === 409) throw new Error("Project settings changed. Check the latest settings and try again.");
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Could not change the controller.");
+  const refreshed = getTeams().find(team => team.id === teamId);
+  const actual = lane ? refreshed?.lanes?.find(l => l.id === laneId)?.controller : refreshed?.controller;
+  if (actual !== controller) throw new Error("Controller saved. Waiting for the latest project settings.");
+}
+
 /** Pull the registry from the server; the file wins over the localStorage cache. Returns true if TEAMS changed. */
 export async function refreshTeams(): Promise<boolean> {
   const seq = saveSeq;

@@ -36,7 +36,8 @@ import { openPhoneUsage } from "./phoneUsageStore";
 import { CrunchToggle } from "./CrunchToggle";
 import { PhoneUsageView } from "./PhoneUsageView";
 import { orderViews } from "./projectOrder";
-import { brainstormUsedTokens, type Member, type TeamView } from "./teams";
+import { DeskControllerFlip } from "./DeskControllerFlip";
+import { UNASSIGNED, brainstormUsedTokens, type Member, type TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { Modal } from "./TeamActions";
 import { HandoffModal } from "./HandoffModal";
@@ -54,6 +55,7 @@ type Props = {
   views: TeamView[];
   view: TeamView | undefined;
   onSquad: (id: string) => void;
+  ownerCanFlip?: boolean;
   runnerConn: RunnerConn;
   /** Top-right 🐞 Log Bug pill. E3 passes PhoneBugSheet's trigger here. */
   bugSlot?: ReactNode;
@@ -208,7 +210,7 @@ function useHostStatus(open: boolean): HostStatus | null {
   return st;
 }
 
-export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -290,8 +292,11 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   }, [hasWaivers, ownerActions, feedError, surface, needsYou]);
 
   const shown = effectiveSurface(surface, buddyLane);
-  const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Decide" : "Chat");
   const zones = skyZonesFor(view);
+  const controllerLaneId = shown === "buddy" ? buddyLane : shown === "bugs" ? bugs.laneId
+    : shown === "overlord" || shown === "riffbot" ? zones.hub?.lane.id : null;
+  const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
+  const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Decide" : "Chat");
   const overlordProfile = selectCoordinator(
     coordinatorSwitchChoices(profilesState, "lead", zones.hub?.lane.id ?? ""), undefined, defaultProv,
   )?.name;
@@ -478,6 +483,10 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
               <span className="phone-storybook-name">{view.team.name}</span>
             </button>
           )}
+          {ownerCanFlip && vibe === "boring" && view && view.team.id !== UNASSIGNED.id && <>
+            <DeskControllerFlip key={view.team.id} team={view.team} phone />
+            {controllerLane && <DeskControllerFlip key={`${view.team.id}/${controllerLane.id}`} team={view.team} lane={controllerLane} phone />}
+          </>}
           {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="phone" />}
           <button
             type="button"

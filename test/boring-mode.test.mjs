@@ -17,6 +17,7 @@ const stub = (name, body) => writeFileSync(join(dir, name), `import React from $
 globalThis.__opened = [];
 globalThis.__toasts = [];
 stub("PinIdeas.mjs", "export const showPinToast = (m) => globalThis.__toasts.push(m);");
+stub("DeskControllerFlip.mjs", "export const DeskControllerFlip = () => null;");
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);\nexport const UNASSIGNED = { id: "_unassigned" };\nexport const countsAsNeedsYou = () => false;\nexport const isHiddenLane = (_team, lane) => lane.hidden === true;\nexport const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
