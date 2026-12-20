@@ -427,6 +427,57 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await inspector.getByText("Select a card on the Promise track.").waitFor();
     assert.ok((await inspector.boundingBox()).height < 70);
     assert.equal(await stage.locator("iframe").count(), 0);
+    await stage.getByText("No recent merges in the project log.").waitFor({ timeout: 4000 });
+    assert.ok((await stage.boundingBox()).height > 500);
     if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-no-preview.png"), animations: "disabled" });
+
+    await page.route("**/__vibesquad/health", route => route.fulfill({ json: {
+      ok: true, stale: { built: "80de7725", head: "ac123456", behind: 2 },
+    } }));
+    await page.route("**/__vibesquad/brainstorm-summary?*", route => route.fulfill({ json: { cwd: "/projects/VibeSquad" } }));
+    await page.route("**/__vibesquad/git/status?*", route => {
+      assert.equal(new URL(route.request().url()).searchParams.get("cwd"), "/projects/VibeSquad");
+      return route.fulfill({ json: { isGit: true, currentBranch: "master" } });
+    });
+    await page.route("**/__vibesquad/git/commits?*", route => route.fulfill({ json: { commits: [{
+      sha: "ac12345612345678901234567890123456789012", shortSha: "ac123456", subject: "Land the cockpit shell",
+    }] } }));
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: {
+      projects: [{ projectId: project, playable: [], changes: [
+        { plan: null, entries: [
+          { kind: "merge", at: "2026-12-19T19:00:00Z", text: "Merged the project rail" },
+          { kind: "pass", at: "2026-12-19T22:01:00Z", text: "Preview review passed" },
+        ] },
+        { plan: "docs/PLAN_COCKPIT.md", entries: [
+          { kind: "merge", at: "2026-12-19T22:00:00Z", text: "Merged the cockpit shell" },
+        ] },
+      ] }],
+    } }));
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.reload();
+    await stage.getByText("master", { exact: true }).waitFor();
+    await stage.getByText("Land the cockpit shell", { exact: false }).waitFor();
+    await stage.getByText(/2 commits behind/).waitFor();
+    assert.deepEqual(await stage.getByRole("listitem").allTextContents(), ["Merged the cockpit shell", "Merged the project rail"]);
+    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-1920-checkout.png"), animations: "disabled" });
+    await stage.getByText("Register a preview", { exact: true }).click();
+    await stage.getByText(/vs version register --project vibesquad/).waitFor();
+    await stage.getByText(/vs evidence register --project vibesquad/).waitFor();
+    await stage.getByRole("button", { name: "Open diagnostics" }).click();
+    await page.getByTestId("diagnostics-modal").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("diagnostics-modal").waitFor({ state: "detached" });
+    assert.equal(await stage.getByRole("button", { name: "Open diagnostics" }).evaluate(node => node === document.activeElement), true);
+
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ status: 503 }));
+    await stage.getByRole("button", { name: "Refresh", exact: true }).click();
+    await stage.getByText("Could not check for a playable build.").waitFor();
+    assert.equal(await stage.getByRole("heading", { name: "Project checkout" }).count(), 0);
+    await page.unroute("**/__vibesquad/return?*");
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [{ projectId: project,
+      playable: [{ kind: "version", versionId: "pv_d9fixture", status: "ready", label: "Wave 3 preview", href: baseUrl + "/d9-preview" }],
+    }] } }));
+    await stage.getByRole("button", { name: "Retry" }).click();
+    await stage.frameLocator("iframe").getByText("Wave 3 · Try-first loop").waitFor();
   });
 });
