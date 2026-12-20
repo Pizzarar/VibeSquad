@@ -505,7 +505,7 @@ export function defaultValidateModuleSyntaxBatch(entries) {
 
 const DEP_MANIFEST_RE = /(?:^|\/)(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc)$/i;
 const RUNNER_CONFIG_RE = /(?:^|\/)(?:\.?runner[-_.]?config(?:\.[^/]+)?|runner\.(?:json|ya?ml|toml|ini|env))$/i;
-const RUNNER_NON_RUNTIME_FILES = new Set(["runner/measure.mjs"]);
+const isRunnerHashedMjs = (p) => p.startsWith("runner/") && p.endsWith(".mjs");
 const isTestOrDoc = (p) => /\.test\.[cm]?[jt]sx?$/i.test(p) || /\.md$/i.test(p);
 
 /**
@@ -686,7 +686,10 @@ export function runnerRestartNeeded(fromSha, toSha, {
 
   const unclassifiedRunner = diffPaths.filter((p) => {
     if (RUNNER_CONFIG_RE.test(p)) return true;
-    if (p.startsWith("runner/") && !RUNNER_NON_RUNTIME_FILES.has(p) && !isTestOrDoc(p)) return true;
+    // Align with RR1 (`runner/server.mjs` hashRunnerFiles): every `runner/**/*.mjs` is hashed by RR1,
+    // so never suppress a restart for any changed `.mjs` under `runner/` (including `runner/measure.mjs`).
+    if (isRunnerHashedMjs(p)) return true;
+    if (p.startsWith("runner/") && !isTestOrDoc(p)) return true;
     return false;
   }).sort();
   if (unclassifiedRunner.length) {

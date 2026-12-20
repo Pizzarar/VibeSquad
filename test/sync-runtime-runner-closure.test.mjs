@@ -150,11 +150,17 @@ test("runnerRestartNeeded: runner-imported shared file counts; server-only file 
   assert.equal(r3.failClosed, false);
   assert.deepEqual(r3.changed, ["cli/helper.mjs"]);
 
-  // 4. Unimported runner/measure.mjs + docs changed -> runner restart NOT needed
-  const unimported = commit(dir, "bench + docs", { "runner/measure.mjs": "export const bench = 2;\n", "docs/readme.md": "v2\n" });
-  const r4 = runnerRestartNeeded(cliChange, unimported, { repoRoot: dir });
-  assert.equal(r4.needed, false);
-  assert.equal(r4.failClosed, false);
+  // 4. Unimported runner/measure.mjs changed -> runner restart NEEDED (aligned with RR1's runner/**/*.mjs hash set)
+  const measureChange = commit(dir, "bench change", { "runner/measure.mjs": "export const bench = 2;\n" });
+  const r4 = runnerRestartNeeded(cliChange, measureChange, { repoRoot: dir });
+  assert.equal(r4.needed, true, "runner/measure.mjs is hashed by RR1 and must require runner restart");
+  assert.deepEqual(r4.changed, ["runner/measure.mjs"]);
+
+  // 5. Docs-only change (including runner/README.md, not hashed by RR1) -> runner restart NOT needed
+  const docsOnly = commit(dir, "docs only", { "docs/readme.md": "v2\n", "runner/README.md": "runner docs\n" });
+  const r5 = runnerRestartNeeded(measureChange, docsOnly, { repoRoot: dir });
+  assert.equal(r5.needed, false);
+  assert.equal(r5.failClosed, false);
 });
 
 test("runnerRestartNeeded fails closed when baseline/target is missing, diff fails, or closure cannot be computed", () => {
@@ -306,9 +312,9 @@ test("idea-2975 P2: sync-runtime downgrades inferred unnecessary runner-restart,
   assert.equal(resExplicit.live.runnerRestartTrimmed, undefined);
   assert.doesNotMatch(linesExplicit.join("\n"), /downgraded runner-restart/);
 
-  // 2. Undeclared merge touching only unimported runner/measure.mjs -> inferred runner-restart IS downgraded to none
-  const tipInferred = merge(dir, "unit-inferred-bench", "Merge unit-inferred-bench", {
-    "runner/measure.mjs": "export const bench = 2;\n",
+  // 2. Undeclared merge touching only runner/README.md (not in closure and not hashed by RR1) -> inferred runner-restart IS downgraded to none
+  const tipInferred = merge(dir, "unit-inferred-docs", "Merge unit-inferred-docs", {
+    "runner/README.md": "updated runner docs\n",
   });
   writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tipInferred, dirty: false }));
 
@@ -325,6 +331,16 @@ test("idea-2975 P2: sync-runtime downgrades inferred unnecessary runner-restart,
   const persisted = JSON.parse(readFileSync(join(runtime, "live-needs.json"), "utf8"));
   assert.equal(persisted.live.needs["runner-restart"], undefined);
   assert.equal(persisted.live.runnerRestartTrimmed?.trimmed, true);
+
+  // 2b. Undeclared merge touching runner/measure.mjs (hashed by RR1) -> runner-restart MUST be kept
+  const tipMeasure = merge(dir, "unit-measure", "Merge unit-measure", {
+    "runner/measure.mjs": "export const bench = 3;\n",
+  });
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tipMeasure, dirty: false }));
+  const resMeasure = runSync({ repoRoot: dir, env, log: () => {}, build: () => assert.fail("no build needed") });
+  assert.equal(resMeasure.synced, true);
+  assert.ok(resMeasure.live.needs["runner-restart"]?.length, "runner/measure.mjs must keep runner-restart (RR1 alignment)");
+  assert.equal(resMeasure.live.runnerRestartTrimmed, undefined);
 
   // 3. Undeclared merge touches server/shared.mjs (inside runner closure) -> runner-restart MUST be kept
   const tip2 = merge(dir, "unit-shared", "Merge unit-shared", {
