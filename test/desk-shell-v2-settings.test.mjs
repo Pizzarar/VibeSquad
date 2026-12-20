@@ -59,6 +59,32 @@ test("desktop Settings opens from the cockpit rail and Home and updates scale li
   });
 });
 
+test("Settings stays reachable across the cockpit rail breakpoint", { skip, timeout: 90_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&focus=1`,
+      contextOptions: { viewport: { width: 768, height: 800 } },
+      initScript,
+      routeHandlers: routes("read-only"),
+    });
+    const menu = page.locator(".shell-v2-cockpit-menu");
+    const rail = page.getByRole("navigation", { name: "Projects", exact: true });
+    await rail.getByRole("button", { name: "Settings", exact: true }).waitFor();
+    await menu.getByText("Navigate", { exact: true }).click();
+    const settings = menu.getByRole("button", { name: "Settings", exact: true });
+    assert.equal(await settings.isVisible(), false, "the rail provides Settings at 768px");
+
+    for (const width of [767, 601]) {
+      await page.setViewportSize({ width, height: 800 });
+      assert.equal(await rail.isVisible(), false);
+      assert.equal(await settings.isVisible(), true, `Navigate provides Settings at ${width}px`);
+      const dialog = await checkSettings(page, settings, width);
+      await dialog.getByRole("button", { name: "Done", exact: true }).click();
+      await menu.getByText("Navigate", { exact: true }).click();
+    }
+  });
+});
+
 for (const width of [320, 390]) {
   test(`Android Settings is one tap from the header at ${width}px`, { skip, timeout: 90_000 }, async t => {
     await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
@@ -78,7 +104,9 @@ for (const width of [320, 390]) {
       assert.deepEqual(await cockpit.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab")
         .evaluateAll(tabs => tabs.map(tab => tab.firstChild.textContent)),
         ["Chat", "Try", "Direction", "Decide", "Projects"]);
-      await checkSettings(page, bar.getByRole("button", { name: "Settings", exact: true }), width, true);
+      const dialog = await checkSettings(page, bar.getByRole("button", { name: "Settings", exact: true }), width, true);
+      assert.equal(await dialog.getByTestId("settings-search").evaluate(el => el === document.activeElement), false);
+      assert.ok(await dialog.getByTestId("ui-scale-slider").isVisible());
     });
   });
 }

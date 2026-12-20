@@ -285,8 +285,8 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     const asleep = folders.filter(f => f.asleep);
     let target = asleep.find(f => f.name === getLastFolder(team.id))?.name ?? asleep[0]?.name;
     if (!target) {
-      target = "Backlog";
-      for (let n = 2; folders.some(f => f.name === target); n++) target = `Backlog ${n}`;
+      target = SLEEP_FOLDER_NAME;
+      for (let n = 2; folders.some(f => f.name === target); n++) target = `${SLEEP_FOLDER_NAME} ${n}`;
       await changeFolder({ op: "createFolder", name: target, asleep: true });
     }
     await changeFolder({ op: "setTeamFolder", teamId: team.id, folder: target });
