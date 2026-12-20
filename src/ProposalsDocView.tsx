@@ -2,6 +2,9 @@ import { messageSource } from "./contextChipLogic";
 import { SourceChatChip } from "./ContextChip";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { refreshLaneStages } from "./LaneStageBadges";
+import { resolveLaneQuery } from "./identity";
+import { getTeams, useTeams } from "./teams";
+import { isHubLane } from "../server/lane-pure.mjs";
 import type { DocDiff, LaneProposals, LaneProposalStage, LessonEntry, ProposalRecord } from "./proposalsViewTypes";
 import { buildEligible, DEFAULT_PROPOSAL_VIEW_MODE, filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, proposalViewKey, summarizeDocDiff,
   type ProposalViewMode, type ViewProposal } from "./proposalsViewLogic";
@@ -151,6 +154,12 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
   initialMode?: ProposalViewMode;
   onDirtyChange: (dirty: boolean) => void;
 }) {
+  useTeams();
+  const teams = getTeams();
+  const project = team ? teams.find(item => item.id === team) : undefined;
+  const hit = resolveLaneQuery(lane, team ? (project ? [project] : []) : teams);
+  const teamScope = owner && hit && !("ambiguous" in hit) && !hit.stale && isHubLane(hit.team, hit.lane)
+    ? hit.team.id : undefined;
   const [data, setData] = useState<ProposalResponse>();
   const [mode, setMode] = useState<ProposalViewMode | undefined>(initialMode);
   const [defaultMode, setDefaultMode] = useState<ProposalViewMode>(DEFAULT_PROPOSAL_VIEW_MODE);
@@ -164,7 +173,9 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
   useEffect(() => {
     const controller = new AbortController();
     const init = { signal: controller.signal };
-    request<ProposalResponse>(`proposals?${docQuery(lane, team)}`, init)
+    const query = docQuery(lane, teamScope || team);
+    if (teamScope) query.set("scope", "team");
+    request<ProposalResponse>(`proposals?${query}`, init)
       .then((value) => { if (!controller.signal.aborted) setData(value); })
       .catch((e: Error) => { if (!controller.signal.aborted) setError(e.message); });
     request<{ lessons: LessonEntry[] }>("lessons?category=presentation", init)
@@ -173,7 +184,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
       })
       .catch(() => {}); // Keep the current default when lessons cannot be loaded.
     return () => controller.abort();
-  }, [lane, team]);
+  }, [lane, team, teamScope]);
 
   const startEdit = (kind: RecordKind, proposal?: Edit["proposal"], record?: { id: string } & object) => {
     const original = Object.fromEntries(FIELDS[kind].map(({ key, options }) => {

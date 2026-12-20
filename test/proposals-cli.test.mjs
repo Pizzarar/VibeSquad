@@ -125,3 +125,13 @@ test("proposal CLI reports bad usage and API errors on stderr", async () => {
   writeFileSync(join(dir, "PROPOSALS.json"), "{");
   await fails(["list", "--lane", "art", "--team", "alpha", "--json"], /409: Cannot read PROPOSALS.json/);
 });
+
+test("proposal list on the hub stays lane-scoped", async () => {
+  const hub = ["--lane", "alpha", "--team", "alpha"];
+  await json(["set", "hub-draft", "--title", "Hub draft", ...hub]);
+  await json(["set", "feature-draft", "--title", "Feature draft", ...scope]);
+  const result = await json(["list", ...hub]);
+  assert.equal(result.scope, undefined);
+  assert.equal(result.laneId, "alpha");
+  assert.deepEqual(result.proposals.map(p => p.id), ["hub-draft"]);
+});

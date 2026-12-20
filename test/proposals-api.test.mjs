@@ -165,14 +165,21 @@ test("Desk includes hub and feature proposals and authorizes the selected lane",
   for (const scope of [hub, feature, { team: "beta", lane: "core" }]) {
     await request(owner, 200, { body: { ...scope, action: "upsert-proposal", patch: { id: "shared", title: scope.lane, promise } } });
   }
-  for (const query of [hub, { team: "alpha", lane: "_desk" }, { team: "alpha", scope: "team" }]) {
+  for (const query of [hub, { teamId: "alpha", laneId: "alpha" }]) {
+    const plainHub = await request(owner, 200, { query });
+    assert.equal(plainHub.laneId, "alpha");
+    assert.equal(plainHub.scope, undefined);
+    assert.deepEqual(plainHub.proposals.map(p => p.title), ["alpha"]);
+  }
+  const project = { ...hub, scope: "team" };
+  for (const query of [project, { ...project, lane: "_desk" }, { team: "alpha", scope: "team" }]) {
     const result = await request(owner, 200, { query });
     assert.deepEqual(result.proposals.filter(p => p.id === "shared").map(p => [p.laneId, p.title]), [
       ["alpha", "alpha"], ["art", "art"],
     ]);
   }
   assert.equal(JSON.parse(readFileSync(join(artCheckout, "docs", "lanes", "art", "PROPOSALS.json"))).laneId, "art");
-  assert.deepEqual((await request(owner, 200, { query: hub })).unreadableLanes, ["broken"]);
+  assert.deepEqual((await request(owner, 200, { query: project })).unreadableLanes, ["broken"]);
   const single = await request(owner, 200, { query: feature });
   assert.deepEqual(single.proposals.map(p => p.title), ["art"]);
   await request(agent("hub"), 403, { query: { ...hub, scope: "team" } });
@@ -181,7 +188,7 @@ test("Desk includes hub and feature proposals and authorizes the selected lane",
   for (const [operation, state] of [["/authorize", "authorized"], ["/revoke-authorization", "revoked"]]) {
     for (const headers of [agent("lead"), tester, {}]) await request(headers, 403, { operation, body });
     await request(owner, 200, { operation, body });
-    const { proposals } = await request(owner, 200, { query: hub });
+    const { proposals } = await request(owner, 200, { query: project });
     assert.equal(proposals.find(p => p.id === "shared" && p.laneId === "art").authorizationState, state);
     assert.equal(proposals.find(p => p.id === "shared" && p.laneId === "alpha").authorizationState, "none");
   }
@@ -189,7 +196,7 @@ test("Desk includes hub and feature proposals and authorizes the selected lane",
     kind: "explore", sourceRef: "message:rn-111/123", text: "Try touch input too" };
   await request(agent("lead"), 403, { operation: "/apply", body: apply });
   await request(owner, 200, { operation: "/apply", body: apply });
-  const { proposals } = await request(owner, 200, { query: hub });
+  const { proposals } = await request(owner, 200, { query: project });
   assert.equal(proposals.find(p => p.id === "shared" && p.laneId === "art").sourceRefs[0].text, apply.text);
   assert.equal(proposals.find(p => p.id === "shared" && p.laneId === "alpha").sourceRefs, undefined);
   for (const query of [{ ...hub, lane: "../art" }, { ...hub, team: "../alpha", scope: "team" }]) {
@@ -203,9 +210,11 @@ test("project id resolves an explicit Desk hub without broadening a named featur
   await request(owner, 200, { body: { team, lane: "_desk", ...proposal("hub-draft") } });
   for (const lane of ["_desk", "beta"]) {
     const listed = await request(owner, 200, { query: { team, lane } });
-    assert.equal(listed.teamId, team);
     assert.equal(listed.laneId, "_desk");
-    assert.deepEqual(listed.proposals.map(p => p.laneId), ["_desk", "core"]);
+    assert.deepEqual(listed.proposals.map(p => p.id), ["hub-draft"]);
+    const project = await request(owner, 200, { query: { team, lane, scope: "team" } });
+    assert.equal(project.teamId, team);
+    assert.deepEqual(project.proposals.map(p => p.laneId), ["_desk", "core"]);
   }
   const feature = await request(owner, 200, { query: { team, lane: "core" } });
   assert.equal(feature.laneId, "core");

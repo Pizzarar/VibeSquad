@@ -30,10 +30,11 @@ const registry = {
 
 async function api(route, state) {
   const req = route.request();
-  const { pathname } = new URL(req.url());
+  const { pathname, searchParams } = new URL(req.url());
   if (pathname === "/api/teams") return route.fulfill({ json: registry });
   if (pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, localAccess: state.access } });
   if (pathname === "/__vibesquad/proposals" && req.method() === "GET") {
+    assert.equal(searchParams.has("scope"), false);
     return route.fulfill({ json: { ok: true, proposals: state.proposals, stage: state.stage } });
   }
   if (pathname === "/__vibesquad/lessons") return route.fulfill({ json: { ok: true, lessons: [] } });
@@ -202,6 +203,7 @@ for (const width of [1920, 320]) {
           if (path === "/__vibesquad/proposals" && req.method() === "GET") {
             assert.equal(url.searchParams.get("lane"), "studio");
             assert.equal(url.searchParams.get("team"), "studio");
+            assert.equal(url.searchParams.get("scope"), "team");
             return route.fulfill({ json: { ok: true, scope: "team", teamId: "studio", laneId: "studio", proposals: [hub, { ...feature, authorizationState: feature.buildAuthorization?.revokedAt ? "revoked" : feature.buildAuthorization ? "authorized" : "none" }] } });
           }
           if (path.startsWith("/__vibesquad/proposals") && req.method() === "POST") {

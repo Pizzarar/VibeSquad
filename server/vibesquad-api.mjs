@@ -1467,9 +1467,7 @@ function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
 
-function listTeamProposals(req, res, team, rootDir) {
-  const hub = (team.lanes ?? []).find(lane => !isRemovedLane(lane) && isHubLane(team, lane));
-  const laneId = hub?.id ?? team.id;
+function listTeamProposals(req, res, team, laneId, rootDir) {
   const lanes = new Map((team.lanes ?? []).filter(lane => !isRemovedLane(lane)).map(lane => [lane.id, lane]));
   if (!lanes.has(laneId)) lanes.set(laneId, { id: laneId });
 
@@ -1554,11 +1552,14 @@ export async function handleProposals(req, res, caller, rootDir, operation, opts
       if ((teamId && !TEAM_ID.test(teamId)) || (!TEAM_ID.test(lane) && !(dispatchCheck && lane.startsWith("@")))) {
         return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
       }
-      const team = hit?.team ?? scopedTeam;
-      if (list && (teamScope || deskAlias || (team && isHubLane(team, hit?.lane ?? { id: lane })))) {
+      if (teamScope || deskAlias) {
         if (registry.faulted) return sendJson(res, 409, { ok: false, error: "Ambiguous registry" });
-        if (!team) return sendJson(res, 404, { ok: false, error: "Unknown Squad" });
-        return listTeamProposals(req, res, team, rootDir);
+        if (!scopedTeam) return sendJson(res, 404, { ok: false, error: "Unknown Squad" });
+        const hub = scopedTeam.lanes?.find(item => !isRemovedLane(item) && isHubLane(scopedTeam, item));
+        const hubId = hub?.id ?? scopedTeam.id;
+        if (teamScope) return listTeamProposals(req, res, scopedTeam, hubId, rootDir);
+        teamId = scopedTeam.id;
+        lane = hubId;
       }
     }
 
