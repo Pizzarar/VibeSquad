@@ -2399,16 +2399,15 @@ export class Runner {
   _resume(id, fallbackSpec = null, { promptless = false, yieldHolds = true, owner = false } = {}) {
     const spec = this._parkedSpec(id) ?? this._lostSpec(id) ?? this._unstartedPlan(id)?.spec ?? fallbackSpec; // fresh from the log: picks up a config change made while the job waited
     if (!spec) return null;
-    if (!spec.resume) {
-      const attested = attestedModelOf(spec.meta);
-      const attestedEffort = attestedEffortOf(spec.meta);
-      const launchEffort = spec.meta?.thinkingOptionId ?? null;
-      if (attested && !attestedModelMatches(attested, spec.model, spec.provider, { attestedEffort, actualEffort: launchEffort })) {
-        const msg = `refused unstarted launch: model "${spec.model || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
-        this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
-        this.store.append(id, 'exit', { code: null, error: msg });
-        return null;
-      }
+    // idea-3024 H2: enforce attested (model, effort) on both resumed and unstarted launches.
+    const attested = attestedModelOf(spec.meta);
+    const attestedEffort = attestedEffortOf(spec.meta);
+    const launchEffort = spec.meta?.thinkingOptionId ?? null;
+    if (attested && !attestedModelMatches(attested, spec.model, spec.provider, { attestedEffort, actualEffort: launchEffort })) {
+      const msg = `refused ${spec.resume ? 'resumed' : 'unstarted'} launch: model "${spec.model || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
+      this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
+      this.store.append(id, 'exit', { code: null, error: msg });
+      return null;
     }
     this._requireCwd(spec.cwd); // idea-1198: before _makeRoom and the 'starting' status
     if (!this._makeRoom(id, { yieldHolds, owner })) throw new Error('no live process slot free');
@@ -2632,8 +2631,25 @@ export class Runner {
   // Meta changes (rename, labels) are events too, so the log stays the single source of truth.
   updateMeta(id, patch = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
-    const apply = () => this.store.append(id, 'meta', { patch: pickMeta(patch) });
-    return patch.model ? this._withBudget(id, patch.model, apply) : apply();
+    const clean = pickMeta(patch);
+    // idea-3024 H2: refuse (403) a meta write that changes thinkingOptionId or model incompatibly on an attested record.
+    if (clean.model !== undefined || clean.thinkingOptionId !== undefined) {
+      const f = this._fold(id);
+      const attested = attestedModelOf(f?.meta);
+      if (attested) {
+        const attestedEffort = attestedEffortOf(f?.meta);
+        const nextModel = clean.model !== undefined ? clean.model : (f.meta?.model ?? f.created?.model);
+        const nextEffort = clean.thinkingOptionId !== undefined ? clean.thinkingOptionId : (f.meta?.thinkingOptionId ?? null);
+        if (!attestedModelMatches(attested, nextModel, f.created?.provider, { attestedEffort, actualEffort: nextEffort })) {
+          throw Object.assign(
+            new Error(`cannot change model/effort via meta for attested Review agent (attested=${attested}${attestedEffort ? `, effort=${attestedEffort}` : ''}, requested=${nextModel}${nextEffort ? `, effort=${nextEffort}` : ''})`),
+            { status: 403 },
+          );
+        }
+      }
+    }
+    const apply = () => this.store.append(id, 'meta', { patch: clean });
+    return clean.model ? this._withBudget(id, clean.model, apply) : apply();
   }
 
   /**

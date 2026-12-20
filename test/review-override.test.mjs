@@ -1343,3 +1343,72 @@ test("idea-3024: runner session-start, queued launch, and setConfig enforce atte
   assert.equal(qStarts.length, 1);
   assert.ok(qRunner.timeline(qRevId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
 });
+
+test("idea-3024 H2: /meta refuses (403) incompatible thinkingOptionId/model on attested Review and resumed launches enforce attestation", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { createServer } = await import("../runner/server.mjs");
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-3024-h2-"));
+  const starts = [];
+  const parkableAdapter = {
+    canPark: true,
+    start({ id, model: m, meta: mta, resume, emit, onExit }) {
+      starts.push({ id, model: m, effort: mta?.thinkingOptionId ?? null, resume: resume ?? null });
+      let killed = false;
+      return {
+        pid: 9600 + starts.length,
+        send() {
+          if (killed) return;
+          emit("status", { status: "running" });
+          emit("session", { sessionId: resume || `sess-${id}`, model: `${m}-${mta?.thinkingOptionId ?? "high"}` });
+          emit("status", { status: "idle" });
+        },
+        cancel() {},
+        kill() { killed = true; onExit({ code: 0 }); },
+      };
+    },
+  };
+  const runner = new Runner({ dir: rDir, adapters: { "antigravity-cli": parkableAdapter }, parkGraceMs: 60_000, bgProbe: null });
+  const srv = createServer(runner, "tok-h2", { owner: "test" });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  t.after(() => { srv.close(); runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  const postMeta = (agentId, body) => fetch(`http://127.0.0.1:${port}/agents/${agentId}/meta`, {
+    method: "POST",
+    headers: { authorization: "Bearer tok-h2", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  const revId = runner.create({
+    provider: "antigravity-cli", model: "gemini-4-neon", cwd: rDir, prompt: "tier a review",
+    meta: {
+      team, lane, role: "worker", profile: "Review", thinkingOptionId: "high",
+      labels: { "vs.attested-model": "gemini-4-neon", "vs.attested-effort": "high", "vs.attested-tier-a": "pass" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(starts.length, 1);
+
+  // /meta refuses incompatible thinkingOptionId (downgrade or clear) and incompatible model with 403.
+  const r1 = await postMeta(revId, { thinkingOptionId: "low" });
+  assert.equal(r1.status, 403);
+  const r2 = await postMeta(revId, { thinkingOptionId: null });
+  assert.equal(r2.status, 403);
+  const r3 = await postMeta(revId, { model: "gemini-4-neon-low" });
+  assert.equal(r3.status, 403);
+  // Benign meta write and compatible effort are still allowed.
+  const rOk = await postMeta(revId, { name: "Review - renamed", thinkingOptionId: "high" });
+  assert.equal(rOk.status, 202);
+
+  // Park the agent, then tamper out-of-band in the log to lower thinkingOptionId.
+  runner.park(revId);
+  runner.store.append(revId, "meta", { patch: { thinkingOptionId: "low" } });
+
+  // Resumed launch must enforce attested (model, effort) and refuse without starting a second process.
+  runner.send(revId, "follow-up after park");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(starts.length, 1, "resumed launch blocked before adapter.start");
+  assert.ok(runner.timeline(revId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH" && /resumed launch/.test(e.message)));
+});
