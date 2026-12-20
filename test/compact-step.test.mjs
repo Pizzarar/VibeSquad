@@ -34,8 +34,8 @@ function makeRunner(mode = "ok") {
     subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
     emit(ev) { for (const l of listeners) l(ev); },
     async updateAgent(id, { labels }) { const a = agents.get(id); if (a && labels) a.labels = { ...a.labels, ...labels }; }, // runner fold: key-by-key merge
-    async sendAgentPrompt(id, text) {
-      sent.push({ id, text });
+    async sendAgentPrompt(id, text, opts) {
+      sent.push({ id, text, ...opts });
       if (!text.startsWith("/compact")) return;
       if (runner.mode === "fail") throw new Error("runner down");
       if (runner.mode === "timeout") return;
@@ -93,6 +93,7 @@ test("buddy: compaction under the cap -> no restart, same id, outcome in its own
   await tick(250);
   assert.equal(restarts.length, 0);
   assert.deepEqual(compacts(r).map((s) => s.text), [`/compact ${BUDDY_COMPACT_FOCUS}`]);
+  assert.equal(compacts(r)[0].serverPing, true);
   assert.ok(r.agents.get("rn-b").labels[COMPACTED_AT_LABEL]);
   assert.match(laneLog(), /compact-step buddy agent=rn-b outcome=ok before=151000 after=40000/);
   w.stop();

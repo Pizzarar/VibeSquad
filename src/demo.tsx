@@ -120,9 +120,13 @@ CAST.push(
 // slam him into the Overlord and land the takeover. Also a needs-you Bug Runner so the Boring Desk's three tiles have states.
 // Off by default: the plain demo's hub is idle ("Spin Up RiffBot").
 if (typeof location !== "undefined" && new URLSearchParams(location.search).has("riff")) {
+  const geminiModels = ["gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen"].flatMap(base =>
+    (base === "gemini-4-carbon" ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"])
+      .map(effort => `${base}-${effort}`));
   CAST.push(
     { id: "demo-hub-riff", who: "opus", title: "RiffBot · VibeSquad hub", status: "running", labels: vs({ role: "brainstorm", lane: "riffbot" }), used: 40_000, ago: 1 },
-    { id: "demo-hub-overlord", who: "neon", title: "★ OVERLORD · VibeSquad hub", status: "running", labels: vs({ role: "lead", lane: "riffbot" }), used: 60_000, ago: 1 },
+    { id: "demo-hub-overlord", who: "neon", title: "★ OVERLORD · VibeSquad hub", status: "running", labels: vs({ role: "lead", lane: "riffbot" }), used: 60_000, ago: 1,
+      extra: { offered: { models: geminiModels } } },
     { id: "demo-bugs", who: "neon", title: "Bug Runner · triage", labels: vs({ role: "brainstorm", lane: "bug-chaser", "needs-you": "pick", "needs-you-reason": "Pick the batch to sweep" }), used: 12_000, ago: 2 },
   );
 }

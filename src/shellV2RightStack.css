@@ -146,6 +146,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   }
 }
 @media (min-width: 1091px) {
+  html[data-vibe="boring"] .shell-v2-cockpit-grid > .shell-v2-right-stack {
+    /* The cockpit grid already accounts for the bottom safe-area inset. */
+    padding-block-end: 0;
+  }
   .shell-v2-cockpit-grid .shell-v2-right-toggle {
     display: none;
   }

@@ -19,11 +19,15 @@ function setup(over = {}) {
   let t = over.startAt ?? 1_000_000;
   const sent = [];
   const logs = [];
+  const sendOptions = [];
   const agents = over.agents ?? [ag("L", "lead", "bug"), ag("OV", "lead", "vs")];
   const kick = createIdleLaneKick({
     teams: () => TEAMS,
     listAgents: async () => agents,
-    send: async (id, text) => sent.push({ id, text }),
+    send: async (id, text, opts) => {
+      sent.push({ id, text });
+      sendOptions.push(opts);
+    },
     log: (e) => logs.push(e.text),
     now: () => t,
     armedOwners: async () => new Set(),
@@ -31,7 +35,7 @@ function setup(over = {}) {
     openWork: () => ["unit-x: do thing"],
     ...over.deps,
   });
-  return { kick, sent, logs, agents, advance: (ms) => (t += ms) };
+  return { kick, sent, logs, agents, sendOptions, advance: (ms) => (t += ms) };
 }
 
 function setupQuietHours(startAt, overrides = {}, inbox) {
@@ -79,6 +83,7 @@ test("quiet hours suppress escalation without consuming it", async () => {
   assert.equal((await s.kick.tick())[0].action, "escalate");
   assert.deepEqual(s.sent.map(({ id }) => id), ["L", "OV"]);
   assert.equal(s.logs.at(-1), "idle-escalate lane=bug item=unit-x: do thing");
+  assert.deepEqual(s.sendOptions, [{ serverPing: true }, { serverPing: true }]);
 });
 
 for (const [name, overrides] of [

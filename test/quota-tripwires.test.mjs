@@ -175,6 +175,7 @@ test("burn delivery: push (kind usage-alert), Overlord send, one log metric, no 
   const send = r.calls.filter((c) => c[0] === "send");
   assert.equal(send.length, 1);
   assert.equal(send[0][1], "rn-aaa111");
+  assert.equal(send[0][3], "--server-ping");
   const metric = r.calls.filter((c) => c[0] === "log");
   assert.equal(metric.length, 1);
   assert.equal(metric[0][1], "metric");

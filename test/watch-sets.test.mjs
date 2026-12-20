@@ -1381,7 +1381,7 @@ async function pluginHarness(sb, agents, extra = {}) {
           extra.onRefresh?.(id);
           return agents.has(id) ? { agent: agents.get(id) } : null;
         },
-        send: async (text) => void sent.push({ to: id, text }),
+        send: async (text, opts) => void sent.push({ to: id, text, serverPing: opts?.serverPing }),
         archive: async () => {},
         detach: async () => {},
         timeline: { refetch: async () => ({ entries: extra.timelineFor?.(id) ?? [] }) },
@@ -1446,6 +1446,7 @@ test(
       const pings = toLead.filter((s) => s.text.includes(`Watch ${id}`));
       assert.equal(pings.length, 1, JSON.stringify(toLead));
       assert.match(pings[0].text, /complete: all 2 items done/);
+      assert.equal(pings[0].serverPing, true);
       const normal = toLead.filter((s) => s.text.startsWith("New team log event"));
       assert.equal(normal.length, 1, JSON.stringify(toLead));
       assert.match(normal[0].text, /\[done\] PASS: w3 unwatched\. Run/, "only the unwatched entry, no (+N more)");

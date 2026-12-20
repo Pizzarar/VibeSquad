@@ -87,7 +87,12 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       const textarea = await draft.boundingBox();
       const bounds = await stack.boundingBox();
       const send = await chat.getByRole("button", { name: "Send", exact: true }).boundingBox();
-      assert.ok(textarea.width >= .55 * bounds.width, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
+      const picker = chat.getByRole("button", { name: /Model:.*Thinking:/ });
+      await picker.waitFor({ timeout: 5000 });
+      const pickerBox = await picker.boundingBox();
+      assert.ok(pickerBox.width >= 24 && pickerBox.height >= 24);
+      assert.ok(Math.abs(pickerBox.y + pickerBox.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
+      assert.ok(textarea.width >= 98, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
       assert.ok(send.x >= bounds.x && send.x + send.width <= bounds.x + bounds.width);
       assert.ok(Math.abs(send.y + send.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
       const messages = await chat.locator(".timeline").boundingBox();
@@ -160,17 +165,64 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     for (const [width, height] of [[2560, 1369], [1920, 1080], [1600, 900]]) {
       await page.setViewportSize({ width, height });
       await checkComposer(width);
-      const voidShare = await log.evaluate(node => {
-        const viewport = node.getBoundingClientRect();
-        const rows = Array.from(node.children)
-          .filter(row => row.textContent.trim() && !row.matches(".tl-jump-bottom"))
-          .map(row => row.getBoundingClientRect());
-        const start = Math.max(viewport.top, Math.min(...rows.map(row => row.top)));
-        const end = Math.min(viewport.bottom, Math.max(...rows.map(row => row.bottom)));
-        return 1 - Math.max(0, end - start) / viewport.height;
+      const layouts = await log.evaluate(node => {
+        const composer = node.closest(".drawer").querySelector(".composer");
+        const column = node.closest(".shell-v2-right-stack");
+        function measure() {
+          const viewport = node.getBoundingClientRect();
+          const rows = [...node.children].filter(row => row.textContent.trim() && !row.matches(".tl-jump-bottom"))
+            .map(row => row.getBoundingClientRect());
+          const firstVisible = rows.find(row => row.bottom > viewport.top && row.top < viewport.bottom);
+          return {
+            below: Math.round(column.getBoundingClientRect().bottom - composer.getBoundingClientRect().bottom),
+            above: firstVisible ? Math.round(Math.max(0, firstVisible.top - viewport.top)) : Infinity,
+            trailing: Math.round(viewport.bottom - rows.at(-1).bottom),
+            height: Math.round(viewport.height),
+            scrollRange: node.scrollHeight - node.clientHeight,
+          };
+        }
+        const demo = measure();
+        const rows = [...node.childNodes];
+        const scrollTop = node.scrollTop;
+        function message(index) {
+          const row = document.createElement("div");
+          row.className = "tl tl-assistant";
+          row.textContent = `Overlord reply ${index}`;
+          return row;
+        }
+        const notice = document.createElement("div");
+        notice.className = "tl tl-note muted";
+        notice.textContent = "No messages in this session yet. Send a message below to start.";
+        try {
+          node.replaceChildren(notice);
+          const empty = measure();
+          node.replaceChildren(message(1));
+          const short = measure();
+          node.replaceChildren(...Array.from({ length: 80 }, (_, index) => message(index)));
+          const scrollRange = node.scrollHeight - node.clientHeight;
+          node.scrollTop = scrollRange;
+          const long = measure();
+          node.scrollTop = 0;
+          const longTop = measure();
+          return { demo, empty, short, long, longTop };
+        } finally {
+          node.replaceChildren(...rows);
+          node.scrollTop = scrollTop;
+        }
       });
-      t.diagnostic(`${width}x${height}: ${(100 * voidShare).toFixed(1)}% blank space above and below chat rows`);
-      assert.ok(voidShare <= .15, `chat void share at ${width}x${height}: ${voidShare}`);
+      for (const [thread, { below, above }] of Object.entries(layouts)) {
+        t.diagnostic(`${width}x${height} ${thread}: ${below}px below composer, ${above}px above first visible row`);
+        assert.ok(below >= 0 && below <= 24, `${width}x${height} ${thread}: ${below}px below composer`);
+        assert.ok(above <= 16, `${width}x${height} ${thread}: ${above}px above first visible row`);
+      }
+      for (const thread of [layouts.empty, layouts.short]) {
+        assert.ok(thread.height > 0 && thread.height <= 100);
+        assert.equal(thread.scrollRange, 0);
+        assert.ok(thread.trailing >= 0 && thread.trailing <= 24);
+      }
+      assert.ok(layouts.long.height >= layouts.demo.height - 1);
+      assert.ok(layouts.long.scrollRange > 0);
+      assert.ok(layouts.long.trailing >= 0 && layouts.long.trailing <= 24);
       if (width === 1600) {
         assert.ok(await desktopStrip.evaluate(strip => {
           const squad = strip.querySelector("#station-tab-squad")?.getBoundingClientRect();
@@ -178,24 +230,50 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         }), "Squad fits in the desktop station strip at 1600px");
       }
       if (chatShots) {
-        await stack.screenshot({ path: join(chatShots, `chat-${width}x${height}.png`), animations: "disabled" });
+        await chat.locator(".composer-row").screenshot({ path: join(chatShots, `chat-${width}x${height}.png`), animations: "disabled" });
       }
     }
     await page.setViewportSize({ width: 1920, height: 1080 });
-    const emptyHeight = await log.evaluate(node => {
-      // The demo always has chat history. Measure the same layout with the empty notice.
-      const rows = Array.from(node.childNodes);
-      const notice = document.createElement("div");
-      notice.className = "tl tl-note muted";
-      notice.textContent = "No messages in this session yet. Send a message below to start.";
-      node.replaceChildren(notice, document.createElement("div"));
-      try {
-        return node.getBoundingClientRect().height;
-      } finally {
-        node.replaceChildren(...rows);
-      }
-    });
-    assert.ok(emptyHeight > 0 && emptyHeight <= 100, `empty timeline height: ${emptyHeight}px`);
+    const picker = chat.getByRole("button", { name: /Model:.*Thinking:/ });
+    await draft.focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await picker.evaluate(button => document.activeElement === button));
+    await page.keyboard.press("Enter");
+    const config = page.getByRole("dialog", { name: "Composer controls" });
+    const model = config.getByRole("combobox", { name: "Model" });
+    const effort = config.getByRole("combobox", { name: "Thinking" });
+    assert.ok(await model.evaluate(select => document.activeElement === select));
+    for (const control of [model, effort]) {
+      const { width, height } = await control.boundingBox();
+      assert.ok(width >= 24 && height >= 24);
+    }
+    const newModel = "gemini-4-carbon";
+    assert.notEqual(await model.inputValue(), newModel);
+    await model.selectOption(newModel);
+    assert.equal(await config.getByText("Think", { exact: true }).count(), 1);
+    assert.equal(await effort.count(), 1);
+    assert.equal(await config.getByRole("combobox").count(), 2);
+    assert.equal(await effort.locator("option[value='high']").count(), 1);
+    await effort.selectOption("high");
+    assert.ok((await picker.getAttribute("aria-label")).includes(newModel));
+    assert.match(await picker.getAttribute("aria-label"), /Thinking: high$/);
+    await page.keyboard.press("Escape");
+    assert.equal(await config.count(), 0);
+    assert.ok(await picker.evaluate(button => document.activeElement === button));
+    await picker.click();
+    assert.equal(await model.inputValue(), newModel);
+    assert.equal(await effort.inputValue(), "high");
+    await model.selectOption("__custom__");
+    await config.getByTestId("drawer-model-input").fill("discard-this-model");
+    await page.keyboard.press("Escape");
+    await model.waitFor();
+    assert.ok((await picker.getAttribute("aria-label")).includes(newModel));
+    await model.focus();
+    await page.keyboard.press("Escape");
+    await chat.getByRole("button", { name: "Hide chat" }).click();
+    await chat.getByRole("button", { name: "Open chat" }).click();
+    assert.ok((await picker.getAttribute("aria-label")).includes(newModel));
+    assert.match(await picker.getAttribute("aria-label"), /Thinking: high$/);
     const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
     const gridShots = process.env.VS_TEST_D9_SHOTS;
     const lanes = grid.getByRole("navigation", { name: "Project lanes" });

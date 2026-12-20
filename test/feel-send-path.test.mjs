@@ -74,7 +74,7 @@ test("two identical pending sends need two daemon entries", () => {
   assert.deepEqual(reconciledIds(getPending(), [e(10), e(20)]).sort(), [a, b].sort());
 });
 
-test("failed send keeps the text with the error, is not reconciled, and can retry or dismiss", () => {
+test("failed send keeps the text with the error and can retry or dismiss before a matching echo", () => {
   resetPending();
   const id = addPending("a1", "keep me", 5000);
   failPending(id, "daemon down");
@@ -82,8 +82,8 @@ test("failed send keeps the text with the error, is not reconciled, and can retr
   assert.equal(p.state, "failed");
   assert.equal(p.error, "daemon down");
   assert.equal(p.text, "keep me");
-  assert.deepEqual(reconciledIds(getPending(), [{ item: { type: "user_message", text: "keep me" }, timestamp: new Date(6000).toISOString() }]), []);
-  const r = retryPending(id, 7000);
+  assert.deepEqual(reconciledIds(getPending(), [{ item: { type: "user_message", text: "another message" }, timestamp: new Date(6000).toISOString() }]), []);
+  const r = retryPending(id);
   assert.equal(r.text, "keep me");
   assert.equal(getPending()[0].state, "pending");
   assert.equal(getPending()[0].error, undefined);

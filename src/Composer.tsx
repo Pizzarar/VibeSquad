@@ -682,7 +682,7 @@ export function Composer({
         />
       )}
       {prompts}
-      <div className={boringConfig ? "composer-row boring-composer-row" : "composer-row"}>
+      <div className={boringConfig && !compactOverlordChat ? "composer-row boring-composer-row" : "composer-row"}>
         <textarea
           ref={taRef}
           value={draft}
@@ -712,7 +712,7 @@ export function Composer({
             e.target.value = "";
           }}
         />
-        {boringConfig ? (
+        {boringConfig && !compactOverlordChat ? (
           <BoringComposerBar
             providerSelect={boringConfig.providerSelect}
             modelControl={boringConfig.modelControl}
@@ -739,6 +739,18 @@ export function Composer({
           <>
         <ComposerMore
           compact={compactOverlordChat}
+          config={compactOverlordChat && boringConfig ? {
+            model: agent.model || "Default",
+            thinking: boringConfig.thinkingSelect ? boringConfig.stagedThinking || "Default" : undefined,
+            fields: (
+              <>
+                <label><span>Model</span>{boringConfig.modelControl}</label>
+                {boringConfig.thinkingSelect && <label><span>Think</span>{boringConfig.thinkingSelect}</label>}
+                {boringConfig.modelError && <span role="alert">{boringConfig.modelError}</span>}
+                {boringConfig.reloadError && <span role="status">{boringConfig.reloadError}</span>}
+              </>
+            ),
+          } : undefined}
           items={[
             ...(compactOverlordChat && running ? [
               { key: "stop", label: "Stop current turn", ariaLabel: "Stop", onSelect: stop },

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, protectedMetaIn } from "../../runner/runner.mjs";
+import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
@@ -597,7 +597,9 @@ export function toTimeline(events) {
           type: "user_message", text: e.text, ...(e.images ? { images: e.images } : {}),
           ...(e.owner !== undefined ? { owner: e.owner } : {}),
           ...(e.senderId !== undefined ? { senderId: e.senderId } : {}),
+          ...(e.serverPing === true ? { serverPing: true } : {}),
           ...(e.origin !== undefined ? { origin: e.origin } : {}),
+          ...(e.resume === true ? { resume: true } : {}),
         } });
         break;
       case "output": {
@@ -1577,7 +1579,7 @@ export class RunnerBackend {
    * opts: { senderId (calling agent, for the retired-lead redirect), images: [{ data (base64), mimeType }], activeTurnBehavior:
    * 'steer' (default) | 'interrupt', owner (a human UI/`vs send` turn that jumps the queue), caller ({ id, token }: forwarded to
    * the runner, which then sets owner/senderId from the verified caller and scopes the send; see X1a), steerOnly (idea-169: join
-   * the agent's open turn or drop it; never starts, resumes or revives a turn) }.
+   * the agent's open turn or drop it; never starts, resumes or revives a turn), clientMsgId (optional retry key) }.
    * Returns the runner's answer: { delivered, reason? } for a steerOnly send (so the caller learns whether it was dropped), else
    * { ok, queued, ahead? } (queued: the turn waits for a family slot), or { redirectedTo } for a retired-lead redirect.
    */
@@ -1594,9 +1596,11 @@ export class RunnerBackend {
       if (res?.redirected) return { redirectedTo: res.targetAgentId ?? res.agentId }; // the sender must learn the message went to the successor
     }
     const body = { text };
+    if (isClientMsgId(opts.clientMsgId)) body.clientMsgId = opts.clientMsgId;
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
     if (opts.owner) body.owner = true;
+    if (opts.serverPing === true) body.serverPing = true;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;

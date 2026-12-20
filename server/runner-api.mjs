@@ -150,6 +150,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           }
           const send = (text, opts) => backend.sendAgentPrompt(id, text, {
             ...opts,
+            clientMsgId: body?.clientMsgId,
             images: Array.isArray(body?.images) ? body.images : undefined,
             activeTurnBehavior: !steerOnly && body?.activeTurnBehavior === "interrupt" ? "interrupt" : undefined,
             // Only the owner's composer is a human send; an agent's send is forwarded as that agent (the runner sets

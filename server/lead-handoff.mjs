@@ -2540,7 +2540,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       },
       async sendMessage(agentId, text, opts) {
         if (connected && client && typeof backend.sendAgentPrompt === "function") {
-          return await (opts ? backend.sendAgentPrompt(agentId, text, opts) : backend.sendAgentPrompt(agentId, text));
+          return await backend.sendAgentPrompt(agentId, text, { ...opts, serverPing: true });
         }
       },
       async createAgent(payload) {

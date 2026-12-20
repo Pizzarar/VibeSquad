@@ -776,7 +776,7 @@ async function doneBroadcast(d, outDir, result, step) {
     const text = coord.doneText(new Date(d.now()).toISOString());
     const lanes = new Map(chain.leads.map((l) => [`${l.team}/${l.lane}`, l]));
     const logged = [...lanes.values()].map((l) => ({ team: l.team, lane: l.lane, ...d.runVs(['log', 'restart-feedback', coord.DONE_TEXT, '--team', l.team, '--lane', l.lane]) }));
-    const sent = chain.leads.map((l) => ({ leadId: l.leadId, lane: l.lane, ...d.runVs(['send', l.leadId, text]) }));
+    const sent = chain.leads.map((l) => ({ leadId: l.leadId, lane: l.lane, ...d.runVs(['send', l.leadId, text, '--server-ping']) }));
     result.doneBroadcast = { leads: chain.leads.map((l) => l.leadId), logged, sent };
     step('done broadcast', result.doneBroadcast);
   } catch (e) {

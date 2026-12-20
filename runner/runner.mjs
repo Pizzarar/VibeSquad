@@ -31,6 +31,14 @@ import path from 'node:path';
 // squad/team/lane/role/ord/profile are plain meta fields, first-class on the agent record.
 const META_FIELDS = ['squad', 'team', 'lane', 'role', 'ord', 'profile', 'title', 'permissionMode', 'acpMode', 'thinkingOptionId', 'featureValues', 'labels', 'model'];
 
+// Retry receipts are scoped to this runner process and expire from the original send.
+const INPUT_RECEIPT_TTL_MS = 10 * 60_000;
+const MAX_INPUT_RECEIPTS = 4096;
+
+export function isClientMsgId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[^\w-]/.test(value);
+}
+
 // Child/provider noise that is not turn progress: it must not refresh `lastEvent` or clear `quiet` (only assistant
 // output, tool activity, status and the like count as a turn still making progress).
 const NON_PROGRESS_EVENTS = new Set(['stderr', 'raw', 'limit', 'steer_dropped']);
@@ -599,6 +607,8 @@ const ROSTER_WATCH_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_ROSTER_WATCH_GUARD_MS = 5000;
 
 export class Runner {
+  #inputReceipts = new Map();
+
   // limitsFile: where limit-window records go (default: limits.jsonl next to the agents dir, i.e. the runner home).
   // pollAgy: after antigravity-cli turns, poll `agy -p /usage` (ACP carries no quota); only the real server turns it on.
   // codexUsage: local rollout polling options. Only the real server enables it by default.
@@ -2331,10 +2341,29 @@ export class Runner {
   // Returns { queued, ahead? }: over the family's turn cap the prompt is logged now and delivered FIFO when a slot frees.
   // opts.steerOnly: see _sendSteerOnly (never starts, resumes or queues a turn; returns { queued: false, delivered, reason? }).
   send(id, text, opts = {}) {
-    const senderId = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
-    if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, senderId);
+    const { clientMsgId } = opts;
+    if (!isClientMsgId(clientMsgId)) return this._sendInput(id, text, opts);
+
+    // An authenticated agent's IDs cannot collide with the owner's or another sender's.
+    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId]);
+    const receipts = this.#inputReceipts;
+    const previous = receipts.get(key);
+    if (previous && previous.expiresAt > performance.now()) return { ...previous.ack };
+
+    // Admission and receipt storage are synchronous, so concurrent HTTP retries see the completed receipt.
+    const ack = this._sendInput(id, text, opts);
+    receipts.delete(key); // A reused, expired key goes to the back of the eviction order.
+    receipts.set(key, { ack: { ...ack }, expiresAt: performance.now() + INPUT_RECEIPT_TTL_MS });
+    if (receipts.size > MAX_INPUT_RECEIPTS) receipts.delete(receipts.keys().next().value);
+    return ack;
+  }
+
+  _sendInput(id, text, opts) {
+    const provenance = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
+    if (opts.serverPing === true) provenance.serverPing = true;
+    if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
     // Persist the receipt in the very same event as the accepted input.
-    if (opts.pilotReceipt) senderId.pilotReceipt = opts.pilotReceipt;
+    if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
     let live = this.live.get(id);
     if (live?.configStale && live.inflight === 0 && this._parkableNow(live)) { this.park(id); live = undefined; } // new model/mode/thinking: the next turn runs in a fresh process (one with background work keeps serving: never killed for a config change)
     // A lost agent (its process died in a runner restart) resumes in place on the next send, same id + session.
@@ -2366,7 +2395,7 @@ export class Runner {
     if (queued) {
       // idea-869: a text joining a job that tracks its inputs (_turnJob) is owed to that job's turn: tagged, and the job's upTo moves.
       const tracked = queued.ownTurn === true || queued.upTo !== undefined;
-      const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : {}), ...(tracked ? { ownTurn: true } : {}), ...senderId }).seq;
+      const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : {}), ...(tracked ? { ownTurn: true } : {}), ...provenance }).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
       queued.text = queued.text ? `${queued.text}\n\n${text}` : text;
       queued.needsTurn = true; // a create without a prompt now has one
@@ -2392,7 +2421,7 @@ export class Runner {
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
-    const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : {}), ...(own ? { ownTurn: true } : {}), ...senderId }).seq;
+    const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : {}), ...(own ? { ownTurn: true } : {}), ...provenance }).seq;
     if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
@@ -2420,7 +2449,7 @@ export class Runner {
   // 'idle' (no open turn), 'turn-ending' (the adapter has no turn left to join, e.g. after an interrupt). Joined -> { queued:
   // false, delivered: true, steer: true }. An ACP adapter cannot inject into a running prompt: the steer rides along with the
   // next real prompt if one is queued, else the adapter drops it when the turn ends (a `steer_dropped` event in the log).
-  _sendSteerOnly(id, text, opts, senderId) {
+  _sendSteerOnly(id, text, opts, provenance) {
     const drop = (reason) => ({ queued: false, delivered: false, reason });
     const live = this.live.get(id);
     if (!live && !this.store.exists(id)) throw new Error(`agent ${id} is not running`); // unknown id: same answer as a plain send
@@ -2431,7 +2460,7 @@ export class Runner {
     if (typeof live.handle.steerable === 'function' && !live.handle.steerable()) return drop('turn-ending');
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
-    const input = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), steerOnly: true, ...senderId }).seq;
+    const input = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), steerOnly: true, ...provenance }).seq;
     let joined;
     try { joined = live.handle.send(text, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });

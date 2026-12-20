@@ -14,7 +14,10 @@ export type ComposerMoreItem = {
   onSelect: () => void;
 };
 
-export function ComposerMore({ items, compact }: { items: ComposerMoreItem[]; compact?: boolean }) {
+type ComposerMoreConfig = { model: string; thinking?: string; fields: ReactNode };
+
+export function ComposerMore({ items, compact, config }: { items: ComposerMoreItem[]; compact?: boolean; config?: ComposerMoreConfig }) {
+  const hasConfig = !!config;
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const tab = useRef<HTMLButtonElement>(null);
@@ -27,18 +30,28 @@ export function ComposerMore({ items, compact }: { items: ComposerMoreItem[]; co
   };
 
   useLayoutEffect(() => {
-    if (!open || !tab.current || !list.current) return;
-    const a = tab.current.getBoundingClientRect();
-    const l = list.current.getBoundingClientRect();
-    // The root carries the UI-scale zoom (html { zoom }): rects are viewport px, a fixed top/left on a body child is zoomed CSS px.
-    setPos(placePinMenuZoomed(a, { w: l.width, h: l.height }, { w: window.innerWidth, h: window.innerHeight }, rootZoom()));
-  }, [open]);
+    const trigger = tab.current;
+    const panel = list.current;
+    if (!open || !trigger || !panel) return;
+    const place = () => {
+      const a = trigger.getBoundingClientRect();
+      const l = panel.getBoundingClientRect();
+      // The portal is inside the root's CSS zoom, but its rects are in viewport pixels.
+      setPos(placePinMenuZoomed(a, { w: l.width, h: l.height }, { w: window.innerWidth, h: window.innerHeight }, rootZoom()));
+    };
+    place();
+    if (!hasConfig) return;
+    const observer = new ResizeObserver(place);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [open, hasConfig]);
 
   // Focus the first item once the list is placed (a visibility:hidden list can't take focus).
   const placed = pos !== null;
   useEffect(() => {
-    if (open && placed) list.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
-  }, [open, placed]);
+    const first = hasConfig ? "select:not(:disabled), input:not(:disabled), button:not(:disabled)" : "button:not(:disabled)";
+    if (open && placed) list.current?.querySelector<HTMLElement>(first)?.focus();
+  }, [open, placed, hasConfig]);
 
   useEffect(() => {
     if (!open) return;
@@ -49,6 +62,11 @@ export function ComposerMore({ items, compact }: { items: ComposerMoreItem[]; co
     };
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // The shared custom-model input handles Escape itself and discards the edit.
+      if (hasConfig && e.target instanceof HTMLInputElement && list.current?.contains(e.target)) {
+        requestAnimationFrame(() => list.current?.querySelector("select")?.focus());
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       close();
@@ -62,7 +80,7 @@ export function ComposerMore({ items, compact }: { items: ComposerMoreItem[]; co
       window.removeEventListener("keydown", esc, true);
       window.removeEventListener("resize", move);
     };
-  }, [open]);
+  }, [open, hasConfig]);
 
   const onListKey = (e: React.KeyboardEvent) => {
     if (e.key === "Tab") return close(false); // let focus move on naturally
@@ -75,36 +93,56 @@ export function ComposerMore({ items, compact }: { items: ComposerMoreItem[]; co
     btns[n].focus();
   };
 
+  const label = config
+    ? `More composer controls. Model: ${config.model}${config.thinking ? `. Thinking: ${config.thinking}` : ""}`
+    : "More composer controls";
+
   return (
     <>
       <button
         ref={tab}
         type="button"
-        className="composer-more-tab"
-        title="More composer controls"
-        aria-label="More composer controls"
-        aria-haspopup="menu"
+        className={config ? "composer-more-tab shell-v2-chat-config-toggle" : "composer-more-tab"}
+        title={label}
+        aria-label={label}
+        aria-haspopup={config ? "dialog" : "menu"}
         aria-expanded={open}
         data-testid="composer-more-tab"
         onClick={() => (open ? close() : setOpen(true))}
       >
-        {compact ? "⋯" : "◂"}
+        {config ? (
+          <>
+            <span>{config.model}</span>
+            {config.thinking && <span>Think · {config.thinking}</span>}
+          </>
+        ) : compact ? "⋯" : "◂"}
       </button>
       {open &&
         createPortal(
           <div
             ref={list}
             className="composer-more-list"
-            role="menu"
+            role={config ? "dialog" : "menu"}
+            aria-label={config ? "Composer controls" : undefined}
             data-testid="composer-more-menu"
             style={pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: "hidden" }}
-            onKeyDown={onListKey}
+            onKeyDown={config ? (e) => {
+              if (e.key !== "Tab") return;
+              const controls = e.currentTarget.querySelectorAll("select:not(:disabled), input:not(:disabled), button:not(:disabled)");
+              if (e.target !== (e.shiftKey ? controls[0] : controls[controls.length - 1])) return;
+              e.preventDefault();
+              close();
+            } : onListKey}
+            onBlur={config ? (e) => {
+              if (e.relatedTarget && e.relatedTarget !== tab.current && !e.currentTarget.contains(e.relatedTarget)) close(false);
+            } : undefined}
           >
+            {config && <div className="shell-v2-chat-config-fields">{config.fields}</div>}
             {items.map((it) => (
               <button
                 key={it.key}
                 type="button"
-                role="menuitem"
+                role={config ? undefined : "menuitem"}
                 className="composer-more-item"
                 title={it.title}
                 aria-label={it.ariaLabel}
