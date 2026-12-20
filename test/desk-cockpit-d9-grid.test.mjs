@@ -165,6 +165,11 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     for (const [width, height] of [[2560, 1369], [1920, 1080], [1600, 900]]) {
       await page.setViewportSize({ width, height });
       await checkComposer(width);
+      const bugsBounds = await hits.boundingBox();
+      const chatHeader = await chat.locator(":scope > header").boundingBox();
+      const gap = chatHeader.y - bugsBounds.y - bugsBounds.height;
+      t.diagnostic(`${width}x${height}: ${gap}px from Bugs hits to Overlord header`);
+      assert.ok(gap >= 0 && gap <= 8, `Overlord header should follow Bugs hits: ${gap}px gap`);
       const layouts = await log.evaluate(node => {
         const composer = node.closest(".drawer").querySelector(".composer");
         const column = node.closest(".shell-v2-right-stack");
@@ -210,17 +215,19 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
           node.scrollTop = scrollTop;
         }
       });
-      for (const [thread, { below, above }] of Object.entries(layouts)) {
+      for (const [thread, { below, above, scrollRange }] of Object.entries(layouts)) {
         t.diagnostic(`${width}x${height} ${thread}: ${below}px below composer, ${above}px above first visible row`);
-        assert.ok(below >= 0 && below <= 24, `${width}x${height} ${thread}: ${below}px below composer`);
-        assert.ok(above <= 16, `${width}x${height} ${thread}: ${above}px above first visible row`);
+        assert.ok(below >= 0 && below <= 2, `${width}x${height} ${thread}: ${below}px below composer`);
+        if (scrollRange > 0) {
+          assert.ok(above <= 16, `${width}x${height} ${thread}: ${above}px above first visible row`);
+        }
       }
       for (const thread of [layouts.empty, layouts.short]) {
-        assert.ok(thread.height > 0 && thread.height <= 100);
+        assert.ok(Math.abs(thread.height - layouts.demo.height) <= 1);
         assert.equal(thread.scrollRange, 0);
         assert.ok(thread.trailing >= 0 && thread.trailing <= 24);
       }
-      assert.ok(layouts.long.height >= layouts.demo.height - 1);
+      assert.ok(Math.abs(layouts.long.height - layouts.demo.height) <= 1);
       assert.ok(layouts.long.scrollRange > 0);
       assert.ok(layouts.long.trailing >= 0 && layouts.long.trailing <= 24);
       if (width === 1600) {
