@@ -57,6 +57,7 @@ import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_A
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
+import { SEAT_PROVIDER } from "../mock-seat.mjs";
 import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
@@ -169,6 +170,7 @@ const PROVIDERS: Readonly<Partial<Record<string, {
   id: string;
   featureValues?: Record<string, string>;
   legacyApprovalPolicies?: readonly string[];
+  textOnlySeat?: boolean;
 }>>> = registryProviders;
 
 /** idea-419: stands in for forwarded text when the host-path redactor throws (never forward raw). */
@@ -3014,7 +3016,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // pass it through untouched. Fail closed: a seat on any other provider is refused here (the runner refuses it too).
         if (isSeatTranscript({ labels: rawReqLabels })) {
           const seatProvider = String(config?.provider ?? (request as any).provider ?? "").trim();
-          if (seatProvider !== "claude") throw new Error(`a mock seat must run on claude (text-only), not "${seatProvider || "(none)"}"`);
+          if (PROVIDERS[seatProvider]?.textOnlySeat !== true) throw new Error(`a mock seat must run on ${SEAT_PROVIDER ?? "a text-only provider"} (text-only), not "${seatProvider || "(none)"}"`);
           return undefined;
         }
         const rawRole = (reqLabels.role || config?.role || env?.VS_ROLE || "").trim().toLowerCase();
