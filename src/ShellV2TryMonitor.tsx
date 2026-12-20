@@ -126,7 +126,7 @@ function TryFallback({ projectId, changes, digestUnavailable, onOpenDiagnostics 
   }, [projectId, laneId]);
 
   const merges = changes.flatMap(group => group.entries).filter(entry => entry.kind === "merge")
-    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 3);
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 
   return <div className="shell-v2-try-fallback">
     <section>
@@ -139,22 +139,23 @@ function TryFallback({ projectId, changes, digestUnavailable, onOpenDiagnostics 
           </> : "Unavailable"}</dd></div>
         </dl>}
       {runtime && <p>VibeSquad runtime build <code>{runtime.built}</code> is {runtime.behind} {runtime.behind === 1 ? "commit" : "commits"} behind <code>{runtime.head}</code>.</p>}
+      <div className="shell-v2-try-fallback-actions">
+        <details>
+          <summary>Register a preview</summary>
+          <p>Register a build from your terminal, then attach its web URL using the version ID returned by the first command.</p>
+          <p><code>vs version register --project {projectId} --commit &lt;sha&gt;</code></p>
+          <p><code>vs evidence register --project {projectId} --kind playable --version &lt;version-id&gt; --uri "&lt;url&gt;"</code></p>
+          <p>Choose Refresh to load the preview.</p>
+        </details>
+        <button type="button" onClick={onOpenDiagnostics}>Open diagnostics</button>
+      </div>
     </section>
     <section>
-      <h3>Recently landed</h3>
-      {merges.length ? <ul>{merges.map((merge, index) => <li key={`${merge.at}:${index}`}>{merge.text}</li>)}</ul>
-        : <p>{digestUnavailable ? "Recent merges unavailable." : "No recent merges in the project log."}</p>}
+      <h3 id="shell-v2-try-recent-title">Recently landed</h3>
+      {merges.length ? <ul tabIndex={0} aria-labelledby="shell-v2-try-recent-title">
+        {merges.map((merge, index) => <li key={`${merge.at}:${index}`}>{merge.text}</li>)}
+      </ul> : <p>{digestUnavailable ? "Recent merges unavailable." : "No recent merges in the project log."}</p>}
     </section>
-    <div className="shell-v2-try-fallback-actions">
-      <details>
-        <summary>Register a preview</summary>
-        <p>Register a build from your terminal, then attach its web URL using the version ID returned by the first command.</p>
-        <p><code>vs version register --project {projectId} --commit &lt;sha&gt;</code></p>
-        <p><code>vs evidence register --project {projectId} --kind playable --version &lt;version-id&gt; --uri "&lt;url&gt;"</code></p>
-        <p>Choose Refresh to load the preview.</p>
-      </details>
-      <button type="button" onClick={onOpenDiagnostics}>Open diagnostics</button>
-    </div>
   </div>;
 }
 

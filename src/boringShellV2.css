@@ -668,25 +668,29 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
     flex-direction: column;
     min-height: 0;
     overflow: auto;
+    container-type: inline-size;
   }
+  .shell-v2-cockpit-center > .shell-v2-try > :not(.shell-v2-try-fallback) { flex-shrink: 0; }
 }
 
 .shell-v2-try-fallback {
-  display: flex;
-  flex: 1 0 auto;
-  flex-direction: column;
-  justify-content: center;
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: minmax(min-content, 1fr);
   gap: 12px;
   min-width: 0;
-  padding: clamp(8px, 2vw, 28px);
+  padding: 12px;
   background: var(--surface-2);
   overflow-wrap: anywhere;
 }
 .shell-v2-try-skeleton > div,
 .shell-v2-try-fallback > section {
-  display: grid;
-  gap: 8px;
-  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(12px, 1vw, 24px);
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface-1);
@@ -699,7 +703,7 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
 }
 .shell-v2-try-skeleton span:first-child { width: 30%; }
 .shell-v2-try-fallback :is(h3, p, dl, dd, ul) { margin: 0; }
-.shell-v2-try-fallback h3 { font-size: inherit; }
+.shell-v2-try-fallback h3 { font-size: 1.1em; }
 .shell-v2-try-fallback dl { display: grid; gap: 6px; }
 .shell-v2-try-fallback dl > div {
   display: grid;
@@ -707,7 +711,27 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
   gap: 6px;
 }
 .shell-v2-try-fallback :is(dt, p) { color: var(--text-2); }
-.shell-v2-try-fallback ul { display: grid; gap: 6px; padding-inline-start: 20px; }
+.shell-v2-try-fallback ul {
+  flex: 1;
+  min-height: 0;
+  max-height: 22rem;
+  overflow: auto;
+  list-style: none;
+  padding: 0;
+}
+.shell-v2-try-fallback li {
+  padding-block: 8px;
+  border-top: 1px solid var(--border);
+}
+@container (min-width: 560px) {
+  .shell-v2-try-fallback {
+    font-size: clamp(14px, 0.48vw, 18px);
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-rows: minmax(160px, 1fr);
+  }
+  .shell-v2-try-fallback > section { overflow: auto; }
+  .shell-v2-try-fallback ul { max-height: none; }
+}
 .shell-v2-try-fallback-actions {
   display: flex;
   align-items: start;
