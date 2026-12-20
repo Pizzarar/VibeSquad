@@ -275,12 +275,19 @@ test('agentEnv: drops inherited VS_GIT_READ_ONLY, installs env-redact shims (no 
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
   assert.equal(isReviewProfile('Review'), true);
+  assert.equal(isReviewProfile('  reviewer  '), true);
   assert.equal(isReviewProfile('UX Review'), true);
   assert.equal(isReviewProfile('ux-review'), true);
+  assert.equal(isReviewProfile('ux reviewer'), true);
   assert.equal(isReviewProfile('Review - Gemini'), true);
+  assert.equal(isReviewProfile('Review  -  Sonnet'), true);
   assert.equal(isReviewProfile('UX Reviewer - Opus'), true);
   assert.equal(isReviewProfile('Implement'), false);
   assert.equal(isReviewProfile('Pre-check'), false);
+  assert.equal(isReviewProfile('reviewing'), false);
+  assert.equal(isReviewProfile('code-review-helper'), false);
+  assert.equal(isReviewProfile(''), false);
+  assert.equal(isReviewProfile(null), false);
 
   const inheritedDir = envRedactShimDir({ root, execPath: process.execPath });
   const base = { PATH: `${inheritedDir}:${process.env.PATH}`, HOME: '/home/u', VS_GIT_READ_ONLY: '1' };

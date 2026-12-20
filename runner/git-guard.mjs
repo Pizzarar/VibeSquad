@@ -41,7 +41,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
-import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { ENV_SHIM_MARKER } from './env-redact.mjs';
 
 const OPS = ['&&', '||', ';;', ';', '|&', '|', '&', '\n', '(', ')'];
@@ -1250,12 +1249,10 @@ export function gitGuardDecision(input, { env = process.env } = {}) {
 const agentRole = (meta, env) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase();
 export const isWorkerAgent = (meta, env) => agentRole(meta, env) === 'worker';
 export const isLeadAgent = (meta, env) => ['lead', 'brainstorm'].includes(agentRole(meta, env));
-/** Review and UX Review profile names ('Review', 'ux review', 'UX-Review', and legacy Review/UX Reviewer pins). */
+/** Review and UX Review profile names ('Review', 'Reviewer', 'ux review', 'UX-Review', 'UX Reviewer', and prefixed legacy names like 'Review - Gemini', 'UX Reviewer - Opus'). Pure string check (no heavy server/* imports, idea-2994). */
 export function isReviewProfile(profile) {
-  const norm = String(profile ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
-  if (['review', 'ux-review', 'uxreview'].includes(norm)) return true;
-  const legacy = legacyProfileRole(profile)?.role;
-  return legacy === 'review' || legacy === 'ux-review';
+  const norm = String(profile ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '-');
+  return /^(?:ux-?)?review(?:er)?(?:$|-.+)/.test(norm);
 }
 // agentEnv always sets VS_AGENT_ID, including for agents without a role.
 export const usesSourceGuard = (meta, env) => !isWorkerAgent(meta, env) && Boolean(agentRole(meta, env) || env?.VS_AGENT_ID);
