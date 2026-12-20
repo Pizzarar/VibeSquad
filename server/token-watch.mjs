@@ -66,8 +66,11 @@ export function startTokenWatcher({
   // B11a: true when the agent's Squad is in an asleep folder. Cheap when nothing sleeps (mtime-cached config, empty set).
   isAsleep = (agent) => {
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
+    const role = effectiveAgentRole(agent);
     // Work labels can outlive their item. Context limits follow the active lane.
-    return isWorkWakeBlocked({ project: teamId, lane: laneId, role: effectiveAgentRole(agent) },
+    // idea-3040: omit role for leads so one-chat pilot leads (which run live) still get compaction, 250k auto-handoff, and 300k hard-cap enforcement.
+    // Project pause/hold/sleep and lane work holds still apply via isWorkWakeBlocked.
+    return isWorkWakeBlocked({ project: teamId, lane: laneId, ...(role === "lead" ? {} : { role }) },
       { rootDir, homeDir: baseHome });
   },
 } = {}) {

@@ -95,7 +95,7 @@ test("only explicit lead, digest and kick roles pause, with no effect on classic
   assert.equal(isWorkWakeBlocked(scope, opts), true);
 });
 
-test("token watch still evaluates a running WF1 worker while the lane's lead and digest are paused", async t => {
+test("token watch evaluates a one-chat pilot lead and running WF1 worker while digest is paused; project hold pauses all", async t => {
   const { opts, flip } = setup(t);
   const seen = [];
   const watcher = startTokenWatcher({
@@ -107,11 +107,15 @@ test("token watch still evaluates a running WF1 worker while the lane's lead and
   const evaluate = role => watcher.evaluate({ id: role, status: "running", labels: { team: "site", lane: "art", role } });
   await flip("one-chat");
   assert.equal((await evaluate("worker")).role, "worker");
-  for (const role of ["lead", "digest"]) assert.equal((await evaluate(role)).asleep, true);
-  assert.deepEqual(seen, ["worker"]);
+  assert.equal((await evaluate("lead")).role, "lead");
+  assert.equal((await evaluate("digest")).asleep, true);
+  assert.deepEqual(seen, ["worker", "lead"]);
   await flip("classic");
-  for (const role of ["lead", "digest"]) await evaluate(role);
+  await evaluate("digest");
   assert.deepEqual(seen, ["worker", "lead", "digest"]);
+  await flip("one-chat");
+  await holdHere({ project: scope.project }, opts);
+  for (const role of ["worker", "lead", "digest"]) assert.equal((await evaluate(role)).asleep, true);
 });
 
 test("a pending watch digest stays unclaimed in one-chat and runs once after Reject", async t => {
