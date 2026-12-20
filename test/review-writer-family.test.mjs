@@ -2964,3 +2964,115 @@ test("idea-2990: post-merge UX Review of an FF-landed tip succeeds at stakes=nor
     );
   } finally { h.stop?.(); }
 }));
+
+test("idea-2990 H1: explicitly stored 'UX Review' profile does not get path-risk exemption or relabel to code Review", withEnv(async env => {
+  const { isReviewerAgent } = await import("../server/verdict.mjs");
+  const repo = join(env.dir, "stored-ux-repo");
+  mkdirSync(repo, { recursive: true });
+  evGit(repo, ["init", "-q"]);
+  const commitCredited = (file, msg, ms) => {
+    writeFileSync(join(repo, file), `${file}\n`);
+    evGit(repo, ["add", file]);
+    evGit(repo, ["commit", "-q", "-m", msg], ms);
+    return evGit(repo, ["rev-parse", "HEAD"]);
+  };
+  const base = commitCredited("auth.ts", "baseline auth", EV_T0 - 60 * EV_MIN);
+  evGit(repo, ["update-ref", "refs/remotes/origin/master", base]);
+
+  // Feature branch 1: non-risk UI-only commit authored by Claude.
+  evGit(repo, ["checkout", "-q", "-b", "ui-only"]);
+  const uiTip = commitCredited("cockpit.tsx", "cockpit ui\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>", EV_T0 + 5 * EV_MIN);
+
+  // Feature branch 2: risk-classified state/approval file authored by Claude (verifiable base).
+  evGit(repo, ["checkout", "-q", "-b", "risk-branch", base]);
+  const riskTip = commitCredited("approval-state.ts", "cockpit state\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>", EV_T0 + 10 * EV_MIN);
+
+  // FF-landed branch: tip == origin/master with risk-classified path.
+  evGit(repo, ["checkout", "-q", "-b", "ff-branch", riskTip]);
+  const ffTip = commitCredited("cockpit-ff.tsx", "cockpit ff\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>", EV_T0 + 15 * EV_MIN);
+
+  const h = harness();
+  try {
+    await h.attachPaseo([]);
+
+    // 1. Live role-routed UX Review (no stored profile named "UX Review") succeeds on FF-landed tip at stakes=normal.
+    evGit(repo, ["update-ref", "refs/remotes/origin/master", ffTip]);
+    const liveUx = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("UX Review", { stakes: "normal", reviewRange: `${base}..${ffTip}` }),
+    });
+    assert.equal(liveUx.labels.stakes, "normal");
+    assert.equal(liveUx.labels.profile, "UX Review");
+    assert.equal(isReviewerAgent({ ...liveUx.config, labels: liveUx.labels }), false);
+
+    // 2. Store an explicit profile named "UX Review" on the writer's provider (claude).
+    //    Because matchStoredProfile matches it explicitly, role routing is skipped (spawnRoles is undefined).
+    writeFileSync(
+      join(env.vsHome, "profiles.json"),
+      JSON.stringify({
+        profiles: [
+          ...DEFAULT_PACK_PROFILES,
+          { name: "UX Review", provider: "claude", model: "claude-sonnet-4-6", mode: "default", role: "worker" },
+        ],
+      }),
+      "utf8",
+    );
+
+    // 2a. On the FF-landed tip, the stored "UX Review" profile MUST NOT receive the path-risk exemption.
+    await assert.rejects(
+      () => h.spawn({ provider: "claude", cwd: repo }, {
+        labels: LABELS("UX Review", { stakes: "normal", reviewRange: `${base}..${ffTip}`, "vs.profile-derived": "provider,model" }),
+      }),
+      /verifiable full branch base/,
+    );
+
+    // 2b. On a branch with a verifiable base touching a risk-classified path, the stored "UX Review" profile
+    //     MUST elevate to Tier A (triggering Tier A cumulative writer-history enforcement, never bypassing
+    //     path-risk elevation or falling back to code "Review" at normal stakes).
+    evGit(repo, ["update-ref", "refs/remotes/origin/master", base]);
+    evGit(repo, ["checkout", "-q", "risk-branch"]);
+    await assert.rejects(
+      () => h.spawn({ provider: "claude", cwd: repo }, {
+        labels: LABELS("UX Review", { stakes: "normal", reviewRange: `${base}..${riskTip}`, "vs.profile-derived": "provider,model" }),
+      }),
+      /Unexplained Tier A commit/,
+    );
+    // Even if the stored profile is on an independent provider (antigravity-cli), it still elevates to Tier A.
+    writeFileSync(
+      join(env.vsHome, "profiles.json"),
+      JSON.stringify({
+        profiles: [
+          ...DEFAULT_PACK_PROFILES,
+          { name: "UX Review", provider: "antigravity-cli", model: "gemini-3-flash", mode: "default", role: "worker" },
+        ],
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("UX Review", { stakes: "normal", reviewRange: `${base}..${riskTip}`, "vs.profile-derived": "provider,model" }),
+      }),
+      /Unexplained Tier A commit/,
+    );
+
+    // 2c. On a non-risk UI-only branch where legacy-review-fallback fires for a stored "UX Review" profile
+    //     on the writer's family, it MUST stay "UX Review" and NEVER relabel to code "Review".
+    writeFileSync(
+      join(env.vsHome, "profiles.json"),
+      JSON.stringify({
+        profiles: [
+          ...DEFAULT_PACK_PROFILES,
+          { name: "UX Review", provider: "claude", model: "claude-sonnet-4-6", mode: "default", role: "worker" },
+        ],
+      }),
+      "utf8",
+    );
+    evGit(repo, ["checkout", "-q", "ui-only"]);
+    const storedFallbackOut = await h.spawn({ provider: "claude", cwd: repo }, {
+      labels: LABELS("UX Review", { stakes: "normal", reviewRange: `${base}..${uiTip}`, "vs.profile-derived": "provider,model" }),
+    });
+    assert.equal(storedFallbackOut.labels.stakes, "normal");
+    assert.equal(storedFallbackOut.labels.profile, "UX Review");
+    assert.notEqual(reviewFamilyOf(storedFallbackOut.config.provider, storedFallbackOut.config.model), "claude");
+    assert.equal(isReviewerAgent({ ...storedFallbackOut.config, labels: storedFallbackOut.labels }), false);
+  } finally { h.stop?.(); }
+}));

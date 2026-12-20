@@ -3242,12 +3242,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
         // idea-2990: UX Review checks UI/UX and cannot attest a code verdict (isReviewerAgent === false).
-        // Skip path-risk Tier A elevation only for unambiguous role-routed UX Review spawns (roleNameHit === "ux-review",
-        // never legacy aliases that can fall back to "Review") so post-merge FF-landed tips (where historicalFork has no
-        // merge boundary) are not falsely refused as unverifiable Tier A. Explicit Tier A stakes still require a base.
+        // Skip path-risk Tier A elevation only for unambiguous live role-routed UX Review spawns
+        // (spawnRoles present, i.e. not an explicitly stored profile that skips role routing and can
+        // fall into the legacy fallback, with roleNameHit === "ux-review") so post-merge FF-landed
+        // tips (where historicalFork has no merge boundary) are not falsely refused as unverifiable
+        // Tier A. Explicit Tier A stakes still require a base.
         const uxReviewHints = [requestedProfileName, matchedProfile?.name, matchedProfile?.roleKey, reqLabels.profile, env?.VS_PROFILE].filter(Boolean);
         const uxReviewSpawn = Boolean(
           reviewSpawn &&
+          spawnRoles &&
+          !profileMatch?.explicit &&
           requestedProfileName &&
           matchedReview &&
           (!rawRole || rawRole === "worker") &&
@@ -3647,15 +3651,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // lines, as a pinned role spawn is.
           let legacyCross: any = null; // `typeof roleRoute` is narrowed to null here (the !roleRoute guard), which typed it never
           let legacyFallback = false;
-          const roleReview = (): any => roleSpawnProfile("Review", {
+          const legacyRoles = liveRoles(loadStoredProfiles());
+          const legacyReviewRole = lookupRole(matchedProfile.name, { roles: legacyRoles })?.key === "ux-review"
+            ? "UX Review"
+            : "Review";
+          const roleReview = (): any => roleSpawnProfile(legacyReviewRole, {
             writerFamilies: reviewWriter.families,
             crossLines: crossLinesArg(),
             writersUnresolved: reviewWriter.unresolved === true,
             stakes: stakesRaw,
             kind: kindRaw,
-            ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
+            ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: legacyReviewRole }),
             slots, modality: config.modality ?? reqLabels.modality,
-            roles: liveRoles(loadStoredProfiles()),
+            roles: legacyRoles,
           });
           // B3: the same for any writer family other than the landed one (the role's cross-line route on that family).
           if ((onWriter || legacyReviewHardCapped) && reviewWriter.families.some((f) => f !== landed)) {
