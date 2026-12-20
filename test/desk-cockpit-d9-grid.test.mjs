@@ -8,6 +8,41 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
+test("Inspector shows lane activity when the project has only exploring lanes", { skip, timeout: 35_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const project = "inspector-test";
+    let lanes = [{ id: "first-look", name: "First look" }, { id: "second-look", name: "Second look" }];
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=" + project + "&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: { ...TEAMS_REGISTRY, teams: [
+          ...TEAMS_REGISTRY.teams, { id: project, name: "Inspector test", color: "#b07cf5", lanes },
+        ] } })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } })],
+        ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+      ],
+    });
+    const inspector = page.getByTestId("shell-v2-inspector");
+    await inspector.getByRole("heading", { name: "First look" }).waitFor({ timeout: 5000 });
+    await inspector.getByRole("heading", { name: "Lane activity" }).waitFor();
+    await inspector.getByText("No lead assigned").waitFor();
+    await inspector.getByText("No activity yet").waitFor();
+    await inspector.getByText("No log events for this lane yet.").or(inspector.getByTestId("boring-ctx-feed")).waitFor();
+    assert.equal(await inspector.locator("dt", { hasText: "In flight" }).locator("+ dd").innerText(), "0");
+    await inspector.getByRole("button", { name: "Open lane" }).waitFor();
+    assert.equal(await inspector.getByTestId("shell-v2-selected-card").count(), 0);
+    const shots = process.env.VS_TEST_D9_SHOTS;
+    if (shots) await inspector.screenshot({ path: join(shots, "cockpit-1920-exploring-inspector.png"), animations: "disabled" });
+
+    lanes = [];
+    await page.reload();
+    await inspector.getByRole("heading", { name: "No lanes to inspect yet" }).waitFor();
+    await inspector.getByText(/Details appear here/).waitFor();
+  });
+});
+
 test("D-9 project cockpit embeds Try above the Inspector and fits desktop, tablet, and phone", { skip, timeout: 90_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
@@ -395,11 +430,11 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.getByRole("button", { name: "Not now" }).click();
     assert.equal(await stage.getByRole("button", { name: "Approve", exact: true }).count(), 0);
     await grid.getByRole("button", { name: /^Undo toast ·/ }).click();
-    await inspector.getByText("Select a card on the Promise track.").waitFor();
+    await inspector.getByRole("heading", { name: "Active lane", exact: true }).waitFor();
+    assert.equal(await selected.count(), 0);
     await page.setViewportSize({ width: 2560, height: 1369 });
-    assert.ok((await inspector.boundingBox()).height < 70);
-    assert.ok((await stage.locator("iframe").boundingBox()).height > 600);
-    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-empty-inspector.png"), animations: "disabled" });
+    await page.waitForFunction(() => document.querySelector(".shell-v2-try iframe")?.getBoundingClientRect().height > 600);
+    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-lane-inspector.png"), animations: "disabled" });
     for (const [width, height] of [[1440, 900], [1280, 800], [700, 844]]) {
       await page.setViewportSize({ width, height });
       await page.addStyleTag({ content: ".shell-v2-cockpit-grid { padding-inline: 12px; }" });
@@ -424,8 +459,8 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await page.setViewportSize({ width: 2560, height: 1369 });
     await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
     await stage.getByText("No registered web preview for this project.").waitFor();
-    await inspector.getByText("Select a card on the Promise track.").waitFor();
-    assert.ok((await inspector.boundingBox()).height < 70);
+    await inspector.getByTestId("shell-v2-inspector-lane").getByRole("heading", { name: "Lane activity" }).waitFor();
+    assert.equal(await selected.count(), 0);
     assert.equal(await stage.locator("iframe").count(), 0);
     if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-no-preview.png"), animations: "disabled" });
   });

@@ -4,9 +4,10 @@ import { ApprovalDialog } from "./ShellV2PromiseTrack";
 import { ShellV2TryPanel } from "./ShellV2TryMonitor";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { cockpitTrack, formatUsd, type ProposedSlot, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic";
+import { agentDisplayName } from "./identity";
 import { pinStateOf } from "./pins";
-import { countsAsNeedsYou, getTeams, isHiddenLane } from "./teams";
-import { derived, subscribeTree } from "./ui";
+import { countsAsNeedsYou, getTeams, isHiddenLane, isHubLane } from "./teams";
+import { Ago, derived, subscribeTree } from "./ui";
 import "./shellV2CockpitGrid.css";
 
 function YourHits({ projectId }: { projectId: string }) {
@@ -39,6 +40,7 @@ type CockpitCenterProps = {
   owner: boolean;
   status: SchedulerStatus | null;
   work: SchedulerWork | null;
+  selectedLaneId?: string | null;
   lanes: readonly { id: string; name: string }[];
   onOpenLane: (projectId: string, laneId: string) => void;
   proposal?: ProposedSlot;
@@ -46,6 +48,61 @@ type CockpitCenterProps = {
 };
 
 const readViews = () => derived().views;
+
+function LaneInspector({ projectId, owner, status, lanes, selectedLaneId, onOpenLane }: CockpitCenterProps) {
+  const views = useSyncExternalStore(subscribeTree, readViews, readViews);
+  const projectKey = projectId.toLowerCase();
+  const view = views.find(item => item.team.id.toLowerCase() === projectKey);
+  const team = getTeams().find(item => item.id.toLowerCase() === projectKey) ?? view?.team;
+  const activeLanes = new Set(status?.work
+    .filter(item => item.project.toLowerCase() === projectKey && item.state === "active")
+    .map(item => item.lane.toLowerCase()));
+  const candidates = lanes.flatMap(lane => {
+    const key = lane.id.toLowerCase();
+    const definition = team?.lanes.find(item => item.id.toLowerCase() === key);
+    if (team && definition && (isHiddenLane(team, definition) || pinStateOf(definition) !== "pinned")) return [];
+    const laneView = view?.lanes.find(item => item.lane.id.toLowerCase() === key);
+    const members = laneView?.members.filter(({ agent }) => !agent.archivedAt) ?? [];
+    return [{
+      lane, key, members, lead: laneView?.lead,
+      inFlight: members.filter(({ agent }) => agent.status === "running").length,
+      hub: !!(team && definition && isHubLane(team, definition)),
+    }];
+  });
+  const detail = candidates.find(item => item.key === selectedLaneId?.toLowerCase())
+    ?? candidates.find(item => activeLanes.has(item.key))
+    ?? candidates.find(item => item.inFlight > 0)
+    ?? candidates.find(item => item.hub)
+    ?? candidates[0];
+
+  if (!detail) return <div className="shell-v2-inspector-guidance">
+    <h3>No lanes to inspect yet</h3>
+    <p>Details appear here when this project has a lane or you select a Promise card.</p>
+  </div>;
+
+  const { lane, members, lead, inFlight, hub } = detail;
+  const latest = members.reduce<string | undefined>((last, { agent }) => {
+    const stamp = agent.updatedAt;
+    return stamp && Date.parse(stamp) > (last ? Date.parse(last) : -Infinity) ? stamp : last;
+  }, undefined);
+
+  return <div className="shell-v2-inspector-body" data-testid="shell-v2-inspector-lane" data-lane-id={lane.id}>
+    <div className="shell-v2-inspector-summary">
+      <h3>{lane.name}</h3>
+      <dl>
+        <div><dt>Lead</dt><dd>{lead ? agentDisplayName(lead.agent, { hub }) || lead.agent.id : "No lead assigned"}</dd></div>
+        <div><dt>In flight</dt><dd>{inFlight}</dd></div>
+        <div><dt>Last activity</dt><dd>{latest ? <Ago iso={latest} /> : "No activity yet"}</dd></div>
+      </dl>
+      <button type="button" onClick={() => onOpenLane(projectId, lane.id)}>Open lane</button>
+    </div>
+    <div className="shell-v2-inspector-activity">
+      <h3>Lane activity</h3>
+      {owner ? <FeedTab key={lane.id} teamId={projectId} laneId={lane.id} />
+        : <p>Open the lane to see its activity.</p>}
+    </div>
+  </div>;
+}
 
 function LaneStrip({ projectId, lanes, status, work, onOpenLane }: Pick<CockpitCenterProps,
   "projectId" | "lanes" | "status" | "work" | "onOpenLane">) {
@@ -126,7 +183,8 @@ export function ShellV2CockpitGrid({ rail, track, right, ...center }: CockpitCen
   </div>;
 }
 
-function CockpitCenter({ projectId, owner, status, work, lanes, onOpenLane, proposal, onRefresh }: CockpitCenterProps) {
+function CockpitCenter(props: CockpitCenterProps) {
+  const { projectId, owner, status, work, lanes, onOpenLane, proposal, onRefresh } = props;
   const [deferred, setDeferred] = useState<string>();
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const slot = work && cockpitTrack(status, projectId, []).slots.find(item => item.state !== "proposed" && item.work === work);
@@ -167,7 +225,7 @@ function CockpitCenter({ projectId, owner, status, work, lanes, onOpenLane, prop
           {slot.now.map(row => <p key={row.agent}><strong>{row.agent}</strong> · {row.text}</p>)}
           {owner && <FeedTab key={slot.work.lane} teamId={projectId} laneId={slot.work.lane} />}
         </div>
-      </div> : <p className="shell-v2-inspector-empty">Select a card on the Promise track.</p>}
+      </div> : <LaneInspector {...props} />}
     </section>
     <LaneStrip projectId={projectId} lanes={lanes} status={status} work={work} onOpenLane={onOpenLane} />
   </div>;
