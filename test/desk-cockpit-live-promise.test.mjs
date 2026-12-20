@@ -168,3 +168,19 @@ test("live activity is project-scoped and yields to scheduled or pending slots",
   assert.match(readOnly, /Promise progress is shown to the owner\./);
   assert.doesNotMatch(readOnly, /Retry|Push approval|shell-v2-live-lane/);
 });
+
+test("live activity matches the latest lane log under its registered @code", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const lane = { id: "build", aliases: ["builder"], code: "@bld" };
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: {}, laneLabel: () => "Build",
+    awakeViews: [{ team: { id: "studio", lanes: [lane] }, lanes: [{ lane: { id: lane.id }, members: [] }] }],
+    projectLogs: { studio: [
+      { lane: "@BLD", ts: "2026-12-20T17:12:00Z", text: "Latest handle activity" },
+      { lane: "build", ts: "2026-12-20T17:11:00Z", text: "Older id activity" },
+      { lane: "builder", ts: "2026-12-20T17:10:00Z", text: "Older alias activity" },
+    ] },
+  }));
+  assert.match(markup, /Latest handle activity/);
+  assert.doesNotMatch(markup, /Older (id|alias) activity/);
+});

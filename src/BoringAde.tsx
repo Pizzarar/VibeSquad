@@ -12,11 +12,10 @@ import { BoringInbox, needsYouReason, needsYouRows, type NeedsYouRow } from "./B
 import { laneCtxItems, openContextMenu, openOverlay, parseUrlState, type UrlSlot, type UrlTab } from "./CommandPalette";
 import { RemoveTeamDialog } from "./PinRemove";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
-import type { FeedEntry } from "./demo";
-import { fetchLog } from "./TeamFeed";
+import { demoLog, type FeedEntry } from "./demo";
 import { DEMO } from "./demoFlag";
 import { IdeaInbox, refreshInboxCards, useFocusedInboxCard, useInboxCards } from "./IdeaInbox";
-import { clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, setActivePane, toggleSplit, usePanes } from "./panes";
+import { clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
 import { sendMessage, usePaseo } from "./paseo";
 import { createQuickBugsPin } from "./pinActions";
 import { setBoringLandedGen, setBoringScreenKeys, setBoringShownAgent, spinUpPin } from "./pinFocus";
@@ -874,7 +873,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const agent = agentId ? agents.get(agentId) : undefined;
   // R5-4: App's URL sync names the agent on screen: every way back to Overview or usage (project row, breadcrumb, drawer
   // close) drops ?agent=, and a lane's resolved Buddy/Lead or the hub fallback is named even when it is not the pane's tab.
-  const urlAgent = boringUrlAgent({
+  const stationAgent = shellV2 && resolveTabKind(activeAgentId) ? activeAgentId : null;
+  const urlAgent = stationAgent ?? boringUrlAgent({
     rosterLoaded: !!rosterLoaded,
     landingPending: activeLandable && landedFor !== activeAgentId,
     activeAgentId,
@@ -954,10 +954,18 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       const at = ++revision;
       for (const id of logScope.split("|")) {
         // The demo cast and its log belong to VibeSquad.
-        if (DEMO && id !== "vibesquad") continue;
-        void fetchLog(id).then(rows => {
-          if (active && at === revision) setProjectLogs(previous => ({ ...previous, [id]: rows }));
-        }).catch(() => {});
+        const store = (rows: unknown) => {
+          if (active && at === revision && Array.isArray(rows)) {
+            setProjectLogs(previous => ({ ...previous, [id]: rows }));
+          }
+        };
+        if (DEMO) {
+          if (id === "vibesquad") store(demoLog());
+        } else if (typeof fetch === "function") {
+          void fetch(`/__vibesquad/log?team=${encodeURIComponent(id)}`)
+            .then(response => response.ok === false ? undefined : response.json())
+            .then(store).catch(() => {});
+        }
       }
     };
     load();

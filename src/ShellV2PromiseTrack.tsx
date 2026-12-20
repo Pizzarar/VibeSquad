@@ -146,8 +146,9 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
       const name = currentLead && agentDisplayName(currentLead, { hub: isHubLane(team, definition) });
       const leadLabel = job && name !== job && !name?.endsWith(` · ${job}`) ? [name, job].filter(Boolean).join(" · ") : name;
       return [{ projectId: team.id, laneId: lane.id, state, running, leadLabel, workers,
-        reasons: [...new Set(blockers.flatMap(({ attention }) => attention?.reason.trim() || []))],
-        event: [lane.id, ...(definition.aliases ?? [])].map(id => events.get(id.toLowerCase()))
+        reasons: [...new Set(blockers.flatMap(({ attention }) => attention?.reason?.trim() || []))],
+        event: [lane.id, definition.code?.replace(/^@/, ""), ...(definition.aliases ?? [])]
+          .map(id => events.get(id?.toLowerCase() ?? ""))
           .reduce<FeedEntry | undefined>((latest, entry) => entry && (!latest || entry.ts > latest.ts) ? entry : latest, undefined) }];
     });
   }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));

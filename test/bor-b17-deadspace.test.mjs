@@ -168,6 +168,7 @@ test("r4 M4 behavioral: spinUpPin(..., 'right') keeps split when agent lands in 
     w("panes.mjs", `
       const g = globalThis.__b17pf;
       export const getPanes = () => g.panes;
+      export const resolveTabKind = () => null;
       export const subscribePanes = (l) => (g.panesSubs.add(l), () => g.panesSubs.delete(l));
       export const toggleSplit = () => { g.callsLog.push(["toggleSplit"]); g.panes.split = !g.panes.split; for (const f of g.panesSubs) f(); };
       export const openAgent = (id) => { g.callsLog.push(["openAgent", id]); g.panes.leftActiveId = id; for (const f of g.panesSubs) f(); };
