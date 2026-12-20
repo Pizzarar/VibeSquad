@@ -210,12 +210,12 @@ test("brief entry point retains existing test IDs and both documents share the r
 
 test("proposal editing and explicit owner authorization have separate write paths", () => {
   const save = view.slice(view.indexOf("const saveEdit ="), view.indexOf("const changeAuthorization ="));
-  assert.match(save, /mutate\("proposals", \{\s*action: `upsert-\$\{edit.kind\}`, proposalId: edit.proposalId, patch:/);
+  assert.match(save, /mutate\("proposals", \{\s*action: `upsert-\$\{edit.kind\}`, proposalId: edit.proposal\?\.id, patch:/);
   assert.doesNotMatch(save, /authorize|sendMessage|changeAuthorization/);
-  assert.match(view, /post<MutationResponse>\(path, \{ lane, team, \.\.\.payload \}\)/);
+  assert.match(view, /post<MutationResponse>\(path, \{ lane: laneId \?\? data\?\.laneId \?\? lane, team: data\?\.teamId \?\? team, \.\.\.payload \}\)/);
   assert.match(view, /if \(!owner \|\| busy \|\| edit \|\| !buildEligible\(proposal\)\) return/);
-  assert.match(view, /mutate\("proposals\/authorize", \{ proposalId: proposal.id, revision: proposal.revision \}\)/);
-  assert.match(view, /mutate\("proposals\/revoke-authorization", \{ proposalId: proposal.id \}\)/);
+  assert.match(view, /mutate\("proposals\/authorize", \{\s*proposalId: proposal.id, revision: proposal.revision, targetSha: proposal.targetSha,\s*\}, proposal.laneId\)/);
+  assert.match(view, /mutate\("proposals\/revoke-authorization", \{ proposalId: proposal.id \}, proposal.laneId\)/);
   assert.match(view, /changeAuthorization\(details, false\)\}>Authorize build \(rev \{revision\}\)/);
   assert.match(view, /changeAuthorization\(details, true\)\}>Revoke<\/button>/);
 });

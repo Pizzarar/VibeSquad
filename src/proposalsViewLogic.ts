@@ -2,7 +2,11 @@ import type { DocDiff, LessonEntry, LineDiff, ProposalBuildAuthState, ProposalRe
 
 export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact" | "authorized";
 export const DEFAULT_PROPOSAL_VIEW_MODE = "compact";
-export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState };
+export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState; laneId?: string };
+
+export function proposalViewKey({ id, laneId }: Pick<ViewProposal, "id" | "laneId">) {
+  return JSON.stringify([laneId, id]);
+}
 
 export function buildEligible({ status }: Pick<ProposalRecord, "status">) {
   return status !== "rejected" && status !== "superseded";
@@ -32,9 +36,9 @@ export function filterProposalsForView(proposals: ViewProposal[], mode: Proposal
     const dissents = full ? proposal.dissents : mode === "open-dissent"
       ? proposal.dissents.filter((item) => item.status === "open") : [];
     if (!full && mode !== "compact" && !comparisons.length && !assumptions.length && !dissents.length) return [];
-    const { id, title, status, revision } = proposal;
+    const { id, laneId, title, status, revision } = proposal;
     return [{
-      id, title, status, revision, auth: getAuthBadgeInfo(proposal), comparisons, assumptions, dissents,
+      id, laneId, title, status, revision, auth: getAuthBadgeInfo(proposal), comparisons, assumptions, dissents,
       details: full ? proposal : undefined,
       counts: { comparisons: proposal.comparisons.length, assumptions: proposal.assumptions.length, dissents: proposal.dissents.length },
     }];
