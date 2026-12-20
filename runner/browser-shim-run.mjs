@@ -18,12 +18,100 @@ import {
 } from "./browser-env.mjs";
 
 /**
+ * Walk every path component of `destDir` under `home` (or filesystem root if outside `home`), refusing symlinks and
+ * non-directories. When `create` is true, creates missing directories safely one segment at a time.
+ */
+function walkVerifyDestDir(destDir, { home, create = false } = {}) {
+  const absDest = path.resolve(destDir);
+  let anchor = path.parse(absDest).root;
+  let rel = path.relative(anchor, absDest);
+  if (home) {
+    const absHome = path.resolve(home);
+    const relFromHome = path.relative(absHome, absDest);
+    if (relFromHome !== ".." && !relFromHome.startsWith(".." + path.sep) && !path.isAbsolute(relFromHome)) {
+      try {
+        anchor = fs.realpathSync(absHome);
+        rel = relFromHome;
+      } catch (err) {
+        return { ok: false, reason: `cannot resolve home directory (${err?.code || err?.message})` };
+      }
+    }
+  }
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = anchor;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let st = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err?.code === "ENOENT" && create) {
+        try {
+          fs.mkdirSync(cur);
+        } catch (mkErr) {
+          if (mkErr?.code !== "EEXIST") {
+            return { ok: false, reason: `cannot create destination parent (${mkErr?.code || mkErr?.message})` };
+          }
+        }
+        try {
+          st = fs.lstatSync(cur);
+        } catch (stErr) {
+          return { ok: false, reason: `cannot stat destination parent (${stErr?.code || stErr?.message})` };
+        }
+      } else {
+        return { ok: false, reason: `destination parent unavailable (${err?.code || err?.message})` };
+      }
+    }
+    if (st.isSymbolicLink()) return { ok: false, reason: "destination parent contains a symlink" };
+    if (!st.isDirectory()) return { ok: false, reason: "destination parent is not a directory" };
+  }
+  try {
+    const realDir = fs.realpathSync(cur);
+    const st = fs.lstatSync(realDir);
+    if (!st.isDirectory()) return { ok: false, reason: "destination parent is not a directory" };
+    return { ok: true, realDir, dev: st.dev, ino: st.ino };
+  } catch (err) {
+    return { ok: false, reason: `cannot resolve destination parent (${err?.code || err?.message})` };
+  }
+}
+
+/** Bind and verify the destination parent directory BEFORE launching Chromium. */
+function bindDestDir(dest, { home } = {}) {
+  const destName = path.basename(dest);
+  if (!destName || destName === "." || destName === "..") {
+    return { ok: false, reason: "invalid destination filename" };
+  }
+  const destDir = path.dirname(dest);
+  const res = walkVerifyDestDir(destDir, { home, create: true });
+  if (!res.ok) return res;
+  return { ok: true, destDir, destName, realDir: res.realDir, dev: res.dev, ino: res.ino };
+}
+
+/** Re-verify that the destination parent still has no symlink components and matches the pre-launch bound (realDir, dev, ino). */
+function verifyBoundDestDir(bound, { home } = {}) {
+  if (!bound?.ok) return bound?.reason || "destination parent was not bound";
+  const cur = walkVerifyDestDir(bound.destDir, { home, create: false });
+  if (!cur.ok) return cur.reason;
+  let directReal = null;
+  try {
+    directReal = fs.realpathSync(bound.destDir);
+  } catch (err) {
+    return `destination parent unavailable (${err?.code || err?.message})`;
+  }
+  if (directReal !== bound.realDir || cur.realDir !== bound.realDir || cur.dev !== bound.dev || cur.ino !== bound.ino) {
+    return "destination parent changed during execution";
+  }
+  return null;
+}
+
+/**
  * Safely publish a staged output file back to `dest`:
  * - Opens `staged` with O_NOFOLLOW | O_NONBLOCK and verifies it is a regular file (never follows symlinks or blocks on FIFOs).
- * - Anchors destination to `realpathSync(dirname(dest))` and refuses symlink or directory targets.
- * - Writes via an exclusive temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the anchored destination dir, then atomically renames.
+ * - Re-verifies the destination parent against the pre-launch bound `(realDir, dev, ino)` with no symlink components.
+ * - Refuses symlink or directory targets.
+ * - Writes via an exclusive temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the bound destination dir, re-verifies parent + target, then atomically renames.
  */
-function publishStagedOutput(staged, dest) {
+function publishStagedOutput(staged, dest, bound, { home } = {}) {
   const noFollow = fs.constants.O_NOFOLLOW ?? 0;
   const nonBlock = fs.constants.O_NONBLOCK ?? 0;
   let srcFd = null;
@@ -42,13 +130,11 @@ function publishStagedOutput(staged, dest) {
       return { status: "refused", reason: "staged output is not a regular file" };
     }
 
-    const destDir = path.dirname(dest);
-    const destName = path.basename(dest);
-    if (!destName || destName === "." || destName === "..") {
-      return { status: "refused", reason: "invalid destination filename" };
-    }
-    fs.mkdirSync(destDir, { recursive: true });
-    const realDestDir = fs.realpathSync(destDir);
+    const preParentErr = verifyBoundDestDir(bound, { home });
+    if (preParentErr) return { status: "refused", reason: preParentErr };
+
+    const realDestDir = bound.realDir;
+    const destName = bound.destName;
     const anchoredDest = path.join(realDestDir, destName);
 
     const checkTarget = () => {
@@ -76,6 +162,9 @@ function publishStagedOutput(staged, dest) {
     }
     fs.closeSync(tmpFd);
     tmpFd = null;
+
+    const postParentErr = verifyBoundDestDir(bound, { home });
+    if (postParentErr) return { status: "refused", reason: postParentErr };
 
     const postErr = checkTarget();
     if (postErr) return { status: "refused", reason: postErr };
@@ -142,10 +231,21 @@ if (stageBase) {
   if (needsArgStaging) {
     const staged = stageSnapArgs(argv, { stageDir, home, cwd });
     runArgs = staged.args;
-    outputs = staged.outputs;
+    outputs = staged.outputs.map((out) => ({ ...out, bound: bindDestDir(out.dest, { home }) }));
   }
 } else if (safeTmp) {
   runEnv.TMPDIR = safeTmp;
+}
+
+const preRefused = outputs.filter((out) => !out.bound?.ok);
+if (preRefused.length > 0) {
+  if (stageDir) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+  }
+  for (const r of preRefused) {
+    process.stderr.write(`vs browser-shim: refused to publish ${r.flag} output to ${r.dest}: ${r.bound?.reason || "invalid destination"}\n`);
+  }
+  process.exit(1);
 }
 
 let status = 1;
@@ -158,7 +258,7 @@ try {
   signal = res.signal ?? null;
   if (!signal && status === 0) {
     for (const out of outputs) {
-      const pub = publishStagedOutput(out.staged, out.dest);
+      const pub = publishStagedOutput(out.staged, out.dest, out.bound, { home });
       if (pub.status === "missing") missingOutputs.push(out);
       else if (pub.status === "refused") refusedOutputs.push({ ...out, reason: pub.reason });
     }

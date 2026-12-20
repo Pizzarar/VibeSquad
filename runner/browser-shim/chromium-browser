@@ -76,7 +76,7 @@ if [ -n "$home" ] && [ -d "$common" ] && [ "${#common}" -le 49 ]; then
   for d in "$common"/vs-c-*; do
     [ -d "$d" ] || continue
     pid_file="$d/.vs-owner-pid"
-    [ -f "$pid_file" ] || continue
+    [ -f "$pid_file" ] && [ ! -L "$pid_file" ] || continue
     owner_pid=$(cat "$pid_file" 2>/dev/null || true)
     case $owner_pid in
       ''|*[!0-9]*) continue ;;

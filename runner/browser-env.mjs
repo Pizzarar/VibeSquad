@@ -53,14 +53,27 @@ function browserCandidates({ platform = process.platform, env = process.env, pre
   const pathDirs = (env.PATH || "").split(":").filter(Boolean);
   const dirs = [...pathDirs, ...LINUX_BROWSER_DIRS.filter((d) => !pathDirs.includes(d))];
   const baseNames = platform === "darwin" ? ["Google Chrome", "chromium", "microsoft-edge"] : LINUX_BROWSER_NAMES;
-  const found = [];
+  const preferred = [];
   if (preferName && !preferName.includes("/") && !preferName.includes("\\")) {
-    for (const d of dirs) found.push(`${d}/${preferName}`);
+    for (const d of dirs) preferred.push(`${d}/${preferName}`);
   }
+  const rest = [];
   const restNames = preferName ? baseNames.filter((n) => n !== preferName) : baseNames;
-  for (const d of dirs) for (const n of restNames) found.push(`${d}/${n}`);
-  if (platform === "darwin") found.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
-  return [override, ...found].filter(Boolean);
+  for (const d of dirs) for (const n of restNames) rest.push(`${d}/${n}`);
+  if (platform === "darwin") rest.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+
+  // When invoked via a standard shim alias (chromium vs chromium-browser), prefer a real executable matching the
+  // invoked basename over an override that points to the alternate alias (e.g. agentEnv's default), while still
+  // honoring an explicit user-pinned custom browser path outside the standard alias pair.
+  const overrideBase = override ? path.basename(override) : "";
+  const deferOverride = Boolean(
+    override &&
+    preferred.length > 0 &&
+    BROWSER_SHIM_COMMANDS.includes(preferName) &&
+    BROWSER_SHIM_COMMANDS.includes(overrideBase) &&
+    overrideBase !== preferName,
+  );
+  return (deferOverride ? [...preferred, override, ...rest] : [override, ...preferred, ...rest]).filter(Boolean);
 }
 
 /** First existing browser executable. Windows candidates are unchanged; off win32 the Linux list is tried instead. */
@@ -166,14 +179,27 @@ function defaultPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
 }
 
-/** True when `dir` carries a `.vs-owner-pid` marker whose process is still alive. */
+/** True when `dir` carries a regular non-symlink `.vs-owner-pid` marker whose process is still alive. */
 export function isStageDirOwnerAlive(dir, { pidAlive = defaultPidAlive } = {}) {
+  const pidFile = path.join(dir, SNAP_OWNER_PID_FILE);
+  let fd = null;
   try {
-    const raw = fs.readFileSync(path.join(dir, SNAP_OWNER_PID_FILE), "utf8").trim();
+    const lst = fs.lstatSync(pidFile);
+    if (!lst.isFile()) return false;
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(pidFile, flags);
+    if (!fs.fstatSync(fd).isFile()) return false;
+    const buf = Buffer.allocUnsafe(32);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n <= 0) return false;
+    const raw = buf.subarray(0, n).toString("utf8").trim();
+    if (!/^\d+$/.test(raw)) return false;
     const pid = Number.parseInt(raw, 10);
     return Number.isInteger(pid) && pid > 0 && pidAlive(pid);
   } catch {
     return false;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
 }
 
@@ -187,8 +213,9 @@ export function createSnapStageDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN
     for (const e of fs.readdirSync(base, { withFileTypes: true })) {
       if (!e.isDirectory() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
       const p = path.join(base, e.name);
+      try { if (now - fs.statSync(p).mtimeMs <= maxAgeMs) continue; } catch { continue; }
       if (isStageDirOwnerAlive(p, { pidAlive })) continue;
-      try { if (now - fs.statSync(p).mtimeMs > maxAgeMs) rm(p); } catch {}
+      rm(p);
     }
   } catch {}
   const dir = fs.mkdtempSync(path.join(base, SNAP_RUN_PREFIX));

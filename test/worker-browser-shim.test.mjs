@@ -16,6 +16,7 @@ import {
   isExecutableFile,
   isSnapBrowser,
   isSnapHiddenPath,
+  isStageDirOwnerAlive,
   SNAP_CDP_PREFIX,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_PREFIX,
@@ -216,6 +217,14 @@ esac
 if [ -n "$PRINT_TMPDIR" ]; then
   printf 'SEEN_TMPDIR=%s\\n' "$TMPDIR"
 fi
+if [ -n "$SWAP_DIR" ] && [ -n "$SWAP_TARGET" ]; then
+  mv "$SWAP_DIR" "\${SWAP_DIR}.moved"
+  if [ "$SWAP_MODE" = "dir" ]; then
+    mkdir -p "$SWAP_DIR"
+  else
+    ln -s "$SWAP_TARGET" "$SWAP_DIR"
+  fi
+fi
 if [ -n "$SYMLINK_STAGED_TO" ] && [ -n "$shot" ]; then
   ln -s "$SYMLINK_STAGED_TO" "$shot"
 elif [ -n "$shot" ] && [ -z "$FAIL_EMPTY_SHOT" ]; then
@@ -311,6 +320,82 @@ exit "\${FAKE_EXIT:-0}"
   assert.equal(fs.readFileSync(visDest, "utf8"), "PNGDATA");
   assert.match(m2.stdout, new RegExp(`SEEN_TMPDIR=${visibleTmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   assert.deepEqual(fs.readdirSync(common), [], "M2 stage dir cleaned up after exit");
+
+  // r2 M1: Pre-launch symlink in destination parent directory must be refused without touching outside dir.
+  const outsidePre = path.join(fakeHome, "outside-pre");
+  fs.mkdirSync(outsidePre, { recursive: true });
+  const symParent = path.join(workDir, "sym-parent");
+  fs.symlinkSync(outsidePre, symParent);
+  const preSymRes = spawnSync(shimExe, [
+    "--headless",
+    `--screenshot=${path.join(symParent, "nested", "shot.png")}`,
+    "about:blank",
+  ], { cwd: workDir, env: baseEnv, encoding: "utf8" });
+  assert.equal(preSymRes.status, 1);
+  assert.match(preSymRes.stderr, /refused to publish.*destination parent contains a symlink/);
+  assert.deepEqual(fs.readdirSync(outsidePre), [], "pre-launch symlink parent must never be written to");
+
+  // r2 M1: Mid-run swap of destination parent directory to a symlink during Chromium execution must be refused.
+  const outsideSwap = path.join(fakeHome, "outside-swap");
+  fs.mkdirSync(outsideSwap, { recursive: true });
+  const swapDir = path.join(workDir, "swap-shots");
+  fs.mkdirSync(swapDir, { recursive: true });
+  const swapSymRes = spawnSync(shimExe, [
+    "--headless",
+    `--screenshot=${path.join(swapDir, "swapped.png")}`,
+    "about:blank",
+  ], {
+    cwd: workDir,
+    env: { ...baseEnv, SWAP_DIR: swapDir, SWAP_TARGET: outsideSwap },
+    encoding: "utf8",
+  });
+  assert.equal(swapSymRes.status, 1);
+  assert.match(swapSymRes.stderr, /refused to publish.*destination parent contains a symlink/);
+  assert.deepEqual(fs.readdirSync(outsideSwap), [], "mid-run symlink parent swap must never redirect publication");
+
+  // r2 M1: Mid-run replacement of destination parent directory with a different directory (changed dev/ino) must be refused.
+  const replaceDir = path.join(workDir, "replace-shots");
+  fs.mkdirSync(replaceDir, { recursive: true });
+  const replaceRes = spawnSync(shimExe, [
+    "--headless",
+    `--screenshot=${path.join(replaceDir, "replaced.png")}`,
+    "about:blank",
+  ], {
+    cwd: workDir,
+    env: { ...baseEnv, SWAP_DIR: replaceDir, SWAP_TARGET: "unused", SWAP_MODE: "dir" },
+    encoding: "utf8",
+  });
+  assert.equal(replaceRes.status, 1);
+  assert.match(replaceRes.stderr, /refused to publish.*destination parent changed during execution/);
+  assert.deepEqual(fs.readdirSync(replaceDir), [], "replaced parent directory must not receive published output");
+});
+
+test("r2 M2: stage cleanup never blocks on a FIFO or symlink .vs-owner-pid marker", { skip: process.platform !== "linux" }, () => {
+  const base = mkTmp("vs-r2m2-");
+  const fifoStage = path.join(base, `${SNAP_RUN_PREFIX}fifo01`);
+  fs.mkdirSync(fifoStage);
+  const fifoPid = path.join(fifoStage, SNAP_OWNER_PID_FILE);
+  const mk = spawnSync("mkfifo", [fifoPid], { encoding: "utf8" });
+  assert.equal(mk.status, 0, mk.stderr);
+
+  const symTarget = path.join(base, "live-pid.txt");
+  fs.writeFileSync(symTarget, `${process.pid}\n`);
+  const symStage = path.join(base, `${SNAP_RUN_PREFIX}sym01`);
+  fs.mkdirSync(symStage);
+  fs.symlinkSync(symTarget, path.join(symStage, SNAP_OWNER_PID_FILE));
+
+  // Direct owner-alive checks must return false immediately without blocking or following symlinks.
+  assert.equal(isStageDirOwnerAlive(fifoStage), false);
+  assert.equal(isStageDirOwnerAlive(symStage), false);
+
+  // Unexpired stage dirs are skipped without opening their markers; expired ones with FIFO/symlink markers are swept cleanly.
+  createSnapStageDir(base, { now: Date.now() });
+  assert.equal(fs.existsSync(fifoStage), true, "unexpired stage dir kept");
+  assert.equal(fs.existsSync(symStage), true, "unexpired stage dir kept");
+
+  createSnapStageDir(base, { now: Date.now() + 10 * 3_600_000 });
+  assert.equal(fs.existsSync(fifoStage), false, "expired FIFO-marker stage dir swept without hanging");
+  assert.equal(fs.existsSync(symStage), false, "expired symlink-marker stage dir swept without following symlink");
 });
 
 test("M5: browser shim CDP pipe mode uses separate vs-c- prefix + live owner PID so CLI sweeper never removes an active profile", { skip: process.platform !== "linux" }, () => {
@@ -402,38 +487,49 @@ test("L1: browser shim only shadows on Linux workers and prefers invoked command
   const linuxLead = applyBrowserShim({ PATH: `${BROWSER_SHIM_DIR}:/usr/bin` }, { worker: false, platform: "linux" });
   assert.equal(linuxLead.PATH, "/usr/bin", "leads strip inherited browser-shim");
 
-  // Both `chromium` and `chromium-browser` installed: each shim alias must launch its matching real binary.
+  // Both `chromium` and `chromium-browser` installed: each shim alias must launch its matching real binary
+  // WITH agentEnv intact (including agentEnv's PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH override).
   const fakeHome = mkTmp("vs-l1-");
   const binDir = path.join(fakeHome, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   fs.writeFileSync(path.join(binDir, "chromium"), "#!/bin/sh\necho REAL=chromium\n", { mode: 0o755 });
   fs.writeFileSync(path.join(binDir, "chromium-browser"), "#!/bin/sh\necho REAL=chromium-browser\n", { mode: 0o755 });
+  const customChrome = path.join(binDir, "custom-chrome");
+  fs.writeFileSync(customChrome, "#!/bin/sh\necho REAL=custom-chrome\n", { mode: 0o755 });
 
-  const env = {
+  const baseForAgent = {
     ...process.env,
     HOME: fakeHome,
-    PATH: `${BROWSER_SHIM_DIR}:${binDir}:/usr/bin:/bin`,
+    PATH: `${binDir}:/usr/bin:/bin`,
     VS_GIT_GUARD_NODE: process.execPath,
   };
-  delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete baseForAgent.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  const workerEnv = agentEnv("rn-l1", { role: "worker" }, baseForAgent);
+  assert.equal(workerEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, path.join(binDir, "chromium"));
 
-  // CLI mode
-  const cliC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--version"], { env, encoding: "utf8" });
+  // CLI mode with agentEnv intact
+  const cliC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--version"], { env: workerEnv, encoding: "utf8" });
   assert.equal(cliC.status, 0, cliC.stderr);
   assert.equal(cliC.stdout.trim(), "REAL=chromium");
 
-  const cliCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env, encoding: "utf8" });
+  const cliCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env: workerEnv, encoding: "utf8" });
   assert.equal(cliCb.status, 0, cliCb.stderr);
   assert.equal(cliCb.stdout.trim(), "REAL=chromium-browser");
 
-  // CDP pipe mode
-  const cdpC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--remote-debugging-pipe"], { env, encoding: "utf8" });
+  // CDP pipe mode with agentEnv intact
+  const cdpC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--remote-debugging-pipe"], { env: workerEnv, encoding: "utf8" });
   assert.equal(cdpC.status, 0, cdpC.stderr);
   assert.equal(cdpC.stdout.trim(), "REAL=chromium");
 
-  const cdpCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--remote-debugging-pipe"], { env, encoding: "utf8" });
+  const cdpCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--remote-debugging-pipe"], { env: workerEnv, encoding: "utf8" });
   assert.equal(cdpCb.status, 0, cdpCb.stderr);
   assert.equal(cdpCb.stdout.trim(), "REAL=chromium-browser");
+
+  // Explicit user-pinned custom browser outside the chromium/chromium-browser alias pair is still honored.
+  const pinnedEnv = { ...workerEnv, PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: customChrome };
+  const cliPinned = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env: pinnedEnv, encoding: "utf8" });
+  assert.equal(cliPinned.status, 0, cliPinned.stderr);
+  assert.equal(cliPinned.stdout.trim(), "REAL=custom-chrome");
 });
 
 test("M3: withDefaultBrowserExecutable wires resolved executable into plain chromium.launch() and executablePath()", async () => {
