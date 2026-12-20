@@ -38,8 +38,9 @@ function DecisionRow({ item }: { item: DecisionItem }) {
   const hasChoices = hasDecisionOptions(item);
   const alts = hasChoices ? item.alts ?? [] : [];
   const letteredLean = resolveLeanAlt(item);
-  const leanAlt = letteredLean >= 0 ? letteredLean : alts.findIndex(alt => alt.trim() === item.lean?.trim());
-  const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? item.lean?.trim() : undefined;
+  const trimmedLean = item.lean?.trim();
+  const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : alts.findIndex(alt => alt.trim() === trimmedLean);
+  const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? trimmedLean : undefined;
   const lean = leanAlt < 0 ? explicitLean : undefined;
 
   async function choose(choice: StagedChoice, label: string) {
@@ -77,7 +78,7 @@ function DecisionRow({ item }: { item: DecisionItem }) {
         ))}
         {explicitLean && classifyDecisionRow(item) === "yesno" && (
           <button type="button" className="boring-decision-choice is-not" disabled={sending}
-            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel(item)}</button>
+            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts })}</button>
         )}
         {!lean && alts.length === 0 && <a href="?view=decisions">Open Decision Desk</a>}
       </div>

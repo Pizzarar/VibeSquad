@@ -74,12 +74,14 @@ html[data-vibe="boring"] .shell-v2-right-stack {
 }
 .shell-v2-right-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: stretch;
   gap: 4px;
   margin-top: 6px;
 }
-.shell-v2-right-actions .boring-decision-choice {
-  flex: 1 1 auto;
+html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
+  flex: 1 1 80px;
+  min-height: 24px;
   min-width: 0;
   padding-inline: 5px;
   white-space: normal;
