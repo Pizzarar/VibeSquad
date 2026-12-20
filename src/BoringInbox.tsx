@@ -12,7 +12,7 @@ import { cleanTitle } from "./ui";
 import { fetchLog } from "./TeamFeed";
 import { messageSource } from "./contextChipLogic";
 import { useChatDecisions, type ChatDecisionState } from "./DecisionCard";
-import { useOpenDecisions } from "./BoringDecisionDesk";
+import type { DecisionItem } from "./BoringDecisionDesk";
 import { skyZonesFor } from "./skyZonesLogic";
 import { useTimeline } from "./Timeline";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
@@ -179,14 +179,16 @@ function InboxChatDecisions({ member, onChange }: {
   onChange: (agentId: string, decisions: ChatDecisionState[]) => void;
 }) {
   const { id, status, labels } = member.agent;
-  const { entries } = useTimeline(id, status, true, labels?.["vs.restarted-from"]);
+  const restartedFrom = labels?.["vs.restarted-from"];
+  const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
+  const { entries } = useTimeline(id, status, true, predecessorId);
   const offers = useChatDecisions(id, entries);
   useEffect(() => onChange(id, offers), [id, offers, onChange]);
   useEffect(() => () => onChange(id, []), [id, onChange]);
   return null;
 }
 
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[] }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -203,7 +205,6 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   }, [teamKey, injected]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
-  const logDecisions = useOpenDecisions();
   const [offersByAgent, setOffersByAgent] = useState<Record<string, ChatDecisionState[]>>({});
   const noteChatDecisions = useCallback((id: string, offers: ChatDecisionState[]) => {
     setOffersByAgent(previous => {
@@ -221,7 +222,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   const chatRows: NeedsYouRow[] = overlords.flatMap(({ member, view }) => {
     const { agent } = member;
     return (offersByAgent[agent.id] ?? []).filter(offer => !offer.answered &&
-      !(decisionCount !== undefined && logDecisions.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(item, offer)))).map(offer => {
+      !logDecisions?.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(item, offer))).map(offer => {
       const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
       const since = Number.isFinite(ts) ? ts : null;
       const item: AttentionItem = { id: agent.id, agent, who: "Overlord", kind: "label", reason: offer.summary };

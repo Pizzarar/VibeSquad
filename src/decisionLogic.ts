@@ -149,10 +149,10 @@ export function chatDecisionStates(
       const transfer = decodeChatTransfer(text);
       const isChoice = text.startsWith("Approved: ") || text.startsWith("Not the recommended fix. Do this instead: ");
       const replyTo = [...offers.values()].reverse().find(({ offer, chatId: source, answered }) => {
-        if (source !== chatId) return false;
+        if (answered || (source !== chatId && chatId !== agentId)) return false;
         if (transfer) return transfer.sourceRef === offer.sourceRef;
         if (isChoice) return approvalText(offer) === text || offer.alternatives.some(alt => alternativeText(alt) === text);
-        return !answered;
+        return source === chatId;
       });
       if (replyTo) replyTo.answered = true;
     }

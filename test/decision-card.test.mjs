@@ -6,6 +6,7 @@ import {
   alternativeText, approvalText, chatDecisionStates, decisionCardId, decisionFromEntries, decisionFromText, parseDecision, parseRiffLane,
 } from "../src/decisionLogic.ts";
 import { matchesChatDecision } from "../src/attentionItems.ts";
+import { encodeChatTransfer, messageSourceRef } from "../src/contextChipLogic.ts";
 import { SOFT_FLAG_REASON, ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
 
@@ -144,6 +145,40 @@ test("chat decisions include every valid fence newest first and preserve answere
   assert.deepEqual(states({ ...user("Answer in another conversation"), sourceAgentId: "rn-predecessor" }), states());
   assert.deepEqual(chatDecisionStates("rn-overlord", [], () => true), []);
   assert.ok(chatDecisionStates("rn-overlord", history, id => id === chatDecisionStates("rn-overlord", history)[0].id)[0].answered);
+});
+
+test("identical explicit replies resolve the newest unanswered offer each time", () => {
+  const agentId = "rn-overlord";
+  const timestamp = "2026-12-20T14:31:00.000Z";
+  for (const [body, reply] of [
+    ["do: Continue\nalt: Hold", approvalText({ action: "Continue" })],
+    ["do: Continue\nalt: Hold", alternativeText("Hold")],
+    ["kind: answer", encodeChatTransfer("My answer", messageSourceRef(agentId, { timestamp }))],
+  ]) {
+    const offer = { timestamp, item: { type: "assistant_message", text: FENCE(`summary: Older\n${body}`) + FENCE(`summary: Newer\n${body}`) } };
+    const answer = { item: { type: "user_message", text: reply } };
+    const states = (...entries) => chatDecisionStates(agentId, [offer, ...entries]).map(({ summary, answered }) => [summary, answered]);
+    assert.deepEqual(states(answer), [["Newer", true], ["Older", false]]);
+    assert.deepEqual(states(answer, answer), [["Newer", true], ["Older", true]], reply);
+  }
+});
+
+test("explicit replies in the current chat resolve predecessor offers", () => {
+  const agentId = "rn-overlord";
+  const sourceAgentId = "rn-predecessor";
+  const timestamp = "2026-12-20T14:31:00.000Z";
+  for (const [body, reply] of [
+    ["do: Continue", approvalText({ action: "Continue" })],
+    ["kind: answer", encodeChatTransfer("My answer", messageSourceRef(agentId, { timestamp, sourceAgentId }))],
+  ]) {
+    const offer = { timestamp, sourceAgentId, item: { type: "assistant_message", text: FENCE(`summary: Carried over\n${body}`) } };
+    const answeredBy = (text, replyAgentId = agentId) => chatDecisionStates(agentId, [
+      offer, { sourceAgentId: replyAgentId, item: { type: "user_message", text } },
+    ])[0].answered;
+    assert.equal(answeredBy("My answer"), false);
+    assert.equal(answeredBy(reply, "rn-unrelated"), false);
+    assert.equal(answeredBy(reply), true, reply);
+  }
 });
 
 test("Needs-you correlates chat offers with Decision Desk IDs and message refs", () => {
