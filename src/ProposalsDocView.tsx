@@ -161,6 +161,8 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
   const teamScope = owner && hit && !("ambiguous" in hit) && !hit.stale && isHubLane(hit.team, hit.lane)
     ? hit.team.id : undefined;
   const [data, setData] = useState<ProposalResponse>();
+  const proposalTeamId = data?.teamId ?? team ?? (hit && !("ambiguous" in hit) ? hit.team.id : undefined);
+  const proposalTeam = teams.find(item => item.id === proposalTeamId);
   const [mode, setMode] = useState<ProposalViewMode | undefined>(initialMode);
   const [defaultMode, setDefaultMode] = useState<ProposalViewMode>(DEFAULT_PROPOSAL_VIEW_MODE);
   const [edit, setEdit] = useState<Edit>();
@@ -323,10 +325,13 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
       ))}
       {visible.map((proposal) => {
         const { laneId, title, status, revision, auth, comparisons, assumptions, dissents, details, counts } = proposal;
+        const proposalLane = proposalTeam?.lanes?.find(item => item.id === laneId);
+        const laneName = laneId === proposalTeamId || (proposalTeam && isHubLane(proposalTeam, proposalLane))
+          ? "Desk" : proposalLane?.name || laneId;
         const key = proposalViewKey(proposal);
         return <article key={key} style={{ borderTop: "1px solid var(--border)", paddingBlock: 8, overflowWrap: "anywhere" }}>
           <h3>{title}</h3>
-          {laneId && <span className="label-pill">Lane · {laneId}</span>}
+          {laneId && <span className="label-pill">Lane · {laneName}</span>}
           {currentMode === "compact" && <button type="button" className="btn ghost" aria-expanded={!!details} onClick={() => toggleCompact(key)}>
             {details ? "Hide details" : "Show details"}
           </button>}

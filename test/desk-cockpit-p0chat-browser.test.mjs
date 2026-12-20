@@ -7,7 +7,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("right-stack Overlord composer keeps the draft, Send and overflow on one row", { skip, timeout: 120_000 }, async t => {
+test("right-stack Overlord composer gives the model and thinking controls room below the draft", { skip, timeout: 120_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
@@ -29,18 +29,28 @@ test("right-stack Overlord composer keeps the draft, Send and overflow on one ro
       const textarea = await draft.boundingBox();
       const button = await send.boundingBox();
       const menu = await more.boundingBox();
-      assert.equal(Math.round(bounds.width), expectedWidth);
-      assert.ok(textarea.width >= 98, `${expectedWidth}px stack: textarea is ${textarea.width}px wide`);
+      if (expectedWidth) assert.equal(Math.round(bounds.width), expectedWidth);
+      assert.ok(textarea.width >= 98, `${Math.round(bounds.width)}px stack: textarea is ${textarea.width}px wide`);
       assert.ok(button.x >= bounds.x && button.x + button.width <= bounds.x + bounds.width,
-        `${expectedWidth}px stack: Send must fit inside the stack`);
-      assert.ok(textarea.height >= 38 && textarea.height <= 44);
-      assert.ok(Math.abs(button.y + button.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
+        `${Math.round(bounds.width)}px stack: Send must fit inside the stack`);
+      assert.ok(textarea.height >= 40 && textarea.height <= 52, `compact draft is ${textarea.height}px tall`);
+      assert.ok(menu.y >= textarea.y + textarea.height, "Model and Think sit below the draft");
+      const clippedLabels = await more.locator("span").evaluateAll(labels =>
+        labels.filter(label => label.scrollWidth > label.clientWidth).map(label => label.textContent));
+      assert.deepEqual(clippedLabels, [], "Model and Think labels fit");
       assert.ok(Math.abs(button.y + button.height / 2 - (menu.y + menu.height / 2)) <= 1,
-        `${expectedWidth}px stack: Send and More must align`);
+        `${Math.round(bounds.width)}px stack: Send and More must align`);
       const overflowing = await stack.evaluate(el => [el, ...el.querySelectorAll(".shell-v2-right-chat, .composer, .composer-row")]
         .filter(node => node.scrollWidth > node.clientWidth)
         .map(node => node.className));
-      assert.deepEqual(overflowing, [], `${expectedWidth}px stack: horizontal overflow`);
+      assert.deepEqual(overflowing, [], `${Math.round(bounds.width)}px stack: horizontal overflow`);
+    }
+
+    const toggle = stack.getByRole("button", { name: "Needs you, Bugs and Overlord" });
+    for (const width of [1440, 2560, 1920]) {
+      await page.setViewportSize({ width, height: 1080 });
+      if (width === 1440) await toggle.click();
+      await checkComposer();
     }
 
     // Exercise panel widths independently of the viewport breakpoints that switch cockpit layouts.
@@ -56,8 +66,6 @@ test("right-stack Overlord composer keeps the draft, Send and overflow on one ro
     await sizing.evaluate(style => style.remove());
 
     await page.setViewportSize({ width: 700, height: 844 });
-    const toggle = stack.getByRole("button", { name: "Needs you, Bugs and Overlord" });
-    await toggle.click();
     await checkComposer(700);
     const insets = await page.addStyleTag({ content: `
       html[data-vibe="boring"] .shell-v2-right-stack { padding-inline: 24px; padding-block-end: 20px; }

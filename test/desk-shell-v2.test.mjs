@@ -198,9 +198,9 @@ test("One Chat W2-6: lane count follows lane override, then Squad default, and c
   assert.deepEqual(oneChatLaneIds({ id: "p", controller: "one-chat", lanes: [{ id: "a" }, { id: "b", controller: "classic" }, { id: "c", controller: "bogus" }] }), ["a", "c"]);
   assert.deepEqual(oneChatLaneIds({ id: "p", controller: "one-chat", lanes: [{ id: "a" }, { id: "A" }] }), ["a"]);
   // The label is the project-settings action, never the shell toggle "Back to Classic".
-  assert.equal(revertLabel(1), "Revert project controller… · 1 One Chat lane");
-  assert.equal(revertLabel(3), "Revert project controller… · 3 One Chat lanes");
-  assert.doesNotMatch(revertLabel(3), /back to classic/i);
+  assert.equal(revertLabel(1), "Revert One Chat (1)");
+  assert.equal(revertLabel(3), "Revert One Chat (3)");
+  assert.equal(revertLabel(0), "Revert One Chat (0)");
 });
 
 test("One Chat W2-6: the control is enabled whenever the server has something to clear, with a matching title", () => {

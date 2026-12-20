@@ -207,7 +207,7 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
 }
 
 /**
- * One Chat W2-6: "Revert project controller…" puts every lane of the project back to classic (server W2-1 revert-all).
+ * One Chat W2-6: "Revert One Chat" puts every lane of the project back to classic (server W2-1 revert-all).
  * Not the shell toggle ("Back to Classic"): this changes the project's settings for every lane, so it asks first,
  * stating the lane count and the effect, like the Hold lift.
  */

@@ -1,4 +1,4 @@
-// One Chat W2-6 "Revert project controller…" in the real app: it asks first (count + effect), the keyboard drives it,
+// One Chat W2-6 "Revert One Chat" in the real app: it asks first (count + effect), the keyboard drives it,
 // the write carries the revision guard, and at every desk width from the narrowest (601px; phones get the cockpit) to 1440px
 // the confirm and the result stay inside the app (.boring-app is overflow:hidden, so anything past its edge is cut off).
 // Screenshots: $VS_TEST_SHELL_V2_SCREENSHOTS.
@@ -97,7 +97,8 @@ const inViewport = async (locator, width) => {
 test("revert asks first with count and effect; Escape cancels with nothing sent; keyboard confirm sends the guarded write", { timeout: 90_000, skip }, async t => {
   await session(t, { width: 1440, height: 900 }, committing(), async ({ page, patches, focused, id }) => {
     const trigger = id("shell-v2-revert-classic");
-    assert.equal(await trigger.innerText(), "Revert project controller… · 1 One Chat lane");
+    assert.equal(await trigger.innerText(), "Revert One Chat (1)");
+    await inApp(page, trigger, "revert trigger");
     assert.notEqual(await trigger.innerText(), await id("shell-v2-back-classic").innerText());
     // Tap: a confirm, not a write.
     await trigger.click();
