@@ -19,7 +19,7 @@ const { getLocalToken } = await import("../server/auth.mjs");
 const owner = { "x-vibesquad-token": getLocalToken() };
 const agent = { "x-vs-agent-id": "lead1", "x-vs-agent-token": "token-lead1" };
 const verifyAgent = async ({ id, token }) => (token === "token-" + id ? { id, team: "game", role: "lead" } : null);
-const api = createVibesquadMiddleware(home, { verifyAgent });
+const api = createVibesquadMiddleware(home, { verifyAgent, homeDir: home });
 const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
 server.listen(0, "127.0.0.1");
 await once(server, "listening");

@@ -35,7 +35,10 @@ const knownSize = (c, r) => GRID_SIZES.some(([gc, gr]) => gc === c && gr === r);
 function scratchRoot(options) {
   if (options?.scratchDir) return path.resolve(options.scratchDir);
   const home = options?.homeDir || options?.baseDir;
-  return home ? path.resolve(home, "scratch") : resolveManagedScratchRoot();
+  if (home) return path.resolve(home, "scratch");
+  if (process.env.VIBESQUAD_SCRATCH_DIR) return resolveManagedScratchRoot();
+  if (process.env.VIBESQUAD_HOME) return path.resolve(process.env.VIBESQUAD_HOME, "scratch");
+  return resolveManagedScratchRoot();
 }
 
 function projectBase(project, options) {
