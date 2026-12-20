@@ -100,10 +100,16 @@ export type TeamConfig = TeamDef;
 
 /** B11a: a project folder. An asleep folder's Squads get no automated wakes (server/teams-file.mjs isTeamAsleep). */
 export type FolderDef = { name: string; asleep: boolean };
-/** No `folders` key in teams.json = one asleep Backlog (mirrors server/teams-file.mjs). */
-export const DEFAULT_FOLDERS: readonly FolderDef[] = Object.freeze([Object.freeze({ name: "Backlog", asleep: true })]);
+/** The permanent Sleep folder and the legacy Backlog seed mirror server/teams-file.mjs. */
+export const SLEEP_FOLDER_NAME = "Sleep";
+const SLEEP_FOLDER = Object.freeze({ name: SLEEP_FOLDER_NAME, asleep: true });
+export const DEFAULT_FOLDERS: readonly FolderDef[] = Object.freeze([Object.freeze({ name: "Backlog", asleep: true }), SLEEP_FOLDER]);
 export function foldersOf(data: { folders?: unknown } | null | undefined): FolderDef[] {
-  if (Array.isArray(data?.folders)) return data.folders as FolderDef[];
+  if (Array.isArray(data?.folders)) {
+    const folders = (data.folders as FolderDef[]).map(f => f?.name === SLEEP_FOLDER_NAME ? { ...SLEEP_FOLDER } : f);
+    if (!folders.some(f => f?.name === SLEEP_FOLDER_NAME)) folders.push({ ...SLEEP_FOLDER });
+    return folders;
+  }
   return DEFAULT_FOLDERS.map((f) => ({ ...f }));
 }
 /** True when the team sits in an asleep folder; no folder, an unknown folder or an unknown team id = awake. */

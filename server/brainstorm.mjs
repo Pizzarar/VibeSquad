@@ -22,7 +22,7 @@ import { liveInFlightBlock } from "./in-flight.mjs";
 import { BOOT_CONTEXT_BUDGET, MORE_WORKERS_HINT, bootRoster, fitRows } from "./boot-roster.mjs";
 import { refreshWhosHere } from "./whos-here.mjs";
 import { readAgentLogTail } from "./compact-step.mjs";
-import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
+import { assertTeamCanStart, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { effectiveCrunch } from "./crunch-pure.mjs";
 import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mjs";
 import { fitReviewOverrideAuthText, parseReviewOverrideAuth } from "./route-override.mjs";
@@ -746,6 +746,9 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       assertBuddyRestartAllowed(caller, oldAgent, loadTeamsRegistry(rootDir));
     }
     const { resolved, laneId, teamId, topic } = resolveStartTarget(body, rootDir, oldLabels);
+    // Agent-driven starts can reopen a closed Buddy without running agent.create.
+    // An explicit owner request may still reopen an existing conversation.
+    if (body.callerId || reason.startsWith("auto")) assertTeamCanStart(teamId, rootDir);
     const laneUpper = (resolved.laneName || laneId).toUpperCase();
 
     if (agentId !== "start-brainstorm" && reason !== "start-brainstorm") {
@@ -830,6 +833,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         let reopenedAgent = null;
         let reopenFailed = existing.status === "closed" && !reopened; // nothing here can reopen it
         if (reopened) {
+          if (body.callerId || reason.startsWith("auto")) assertTeamCanStart(teamId, rootDir);
           let refreshFailure = null;
           const refreshed = await backend.refreshAgent(existing.id).catch((e) => {
             // 409 (not resumable): replace. Any other runner failure (agent cap, runner down, IPC) leaves a resumable Buddy

@@ -92,11 +92,11 @@ test("isTeamAsleep: unfoldered, active folder, asleep folder, unknown folder/tea
     assert.equal(fn("e", { teams }), true, "no folders key: the default Backlog is asleep");
     assert.equal(fn("e", cfg), false, "explicit folders without Backlog: unknown = awake");
   }
-  assert.deepEqual(DEFAULT_FOLDERS, [{ name: "Backlog", asleep: true }]);
+  assert.deepEqual(DEFAULT_FOLDERS, [{ name: "Backlog", asleep: true }, { name: "Sleep", asleep: true }]);
   const a = foldersOf({});
   a.push({ name: "x", asleep: false });
-  assert.deepEqual(foldersOf({}), [{ name: "Backlog", asleep: true }], "fresh copy each call");
-  assert.deepEqual(foldersOfTs(null), [{ name: "Backlog", asleep: true }]);
+  assert.deepEqual(foldersOf({}), DEFAULT_FOLDERS, "fresh copy each call");
+  assert.deepEqual(foldersOfTs(null), DEFAULT_FOLDERS);
   assert.deepEqual([...asleepTeamIds(cfg)], ["c"]);
 });
 
@@ -145,7 +145,7 @@ test(
     assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), true);
     let r = await writeTeamsRegistryAsync({ teams: [{ id: "a", folder: "Backlog" }], folders: [{ name: "Backlog", asleep: false }] }, repo);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body.folders, [{ name: "Backlog", asleep: false }]);
+    assert.deepEqual(r.body.folders, [{ name: "Backlog", asleep: false }, { name: "Sleep", asleep: true }]);
     assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), false, "cache invalidated by the write");
     r = await writeTeamsRegistryAsync({ teams: [{ id: "a", folder: "Backlog" }, { id: "b" }] }, repo);
     assert.equal(r.status, 200);
@@ -167,12 +167,12 @@ test(
         fetch(`${base}/api/teams`, { method: "PATCH", headers, body: JSON.stringify(body) });
       const get = await fetch(`${base}/api/teams`, { headers: ownerHeaders() });
       const g = await get.json();
-      assert.deepEqual(g.folders, [{ name: "Backlog", asleep: true }], "GET carries the default folders");
+      assert.deepEqual(g.folders, DEFAULT_FOLDERS, "GET carries the default folders");
 
       let r = await patch({ op: "createFolder", name: "Active" });
       assert.equal(r.status, 200);
       let body = await r.json();
-      assert.deepEqual(body.folders, [{ name: "Backlog", asleep: true }, { name: "Active", asleep: false }]);
+      assert.deepEqual(body.folders, [...DEFAULT_FOLDERS, { name: "Active", asleep: false }]);
       assert.equal((await patch({ op: "createFolder", name: "Active" })).status, 409, "duplicate");
       assert.equal((await patch({ op: "createFolder", name: "" })).status, 400);
 
@@ -202,7 +202,7 @@ test(
       body = await r.json();
       assert.equal(r.status, 200);
       assert.equal("folder" in body.teams[0], false, "teams in a deleted folder are unfoldered");
-      assert.deepEqual(body.folders, [{ name: "Backlog", asleep: true }]);
+      assert.deepEqual(body.folders, DEFAULT_FOLDERS);
 
       assert.equal((await patch({ op: "createFolder", name: "Z", revision: "0".repeat(40) })).status, 409, "stale revision");
 
@@ -457,7 +457,8 @@ function withDutiesEnv(fn) {
 function dutiesHarness(sb, agents, sleep) {
   const sent = [];
   const on = new Map();
-  const server = { before: () => () => {}, on: (name, fn) => (on.set(name, fn), () => on.delete(name)) };
+  const before = new Map();
+  const server = { before: (name, fn) => (before.set(name, fn), () => before.delete(name)), on: (name, fn) => (on.set(name, fn), () => on.delete(name)) };
   const stop = createPlugin({
     startWatcher: false,
     briefRoot: sb.dir,
@@ -491,7 +492,7 @@ function dutiesHarness(sb, agents, sleep) {
     stop.scanLogs(false);
   };
   const turnEnded = (agent, kind = "completed") => on.get("agent.turn_ended")({ agent, turnId: `t-${++n}`, outcome: { kind } }, { paseo });
-  return { stop, sent, on, paseo, watch: stop.watchSets, writeLog, turnEnded };
+  return { stop, sent, on, before, paseo, watch: stop.watchSets, writeLog, turnEnded };
 }
 
 test(
@@ -596,3 +597,43 @@ test(
     }
   }),
 );
+
+test("Sleep refuses agent.create and admits the same request after moving out", withDutiesEnv(async sb => {
+  const h = dutiesHarness(sb, new Map(), { asleep: false });
+  try {
+    const create = h.before.get("agent.create");
+    const request = () => ({ config: { title: "Sleep fixture", cwd: DUTIES_CWD, provider: "claude" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "utility" } });
+    const admit = async () => {
+      let cleanup;
+      await create({ request: request(), onDispatch: settle => { cleanup = settle; } });
+      await cleanup?.();
+    };
+    await admit();
+    const parked = await patchTeamsRegistryAsync({ op: "setTeamFolder", teamId: "vibesquad", folder: "Sleep" }, sb.dir);
+    assert.equal(parked.status, 200);
+    await assert.rejects(() => create({ request: request() }), { code: "TEAM_ASLEEP", status: 409 });
+    assert.equal((await patchTeamsRegistryAsync({ op: "setTeamFolder", teamId: "vibesquad", folder: null }, sb.dir)).status, 200);
+    await admit();
+  } finally {
+    h.stop();
+  }
+}));
+
+test("Sleep stays asleep and grouping is atomic under the registry revision", withEnv(async ({ repo, teamsFile }) => {
+  writeJson(teamsFile, { teams: [{ id: "a" }, { id: "b" }], folders: [{ name: "Sleep", asleep: false }] });
+  assert.deepEqual(readTeamsConfig(repo).folders, [{ name: "Sleep", asleep: true }]);
+  for (const edit of [
+    { op: "deleteFolder" }, { op: "renameFolder", newName: "Elsewhere" }, { op: "setFolderAsleep", asleep: false },
+  ]) {
+    assert.equal((await patchTeamsRegistryAsync({ ...edit, name: "Sleep" }, repo)).status, 400);
+  }
+  const first = await patchTeamsRegistryAsync({ op: "setTeamFolder", teamId: "a", folder: "Sleep" }, repo);
+  const group = { op: "groupProjects", name: "Games", teamId: "a", targetId: "b", revision: first.body.revision };
+  assert.equal((await patchTeamsRegistryAsync({ ...group, targetId: "missing" }, repo)).status, 404);
+  assert.equal(readTeamsConfig(repo).teams[0].folder, "Sleep");
+  const result = await patchTeamsRegistryAsync(group, repo);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body.teams.map(team => team.folder), ["Games", "Games"]);
+  assert.equal((await patchTeamsRegistryAsync(group, repo)).status, 409);
+}));

@@ -860,7 +860,7 @@ function handleTeams(req, res, rootDir, opts = {}) {
   });
 }
 
-// B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder),
+// B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder | groupProjects),
 // a controller op (setLaneController | setProjectController {teamId, controller}: One Chat W2-2 project default, lane
 // overrides win | revertAllControllers {teamId}: One Chat W2-1/W2-2, every lane effectively classic in one write),
 // applied to the current registry under the teams.json lock. A faulted registry (case-colliding ids) refuses every op
@@ -2031,7 +2031,7 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   const body = { ok: false, error: String(e?.message ?? e) };
-  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE"].includes(e?.code)) body.code = e.code;
+  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP"].includes(e?.code)) body.code = e.code;
   if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
 }

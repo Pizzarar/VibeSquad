@@ -46,6 +46,7 @@ import {
   resolveLeadWinner,
   topicOf,
 } from "../identity.mjs";
+import { assertTeamCanStart } from "../teams-file.mjs";
 import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
@@ -4213,6 +4214,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const isHubLead = role === "lead" && Boolean(explicitLane) && isHubCwd(spawnTeam, explicitLane);
         st.team = spawnTeamId;
         st.lane = explicitLane;
+        assertTeamCanStart(spawnTeamId || envOrReqLabels.team, REPO_ROOT);
         const workerPrefixMode = process.env.VS_WORKER_PREFIX_ARM;
         // E4 owner trial: sticky labels, checked FIRST. A trial-labelled request never enters formal assignment.
         const trialLabeled = [reqLabels[WORKER_PREFIX_TRIAL_LABEL], config.labels?.[WORKER_PREFIX_TRIAL_LABEL]].some((v) => v !== undefined);
@@ -4588,6 +4590,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         // Recheck the actual route with the runner identity, never the request labels.
         const studioCaller = await reviewCaller?.();
+        const admittedTeam = spawnTeamId || envOrReqLabels.team || studioCaller?.team;
+        assertTeamCanStart(admittedTeam, REPO_ROOT);
         const studioPromise = reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF;
         const studioWork = assertStudioSpawn({
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
@@ -4672,6 +4676,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             await matchReviewWaiver(reviewWaivers, {
               reviewCaller: async () => studioCaller, labels: reqLabels, env, cwd, review: null,
             }) !== writerWaiver)) refuseSpawnRoute(reviewerRefusal(finalFam, "no-independent-reviewer"));
+        assertTeamCanStart(admittedTeam, REPO_ROOT);
         if (admission.replaceModel) {
           next.model = finalModel;
           changed = true;
