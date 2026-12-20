@@ -17,7 +17,7 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
-import { physical, REVIEW_COMMANDS, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -351,6 +351,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const worker = isWorkerAgent(meta, env);
       const role = meta.role ?? meta.labels?.role;
       if ((worker || sourceGuard) && !env?.VS_ROLE && role) env = { ...(env ?? process.env), VS_ROLE: role };
+      const reviewPolicy = Boolean(readOnly) || isReviewWorkerEnv(env) || (worker && isReviewProfile(meta.profile ?? meta.labels?.profile));
       const gate = commandHook !== 'permission' && Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
       if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);
@@ -547,14 +548,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            // A strict read-only mode denies every request, including missing or unknown tool kinds. A read-only worker answers
-            // only requests for its own session (1219C-G sol M1): another session's tool call was never judged in this cwd.
-            const why = strictMode ? 'Read-only worker cannot grant ACP tool permissions'
-              : readOnly && (!sessionId || m.params?.sessionId !== sessionId) ? 'Read-only worker refused a permission request for another session'
-              : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
+            // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
+            // Every ACP session under the Review policy (not only readOnlyWorker providers) answers only requests for its
+            // own session and grants at most allow_once (never allow_always).
+            const why = reviewPolicy && (!sessionId || m.params?.sessionId !== sessionId) ? 'Read-only worker refused a permission request for another session'
+              : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
+              : reviewPolicy ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
-            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: Boolean(readOnly), why });
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: reviewPolicy, why });
             const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
             emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
           }
@@ -1063,7 +1065,7 @@ function permissionOutcome(params, mode, { onceOnly = false, why } = {}) {
     return { outcome: { outcome: 'selected', optionId: reject.optionId }, ...(reason ? { _meta: { 'vibesquad/denyReason': String(reason) } } : {}) };
   };
   if (mode === 'deny') return refuse();
-  const opt = options.find((o) => o?.kind === 'allow_once')
+  const opt = options.find((o) => o?.kind === 'allow_once' && isUniqueOptionId(options, o))
     ?? (onceOnly ? null : options.find((o) => String(o?.kind).startsWith('allow')));
   if (opt) return { outcome: { outcome: 'selected', optionId: opt.optionId } };
   return onceOnly ? refuse('Read-only worker grants only allow_once, and this request offered none') : { outcome: { outcome: 'cancelled' } };

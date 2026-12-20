@@ -1,0 +1,394 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createAcpAdapter } from '../runner/adapters/acp.mjs';
+import { isReviewProfile, isReviewWorkerEnv, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
+
+function makeTempDir(t, prefix = 'vs-acp-review-policy-') {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeGrokAuth(home) {
+  const dir = path.join(home, '.grok');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    path.join(dir, 'auth.json'),
+    JSON.stringify({ 'cursor::session': { expires_at: new Date(Date.now() + 3600_000).toISOString() } }),
+  );
+}
+
+/**
+ * Fake ACP child process that completes initialize + session/new (+ optional session/set_mode),
+ * then on session/prompt fires each permission request in `requests` and resolves the prompt.
+ */
+async function runAcpPermissions(t, {
+  provider = 'opencode',
+  roleModes = undefined,
+  meta = { role: 'worker', profile: 'Review' },
+  env = undefined,
+  sessionId = 'sess-1',
+  modes = undefined,
+  requests = [],
+} = {}) {
+  const dir = makeTempDir(t);
+  const home = path.join(dir, 'home');
+  mkdirSync(home, { recursive: true });
+  if (provider === 'grok') writeGrokAuth(home);
+  const cleanEnv = { HOME: home, USERPROFILE: home, PATH: process.env.PATH, ...(env ?? {}) };
+  const responses = [];
+  const warnings = [];
+  const permissions = [];
+
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit('exit', 0, null);
+    let buf = '';
+    child.stdin.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+        const msg = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        if (msg.method === 'initialize') {
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+        } else if (msg.method === 'session/new') {
+          const result = {
+            sessionId,
+            ...(provider === 'grok' ? { models: { currentModelId: 'grok-4.7', availableModels: [{ modelId: 'grok-4.7' }] } } : {}),
+            ...(modes ? { modes } : {}),
+          };
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n');
+        } else if (msg.method === 'session/set_mode') {
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { currentModeId: msg.params.modeId } }) + '\n');
+        } else if (msg.method === 'session/prompt') {
+          for (let i = 0; i < requests.length; i++) {
+            const req = requests[i];
+            child.stdout.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: 100 + i,
+              method: 'session/request_permission',
+              params: {
+                sessionId: Object.hasOwn(req, 'sessionId') ? req.sessionId : sessionId,
+                toolCall: req.toolCall,
+                options: req.options ?? [
+                  { optionId: 'aa', kind: 'allow_always' },
+                  { optionId: 'ao', kind: 'allow_once' },
+                  { optionId: 'ro', kind: 'reject_once' },
+                ],
+              },
+            }) + '\n');
+          }
+          setTimeout(() => {
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n');
+          }, 20);
+        } else if (!msg.method) {
+          responses.push(msg);
+        }
+      }
+    });
+    return child;
+  };
+
+  const adapter = createAcpAdapter({
+    spawnImpl,
+    provider,
+    mcp: false,
+    resolved: { file: '/bin/fake', args: [] },
+    ...(roleModes !== undefined ? { roleModes } : {}),
+  });
+  let done;
+  const finished = new Promise((r) => { done = r; });
+  const handle = adapter.start({
+    id: `rn-${provider}-test`,
+    cwd: dir,
+    model: provider === 'grok' ? 'grok-4.7' : undefined,
+    meta,
+    systemPrompt: '',
+    env: cleanEnv,
+    emit: (type, data) => {
+      if (type === 'warning') warnings.push(data.message);
+      if (type === 'permission') permissions.push(data);
+      if (type === 'turn_done') done();
+    },
+    onExit: () => {},
+  });
+  t.after(() => handle.kill());
+  handle.send('review');
+  await finished;
+  return { byId: new Map(responses.map((r) => [r.id, r.result])), warnings, permissions };
+}
+
+test('isReviewProfile and isReviewWorkerEnv identify Review / UX Review workers and read-only workers', () => {
+  for (const p of ['Review', 'review', 'UX Review', 'ux-review', 'ux_review', 'UXReview', '  ux  review  ']) {
+    assert.equal(isReviewProfile(p), true, `expected review profile: ${p}`);
+  }
+  for (const p of ['', null, undefined, 'Implement', 'Pre-check', 'Lead', 'Buddy', 'review-lead']) {
+    assert.equal(isReviewProfile(p), false, `expected non-review profile: ${String(p)}`);
+  }
+
+  assert.equal(isReviewWorkerEnv({ VS_GIT_READ_ONLY: '1' }), true);
+  assert.equal(isReviewWorkerEnv({ VS_ROLE: 'worker', VS_PROFILE: 'Review' }), true);
+  assert.equal(isReviewWorkerEnv({ VS_ROLE: 'WORKER', VS_PROFILE: 'UX Review' }), true);
+  assert.equal(isReviewWorkerEnv({ VS_ROLE: 'lead', VS_PROFILE: 'Review' }), false);
+  assert.equal(isReviewWorkerEnv({ VS_ROLE: 'worker', VS_PROFILE: 'Implement' }), false);
+  assert.equal(isReviewWorkerEnv({ VS_GIT_READ_ONLY: '0', VS_ROLE: 'worker', VS_PROFILE: 'Implement' }), false);
+});
+
+test('reviewPolicy activates via isReviewProfile, isReviewWorkerEnv, and readOnly; non-review workers stay unaffected', async (t) => {
+  const foreignRead = {
+    sessionId: 'foreign-session',
+    toolCall: { toolCallId: 't-foreign', kind: 'read', rawInput: { path: 'README.md' } },
+  };
+  const allowAlwaysOnly = {
+    toolCall: { toolCallId: 't-aa', kind: 'read', rawInput: { path: 'README.md' } },
+    options: [{ optionId: 'aa', kind: 'allow_always' }, { optionId: 'ro', kind: 'reject_once' }],
+  };
+
+  // 1) Non-readOnly provider (opencode) with meta.profile = 'Review'
+  const viaProfile = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Review' },
+    requests: [foreignRead, allowAlwaysOnly],
+  });
+  assert.equal(viaProfile.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(viaProfile.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /another session/);
+  assert.equal(viaProfile.byId.get(101)?.outcome?.optionId, 'ro');
+  assert.match(viaProfile.byId.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+
+  // 2) Non-readOnly provider with labels.profile = 'UX Review'
+  const viaLabelProfile = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { labels: { role: 'worker', profile: 'UX Review' } },
+    requests: [foreignRead, allowAlwaysOnly],
+  });
+  assert.equal(viaLabelProfile.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.equal(viaLabelProfile.byId.get(101)?.outcome?.optionId, 'ro');
+
+  // 3) Non-readOnly provider via env (VS_PROFILE=Review + VS_ROLE=worker, no meta profile)
+  const viaEnv = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: {},
+    env: { VS_ROLE: 'worker', VS_PROFILE: 'Review' },
+    requests: [foreignRead, allowAlwaysOnly],
+  });
+  assert.equal(viaEnv.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.equal(viaEnv.byId.get(101)?.outcome?.optionId, 'ro');
+
+  // 4) Non-readOnly provider via env (VS_GIT_READ_ONLY=1)
+  const viaReadOnlyEnv = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: {},
+    env: { VS_GIT_READ_ONLY: '1' },
+    requests: [foreignRead, allowAlwaysOnly],
+  });
+  assert.equal(viaReadOnlyEnv.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.equal(viaReadOnlyEnv.byId.get(101)?.outcome?.optionId, 'ro');
+
+  // 5) readOnlyWorker provider (grok in default mode)
+  const viaReadOnly = await runAcpPermissions(t, {
+    provider: 'grok',
+    roleModes: { review: 'default' },
+    meta: { role: 'worker', profile: 'Review' },
+    modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] },
+    requests: [foreignRead, allowAlwaysOnly],
+  });
+  assert.equal(viaReadOnly.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.equal(viaReadOnly.byId.get(101)?.outcome?.optionId, 'ro');
+
+  // Control: Implement worker on opencode is NOT under reviewPolicy (allow_always works)
+  const control = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    requests: [allowAlwaysOnly],
+  });
+  assert.equal(control.byId.get(100)?.outcome?.optionId, 'aa');
+});
+
+test('onceOnly enforcement refuses duplicate optionId on allow_once and picks unique allow_once', async (t) => {
+  const readTool = { toolCallId: 't-read', kind: 'read', rawInput: { path: 'README.md' } };
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Review' },
+    requests: [
+      // Duplicate optionId shared between allow_once and allow_always -> must refuse
+      {
+        toolCall: readTool,
+        options: [
+          { optionId: 'dup', kind: 'allow_always' },
+          { optionId: 'dup', kind: 'allow_once' },
+          { optionId: 'ro', kind: 'reject_once' },
+        ],
+      },
+      // Duplicate optionId on two allow_once entries, with a second unique allow_once -> picks unique one
+      {
+        toolCall: readTool,
+        options: [
+          { optionId: 'dup', kind: 'allow_once' },
+          { optionId: 'dup', kind: 'allow_once' },
+          { optionId: 'unique-ao', kind: 'allow_once' },
+          { optionId: 'ro', kind: 'reject_once' },
+        ],
+      },
+      // Empty / whitespace / non-string optionId on allow_once -> must refuse
+      {
+        toolCall: readTool,
+        options: [
+          { optionId: '', kind: 'allow_once' },
+          { optionId: '   ', kind: 'allow_once' },
+          { optionId: 42, kind: 'allow_once' },
+          { optionId: 'ro', kind: 'reject_once' },
+        ],
+      },
+      // Duplicate allow_once with no reject_once -> cancelled
+      {
+        toolCall: readTool,
+        options: [
+          { optionId: 'dup', kind: 'allow_always' },
+          { optionId: 'dup', kind: 'allow_once' },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+  assert.equal(byId.get(101)?.outcome?.optionId, 'unique-ao');
+  assert.equal(byId.get(102)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(102)?._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+  assert.deepEqual(byId.get(103), { outcome: { outcome: 'cancelled' } });
+});
+
+test('strictMode allows validated HTTP(S) GET/HEAD fetch for own session and refuses non-fetch, bad fetch, and foreign-session fetch', async (t) => {
+  const { byId, warnings } = await runAcpPermissions(t, {
+    provider: 'grok',
+    roleModes: { review: 'ask' },
+    meta: { role: 'worker', profile: 'Review' },
+    modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] },
+    requests: [
+      // 100: valid HTTPS GET fetch -> allowed (allow_once)
+      { toolCall: { toolCallId: 'f1', kind: 'fetch', rawInput: { url: 'https://example.com/docs', method: 'GET' } } },
+      // 101: valid HTTP HEAD fetch -> allowed (allow_once)
+      { toolCall: { toolCallId: 'f2', kind: 'fetch', rawInput: { url: 'http://example.com/health', method: 'head' } } },
+      // 102: foreign-session valid fetch -> refused as another session
+      { sessionId: 'other-sess', toolCall: { toolCallId: 'f3', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET' } } },
+      // 103: non-fetch (read) in strictMode -> refused
+      { toolCall: { toolCallId: 'r1', kind: 'read', rawInput: { path: 'README.md' } } },
+      // 104: non-fetch (execute) in strictMode -> refused
+      { toolCall: { toolCallId: 'e1', kind: 'execute', rawInput: { command: 'git status' } } },
+      // 105: fetch missing method -> refused
+      { toolCall: { toolCallId: 'f4', kind: 'fetch', rawInput: { url: 'https://example.com' } } },
+      // 106: fetch POST -> refused
+      { toolCall: { toolCallId: 'f5', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'POST' } } },
+      // 107: fetch OPTIONS -> refused
+      { toolCall: { toolCallId: 'f6', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'OPTIONS' } } },
+      // 108: fetch with body -> refused
+      { toolCall: { toolCallId: 'f7', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', body: 'x=1' } } },
+      // 109: fetch with headers -> refused
+      { toolCall: { toolCallId: 'f8', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', headers: { Authorization: 'Bearer tok' } } } },
+      // 110: fetch with non-HTTP(S) scheme -> refused
+      { toolCall: { toolCallId: 'f9', kind: 'fetch', rawInput: { url: 'file:///etc/passwd', method: 'GET' } } },
+      // 111: fetch with embedded URL credentials -> refused
+      { toolCall: { toolCallId: 'f10', kind: 'fetch', rawInput: { url: 'https://user:pass@example.com/', method: 'GET' } } },
+      // 112: valid fetch in strictMode but only allow_always offered -> refused
+      {
+        toolCall: { toolCallId: 'f11', kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET' } },
+        options: [{ optionId: 'aa', kind: 'allow_always' }, { optionId: 'ro', kind: 'reject_once' }],
+      },
+    ],
+  });
+
+  assert.equal(byId.get(100)?.outcome?.optionId, 'ao');
+  assert.equal(byId.get(101)?.outcome?.optionId, 'ao');
+  assert.equal(byId.get(102)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(102)?._meta?.['vibesquad/denyReason'] ?? '', /another session/);
+  assert.equal(byId.get(103)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(103)?._meta?.['vibesquad/denyReason'] ?? '', /cannot grant ACP tool permissions/);
+  assert.equal(byId.get(104)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(104)?._meta?.['vibesquad/denyReason'] ?? '', /cannot grant ACP tool permissions/);
+  for (let id = 105; id <= 111; id++) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `expected refusal for request ${id}`);
+  }
+  assert.equal(byId.get(112)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(112)?._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+  assert.ok(warnings.some((w) => /another session/.test(w)));
+});
+
+test('reviewFetchRefusal rejects malformed input, non-GET/HEAD, headers/body/uploads/credentials, and non-HTTP(S) URLs', () => {
+  for (const tool of [
+    { kind: 'fetch' },
+    { kind: 'fetch', rawInput: null },
+    { kind: 'fetch', rawInput: [] },
+    { kind: 'fetch', rawInput: 'https://example.com' },
+    { kind: 'fetch', rawInput: {} },
+    { kind: 'fetch', rawInput: { url: 'https://example.com' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: '' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'POST' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'PUT' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'DELETE' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'OPTIONS' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'TRACE' } },
+    { kind: 'fetch', rawInput: { method: 'GET' } },
+    { kind: 'fetch', rawInput: { url: 'ftp://example.com/file', method: 'GET' } },
+    { kind: 'fetch', rawInput: { url: 'file:///etc/passwd', method: 'GET' } },
+    { kind: 'fetch', rawInput: { url: 'javascript:alert(1)', method: 'GET' } },
+    { kind: 'fetch', rawInput: { url: 'not-a-url', method: 'GET' } },
+    { kind: 'fetch', rawInput: { url: 'https://user:secret@example.com/a', method: 'GET' } },
+    { kind: 'fetch', rawInput: { url: 'https://token@example.com/a', method: 'HEAD' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', body: 'payload' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', data: { a: 1 } } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', headers: { 'X-Test': '1' } } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', authorization: 'Bearer x' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', credentials: 'include' } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', files: ['/etc/passwd'] } },
+    { kind: 'fetch', rawInput: { url: 'https://example.com', method: 'GET', formData: { f: '1' } } },
+  ]) {
+    assert.match(reviewFetchRefusal(tool) ?? '', /^vs review read-only:/, JSON.stringify(tool));
+  }
+
+  assert.equal(reviewFetchRefusal({ kind: 'fetch', rawInput: { url: 'https://example.com/docs', method: 'GET' } }), null);
+  assert.equal(reviewFetchRefusal({ kind: 'fetch', args: { Url: 'http://example.com/ok', Method: 'HEAD' } }), null);
+  assert.equal(reviewFetchRefusal({ kind: 'fetch', tool_input: { url: 'https://example.com', method: 'get' } }), null);
+});
+
+test('reviewToolKind enforces explicit kind precedence (null/empty/unknown fail closed) and falls back only when kind is omitted', () => {
+  // Explicit kind: null, empty, whitespace, or unknown must NOT fall back to tool_name / name / title
+  assert.equal(reviewToolKind({ kind: null, title: 'read_file' }), 'other');
+  assert.equal(reviewToolKind({ kind: null, name: 'read' }), 'other');
+  assert.equal(reviewToolKind({ kind: '', tool_name: 'read_file' }), 'other');
+  assert.equal(reviewToolKind({ kind: '   ', title: 'search' }), 'other');
+  assert.equal(reviewToolKind({ kind: 'unknown', title: 'read_file' }), 'unknown');
+  assert.equal(reviewToolKind({ kind: 'edit', tool_name: 'read_file', title: 'read_file' }), 'edit');
+
+  // Confirmed end-to-end through reviewToolRefusal: all of those fail closed
+  for (const tool of [
+    { kind: null, title: 'read_file', rawInput: { path: 'README.md' } },
+    { kind: null, name: 'read', args: { path: 'README.md' } },
+    { kind: '', tool_name: 'read_file', tool_input: { path: 'README.md' } },
+    { kind: '   ', name: 'grep', args: { path: 'src' } },
+    { kind: 'unknown', title: 'read_file', rawInput: { path: 'README.md' } },
+    { kind: 'edit', tool_name: 'read_file', rawInput: { path: 'README.md' } },
+  ]) {
+    assert.match(reviewToolRefusal(tool) ?? '', /^vs review read-only:/, JSON.stringify(tool));
+  }
+
+  // Omitted or undefined kind falls back to tool_name / name / title
+  assert.equal(reviewToolKind({ tool_name: 'read_file' }), 'read');
+  assert.equal(reviewToolKind({ kind: undefined, tool_name: 'read_file' }), 'read');
+  assert.equal(reviewToolKind({ name: 'grep' }), 'search');
+  assert.equal(reviewToolKind({ title: 'webfetch' }), 'fetch');
+  assert.equal(reviewToolKind({ title: 'run_terminal_command' }), 'execute');
+  assert.equal(reviewToolKind({}), undefined);
+  assert.equal(reviewToolKind(undefined), undefined);
+
+  assert.equal(reviewToolRefusal({ tool_name: 'read_file', tool_input: { path: 'README.md' } }), null);
+  assert.equal(reviewToolRefusal({ kind: undefined, tool_name: 'read_file', tool_input: { path: 'README.md' } }), null);
+  assert.equal(reviewToolRefusal({ title: 'webfetch', rawInput: { url: 'https://example.com', method: 'GET' } }), null);
+});
