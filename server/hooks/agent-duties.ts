@@ -2209,7 +2209,9 @@ export interface Deps {
   /** Watch sets (server/watch-sets.mjs): engine options, or false for off. Default: on in the watcher host that has runner events. */
   watchSets?: false | Omit<WatchEngineOptions, "getAgent" | "deliver" | "log">;
   /** B11a: true when the Squad is in an asleep folder (tests inject; default reads teams.json, mtime-cached). */
-  teamAsleep?: (team: string) => boolean;
+  teamAsleep?: (team: string, lane?: string, role?: string) => boolean;
+  /** L1: max ping keys retained in watchDelivered before oldest-first eviction (default 4096). */
+  watchDeliveredMax?: number;
   /** RunnerBackend.subscribeEvents (passed by the runner hook host): lifecycle events that feed the watch sets. */
   subscribeRunnerEvents?(listener: (ev: any) => void): () => void;
 }
@@ -5715,7 +5717,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     /** B11a: never throws; an unreadable registry counts as awake so a config fault never silences a Squad. */
     const teamAsleep = (team: string, lane?: string, role?: string): boolean => {
       try {
-        return deps.teamAsleep ? deps.teamAsleep(team) : isWorkWakeBlocked({ project: team, lane, role }, { rootDir: REPO_ROOT, homeDir: baseDir() });
+        return deps.teamAsleep ? deps.teamAsleep(team, lane, role) : isWorkWakeBlocked({ project: team, lane, role }, { rootDir: REPO_ROOT, homeDir: baseDir() });
       } catch {
         return false;
       }
@@ -5947,9 +5949,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     const watchTaken = new WeakMap<LogEntry, string[]>(); // log entry -> open watch sets that took it over
     const watchKeyOf = new WeakMap<LogEntry, string>(); // queued wake entry -> the watch ping it carries
+    const watchSourceOf = new WeakMap<LogEntry, { team: string; lane: string }>(); // queued watch-ping entry -> source (team, lane)
     /** idea-450: queued watch-ping entry -> the (worker, hash) finals it carries, marked forward only after the send succeeds. */
     const watchEntryFinals = new WeakMap<LogEntry, Array<{ worker: string; hash: string }>>();
     const watchSending = new Set<string>(); // ping keys inside an in-flight flushWake send
+    const watchDeliveredMax = Math.max(1, deps.watchDeliveredMax ?? 4096);
+    const watchDelivered = new Set<string>(); // ping keys already sent via flushWake (never wake twice), bounded FIFO
+    function rememberWatchDelivered(key: string) {
+      if (watchDelivered.has(key)) watchDelivered.delete(key);
+      watchDelivered.add(key);
+      while (watchDelivered.size > watchDeliveredMax) {
+        const oldest = watchDelivered.values().next().value;
+        if (oldest === undefined) break;
+        watchDelivered.delete(oldest);
+      }
+    }
     const watchOpts =
       deps.watchSets === false ? null : (deps.watchSets ?? (deps.startWatcher && deps.subscribeRunnerEvents ? {} : null));
     const watch: WatchEngine | null = watchOpts
@@ -6071,6 +6085,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     async function deliverWatchPing(d: WatchDelivery) {
       const paseo = paseoApi;
       if (!paseo) return;
+      if (watchDelivered.has(d.key)) return;
+      if (d.team && teamAsleep(d.team, d.lane)) return; // M2: source lane asleep/held; leave unattempted for watch engine retry
       const queuedAt = watchQueuedAt(d.key);
       if (queuedAt !== null) {
         if (queuedAt) void flushWake(paseo, queuedAt);
@@ -6079,11 +6095,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const toOverlord = d.target === "overlord";
       const target = toOverlord ? await resolveWatchOverlord(paseo, d.set) : await resolveWatchTarget(paseo, d.set);
       if (!target) return log(`watch ${d.setId}: no live ${toOverlord ? "Overlord" : "owner or lead"} for ${d.team}/${d.lane}; ping held`);
-      if (watchQueuedAt(d.key) !== null) return; // queued by a concurrent offer meanwhile
+      if (watchDelivered.has(d.key) || watchQueuedAt(d.key) !== null) return; // queued or delivered by a concurrent offer meanwhile
       // idea-419: the ping text carries raw item reports (watch-sets.mjs itemLine) or a W4 merged digest: redacted like the finals.
       const head = (await redactReportText(d.text, [target.cwd])) || REDACTION_WITHHELD;
       const adopted = !toOverlord && target.id !== d.owner && (await adoptRetiredWatch(paseo, d.set, target));
-      if (watchQueuedAt(d.key) !== null) return; // queued by a concurrent offer while the re-own write waited on the lock
+      if (watchDelivered.has(d.key) || watchQueuedAt(d.key) !== null) return; // queued or delivered while the re-own write waited on the lock
       const text = toOverlord
         ? `${head}\n(Escalated to you as the Squad Overlord; watch owner ${d.owner}.)`
         : target.id === d.owner
@@ -6108,10 +6124,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const rebuilt = finalsTextFor(d.set, already.map((f) => f.worker));
         detail = rebuilt ? await redactReportText(rebuilt, [target.cwd]) : "";
       }
+      if (d.team && teamAsleep(d.team, d.lane)) return; // M2: source lane put on hold while deliverWatchPing awaited
       const entry: LogEntry = { ts: new Date().toISOString(), agent: "watch", lane: d.lane, type: "watch", text: detail ? `${text}
 
 ${detail}` : text, refs: [d.setId] };
       watchKeyOf.set(entry, d.key);
+      watchSourceOf.set(entry, { team: d.team, lane: d.lane });
       if (keep.length) watchEntryFinals.set(entry, keep); // marked forward after the send (flushWake)
       pendingWake.set(target.id, [...(pendingWake.get(target.id) ?? []), entry]);
       void flushWake(paseo, target.id);
@@ -6711,17 +6729,34 @@ ${detail}` : text, refs: [d.setId] };
           if (!keep.length) return;
         }
 
-        // B11a: the Squad went to sleep while these waited. Non-owner events are dropped; a watch ping is dropped WITHOUT
-        // markAttempted, so the watch engine (which holds asleep Squads) re-offers it after the wake.
+        // B11a + M2: the Squad or a watch ping's source lane went to sleep/hold while these waited. Non-owner events are dropped;
+        // a watch ping is dropped WITHOUT markAttempted, so the watch engine (which holds asleep Squads/lanes) re-offers it after wake.
         const sleepTeam = teamOf(liveLead.labels, liveLead.cwd)?.team;
-        if (sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane, effectiveAgentRole(liveLead))) {
-          const held = pendingWake.get(leadId) ?? [];
+        const recipientAsleep = Boolean(sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane, effectiveAgentRole(liveLead)));
+        const laneBlocked = Boolean(sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane));
+        const held = pendingWake.get(leadId) ?? [];
+        const isWatchSourceBlocked = (e: LogEntry): boolean => {
+          if (!watchKeyOf.has(e)) return false;
+          const src = watchSourceOf.get(e);
+          const srcTeam = src?.team || sleepTeam;
+          const srcLane = src?.lane || e.lane;
+          return Boolean(srcTeam && teamAsleep(srcTeam, srcLane));
+        };
+        if (held.length && (recipientAsleep || held.some(isWatchSourceBlocked))) {
           // idea-3046: one-chat pilot leads pause classic log wakes (role="lead"), not watch pings they explicitly armed;
-          // project sleep/hold/park and lane work holds (no role) still hold watch pings without markAttempted.
-          const laneBlocked = teamAsleep(sleepTeam, liveLead.labels?.lane);
-          const keep = held.filter((e) => isOwnerWake(e) || (!laneBlocked && watchKeyOf.has(e)));
+          // project sleep/hold/park and lane work holds (no role) on either the recipient's lane or the watch's source lane
+          // still hold watch pings without markAttempted.
+          const keep = held.filter((e) => {
+            if (watchKeyOf.has(e)) return !laneBlocked && !isWatchSourceBlocked(e);
+            return !recipientAsleep || isOwnerWake(e);
+          });
           if (keep.length !== held.length) {
-            log(`wake for ${leadId}: dropped ${held.length - keep.length} queued event(s); Squad ${sleepTeam} asleep`);
+            const why = laneBlocked
+              ? `Squad ${sleepTeam} asleep`
+              : recipientAsleep
+                ? `lane ${liveLead.labels?.lane || "?"} paused (one-chat)`
+                : "watch source lane asleep/held";
+            log(`wake for ${leadId}: dropped ${held.length - keep.length} queued event(s); ${why}`);
             if (keep.length) pendingWake.set(leadId, keep);
             else {
               pendingWake.delete(leadId);
@@ -6751,11 +6786,11 @@ ${detail}` : text, refs: [d.setId] };
         if (!queue?.length) return;
         pendingWake.delete(leadId);
         tookQueue = true;
-        // idea-219: a ping whose set the owner cancelled while it waited here is dropped, never sent.
+        // idea-219: a ping whose set the owner cancelled (or that was already delivered) while it waited here is dropped, never sent.
         for (let i = queue.length - 1; i >= 0; i--) {
           const k = watchKeyOf.get(queue[i]!);
-          if (k && watch?.isCancelled(k)) {
-            log(`watch ping ${k} dropped: set cancelled before delivery`);
+          if (k && (watch?.isCancelled(k) || watchDelivered.has(k))) {
+            log(`watch ping ${k} dropped: ${watchDelivered.has(k) ? "already delivered" : "set cancelled before delivery"}`);
             queue.splice(i, 1);
           }
         }
@@ -6793,6 +6828,7 @@ ${detail}` : text, refs: [d.setId] };
         try {
           if (watchKeys.length) await watch?.markAttempted(watchKeys, leadId); // persisted before the send: never sent twice
           await paseo.agents.ref(leadId).send(text, { serverPing: true });
+          for (const k of watchKeys) rememberWatchDelivered(k);
           if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
           // idea-450: mark on delivery — only after the send succeeded is a final "forwarded" (a failed send must not suppress it).
           for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);
@@ -7217,6 +7253,7 @@ ${detail}` : text, refs: [d.setId] };
     };
     (dispose as any).scanLogs = scanLogs;
     (dispose as any).watchSets = watch;
+    (dispose as any).watchDelivered = watchDelivered;
     (dispose as any).sweepDoneWorkers = sweepDoneWorkers;
     (dispose as any).grantReviewWaiver = reviewWaivers.grant;
     (dispose as any).listReviewWaivers = reviewWaivers.list;
