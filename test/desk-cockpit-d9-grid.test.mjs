@@ -165,6 +165,11 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     for (const [width, height] of [[2560, 1369], [1920, 1080], [1600, 900]]) {
       await page.setViewportSize({ width, height });
       await checkComposer(width);
+      const bugsBounds = await hits.boundingBox();
+      const chatHeader = await chat.locator(":scope > header").boundingBox();
+      const gap = chatHeader.y - bugsBounds.y - bugsBounds.height;
+      t.diagnostic(`${width}x${height}: ${gap}px from Bugs hits to Overlord header`);
+      assert.ok(gap >= 0 && gap <= 8, `Overlord header should follow Bugs hits: ${gap}px gap`);
       const layouts = await log.evaluate(node => {
         const composer = node.closest(".drawer").querySelector(".composer");
         const column = node.closest(".shell-v2-right-stack");
@@ -210,17 +215,19 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
           node.scrollTop = scrollTop;
         }
       });
-      for (const [thread, { below, above }] of Object.entries(layouts)) {
+      for (const [thread, { below, above, scrollRange }] of Object.entries(layouts)) {
         t.diagnostic(`${width}x${height} ${thread}: ${below}px below composer, ${above}px above first visible row`);
-        assert.ok(below >= 0 && below <= 24, `${width}x${height} ${thread}: ${below}px below composer`);
-        assert.ok(above <= 16, `${width}x${height} ${thread}: ${above}px above first visible row`);
+        assert.ok(below >= 0 && below <= 2, `${width}x${height} ${thread}: ${below}px below composer`);
+        if (scrollRange > 0) {
+          assert.ok(above <= 16, `${width}x${height} ${thread}: ${above}px above first visible row`);
+        }
       }
       for (const thread of [layouts.empty, layouts.short]) {
-        assert.ok(thread.height > 0 && thread.height <= 100);
+        assert.ok(Math.abs(thread.height - layouts.demo.height) <= 1);
         assert.equal(thread.scrollRange, 0);
         assert.ok(thread.trailing >= 0 && thread.trailing <= 24);
       }
-      assert.ok(layouts.long.height >= layouts.demo.height - 1);
+      assert.ok(Math.abs(layouts.long.height - layouts.demo.height) <= 1);
       assert.ok(layouts.long.scrollRange > 0);
       assert.ok(layouts.long.trailing >= 0 && layouts.long.trailing <= 24);
       if (width === 1600) {
@@ -308,6 +315,26 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.equal((await stack.boundingBox()).width, 364);
       const selectedPanel = await inspector.boundingBox();
       assert.ok(selectedPanel.y + selectedPanel.height <= bounds.y);
+      const center = grid.locator(".shell-v2-cockpit-center");
+      const centerBox = await center.boundingBox();
+      const tryBox = await stage.boundingBox();
+      const previewBox = await stage.locator("iframe").boundingBox();
+      const tryShare = 100 * tryBox.height / centerBox.height;
+      const inspectorShare = 100 * selectedPanel.height / centerBox.height;
+      t.diagnostic(`${width}x${height} center: Try ${tryShare.toFixed(1)}%, Inspector ${inspectorShare.toFixed(1)}%, iframe ${Math.round(previewBox.height)}px`);
+      assert.ok(tryShare >= 56 && tryShare <= 61, `${width}px: Try takes ${tryShare.toFixed(1)}% of the center`);
+      assert.ok(inspectorShare >= 37 && inspectorShare <= 39, `${width}px: Inspector takes ${inspectorShare.toFixed(1)}% of the center`);
+      assert.ok(previewBox.height >= tryBox.height * 0.68, `${width}px: the preview fills the available Try space`);
+      assert.ok(await center.evaluate(node => node.scrollHeight <= node.clientHeight + 1));
+      if (width === 1600) {
+        const scrollTop = await selected.evaluate(body => {
+          body.scrollTop = body.scrollHeight;
+          const position = body.scrollTop;
+          body.scrollTop = 0;
+          return position;
+        });
+        assert.ok(scrollTop > 0, "the overflowing card body scrolls inside the Inspector");
+      }
       const frame = await grid.boundingBox();
       assert.ok(Math.abs(frame.y + frame.height - bounds.y - bounds.height - 6) <= 1);
       if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-${width}.png`), animations: "disabled" });

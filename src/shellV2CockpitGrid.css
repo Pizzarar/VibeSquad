@@ -50,21 +50,36 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   background: var(--surface-1);
 }
 @media (min-width: 1091px) {
-  .shell-v2-cockpit-center:has(> .shell-v2-inspector > .shell-v2-inspector-empty) > .shell-v2-try:has(.shell-v2-try-stage) {
+  .shell-v2-cockpit-center > .shell-v2-try:has(> .shell-v2-try-stage) {
     display: flex;
     flex: 1;
     flex-direction: column;
     min-height: 0;
     overflow: auto;
   }
-  .shell-v2-cockpit-center:has(> .shell-v2-inspector > .shell-v2-inspector-empty) .shell-v2-try-stage {
+  .shell-v2-cockpit-center > .shell-v2-try:has(> .shell-v2-try-stage) > :not(.shell-v2-try-stage) {
+    flex-shrink: 0;
+  }
+  .shell-v2-cockpit-center > .shell-v2-try > :is(.shell-v2-try-header, .shell-v2-try-hitbar) {
+    padding-block: 3px;
+  }
+  .shell-v2-cockpit-center .shell-v2-try-hitbar input {
+    box-sizing: border-box;
+    height: 28px;
+  }
+  .shell-v2-cockpit-center > .shell-v2-try > .shell-v2-try-stage {
     display: flex;
     flex: 1;
     justify-content: center;
     min-height: 180px;
   }
-  .shell-v2-cockpit-center:has(> .shell-v2-inspector > .shell-v2-inspector-empty) > .shell-v2-try .shell-v2-try-viewport {
+  .shell-v2-cockpit-center > .shell-v2-try > .shell-v2-try-stage > .shell-v2-try-viewport {
     height: auto;
+    min-height: 0;
+  }
+  .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-stage) > .shell-v2-inspector:has(> .shell-v2-inspector-body) {
+    box-sizing: border-box;
+    flex: 0 0 38%;
     min-height: 0;
   }
 }
