@@ -391,7 +391,13 @@ test("idea-2975 P2 H3: pruneOldDistAssets enforces realpath containment and refu
   // Record real-DeadBeef7.js and even link-DeadBeef6.js in the owned ledger to prove symlinks are still refused
   writeFileSync(
     join(rt3, DIST_OWNED_ASSETS_FILE),
-    JSON.stringify({ version: 1, assets: ["dist/assets/real-DeadBeef7.js", "dist/assets/link-DeadBeef6.js"] }),
+    JSON.stringify({
+      version: 2,
+      assets: {
+        "dist/assets/real-DeadBeef7.js": sha256("old"),
+        "dist/assets/link-DeadBeef6.js": sha256("precious"),
+      },
+    }),
   );
   symlinkSync(outsideFile, join(rt3, "dist", "assets", "link-DeadBeef6.js"));
   symlinkSync(outside, join(rt3, "dist", "assets", "escape-dir"), "dir");
@@ -651,7 +657,7 @@ test("idea-2975 P2 r6 H1: content-hash-verified ledger prunes stale unchanged br
     assert.equal(readFileSync(liveBrand, "utf8"), "<svg>local-replacement</svg>");
   }
 
-  // Case 3: Legacy v1 array ledger entries without hashes fall back to Vite-hashed-only pruning.
+  // Case 3: Legacy v1 array ledger entries without hashes are preserved (never pruned until a sync records a SHA-256).
   {
     const rt = tmp();
     mkdirSync(join(rt, "dist", "assets"), { recursive: true });
@@ -666,9 +672,9 @@ test("idea-2975 P2 r6 H1: content-hash-verified ledger prunes stale unchanged br
       JSON.stringify({ version: 1, assets: ["dist/assets/legacy-Ab12Cd34.js", "dist/assets/legacy-brand.svg"] }),
     );
     const pruned = pruneOldDistAssets(rt, ["dist/assets/app-H9a2B3c4.js"], { keepBuilds: 1, maxAgeMs: 0 });
-    assert.deepEqual(pruned, ["dist/assets/legacy-Ab12Cd34.js"]);
-    assert.equal(existsSync(legacyHashed), false, "legacy hashless Vite-hashed asset is pruned");
-    assert.equal(existsSync(legacyUnhashed), true, "legacy hashless unhashed asset is preserved");
+    assert.deepEqual(pruned, []);
+    assert.equal(existsSync(legacyHashed), true, "legacy hashless Vite-hashed asset must be preserved");
+    assert.equal(existsSync(legacyUnhashed), true, "legacy hashless unhashed asset must be preserved");
   }
 });
 

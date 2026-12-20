@@ -258,7 +258,7 @@ function readOwnedDistAssets(ledgerPath) {
   const list = Array.isArray(raw) ? raw : Array.isArray(raw?.assets) ? raw.assets : null;
   if (list) {
     // Backward-compatible legacy array format: entries without a recorded SHA-256 hash
-    // are stored as `null` and restricted to Vite-hashed assets during pruning.
+    // are stored as `null` and preserved during pruning until a sync records their hash.
     for (const item of list) {
       if (typeof item !== "string") continue;
       const norm = item.replace(/\\/g, "/");
@@ -328,11 +328,11 @@ function writeOwnedDistAssets(ledgerPath, ownedMap, at, realRuntime) {
  *  - Tracks sync-owned assets and their SHA-256 hashes in `.vs-dist-owned-assets.json` beside `dist/`.
  *  - Pruning ONLY deletes files that pass realpath containment inside runtime `dist/assets/` AND are
  *    recorded in the owned-assets ledger with a matching SHA-256 of the current on-disk file (legacy
- *    hashless array entries fall back to `isViteHashedAsset`), AND are not referenced by the active
- *    `dist/index.html`, AND are not in `currentAssets` or the last `keepBuilds` distinct builds,
- *    AND are older than `maxAgeMs`. Thus stale unchanged sync-owned assets (e.g. `dist/assets/brand.svg`)
- *    are pruned cleanly, while locally replaced assets and manually placed files (e.g. `brand-20261220.svg`)
- *    are NEVER deleted.
+ *    hashless entries without a recorded SHA-256 are preserved until a sync records their hash), AND
+ *    are not referenced by the active `dist/index.html`, AND are not in `currentAssets` or the last
+ *    `keepBuilds` distinct builds, AND are older than `maxAgeMs`. Thus stale unchanged sync-owned
+ *    assets (e.g. `dist/assets/brand.svg`) are pruned cleanly, while locally replaced assets and
+ *    manually placed files (e.g. `brand-20261220.svg`) are NEVER deleted.
  * Never touches `dist/index.html` or anything outside `dist/assets/`.
  */
 export function pruneOldDistAssets(runtimeDir, currentAssets, {
@@ -425,19 +425,16 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     }
     if (!isStrictlyInside(realAssetsDir, realCandidate)) continue;
     const expectedHash = owned.get(rel);
-    if (expectedHash === null) {
-      if (!isViteHashedAsset(rel)) continue;
-    } else {
-      let actualHash;
-      try {
-        const st = lstatSync(realCandidate);
-        if (st.isSymbolicLink() || !st.isFile()) continue;
-        actualHash = createHash("sha256").update(readFileSync(realCandidate)).digest("hex");
-      } catch {
-        continue;
-      }
-      if (actualHash !== expectedHash) continue;
+    if (typeof expectedHash !== "string" || !SHA256_HEX_RE.test(expectedHash)) continue;
+    let actualHash;
+    try {
+      const st = lstatSync(realCandidate);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      actualHash = createHash("sha256").update(readFileSync(realCandidate)).digest("hex");
+    } catch {
+      continue;
     }
+    if (actualHash !== expectedHash) continue;
     try {
       rmSync(abs, { force: true });
       removed.push(rel);
