@@ -278,3 +278,14 @@ export function matchesChatDecision(
   return item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) ||
     Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef);
 }
+
+
+/** Suppress logged mirrors for this project, including offers already answered in chat. */
+export function withoutChatDecisionMirrors<T extends Parameters<typeof matchesChatDecision>[0] & { squad: string }>(
+  items: readonly T[],
+  projectId: string | null,
+  offers: readonly Parameters<typeof matchesChatDecision>[1][],
+): T[] {
+  const project = projectId?.toLowerCase();
+  return items.filter(item => item.squad.toLowerCase() !== project || !offers.some(offer => matchesChatDecision(item, offer)));
+}

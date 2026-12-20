@@ -294,6 +294,6 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station
   border-radius: 5px;
 }
 
-@media (min-width: 1400px) and (max-width: 1500px) {
+@media (min-width: 1400px) and (max-width: 1600px) {
   .shell-v2-station-bar .shell-v2-station-strip button[aria-pressed="false"] img { display: none; }
 }

@@ -2,6 +2,7 @@ import type { BustRole } from "../boringBusts.ts";
 
 export const stationTabs = [
   { id: "try", n: 0, label: "Try", role: "bugs", forLine: "Run the preview and tell Bugs what looks wrong." },
+  { id: "direction", n: 15, label: "Direction queue", role: "overlord", forLine: "Review open decisions and requests for your attention." },
   { id: "storybook", n: 1, label: "Storybook", role: "lead", forLine: "Review story, scenes, cast and play order against agents’ changes." },
   { id: "blueprint", n: 2, label: "Blueprint", role: "lead", forLine: "A live map of screens and how they connect." },
   { id: "darkroom", n: 3, label: "Darkroom", role: "lead", forLine: "Look at images, sprites and mockups up close and mark them up." },

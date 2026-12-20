@@ -7,10 +7,11 @@ import { getStations, registerStation } from "../src/stations/index.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 test("station catalog and body registry keep the mock order and support replacing a descriptor by id", () => {
-  assert.deepEqual(stationTabs.map(tab => tab.n), [...Array(15).keys()]);
-  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 15);
-  const descriptor = { ...stationTabs[5], Body: () => null };
-  registerStation({ ...stationTabs[8], Body: () => null });
+  assert.deepEqual(stationTabs.map(tab => tab.n).sort((a, b) => a - b), [...Array(16).keys()]);
+  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 16);
+  assert.deepEqual(stationTabs.slice(0, 3).map(tab => tab.id), ["try", "direction", "storybook"]);
+  const descriptor = { ...stationTabs.find(tab => tab.id === "wireframe"), Body: () => null };
+  registerStation({ ...stationTabs.find(tab => tab.id === "usage"), Body: () => null });
   registerStation(descriptor);
   registerStation({ ...descriptor, label: "Updated Wireframe" });
   assert.deepEqual(getStations().map(station => station.label), ["Updated Wireframe", "Usage"]);
@@ -31,7 +32,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("station takeover preserves the track and attention, renders all 14 stations Live, pins a hit, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
+test("station takeover preserves the track and attention, renders all 15 stations Live, pins a hit, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
@@ -42,7 +43,7 @@ test("station takeover preserves the track and attention, renders all 14 station
     });
     const strip = page.getByTestId("shell-v2-station-strip");
     await strip.waitFor();
-    assert.equal(await strip.getByRole("button").count(), 15);
+    assert.equal(await strip.getByRole("button").count(), 16);
     assert.equal(await strip.getByRole("button", { name: /, Next$/ }).count(), 0);
     const panel = page.getByTestId("shell-v2-station-panel");
     const attention = page.locator('[aria-labelledby="shell-v2-attention-title"]');
@@ -53,7 +54,7 @@ test("station takeover preserves the track and attention, renders all 14 station
     assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
     assert.equal(await attention.isVisible(), true);
     assert.equal(await monitor.isVisible(), false);
-    const release = strip.getByRole("button", { name: "Release", exact: true }); // All 14 stations are now live
+    const release = strip.getByRole("button", { name: "Release", exact: true }); // All 15 stations are now live
     await release.click();
     await panel.getByText("Live", { exact: true }).waitFor();
     const stub = panel.getByText("Choose a project to open this station.");
@@ -78,7 +79,13 @@ test("station takeover preserves the track and attention, renders all 14 station
     assert.equal(await strip.evaluate(node => node.scrollWidth > node.clientWidth && node.scrollLeft > 0), true);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&agent=wireframe%3Amock%3Aartifact-1");
-    await panel.getByText("Looking at Mock artifact-1").waitFor();
+    try {
+      await panel.getByText("Looking at Mock artifact-1").waitFor();
+    } catch (error) {
+      t.diagnostic(JSON.stringify({ url: page.url(), selected: await strip.locator("[aria-pressed=true]").allTextContents(),
+        panel: (await panel.allTextContents()).map(text => text.slice(0, 300)) }));
+      throw error;
+    }
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
 

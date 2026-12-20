@@ -174,7 +174,7 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
-function InboxChatDecisions({ member, onChange }: {
+export function InboxChatDecisions({ member, onChange }: {
   member: Member;
   onChange: (agentId: string, decisions: ChatDecisionState[]) => void;
 }) {
@@ -188,7 +188,7 @@ function InboxChatDecisions({ member, onChange }: {
   return null;
 }
 
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[] }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -221,7 +221,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   }) : [];
   const chatRows: NeedsYouRow[] = overlords.flatMap(({ member, view }) => {
     const { agent } = member;
-    return (offersByAgent[agent.id] ?? []).filter(offer => !offer.answered &&
+    return (chat?.offers ?? offersByAgent[agent.id] ?? []).filter(offer => !offer.answered &&
       !logDecisions?.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(item, offer))).map(offer => {
       const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
       const since = Number.isFinite(ts) ? ts : null;
@@ -230,6 +230,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
         since: since ?? Infinity, who: "Overlord", chatDecisionId: offer.id };
     });
   });
+  const chatById = new Map(chat?.offers.map(offer => [offer.id, offer]));
   const all = suppliedRows ?? needsYouRows(views, now);
   // Finished work is not a request: it lists under Done recently, so the count always equals the rows above it.
   const rows = [...all.filter(r => isCountedAttention(r.item)), ...chatRows].sort((a, b) =>
@@ -261,7 +262,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   };
   return (
     <section className="boring-needs-you" data-testid="boring-needs-you" aria-label="Needs you">
-      {overlords.map(({ member }) => <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatDecisions} />)}
+      {!chat && overlords.map(({ member }) => <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatDecisions} />)}
       <div className="boring-section-label boring-needs-head">
         <span title={decisionCount === undefined ? "Permissions, errors and stalls. Decisions live in Decisions." : "Permissions, errors, stalls and decisions."}>Needs you</span>
         {count > 0 && <span className="badge boring-badge" data-testid="boring-needs-you-count">{count}</span>}
@@ -276,6 +277,8 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
             const { item } = r;
             const dis = busy === item.id;
             const quick = item.kind === "permission" && item.quickPermission;
+            const offer = r.chatDecisionId ? chatById.get(r.chatDecisionId) : undefined;
+            if (chat && offer) return <li key={offer.id} className="boring-needs-item attn-label">{chat.render(offer, item.agent.id)}</li>;
             return (
               <li key={r.chatDecisionId ?? item.id} className={`boring-needs-item attn-${item.kind}`} data-testid="boring-needs-you-item" data-kind={item.kind}>
                 <div className="boring-needs-line">
@@ -287,12 +290,12 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
                     </span>
                     <span className="boring-conv-age">{r.age}</span>
                   </button>
-                  {!r.chatDecisionId && menu(r)}
+                  {role === "owner" && !readOnly && !r.chatDecisionId && menu(r)}
                 </div>
                 {!r.chatDecisionId && <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
                   <NeedsReason text={needsYouReason(item)} toggle={!sidebarMenu} />
                 </div>}
-                {quick && (
+                {role === "owner" && !readOnly && quick && (
                     <span className="boring-needs-actions">
                       <button type="button" className="boring-needs-btn ok" disabled={dis} data-testid="boring-needs-allow" onClick={() => run(item.id, () => answerItem(item, "allow", deps))}>Allow</button>
                       <button type="button" className="boring-needs-btn bad" disabled={dis} data-testid="boring-needs-deny" onClick={() => run(item.id, () => answerItem(item, "deny", deps))}>Deny</button>
@@ -321,7 +324,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
                     <span className="boring-dot st-done" />
                     <span className="boring-done-text">{d.row.who}: {d.text}</span>
                   </button>
-                  {menu(d.row)}
+                  {role === "owner" && !readOnly && menu(d.row)}
                   <span className="boring-needs-where">{d.where} · {d.age}</span>
                 </li>
               ) : (

@@ -2,6 +2,8 @@ import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, t
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
+import type { NeedsYouRow } from "./BoringInbox";
+import { ShellV2DirectionQueue, type useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
 import { stationTabs } from "./stations/catalog";
 import { getStations } from "./stations";
@@ -18,9 +20,11 @@ const subscribeCompact = (onChange: () => void) => {
 };
 const readCompactOnServer = () => false;
 
-export function ShellV2StationStrip({ project, owner, renderCockpit }: {
+export function ShellV2StationStrip({ project, owner, direction, openAttention, renderCockpit }: {
   project: { id: string; name: string } | null;
   owner: boolean;
+  direction: ReturnType<typeof useDirectionQueue>;
+  openAttention: (row: NeedsYouRow) => void;
   renderCockpit?: (controls: ReactNode, station: ReactNode) => ReactNode;
 }) {
   const strip = useRef<HTMLElement>(null);
@@ -122,7 +126,7 @@ export function ShellV2StationStrip({ project, owner, renderCockpit }: {
           focusTab(stationTabs[next].id);
         }}>
         {stationTabs.map(item => {
-          const next = item.id !== "try" && !stations.some(entry => entry.id === item.id);
+          const next = item.id !== "try" && item.id !== "direction" && !stations.some(entry => entry.id === item.id);
           return <button type="button" key={item.id} id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
             aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine}
             onClick={() => {
@@ -135,6 +139,7 @@ export function ShellV2StationStrip({ project, owner, renderCockpit }: {
             }}>
             <img src={bustUrl(item.role)} alt="" width={20} height={20} />
             {item.label}
+            {item.id === "direction" && direction.count > 0 && <span className="shell-v2-decide-count" aria-label={`${direction.count} open`}>{direction.count}</span>}
             {next && <i aria-hidden="true" />}
           </button>;
         })}
@@ -143,9 +148,16 @@ export function ShellV2StationStrip({ project, owner, renderCockpit }: {
         disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
     </div>;
   const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
-    <summary>Stations</summary>{controls}
+    <summary>Stations{direction.count > 0 && <span className="shell-v2-decide-count" title={`${direction.count} open in Direction queue`}>{direction.count}</span>}</summary>{controls}
   </details> : controls;
-  const panel = open ? <ShellV2StationFrame
+  const panel = tab.id === "direction" ? (
+    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" aria-labelledby="station-tab-direction">
+      <header className="shell-v2-station-header"><strong>Direction queue</strong><span className="shell-v2-station-badge">{project?.name}</span></header>
+      <div className="shell-v2-station-body shell-v2-direction-body">
+        <ShellV2DirectionQueue key={project?.id} queue={direction} onOpen={openAttention} />
+      </div>
+    </section>
+  ) : open ? <ShellV2StationFrame
     key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
     project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner}
     screenId={tab.id === route?.kind ? route?.screenId : undefined}

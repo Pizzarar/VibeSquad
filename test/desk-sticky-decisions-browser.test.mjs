@@ -14,7 +14,7 @@ const row = (text, index, type = "assistant_message") => ({
   item: { type, text, ...(type === "user_message" && { owner: true }) }, timestamp: timestamp(index), seqStart: index + 1,
 });
 
-test("Overlord decisions stay docked, mirror into Needs you, and move into history after a successful reply", {
+test("Overlord decisions stay docked, mirror into Direction queue and Needs you, and move into history after a successful reply", {
   skip: browserSkipReason({ pw, exe }), timeout: 120_000,
 }, async t => {
   const entries = [
@@ -24,6 +24,10 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
   ];
   const log = { id: "ny-duplicate", squad: "vibesquad", lane: "hub", ask: "Duplicate log choice", kind: "yesno",
     lean: "Take the first path", ts: Date.parse(timestamp(0)), sourceRef: "message:" + agent.id + "/" + timestamp(0) };
+  const independent = { ...log, id: "ny-independent", ask: "Independent log choice", sourceRef: undefined,
+    lean: "Approve independent change", ts: Date.parse(timestamp(2)) };
+  const otherProject = { ...independent, id: "ny-other", squad: "other", ask: "Other project choice" };
+  let localAccess = "owner";
   const sends = [];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
@@ -47,9 +51,9 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
         ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],
         [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
         ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
-        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false, localAccess, allowedTeams: ["vibesquad"] } })],
         ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
-        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [log] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [log, independent, otherProject] } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
         ["**/__vibesquad/runner/agents/rn-overlord/input", route => {
           const { text } = route.request().postDataJSON();
@@ -59,7 +63,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
           return route.fulfill({ json: { ok: true } });
         }],
       ],
-      url: baseUrl + "/?team=vibesquad&focus=needs-you",
+      url: baseUrl + "/?team=vibesquad&focus=1",
     });
 
     const chat = page.getByRole("region", { name: "Overlord chat" });
@@ -102,18 +106,91 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     assert.equal(await toggle.getAttribute("aria-expanded"), "true");
     assert.ok(await cards.last().evaluate(el => el.parentElement === document.activeElement));
 
-    const older = cards.filter({ hasText: "Older choice" });
+    const direction = page.locator("#station-tab-direction");
+    const center = page.locator(".shell-v2-cockpit-center");
+    const panel = center.getByTestId("shell-v2-station-panel");
+    const directionBadge = direction.locator(".shell-v2-decide-count");
+    await directionBadge.getByText("3", { exact: true }).waitFor();
+    await center.getByTestId("shell-v2-inspector").waitFor();
+    await direction.click();
+    await panel.getByTestId("boring-decision-desk").waitFor();
+    assert.equal(await center.getByTestId("shell-v2-inspector").count(), 0);
+    await panel.getByText(independent.ask, { exact: true }).waitFor();
+    assert.equal(await panel.getByText(otherProject.ask, { exact: true }).count(), 0);
+    assert.equal(await panel.getByText(log.ask, { exact: true }).count(), 0);
+    assert.equal(await panel.getByTestId("boring-needs-you-count").innerText(), "3");
+    assert.equal(await panel.getByTestId("decision-card-queue").count(), 2);
+
+    for (const width of [2560, 1024, 320, 390, 1920]) {
+      await page.setViewportSize({ width, height: 1080 });
+      let active;
+      if (width <= 390) {
+        await page.getByRole("tab", { name: /Direction/ }).click();
+        active = phone.getByRole("region", { name: "Direction queue" });
+      } else {
+        if (width === 1024) {
+          await page.keyboard.press("Escape");
+          await page.locator(".shell-v2-cockpit-stations summary").click();
+          await direction.click();
+        } else if (!await panel.isVisible()) {
+          await direction.click();
+        }
+        active = panel;
+      }
+      await active.getByTestId("decision-card-queue").first().waitFor();
+      const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body { padding-inline: 16px; padding-bottom: 20px; }" });
+      for (const theme of ["dark", "light"]) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        const control = active.getByTestId("decision-do").first();
+        await control.click({ trial: true });
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport width ${width}, ${theme}`);
+        const overflow = await active.locator(".boring-decision-desk").evaluate(el => {
+          if (el.scrollWidth <= el.clientWidth + 1) return [];
+          const edge = el.getBoundingClientRect().right;
+          return [...el.querySelectorAll("*")].filter(node => node.getBoundingClientRect().right > edge + 1)
+            .map(node => node.className || node.tagName).slice(0, 15);
+        });
+        assert.deepEqual(overflow, [], `queue width ${width}, ${theme}`);
+        const overlaps = await active.evaluate(region => {
+          const boxes = [...region.querySelectorAll("button, input, textarea, a[href], summary")]
+            .filter(control => control.getClientRects().length && getComputedStyle(control).visibility === "visible")
+            .map(control => ({ control, rect: control.getBoundingClientRect() }))
+            .filter(({ control, rect }) => {
+              // The sticky Send bar can cover scrolled content. Compare the controls a pointer can reach.
+              const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+              return hit && control.contains(hit);
+            });
+          const hits = [];
+          for (const [i, a] of boxes.entries()) {
+            for (const b of boxes.slice(i + 1)) {
+              if (a.control.contains(b.control) || b.control.contains(a.control)) continue;
+              const x = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+              const y = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+              if (x > 2 && y > 2) hits.push([a.control.textContent, b.control.textContent]);
+            }
+          }
+          return hits;
+        });
+        assert.deepEqual(overlaps, [], `queue control overlap at ${width}, ${theme}`);
+
+      }
+      await safeArea.evaluate(el => el.remove());
+    }
+
+    const older = panel.getByTestId("decision-card-queue").filter({ hasText: "Older choice" });
     await older.getByTestId("decision-more").click();
     const alt = older.getByRole("button", { name: "Hold the first path" });
     await alt.click();
     await older.getByRole("alert").getByText(/Recipient offline/).waitFor();
     assert.equal(await count.innerText(), "2");
-    await alt.click();
+    await alt.evaluate(button => { button.click(); button.click(); });
+    await directionBadge.getByText("2", { exact: true }).waitFor();
     await count.getByText("1", { exact: true }).waitFor();
     await mirrors.getByText("Older choice").waitFor({ state: "detached" });
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
 
-    await cards.getByTestId("decision-do").click();
+    await panel.getByTestId("decision-do").click();
+    await directionBadge.getByText("1", { exact: true }).waitFor();
     await stack.waitFor({ state: "detached" });
     await mirrors.first().waitFor({ state: "detached" });
     await timeline.getByTestId("decision-card-history").getByText("Newer choice").waitFor();
@@ -126,9 +203,24 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     await page.reload();
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
     assert.equal(await stack.count(), 0);
+    await directionBadge.getByText("1", { exact: true }).waitFor();
+    localAccess = "read-only";
+    await page.reload();
+    await direction.click();
+    await panel.getByText(/available to the owner/).waitFor();
+    assert.equal(await panel.getByRole("button").count(), 0);
+    assert.equal(await directionBadge.count(), 0);
 
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
+    await page.getByRole("tab", { name: /Direction/ }).click();
+    await phone.getByText(/available to the owner/).waitFor();
+    assert.equal(await phone.getByRole("region", { name: "Direction queue" }).getByRole("button").count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    localAccess = "bug-tester";
+    await page.reload();
+    await page.getByTestId("tester-cockpit").waitFor();
+    assert.equal(await page.locator("#station-tab-direction, #shell-v2-phone-tab-direction").count(), 0);
   });
 });

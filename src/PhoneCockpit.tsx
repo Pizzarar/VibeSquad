@@ -1,3 +1,4 @@
+import { ShellV2DirectionQueue, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
@@ -223,7 +224,10 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
   const shellV2 = vibe === "boring" && readShell() === "v2";
-  const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
+  const [utilityTab, setUtilityTab] = useState<"Try" | "Direction" | "Projects" | null>(null)
+  const direction = useDirectionQueue(view, shellV2);
+  const [attentionAgentId, setAttentionAgentId] = useState<string>();
+  const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
   const [buddyLane, setBuddyLane] = useState<string | null>(null);
@@ -356,6 +360,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     setSquadMenu(false);
   };
   const pickShellTab = (next: ShellV2PhoneTab) => {
+    setAttentionAgentId(undefined);
     if (next === "Decide") pick("decide");
     else if (next === "Chat") pick(shown === "decide" ? "overlord" : shown);
     else {
@@ -417,6 +422,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   return (
     <div className="phone-cockpit" ref={cockpitRef} data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
       <PhoneUsageView />
+      {direction.observer}
       <header className="phone-bar" ref={barRef}>
         <button
           type="button"
@@ -651,6 +657,14 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
+          {shellV2 && activeTab === "Direction" && (
+            direction.canDecide && attentionAgent
+              ? <><button type="button" className="btn" onClick={() => setAttentionAgentId(undefined)}>Back to Direction queue</button>
+                  <AgentDrawer key={attentionAgent.id} agent={attentionAgent} chatOnly onClose={() => setAttentionAgentId(undefined)} /></>
+              : <section className="shell-v2-direction-body" aria-label="Direction queue">
+                  <ShellV2DirectionQueue key={view?.team.id} queue={direction} onOpen={row => setAttentionAgentId(row.item.agent.id)} />
+                </section>
+          )}
           {shellV2 && activeTab === "Try" && <ShellV2PhoneTry key={view?.team.id} project={view?.team.id} />}
           {shellV2 && activeTab === "Projects" && <ShellV2PhoneProjects views={orderViews(views)} current={view?.team.id}
             onOpen={id => { onSquad(id); pick("overlord"); }} />}
@@ -658,7 +672,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
       </div>
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={cockpitDecideCount} />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={cockpitDecideCount} directionCount={direction.count} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}

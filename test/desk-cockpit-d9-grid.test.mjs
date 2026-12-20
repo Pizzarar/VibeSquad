@@ -396,7 +396,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     const stationBar = page.locator(".shell-v2-station-bar");
     assert.equal(await header.locator(".shell-v2-cockpit-menu, .shell-v2-cockpit-stations").count(), 0);
     const desktopStrip = stationBar.getByTestId("shell-v2-station-strip");
-    assert.equal(await desktopStrip.getByRole("button").count(), 15);
+    assert.equal(await desktopStrip.getByRole("button").count(), 16);
     for (const width of [1440, 1920, 2560, 3840]) {
       await page.setViewportSize({ width, height: 1080 });
       const [transport, tabs, workspace] = await Promise.all([header.boundingBox(), stationBar.boundingBox(), grid.boundingBox()]);
