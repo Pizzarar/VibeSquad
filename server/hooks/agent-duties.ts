@@ -4615,17 +4615,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           next.model = finalModel;
           changed = true;
         }
-        // H1 (idea-2992): carry the server-attested model and Tier A floor result on the spawn record
-        // so the runner can block pre-launch model changes, verify at queued first launch, and check
-        // adapter-reported selected models at session start.
+        // H1 (idea-2992) / idea-3024: carry the server-attested model, routed effort, and Tier A floor result
+        // on the spawn record so the runner can block pre-launch model/effort changes, verify at queued first
+        // launch, and check adapter-reported concrete model variants at session start.
         const attestedReview = admission.review && Boolean(finalModel);
         if (attestedReview) {
           const tierA = /^tierA/i.test(String(admission.stakes ?? "")) || Boolean(risk?.elevated);
+          const attestedEffort = String(next.thinkingOptionId ?? "").trim().toLowerCase();
           nextReqLabels = {
             ...(nextReqLabels ?? reqLabels),
             "vs.attested-model": finalModel,
+            ...(attestedEffort ? { "vs.attested-effort": attestedEffort } : {}),
             "vs.attested-tier-a": tierA ? "pass" : "na",
           };
+          if (!attestedEffort) delete nextReqLabels["vs.attested-effort"];
           changed = true;
         }
 

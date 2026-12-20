@@ -1127,3 +1127,214 @@ test("idea-2992 R4 M1: incompatible model change is refused after first launch a
   assert.equal(starts[1].model, model);
   assert.ok(!runner.timeline(revId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
 });
+
+test("idea-3024: attestedModelMatches enforces exact base + effort for thinking-suffix, agy-claude, and codex bracket variants", async () => {
+  const {
+    attestedModelMatches,
+    HOOK_ONLY_SPAWN_LABELS,
+    PROTECTED_LABEL_KEYS,
+    protectedMetaIn,
+  } = await import("../runner/runner.mjs");
+
+  // vs.attested-effort is a hook-only protected label (stripped on agent spawn, 403 on meta patch).
+  assert.ok(PROTECTED_LABEL_KEYS.includes("vs.attested-effort"));
+  assert.ok(HOOK_ONLY_SPAWN_LABELS.includes("vs.attested-effort"));
+  assert.deepEqual(protectedMetaIn({ labels: { "vs.attested-effort": "low" } }), ["labels.vs.attested-effort"]);
+
+  // 1. Antigravity (thinkingSuffixes): attested gemini-4-neon + routed high.
+  for (const prov of ["antigravity-cli", "agy"]) {
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-high", prov, { attestedEffort: "high", session: true }), true, `${prov} -high passes`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-medium", prov, { attestedEffort: "high", session: true }), false, `${prov} -medium fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-low", prov, { attestedEffort: "high", session: true }), false, `${prov} -low fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-highx", prov, { attestedEffort: "high", session: true }), false, `${prov} -highx fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-x", prov, { attestedEffort: "high", session: true }), false, `${prov} -x fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neo", prov, { attestedEffort: "high", session: true }), false, `${prov} truncated base fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon", prov, { attestedEffort: "high", session: true }), false, `${prov} bare model under routed high fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon[high]", prov, { attestedEffort: "high", session: true }), false, `${prov} bracket syntax fails`);
+
+    // Base-only report is valid only when routed effort is also unset.
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon", prov, { attestedEffort: null, session: true }), true, `${prov} bare model with unset effort passes`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-low", prov, { attestedEffort: null, session: true }), false, `${prov} -low with unset effort fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-medium", prov, { attestedEffort: null, session: true }), false, `${prov} -medium with unset effort fails`);
+  }
+
+  // 2. agy-claude effort-bound rows (claude-opus-5-5-high on antigravity-cli).
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-high", "antigravity-cli", { attestedEffort: "high", session: true }), true);
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-medium", "antigravity-cli", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-low", "antigravity-cli", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5", "antigravity-cli", { attestedEffort: "high", session: true }), false);
+  // Effort-bound row swapped to its advertised sibling for a different routed effort (resolveModelRequest).
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-medium", "antigravity-cli", { attestedEffort: "medium", session: true }), true);
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-high", "antigravity-cli", { attestedEffort: "medium", session: true }), false);
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-low", "antigravity-cli", { attestedEffort: "medium", session: true }), false);
+  // Effort-bound row with unset routed effort keeps its inline effort.
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-high", "antigravity-cli", { attestedEffort: null, session: true }), true);
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-low", "antigravity-cli", { attestedEffort: null, session: true }), false);
+  assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5", "antigravity-cli", { attestedEffort: null, session: true }), false);
+
+  // 3. Codex [effort] brackets (and bare configOption mode).
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[high]", "codex", { attestedEffort: "high", session: true }), true);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: "high", session: true }), true);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[low]", "codex", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[medium]", "codex", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra-high", "codex", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[]", "codex", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[high]x", "codex", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[   ]", "codex", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: null, session: true }), true);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[low]", "codex", { attestedEffort: null, session: true }), false);
+});
+
+test("idea-3024: runner session-start, queued launch, and setConfig enforce attested effort on agy and codex Reviews", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { existsSync: fsExistsSync, mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-3024-runner-"));
+
+  // 1. Hook stamps vs.attested-effort alongside vs.attested-model on a routed Tier A Review.
+  const bkLane = "bk-3024-t1";
+  const teamsPath = join(home, "teams.json");
+  const origTeams = fsExistsSync(teamsPath) ? readFileSync(teamsPath, "utf8") : null;
+  t.after(() => {
+    if (origTeams === null) rmSync(teamsPath, { force: true });
+    else writeFileSync(teamsPath, origTeams);
+  });
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+  const bkCaller = { id: "rn-bk-3024", role: "lead", lane: bkLane, team };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=gemini-4-neon; 3024-test`, new Date(now - 60_000).toISOString());
+  await spawn({
+    provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "high",
+    stakes: "tierA-security", stakesReason: "idea-3024 attestation suffix test",
+    overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].meta.labels["vs.attested-model"], "gemini-4-neon");
+  assert.equal(posts[0].meta.labels["vs.attested-effort"], "high");
+  assert.equal(posts[0].meta.labels["vs.attested-tier-a"], "pass");
+
+  // 2. Session-start verification for Neon (-high passes; -low and bare model under routed high fail; bare under unset effort passes)
+  //    and Codex ([high] passes; [low] fails).
+  const outcomes = new Map();
+  const reportedByAgent = new Map();
+  const makeSessionAdapter = () => ({
+    canPark: false,
+    start({ id, model: m, emit, onExit }) {
+      const rec = { killed: false, promptRan: false };
+      outcomes.set(id, rec);
+      let readyResolve;
+      const ready = new Promise((r) => { readyResolve = r; });
+      setImmediate(() => {
+        emit("session", { sessionId: `sess-${id}`, model: reportedByAgent.get(id) ?? m });
+        readyResolve();
+      });
+      return {
+        pid: 9400 + outcomes.size,
+        send() {
+          ready.then(() => {
+            if (rec.killed) return;
+            rec.promptRan = true;
+            emit("status", { status: "running" });
+            emit("status", { status: "idle" });
+            onExit({ code: 0 });
+          });
+        },
+        cancel() {},
+        kill() { rec.killed = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  });
+
+  const runner = new Runner({
+    dir: rDir,
+    adapters: { "antigravity-cli": makeSessionAdapter(), codex: makeSessionAdapter() },
+    bgProbe: null,
+  });
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  const cases = [
+    { name: "agy neon-high passes", provider: "antigravity-cli", model: "gemini-4-neon", effort: "high", reported: "gemini-4-neon-high", expectPass: true },
+    { name: "agy neon-low fails", provider: "antigravity-cli", model: "gemini-4-neon", effort: "high", reported: "gemini-4-neon-low", expectPass: false },
+    { name: "agy bare neon under high fails", provider: "antigravity-cli", model: "gemini-4-neon", effort: "high", reported: "gemini-4-neon", expectPass: false },
+    { name: "agy bare neon under unset effort passes", provider: "antigravity-cli", model: "gemini-4-neon", effort: null, reported: "gemini-4-neon", expectPass: true },
+    { name: "codex astra[high] passes", provider: "codex", model: "gpt-6.3-astra", effort: "high", reported: "gpt-6.3-astra[high]", expectPass: true },
+    { name: "codex astra[low] fails", provider: "codex", model: "gpt-6.3-astra", effort: "high", reported: "gpt-6.3-astra[low]", expectPass: false },
+  ];
+
+  const ids = [];
+  for (const c of cases) {
+    const labels = {
+      "vs.attested-model": c.model,
+      ...(c.effort ? { "vs.attested-effort": c.effort } : {}),
+      "vs.attested-tier-a": "pass",
+    };
+    const id = runner.create({
+      provider: c.provider, model: c.model, cwd: rDir, prompt: c.name,
+      meta: { team, lane: bkLane, role: "worker", profile: "Review", ...(c.effort ? { thinkingOptionId: c.effort } : {}), labels },
+    });
+    reportedByAgent.set(id, c.reported);
+    ids.push({ ...c, id });
+  }
+  await new Promise((r) => setTimeout(r, 120));
+
+  for (const c of ids) {
+    const rec = outcomes.get(c.id);
+    const events = runner.timeline(c.id);
+    const hasMismatch = events.some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH");
+    assert.equal(rec?.killed, !c.expectPass, `${c.name}: killed`);
+    assert.equal(rec?.promptRan, c.expectPass, `${c.name}: promptRan`);
+    assert.equal(hasMismatch, !c.expectPass, `${c.name}: ATTESTED_MODEL_MISMATCH`);
+  }
+
+  // 3. Queued launch & setConfig block effort downgrades (403 on setConfig, ATTESTED_MODEL_MISMATCH on out-of-band meta mutation).
+  const rDirQ = mkTmp(join(osTmp(), "vs-3024-queue-"));
+  t.after(() => rmDir(rDirQ, { recursive: true, force: true }));
+  const qStarts = [];
+  let releaseQ;
+  const qDone = new Promise((r) => { releaseQ = r; });
+  const qAdapter = {
+    canPark: false,
+    start({ id, model: m, emit, onExit }) {
+      qStarts.push({ id, model: m });
+      let killed = false;
+      return {
+        pid: 9500 + qStarts.length,
+        send() {
+          emit("status", { status: "running" });
+          qDone.then(() => { if (!killed) { emit("status", { status: "idle" }); onExit({ code: 0 }); } });
+        },
+        cancel() {},
+        kill() { killed = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  };
+  const qRunner = new Runner({ dir: rDirQ, adapters: { "antigravity-cli": qAdapter }, turnCaps: { "antigravity-cli": 1 }, bgProbe: null });
+  t.after(() => qRunner.shutdown());
+  qRunner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: rDirQ, prompt: "hold", meta: { team, lane: bkLane, role: "worker", labels: {} } });
+  const qRevId = qRunner.create({
+    provider: "antigravity-cli", model: "gemini-4-neon", cwd: rDirQ, prompt: "queued neon review",
+    meta: {
+      team, lane: bkLane, role: "worker", profile: "Review", thinkingOptionId: "high",
+      labels: { "vs.attested-model": "gemini-4-neon", "vs.attested-effort": "high", "vs.attested-tier-a": "pass" },
+    },
+  });
+  await assert.rejects(
+    () => Promise.resolve().then(() => qRunner.setConfig(qRevId, { thinkingOptionId: "low" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+  await assert.rejects(
+    () => Promise.resolve().then(() => qRunner.setConfig(qRevId, { model: "gemini-4-neon-low" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+  // Out-of-band meta mutation lowering thinkingOptionId must fail closed at queued launch.
+  qRunner.store.append(qRevId, "meta", { patch: { thinkingOptionId: "low" } });
+  releaseQ();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(qStarts.length, 1);
+  assert.ok(qRunner.timeline(qRevId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+});
