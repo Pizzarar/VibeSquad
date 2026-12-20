@@ -4,7 +4,7 @@ import type { WaitingRow } from "./proposalsWaiting";
 // the Promise track and one-tap Hold. The shell is a frame over the same data and routes: nothing
 // here dispatches, schedules or authorizes. Only the hold helpers describe scheduler writes, and
 // those are the existing /scheduler/hold and /scheduler/unhold routes.
-import type { StudioLaneStages } from "./laneStage";
+import type { LaneProposalStage, StudioLaneStages } from "./laneStage";
 
 export type ShellMode = "classic" | "v2";
 export const SHELL_KEY = "vs.shell";
@@ -180,6 +180,57 @@ export function promiseTrack(status: SchedulerStatus | null, projectId: string |
     segments, total: work.length, done, active, blocked, held, exploring, noAuthorizedWork,
     summary: parts.filter(Boolean).join(" · "), jump: target ? { workId: target.workId, lane: target.lane } : null,
   };
+}
+
+type LaneLocation = { projectId: string; laneId: string };
+type LiveLane = LaneLocation & { state: "Needs you" | "Running" };
+type ExploringLane = LaneLocation & { stage: LaneProposalStage | "unknown"; state: LiveLane["state"] | "Exploring" };
+
+const EXPLORING_PREFIX = "exploring:";
+export const EXPLORING_VISIBLE = 8;
+
+export function exploringLaneKey(projectId: string, laneId: string): string {
+  return EXPLORING_PREFIX + JSON.stringify([projectId.toLowerCase(), laneId.toLowerCase()]);
+}
+
+export function parseExploringLaneKey(selected: string | null | undefined): LaneLocation | null {
+  if (!selected?.startsWith(EXPLORING_PREFIX)) return null;
+  try {
+    const pair: unknown = JSON.parse(selected.slice(EXPLORING_PREFIX.length));
+    if (Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === "string" && item)) {
+      return { projectId: pair[0], laneId: pair[1] };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/** One lane card per exploration, plus live lanes whose activity has no scheduled card. */
+export function exploringLanes(status: SchedulerStatus | null, projectId: string | null,
+  stages: StudioLaneStages | null, live: readonly LiveLane[]): ExploringLane[] {
+  const summaries = new Map<string, ExploringLane>();
+  const cards = new Map<string, ExploringLane>();
+  const scheduled = new Set(workOf(status, projectId).filter(work => work.state !== "done")
+    .map(work => exploringLaneKey(work.project, work.lane)));
+  for (const [team, lanes] of Object.entries(stages ?? {})) {
+    if (projectId && !same(team, projectId)) continue;
+    for (const [laneId, { stage }] of Object.entries(lanes)) {
+      const key = exploringLaneKey(team, laneId);
+      const lane = { projectId: team, laneId, stage, state: "Exploring" } as const;
+      summaries.set(key, lane);
+      if (stage === "exploring") cards.set(key, lane);
+    }
+  }
+  for (const lane of live) {
+    if (projectId && !same(lane.projectId, projectId)) continue;
+    const key = exploringLaneKey(lane.projectId, lane.laneId);
+    const summary = summaries.get(key);
+    if (summary?.stage === "exploring" || !scheduled.has(key)) {
+      cards.set(key, { ...lane, stage: summary?.stage ?? "unknown" });
+    }
+  }
+  return [...cards.values()];
 }
 
 type SlotState = "landed" | "active" | "queued" | "later" | "blocked" | "held" | "parked" | "ready" | "unknown";
