@@ -111,3 +111,107 @@ html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-center) .shell-v
   padding: 4px 8px 8px;
   color: var(--text-2);
 }
+
+.shell-v2-cockpit-center > .shell-v2-try .shell-v2-try-viewport {
+  height: clamp(180px, 42dvh, 465px);
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.shell-v2-cockpit-center .shell-v2-try-viewport[data-phone] {
+  border: 4px solid var(--border-strong);
+  border-radius: 16px;
+}
+.shell-v2-cockpit-center .shell-v2-try-size {
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-sunken);
+}
+html[data-vibe="boring"] .shell-v2-cockpit-center .shell-v2-try-size button {
+  border-color: transparent;
+  background: transparent;
+}
+html[data-vibe="boring"] .shell-v2-cockpit-center .shell-v2-try-size button[aria-pressed="true"] {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+.shell-v2-cockpit-center .shell-v2-try-hitbar { background: var(--surface-2); }
+html[data-vibe="boring"] .shell-v2-cockpit-center .shell-v2-try-hitbar button[type="button"] {
+  border-radius: 12px;
+  background: var(--surface-sunken);
+}
+.shell-v2-cockpit-center .shell-v2-try-hitbar input { background: var(--surface-sunken); }
+.shell-v2-cockpit-center .shell-v2-stage-actions { border-top: 1px solid var(--border); }
+.shell-v2-cockpit-center .shell-v2-stage-proposal { align-items: center; }
+.shell-v2-stage-proposal strong { overflow-wrap: anywhere; }
+
+.shell-v2-cockpit-center > .shell-v2-inspector { container-type: inline-size; }
+.shell-v2-inspector > header { background: var(--surface-2); }
+.shell-v2-inspector > header > span {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface-sunken);
+  color: var(--text-2);
+}
+.shell-v2-inspector .shell-v2-inspector-body {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  padding: 8px 10px;
+  gap: 10px;
+  align-content: start;
+}
+.shell-v2-inspector-body > div { min-width: 0; }
+.shell-v2-inspector-body h3 { color: var(--text-2); }
+.shell-v2-inspector .shell-v2-inspector-body ol { padding-inline-start: 2ch; }
+.shell-v2-inspector .shell-v2-inspector-body li {
+  --segment-color: var(--text-2);
+  width: fit-content;
+  margin-block: 4px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  color: var(--segment-color);
+  background: color-mix(in srgb, var(--segment-color) 14%, var(--surface-sunken));
+  font-weight: 600;
+}
+.shell-v2-inspector .shell-v2-inspector-body li::marker {
+  color: var(--text-2);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.shell-v2-inspector .shell-v2-inspector-body li[data-tone="blocked"] { --segment-color: var(--st-err); }
+.shell-v2-inspector .shell-v2-inspector-body li[data-tone="done"] { --segment-color: var(--st-done); }
+.shell-v2-inspector .shell-v2-inspector-body li[data-tone="run"] { --segment-color: var(--st-run); }
+.shell-v2-inspector .shell-v2-inspector-body li[data-tone="review"] { --segment-color: var(--accent); }
+.shell-v2-inspector .shell-v2-inspector-body dl > div {
+  padding: 4px 8px;
+  background: var(--surface-sunken);
+}
+.shell-v2-inspector-body dt { color: var(--text-2); }
+.shell-v2-inspector-body dd { font-variant-numeric: tabular-nums; }
+.shell-v2-inspector-activity .boring-ctx-list {
+  margin-block-start: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-sunken);
+}
+@container (max-width: 680px) {
+  .shell-v2-inspector .shell-v2-inspector-body dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 420px) {
+  .shell-v2-inspector .shell-v2-inspector-body { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 767px) {
+  .shell-v2-cockpit-center > .shell-v2-try .shell-v2-try-viewport { height: 38dvh; }
+}
+@media (768px <= width < 1400px) {
+  .shell-v2-cockpit-center > .shell-v2-try .shell-v2-try-viewport { height: clamp(180px, 37dvh, 400px); }
+}
+@media (width < 1400px) {
+  .shell-v2-cockpit-center > .shell-v2-inspector { flex-basis: auto; }
+  .shell-v2-inspector .shell-v2-inspector-body { flex-basis: auto; }
+  .shell-v2-inspector-activity .boring-ctx-list {
+    max-height: 180px;
+    overflow: auto;
+  }
+}

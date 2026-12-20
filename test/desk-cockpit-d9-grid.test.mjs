@@ -85,12 +85,37 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.getByRole("button", { name: "Approve", exact: true }).waitFor();
     await stage.getByText("Your hits (1)").waitFor();
     await checkComposer(1920);
+    const footer = page.locator(".shell-v2-station-footer");
+    const desktopStrip = footer.getByTestId("shell-v2-station-strip");
+    assert.equal(await desktopStrip.getByRole("button").count(), 15);
+    assert.ok((await footer.boundingBox()).y >= (await grid.boundingBox()).y + (await grid.boundingBox()).height);
+
     const shots = process.env.VS_TEST_D9_SHOTS;
     if (shots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
       if (await dismissLan.isVisible()) await dismissLan.click();
       await page.screenshot({ path: join(shots, "cockpit-1920.png"), animations: "disabled" });
     }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    if (shots) await page.screenshot({ path: join(shots, "cockpit-1280.png"), animations: "disabled" });
+    const stations = page.locator("details.shell-v2-cockpit-stations");
+    const stationsToggle = stations.locator("summary");
+    await stationsToggle.click();
+    const rightArrow = stations.getByRole("button", { name: "Scroll stations right" });
+    const strip = stations.getByTestId("shell-v2-station-strip");
+    const [stripBounds, arrowBounds] = await Promise.all([strip.boundingBox(), rightArrow.boundingBox()]);
+    assert.ok(stripBounds.x + stripBounds.width <= arrowBounds.x + 1);
+    await rightArrow.click();
+    assert.ok(await strip.evaluate(node => node.scrollLeft > 0));
+    const leftArrow = stations.getByRole("button", { name: "Scroll stations left" });
+    const leftBounds = await leftArrow.boundingBox();
+    assert.ok(leftBounds.x + leftBounds.width <= stripBounds.x + 1);
+    if (shots) await page.screenshot({ path: join(shots, "stations-1280.png"), animations: "disabled" });
+    await stations.getByRole("button", { name: "Try", exact: true }).focus();
+    await page.keyboard.press("Escape");
+    assert.equal(await stations.evaluate(node => node.open), false);
+    assert.equal(await stationsToggle.evaluate(node => document.activeElement === node), true);
+    await page.setViewportSize({ width: 1920, height: 1080 });
     await stage.getByText("Your hits (1)").click();
     await stage.getByText("Undo timer jumps").waitFor();
     await stage.getByRole("button", { name: "Not now" }).click();

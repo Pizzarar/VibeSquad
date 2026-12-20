@@ -9,6 +9,14 @@ import "./stations/builtins";
 import "./shellV2Stations.css";
 
 const readActiveTab = () => activeTabId(getPanes());
+const compactQuery = "(max-width: 1399px)";
+const readCompact = () => window.matchMedia(compactQuery).matches;
+const subscribeCompact = (onChange: () => void) => {
+  const query = window.matchMedia(compactQuery);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+};
+const readCompactOnServer = () => false;
 
 export function ShellV2StationStrip({ project, owner, compact = false }: {
   project: { id: string; name: string } | null;
@@ -16,6 +24,15 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
   compact?: boolean;
 }) {
   const strip = useRef<HTMLDivElement>(null);
+  const anchor = useRef<HTMLSpanElement>(null);
+  const disclosure = useRef<HTMLDetailsElement>(null);
+  const [footerHost, setFooterHost] = useState<Element | null>(null);
+  const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
+  const collapsed = compact && (!footerHost || narrow);
+
+  useLayoutEffect(() => {
+    setFooterHost(compact && project ? anchor.current?.closest(".boring-app[data-cockpit]") ?? null : null);
+  }, [compact, project?.id]);
   const [edges, setEdges] = useState({ left: false, right: false });
   const updateEdges = useCallback(() => {
     const node = strip.current;
@@ -29,11 +46,15 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
     const node = strip.current;
     if (!node) return;
     updateEdges();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", updateEdges);
+      return () => window.removeEventListener("resize", updateEdges);
+    }
     const observer = new ResizeObserver(updateEdges);
     observer.observe(node);
     for (const station of node.children) observer.observe(station);
     return () => observer.disconnect();
-  }, [updateEdges]);
+  }, [updateEdges, collapsed, footerHost]);
 
   const scrollStations = (direction: number) => {
     const node = strip.current;
@@ -65,22 +86,29 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
     const observer = new MutationObserver(place);
     observer.observe(main, { childList: true });
     return () => observer.disconnect();
-  }, [open, compact]);
+  }, [open, collapsed, footerHost]);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open && !collapsed) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      const details = disclosure.current;
+      if (!details?.open && !open) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      setSelection({ id: "try", routeId });
-      if (compact) strip.current?.parentElement?.querySelector("summary")?.focus();
-      else focusTab("try");
+      if (details?.open) {
+        details.open = false;
+        details.querySelector("summary")?.focus();
+      } else {
+        setSelection({ id: "try", routeId });
+        if (details) details.querySelector("summary")?.focus();
+        else focusTab("try");
+      }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, routeId, focusTab, compact]);
+  }, [open, routeId, focusTab, collapsed]);
 
   const controls = <div className="shell-v2-station-scroll">
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations left"
@@ -100,12 +128,12 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
           const next = item.id !== "try" && !stations.some(entry => entry.id === item.id);
           return <button type="button" key={item.id} id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
             aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine}
-            onClick={event => {
+            onClick={() => {
               setSelection({ id: item.id, routeId });
-              const disclosure = event.currentTarget.closest("details");
-              if (compact && disclosure) {
-                disclosure.querySelector("summary")?.focus();
-                disclosure.open = false;
+              const details = disclosure.current;
+              if (details) {
+                details.open = false;
+                details.querySelector("summary")?.focus();
               }
             }}>
             <img src={bustUrl(item.role)} alt="" width={20} height={20} />
@@ -117,8 +145,12 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations right"
         disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
     </div>;
+  const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
+    <summary>Stations</summary>{controls}
+  </details> : controls;
   return <>
-    {compact ? <details className="shell-v2-cockpit-stations"><summary>Stations</summary>{controls}</details> : controls}
+    {compact && <span ref={anchor} hidden />}
+    {footerHost ? createPortal(<div className="shell-v2-station-footer">{stripContent}</div>, footerHost) : stripContent}
     {open && host?.isConnected && createPortal(
       <ShellV2StationFrame key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
         project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner}
