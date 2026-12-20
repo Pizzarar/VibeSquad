@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { fetchLeaveDigest } from "./leaveDigest";
 import { type SchedulerStatus, formatTokens } from "./shellV2Logic";
 import { recordedTokensPerMinute, tokenSample, transportMetrics, type TokenSample } from "./shellV2TransportBarLogic";
@@ -125,8 +125,9 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, wa
   const metrics = transportMetrics(status, projectId);
   const lit = rate === null ? 0 : Math.min(10, Math.ceil(rate / 2_000));
   const widthQuery = cockpit ? "(max-width: 60rem)" : "(max-width: 92rem)";
+  const subscribe = useCallback((update: () => void) => subscribeToCompactMetrics(widthQuery, update), [widthQuery]);
   const compactMetrics = useSyncExternalStore(
-    update => subscribeToCompactMetrics(widthQuery, update),
+    subscribe,
     () => window.matchMedia(widthQuery).matches,
     () => false,
   );

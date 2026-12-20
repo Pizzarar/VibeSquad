@@ -133,6 +133,26 @@ for (const theme of ["dark", "light"]) {
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
         await page.getByRole("button", { name: "Lift hold: Card (Shell v2 frame)" }).waitFor();
+        if (viewport.width === 1920) {
+          const holdCard = id("shell-v2-hold-card");
+          await page.mouse.move(0, 0);
+          await page.keyboard.press("Tab");
+          await holdCard.focus();
+          const styles = await holdCard.evaluate(button => {
+            const style = getComputedStyle(button);
+            const swatch = document.createElement("span");
+            swatch.style.color = "var(--st-attn)";
+            button.append(swatch);
+            const accent = getComputedStyle(swatch).color;
+            swatch.remove();
+            return { border: style.borderTopColor, outline: style.outlineWidth, accent };
+          });
+          assert.equal(styles.border, styles.accent, "Held menu button uses the amber border");
+          assert.equal(styles.outline, "2px", "Keyboard focus is visible on menu buttons");
+          await page.locator(".shell-v2-cockpit-menu > div").screenshot({
+            path: join(screenshots, `v2-navigation-${tag}.png`), animations: "disabled",
+          });
+        }
         assert.deepEqual(writes, [["/hold", "w-active"]]);
         assert.equal(await id("shell-v2-lift-confirm").count(), 0);
         // Lifting asks first; Keep held sends nothing.
@@ -162,7 +182,7 @@ for (const theme of ["dark", "light"]) {
         await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
         assert.equal(await id("shell-v2-track").getByText("All held", { exact: true }).count(), 1);
-        assert.equal(await page.locator('.shell-v2-slot[data-state="held"]').count(), 2);
+        assert.equal(await page.locator('.shell-v2-track-row[data-state="held"]').count(), 2);
         await shot("v2-held");
 
         // The empty pane fits its header and at most two lines of status.

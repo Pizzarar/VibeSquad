@@ -180,7 +180,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           }
         };
         return <Fragment key={slot.key}>
-          <li className="shell-v2-slot shell-v2-track-row" data-state={slot.state}
+          <li className="shell-v2-track-row" data-state={slot.state}
             data-review={slot.state === "active" && slot.segments.some(segment => segment.tone === "review") || undefined} data-open={expanded || undefined}>
             <button type="button" className="shell-v2-slot-toggle" data-testid="shell-v2-promise-slot" aria-expanded={expanded}
               aria-label={`${slot.title} · ${location} · ${slot.label}`} title={`${slot.title} · ${location}`} onClick={toggle}>

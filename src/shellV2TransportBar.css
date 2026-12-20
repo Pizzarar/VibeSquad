@@ -14,9 +14,8 @@ html[data-vibe="boring"] .shell-v2-header:has(.shell-v2-transport-bar) .shell-v2
   padding-inline: 8px;
 }
 
-html[data-vibe="boring"] .shell-v2-frame :is(
-  .shell-v2-cockpit-menu > summary, .shell-v2-cockpit-stations > summary, .shell-v2-transport-overflow > summary
-) {
+html[data-vibe="boring"] .shell-v2-cockpit-menu > summary,
+html[data-vibe="boring"] .shell-v2-frame :is(.shell-v2-cockpit-stations, .shell-v2-transport-overflow) > summary {
   box-sizing: border-box;
   min-inline-size: 24px;
   min-block-size: 28px;
@@ -310,7 +309,7 @@ html[data-vibe="boring"] .shell-v2-project-avatar .team-emblem { display: inline
     linear-gradient(currentColor, currentColor) 65% 52% / 3px 1px no-repeat;
 }
 
-html[data-vibe="boring"] .shell-v2-header[data-cockpit] .shell-v2-hold-button {
+html[data-vibe="boring"] .shell-v2-header[data-cockpit] .shell-v2-hold-button:not(:disabled) {
   border-color: var(--st-attn);
   background: var(--st-attn-bg);
   color: var(--st-attn);
@@ -333,7 +332,7 @@ html[data-vibe="boring"] .shell-v2-header[data-cockpit] [role="switch"] {
   font-size: var(--t-small);
 }
 .shell-v2-exposure .exposed-network-banner > span { font-size: 0; }
-.shell-v2-exposure .exposed-network-banner > span::before { content: "LAN exposed"; font-size: var(--t-small); }
+.shell-v2-exposure .exposed-network-banner > span::before { content: "LAN exposed" / ""; font-size: var(--t-small); }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-exposure button {
   min-width: 24px;
   min-height: 24px;
@@ -351,13 +350,6 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-exposure button {
   margin: 4px max(6px, env(safe-area-inset-right)) 0 0;
   position: relative;
   z-index: 4;
-}
-
-.boring-app[data-cockpit] > .shell-v2-cockpit-menu > summary,
-.boring-app[data-cockpit] > .shell-v2-cockpit-menu button {
-  min-height: 26px;
-  min-width: 24px;
-  align-content: center;
 }
 
 .boring-app[data-cockpit] > .shell-v2-cockpit-menu > div {
