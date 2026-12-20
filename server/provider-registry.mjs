@@ -137,6 +137,8 @@ const sonnetScores = {
   lead: 68, brainstorm: 66, planner: 71, implement: 85, "work-order": 75,
   review: 70, "ux-review": 63, "pre-check": 73, "art-director": 59, "art-painter": 55,
 };
+const agyOpusScores = { planner: opusScores.planner, review: opusScores.review, "ux-review": opusScores["ux-review"] };
+const agySonnetScores = { planner: sonnetScores.planner, review: sonnetScores.review, "ux-review": sonnetScores["ux-review"] };
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
 /** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary.
@@ -718,11 +720,11 @@ const providerEntries = {
         }),
         bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, retained as the first Helium fallback" },
       { id: "claude-opus-5-5-high", spillLast: true, key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
-        ...prior(91, "2026-09-22", opusScores),
-        bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
+        ...prior(91, "2026-09-22", agyOpusScores),
+        bestRoles: roles(["review", "top", "high"], ["ux-review", "top", "high"], ["planner", "top", "high"]), source: "idea-3039 agy-claude top rung (Review, UX Review, Planner only)" },
       { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
-        ...prior(92, "2026-09-28", sonnetScores),
-        bestRoles: roles(["*", "mid", "medium"]), source: "R10 agy-claude mid rung (advertised id, effort suffix)" },
+        ...prior(92, "2026-09-28", agySonnetScores),
+        bestRoles: roles(["review", "mid", "medium"], ["ux-review", "mid", "medium"], ["planner", "mid", "medium"]), source: "idea-3039 agy-claude mid rung (Review, UX Review, Planner only)" },
       { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", storedReplacement: "GEMINI_TOP_MODEL", bestRoles: [], source: "MODEL_RESEARCH_1213: Gemini API routes Argon to Carbon from 2026-12-15" },
       { id: "gemini-3.8-flash", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-3.8-flash", status: "off", retireDate: null, replacedBy: "GEMINI_CHEAP_MODEL", alsoIds: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"], bestRoles: [], source: "agy dropped it (MODEL_CENSUS_1212); stored ids migrate to the cheap-tier model" },
       ...watchRows(DRIFT_SEED, ["gemini", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon"]),
@@ -1272,6 +1274,14 @@ export function routingRow(pool, model) {
 export function rungFit(row, tier, role, requestedTier = tier) {
   const matches = row.bestRoles.filter(b => b && fits(b, role) && fitsTier(row, b, tier, requestedTier));
   return matches.find(b => b.role === role) ?? matches[0];
+}
+
+/** True when a hosted pool (e.g. agy-claude) has at least one active bestRoles fit for `role` (never coordinators). */
+export function hostedPoolAllowsRole(pool, role) {
+  if (!ROUTE_POOLS[pool]?.direct || !role) return false;
+  if (role === "lead" || role === "brainstorm") return false;
+  return registry.some(r => !isRegionGated(r) && r.status === "active" && r.pool === pool
+    && Array.isArray(r.bestRoles) && r.bestRoles.some(b => b && fits(b, role)));
 }
 
 // Independent review still observes the weakest line when a family grants

@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -197,9 +197,9 @@ function nonEmpty(v) {
   return typeof v === "string" && v.trim() ? v.trim() : undefined;
 }
 
-/** R10: roles that never walk agy-claude (they keep direct claude first). */
+/** Coordinator roles (lead/brainstorm) and idea-3039 agy-claude excluded roles (everything outside Review/UX Review/Planner). */
 const COORDINATOR_ROLES = Object.freeze(new Set(["lead", "brainstorm"]));
-export const AGY_CLAUDE_EXCLUDED_ROLES = COORDINATOR_ROLES;
+export const AGY_CLAUDE_EXCLUDED_ROLES = Object.freeze(new Set(ROLE_KEYS.filter(k => !hostedPoolAllowsRole(AGY_CLAUDE_FAMILY, k))));
 
 /** idea-1414: review-kind roles whose explicit provider/model pin must never failover across provider families. */
 export const REVIEW_ROLES = Object.freeze(new Set(["review", "ux-review"]));

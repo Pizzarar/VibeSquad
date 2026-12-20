@@ -119,25 +119,25 @@ const landed = (out) => ({
 // Case 1: below soft (<70%), the Sonnet arm and the Tier A fallback with the regular top rungs capped use agy-claude.
 // At 84% (<85% hard, >=70% soft), hard overQuota is still false (85% hard line unchanged), while non-interruptible spawns prefer claude under soft.
 test(
-  "R10-1: fresh claude-gpt pool row <70% routes the Implement Sonnet arm to agy-claude sonnet-medium and tierA to opus-high when the regular top rungs are capped, both with family=agy-claude; 84% is under hard (85%)",
+  "R10-1: fresh claude-gpt pool row <70% routes Planner to agy-claude sonnet-medium and tierA to opus-high when the regular top rungs are capped, both with family=agy-claude; 84% is under hard (85%)",
   withEnv(async () => {
     const u84 = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 84)], { now: NOW });
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u84).overQuota, false, "hard line stays at 85%");
     const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 69)], { now: NOW });
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, false);
-    const h = harness({ usageProviders: u, cappedProviders: { [A]: { capped: true } } });
+    const h = harness({ usageProviders: u, cappedProviders: { [A]: { capped: true }, codex: { capped: true } } });
     try {
-      const normal = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
+      const normal = await h.spawn({ provider: C }, { labels: LABELS("Planner") });
       assert.deepEqual(landed(normal), { provider: A, model: AGY_CLAUDE_MID_MODEL, effort: "medium", modeId: "accept-edits" });
       assert.match(normal.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
 
-      const tierA = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(tierA), { provider: A, model: AGY_CLAUDE_TOP_MODEL, effort: "medium", modeId: "accept-edits" });
+      const tierA = await h.spawn({ provider: C }, { labels: LABELS("Review", { stakes: "tierA-invariant", writer: "gemini", "vs.profile-derived": "provider" }) });
+      assert.deepEqual(landed(tierA), { provider: A, model: AGY_CLAUDE_TOP_MODEL, effort: "high", modeId: "default" });
       assert.match(tierA.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
     } finally {
       h.stop?.();
     }
-  }, USER_PROFILES, { implement: { providers: ["opencode-go", C, A] } }),
+  }, USER_PROFILES, { planner: { providers: ["codex", C, A] } }),
 );
 
 // Case 2: pool >=85% (including exact boundary 85) -> direct claude with why=failover and family=claude.
@@ -148,9 +148,9 @@ test(
     for (const pct of [85, 92]) {
       const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", pct)], { now: NOW });
       assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, true, `pct=${pct}`);
-      const h = harness({ usageProviders: u });
+      const h = harness({ usageProviders: u, cappedProviders: { [A]: { capped: true }, codex: { capped: true } } });
       try {
-        const out = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
+        const out = await h.spawn({ provider: C }, { labels: LABELS("Planner") });
         assert.equal(out.config.provider, C, `pct=${pct}`);
         assert.equal(out.config.model, "claude-sonnet-5-5", `pct=${pct}`);
         assert.match(out.labels[ROUTE_LABEL], /\bfamily=claude\b/, `pct=${pct}`);
@@ -181,12 +181,12 @@ test(
     const geminiHot = usageFromLimits([limitRow(A, 99)], { now: NOW });
     assert.equal(isProviderOverQuota(A, geminiHot).overQuota, true);
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, geminiHot).overQuota, false);
-    const hGemHot = harness({ usageProviders: geminiHot });
+    const hGemHot = harness({ usageProviders: geminiHot, cappedProviders: { codex: { capped: true } } });
     try {
-      const impl = await hGemHot.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
-      assert.equal(impl.config.provider, A);
-      assert.equal(impl.config.model, AGY_CLAUDE_MID_MODEL);
-      assert.match(impl.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
+      const plan = await hGemHot.spawn({ provider: C }, { labels: LABELS("Planner") });
+      assert.equal(plan.config.provider, A);
+      assert.equal(plan.config.model, AGY_CLAUDE_MID_MODEL);
+      assert.match(plan.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
     } finally {
       hGemHot.stop?.();
     }
@@ -274,9 +274,9 @@ test(
   }),
 );
 
-// Case 7: Sonnet arm on agy is labelled arm=sonnet (and wf=sonnet), and countArms counts it as sonnet.
+// Case 7: deriveWfArm classifies agy-claude ids; Implement Sonnet arm runs on direct claude (idea-3039: never agy-claude).
 test(
-  "R10-7: Sonnet arm on agy is labelled vs.arm=sonnet / wf=sonnet and countArms counts it as sonnet",
+  "R10-7: agy-claude models classify as sonnet/opus; Implement Sonnet arm runs on direct claude and countArms counts it as sonnet",
   withEnv(async () => {
     assert.equal(deriveWfArm({ provider: A, model: AGY_CLAUDE_MID_MODEL }), "sonnet");
     assert.equal(deriveWfArm({ provider: A, model: AGY_CLAUDE_TOP_MODEL }), "opus");
@@ -284,11 +284,11 @@ test(
     const h = harness({ usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 10)], { now: NOW }) });
     try {
       const out = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
-      assert.equal(out.config.provider, A);
-      assert.equal(out.config.model, AGY_CLAUDE_MID_MODEL);
+      assert.equal(out.config.provider, C);
+      assert.equal(out.config.model, "claude-sonnet-5-5");
       assert.equal(out.labels["vs.arm"], "sonnet");
       assert.equal(out.labels.wf, "sonnet");
-      assert.match(out.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
+      assert.doesNotMatch(out.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
 
       const counts = countArms([{ labels: out.labels }], { lane: "vibesquad" });
       assert.deepEqual(counts, { sonnet: 1, neon: 0, carbon: 0 });
@@ -353,9 +353,9 @@ test(
     for (const [label, r] of [["stale-age", staleAge], ["past-resetsAt", pastReset]]) {
       const u = usageFromLimits([r], { now: NOW });
       assert.deepEqual(u, [], label);
-      const h = harness({ usageProviders: u });
+      const h = harness({ usageProviders: u, cappedProviders: { [A]: { capped: true }, codex: { capped: true } } });
       try {
-        const out = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
+        const out = await h.spawn({ provider: C }, { labels: LABELS("Planner") });
         assert.equal(out.config.provider, A, label);
         assert.equal(out.config.model, AGY_CLAUDE_MID_MODEL, label);
         assert.match(out.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/, label);
@@ -409,10 +409,10 @@ test(
     assert.equal(pickModel("claude-opus-5-5", advertised), "claude-opus-5-5-medium");
     assert.equal(pickModel(AGY_CLAUDE_TOP_MODEL, advertised), "claude-opus-5-5-high");
 
-    const h = harness({ cappedProviders: { [A]: { capped: true } } });
+    const h = harness({ cappedProviders: { [A]: { capped: true }, codex: { capped: true } } });
     let routed;
     try {
-      routed = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
+      routed = await h.spawn({ provider: C }, { labels: LABELS("Review", { stakes: "tierA-invariant", writer: "gemini", "vs.profile-derived": "provider" }) });
     } finally {
       h.stop?.();
     }

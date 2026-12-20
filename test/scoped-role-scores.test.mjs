@@ -28,8 +28,11 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
   const lines = readFileSync(new URL("../" + path, import.meta.url), "utf8").split(/\r?\n/);
   const proposals = lines.slice(176, 273).map(cells);
   const anchors = lines.slice(276, 291).map(cells);
-  const archived = ([id, role]) => id === "gpt-6.3-astra" && role === "review";
-  assert.deepEqual(proposals.filter(archived), [["gpt-6.3-astra", "review", "73", "web", "0", "2026-12-11"]]);
+  const agyAllowed = new Set(["review", "ux-review", "planner"]);
+  const agyModels = new Set(["claude-opus-5-5-high", "claude-sonnet-5-5-medium"]);
+  const archived = ([id, role]) => (id === "gpt-6.3-astra" && role === "review")
+    || (agyModels.has(id) && !agyAllowed.has(role));
+  assert.deepEqual(proposals.filter(([id, role]) => id === "gpt-6.3-astra" && role === "review"), [["gpt-6.3-astra", "review", "73", "web", "0", "2026-12-11"]]);
   const activeProposals = proposals.filter(proposal => !archived(proposal));
   const pairs = modelRows().flatMap(row => {
     if (/^docs\/lanes\/usage\/MODEL_RESEARCH_1218B?\.md#L/.test(row.scoreSource ?? "")) return [];
@@ -39,7 +42,7 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
     assert.deepEqual(Object.keys(row.roleScores ?? {}).sort(), supported.sort(), row.id);
     return supported.map(key => row.id + "/" + key);
   });
-  assert.equal(pairs.length, 96);
+  assert.equal(pairs.length, 82);
   assert.deepEqual(activeProposals.map(([id, key]) => id + "/" + key).sort(), pairs.sort());
   for (const [id, key, score, basis, n, asOf] of activeProposals) {
     const row = registryRow(id);
@@ -111,7 +114,8 @@ test("only normal/mid Implement uses the measured cohort, including through effo
         { score: prior, n: 0, basis: "web", asOf: date, scoreSource: row.webScoreSource });
     }
   }
-  assert.equal(effectiveRoleScore(registryRow(sonnet + "-medium"), role, normal).score, 85);
+  assert.equal(effectiveRoleScore(registryRow(sonnet + "-medium"), role, normal), undefined);
+  assert.equal(effectiveRoleScore(registryRow(sonnet + "-medium"), "review", normal).score, 70);
   assert.equal(effectiveRoleScore(registryRow("gemini-4-neon-low"), role, { stakes: "mechanical", tier: "cheap" }).score, 86);
   assert.deepEqual(roleRungs(gemini, "mid", role, { model: carbon }, normal), []);
 });
@@ -145,11 +149,11 @@ test("a second cell in a fixture selects only its own role, stakes and requested
 
 test("rung, walk, spill and UI agree on the qualified cell and on cross-tier fallback", () => {
   const ladder = DEFAULT_TIER_LADDER;
-  const expected = [gemini, hosted, go, "claude", "codex"];
+  const expected = [gemini, go, "claude", "codex"];
   assert.deepEqual(ROLE_PROVIDER_CHAINS.implement, [gemini, "claude", go, "codex"]);
   assert.deepEqual(resolveRoute({ role, now }).walk, expected);
   assert.deepEqual(effectiveWalkOrder(ROLE_TABLE.implement, ladder, "normal"), expected);
-  const capped = [gemini, hosted];
+  const capped = [gemini];
   assert.equal(resolveRoute({ role, caps: capped, now }).provider, go);
   assert.equal(landingPick(ROLE_TABLE.implement, ladder, "normal", { capped }).provider, go);
   for (const [options, winner] of [[normal, go], [{ ...normal, requestedTier: "cheap" }, "claude"], [{}, "claude"]]) {

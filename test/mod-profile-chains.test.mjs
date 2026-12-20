@@ -287,3 +287,96 @@ test("only owner CLI can reconcile unknown charges, once and without editing lim
   assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.reconcile/);
   assert.equal(read(), before);
 });
+
+test("idea-3039: agy-claude is accepted in Review/UX Review/Planner chains and rejected for Implement/Lead/Brainstorm/other roles", async () => {
+  seed({ profiles: [] });
+  const chain = ["antigravity-cli", "agy-claude", "codex", "claude"];
+
+  // CLI chain set succeeds for review, ux-review, planner (and multi-role combo).
+  for (const role of ["review", "ux-review", "planner"]) {
+    const { stdout } = await cli("chain", "set", role, "antigravity-cli", "agy-claude", "codex", "claude", "--json");
+    assert.deepEqual(JSON.parse(stdout).chains, { [role]: chain }, role);
+    assert.deepEqual(loadRoles(profilesPath).roles[role].providers, chain, role);
+  }
+
+  // `vs profiles --roles --json` shows agy-claude rung for review/ux-review/planner and never for implement/lead/brainstorm.
+  const preview = JSON.parse((await cli("--roles", "--json")).stdout);
+  for (const role of ["review", "ux-review", "planner"]) {
+    const row = preview.roles.find(r => r.key === role);
+    assert.deepEqual(row.providers, chain, role);
+    assert.equal(row.rungs["agy-claude"], "claude-sonnet-5-5-medium/medium", role);
+  }
+  for (const role of ["implement", "lead", "brainstorm", "pre-check", "art-director", "art-painter"]) {
+    const row = preview.roles.find(r => r.key === role);
+    assert.equal(row.rungs["agy-claude"], undefined, `${role} must not expose agy-claude`);
+  }
+
+  // API + saveRoles reject agy-claude for implement, lead, brainstorm, pre-check, art-director, art-painter, and mixed batches atomically.
+  const before = read();
+  for (const denied of [["implement"], ["lead"], ["brainstorm"], ["pre-check"], ["art-director"], ["art-painter"], ["review", "implement"]]) {
+    const res = await post({ roles: denied, providers: chain });
+    assert.equal(res.status, 400, JSON.stringify(denied));
+    assert.equal(read(), before, `atomic refusal for ${JSON.stringify(denied)}`);
+  }
+  assert.throws(() => saveRoles({ implement: { providers: chain } }, profilesPath), /not supported for role "implement"/);
+  assert.throws(() => saveRoles({ lead: { providers: chain } }, profilesPath), /not supported for role "lead"/);
+  assert.throws(() => saveRoles({ brainstorm: { providers: chain } }, profilesPath), /not supported for role "brainstorm"/);
+  assert.equal(read(), before);
+
+  // Settings saveRoles round-trips agy-claude on allowed roles.
+  saveRoles({ review: { providers: chain } }, profilesPath);
+  assert.deepEqual(loadRoles(profilesPath).roles.review.providers, chain);
+
+  // Routing & failover: Implement, Lead, Brainstorm NEVER land on agy-claude even when claude is capped and agy-claude is 0%.
+  const roles = loadRoles(profilesPath).roles;
+  const usageList = [
+    { id: "agy-claude", status: "active", usedPct: 0 },
+    { id: "claude", status: "exhausted", usedPct: 100 },
+    { id: "antigravity-cli", status: "active", usedPct: 10 },
+    { id: "codex", status: "active", usedPct: 10 },
+  ];
+  for (const roleName of ["Implement", "lead", "Brainstorm"]) {
+    for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
+      const r1 = roleSpawnProfile(roleName, { roles, stakes, caps: ["claude"], usageList });
+      assert.notEqual(r1?.route?.provider, "agy-claude", `${roleName} ${stakes} (claude capped)`);
+      assert.ok(!r1?.route?.walk?.includes("agy-claude"), `${roleName} ${stakes} walk excludes agy-claude`);
+      const r2 = roleSpawnProfile(roleName, { roles, stakes, caps: ["claude", "antigravity-cli", "codex", "opencode-go"] });
+      assert.notEqual(r2?.route?.provider, "agy-claude", `${roleName} ${stakes} (all others capped)`);
+      assert.ok(!r2?.route?.walk?.includes("agy-claude"), `${roleName} ${stakes} all-capped walk excludes agy-claude`);
+    }
+  }
+
+  // Routing for Review, UX Review, Planner lands on agy-claude when antigravity-cli is capped (normal)
+  // and at Tier A when agy-claude is the lead eligible route.
+  for (const roleName of ["Review", "UX Review", "Planner"]) {
+    const mid = roleSpawnProfile(roleName, { roles, stakes: "normal", caps: ["antigravity-cli"] });
+    assert.equal(mid.route.provider, "agy-claude", `${roleName} normal`);
+    assert.equal(mid.profile.provider, "antigravity-cli", `${roleName} normal runner`);
+    assert.equal(mid.profile.model, "claude-sonnet-5-5-medium", `${roleName} normal model`);
+  }
+  for (const roleName of ["Review", "UX Review"]) {
+    const top = roleSpawnProfile(roleName, { roles, stakes: "tierA-security", caps: ["antigravity-cli", "codex"] });
+    assert.equal(top.route.provider, "agy-claude", `${roleName} tierA`);
+    assert.equal(top.profile.provider, "antigravity-cli", `${roleName} tierA runner`);
+    assert.equal(top.profile.model, "claude-opus-5-5-high", `${roleName} tierA model`);
+  }
+  // Planner at Tier A (reviewable role, so keep codex uncapped as independent reviewer while agy-claude leads planner chain).
+  const plannerFirstRoles = { ...roles, planner: { ...roles.planner, providers: ["agy-claude", "antigravity-cli", "codex", "claude"] } };
+  const plannerTop = roleSpawnProfile("Planner", { roles: plannerFirstRoles, stakes: "tierA-security" });
+  assert.equal(plannerTop.route.provider, "agy-claude", "Planner tierA");
+  assert.equal(plannerTop.profile.provider, "antigravity-cli", "Planner tierA runner");
+  assert.equal(plannerTop.profile.model, "claude-opus-5-5-high", "Planner tierA model");
+
+  // Cross-family review independence: agy-claude has review family "claude", so it reviews Gemini-written work as 2nd choice,
+  // and CANNOT review Claude-written work at Tier A.
+  const gemWritten = roleSpawnProfile("Review", { roles, stakes: "tierA-security", writerFamilies: ["gemini"] });
+  assert.equal(gemWritten.route.provider, "agy-claude", "Gemini-written Tier A review lands on agy-claude (2nd in chain)");
+  assert.equal(gemWritten.profile.model, "claude-opus-5-5-high");
+
+  const claudeWritten = roleSpawnProfile("Review", { roles, stakes: "tierA-security", writerFamilies: ["claude"], caps: ["antigravity-cli"] });
+  assert.equal(claudeWritten.route.provider, "codex", "Claude-written Tier A review skips agy-claude and lands on codex");
+  assert.ok(!claudeWritten.route.walk.includes("agy-claude"), "agy-claude excluded for Claude-written review");
+
+  const claudeBlocked = roleSpawnProfile("Review", { roles, stakes: "tierA-security", writerFamilies: ["claude"], caps: ["antigravity-cli", "codex"] });
+  assert.equal(claudeBlocked.profile, null, "Claude-written Tier A review refuses rather than using agy-claude");
+});
