@@ -429,7 +429,7 @@ export function buildProviderModelOptions(
     const row = registryRow(trimmed) ?? registryRow(collapsed);
     const family = row?.family || lineageOfModel(collapsed);
     if (collapsed !== current && routedFamilies.has(family)) return;
-    if (collapsed !== current && row && row.status !== "active" && row.status !== "trial") return;
+    if (usesSuffixes && collapsed !== current && row && row.status !== "active" && row.status !== "trial") return;
     if (collapsed && !seen.has(collapsed)) {
       seen.add(collapsed);
       out.push(collapsed);

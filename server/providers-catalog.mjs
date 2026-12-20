@@ -332,9 +332,10 @@ export function buildCatalog({ probes, home, codexCachePath } = {}) {
     if (disabledPools.has(id)) continue;
     const cfg = settings.providers[id] ?? {};
     const models = new Map();
+    const usesThinkingSuffixes = Boolean(REGISTRY_PROVIDERS[id]?.modelDrift?.thinkingSuffixes);
     const add = (mid, label, source, description = "") => {
       if (!mid || models.has(mid) || disabledPools.has(spawnFamily(id, mid))) return;
-      if (registryRow(mid)?.status === "watch") return;
+      if (usesThinkingSuffixes && registryRow(mid)?.status === "watch") return;
       models.set(mid, { id: mid, label: label || mid, description: description || `from ${source}`, source });
     };
     for (const [mid, label] of BASE_MODELS[id] ?? []) add(mid, label, "built-in");

@@ -153,14 +153,51 @@ test("4. line + effort resolves to concrete suffixed id for spawn, switch, and l
   assert.equal(resolveModelRequest("gemini-4-hydrogen", offered, "medium"), "gemini-4-hydrogen-medium");
 });
 
-test("5. other providers' pickers (Claude, Codex, Grok, OpenCode) keep their models intact", async () => {
+test("5. M1: filters and dash-suffixed effort resolver are scoped to Gemini; OpenCode keeps its models intact", async () => {
   const { buildProviderModelOptions } = await loadDrawerHelpers();
   assert.ok(buildProviderModelOptions("claude", "claude-opus-5-5").includes("claude-sonnet-5-5"));
   assert.ok(buildProviderModelOptions("codex", "gpt-6.2-sol").includes("gpt-6.3-astra"));
   assert.ok(buildProviderModelOptions("grok", "grok-4.7").includes("grok-4.6"));
-  const oc = buildProviderModelOptions("opencode", "opencode-go/deepseek-v4.1-flash", [{ id: "opencode-go/qwen4-max" }]);
+  const ocOffered = ["opencode-go/deepseek-v4.1-flash", "opencode-go/qwen4-max", "opencode-go/qwen3.7-plus"];
+  const oc = buildProviderModelOptions("opencode", "opencode-go/deepseek-v4.1-flash", ocOffered.map((id) => ({ id })), ocOffered);
   assert.ok(oc.includes("opencode-go/deepseek-v4.1-flash"));
-  assert.equal(oc.includes("opencode-go/qwen4-max"), false, "OpenCode watch rows are also excluded");
+  assert.ok(oc.includes("opencode-go/qwen4-max"), "OpenCode watch rows must stay visible in picker");
+  assert.ok(oc.includes("opencode-go/qwen3.7-plus"), "OpenCode watch rows must stay visible in picker");
+
+  // buildCatalog must keep OpenCode watch rows (e.g. from settings/profiles), while filtering Gemini watch rows:
+  const catDir = mkdtempSync(join(tmpdir(), "bug2995-cat-"));
+  try {
+    writeFileSync(join(catDir, "settings.json"), JSON.stringify({
+      runner: {
+        providers: {
+          opencode: { models: ["opencode-go/qwen4-max", "opencode-go/qwen3.7-plus"] },
+        },
+      },
+    }));
+    const catalog = buildCatalog({ home: catDir });
+    const ocIds = catalog.opencode.models.map((m) => m.id);
+    assert.ok(ocIds.includes("opencode-go/qwen4-max"), "buildCatalog keeps OpenCode watch row opencode-go/qwen4-max");
+    assert.ok(ocIds.includes("opencode-go/qwen3.7-plus"), "buildCatalog keeps OpenCode watch row opencode-go/qwen3.7-plus");
+  } finally {
+    rmSync(catDir, { recursive: true, force: true });
+  }
+
+  // resolveModelRequest must NOT honor dash-suffixed effort for non-Gemini ACP providers:
+  const ocDashVariants = [
+    { modelId: "opencode-go/custom-low" },
+    { modelId: "opencode-go/custom-medium" },
+    { modelId: "opencode-go/custom-high" },
+  ];
+  assert.equal(
+    resolveModelRequest("opencode-go/custom", ocDashVariants, "low", "opencode"),
+    "opencode-go/custom-medium",
+    "non-Gemini ACP provider ignores dash-suffixed effort and falls back to medium",
+  );
+  assert.equal(
+    resolveModelRequest("opencode-go/custom", ocDashVariants, "high"),
+    "opencode-go/custom-medium",
+    "unregistered non-Gemini model ignores dash-suffixed effort",
+  );
 });
 
 test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select and submits concrete suffixed ids", async (t) => {

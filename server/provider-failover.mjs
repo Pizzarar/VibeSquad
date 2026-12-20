@@ -29,7 +29,7 @@ export function availableSpawnModel(provider, model, effort, advertisedModels = 
     const id = grokBuildModelId(migrated);
     return id && models.some(m => (m.modelId ?? m.id) === id) ? migrated : null;
   }
-  if (!models?.length || resolveModelRequest(migrated, models, effort)) return migrated;
+  if (!models?.length || resolveModelRequest(migrated, models, effort, runner)) return migrated;
   // Honor the same registered fallback as a fresh ACP session.
   return catalogFallbacks(runner, migrated).some(id => models.some(m => (m.modelId ?? m.id) === id)) ? migrated : null;
 }
@@ -48,7 +48,7 @@ export function availableCheapModel(provider, model, effort, { advertisedModels 
   const route = cheapModelCapKey(model);
   for (const id of [route, ...catalogFallbacks(provider, route)]) {
     if (excluded.has(id) || routingMode(provider, id, routingModes) !== "active") continue;
-    if (!offered?.length || resolveModelRequest(id, offered, effort)) return id;
+    if (!offered?.length || resolveModelRequest(id, offered, effort, provider)) return id;
   }
   return null;
 }

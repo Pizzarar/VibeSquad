@@ -1204,9 +1204,9 @@ export function resolveSuffixedModelId(modelOrBase, effort = "", available = [])
 
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
 // ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-// `effort`: bracketed families (codex-acp: `${want}[${effort}]`) and dash-suffixed families (agy: `${want}-${effort}`)
+// `effort`: bracketed families (codex-acp: `${want}[${effort}]`) and thinkingSuffixes providers (agy: `${want}-${effort}`)
 // honour a requested effort when listed; otherwise (no effort, or not listed) the medium-first pick applies.
-export function resolveModelRequest(want, available = [], effort = '') {
+export function resolveModelRequest(want, available = [], effort = '', provider = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
   const row = rowsById.get(want);
@@ -1215,7 +1215,12 @@ export function resolveModelRequest(want, available = [], effort = '') {
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
   if (effort) {
     if (variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
-    if (variants.includes(`${want}-${effort}`)) return `${want}-${effort}`;
+    const effectiveProvider = provider
+      ? (PROVIDERS[provider] ? provider : normalizeProviderFamily(provider))
+      : (row?.provider ?? registryRow(want)?.provider ?? "");
+    if (providerUsesThinkingSuffixes(effectiveProvider) && variants.includes(`${want}-${effort}`)) {
+      return `${want}-${effort}`;
+    }
   }
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
@@ -1227,7 +1232,7 @@ export function resolveRegisteredModel(provider, model, effort) {
   const runner = ROUTE_POOLS[route]?.runner ?? route;
   // Keep explicit region-gated pins visible to admission, but skip them for prefix requests.
   const catalog = registry.filter(row => row.provider === runner && (!isRegionGated(row) || routeId(row) === request));
-  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
+  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort, runner);
   const resolved = id || request;
   const row = registryRow(resolved);
   return { model: resolved, row: row?.provider === runner ? row : undefined };
