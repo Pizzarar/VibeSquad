@@ -10,7 +10,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("the Promise track shows real exploring lanes with no scheduled cards on cold focus load", { skip, timeout: 60_000 }, async t => {
+test("the Promise track shows one concept card with no scheduled cards on cold focus load", { skip, timeout: 60_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const lanes = Array.from({ length: 16 }, (_, index) => ({ id: `explore-${index}`, name: `Explore lane ${index}` }));
     const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
@@ -32,21 +32,22 @@ test("the Promise track shows real exploring lanes with no scheduled cards on co
     });
 
     const track = page.getByTestId("shell-v2-track");
-    const group = track.getByRole("region", { name: "Exploring" });
-    await group.getByRole("button", { name: /@explore-0/ }).waitFor();
-    const cards = group.getByRole("button");
-    assert.equal(await cards.count(), 8);
-    const overflow = group.getByText(/^\+\d+ more$/);
-    assert.ok(Number((await overflow.innerText()).match(/\d+/)[0]) >= 8);
-    const card = group.getByRole("button", { name: /^Explore lane 0 @explore-0 Exploring$/ });
-    await card.waitFor();
-    await card.focus();
-    assert.equal(await card.evaluate(node => node === document.activeElement), true);
-    assert.equal(await card.getAttribute("aria-pressed"), "false");
+    await track.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    await track.getByText("Concept", { exact: true }).waitFor();
+    assert.equal(await track.getByTestId("station-concept").count(), 1);
+    assert.equal(await track.getByRole("region", { name: "Exploring" }).count(), 0);
+    assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
     assert.ok(await track.evaluate(node => node.scrollWidth <= node.clientWidth));
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ status: 503 }));
+    await page.reload();
+    await track.getByText("Could not load Promise progress.").waitFor();
+    await track.getByRole("button", { name: "Retry", exact: true }).waitFor();
+    assert.equal(await track.getByTestId("station-concept").count(), 0);
   });
 });
 
@@ -63,6 +64,7 @@ test("clicking an exploring card toggles aria-pressed with a controlled selectio
     "./ProposalApplyCard": moduleUrl("export const ProposalApplyCard = () => null;"),
     "./proposalApplyLogic": moduleUrl("export const capsText = () => '';"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./stations/StationConceptCard": moduleUrl("export const StationConceptCard = () => null;"),
     "./teams": moduleUrl("export const countsAsNeedsYou = () => false, isHiddenLane = () => false;"),
     "./ui": moduleUrl("export const derived = () => ({ views: [] }), subscribeTree = () => {};"),
   };
@@ -72,7 +74,7 @@ test("clicking an exploring card toggles aria-pressed with a controlled selectio
   let selected = null;
   const renderCard = () => {
     const track = ShellV2PromiseTrack({
-      owner: true, project: null, pending: { rows: [] }, feed: { status: { work: [], projects: {} } },
+      owner: true, project: null, pending: { rows: [] }, feed: { status: { work: [{ workId: "job", project: "studio", lane: "build", state: "queued" }], projects: {} } },
       stages: { studio: { art: { stage: "exploring" } } }, laneLabel: () => "Art",
       selected, setSelected: id => { selected = id; },
     });

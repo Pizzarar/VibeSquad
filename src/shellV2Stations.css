@@ -115,6 +115,10 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   background: var(--surface-2);
   overflow-wrap: anywhere;
 }
+.shell-v2-track > .shell-v2-station-concept {
+  margin: 6px;
+  padding: 6px 8px;
+}
 .shell-v2-station-concept h2 {
   margin: 0;
   font-size: 1rem;
