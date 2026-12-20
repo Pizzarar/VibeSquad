@@ -59,12 +59,15 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.match(await needs.getByRole("listitem").first().innerText(), /Sets the next review in the queue/);
     assert.equal(await needs.getByText(alert.ask).count(), 0);
     const hits = stack.getByRole("region", { name: "Bugs hits" });
+    await hits.getByRole("button", { name: "Bugs hits", exact: true }).click();
+    assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
     const hitsError = hits.getByRole("alert").filter({ hasText: "Could not load preview hits." });
     await hitsError.waitFor();
     inboxAvailable = true;
     await hitsError.getByRole("button", { name: "Retry" }).click();
     await hits.getByRole("status").filter({ hasText: "No hits yet." }).waitFor();
     assert.equal(await hitsError.count(), 0);
+    await disclosure.click();
     await option.click();
     await needs.getByRole("alert").filter({ hasText: "Recipient offline" }).waitFor();
     assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 1" }).count(), 1);
@@ -97,7 +100,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await disclosure.click();
     await needs.getByRole("link", { name: "4 more" }).waitFor();
     assert.equal(await needs.getByRole("listitem").count(), 5);
-    assert.match(await needs.getByRole("heading", { level: 2 }).innerText(), /Needs you 9/);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 9", exact: true }).count(), 1);
     assert.equal(await needs.getByText(alert.ask).count(), 0);
     await stack.evaluate(element => Object.assign(element.style, { width: "304px", boxSizing: "border-box" }));
     const choices = needs.getByRole("group", { name: fourOptions.ask });
