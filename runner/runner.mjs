@@ -216,9 +216,14 @@ const attestedModelOf = (meta) => {
   const m = String(meta?.labels?.['vs.attested-model'] ?? '').trim();
   return m || null;
 };
-const attestedEffortOf = (meta) => {
+// idea-3024 M1: when vs.attested-effort is absent on a legacy attested Review, lock the effort to
+// the record's spawn-time thinkingOptionId (from the created event) if present. If neither is set,
+// keep the idea-2992 model-only behavior (no effort lock).
+const attestedEffortOf = (meta, createdMeta = null) => {
   const e = String(meta?.labels?.['vs.attested-effort'] ?? '').trim().toLowerCase();
-  return e || null;
+  if (e) return e;
+  const spawnEffort = String(createdMeta?.thinkingOptionId ?? '').trim().toLowerCase();
+  return spawnEffort || null;
 };
 const isAttestedTierA = (meta) => String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
 const normalizeEffort = (e) => String(e ?? '').trim().toLowerCase() || null;
@@ -1071,7 +1076,7 @@ export class Runner {
         const launchModel = cur.model ?? model;
         const launchEffort = Object.hasOwn(cur ?? {}, 'thinkingOptionId') ? cur.thinkingOptionId : (meta?.thinkingOptionId ?? null);
         const attested = attestedModelOf(cur) ?? attestedModelOf(meta);
-        const attestedEffort = attestedEffortOf(cur) ?? attestedEffortOf(meta);
+        const attestedEffort = attestedEffortOf(cur) ?? attestedEffortOf(meta, meta);
         if (attested && !attestedModelMatches(attested, launchModel, provider, { attestedEffort, actualEffort: launchEffort })) {
           const msg = `refused queued launch: model "${launchModel || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
           this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
@@ -1225,7 +1230,8 @@ export class Runner {
         entry.sessionId = data.sessionId;
         entry.setupText = undefined;
         const attested = attestedModelOf(meta);
-        const attestedEffort = attestedEffortOf(meta);
+        const createdMeta = this._specFold(id)?.created?.meta ?? meta;
+        const attestedEffort = attestedEffortOf(meta, createdMeta);
         const reportedModel = String(data.model ?? '').trim();
         const reportedEffort = normalizeEffort(data.effort);
         if (attested && (!reportedModel ? isAttestedTierA(meta) : !attestedModelMatches(attested, reportedModel, provider, { attestedEffort, actualEffort: reportedEffort, session: true }))) {
@@ -2401,7 +2407,8 @@ export class Runner {
     if (!spec) return null;
     // idea-3024 H2: enforce attested (model, effort) on both resumed and unstarted launches.
     const attested = attestedModelOf(spec.meta);
-    const attestedEffort = attestedEffortOf(spec.meta);
+    const createdMeta = this._specFold(id)?.created?.meta ?? spec.meta;
+    const attestedEffort = attestedEffortOf(spec.meta, createdMeta);
     const launchEffort = spec.meta?.thinkingOptionId ?? null;
     if (attested && !attestedModelMatches(attested, spec.model, spec.provider, { attestedEffort, actualEffort: launchEffort })) {
       const msg = `refused ${spec.resume ? 'resumed' : 'unstarted'} launch: model "${spec.model || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
@@ -2637,7 +2644,7 @@ export class Runner {
       const f = this._fold(id);
       const attested = attestedModelOf(f?.meta);
       if (attested) {
-        const attestedEffort = attestedEffortOf(f?.meta);
+        const attestedEffort = attestedEffortOf(f?.meta, f?.created?.meta);
         const nextModel = clean.model !== undefined ? clean.model : (f.meta?.model ?? f.created?.model);
         const nextEffort = clean.thinkingOptionId !== undefined ? clean.thinkingOptionId : (f.meta?.thinkingOptionId ?? null);
         if (!attestedModelMatches(attested, nextModel, f.created?.provider, { attestedEffort, actualEffort: nextEffort })) {
@@ -2711,7 +2718,7 @@ export class Runner {
     // idea-2992 / idea-3024: block incompatible model or effort changes for a Review agent with a server-attested model/effort at any time.
     if (model !== undefined || thinkingOptionId !== undefined) {
       const attested = attestedModelOf(f.meta);
-      const attestedEffort = attestedEffortOf(f.meta);
+      const attestedEffort = attestedEffortOf(f.meta, f.created?.meta);
       if (attested) {
         const nextModel = model !== undefined ? model : (f.meta?.model ?? f.created?.model);
         const nextEffort = thinkingOptionId !== undefined ? thinkingOptionId : (f.meta?.thinkingOptionId ?? null);

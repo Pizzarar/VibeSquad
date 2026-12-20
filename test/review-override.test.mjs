@@ -1412,3 +1412,99 @@ test("idea-3024 H2: /meta refuses (403) incompatible thinkingOptionId/model on a
   assert.equal(starts.length, 1, "resumed launch blocked before adapter.start");
   assert.ok(runner.timeline(revId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH" && /resumed launch/.test(e.message)));
 });
+
+test("idea-3024 M1: legacy attested Review without vs.attested-effort locks to spawn-time thinkingOptionId, or keeps 2992 model-only when unset", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-3024-m1-"));
+
+  const starts = [];
+  let nextReported = null;
+  const parkableAdapter = {
+    canPark: true,
+    start({ id, model: m, resume, emit, onExit }) {
+      const reported = nextReported ?? m;
+      nextReported = null;
+      starts.push({ id, model: m, resume: resume ?? null });
+      let killed = false;
+      return {
+        pid: 9700 + starts.length,
+        send() {
+          if (killed) return;
+          emit("status", { status: "running" });
+          emit("session", { sessionId: resume || `sess-${id}`, model: reported });
+          emit("status", { status: "idle" });
+        },
+        cancel() {},
+        kill() { killed = true; onExit({ code: 0 }); },
+      };
+    },
+  };
+  const runner = new Runner({
+    dir: rDir,
+    adapters: { "antigravity-cli": parkableAdapter, claude: parkableAdapter },
+    parkGraceMs: 60_000,
+    bgProbe: null,
+  });
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  // 1. Legacy attested Review WITH spawn-time thinkingOptionId="high" (no vs.attested-effort label).
+  nextReported = "gemini-4-neon-high";
+  const legacyWithEffort = runner.create({
+    provider: "antigravity-cli", model: "gemini-4-neon", cwd: rDir, prompt: "legacy review",
+    meta: {
+      team, lane, role: "worker", profile: "Review", thinkingOptionId: "high",
+      labels: { "vs.attested-model": "gemini-4-neon", "vs.attested-tier-a": "pass" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(!runner.timeline(legacyWithEffort).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+
+  // Both setConfig and updateMeta refuse downgrading effort (403) because spawn-time thinkingOptionId locks it.
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.setConfig(legacyWithEffort, { thinkingOptionId: "low" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.updateMeta(legacyWithEffort, { thinkingOptionId: "low" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+
+  // Tampering out-of-band after park is also refused on resume because created.meta.thinkingOptionId is immutable.
+  runner.park(legacyWithEffort);
+  runner.store.append(legacyWithEffort, "meta", { patch: { thinkingOptionId: "low" } });
+  const startsBefore = starts.length;
+  runner.send(legacyWithEffort, "resume after tamper");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(starts.length, startsBefore);
+  assert.ok(runner.timeline(legacyWithEffort).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+
+  // Session start with mismatched suffix (-low) is also refused for legacy Review with spawn-time high.
+  nextReported = "gemini-4-neon-low";
+  const legacyBadSession = runner.create({
+    provider: "antigravity-cli", model: "gemini-4-neon", cwd: rDir, prompt: "legacy bad session",
+    meta: {
+      team, lane, role: "worker", profile: "Review", thinkingOptionId: "high",
+      labels: { "vs.attested-model": "gemini-4-neon", "vs.attested-tier-a": "pass" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(runner.timeline(legacyBadSession).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+
+  // 2. Legacy attested Review with NO vs.attested-effort and NO spawn-time thinkingOptionId keeps 2992 model-only behavior.
+  nextReported = "claude-opus-5-5";
+  const legacyModelOnly = runner.create({
+    provider: "claude", model: "claude-opus-5-5", cwd: rDir, prompt: "legacy model-only",
+    meta: {
+      team, lane, role: "worker", profile: "Review",
+      labels: { "vs.attested-model": "claude-opus-5-5", "vs.attested-tier-a": "pass" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(!runner.timeline(legacyModelOnly).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.updateMeta(legacyModelOnly, { model: "claude-sonnet-5-5" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+});
