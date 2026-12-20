@@ -374,7 +374,23 @@ test("@Dra U3 fixes: Canvas with a populated diffs map shows .dif and wf-diff-no
   const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4), box("b", 8, 8, 6, 4)], selId: null, readOnly: false, overlaps: new Set(), pockets: [], diffs: new Map([["a", "Build shows a list, not a form"]]), onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
   const h = renderToStaticMarkup(React.createElement(Canvas, props));
   assert.equal((h.match(/class="wf-box[^"]*\bdif\b/g) || []).length, 1);
-  assert.match(h, /data-testid="wf-diff-note"[^>]*>≠ Build shows a list, not a form/);
+  assert.match(h, /data-testid="wf-diff-note"[^>]*>≠<span class="wf-dt"> Build shows a list, not a form<\/span>/);
   const none = renderToStaticMarkup(React.createElement(Canvas, { ...props, diffs: undefined }));
   assert.doesNotMatch(none, /wf-diff-note| dif/);
+});
+
+test("@Dra U3 ux fixes: badge title carries every note; compact chip keeps text in .wf-dt; CSS rules", () => {
+  const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4)], selId: null, readOnly: false, overlaps: new Set(), pockets: [], diffs: new Map([["a", "A is wider (+1 more)"]]), diffNotes: new Map([["a", ["A is wider", "A sits 1 row down"]]]), onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
+  const h = renderToStaticMarkup(React.createElement(Canvas, props));
+  assert.match(h, /data-testid="wf-diff-note" title="A is wider; A sits 1 row down"/);
+  assert.match(h, /<span class="wf-dt">/);
+  const fb = renderToStaticMarkup(React.createElement(Canvas, { ...props, diffNotes: undefined }));
+  assert.match(fb, /title="A is wider \(\+1 more\)"/);
+  const css = readFileSync(new URL("../src/wireframeStation.css", import.meta.url), "utf8");
+  assert.match(css, /@container wfbox \(max-height: 48px\)[^}]*\.wf-diff[^}]*\}[^}]*\.wf-dt\s*\{\s*display:\s*none/);
+  assert.match(css, /\.wf-box\.dif\s*\{\s*outline:\s*2px dashed var\(--wf-coral\);\s*outline-offset:\s*-4px/);
+  assert.match(css, /\.wf-btn\.danger\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--wf-coral-bg\)/);
+  assert.match(css, /@container wfst \(max-width: 480px\)[\s\S]*min-height: 44px/);
+  assert.match(css, /@media \(pointer: coarse\)[^}]*min-height: 44px/);
+  assert.match(css, /\.wf-dban\s*\{[^}]*position:\s*absolute/);
 });

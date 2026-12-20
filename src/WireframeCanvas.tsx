@@ -28,6 +28,8 @@ export type CanvasProps = {
   overlaps: ReadonlySet<string>; pockets: readonly Rect[];
   /** Diff vs built (U3): box id -> what differs in the build. */
   diffs?: ReadonlyMap<string, string>;
+  /** Every note per box id, joined into the badge `title` so the full text is one hover away. */
+  diffNotes?: ReadonlyMap<string, readonly string[]>;
   onSelect: (id: string) => void; onDelete: (id: string) => void;
   onRect: (id: string, r: Rect, verb: "Moved" | "Resized") => void;
   onDraw: (r: Rect) => void; onDrop: (kind: GridKind, x: number, y: number) => void;
@@ -149,7 +151,7 @@ export default function WireframeCanvas(p: CanvasProps) {
                 {b.intent ? <span className="wf-note">{b.intent}</span> : null}
                 {b.steer.length ? <span className="wf-tags">{b.steer.map((t) => <em key={t}>{t}</em>)}</span> : null}
               </div>
-              {p.diffs?.has(b.id) ? <span className="wf-diff" data-testid="wf-diff-note">≠ {p.diffs.get(b.id)}</span> : null}
+              {p.diffs?.has(b.id) ? <span className="wf-diff" data-testid="wf-diff-note" title={(p.diffNotes?.get(b.id) ?? [p.diffs.get(b.id)]).join("; ")}>≠<span className="wf-dt"> {p.diffs.get(b.id)}</span></span> : null}
               {!readOnly && <span className="wf-rh" aria-hidden="true" />}
             </div>
           );

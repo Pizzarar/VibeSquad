@@ -6,7 +6,8 @@ import type { WireframeSpec, Block, Dim } from "./wireframeSpec";
 export type DiffBox = { id: string; title: string; kind: string; x: number; y: number; w: number; h: number };
 export type BuiltLayout = { cols: number; rows: number; boxes: readonly DiffBox[] };
 /** `boxId` is the user's box id. `built:<id>` marks a box that exists only in the build (it has no box on the canvas to badge). */
-export type Mismatch = { boxId: string; note: string };
+/** `note` is the one-line summary (first note + "(+N more)"); `notes` keeps every difference in full. */
+export type Mismatch = { boxId: string; note: string; notes: readonly string[] };
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
@@ -27,7 +28,7 @@ export function diffLayouts(mine: readonly DiffBox[], built: BuiltLayout): Misma
   }
   for (const b of mine) {
     const c = pair.get(b);
-    if (!c) { out.push({ boxId: b.id, note: "Not in the build yet" }); continue; }
+    if (!c) { out.push({ boxId: b.id, note: "Not in the build yet", notes: ["Not in the build yet"] }); continue; }
     const notes: string[] = [];
     if (c.kind !== b.kind) notes.push(`Build shows ${kindWord(c.kind)}, not ${kindWord(b.kind)}`);
     const dw = c.w - b.w, dh = c.h - b.h;
@@ -38,11 +39,14 @@ export function diffLayouts(mine: readonly DiffBox[], built: BuiltLayout): Misma
       const parts = [dx ? `${plural(Math.abs(dx), "column")} ${dx > 0 ? "right" : "left"}` : "", dy ? `${plural(Math.abs(dy), "row")} ${dy > 0 ? "down" : "up"}` : ""].filter(Boolean);
       notes.push(`${b.title} sits ${parts.join(" and ")} in the build`);
     }
-    if (notes.length) out.push({ boxId: b.id, note: notes[0] + (notes.length > 1 ? ` (+${notes.length - 1} more)` : "") });
+    if (notes.length) out.push({ boxId: b.id, note: notes[0] + (notes.length > 1 ? ` (+${notes.length - 1} more)` : ""), notes });
   }
-  for (const c of built.boxes) if (!used.has(c.id)) out.push({ boxId: `built:${c.id}`, note: `${c.title} is in the build but not in your boxes` });
+  for (const c of built.boxes) if (!used.has(c.id)) { const note = `${c.title} is in the build but not in your boxes`; out.push({ boxId: `built:${c.id}`, note, notes: [note] }); }
   return out;
 }
+
+/** Titles of boxes that exist only in the build (they have no canvas box to badge), for the banner list. */
+export const builtOnlyNotes = (m: readonly Mismatch[] | null): string[] => (m ?? []).filter((x) => x.boxId.startsWith("built:")).map((x) => x.note);
 
 /** The sentence for the toast after Diff vs built is switched on. */
 export function diffToast(screen: string, mismatches: readonly Mismatch[] | null): string {

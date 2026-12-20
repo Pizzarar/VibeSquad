@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { builtLayoutFor, builtLayoutFromSpec, clearBuiltSpecs, diffLayouts, diffToast, registerBuiltSpec } from "../src/wireframeDiff.ts";
+import { builtOnlyNotes, builtLayoutFor, builtLayoutFromSpec, clearBuiltSpecs, diffLayouts, diffToast, registerBuiltSpec } from "../src/wireframeDiff.ts";
 
 const B = (id, title, kind, x, y, w, h) => ({ id, title, kind, x, y, w, h });
 const built = (boxes) => ({ cols: 24, rows: 16, boxes });
@@ -89,4 +89,16 @@ test("empty or punctuation-only titles never pair; ids win over titles across al
   const t = diffLayouts([B("a", "Chat", "chat", 0, 0, 4, 4), B("c", "Other", "chat", 0, 0, 4, 4)], built([B("c", "Chat", "chat", 0, 0, 4, 4)]));
   assert.deepEqual(t.map((m) => m.boxId), ["a"]); // a may not steal c's id partner; c keeps it
   assert.equal(t[0].note, "Not in the build yet");
+});
+
+test("@Dra U3 ux fixes: every note is kept in notes[]; built-only boxes are listable", () => {
+  const r = diffLayouts([B("a", "Chat", "chat", 0, 0, 4, 4), B("z", "Gone", "list", 8, 8, 2, 2)], built([B("c", "Chat", "form", 1, 1, 6, 5), B("x", "Extra", "list", 0, 0, 1, 1)]));
+  const a = r.find((m) => m.boxId === "a");
+  assert.equal(a.notes.length, 4);
+  assert.equal(a.note, `${a.notes[0]} (+3 more)`);
+  assert.match(a.notes.join("|"), /wider.*taller.*sits/);
+  assert.deepEqual(r.find((m) => m.boxId === "z").notes, ["Not in the build yet"]);
+  assert.deepEqual(builtOnlyNotes(r), ["Extra is in the build but not in your boxes"]);
+  assert.deepEqual(builtOnlyNotes(null), []);
+  assert.equal(builtOnlyNotes(r).length + r.filter((m) => !m.boxId.startsWith("built:")).length, r.length);
 });
