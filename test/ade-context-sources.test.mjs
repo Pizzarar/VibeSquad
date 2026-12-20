@@ -171,7 +171,13 @@ test(".claude/rules accepts nested subfolders like .cursor/rules", () => {
 
 test("composer: pills-only send enabled, chat scoped by team, stale results guarded", () => {
   const c = src("Composer.tsx");
-  assert.equal((c.match(/!atts\.items\.length && !ctx\.items\.length/g) ?? []).length, 2);
+  assert.match(c, /const draftEmpty = !draft\.trim\(\) && !imgs\.images\.length && !atts\.items\.length && !ctx\.items\.length;/);
+  assert.match(c, /<button className=\{compactOverlordChat[^\n]+disabled=\{busy \|\| draftEmpty\} onClick=\{send\}/);
+  assert.match(c, /className="btn warn composer-interrupt-btn"\s+disabled=\{busy \|\| draftEmpty\}/);
+  assert.match(c, /key: "interrupt"[^\n]+disabled: busy \|\| draftEmpty, onSelect: onInterrupt/);
+  for (const control of ["sendDisabled", "interruptDisabled"]) {
+    assert.ok(c.includes(control + "={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}"), control);
+  }
   assert.match(c, /l\.team === myLabels\.team/);
   assert.match(c, /agentIdRef/);
   assert.match(c, /key=\{`ctx:\$\{f\.kind\}:\$\{f\.arg \?\? f\.label\}`\}/);

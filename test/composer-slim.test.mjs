@@ -17,7 +17,8 @@ test("composer-slim: Stop is an icon button rendered only while running", () => 
 });
 
 test("composer-slim: attach, secret and park-inbox live in the menu, not the row", () => {
-  const menu = /<ComposerMore[\s\S]*?\/>\n/.exec(comp)[0];
+  const menu = /<ComposerMore\b[\s\S]*?\bitems=\{\[([\s\S]*?)\]\}\s*\/>/.exec(comp)?.[1];
+  assert.ok(menu, "ComposerMore items");
   for (const id of ["composer-attach-btn", "composer-secret-btn", "composer-park-inbox-btn"]) {
     assert.ok(menu.includes(`testid: "${id}"`), id);
     assert.ok(!comp.includes(`data-testid="${id}"`), `${id} no longer a bare row button`);
@@ -29,7 +30,9 @@ test("composer-slim: attach, secret and park-inbox live in the menu, not the row
 test("composer-slim: menu is a keyboard-reachable portaled popover", () => {
   assert.match(more, /createPortal\(/);
   assert.match(more, /placePinMenu/);
-  assert.match(more, /aria-haspopup="menu"/);
+  assert.match(more, /aria-haspopup=\{config \? "dialog" : "menu"\}/);
+  assert.match(more, /role=\{config \? "dialog" : "menu"\}/);
+  assert.match(more, /role=\{config \? undefined : "menuitem"\}/);
   assert.match(more, /e\.key !== "Escape"/);
   assert.match(more, /addEventListener\("mousedown", away\)/);
   assert.match(more, /placePinMenuZoomed\(.*rootZoom\(\)/); // placement divides by the root UI-scale zoom
