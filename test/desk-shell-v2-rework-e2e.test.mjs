@@ -57,11 +57,13 @@ async function session(t, viewport, work, body, hooks = {}) {
 test("a lift confirmation closes when the selected card changes", { timeout: 90_000, skip }, async t => {
   await session(t, { width: 1440, height: 900 }, crowd().slice(0, 2).concat([card("run", "active", "Running")]), async ({ page, writes, id }) => {
     await page.getByRole("button", { name: /^Held A · .* · Held$/ }).click();
+    if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held A/);
     await page.getByRole("button", { name: /^Held B · .* · Held$/ }).click();
     await id("shell-v2-lift-confirm").waitFor({ state: "detached" });
     // Reopen on B, then pick a card that is not held: closed again, nothing sent.
+    if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held B/);
     await page.getByRole("button", { name: /^Running · .* · Building$/ }).evaluate(node => node.click());
@@ -79,6 +81,7 @@ test("at 700px the last of 77 slots can be opened and held", { timeout: 90_000, 
     assert.match(await id("shell-v2-selection").innerText(), /^Card: Card 74/);
     assert.equal(await slots.last().getAttribute("aria-expanded"), "true");
     assert.equal(await page.locator('.shell-v2-slot-toggle[aria-expanded="true"]').count(), 1);
+    if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     await page.getByRole("button", { name: /^Lift hold: Card/ }).waitFor();
     assert.deepEqual(writes, [["/hold", "c74"]]);
@@ -91,6 +94,7 @@ test("Hold Lane carries on past a card that finished, and holds a sibling that a
   await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
     await page.getByRole("button", { name: /^First · .* · Queued$/ }).click();
     arm.on = true; // the next scheduler read is the Hold Lane action read
+    await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-lane").click();
     await page.waitForTimeout(500);
     assert.deepEqual(writes, [["409", "first"], ["/hold", "second"], ["/hold", "sibling"]]);
@@ -129,6 +133,7 @@ test("a Lift refused with a 409 shows the refusal; Promise slots keep native Spa
   const lane = [card("a", "held", "Alpha"), card("b", "queued", "Beta")];
   await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
     await page.getByRole("button", { name: /^Alpha · .* · Held$/ }).click();
+    if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     await id("shell-v2-lift-yes").click();
     await page.locator(".shell-v2-hold-error").waitFor();

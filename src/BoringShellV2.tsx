@@ -1,7 +1,8 @@
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
-// header (mascot slot, project, one-tap Hold, Back to Classic) and the Promise track beside the workspace.
+// transport header and the Promise track beside the workspace.
 // Flipping it reads and writes one localStorage key.
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
+import { TeamEmblem } from "./pixel";
 import { ShellV2StationStrip } from "./ShellV2StationStrip";
 import type { StudioLaneStages } from "./laneStage";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
@@ -117,13 +118,15 @@ async function readStatusNow(): Promise<SchedulerStatus> {
 type Lifting = { scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
 const liftSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.lift]);
 
-function HoldControls({ targets, resolve, onDone }: {
+function HoldControls({ targets, resolve, onDone, placement, request }: {
   targets: Record<HoldScope, HoldTarget>;
   /** Recomputes the targets from a fresh scheduler read. */
   resolve: (status: SchedulerStatus) => Record<HoldScope, HoldTarget>;
   onDone: () => void;
+  placement?: "transport" | "menu";
+  request: { busy: boolean; pending: RefObject<boolean>; setBusy: (busy: boolean) => void };
 }) {
-  const [busy, setBusy] = useState<HoldScope | null>(null);
+  const { busy, pending, setBusy } = request;
   const [lifting, setLifting] = useState<Lifting | null>(null);
   const [error, setError] = useState<string | null>(null);
   const buttons = useRef<Partial<Record<HoldScope, HTMLButtonElement | null>>>({});
@@ -133,7 +136,7 @@ function HoldControls({ targets, resolve, onDone }: {
   useEffect(() => { if (lifting) keep.current?.focus(); }, [lifting]);
   // The busy state disables the focused button, which drops focus to BODY: once it is enabled again, put focus back on it.
   useEffect(() => {
-    if (busy !== null || !refocus.current) return;
+    if (busy || !refocus.current) return;
     const button = buttons.current[refocus.current];
     refocus.current = null;
     if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
@@ -148,7 +151,9 @@ function HoldControls({ targets, resolve, onDone }: {
     if (scope) buttons.current[scope]?.focus();
   };
   const run = async (scope: HoldScope, requests: HoldRequest[], verb: string) => {
-    setBusy(scope);
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
     setError(null);
     try {
       // Hold Lane acts on the lane as the scheduler has it now, not as the last poll had it.
@@ -158,16 +163,18 @@ function HoldControls({ targets, resolve, onDone }: {
     } catch (e) {
       setError(`${verb} failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setBusy(null);
-      onDone();
+      pending.current = false;
       refocus.current = scope;
+      setBusy(false);
+      onDone();
     }
   };
   return (
     <div className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
       onKeyDown={event => { if (event.key === "Escape" && lifting) { event.stopPropagation(); closeLift(); } }}>
-      <span className="shell-v2-hold-title" aria-hidden="true">Hold</span>
+      {placement !== "transport" && <span className="shell-v2-hold-title" aria-hidden="true">Hold</span>}
       {SCOPES.map(({ scope, noun }) => {
+        if ((placement === "transport" && scope !== "all") || (placement === "menu" && scope === "all")) return null;
         const t = targets[scope];
         const lane = scope === "lane";
         const name = t.held ? `Lift hold: ${noun}` : lane ? "Hold lane cards now" : `Hold ${noun}`;
@@ -177,12 +184,13 @@ function HoldControls({ targets, resolve, onDone }: {
             aria-label={`${name} (${t.label})`} aria-expanded={t.held ? lifting?.scope === scope : undefined}
             title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.`
               : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held.` : `Hold ${t.label} now`)}
-            disabled={!!t.disabled || busy !== null}
+            disabled={!!t.disabled || busy}
             // Placing is instant. Lifting opens the confirmation below, bound to what it shows.
             onClick={() => (t.held
               ? setLifting(lifting?.scope === scope ? null : { scope, label: t.label, requests: t.lift, sig: liftSig(t) })
               : void run(scope, t.place, "Hold"))}>
-            {t.held ? `${noun} held` : noun}
+            {placement === "transport" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
+              : t.held ? `${noun} held` : noun}
           </button>
         );
       })}
@@ -313,8 +321,12 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
     banners: ReactNode;
     lanes: readonly { id: string; name: string }[];
     navigation: ReactNode;
+    exposure: ReactNode;
   };
 }) {
+  const holdPending = useRef(false);
+  const [holdBusy, setHoldBusy] = useState(false);
+  const holdRequest = { pending: holdPending, busy: holdBusy, setBusy: setHoldBusy };
   const pending = usePendingPromises(owner ? project ? [project.id] : projectViews.map(({ team }) => team.id) : []);
   const proposal = cockpit && project
     ? cockpitTrack(feed.status, project.id, pending.rows).slots.find(slot => slot.state === "proposed")
@@ -324,6 +336,12 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   });
   const targets = targetsFor(feed.status);
   const projectHeld = targets.all.held;
+  const railProjects = cockpit ? projectRailItems(projectViews, projectFolders, needsProjectIds, feed.status) : [];
+  const railProject = railProjects.find(item => item.id === project?.id);
+  const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
+  const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
+  const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
+  const revert = owner && project && <RevertToClassic key={project.id} project={project} />;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
@@ -332,34 +350,61 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} onOpenLane={onOpenLane} />;
   return (<>
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
-      <header className="shell-v2-header">
+      <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
         <div className="shell-v2-title">
+          {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">
+            {railProject.id.toLowerCase() === "vibesquad"
+              ? <svg viewBox="0 0 8 8" width={20} height={20} shapeRendering="crispEdges">
+                  <path fill={railProject.color} d="M0 0h8v8H0z" />
+                  <path fill="#12101f" d="M2 2h1v2H2zM5 2h1v2H5z" />
+                  <path fill="#f4f0ff" d="M1 5h1v1H1zM6 5h1v1H6zM2 6h4v1H2z" />
+                </svg>
+              : <TeamEmblem name={railProject.name} color={railProject.color} size={24} />}
+          </span>}
           <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
-          <span className="shell-v2-sub" data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
+          <span className={cockpit ? "shell-v2-selection-hidden" : "shell-v2-sub"} data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
             {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}`
               : laneName ? `Lane: ${laneName}` : "Shell v2 preview"}
           </span>
+          {cockpit && <>
+            <span className="shell-v2-sub">Wave {waveNumber ?? "—"}</span>
+            {railProject && <span className="shell-v2-project-state" data-state={railProject.state}>{railProject.state}</span>}
+          </>}
         </div>
         {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
         {owner && <ShellV2Decide />}
-        {/* Revert sits before Hold so the Hold group keeps its place next to Back to Classic, and its lift prompt stays clear of the track. */}
-        {owner && project && <RevertToClassic key={project.id} project={project} />}
-        <ShellV2TransportBar key={`transport:${project?.id ?? ""}`} project={project} status={feed.status} error={feed.error} owner={owner}>
-          {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} />}
+        {!cockpit && revert}
+        {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
+        <ShellV2TransportBar key={`transport:${project?.id ?? ""}`} project={project} status={feed.status} error={feed.error}
+          owner={owner} cockpit={!!cockpit} waveNumber={waveNumber}>
+          {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement={cockpit ? "transport" : undefined} />}
         </ShellV2TransportBar>
-        {owner && (!cockpit || !workspace) && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
-        {cockpit?.navigation}
+        {owner && !cockpit && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
         {onCockpit && <button type="button" onClick={onCockpit}>Back to Cockpit</button>}
-        <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
+        {!cockpit && classic}
       </header>
       <ShellV2StationStrip project={project} owner={owner} compact={!!cockpit} />
     </section>
     {cockpit && project ? <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right}
-        rail={<ShellV2ProjectRail projects={projectRailItems(projectViews, projectFolders, needsProjectIds, feed.status)} activeId={project?.id ?? null} onProject={onProject} />}
+        rail={<ShellV2ProjectRail projects={railProjects} activeId={project?.id ?? null} onProject={onProject} />}
         status={feed.status} work={work} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
     </main> : <>{track}{right}</>}
+    {cockpit && <details className="shell-v2-cockpit-menu" onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.open) return;
+      event.stopPropagation();
+      event.currentTarget.open = false;
+      event.currentTarget.querySelector("summary")?.focus();
+    }}>
+      <summary>Navigate</summary>
+      <div>
+        {cockpit.navigation}
+        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
+        {revert}
+        {classic}
+      </div>
+    </details>}
   </>);
 }

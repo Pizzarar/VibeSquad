@@ -14,9 +14,8 @@ html[data-vibe="boring"] .shell-v2-header:has(.shell-v2-transport-bar) .shell-v2
   padding-inline: 8px;
 }
 
-html[data-vibe="boring"] .shell-v2-frame :is(
-  .shell-v2-cockpit-menu > summary, .shell-v2-cockpit-stations > summary, .shell-v2-transport-overflow > summary
-) {
+html[data-vibe="boring"] .shell-v2-cockpit-menu > summary,
+html[data-vibe="boring"] .shell-v2-frame :is(.shell-v2-cockpit-stations, .shell-v2-transport-overflow) > summary {
   box-sizing: border-box;
   min-inline-size: 24px;
   min-block-size: 28px;
@@ -236,4 +235,148 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-transport-controls [data-test
   .shell-v2-transport-bar {
     flex-basis: 100%;
   }
+}
+
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-header[data-cockpit] {
+  box-sizing: border-box;
+  gap: 12px;
+  margin: 6px max(6px, env(safe-area-inset-right)) 0 calc(78px + env(safe-area-inset-left));
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
+html[data-vibe="boring"] .shell-v2-header[data-cockpit] > .shell-v2-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.shell-v2-title .shell-v2-selection-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+
+.shell-v2-project-avatar {
+  display: grid;
+  place-items: center;
+  flex: 0 0 30px;
+  height: 30px;
+  border-radius: 5px;
+  background: var(--surface-2);
+}
+
+html[data-vibe="boring"] .shell-v2-project-avatar .team-emblem { display: inline-flex; }
+
+.shell-v2-header[data-cockpit] .shell-v2-title strong { font-size: 15px; }
+
+.shell-v2-project-state {
+  flex: none;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: var(--t-small);
+  font-weight: 600;
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+.shell-v2-project-state::first-letter { text-transform: uppercase; }
+.shell-v2-project-state[data-state="building"] { color: var(--st-ok); background: var(--st-run-bg); }
+.shell-v2-project-state[data-state="on hold"] { color: var(--st-attn); background: var(--st-attn-bg); }
+
+.shell-v2-header[data-cockpit] :is(.shell-v2-transport-bar, .shell-v2-transport-metrics) { gap: 12px; }
+.shell-v2-header[data-cockpit] .shell-v2-transport-spend progress { width: 40px; }
+.shell-v2-header[data-cockpit] .shell-v2-transport-due { font-weight: 600; }
+.shell-v2-transport-time-left {
+  margin-inline-start: 6px;
+  color: var(--text-2);
+  font-weight: 400;
+}
+.shell-v2-header[data-cockpit] .shell-v2-transport-due::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-inline-end: 6px;
+  vertical-align: -1px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  background:
+    linear-gradient(currentColor, currentColor) 50% 25% / 1px 4px no-repeat,
+    linear-gradient(currentColor, currentColor) 65% 52% / 3px 1px no-repeat;
+}
+
+html[data-vibe="boring"] .shell-v2-header[data-cockpit] .shell-v2-hold-button:not(:disabled) {
+  border-color: var(--st-attn);
+  background: var(--st-attn-bg);
+  color: var(--st-attn);
+  font-weight: 600;
+}
+
+html[data-vibe="boring"] .shell-v2-header[data-cockpit] [role="switch"] {
+  border-color: transparent;
+  background: transparent;
+}
+
+.shell-v2-header[data-cockpit] .shell-v2-transport-switch { width: 30px; height: 16px; }
+.shell-v2-header[data-cockpit] .shell-v2-transport-switch::before { width: 10px; height: 10px; }
+
+.shell-v2-exposure { flex: none; }
+.shell-v2-exposure .exposed-network-banner {
+  border-radius: 4px;
+  padding: 0 4px !important;
+  gap: 2px !important;
+  font-size: var(--t-small);
+}
+.shell-v2-exposure .exposed-network-banner > span { font-size: 0; }
+.shell-v2-exposure .exposed-network-banner > span::before { content: "LAN exposed" / ""; font-size: var(--t-small); }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-exposure button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+
+.boring-app[data-cockpit] > .shell-v2-station-footer {
+  padding-inline-end: calc(94px + env(safe-area-inset-right));
+}
+
+.boring-app[data-cockpit] > .shell-v2-cockpit-menu {
+  grid-area: 3 / 1;
+  justify-self: end;
+  align-self: start;
+  margin: 4px max(6px, env(safe-area-inset-right)) 0 0;
+  position: relative;
+  z-index: 4;
+}
+
+.boring-app[data-cockpit] > .shell-v2-cockpit-menu > div {
+  inset: auto 0 calc(100% + 4px) auto;
+  min-width: min(17rem, calc(100vw - 24px));
+  max-height: 65vh;
+  overflow: auto;
+}
+
+.boring-app[data-cockpit] > .shell-v2-cockpit-menu > div > div:first-child {
+  display: grid;
+  gap: 4px;
+}
+
+.boring-app[data-cockpit] > .shell-v2-cockpit-menu :is(.shell-v2-lift, .shell-v2-hold-error, .shell-v2-revert-note) {
+  position: static;
+  width: auto;
+  max-width: 100%;
+}
+
+.boring-app[data-cockpit] > .shell-v2-cockpit-menu :is(.shell-v2-hold, .shell-v2-revert) { flex-wrap: wrap; }
+
+@container boring-shell (width > 68rem) {
+  .shell-v2-header[data-cockpit] .shell-v2-keep-detail { display: inline; }
+}
+
+@container boring-shell (width <= 68rem) {
+  html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-header[data-cockpit] { margin-inline-start: max(6px, env(safe-area-inset-left)); }
+  html[data-vibe="boring"] .shell-v2-header[data-cockpit] > .shell-v2-title { flex-basis: 12rem; }
 }
