@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { listPreviews, previewSlug, previewStatus, startPreview, stopPreview } from "../server/branch-preview.mjs";
+import { isOurPreview, listPreviews, previewSlug, previewStatus, startPreview, stopPreview } from "../server/branch-preview.mjs";
 import { HitError, addHit, checkRepro, listHits, verifyHit, verifyOpenHits } from "../server/preview-hits.mjs";
 import { SCRATCH_KEEP_MARKER } from "../server/managed-scratch.mjs";
 
@@ -22,23 +22,18 @@ function fixture(t) {
   commit(repo, "a.txt", "1", "one");
   git(repo, "checkout", "-q", "-b", "feat/x");
   const cleanups = [];
-  const pids = new Set();
   t.after(async () => {
     for (const fn of cleanups.reverse()) { try { await fn(); } catch {} }
     for (const p of listPreviews("demo", { home })) {
-      try { await stopPreview({ project: "demo", ref: p.ref, repoRoot: repo, root, home }); } catch {}
-      if (p.pid) pids.add(p.pid);
+      try { await stopPreview({ project: "demo", ref: p.ref, repoRoot: repo, root, home }); } catch {
+        if (isOurPreview(p)) { try { process.kill(p.pid, "SIGTERM"); } catch {} }
+      }
     }
-    for (const pid of pids) { try { process.kill(pid, "SIGTERM"); } catch {} }
     rmSync(base, { recursive: true, force: true });
   });
-  return { repo, root, home, opts: { homeDir: home }, base, pids, cleanup: (fn) => cleanups.push(fn) };
+  return { repo, root, home, opts: { homeDir: home }, base, cleanup: (fn) => cleanups.push(fn) };
 }
-const start = async (f, extra = {}) => {
-  const p = await startPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts, ...extra });
-  if (p?.pid) f.pids.add(p.pid);
-  return p;
-};
+const start = (f, extra = {}) => startPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts, ...extra });
 const stop = (f) => stopPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home });
 
 test("pin does not advance without refresh; refresh advances; badge numbers are right", async (t) => {
@@ -204,14 +199,17 @@ test("stop refuses to signal a pid that is not our preview server", async (t) =>
   const p = await start(f);
   const { spawn } = await import("node:child_process");
   const other = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
-  f.cleanup(async () => { try { other.kill("SIGKILL"); } catch {} await stop(f); });
   const file = join(f.home, "branch-previews", "demo", previewSlug("feat/x") + ".json");
   const rec = JSON.parse(readFileSync(file, "utf8"));
-  const real = rec.pid;
+  f.cleanup(async () => {
+    if (other.exitCode === null && other.signalCode === null) { try { other.kill("SIGKILL"); } catch {} }
+    await stop(f);
+    if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
+  });
   writeFileSync(file, JSON.stringify({ ...rec, pid: other.pid }));
   await stop(f);
   assert.doesNotThrow(() => process.kill(other.pid, 0), "unrelated pid must survive stop");
-  try { process.kill(real, "SIGTERM"); } catch {}
+  if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
 });
 
 test("static server: symlink in dist pointing outside is refused; dist file is served", async (t) => {

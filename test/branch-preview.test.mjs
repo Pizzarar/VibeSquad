@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { connect } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { checkRef, freePort, listPreviews, startPreview, stopPreview } from "../server/branch-preview.mjs";
+import { checkRef, freePort, isOurPreview, listPreviews, startPreview, stopPreview } from "../server/branch-preview.mjs";
 import { getVersion, listVersions } from "../server/playable-versions.mjs";
 
 const tmp = process.env.VS_TEST_TMPDIR || join(process.env.HOME, ".cache", "vs-test-tmp", "ts2");
@@ -25,8 +25,9 @@ function fixture(t) {
   t.after(async () => {
     for (const fn of cleanups.reverse()) { try { await fn(); } catch {} }
     for (const p of listPreviews("demo", { home })) {
-      try { await stopPreview({ project: "demo", ref: p.ref, repoRoot: repo, root, home }); } catch {}
-      if (p.pid) { try { process.kill(p.pid, "SIGTERM"); } catch {} }
+      try { await stopPreview({ project: "demo", ref: p.ref, repoRoot: repo, root, home }); } catch {
+        if (isOurPreview(p)) { try { process.kill(p.pid, "SIGTERM"); } catch {} }
+      }
     }
     rmSync(base, { recursive: true, force: true });
   });
@@ -180,7 +181,9 @@ test("idea-2991: branch-preview-serve exits promptly and releases port when pipe
   const port = await freePort();
   const serveScript = new URL("../server/branch-preview-serve.mjs", import.meta.url).pathname;
   const child = spawn(process.execPath, [serveScript, dist, String(port)], { stdio: ["pipe", "pipe", "ignore"] });
-  f.cleanup(() => { try { child.kill("SIGKILL"); } catch {} });
+  f.cleanup(() => {
+    if (child.exitCode === null && child.signalCode === null) { try { child.kill("SIGKILL"); } catch {} }
+  });
   await new Promise((ok, no) => {
     let buf = "";
     const timer = setTimeout(() => no(new Error("preview server did not report ready")), 5000);
@@ -202,19 +205,28 @@ test("idea-2991: preview server exits promptly and releases port when parent tes
     import { mkdirSync, writeFileSync } from "node:fs";
     import { join } from "node:path";
     import { startPreview } from ${JSON.stringify(bpUrl)};
+    process.stdin.resume();
+    process.stdin.once("end", () => process.exit(0));
+    process.stdin.once("close", () => process.exit(0));
+    setTimeout(() => process.exit(0), 30_000).unref();
     const fakeBuild = async (cwd) => { mkdirSync(join(cwd, "dist"), { recursive: true }); writeFileSync(join(cwd, "dist", "index.html"), "<h1>kill</h1>"); };
     const p = await startPreview({ project: "demo", ref: "feat/x", repoRoot: ${JSON.stringify(f.repo)}, root: ${JSON.stringify(f.root)}, home: ${JSON.stringify(f.home)}, build: fakeBuild, registerOpts: { homeDir: ${JSON.stringify(f.home)} } });
-    process.stdout.write(JSON.stringify({ pid: p.pid, port: p.port }) + "\\n");
-    setInterval(() => {}, 1000);
+    process.stdout.write(JSON.stringify({ pid: p.pid, port: p.port, cfg: p.cfg }) + "\\n");
   `;
   const parent = spawn(process.execPath, ["--input-type=module", "-e", script], {
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, NODE_TEST_CONTEXT: "child-v8" },
   });
+  parent.stdin.on("error", () => {});
   let preview = null;
-  f.cleanup(() => {
-    try { parent.kill("SIGKILL"); } catch {}
-    if (preview?.pid) { try { process.kill(preview.pid, "SIGKILL"); } catch {} }
+  f.cleanup(async () => {
+    if (parent.exitCode === null && parent.signalCode === null) {
+      try { parent.kill("SIGKILL"); } catch {}
+    }
+    if (preview) {
+      try { await stopPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home }); } catch {}
+      if (isOurPreview(preview)) { try { process.kill(preview.pid, "SIGKILL"); } catch {} }
+    }
   });
   preview = await new Promise((ok, no) => {
     let out = "", err = "";
@@ -227,12 +239,15 @@ test("idea-2991: preview server exits promptly and releases port when parent tes
     });
     parent.once("exit", (code) => { clearTimeout(timer); no(new Error(`parent exited early (${code}): ${err}`)); });
   });
+  const previewPort = preview.port;
   assert.equal(pidAlive(preview.pid), true);
-  assert.equal(await listening(preview.port), true);
+  assert.equal(await listening(previewPort), true);
   // Abruptly kill the parent test process (t.after never runs)
   parent.kill("SIGKILL");
-  assert.equal(await waitUntil(() => !pidAlive(preview.pid), 3000), true, "preview server must exit when parent dies");
-  assert.equal(await waitUntil(async () => !(await listening(preview.port)), 3000), true, "port must be released after parent dies");
+  const previewGone = await waitUntil(() => !pidAlive(preview.pid), 3000);
+  if (previewGone) preview = null;
+  assert.equal(previewGone, true, "preview server must exit when parent dies");
+  assert.equal(await waitUntil(async () => !(await listening(previewPort)), 3000), true, "port must be released after parent dies");
 });
 
 test("idea-2991: fixture teardown stops preview server before deleting state dir", async (t) => {
