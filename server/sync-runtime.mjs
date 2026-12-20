@@ -157,7 +157,7 @@ function removeEmptiedDirs(runtimeDir, pruned) {
 const describeErr = (err) => String(err?.stderr || "").trim().split("\n")[0] || firstLine(err);
 
 const DIST_INDEX_KEY = "dist/index.html";
-const DIST_ASSET_HISTORY_FILE = ".dist-asset-history.json";
+export const DIST_ASSET_HISTORY_FILE = ".dist-asset-history.json";
 export const DIST_OWNED_ASSETS_FILE = ".vs-dist-owned-assets.json";
 export const DIST_KEEP_BUILDS = 5;
 export const DIST_MAX_ASSET_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -250,29 +250,29 @@ function readOwnedDistAssets(ledgerPath) {
   return owned;
 }
 
-function writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime) {
+function writeRuntimeJsonAtomic(filePath, data, realRuntime) {
   let realParent;
   try {
-    realParent = realpathSync(dirname(ledgerPath));
+    realParent = realpathSync(dirname(filePath));
   } catch {
     return false;
   }
   if (realParent !== realRuntime && !isStrictlyInside(realRuntime, realParent)) return false;
-  if (!isRegularFileOrMissing(ledgerPath)) return false;
+  if (!isRegularFileOrMissing(filePath)) return false;
 
-  const payload = JSON.stringify({ version: 1, updatedAt: at, assets: [...ownedSet].sort() }, null, 2);
-  const tmpPath = `${ledgerPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  const payload = JSON.stringify(data, null, 2);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
   let fd;
   try {
     fd = openSync(tmpPath, "wx", 0o600);
     writeFileSync(fd, payload, "utf8");
     closeSync(fd);
     fd = undefined;
-    if (!isRegularFileOrMissing(ledgerPath)) {
+    if (!isRegularFileOrMissing(filePath)) {
       try { rmSync(tmpPath, { force: true }); } catch {}
       return false;
     }
-    renameSync(tmpPath, ledgerPath);
+    renameSync(tmpPath, filePath);
     return true;
   } catch {
     if (fd !== undefined) {
@@ -281,6 +281,14 @@ function writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime) {
     try { rmSync(tmpPath, { force: true }); } catch {}
     return false;
   }
+}
+
+function writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime) {
+  return writeRuntimeJsonAtomic(
+    ledgerPath,
+    { version: 1, updatedAt: at, assets: [...ownedSet].sort() },
+    realRuntime,
+  );
 }
 
 /**
@@ -329,6 +337,7 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
   if (!writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime)) return [];
 
   const histPath = join(runtimeDir, DIST_ASSET_HISTORY_FILE);
+  if (!isRegularFileOrMissing(histPath)) return [];
   const prev = readJson(histPath);
   const history = Array.isArray(prev)
     ? prev.filter((e) => e && Array.isArray(e.assets))
@@ -343,9 +352,7 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     history.unshift({ commit: commit ?? null, at, assets: normalized });
   }
   const trimmed = history.slice(0, limit);
-  try {
-    writeFileSync(histPath, JSON.stringify(trimmed, null, 2), "utf8");
-  } catch {}
+  if (!writeRuntimeJsonAtomic(histPath, trimmed, realRuntime)) return [];
 
   const keepKeys = new Set(normalized.map(pathKey));
   for (const entry of trimmed) {
@@ -694,7 +701,7 @@ export function readLiveNeeds(repoRoot, from, to = "HEAD", { git = defaultGit, g
   let raw;
   try {
     git(repoRoot, "merge-base", "--is-ancestor", from, to);
-    raw = git(repoRoot, "log", "--first-parent", "--diff-merges=first-parent", "--name-only", "-z",
+    raw = git(repoRoot, "log", "--first-parent", "--diff-merges=first-parent", "--name-only", "--no-renames", "-z",
       `--format=%x1e%H%x1f%(trailers:key=${LIVE_NEEDS_TRAILER},valueonly,separator=%x2C,unfold)%x1f`, `${from}..${to}`);
   } catch {
     return { ok: false, reason: `${short(from)} is not an ancestor of ${to}` };

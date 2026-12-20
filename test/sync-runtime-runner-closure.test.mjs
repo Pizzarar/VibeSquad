@@ -13,6 +13,7 @@ import {
 import {
   DIST_STAMP,
   liveNeedsSince,
+  readLiveNeeds,
   runSync,
   runnerRestartNeeded as reexportedRunnerRestartNeeded,
 } from "../server/sync-runtime.mjs";
@@ -411,4 +412,27 @@ test("idea-2975 P2 r3 M2: non-ASCII runner/résumé.mjs (NUL-delimited git paths
   const liveTest = liveNeedsSince(dir, tipUnicode, tipRunnerTest);
   assert.ok(liveTest.needs["runner-restart"]?.length, "liveNeedsSince must require runner-restart for runner/sample.test.mjs");
   assert.equal(liveTest.runnerRestartTrimmed, undefined);
+});
+
+test("idea-2975 P2 r4 M1: renaming runner/sample.test.mjs -> docs/sample.test.mjs surfaces old path and triggers runner-restart", () => {
+  const { dir } = makeRunnerRepo();
+  const tipAdded = commit(dir, "add runner/sample.test.mjs", {
+    "runner/sample.test.mjs": "export const sample = 'runner-test-file-content-for-rename-detection';\n",
+  });
+
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  git(dir, "mv", "runner/sample.test.mjs", "docs/sample.test.mjs");
+  git(dir, "commit", "-qm", "move runner/sample.test.mjs to docs/sample.test.mjs");
+  const tipRenamed = git(dir, "rev-parse", "HEAD");
+
+  const direct = readLiveNeeds(dir, tipAdded, tipRenamed);
+  assert.equal(direct.ok, true);
+  assert.ok(
+    direct.needs["runner-restart"]?.length,
+    "readLiveNeeds must pass --no-renames so runner/sample.test.mjs -> docs/sample.test.mjs triggers runner-restart",
+  );
+
+  const live = liveNeedsSince(dir, tipAdded, tipRenamed);
+  assert.ok(live.needs["runner-restart"]?.length, "liveNeedsSince must keep runner-restart when runner .mjs is renamed out of runner/");
+  assert.equal(live.runnerRestartTrimmed, undefined);
 });

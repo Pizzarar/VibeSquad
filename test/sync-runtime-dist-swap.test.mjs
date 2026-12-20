@@ -6,6 +6,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DIST_ASSET_HISTORY_FILE,
   DIST_KEEP_BUILDS,
   DIST_OWNED_ASSETS_FILE,
   extractDistIndexAssetRefs,
@@ -557,4 +558,33 @@ test("idea-2975 P2 r3 M1: extractDistIndexAssetRefs ignores data-href and data-s
   const res = syncRuntimeDir(dir, { env });
   assert.equal(res.synced, true, "data-href/data-src pointing to absent assets must not fail staged asset verification");
   assert.equal(existsSync(join(runtime, "dist", "index.html")), true);
+});
+
+test("idea-2975 P2 r4 H1: pruneOldDistAssets refuses symlinked .dist-asset-history.json and aborts cleanly", () => {
+  const outside = tmp();
+  const outsideFile = join(outside, "precious-history.json");
+  writeFileSync(outsideFile, '{"keep":"untouched"}');
+
+  const rt = tmp();
+  mkdirSync(join(rt, "dist", "assets"), { recursive: true });
+  const oldAsset = join(rt, "dist", "assets", "old-DeadBeef1.js");
+  writeFileSync(oldAsset, "old-chunk");
+  // Pre-seed owned-assets ledger so oldAsset would be pruned if history write did not abort.
+  writeFileSync(
+    join(rt, DIST_OWNED_ASSETS_FILE),
+    JSON.stringify({ version: 1, updatedAt: new Date(0).toISOString(), assets: ["dist/assets/old-DeadBeef1.js"] }),
+  );
+  const histPath = join(rt, DIST_ASSET_HISTORY_FILE);
+  symlinkSync(outsideFile, histPath);
+
+  const pruned = pruneOldDistAssets(rt, ["dist/assets/app-A1b2C3d4.js"], { keepBuilds: 1, maxAgeMs: 0 });
+  assert.deepEqual(pruned, [], "pruning must abort cleanly when .dist-asset-history.json is a symlink");
+  assert.equal(readFileSync(outsideFile, "utf8"), '{"keep":"untouched"}', "symlink target must never be overwritten");
+  assert.equal(lstatSync(histPath).isSymbolicLink(), true, "symlinked history file must not be replaced");
+  assert.equal(existsSync(oldAsset), true, "old asset must not be pruned when history update aborts");
+  assert.equal(
+    readdirSync(rt).some((name) => name.includes(".tmp-")),
+    false,
+    "no leftover temp history files after abort",
+  );
 });
