@@ -962,7 +962,9 @@ async function sendTool(ctx, args = {}) {
   // Owner turns jump the queue: only a caller with no agent id AND owner proof (the local token) is the owner. An agent
   // carries senderId instead (the runner sets owner/senderId from the verified caller anyway); no proof = no opts.
   const sender = callerAgentId(ctx);
-  const opts = sender ? { senderId: sender } : (await hasOwnerProof(ctx)) ? { owner: true } : undefined;
+  const opts = sender ? { senderId: sender } : (await hasOwnerProof(ctx))
+    ? { owner: true, ...(args.serverPing === true ? { serverPing: true } : {}) }
+    : undefined;
   const res = await ctx.withBackend({ id }, (b) => b.sendAgentPrompt(id, text, opts));
   if (clean(ctx.identity.role).toLowerCase() === "brainstorm" && planPathInText(text) && (await isOwnLaneLead(ctx, res?.redirectedTo || id))) await logPlanHandoff(ctx, text, "send");
   return res?.redirectedTo ? { id, sent: true, redirectedTo: res.redirectedTo } : { id, sent: true };

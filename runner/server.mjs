@@ -345,10 +345,11 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         // on the target (runner.send cancels from input), else it is a steer.
         const owner = isAgent ? false : b.owner === true;
         const senderId = isAgent ? caller.id : undefined;
+        const serverPing = !isAgent && b.serverPing === true;
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
-        const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, clientMsgId: b.clientMsgId,
+        const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}) });
         const ticket = !isAgent && !b.steerOnly && b.pilotDelivery;
         const pos = ticket ? await admitPilotInput({ ...ticket, baseHome: path.dirname(path.dirname(runner.store.dir)) }, ticket, id, receipt => {

@@ -5669,7 +5669,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (!paseoApi) return;
       const w = await snap(paseoApi, id);
       if (!w || w.archivedAt || w.status !== "idle" || !isLiveAgent(w)) return;
-      await paseoApi.agents.ref(id).send(text).catch((e: unknown) => log(`watch idle nudge to ${id} failed: ${e}`));
+      await paseoApi.agents.ref(id).send(text, { serverPing: true }).catch((e: unknown) => log(`watch idle nudge to ${id} failed: ${e}`));
     }
 
     /** True when `entry` was taken over by a watch set whose ping goes to `leadId`: the set's one ping replaces this wake. */
@@ -6415,7 +6415,7 @@ ${detail}` : text, refs: [d.setId] };
         for (const k of watchKeys) watchSending.add(k);
         try {
           if (watchKeys.length) await watch?.markAttempted(watchKeys, leadId); // persisted before the send: never sent twice
-          await paseo.agents.ref(leadId).send(text);
+          await paseo.agents.ref(leadId).send(text, { serverPing: true });
           if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
           // idea-450: mark on delivery — only after the send succeeded is a final "forwarded" (a failed send must not suppress it).
           for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);

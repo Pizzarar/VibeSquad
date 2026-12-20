@@ -1624,7 +1624,7 @@ export function createRestartRequestLoop({
             const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
             if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
             if (req.requestedBy && req.requestedBy !== "owner") {
-              const sr = await runVs(["send", req.requestedBy, ny]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+              const sr = await runVs(["send", req.requestedBy, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
               if (!sr?.ok) log(`restart-request ${req.id}: send to ${req.requestedBy} failed: ${sr?.error}`);
             }
             const closeSent = new Set();
@@ -1638,7 +1638,7 @@ export function createRestartRequestLoop({
                 if (closeSent.has(ca.leadId)) continue;
                 closeSent.add(ca.leadId);
               }
-              const cr = await runVs(ca.kind === "log" ? logArgs(req, ca.text) : ["send", ca.leadId, ca.text]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+              const cr = await runVs(ca.kind === "log" ? logArgs(req, ca.text) : ["send", ca.leadId, ca.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
               if (!cr?.ok) log(`restart-request ${req.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
             }
             await releaseDrain();
@@ -1680,7 +1680,7 @@ export function createRestartRequestLoop({
           }
         }
       }
-      const r = await runVs(a.kind === "log" ? logArgs(req, a.text) : ["send", a.leadId, a.text]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+      const r = await runVs(a.kind === "log" ? logArgs(req, a.text) : ["send", a.leadId, a.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
       if (a.kind === "ask") outcomes[a.leadId] = r;
       if (!r?.ok) log(`restart-request ${req.id}: ${a.kind}${a.leadId ? ` ${a.leadId}` : ""} failed: ${r?.error}`);
     }

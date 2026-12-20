@@ -1599,6 +1599,7 @@ test("D3 done broadcast: a successful restart after a deferral logs restart-feed
     const sends = w.vsCalls.filter((c) => c[0] === "send");
     assert.deepEqual(sends.map((c) => c[1]), ["rn-lead-godot", "rn-lead-ui"]);
     assert.ok(sends.every((c) => /^restart-done: the VS restart finished .*Lift your background-suite hold\.$/.test(c[2])), JSON.stringify(sends));
+    assert.ok(sends.every((c) => c[3] === "--server-ping"));
     assert.ok(r.steps.some((s) => s.step === "done broadcast"));
     assert.ok(r.doneBroadcast.sent.every((x) => x.ok) && r.doneBroadcast.logged.every((x) => x.ok));
     w.vsCalls.length = 0;

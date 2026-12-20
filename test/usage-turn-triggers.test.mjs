@@ -79,6 +79,15 @@ test('classifyTurnTrigger: structured runner fields and anchored server headers 
   assert.equal(classifyTurnTrigger({ owner: true, text: 'Restart request rr-20261123212542-a218 (tip 5f9acccd) was aborted: the restart deferred' }), 'restart-request');
   assert.equal(classifyTurnTrigger({ owner: true, text: '/compact keep the plan, the blocks (status, branch, commit) and the worker ids' }), 'compact');
   assert.equal(classifyTurnTrigger({ owner: true, text: 'Watch w-8bf76fa0 complete (4/4 items done):\n- rn-1' }), 'watch');
+  for (const [text, trigger] of [
+    ['Watch w-254ebc2d complete: all 2 items done.', 'watch'],
+    ['New team log event in lane usage: [done] merged', 'log-event'],
+    [doneText('2026-11-25T13:00:00Z'), 'restart-done'],
+    [rr, 'restart-request'],
+    [kickText('usa-63'), 'idle-kick'],
+  ]) {
+    assert.equal(classifyTurnTrigger({ owner: true, serverPing: true, text }), trigger);
+  }
   // an agent send can never spoof a header; pasted/embedded headers (not at the start) stay `send` for the owner
   assert.equal(classifyTurnTrigger({ senderId: 'rn-x', text: rr }), 'send');
   assert.equal(classifyTurnTrigger({ senderId: 'rn-x', text: '/compact now' }), 'send');

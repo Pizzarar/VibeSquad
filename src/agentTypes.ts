@@ -126,6 +126,14 @@ export type PaseoWorkspace = {
 /** What a send does when the agent is mid-turn. */
 export type ActiveTurnBehavior = "interrupt" | "steer";
 
+/** Provenance on a projected runner user_message item. */
+export type TimelineInputProvenance = {
+  senderId?: string;
+  serverPing?: boolean;
+  origin?: string;
+  resume?: boolean;
+};
+
 /** A timeline event as the runner's handle delivers it to Timeline.tsx (the runner only signals "changed", the rows are refetched). */
 export type PaseoAgentTimelineEvent = { agentId?: string; seq?: number; timestamp?: string; event: { type: string; item?: any; turnId?: string; [key: string]: unknown } };
 

@@ -1,7 +1,7 @@
 import { ConferenceLaunchCard, ConferenceLaunchContext } from "./ConferenceLaunchCard";
 import { parseConferenceLaunch } from "./conferenceLaunch";
 import { Component, createContext, Fragment, useContext, type ReactNode, useCallback, useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { PaseoAgentTimelineEvent } from "./agentTypes";
+import type { PaseoAgentTimelineEvent, TimelineInputProvenance } from "./agentTypes";
 import { messageCtxItems, openContextMenu, selectionWithin, type CtxItem } from "./CommandPalette";
 import { fileActionItems, usePaneGuard } from "./ChatFileActions";
 import { actionAttrs, parseHrefLiteral, parseLiteral, parseTokenLiteral } from "./literalPath";
@@ -920,6 +920,15 @@ function onMessageClick(ev: React.MouseEvent<HTMLElement>, onSelect?: () => void
   if (shouldSelectMessageOnClick(names, window.getSelection()?.toString() ?? "")) onSelect();
 }
 
+function agentTrafficSender({ item }: Entry): string | undefined {
+  if (item?.type !== "user_message") return;
+  const { senderId, origin, resume, serverPing }: TimelineInputProvenance = item;
+  if (typeof senderId === "string" && senderId) return senderId;
+  if (serverPing === true) return "server";
+  if (typeof origin === "string" && origin) return origin;
+  if (resume === true) return "Runner";
+}
+
 function ChatBubbleMeta({ speaker, timestamp }: { speaker: string; timestamp?: string }) {
   const clock = etClock(timestamp);
   return <div className="shell-v2-chat-meta">{speaker}{clock && <> · <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock}</time></>}</div>;
@@ -990,7 +999,7 @@ export function TimelineItem({
           )}
           {transfer && <span className="vs-context-transfer"><SourceChatChip {...transfer} /></span>}
           {sent.body}
-          {compactOverlordChat ? <ChatBubbleMeta speaker="You" timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
+          {compactOverlordChat ? <ChatBubbleMeta speaker={agentTrafficSender(e) ?? "You"} timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
           {sent.chips.length > 0 && (
             <div className="tl-file-chips">
               {sent.chips.map((c, i) =>
@@ -1658,6 +1667,7 @@ export function Timeline({
   const [expandedRunKeys, setExpandedRunKeys] = useState<Set<string>>(() => new Set());
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
   useEffect(() => setExpandedBackstage(new Set()), [agentId]);
+  const [agentTrafficOpen, setAgentTrafficOpen] = useState(false);
   const [filter, setFilter] = useState<TimelineFilter>("all");
   const [barOpen, setBarOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -1673,10 +1683,23 @@ export function Timeline({
   const [collapseTools] = usePref("chat.collapseToolCalls");
   const base = cut ? truncateAfter(entries, cut) : entries;
   const filtered = useMemo(() => filterEntries(base, filter), [base, filter]);
-  const backstage = useMemo(() => backstageEnabled ? backstageRuns(base) : null, [backstageEnabled, base]);
+  const backstage = useMemo(() => {
+    if (!backstageEnabled) return null;
+    const runs = backstageRuns(base);
+    if (compactOverlordChat) {
+      for (const entry of runs.keys()) {
+        if (agentTrafficSender(entry)) runs.delete(entry);
+      }
+    }
+    return runs;
+  }, [backstageEnabled, base, compactOverlordChat]);
   const shown = useMemo(() => groupToolRuns(filtered, compactOverlordChat || collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
   ), [filtered, collapseTools, backstage, compactOverlordChat]);
+  const agentTraffic = shown.flatMap((row, index) =>
+    compactOverlordChat && row.kind === "entry" && agentTrafficSender(row.entry) ? [index] : [],
+  );
+  const agentTrafficRows = new Set(agentTraffic);
   const backstageRows = new Map<BackstageRun, { first: number; last: number }>();
   shown.forEach((row, index) => {
     const run = backstage?.get(row.kind === "run" ? row.entries[0] : row.entry);
@@ -1715,7 +1738,7 @@ export function Timeline({
   const allPending = useSyncExternalStore(subscribePending, getPending);
   const pendingHere = pendingFor(allPending, agentId);
   // Drop optimistic bubbles once the daemon's own user_message entry has arrived (no duplicate).
-  const matches = reconcile(pendingHere, entries);
+  const matches = reconcile(pendingHere, compactOverlordChat ? entries.filter(entry => !agentTrafficSender(entry)) : entries);
   const covered = matches.map((m) => m.id);
   useEffect(() => {
     dropMatched(matches);
@@ -1760,6 +1783,7 @@ export function Timeline({
   useEffect(() => {
     setFilter("all"); setBarOpen(false); setQuery(""); setHits([]); setHitIdx(-1); setPrompts([]); setPromptsOpen(false); setBarMsg("");
     setExpandedRunKeys(new Set());
+    setAgentTrafficOpen(false);
     curSeq.current = null;
     reqId.current++;
     setPendingJump(null); setSearching(false);
@@ -1794,6 +1818,7 @@ export function Timeline({
     const idx = index;
     if (idx < 0) { setBarMsg("Older than the loaded history - load older messages first"); return; }
     setBarMsg("");
+    if (compactOverlordChat && agentTrafficSender(base[idx])) setAgentTrafficOpen(true);
     const run = backstage?.get(base[idx]);
     if (run) setExpandedBackstage((prev) => new Set(prev).add(run.key));
     if (!matchesFilter(base[idx].item, filter)) setFilter("all");
@@ -2083,7 +2108,18 @@ export function Timeline({
         )
       )}
       <ProposalTimelineContext.Provider value={{ slots, openChips, setChip }}>
-        {shown.map((e, i) => (renderShownRow(e, i)))}
+        {shown.map((e, i) => agentTrafficRows.has(i) ? null : renderShownRow(e, i))}
+        {agentTraffic.length > 0 && (
+          <div className="shell-v2-chat-traffic">
+            <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
+              pinned.current = false;
+              setAgentTrafficOpen(open => !open);
+            }}>
+              Agent traffic ({agentTraffic.length})
+            </button>
+            {agentTrafficOpen && agentTraffic.map(i => renderShownRow(shown[i], i))}
+          </div>
+        )}
       </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {queuedAhead !== undefined && (

@@ -450,7 +450,7 @@ export function createIdleLaneKick({
         }
         ep.acted = true;
         st.escalated = true;
-        if (ov) await send(ov.id, escalateText(lane.laneId, item, Math.round(escalateMs / 60_000)));
+        if (ov) await send(ov.id, escalateText(lane.laneId, item, Math.round(escalateMs / 60_000)), { serverPing: true });
         log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${item}` });
         results.push({ lane: lane.laneId, action: "escalate", item });
         continue;
@@ -460,7 +460,7 @@ export function createIdleLaneKick({
       const holdHint = card?.status === "parked"
         ? ` Inbox card ${card.id} is untriaged. To hold it, run \`vs inbox triage --park ${card.id}\`.`
         : "";
-      await send(target.id, kickText(item) + holdHint);
+      await send(target.id, kickText(item) + holdHint, { serverPing: true });
       log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item}` });
       results.push({ lane: lane.laneId, action: "kick", item });
     }

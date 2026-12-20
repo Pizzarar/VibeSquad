@@ -218,7 +218,10 @@ test('log.jsonl watcher: a team-log [done] entry wakes the rn- lead through the 
       JSON.stringify({ ts: new Date().toISOString(), agent: 'rn-someworker', lane: 'bug-chaser', type: 'done', text: 'PASS: shipped it', refs: [] }) + '\n',
     );
     host.scanLogs(false);
-    await until(async () => (await inputs(b, lead.id)).some((t) => /^New team log event in lane bug-chaser: \[done\] PASS: shipped it/.test(t)), 6000, 'wakeup input');
+    const wake = await until(async () => (await b.backend.fetchAgentTimeline(lead.id)).entries
+      .find(({ item }) => item.type === 'user_message' && /^New team log event in lane bug-chaser: \[done\] PASS: shipped it/.test(item.text)),
+    6000, 'wakeup input');
+    assert.equal(wake.item.serverPing, true);
   } finally {
     await b.close();
   }

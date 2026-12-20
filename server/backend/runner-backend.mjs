@@ -597,7 +597,9 @@ export function toTimeline(events) {
           type: "user_message", text: e.text, ...(e.images ? { images: e.images } : {}),
           ...(e.owner !== undefined ? { owner: e.owner } : {}),
           ...(e.senderId !== undefined ? { senderId: e.senderId } : {}),
+          ...(e.serverPing === true ? { serverPing: true } : {}),
           ...(e.origin !== undefined ? { origin: e.origin } : {}),
+          ...(e.resume === true ? { resume: true } : {}),
         } });
         break;
       case "output": {
@@ -1598,6 +1600,7 @@ export class RunnerBackend {
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
     if (opts.owner) body.owner = true;
+    if (opts.serverPing === true) body.serverPing = true;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;

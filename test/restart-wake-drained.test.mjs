@@ -110,6 +110,7 @@ test("idea-1407 x idea-1856: prompted leads alive after restart are woken (inclu
   w.now += MIN;
   assert.equal((await loop.tick()).state, "firing");
   assert.equal(w.fires, 1);
+  assert.ok(w.sends().every((c) => c[3] === "--server-ping"));
   const asks = w.sends().length;
 
   // After restart, OPS was archived (no longer in live agents), while BUG, UI and OTH are alive.
@@ -120,7 +121,7 @@ test("idea-1407 x idea-1856: prompted leads alive after restart are woken (inclu
 
   const wakes = w.sends().slice(asks).filter((c) => c[1] !== "rn-ove");
   assert.deepEqual(wakes.map((c) => c[1]).sort(), ["rn-bug", "rn-oth"], "alive prompted leads across Squads are woken; archived OPS and never-prompted UI are not");
-  assert.ok(wakes.every((c) => /^restart-done: .*Lift your background-suite hold/.test(c[2])));
+  assert.ok(wakes.every((c) => /^restart-done: .*Lift your background-suite hold/.test(c[2]) && c[3] === "--server-ping"));
   assert.ok(
     w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 2: 1 not asked, 1 archived]`),
     w.logs().join("\n"),
