@@ -20,7 +20,9 @@ export async function resolveVersionIdByCommit(home, project, hash, requestedVer
     for (const version of data.versions) {
       if (version?.status !== "ready") continue;
       if (typeof version.versionId !== "string" || !PLAYTEST_VERSION_ID.test(version.versionId)) continue;
-      if (hasRequestedId && version.versionId === requestedVersionId) registeredVersionId = version.versionId;
+      // With both a hash and a version id, the id only counts when its commit agrees with the hash (no cross-build attribution).
+      const agrees = !hasHash || (typeof version.commit === "string" && (version.commit.startsWith(hash) || hash.startsWith(version.commit)));
+      if (hasRequestedId && version.versionId === requestedVersionId && agrees) registeredVersionId = version.versionId;
       if (!hasHash || typeof version.commit !== "string" || !version.commit.startsWith(hash)) continue;
       const createdAt = typeof version.createdAt === "string" ? Date.parse(version.createdAt) : NaN;
       if (createdAt > newest) {

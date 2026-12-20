@@ -2,6 +2,7 @@
 .mock-artifact-pane { display: flex; flex-direction: column; height: 100%; min-height: 0; gap: 8px; }
 .mock-artifact-bar { display: flex; flex-direction: row; align-items: center; gap: 8px; }
 .mock-artifact-frame { flex: 1 1 auto; min-height: 240px; width: 100%; border: 1px solid var(--line); background: var(--well); }
+.mock-artifact-inert { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); }
 .mock-artifact-riff { display: flex; flex-direction: row; gap: 8px; align-items: stretch; }
 .mock-artifact-riff textarea, .mock-artifact-riff input { flex: 1 1 auto; min-width: 0; }
 .mock-station { display: flex; flex-direction: column; height: 100%; min-height: 0; gap: 8px; }

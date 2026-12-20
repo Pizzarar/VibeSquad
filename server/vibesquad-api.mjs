@@ -9,6 +9,7 @@ import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
+import { fileRiffHit, sanitizeBucket, sanitizeBuildId } from "./riff-hit.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -43,6 +44,9 @@ import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as mockRoutes from "./mock-artifacts-routes.mjs";
+import * as wireframeRoutes from "./wireframe-store-routes.mjs";
+import { createSeatDispatch } from "./mock-seat.mjs";
+import { vsHome } from "./schedules.mjs";
 import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import * as allocator from "./studio-allocator.mjs";
@@ -649,6 +653,8 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/preferences" || path === "/__vibesquad/proposals/stages") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
+  if (path === "/__vibesquad/mock-artifacts" || String(path).startsWith("/__vibesquad/mock-artifacts/")) return true; // @Dra M3b fix L1: owner-only mock HTML
+  if (path === "/__vibesquad/wireframes" || String(path).startsWith("/__vibesquad/wireframes/")) return true; // @Dra wireframe-store: owner-only wireframe grids
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
   if (path.startsWith("/__vibesquad/owner-actions/")) return true;
@@ -2104,12 +2110,13 @@ async function handleJudgments(req, res, path, caller, rootDir, opts, principal 
 }
 
 // M3b1 (@Dra): owner-only mock artifact routes over server/mock-artifacts-routes.mjs. Body capped at ~600KB (512KB mock + JSON slack).
+let mockSeatDispatch = null;
 const MOCK_ARTIFACTS_PATH = "/__vibesquad/mock-artifacts";
 const MOCK_BODY_BYTES = 600 * 1024;
 async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
   if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "mock artifacts require the owner" });
   const route = path.slice(MOCK_ARTIFACTS_PATH.length);
-  const m = /^\/([^/]+)(?:\/(versions|pin))?$/.exec(route);
+  const m = /^\/([^/]+)(?:\/(versions|pin|riff))?$/.exec(route);
   const read = req.method === "GET";
   if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   const send = r => sendJson(res, r.status, r.status < 400 ? { ok: true, ...r.body } : { ok: false, ...r.body });
@@ -2122,14 +2129,61 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     const o = { homeDir: opts.homeDir };
     // sanitizeBody strips `title` (an internal lane key), so take the mock title from the raw body; addVersion validates it.
     const meta = { title: raw?.title, createdBy: "owner" };
+    // @Dra M3b fix2 L1: the owner closing the request (tab closed, fetch aborted) cancels the riff: the seat is cancelled and
+    // archived, and nothing is saved. `close` on the response before it ended = the connection went away.
+    const ctl = new AbortController();
+    const onClose = () => { if (!res.writableEnded) ctl.abort(); };
+    res.once("close", onClose);
+    req.once("aborted", onClose);
+    const seat = { ...o, signal: ctl.signal, dispatch: opts.mockDispatch ?? (mockSeatDispatch ??= createSeatDispatch({ home: opts.homeDir || vsHome() })) };
+    if (route === "/from-spec" && !read) return send(await mockRoutes.createFromSpecHandler(project, { spec: body.spec, title: raw?.title }, seat));
     if (!route && !read) return send(await mockRoutes.createMockHandler(project, { ...meta, html: body.html }, o));
     if (!m) return sendJson(res, 404, { ok: false, error: "not found" });
     const id = decodeURIComponent(m[1]);
+    if (m[2] === "riff" && !read) return send(await mockRoutes.riffHandler(project, id, { instruction: body.instruction, spec: body.spec, version: body.version }, seat));
     if (m[2] === "versions" && !read) return send(await mockRoutes.addVersionHandler(project, id, { ...meta, html: body.html }, o));
     if (m[2] === "versions") return send(await mockRoutes.listVersionsHandler(project, id, o));
     if (m[2] === "pin" && !read) return send(await mockRoutes.pinMockHandler(project, id, { version: body.version, spec: body.spec }, o));
     if (!m[2] && read) return send(await mockRoutes.getMockHandler(project, id, q.get("version") ?? undefined, o));
     return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  } catch (e) {
+    return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: e?.status === 413 ? "payload too large" : "invalid request" });
+  }
+}
+
+// @Dra wireframe-store: owner-only wireframe grid routes over server/wireframe-store-routes.mjs.
+const WIREFRAMES_PATH = "/__vibesquad/wireframes";
+const WIREFRAME_BODY_BYTES = 320 * 1024;
+async function handleWireframes(req, res, path, caller, rootDir, opts) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "wireframes require the owner" });
+  const route = path.slice(WIREFRAMES_PATH.length);
+  const m = /^\/([^/]+)$/.exec(route);
+  const read = req.method === "GET";
+  if (!read && req.method !== "PUT") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  const send = r => {
+    if (r.headers?.etag) res.setHeader("etag", r.headers.etag);
+    return sendJson(res, r.status, r.status < 400 ? { ok: true, ...r.body } : { ok: false, ...r.body });
+  };
+  try {
+    const q = new URL(req.url, "http://x").searchParams;
+    const raw = read ? {} : parseJsonWithBom((await readRawBody(req, WIREFRAME_BODY_BYTES, "payload too large")).toString("utf8") || "{}");
+    const body = sanitizeBody(raw);
+    const project = read ? q.get("project") : body.project;
+    if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
+    const o = { homeDir: opts.homeDir };
+    if (!route && read) return send(await wireframeRoutes.listWireframesHandler(project, o));
+    if (!m) return sendJson(res, read ? 404 : 405, { ok: false, error: read ? "not found" : "method not allowed" });
+    const screenId = decodeURIComponent(m[1]);
+    if (read) return send(await wireframeRoutes.getWireframeHandler(project, screenId, o));
+    const rawIfMatch = req.headers["if-match"];
+    if (Array.isArray(rawIfMatch)) return sendJson(res, 400, { ok: false, error: "INVALID_VERSION", message: "Duplicate If-Match header" });
+    const ifMatch = typeof rawIfMatch === "string" ? rawIfMatch.trim() : undefined;
+    return send(await wireframeRoutes.putWireframeHandler(project, screenId, {
+      data: body.data,
+      expectedVersion: body.expectedVersion,
+      expectedEtag: body.expectedEtag,
+      ifMatch,
+    }, o));
   } catch (e) {
     return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: e?.status === 413 ? "payload too large" : "invalid request" });
   }
@@ -3191,7 +3245,7 @@ export const TESTER_TELEMETRY_MAX_BYTES = 65536;
 export const TESTER_LOG_LINES_MAX = 200;
 const TESTER_TELEMETRY_MAX_DEPTH = 16;
 const TESTER_RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode"]);
+const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode", "bucket", "buildId"]);
 
 /** A forward-compat telemetry value as clean JSON: prototype keys dropped at every depth, control chars out, no non-finite numbers. */
 function cleanTelemetryJson(v, depth = 0) {
@@ -3252,6 +3306,10 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
     if (lines.length) out.logLines = lines;
   }
   if (t.intent === "note" || t.intent === "apply") out.intent = t.intent;
+  const bucket = sanitizeBucket(t.bucket);
+  if (bucket) out.bucket = bucket;
+  const buildId = sanitizeBuildId(t.buildId);
+  if (buildId) out.buildId = buildId;
   if (str(t.lastFocusedNode)) {
     const path = clipTelemetry(t.lastFocusedNode, 300).slice(0, 300);
     if (path) out.lastFocusedNode = path;
@@ -3286,6 +3344,8 @@ function testerReportMarkdown(caller, text, tel) {
   if (tel.state) facts.push(`- State: ${tel.state}`);
   if (tel.buildHash) facts.push(`- Build: ${tel.buildHash}`);
   if (tel.versionId) facts.push(`- Version: ${tel.versionId}`);
+  if (tel.bucket) facts.push(`- Bucket: ${tel.bucket}`);
+  if (tel.buildId) facts.push(`- BuildId: ${tel.buildId}`);
   if (tel.seed) facts.push(`- Seed: ${tel.seed}`);
   if (tel.engine) facts.push(`- Engine: ${tel.engine}`);
   if (tel.platform) facts.push(`- Platform: ${tel.platform}`);
@@ -3479,7 +3539,8 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
     const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
     if (versionId) telemetry.versionId = versionId;
-    if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient }));
+    else delete telemetry.versionId; // only a server-resolved ready version may supply the hit sha
+    if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, submittedVersionId: submittedTelemetry.versionId }));
     // Idempotent resend: scoped to (caller.id, teamId, clientReportId), so one tester can never probe another's ids.
     // PTO-B1: the owner's key has another shape (4 items), so it can never collide with a tester device's key; PTO-B1b: it
     // carries the owner principal, so the local owner and each owner device dedupe only their own retries.
@@ -3487,6 +3548,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     for (let pending = testerReportsInFlight.get(key); pending; pending = testerReportsInFlight.get(key)) await pending.catch(() => {});
     const prior = findTesterReport(caller, team.id, clientReportId);
     if (prior) {
+      // resend reconcile deferred until @sch TS7b persists meta.reportId
       if (prior.intent === "note") {
         // Reconcile a retry if the card was persisted before its thread append completed.
         await appendTesterNote(caller, prior);
@@ -3495,7 +3557,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
       const threadAgentId = prior.deliveredTo ?? (await testerIntakeAgentFor(backend, team))?.id ?? null;
       return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: Boolean(prior.deliveredAt), intent: "apply", laneId: prior.laneId ?? laneId, threadAgentId, deduplicated: true });
     }
-    const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId });
+    const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId, submittedVersionId: submittedTelemetry.versionId });
     testerReportsInFlight.set(key, run);
     try {
       return sendJson(res, 200, await run);
@@ -3508,7 +3570,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
 }
 
 /** Park, attach and deliver one validated tester report; resolves to the POST /tester/report answer body. */
-async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null }) {
+async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null, submittedVersionId = null }) {
   const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry), rootDir, telemetry, clientReportId);
   const out = { ok: true, cardId: card.id, laneId, intent: card.intent };
   if (shot) {
@@ -3520,6 +3582,9 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
       out.screenshotError = redactTester(e?.message ?? e);
     }
   }
+  // Riff-and-Return R1: also an open preview hit (sha from versionId->commit, else buildHash; none when unknown). Never fails the
+  // report; the screenshot is referenced only once its attachment succeeded.
+  await fileRiffHit({ home: process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), project: String(team.id).toLowerCase(), text, tel: telemetry, card, shot: out.screenshotAttached ? shot : null, submittedVersionId });
   if (card.intent === "note") {
     await appendTesterNote(caller, card);
     return { ...out, delivered: false, threadAgentId: null };
@@ -3757,7 +3822,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES
-      : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES : MAX_BODY_BYTES;
+      : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES
+      : path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/") ? MOCK_BODY_BYTES
+      : path === WIREFRAMES_PATH || path.startsWith(WIREFRAMES_PATH + "/") ? WIREFRAME_BODY_BYTES : MAX_BODY_BYTES; // @Dra M3b fix L2
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) {
       sendJson(res, 413, { error: "payload too large" });
       return refuseBody(req, bodyLimit); // bounded: never read a declared-oversize body to its end
@@ -3785,7 +3852,10 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
     if (path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/")) {
-      return handleMockArtifacts(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+      return handleMockArtifacts(req, res, path, caller, rootDir, { homeDir: opts.homeDir, mockDispatch: opts.mockDispatch });
+    }
+    if (path === WIREFRAMES_PATH || path.startsWith(WIREFRAMES_PATH + "/")) {
+      return handleWireframes(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);

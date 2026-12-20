@@ -198,7 +198,7 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPic
   </form>;
 }
 
-function BlueprintView({ projectId, name, onClose, targets }: {
+export function BlueprintView({ projectId, name, onClose, targets }: {
   projectId: string;
   name: string;
   onClose: () => void;

@@ -64,6 +64,45 @@ const BORING_SURFACES = [
   ...[["boring-overview", "boring-project-header-vibesquad"], ["boring-overlord", "boring-core-overlord", "boring-desk-toggle"], ["boring-riffbot", "boring-core-riffbot", "boring-desk-toggle"], ["boring-bugs", "boring-core-bugs"], ["boring-usage", "boring-usage-btn"], ["boring-settings", "boring-settings-btn"]].map(([id, t, pre]) => ({ id, setup: async (p) => { if (pre && !(await p.locator(`[data-testid="${t}"]`).count())) await boringClick(p, pre); return boringClick(p, t); } })),
 ];
 
+// @Dra seat fix H2: the mock station (?mock) at every size (desktop and phone), backed by a routed mock-artifacts API so a
+// seat-written v1 lands. mock-station-seat = script-less preview with the "Run it" bar; mock-station-run = after "Run it".
+const MOCK_SEAT_HTML = '<!doctype html><html><body><h1 id="m">Seat mock</h1><button type="button">Inside</button><script>document.getElementById("m").textContent="SCRIPT RAN"</script></body></html>';
+const mockArtifactsRoute = async (route) => {
+  const u = new URL(route.request().url());
+  const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, ...body }) });
+  const v1 = { version: 1, title: "Seat mock", createdAt: "2026-12-19T00:00:00.000Z", createdBy: "seat" };
+  if (u.pathname.endsWith("/from-spec")) return json({ artifactId: "ma-ui-clicks", version: 1 });
+  if (u.pathname.endsWith("/versions")) return json({ versions: [v1] });
+  return json({ ...v1, html: MOCK_SEAT_HTML });
+};
+// @Dra seat fix4 L1: the mock document's own text (inner frame), polled (srcdoc reloads on Run it). A wrong text throws, so the setup
+// fails and the surface is a SKIP (which FAILs the run): a "Run it" that does not actually run the mock's script is caught.
+const mockFrameText = async (p, want, timeoutMs = 4000) => {
+  // MockFrame's srcdoc is a fixed CSP shell; the mock itself is the nested sandboxed frame (mockFrameDoc.ts buildMockShell).
+  const h1 = p.frameLocator(tidq("mock-frame")).frameLocator("iframe").locator("#m");
+  const until = Date.now() + timeoutMs;
+  let got;
+  for (;;) {
+    got = await h1.textContent({ timeout: 1000 }).catch(() => null);
+    if (got === want || Date.now() > until) break;
+    await sleep(150);
+  }
+  if (got !== want) throw new Error(`mock frame text: want "${want}", got ${JSON.stringify(got)}`);
+};
+const toMockSeat = async (p) => {
+  await p.route("**/__vibesquad/mock-artifacts**", mockArtifactsRoute);
+  await p.goto(`${baseUrlRef.v}/?mock=vibesquad`, { waitUntil: "domcontentloaded", timeout: 30000 });
+  await p.locator(tidq("mock-spec-input")).fill("A login card with a big Go button");
+  await p.locator(tidq("mock-create")).click({ timeout: 4000 });
+  await p.locator(tidq("mock-run-scripts")).waitFor({ timeout: 8000 });
+  await mockFrameText(p, "Seat mock"); // script-less preview: the mock's <script> did not run
+  await sleep(500);
+};
+const MOCK_SURFACES = [
+  { id: "mock-station-seat", setup: toMockSeat },
+  { id: "mock-station-run", setup: async (p) => { await toMockSeat(p); await p.locator(tidq("mock-run-scripts")).click({ timeout: 4000 }); await p.locator('[data-testid="mock-frame"][data-scripts="on"]').waitFor({ timeout: 4000 }); await mockFrameText(p, "SCRIPT RAN"); await sleep(500); } },
+];
+
 // Surfaces whose setup deliberately leaves a non-modal layer open: that layer (only) may cover the page controls behind it.
 const OPEN_LAYER = { "menu-pin-tile": ".pin-menu-list", "sky-riff-open": ".sky-chat-panel", "sky-riff-landed": ".sky-chat-panel" }; // C5: at <=820px height the open sky chat overlays the dimmed floor by design
 
@@ -249,7 +288,7 @@ async function closeLayers(page, sig) {
   }
 }
 
-const ALL_SURFACES = () => [...O.SURFACES, ...RAIL_SURFACES, ...PHONE_SURFACES, ...BORING_SURFACES];
+const ALL_SURFACES = () => [...O.SURFACES, ...RAIL_SURFACES, ...PHONE_SURFACES, ...BORING_SURFACES, ...MOCK_SURFACES];
 
 export async function run() {
   const sizeIds = arg("sizes", "1080,4k,mobile,1280").split(",");
@@ -323,7 +362,7 @@ export async function run() {
           await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.vibePicked", "1"); }); // vibePicked: never hit the first-launch Normal/Psycho picker
           if (!size.mobile) { await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "domcontentloaded", timeout: 30000 }); await appReady(page); }
         };
-        for (const surf of size.mobile ? PHONE_SURFACES : vibe === "boring" ? BORING_SURFACES : [...O.SURFACES, ...RAIL_SURFACES]) {
+        for (const surf of size.mobile ? [...PHONE_SURFACES, ...MOCK_SURFACES] : vibe === "boring" ? BORING_SURFACES : [...O.SURFACES, ...RAIL_SURFACES, ...MOCK_SURFACES]) {
           if (only.length && !only.includes(surf.id)) continue;
           if (crashCount !== seenCrash || sinceRecycle >= RECYCLE_EVERY) await open();
           sinceRecycle++;

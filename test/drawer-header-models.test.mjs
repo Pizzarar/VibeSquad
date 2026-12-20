@@ -46,10 +46,8 @@ test("2. buildProviderModelOptions returns multiple options for claude, antigrav
   assert.ok(claudeOpts.includes("claude-haiku-5-5"));
 
   const agyOpts = buildProviderModelOptions("antigravity-cli", "gemini-4-argon");
-  assert.ok(agyOpts.length >= 3, `Expected >= 3 antigravity-cli options, got ${agyOpts.length}`);
-  assert.equal(agyOpts[0], "gemini-4-argon");
-  assert.ok(agyOpts.includes(GEMINI_CHEAP_MODEL));
-  assert.deepEqual(buildProviderModelOptions("agy", "gemini-4-argon", [{ id: "claude-opus-5-5" }]), agyOpts);
+  assert.deepEqual(agyOpts, ["gemini-4-argon", "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen"]);
+  assert.deepEqual(buildProviderModelOptions("agy", "gemini-4-argon", [{ id: "claude-opus-5-5" }, { id: "gemini-pro-orchestrator-neon" }]), agyOpts);
 
   const codexOpts = buildProviderModelOptions("codex", "gpt-5.4");
   assert.ok(codexOpts.length >= 4, `Expected >= 4 codex options, got ${codexOpts.length}`);

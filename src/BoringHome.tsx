@@ -16,6 +16,7 @@ import type { boringSidebarModel } from "./BoringAde";
 import { mainView } from "./projectOrder";
 import { knownFolderNames, projectOrder } from "./projectOrderActions";
 import { MainMarker } from "./MainMarker";
+import { isThrowawayLane } from "../server/lane-pure.mjs";
 import "./boringHome.css";
 
 type Props = {
@@ -39,6 +40,7 @@ type Props = {
 
 export const HOME_TRY_VISIBLE = 5;
 export const HOME_PROJECTS_VISIBLE = 6;
+const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
 export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
@@ -50,6 +52,10 @@ export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAtt
   useEffect(() => {
     const controller = new AbortController();
     setError(false);
+    const deadline = setTimeout(() => {
+      controller.abort();
+      setError(true);
+    }, HOME_DIGEST_TIMEOUT_MS);
     fetchReturnDigest({ portfolio: true, signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
       if (!Array.isArray(result?.projects)) throw new Error("Invalid Home portfolio digest");
@@ -57,8 +63,11 @@ export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAtt
       setDigest(result);
     }).catch(() => {
       if (!controller.signal.aborted) setError(true);
-    });
-    return () => controller.abort();
+    }).finally(() => clearTimeout(deadline));
+    return () => {
+      clearTimeout(deadline);
+      controller.abort();
+    };
   }, [request]);
   useEffect(() => saveTryHistory(owner, history), [owner, history]);
 
@@ -150,11 +159,20 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
 };
 
 function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, watch }: ProjectsProps) {
-  const projects = views.filter(view => view.team.id !== UNASSIGNED.id || projectModel(view, now).totalNeedsYou > 0);
+  // Only the Home cards use this roster. Project actions still receive the full view.
+  const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
+    const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
+    if (lanes.length === view.lanes.length) return [view, view];
+    const hiddenMembers = new Set(view.lanes.filter(lane => !lanes.includes(lane))
+      .flatMap(lane => lane.members.map(member => member.agent.id)));
+    const members = view.members.filter(member => !hiddenMembers.has(member.agent.id));
+    return [view, { ...view, lanes, members, running: members.filter(member => member.agent.status === "running").length }];
+  }));
+  const projects = views.filter(view => view.team.id !== UNASSIGNED.id || projectModel(cardViews.get(view), now).totalNeedsYou > 0);
   const main = mainView(projects);
   const { activeViews: allActive, folderGroups } = partitionViews(projects.filter(view => view !== main), folders,
     view => {
-      const model = projectModel(view, now, folders.some(folder => folder.asleep && folder.name === view.team.folder));
+      const model = projectModel(cardViews.get(view), now, folders.some(folder => folder.asleep && folder.name === view.team.folder));
       return { needsYou: model.totalNeedsYou, err: model.projectErr };
     });
   const [showAllProjects, setShowAllProjects] = useState(false);
@@ -293,7 +311,8 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   const [expandedLanes, setExpandedLanes] = useState<Record<string, boolean>>({});
   const card = (view: TeamView, folder?: FolderDef) => {
     const { team } = view;
-    const model = projectModel(view, now, folder?.asleep);
+    const cardView = cardViews.get(view) ?? view;
+    const model = projectModel(cardView, now, folder?.asleep);
     const { conversations, totalNeedsYou, projectErr, core, hubNeedsYou, deskErr } = model;
     const status = watch.find(project => project.projectId === team.id);
     const heldByDirection = Boolean(team.direction?.hold);
@@ -346,7 +365,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         </div>
         <div className="home-project-status">
           {renderDirection(team)}
-          {(view.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
+          {(cardView.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
           {status?.held && !heldByDirection && <span className="home-badge" data-status="held">Held</span>}
           {totalNeedsYou > 0 && <button type="button" className="home-badge home-attention"
             data-status={projectErr ? "error" : "needs you"} aria-label={`${totalNeedsYou} need you in ${team.name}`}

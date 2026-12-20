@@ -15,20 +15,42 @@ for d in $PATH; do
   if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ]; then real=$d/$cmd; break; fi
 done
 if [ -z "$real" ]; then echo "vs source-guard: missing $cmd on PATH" >&2; exit 127; fi
-# Only known builtin reads can skip the checker. Leave aliases and unfamiliar
-# global options to classifyGit, including for the checker's own alias lookups.
+# Only known builtin reads can skip the checker (an ALLOWLIST: idea-2994 widened it, never a denylist). git runs a
+# builtin before it looks at aliases, so no -c alias.<x> can turn one of these into a write; each is on GIT_SAFE_BUILTINS
+# and sourceArgvRefusal never refuses it. Unfamiliar global options, aliases, any write verb or --output anywhere in argv
+# go to the checker. `worktree` and `config` pass only in their read forms (`worktree list`, `config --get...`/`--list`).
 case "$cmd" in
   git)
     skip=
+    sub=
+    next=
     for arg in "$@"; do
       if [ -n "$skip" ]; then skip=; continue; fi
+      if [ -n "$sub" ]; then next=$arg; break; fi
       case "$arg" in
         -C|-c|--git-dir|--work-tree) skip=1 ;;
         --no-pager|--no-optional-locks|--git-dir=*|--work-tree=*) ;;
-        status|diff|log) exec "$real" "$@" ;;
-        *) break ;;
+        -*) break ;;
+        *) sub=$arg ;;
       esac
-    done ;;
+    done
+    fast=
+    case "$sub" in
+      status|log|diff|show|rev-parse|rev-list|ls-files|ls-tree|ls-remote|cat-file|describe|blame|annotate|grep|\
+      for-each-ref|show-ref|merge-base|name-rev|shortlog|range-diff|diff-tree|diff-index|diff-files|check-ignore|\
+      check-attr|check-ref-format|count-objects|var|version|cherry|show-branch) fast=1 ;;
+      worktree) [ "$next" = list ] && fast=1 ;;
+      config) case "$next" in --get|--get-all|--get-regexp|--list|-l) fast=1 ;; esac ;;
+    esac
+    if [ -n "$fast" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          --output|--output=*|reset|checkout|checkout-index|switch|clean|stash|restore|commit|commit-tree|update-ref|\
+          merge|rebase|pull|cherry-pick|revert|am|apply|rm|mv) fast=; break ;;
+        esac
+      done
+    fi
+    [ -n "$fast" ] && exec "$real" "$@" ;;
   sed)
     inplace=
     for arg in "$@"; do

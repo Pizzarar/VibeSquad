@@ -121,3 +121,18 @@ test("MockFrame.tsx spreads the module props and adds no sandbox/sanitizer of it
   assert.ok(!/sanitizeHtmlPreview|from "\.\/FilePreview"/.test(src), "must not reuse FilePreview's sanitizer");
   assert.ok(!/\bsrc\s*=/.test(src), "srcdoc only, never src");
 });
+
+// @Dra seat fix H2: the script-less preview for a model-written version: no allow-scripts on either frame, same CSP.
+test("H2: scripts:false gives an empty sandbox on the outer and inner frame, same CSP; default keeps allow-scripts", async () => {
+  const { MOCK_SANDBOX_INERT } = await import("../src/mockFrameDoc.ts");
+  const off = getMockFrameProps("<p>x</p><script>fetch('//e')</script>", "T", { scripts: false });
+  assert.equal(off.ok, true);
+  assert.equal(off.props.sandbox, MOCK_SANDBOX_INERT); assert.equal(off.props.sandbox, "");
+  assert.equal(off.props.csp, MOCK_CSP);
+  assert.doesNotMatch(off.props.srcDoc, /allow-scripts/);
+  assert.match(off.props.srcDoc, /<iframe sandbox="" csp=/);
+  const on = getMockFrameProps("<p>x</p>", "T");
+  assert.equal(on.props.sandbox, MOCK_SANDBOX);
+  assert.match(on.props.srcDoc, /<iframe sandbox="allow-scripts" csp=/);
+  assert.throws(() => buildMockShell("<p></p>", "T", "allow-scripts allow-same-origin"));
+});

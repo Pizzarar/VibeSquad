@@ -2,7 +2,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
-import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
+import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
+import { SEAT_LABEL, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
 import { createAcpAdapter, stripProviderEnv, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { providerLimitKind } from './provider-limit.mjs';
 import { LogStore } from './log.mjs';
@@ -101,7 +102,8 @@ export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentD
   if (agentDir) env.VS_RUNNER_AGENT_DIR = path.resolve(agentDir);
   else delete env.VS_RUNNER_AGENT_DIR;
   delete env.VS_PLUGIN_LOG; // a polluted parent must not make an agent's own plugin log to stderr
-  if (typeof token === 'string' && token) env.VS_AGENT_TOKEN = token;
+  // @Dra M3b fix H1: a text-only seat (vs.tools=none) carries no agent credential: it has no tool or MCP to use one with.
+  if (typeof token === 'string' && token && !isTextOnlyAgent(meta)) env.VS_AGENT_TOKEN = token;
   for (const [k, v] of [['VS_TEAM', meta.team], ['VS_LANE', meta.lane], ['VS_ROLE', meta.role ?? meta.labels?.role], ['VS_ORD', meta.ord], ['VS_PROFILE', meta.profile]]) {
     if (v !== undefined && v !== null && v !== '') env[k] = String(v);
     else delete env[k];
@@ -127,6 +129,8 @@ const DIGEST_PROFILE = 'Pre-check - Flash'; // server/hooks/agent-duties.ts DIGE
 // profile alone as a digest) or a digest label; a Buddy is role brainstorm/buddy or a Brainstorm profile.
 // Labels that mark a digest (server/hooks/agent-duties.ts stamps digestFor + DIGEST_TURN_LABEL): an agent spawn carrying one is refused.
 const DIGEST_SPAWN_LABELS = ['digestFor', 'digestTurn'];
+// @Dra M3b fix2 M1: mock seat markers, set only by the VS server's seat spawn (spawnMetaForAgent refuses them).
+const SEAT_SPAWN_LABELS = [TEXT_ONLY_LABEL, SEAT_LABEL];
 /** A profile name compared case-, space- and punctuation-free ("pre-check  -  FLASH" === "Pre-check - Flash"). */
 const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 // Legacy aliases resolved before the check (server/profile-aliases.mjs, the one alias table), so "Fast" is the digest profile
@@ -170,7 +174,7 @@ export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-bran
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -306,6 +310,14 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
   for (const k of DIGEST_SPAWN_LABELS) {
     for (const v of [meta.labels?.[k], meta[k]]) {
       if (v !== undefined && v !== null && String(v).trim() !== '') throw forbid(`an agent may not spawn a digest (${k}): the VS server spawns digests`);
+    }
+  }
+  // @Dra M3b fix2 M1: the mock seat markers (vs.tools, mockSeat: owner-only transcript, no token, no tools) belong to the VS
+  // server's own seat spawn (server/mock-seat.mjs, an admin spawn with no caller). An agent spawn naming either is refused,
+  // whatever the value, on labels or top-level meta: a child could otherwise hide its transcript from its lead.
+  for (const k of SEAT_SPAWN_LABELS) {
+    for (const v of [meta.labels?.[k], meta[k]]) {
+      if (v !== undefined && v !== null) throw forbid(`an agent may not spawn with label "${k}": only the VS server's mock seat sets it`);
     }
   }
   if (want.role === 'brainstorm') throw forbid('an agent may not spawn a brainstorm (Buddy)');
@@ -603,6 +615,12 @@ export class Runner {
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
     this.tokensById = new Map(); // id -> per-agent token, memory only (see agentEnv / verifyAgent); minted once per id per runner lifetime
     this.store.secrets = () => this.tokensById.values(); // every append (and SSE tail) is scrubbed of every live token
+    // @Dra M3b fix2 H1: archived mock seats whose log was scrubbed (scrubSeatTranscript): later appends are scrubbed at write time.
+    // Memory only, accepted residual: after a runner restart an archived seat is not re-sealed, so an unarchive+resume of it
+    // (nothing in the product does that; a seat is one turn then archived) would append unscrubbed text. The log already on
+    // disk stays scrubbed, and the live-read stubs (runner/server.mjs, server/runner-api.mjs) key off the labels, not this set.
+    this._sealedSeats = new Set();
+    this.store.transform = (id, ev) => (this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev);
     this.hubLane = hubLane;
     this.folds = new Map(); // id -> log-derived status (no liveness), valid while the log file's size + mtime are unchanged
     // Roster scans (statusAll*, laneHasLiveLead) skip the per-log stat for ids in _foldClean (idea-233: ~4133 stats a pass).
@@ -960,6 +978,7 @@ export class Runner {
 
   create({ provider, model, cwd, prompt, systemPrompt, meta = {} }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
+    requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
     this._registerWorktreeRun(() => {
       validateCreate({ model, cwd, meta });
@@ -1062,6 +1081,7 @@ export class Runner {
     // a resume re-parks (_failJob) and the log carries the error, not a spawn ENOENT that reads as a provider/binary fault.
     // Not recreated here: the runner does not know whether the worktree is a managed one whose branch still exists.
     this._requireCwd(cwd);
+    requireTextOnlySupport(this.adapters[provider], provider, meta); // fail closed: a resume never starts a text-only agent with tools
     // inflight: OPEN TURNS, not prompts (each adapter emits one idle per finished turn); > 0 means this agent holds a
     // turn slot. A steer into a turn already running merges into it (one idle), so it must not open a second slot.
     this._startGen.set(id, (this._startGen.get(id) ?? 0) + 1); // before the start: a reap armed by an earlier end sees it at once
@@ -1975,12 +1995,14 @@ export class Runner {
     lap('pass');
     this._foldsWarm = true;
     if (shouldAdmit && !shouldAdmit()) return [];
+    const seats = this._recoverSeats(); // before tokens and plans: a seat is never replayed, re-tokened or resumed by a restart
     this.mintBootTokens(); // from the same pass: every agent that may still act verifies from the first request after a restart
     lap('tokens');
     for (const id of this.store.ids()) {
       let plan = null;
       try {
         // Before the generic age cutoff or a fresh slot can hide an expired wait.
+        if (seats.has(id)) continue;
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -2004,6 +2026,24 @@ export class Runner {
     }
     lap('admit');
     return plans.map((p) => p.id);
+  }
+
+  // @Dra seat fix4 M2: a mock seat (runner/seat-transcript.mjs) is one owner request: the VS server's dispatch for it died with
+  // the previous runner (its waitForFinish failed or will), and its scrub may arrive late or never. Replaying its queued prompt
+  // here would start Claude on an abandoned request, after which a delayed server scrub races the turn. So the boot pass never
+  // replays a seat: every unarchived seat is archived (= its queue and pending inputs dropped, its log scrubbed and sealed) and
+  // every archived one re-sealed (later appends scrubbed at write time). Returns the ids of every seat (the plan loop skips them).
+  _recoverSeats() {
+    const seats = new Set();
+    for (const id of this.store.ids()) {
+      let f = null;
+      try { f = this.folds.get(id) ?? this._fold(id); } catch { continue; }
+      if (!f?.created || !isSeatTranscript(f.meta)) continue;
+      seats.add(id);
+      if (f.archived) { this._sealedSeats.add(id); continue; }
+      try { this.archive(id); } catch (err) { console.error('seat recovery: archive failed', id, err?.message ?? err); }
+    }
+    return seats;
   }
 
   // Brings a parked or lost agent back in place (same id, same log), sending nothing but a cut turn's continue. False if it can't be resumed.
@@ -2569,7 +2609,28 @@ export class Runner {
     } else this._reapArchivedNotLive(id);
     this.store.append(id, 'archive', {});
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
+    let seat = false;
+    try { seat = isSeatTranscript(this._fold(id)?.meta); } catch { /* unreadable log: nothing to scrub */ }
+    if (seat) this.scrubSeatTranscript(id);
     this._pump();
+  }
+
+  // @Dra M3b fix2 H1: retention for a mock seat (owner-only transcript, runner/seat-transcript.mjs). Its server dispatcher
+  // archives it once the reply is read; the archive rewrites its log with input/reply/thought/error text scrubbed and seals
+  // the id so anything appended later (a cancelled turn's tail, the park/exit records) is scrubbed at write time. Refuses
+  // an agent that is not a seat. The fold caches are dropped so the next read refolds the scrubbed file.
+  scrubSeatTranscript(id) {
+    const meta = this._fold(id)?.meta;
+    if (!isSeatTranscript(meta)) throw Object.assign(new Error(`${id} is not a mock seat`), { status: 400 });
+    this._sealedSeats.add(id);
+    const n = this.store.rewrite(id, redactSeatEvent);
+    this.folds.delete(id);
+    this._foldClean.delete(id);
+    this._foldPins?.delete?.(id);
+    // M1: fold-index.json never holds a seat this runner folded; one an older runner indexed is rewritten out now (deferred past
+    // a boot pass that archives it: the post-listen save of runner/server.mjs then shares this save).
+    if (this._indexedSeats?.delete(id)) setImmediate(() => { this.saveFoldIndex().catch(() => {}); });
+    return n;
   }
 
   // Undoes archive (an agent archived by mistake): the log keeps the archive event, `unarchive` supersedes it. Never resumes anything.
@@ -2856,6 +2917,10 @@ export class Runner {
     // resumed <= entries and trusted + resumed + full = the logs folded (idea-337: the 11-18 line read entries=5457 next to
     // trusted=5600, its 189 cold entries counted in trusted but not in entries).
     const saved = seed.size;
+    // @Dra seat fix4 M1: seat entries an older runner saved (this one never writes one, _foldEntry): the next save drops them;
+    // archiving one of them saves at once (scrubSeatTranscript) so its content leaves the file with the log's.
+    this._indexedSeats = new Set();
+    for (const [id, e] of seed) { try { if (isSeatTranscript(e?.state?.meta)) this._indexedSeats.add(id); } catch { /* not an entry */ } }
     if (pre) for (const [id, e] of pre.entries) if (!seed.has(id)) seed.set(id, e);
     this.foldIndexStats = { entries: seed.size, saved, trusted: 0, resumed: 0, full: 0, bytes: 0, loadMs: pre ? pre.loadMs : Date.now() - t0 };
     if (info.discardReason) { // the file gave nothing: say why, so a full fold explains itself (idea-328)
@@ -2930,6 +2995,10 @@ export class Runner {
   // with noIo, no probe pinned yet at the fold's offset).
   _foldEntry(id, st, noIo = false) {
     if (!st?.stat || !st.created || !(st.offset > 0) || st.stat.size < st.offset) return null;
+    // @Dra seat fix4 M1: a mock seat's fold holds its owner-only content (pending prompt text, exit details): it is never written
+    // to fold-index.json, so the index has nothing to scrub at archive. A seat log is one short turn, folded from byte 0 at boot.
+    // An entry an older runner saved for one is dropped by the next save (every save writes the whole index from these entries).
+    if (isSeatTranscript(st.meta)) return null;
     let pin = this._foldPins.get(id);
     if (!pin || pin.offset !== st.offset) {
       if (noIo) return null;
@@ -3046,6 +3115,7 @@ export class Runner {
       }
       const { entries, racyPending } = r.value;
       const result = this._shutDown ? 'shutdown' : writeFoldIndex(this.foldIndexFile, serializeFoldIndex(entries));
+      if (result === 'written') this._indexedSeats?.clear(); // no seat entry is ever written (_foldEntry)
       // Entries saved racy whose logs have not settled yet (written within the last seconds, e.g. every agent parked by the
       // previous shutdown): nothing else would save again, so look again once the window has passed. A log still being written
       // stays racy, hence the bounded rounds.
@@ -3182,6 +3252,11 @@ export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, 
   return patch;
 }
 
+// @Dra M3b fix H1: vs.tools=none is fail-closed. A provider whose adapter has no tool-less mode refuses the agent
+// instead of starting it with its normal tools.
+export function requireTextOnlySupport(adapter, provider, meta) {
+  if (isTextOnlyAgent(meta) && adapter?.textOnly !== true) throw new Error(`${provider} has no text-only (${TEXT_ONLY_LABEL}=none) mode`);
+}
 function pickMeta(meta) {
   const out = {};
   for (const k of META_FIELDS) if (meta[k] !== undefined) out[k] = meta[k];

@@ -672,7 +672,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const candidates = pinOnResume
             ? advertised.filter((m) => modelFamily(m?.modelId ?? m?.id) === modelFamily(model))
             : advertised;
-          let id = resolveModelRequest(model, candidates, meta.thinkingOptionId);
+          let id = resolveModelRequest(model, candidates, meta.thinkingOptionId, PROVIDER_ALIASES[provider] ?? provider);
           if (id && meta.thinkingOptionId && !viaConfig && id.startsWith(`${model}[`) && id !== `${model}[${meta.thinkingOptionId}]`) {
             const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
             emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });

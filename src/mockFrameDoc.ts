@@ -16,14 +16,27 @@
 // webrtc 'block' (CSP3): WebRTC ICE/STUN/TURN traffic is not covered by default-src/connect-src, so a mock could
 // otherwise send UDP to any host. Enforced only where the browser implements the directive. MEASURED GAP: Chromium 159
 // logs "Unrecognized Content-Security-Policy directive 'webrtc'" and still sends STUN packets
-// (test/mock-frame-sandbox-e2e.test.mjs, "KNOWN GAP" test). Kept for forward compatibility; WEBRTC_OFF_SCRIPT below is
-// the only Chromium-side measure and it is a speed bump, not a boundary.
+// (test/mock-frame-sandbox-e2e.test.mjs, "WebRTC control" test). Kept for forward compatibility.
+// Browser-level WebRTC policy (idea-2938), by surface:
+//   - Windows desktop (Tauri/WebView2): PROTECTED for UDP. src-tauri/tauri.conf.json additionalBrowserArgs carries
+//     --webrtc-ip-handling-policy=disable_non_proxied_udp: no host/srflx candidates, no STUN, no TURN-over-UDP, from any
+//     frame (browser-wide). Measured with Chromium 159 launched with the exact config args (e2e "desktop policy" test);
+//     the switch string is present in WebView2 159 msedge.dll, but a run inside real WebView2 is still an owner follow-up.
+//     (--force-webrtc-ip-handling-policy, the older name, is absent from both 159 builds.)
+//   - Windows desktop, residual: TURN over TCP/TLS still connects directly to a host:port the mock names (no proxy to
+//     route through; no Chromium switch turns it off). e2e "KNOWN GAP" todo.
+//   - NOT covered: the web UI in a normal browser (Chrome/Edge/Firefox ignore CSP webrtc), Android (System WebView gets
+//     no args), and Linux WebKitGTK (wry 0.57.1 leaves enable-webrtc at WebKitGTK's default, which is off; not measured).
+// WEBRTC_OFF_SCRIPT below is a JS speed bump on every surface, not a boundary.
 export const MOCK_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; " +
   "form-action 'none'; base-uri 'none'; webrtc 'block'";
 
 /** Sandbox tokens. Only allow-scripts: adding allow-same-origin here would let the mock reach the parent. */
 export const MOCK_SANDBOX = "allow-scripts" as const;
+/** @Dra seat fix H2: script-less preview (every sandbox restriction, no scripts) for a model-written version not yet run. */
+export const MOCK_SANDBOX_INERT = "" as const;
+export type MockSandbox = typeof MOCK_SANDBOX | typeof MOCK_SANDBOX_INERT;
 
 /** Tokens that must never appear on the mock iframe (checked by tests and by assertSafeSandbox). */
 export const FORBIDDEN_SANDBOX_TOKENS = [
@@ -51,8 +64,9 @@ const CSP_META = `<meta http-equiv="Content-Security-Policy" content="${MOCK_CSP
  * Defence in depth for the WebRTC gap above, NOT a security boundary: runs before any mock byte and pins the WebRTC
  * constructors on the mock's window to undefined (non-configurable, so the mock cannot redefine them). Stops naive or
  * library use of RTCPeerConnection. A deliberately hostile mock can still create a srcdoc child frame, whose fresh realm
- * has RTCPeerConnection (measured in the e2e KNOWN GAP test); only browser enforcement of webrtc 'block' (or a
- * browser-level WebRTC policy) closes it.
+ * has RTCPeerConnection (measured in the e2e "WebRTC control" test); only browser enforcement of webrtc 'block' or the
+ * desktop shell's browser-level WebRTC policy (MOCK_CSP note above) closes it. A frame-level guard (e.g. removing nested
+ * iframes) was not added: shadow roots and declarative shadow DOM make it another denylist, not a boundary.
  */
 export const WEBRTC_OFF_SCRIPT =
   `<script>(()=>{for(const k of ["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel","RTCIceCandidate",` +
@@ -102,7 +116,7 @@ export function assertSafeSandbox(sandbox: string): void {
 }
 
 export type MockFrameProps = {
-  sandbox: typeof MOCK_SANDBOX;
+  sandbox: MockSandbox;
   /** Shell document (buildMockShell) wrapping the mock's own srcdoc (buildMockSrcdoc). */
   srcDoc: string;
   /** The mock's own document (prologue + mock), for tests and diagnostics; it is embedded in srcDoc. */
@@ -114,17 +128,18 @@ export type MockFrameProps = {
 };
 
 /** Props spread onto the <iframe>. Returns null with a reason when the mock is refused (too large, empty, not text). */
-export function getMockFrameProps(html: unknown, title = "Mock"):
+export function getMockFrameProps(html: unknown, title = "Mock", { scripts = true }: { scripts?: boolean } = {}):
   | { ok: true; props: MockFrameProps }
   | { ok: false; reason: string; message: string } {
   const doc = buildMockSrcdoc(html);
   if (!doc.ok) return { ok: false, reason: doc.reason, message: doc.message };
-  assertSafeSandbox(MOCK_SANDBOX);
+  const sandbox: MockSandbox = scripts ? MOCK_SANDBOX : MOCK_SANDBOX_INERT;
+  assertSafeSandbox(sandbox);
   return {
     ok: true,
     props: {
-      sandbox: MOCK_SANDBOX,
-      srcDoc: buildMockShell(doc.srcdoc, title),
+      sandbox,
+      srcDoc: buildMockShell(doc.srcdoc, title, sandbox),
       mockDoc: doc.srcdoc,
       title,
       referrerPolicy: "no-referrer",
@@ -152,10 +167,11 @@ export const SHELL_PROLOGUE =
   `<!DOCTYPE html><html><head>${CSP_META}<meta charset="utf-8"><meta name="referrer" content="no-referrer">` +
   `<style>html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;border:0;width:100%;height:100%}</style></head><body>`;
 
-export function buildMockShell(innerSrcdoc: string, title = "Mock"): string {
+export function buildMockShell(innerSrcdoc: string, title = "Mock", sandbox: MockSandbox = MOCK_SANDBOX): string {
+  assertSafeSandbox(sandbox);
   return (
     SHELL_PROLOGUE +
-    `<iframe sandbox="${MOCK_SANDBOX}" csp="${escapeAttr(MOCK_CSP)}" referrerpolicy="no-referrer" title="${escapeAttr(title)}" ` +
+    `<iframe sandbox="${sandbox}" csp="${escapeAttr(MOCK_CSP)}" referrerpolicy="no-referrer" title="${escapeAttr(title)}" ` +
     `srcdoc="${escapeAttr(innerSrcdoc)}"></iframe></body></html>`
   );
 }

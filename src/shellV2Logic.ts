@@ -1,3 +1,5 @@
+import type { WaitingRow } from "./proposalsWaiting";
+
 // Shell v2 (PLAN_DESK_SHELL_V2 U3): pure logic for the frame toggle, plain mode, the spend pill,
 // the Promise track and one-tap Hold. The shell is a frame over the same data and routes: nothing
 // here dispatches, schedules or authorizes. Only the hold helpers describe scheduler writes, and
@@ -64,11 +66,21 @@ export function writePlain(on: boolean) {
 
 type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };
 type Limit = { maxUsd?: number; maxTokens?: number } | null;
+type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string };
+type AgentSpend = { agent: string; usd: number };
+
 export type SchedulerWork = {
   workId: string; project: string; lane: string; state: string; kind?: string;
+  waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[] };
+  writerProvenance?: { sha?: string }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
 };
-export type SchedulerProject = { project?: string; held?: boolean; posture?: string; spendingLimit?: Limit };
+export type SchedulerProject = {
+  project?: string; held?: boolean; posture?: string; spendingLimit?: Limit;
+  waveNumber?: number; kickoffCount?: number;
+  today?: { landed?: number; hitsFixed?: number; decided?: number };
+  agentSpend?: AgentSpend[];
+};
 export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[] };
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
@@ -167,6 +179,87 @@ export function promiseTrack(status: SchedulerStatus | null, projectId: string |
   return {
     segments, total: work.length, done, active, blocked, held, exploring, noAuthorizedWork,
     summary: parts.filter(Boolean).join(" · "), jump: target ? { workId: target.workId, lane: target.lane } : null,
+  };
+}
+
+type SlotState = "landed" | "active" | "queued" | "later" | "blocked" | "held" | "parked" | "ready" | "unknown";
+type ScheduledSlot = {
+  key: string; state: SlotState; label: string; title: string; work: SchedulerWork;
+  segments: { label: string; tone: "done" | "review" | "run" | "wait" | "blocked" }[];
+  now: { agent: string; text: string }[];
+  commits: number | null;
+};
+export type ProposedSlot = { key: string; state: "proposed"; label: string; title: string; cost: number | null; row: WaitingRow };
+export type CockpitSlot = ScheduledSlot | ProposedSlot;
+
+const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+const countOrNull = (value: unknown) => nonnegative(value) && Number.isSafeInteger(value) ? value : null;
+
+function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot {
+  const target = countOrNull(work.waveNumber);
+  const attempts = Array.isArray(work.dispatch?.attempts) ? work.dispatch.attempts.filter(Boolean) : [];
+  const current = attempts.at(-1);
+  const review = current?.profile === "Review" && !current.outcome;
+  const delivery = work.state === "queued" || work.state === "parked";
+  const later = delivery && target !== null && wave !== null && target > wave;
+  const states: Record<string, [SlotState, string]> = {
+    done: ["landed", "Landed"], active: ["active", review ? "In review" : "Building"],
+    queued: ["queued", "Queued"], blocked: ["blocked", "Blocked"], held: ["held", "Held"],
+    parked: ["parked", "Parked"], "evidence-ready": ["ready", "Evidence ready"],
+  };
+  const liveState = Object.hasOwn(states, work.state) ? states[work.state] : ["unknown", work.state] as const;
+  const [state, label] = later ? ["later", `Wave ${target}`] as const : liveState;
+  const now = state === "active" && current?.agentId && !current.outcome
+    ? [{ agent: current.agentId, text: review ? "In review" : work.nextAction?.trim() || "Building" }] : [];
+  const segments: ScheduledSlot["segments"] = [];
+  if (state === "active" && attempts.some(attempt => attempt.outcome === "written")) {
+    segments.push({ label: "Implementation recorded", tone: "done" });
+  }
+  if (state === "active" && current) {
+    if (review) segments.push({ label: "In review", tone: "review" });
+    else if (current.outcome === "passed") segments.push({ label: "Review passed", tone: "done" });
+    else if (!current.outcome) segments.push({ label: "Building", tone: "run" });
+  }
+  if (segments.length === 0) {
+    const tone = state === "landed" ? "done" : state === "active" ? "run" : state === "blocked" ? "blocked" : "wait";
+    segments.push({ label, tone });
+  }
+  const commits = Array.isArray(work.writerProvenance)
+    ? new Set(work.writerProvenance.flatMap(writer => writer?.sha ? [writer.sha] : [])).size : null;
+  return { key: `work:${work.workId}`, state, label, title: work.nextAction?.trim() || work.promiseRef || work.workId,
+    work, segments, now, commits };
+}
+
+/** The scheduler has card states and recorded spend. Wave and day facts are optional. */
+export function cockpitTrack(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {
+  const project = projectId ? status?.projects[projectId.toLowerCase()] : null;
+  const wave = countOrNull(project?.waveNumber) || null;
+  const scheduled = workOf(status, projectId).map(work => scheduledSlot(work, wave));
+  const accepted = scheduled.filter(slot => slot.state !== "later");
+  const slots: CockpitSlot[] = [...scheduled];
+  for (const row of proposals) {
+    if (projectId && !same(row.teamId, projectId)) continue;
+    const { proposal } = row;
+    if (!proposal?.promise || proposal.status !== "open" || row.authorizationState === "authorized") continue;
+    const cost = proposal.promise.spendingLimit?.maxUsd;
+    const key = `proposal:${row.teamId.toLowerCase()}:${row.laneId}:${proposal.id}`;
+    if (slots.some(slot => slot.key === key)) continue;
+    slots.push({ key, state: "proposed", label: "Proposed", title: proposal.title || proposal.id,
+      cost: nonnegative(cost) ? cost : null, row });
+  }
+  const done = accepted.filter(slot => slot.state === "landed").length;
+  const active = accepted.filter(slot => slot.state === "active").length;
+  const kickoff = countOrNull(project?.kickoffCount);
+  const growth = kickoff !== null && kickoff <= accepted.length ? accepted.length - kickoff : null;
+  const spend = spendSummary(status, projectId);
+  return {
+    slots, wave, done, accepted: accepted.length, active, growth,
+    kickoffAfter: growth && kickoff ? accepted[kickoff - 1]?.key : null,
+    today: [countOrNull(project?.today?.landed), countOrNull(project?.today?.hitsFixed), countOrNull(project?.today?.decided)],
+    usd: scheduled.some(slot => nonnegative(slot.work.spend?.usd)) ? spend?.usd ?? null : null,
+    capUsd: spend?.capUsd ?? null,
+    agentSpend: Array.isArray(project?.agentSpend) ? project.agentSpend
+      .filter(row => row && typeof row.agent === "string" && nonnegative(row.usd)).sort((a, b) => b.usd - a.usd) : [],
   };
 }
 

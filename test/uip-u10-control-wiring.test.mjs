@@ -249,8 +249,13 @@ test("DrawerHeader modeSelect/thinkingSelect update stagedSwitch in place withou
   // and the staged branch calls stageSwitch(...) + return before any setModeHelper.
   assert.match(drawerSrc, /const stagedModeId = staged \? staged\.modeId \?\? agent\.currentModeId \?\? "" : agent\.currentModeId \?\? "";/);
   assert.match(drawerSrc, /if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, modeId: e\.target\.value \}\);\s*return;\s*\}/);
-  // Thinking dropdown: staged value falls back to agent.thinkingOptionId, and the staged branch never calls setThinkingHelper.
-  assert.match(drawerSrc, /const stagedThinking = staged \? staged\.thinkingOptionId \?\? agent\.thinkingOptionId \?\? "" : agent\.thinkingOptionId \?\? "";/);
+  // Thinking dropdown: staged value reflects stagedSwitch.thinkingOptionId (for both suffixed and non-suffixed providers),
+  // and the staged branches early-return via stageSwitch without touching the old daemon session.
+  assert.match(
+    drawerSrc,
+    /const stagedThinking = usesThinkingSuffixes\s*\?\s*\(staged\s*\?\s*\(staged\.thinkingOptionId \?\? parsedModel\.effort \?\? defaultThinking\)\s*:\s*\(parsedModel\.effort \?\? agent\.thinkingOptionId \?\? defaultThinking\)\)\s*:\s*\(staged \? staged\.thinkingOptionId \?\? agent\.thinkingOptionId \?\? "" : agent\.thinkingOptionId \?\? ""\);/,
+  );
+  assert.match(drawerSrc, /if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, model: resolved, thinkingOptionId: resolvedEffort \}\);\s*return;\s*\}/);
   assert.match(drawerSrc, /if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, thinkingOptionId: e\.target\.value \|\| null \}\);\s*return;\s*\}/);
   // The non-staged fallback still exists for a live agent (helpers are reached only after the staged early-return).
   assert.match(drawerSrc, /setModeHelper\(agent, e\.target\.value\)/);

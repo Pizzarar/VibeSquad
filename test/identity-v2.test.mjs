@@ -650,7 +650,7 @@ const CODE_SQUAD = {
     { id: "pinned", name: "Pinned Teams" },
     { id: "art-direction", name: "Art Direction" },
     { id: "token-checker", name: "Token Checker" },
-    { id: "basic-ade-agentic-development-en", name: "Basic ADE (Agentic Development Enviroment)" },
+    { id: "basic-ade-agentic-development-en", name: "Basic ADE (Agentic Development Environment)" },
     { id: "bug-chaser", name: "Bug Chaser" },
     { id: "quickstart", name: "Quickstart" },
   ],

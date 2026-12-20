@@ -266,6 +266,9 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
     void refresh();
   }, [refresh]);
 
+  const git = status?.git;
+  const gitVersion = typeof git?.version === "string" ? git.version : null;
+  const gitInstallUrl = typeof git?.installUrl === "string" && git.installUrl;
   const canContinue = Boolean(status?.ready);
   const activeLabels = status?.providers?.filter((p) => p.status === "active").map((p) => p.label) ?? [];
   const done = () => {
@@ -306,12 +309,12 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
               </Row>
             ))}
             <Row id="git" name="Git (optional)">
-              {status.git.installed ? (
-                <span>✓ Installed{status.git.version ? ` (${status.git.version})` : ""}</span>
+              {git?.installed === true ? (
+                <span>✓ Installed{gitVersion ? ` (${gitVersion})` : ""}</span>
+              ) : git?.installed === false ? (
+                <span>Not detected{gitInstallUrl && <> · <Ext href={gitInstallUrl}>Install Git ↗</Ext></>}</span>
               ) : (
-                <span>
-                  Optional — <Ext href={status.git.installUrl}>Install Git ↗</Ext>
-                </span>
+                <span>Status unavailable</span>
               )}
             </Row>
             {!canContinue && activeLabels.length > 0 && (

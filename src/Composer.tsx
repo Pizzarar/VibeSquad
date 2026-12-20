@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { stopAgent, usePaseo } from "./paseo";
 import { vsListDirectory } from "./vsFiles";
@@ -171,6 +171,8 @@ type ComposerProps = {
   onCancelQueued?: () => void;
   /** B16: Normal mode only. When set, the two-row composer bar replaces ComposerMore. */
   boringConfig?: ReturnType<typeof useAgentConfig>;
+  compactOverlordChat?: boolean;
+  prompts?: ReactNode;
   /** Conference B2: set only on the Squad's RiffBot; opens the "Ask a second model" modal. */
   onAskSecondModel?: () => void;
 };
@@ -193,6 +195,8 @@ export function Composer({
   onSendQueuedNow,
   onCancelQueued,
   boringConfig,
+  compactOverlordChat,
+  prompts,
   onAskSecondModel,
 }: ComposerProps) {
   const [dragOver, setDragOver] = useState(false);
@@ -443,6 +447,11 @@ export function Composer({
     }
   };
 
+  const running = agent.status === "running";
+  const draftEmpty = !draft.trim() && !imgs.images.length && !atts.items.length && !ctx.items.length;
+  const interruptTitle = `Interrupt current turn and send (${sendKey === "ctrl-enter" ? "Ctrl+Shift+Enter" : "Ctrl+Enter"})`;
+  const stop = () => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`));
+
   return (
     <footer
       className={`composer ${dragOver ? "drag-over composer-drop-active" : ""}`}
@@ -672,11 +681,15 @@ export function Composer({
           }}
         />
       )}
+      {prompts}
       <div className={boringConfig ? "composer-row boring-composer-row" : "composer-row"}>
         <textarea
           ref={taRef}
           value={draft}
-          placeholder={`Message ${composerTargetName(agent)}… (${sendKey === "ctrl-enter" ? "Ctrl+Enter to send, Ctrl+Shift+Enter to interrupt" : "Enter to send, Ctrl+Enter to interrupt"})`}
+          rows={compactOverlordChat ? 1 : undefined}
+          aria-label={compactOverlordChat ? "Message Overlord" : undefined}
+          aria-keyshortcuts={compactOverlordChat ? (sendKey === "ctrl-enter" ? "Control+Enter Control+Shift+Enter" : "Enter Control+Enter") : undefined}
+          placeholder={compactOverlordChat ? "Steer Overlord" : `Message ${composerTargetName(agent)}… (${sendKey === "ctrl-enter" ? "Ctrl+Enter to send, Ctrl+Shift+Enter to interrupt" : "Enter to send, Ctrl+Enter to interrupt"})`}
           onChange={(e) => {
             setDismissed(false);
             setSel(0);
@@ -725,7 +738,12 @@ export function Composer({
         ) : (
           <>
         <ComposerMore
+          compact={compactOverlordChat}
           items={[
+            ...(compactOverlordChat && running ? [
+              { key: "stop", label: "Stop current turn", ariaLabel: "Stop", onSelect: stop },
+              { key: "interrupt", label: "Interrupt & send", title: interruptTitle, disabled: busy || draftEmpty, onSelect: onInterrupt },
+            ] : []),
             { key: "attach", label: "📎 Attach file or image", title: "Attach file or image", testid: "composer-attach-btn", onSelect: () => fileInput.current?.click() },
             {
               key: "secret",
@@ -752,25 +770,25 @@ export function Composer({
               : []),
           ]}
         />
-        <button className="btn" disabled={busy || (!draft.trim() && !imgs.images.length && !atts.items.length && !ctx.items.length)} onClick={send} title={agent.status === "running" ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
-          {agent.status === "running" ? "Queue" : "Send"}
+        <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty} onClick={send} title={running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
+          {running && !compactOverlordChat ? "Queue" : "Send"}
         </button>
-        {agent.status === "running" && (
+        {running && !compactOverlordChat && (
           <button
             className="btn ghost composer-stop-btn"
             title="Stop the current turn (keeps the agent)"
             aria-label="Stop"
             data-testid="composer-stop-btn"
-            onClick={() => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`))}
+            onClick={stop}
           >
             ■
           </button>
         )}
-        {agent.status === "running" && (
+        {running && !compactOverlordChat && (
           <button
             className="btn warn composer-interrupt-btn"
-            disabled={busy || (!draft.trim() && !imgs.images.length && !atts.items.length && !ctx.items.length)}
-            title={`Interrupt current turn and send (${sendKey === "ctrl-enter" ? "Ctrl+Shift+Enter" : "Ctrl+Enter"})`}
+            disabled={busy || draftEmpty}
+            title={interruptTitle}
             data-testid="composer-interrupt-btn"
             onClick={onInterrupt}
           >

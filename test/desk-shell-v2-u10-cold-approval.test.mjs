@@ -13,6 +13,8 @@ const source = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.
 const { code } = transformSync("ProposalApplyCard.tsx", source, { lang: "tsx", jsx: { runtime: "automatic" } });
 const imports = {
   react: moduleUrl(`
+    export const createContext = value => ({ value });
+    export const useContext = context => context.value;
     export const useState = (initial) => {
       const hooks = globalThis.u10Hooks;
       const slot = hooks.cursor++;

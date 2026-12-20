@@ -413,6 +413,7 @@ export const MODEL_FAMILIES = deepFreeze({
  * process overrides orphan detection for CLI aliases and runtime wrappers. usageTable describes a CLI quota poll.
  * credentialStore describes vendor credential paths and integration IDs independently of model routing.
  * nativePermissionConfig opts into native permission modes and CLI effort validation.
+ * textOnlySeat marks a runner whose adapter supports text-only (vs.tools=none) mock seats.
  * quotaMatchers names the upstream error classifiers that may cap this route.
  * capPool names a runner's dedicated quota pool, including before it reports a model.
  * implementExperiment declares arm configs and the raw cap aliases / prefixes shared by those arms.
@@ -449,6 +450,7 @@ const providerEntries = {
     cli: "claude",
     adapter: "claude",
     nativePermissionConfig: true,
+    textOnlySeat: true,
     quotaMatchers: ["claude-plan-limit"],
     implementExperiment: {
       arms: { sonnet: { profile: "Implement - Sonnet" } },
@@ -1162,6 +1164,46 @@ export function isRegionGated(rowOrModelId) {
   return Boolean(row?.regionGated);
 }
 
+export const THINKING_SUFFIX_ORDER = Object.freeze(["minimal", "low", "medium", "high", "xhigh", "max"]);
+export const THINKING_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+
+/** Whether a provider encodes thinking/effort as a dash suffix on its model ids (e.g. agy: gemini-4-neon-high). */
+export function providerUsesThinkingSuffixes(provider) {
+  return Boolean(PROVIDERS[provider]?.modelDrift?.thinkingSuffixes);
+}
+
+/** Split an effort-suffixed model id ("gemini-4-neon-high") into { base: "gemini-4-neon", effort: "high" }. */
+export function splitThinkingSuffix(modelId) {
+  const id = String(modelId ?? "").trim();
+  const match = THINKING_SUFFIX_RE.exec(id);
+  if (!match) return { base: id, effort: null };
+  return { base: id.slice(0, match.index), effort: match[1].toLowerCase() };
+}
+
+/** Resolve a base model line + effort to the concrete suffixed id offered by a thinkingSuffixes provider.
+ *  When no advertised variants are available yet (cold catalog), returns the bare base id so base and effort
+ *  stay separate until the destination advertises its models and resolves at spawn. */
+export function resolveSuffixedModelId(modelOrBase, effort = "", available = []) {
+  const raw = String(modelOrBase ?? "").trim();
+  if (!raw) return "";
+  const { base, effort: inlineEffort } = splitThinkingSuffix(raw);
+  const wantEffort = String(effort ?? "").trim().toLowerCase() || inlineEffort || "";
+  const ids = (Array.isArray(available) ? available : [])
+    .map((m) => (typeof m === "string" ? m : m?.modelId ?? m?.id))
+    .map((id) => String(id ?? "").trim())
+    .filter(Boolean);
+  const variants = ids.filter((id) => {
+    const parsed = splitThinkingSuffix(id);
+    return parsed.effort !== null && parsed.base === base;
+  });
+  if (variants.length) {
+    if (wantEffort && variants.includes(`${base}-${wantEffort}`)) return `${base}-${wantEffort}`;
+    if (variants.includes(`${base}-medium`)) return `${base}-medium`;
+    return variants[0];
+  }
+  return base;
+}
+
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
 // ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
 // `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
@@ -1173,8 +1215,10 @@ export function isRegionGated(rowOrModelId) {
 // medium-all r2 H1: when the routed effort's dash variant / sibling is not advertised, the answer is null (model unavailable:
 // routing walks to the next rung, the ACP launch names the catalog), never another effort's variant. Codex brackets keep
 // their astra-a0 rule (a missing level is named on stderr and the reasoning_effort option is left as is).
+// idea-2995 M1: the dash pick and the null rule apply only to thinkingSuffixes providers (agy), from `provider` or the
+// requested row; other providers (opencode "x-low" ids) ignore a dash effort and take the medium-first pick.
 const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
-export function resolveModelRequest(want, available = [], effort = '') {
+export function resolveModelRequest(want, available = [], effort = '', provider = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   const bound = effort && rowsById.get(String(want ?? '').toLowerCase());
   const suffix = bound && bound.id === want && !bound.routeId && want.match(EFFORT_SUFFIX);
@@ -1183,13 +1227,17 @@ export function resolveModelRequest(want, available = [], effort = '') {
     return ids.includes(sibling) ? sibling : null;
   }
   if (ids.includes(want)) return want;
-  if (effort && ids.includes(`${want}-${effort}`)) return `${want}-${effort}`;
   const row = rowsById.get(want);
+  const effectiveProvider = provider
+    ? (PROVIDERS[provider] ? provider : normalizeProviderFamily(provider))
+    : (row?.provider ?? registryRow(want)?.provider ?? "");
+  const dashEffort = Boolean(effort) && providerUsesThinkingSuffixes(effectiveProvider);
+  if (dashEffort && ids.includes(`${want}-${effort}`)) return `${want}-${effort}`;
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
   if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
-  if (effort && variants.some((i) => EFFORT_SUFFIX.test(i) && i.lastIndexOf('-') === want.length)) return null;
+  if (dashEffort && variants.some((i) => EFFORT_SUFFIX.test(i) && i.lastIndexOf('-') === want.length)) return null;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 
@@ -1200,7 +1248,7 @@ export function resolveRegisteredModel(provider, model, effort) {
   const runner = ROUTE_POOLS[route]?.runner ?? route;
   // Keep explicit region-gated pins visible to admission, but skip them for prefix requests.
   const catalog = registry.filter(row => row.provider === runner && (!isRegionGated(row) || routeId(row) === request));
-  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
+  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort, runner);
   const resolved = id || request;
   const row = registryRow(resolved);
   return { model: resolved, row: row?.provider === runner ? row : undefined };

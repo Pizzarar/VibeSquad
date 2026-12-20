@@ -1506,11 +1506,12 @@ test('codex real shape: a level the model does not list is named on stderr and f
   assert.ok(r.tl.some((e) => e.type === 'stderr' && /effort "max" not offered for gpt-6.3-astra \(low, medium, high\); using gpt-6.3-astra\[medium\]/.test(e.line)));
 });
 
-test('pickModel: an advertised dash variant follows the effort (medium-all H1); a missing one is null, not another effort; slash ids ignore it', () => {
-  const gem = [{ modelId: 'gemini-4-neon-low' }, { modelId: 'gemini-4-neon-medium' }];
+test('pickModel: an advertised dash variant follows the effort (medium-all H1, idea-2995); a missing one is null, not another effort; slash ids ignore it', () => {
+  const gem = [{ modelId: 'gemini-4-neon-low' }, { modelId: 'gemini-4-neon-medium' }, { modelId: 'gemini-4-neon-high' }];
   // medium-all r2 H1: never launch another effort's variant.
   assert.equal(pickModel('gemini-4-neon', gem, 'max'), null);
   assert.equal(pickModel('gemini-4-neon', gem, 'low'), 'gemini-4-neon-low');
+  assert.equal(pickModel('gemini-4-neon', gem, 'high'), 'gemini-4-neon-high');
   assert.equal(pickModel('gemini-4-neon', gem), 'gemini-4-neon-medium');
   assert.equal(pickModel('deepseek/flash', [{ modelId: 'deepseek/flash' }], 'high'), 'deepseek/flash');
   assert.equal(pickModel('m', [{ modelId: 'm[low]' }, { modelId: 'm[medium]' }, { modelId: 'm[max]' }], 'max'), 'm[max]');

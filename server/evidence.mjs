@@ -100,6 +100,8 @@ export async function registerEvidence(input, options) {
     if (expected && expected !== kind) {
       record.domainMismatch = { expected, actual: kind, reason: "Explicit domain mismatch allowed" };
     }
+    // @Dra seat fix M3: a caller's last word at the commit boundary (inside the lock, after any wait for it). A throw commits nothing.
+    if (typeof options?.beforeCommit === "function") options.beforeCommit();
     records.push(record);
     commit();
     return record;
