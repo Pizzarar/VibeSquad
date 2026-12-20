@@ -1625,3 +1625,211 @@ for (const source of ['reported', 'estimated']) {
     assert.ok(events.some(e => e.type === 'error' && e.reason === 'xai-budget-exhausted'));
   });
 }
+
+// idea-3024 H1: attested Tier A Codex Review fails closed on unverified reasoning_effort, and starts cleanly when confirmed.
+const codexTierARun = async ({ model = 'gpt-6.2-sol', thinkingOptionId = 'high', attestedEffort = 'high', handler }) => {
+  const spawnImpl = fakeSpawn(handler);
+  const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
+  const id = runner.create({
+    provider: 'codex',
+    model,
+    prompt: 'review this diff',
+    cwd: '.',
+    meta: {
+      role: 'worker',
+      profile: 'Review',
+      thinkingOptionId,
+      labels: {
+        'vs.attested-model': model,
+        ...(attestedEffort ? { 'vs.attested-effort': attestedEffort } : {}),
+        'vs.attested-tier-a': 'pass',
+      },
+    },
+  });
+  await tick(); await tick(); await tick(); await tick(); await tick();
+  const w = spawnImpl.last.written;
+  return {
+    written: w,
+    prompts: w.filter((m) => m.method === 'session/prompt'),
+    sets: w.filter((m) => m.method === 'session/set_config_option').map((m) => m.params),
+    tl: runner.timeline(id),
+    runner,
+  };
+};
+
+test('idea-3024 H1: normal codex Tier A Review (gpt-6.2-sol) starts when reasoning_effort is offered and confirmed', async () => {
+  const modelOpt = { id: 'model', category: 'model', currentValue: 'gpt-6.2-sol', options: [{ value: 'gpt-6.2-sol' }, { value: 'gpt-6.3-astra' }] };
+  const r = await codexTierARun({
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-sol',
+            configOptions: [
+              modelOpt,
+              { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map((value) => ({ value })) },
+            ],
+          },
+        });
+      }
+      if (m.method === 'session/set_config_option') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            configOptions: [
+              modelOpt,
+              { id: 'reasoning_effort', category: 'thought_level', currentValue: m.params.value, options: ['low', 'medium', 'high'].map((value) => ({ value })) },
+            ],
+          },
+        });
+      }
+      if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    },
+  });
+  assert.deepEqual(r.sets, [{ sessionId: 'S-sol', configId: 'reasoning_effort', value: 'high' }]);
+  assert.equal(r.prompts.length, 1, 'prompt delivered after effort confirmed');
+  const sess = r.tl.find((e) => e.type === 'session');
+  assert.equal(sess?.model, 'gpt-6.2-sol');
+  assert.equal(sess?.effort, 'high');
+  assert.ok(!r.tl.some((e) => e.type === 'error'));
+  r.runner.shutdown();
+});
+
+test('idea-3024 H1: codex Tier A Review already at requested effort or using bracketed model id starts cleanly', async () => {
+  const modelOpt = { id: 'model', category: 'model', currentValue: 'gpt-6.2-sol', options: [{ value: 'gpt-6.2-sol' }] };
+  const already = await codexTierARun({
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-already',
+            configOptions: [
+              modelOpt,
+              { id: 'reasoning_effort', category: 'thought_level', currentValue: 'high', options: ['low', 'medium', 'high'].map((value) => ({ value })) },
+            ],
+          },
+        });
+      }
+      if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    },
+  });
+  assert.equal(already.sets.length, 0);
+  assert.equal(already.prompts.length, 1);
+  assert.equal(already.tl.find((e) => e.type === 'session')?.effort, 'high');
+  assert.ok(!already.tl.some((e) => e.type === 'error'));
+  already.runner.shutdown();
+
+  // Real codex-acp 2.14.1 shape: models with bracketed ids + configOptions.
+  const bracketed = await codexTierARun({
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-brk',
+            models: {
+              currentModelId: 'gpt-6.2-sol[medium]',
+              availableModels: ['low', 'medium', 'high'].map((l) => ({ modelId: `gpt-6.2-sol[${l}]` })),
+            },
+            configOptions: [
+              modelOpt,
+              { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map((value) => ({ value })) },
+            ],
+          },
+        });
+      }
+      if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    },
+  });
+  assert.equal(bracketed.prompts.length, 1);
+  assert.equal(bracketed.tl.find((e) => e.type === 'session')?.model, 'gpt-6.2-sol[high]');
+  assert.ok(!bracketed.tl.some((e) => e.type === 'error'));
+  bracketed.runner.shutdown();
+});
+
+test('idea-3024 H1: attested codex Tier A Review fails closed before any prompt when reasoning_effort is absent, unoffered, rejected, or unconfirmed', async () => {
+  const modelOpt = { id: 'model', category: 'model', currentValue: 'gpt-6.2-sol', options: [{ value: 'gpt-6.2-sol' }] };
+
+  // 1. reasoning_effort option absent
+  const absent = await codexTierARun({
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S-1', configOptions: [modelOpt] } });
+    },
+  });
+  assert.equal(absent.prompts.length, 0, 'absent option: no prompt sent');
+  assert.ok(absent.tl.some((e) => e.type === 'error' && /no reasoning_effort option/i.test(e.message)));
+  absent.runner.shutdown();
+
+  // 2. requested level not offered
+  const unoffered = await codexTierARun({
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-2',
+            configOptions: [modelOpt, { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium', options: [{ value: 'low' }, { value: 'medium' }] }],
+          },
+        });
+      }
+    },
+  });
+  assert.equal(unoffered.prompts.length, 0, 'unoffered level: no prompt sent');
+  assert.ok(unoffered.tl.some((e) => e.type === 'error' && /effort "high" not offered/i.test(e.message)));
+  unoffered.runner.shutdown();
+
+  // 3. set_config_option RPC error
+  const rejected = await codexTierARun({
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-3',
+            configOptions: [modelOpt, { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map((value) => ({ value })) }],
+          },
+        });
+      }
+      if (m.method === 'session/set_config_option') child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'effort rejected' } });
+    },
+  });
+  assert.equal(rejected.prompts.length, 0, 'rejected set_config_option: no prompt sent');
+  assert.ok(rejected.tl.some((e) => e.type === 'error' && /effort rejected/i.test(e.message)));
+  rejected.runner.shutdown();
+
+  // 4. set_config_option succeeds but leaves currentValue unconfirmed at medium
+  const unconfirmed = await codexTierARun({
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-4',
+            configOptions: [modelOpt, { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map((value) => ({ value })) }],
+          },
+        });
+      }
+      if (m.method === 'session/set_config_option') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            configOptions: [modelOpt, { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map((value) => ({ value })) }],
+          },
+        });
+      }
+    },
+  });
+  assert.equal(unconfirmed.prompts.length, 0, 'unconfirmed effort: no prompt sent');
+  assert.ok(unconfirmed.tl.some((e) => e.type === 'error' && /did not confirm required reasoning effort "high"/i.test(e.message)));
+  unconfirmed.runner.shutdown();
+});

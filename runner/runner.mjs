@@ -250,7 +250,12 @@ export const attestedModelMatches = (attested, actual, provider = '', { attested
   const expectedEffort = normalizeEffort(attestedEffort) ?? want.effort ?? null;
   if (session) {
     if (usesDash) return got.effort === expectedEffort;
-    return got.effort === null || got.effort === expectedEffort;
+    if (got.effort !== null) return got.effort === expectedEffort;
+    if (!expectedEffort) return true;
+    const eff = normalizeEffort(actualEffort);
+    if (eff !== null) return eff === expectedEffort;
+    // Native Claude CLI pins --effort via argv and system/init does not report an effort field.
+    return canon === 'claude';
   }
   const eff = normalizeEffort(actualEffort);
   if (expectedEffort) {
@@ -1222,12 +1227,13 @@ export class Runner {
         const attested = attestedModelOf(meta);
         const attestedEffort = attestedEffortOf(meta);
         const reportedModel = String(data.model ?? '').trim();
-        if (attested && (!reportedModel ? isAttestedTierA(meta) : !attestedModelMatches(attested, reportedModel, provider, { attestedEffort, session: true }))) {
+        const reportedEffort = normalizeEffort(data.effort);
+        if (attested && (!reportedModel ? isAttestedTierA(meta) : !attestedModelMatches(attested, reportedModel, provider, { attestedEffort, actualEffort: reportedEffort, session: true }))) {
           const missing = !reportedModel;
           const code = missing ? 'ATTESTED_MODEL_UNVERIFIED' : 'ATTESTED_MODEL_MISMATCH';
           const msg = missing
             ? `refused session start: adapter omitted session model for attested Tier A Review (attested="${attested}")`
-            : `refused session start: adapter selected model "${reportedModel}" does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
+            : `refused session start: adapter selected model "${reportedModel}"${reportedEffort ? ` (effort="${reportedEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
           entry.cancelled = true;
           this.store.append(id, 'error', { message: msg, code });
           if (entry.handle) { try { entry.handle.kill(); } catch { /* best effort */ } }

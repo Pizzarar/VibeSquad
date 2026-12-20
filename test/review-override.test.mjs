@@ -1172,9 +1172,14 @@ test("idea-3024: attestedModelMatches enforces exact base + effort for thinking-
   assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5-low", "antigravity-cli", { attestedEffort: null, session: true }), false);
   assert.equal(attestedModelMatches("claude-opus-5-5-high", "claude-opus-5-5", "antigravity-cli", { attestedEffort: null, session: true }), false);
 
-  // 3. Codex [effort] brackets (and bare configOption mode).
+  // 3. Codex [effort] brackets (and bare configOption mode — H1 requires confirmed effort when model id is bare).
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[high]", "codex", { attestedEffort: "high", session: true }), true);
-  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: "high", session: true }), true);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: "high", session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: "high", actualEffort: "high", session: true }), true);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: "high", actualEffort: "medium", session: true }), false);
+  // Native Claude CLI pins --effort via argv and system/init omits an effort field.
+  assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "high", session: true }), true);
+  assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "high", actualEffort: "medium", session: true }), false);
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[low]", "codex", { attestedEffort: "high", session: true }), false);
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[medium]", "codex", { attestedEffort: "high", session: true }), false);
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra-high", "codex", { attestedEffort: "high", session: true }), false);
