@@ -290,3 +290,87 @@ test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select 
   assert.equal(stagedCalls.at(-1).model, "gemini-4-neon-xhigh");
   assert.equal(stagedCalls.at(-1).thinkingOptionId, "xhigh");
 });
+
+test("7. M2: live Think prefers session offered models over cached CLI list", async (t) => {
+  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor } = await loadDrawerHelpers();
+  const sessionOffered = [
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+  ];
+  const cachedCli = REAL_AGY_IDS.map((id) => ({ id })); // includes gemini-4-carbon-low
+
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: sessionOffered } }, false, "antigravity-cli", "gemini-4-carbon-medium", cachedCli),
+    ["medium", "high"],
+    "thinkingLevelsFor must not offer low from cached CLI list when session only offers medium+high",
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "bug2995-m2-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995m2;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m2;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995m2.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const submittedModels = [];
+  const liveCache = new Map([["antigravity-cli", cachedCli]]);
+  globalThis.__stubs2995m2 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => Promise.resolve({ models: cachedCli }) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Gemini", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh2995m2 = {
+    providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    buildProviderModelOptions,
+    configNote: () => "",
+    effectiveStagedSwitch: (s) => s,
+    showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
+    nextModeInCycle: () => "accept-edits",
+    normalizeProviderId,
+    nextProviderSwitchTarget: () => null,
+    providerModelsCache: liveCache,
+    providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null,
+    resolveSuffixedModelId,
+    setModeHelper: async () => {},
+    setModelHelper: async (_agent, m) => { submittedModels.push(m); },
+    setThinkingHelper: async () => {},
+    splitThinkingSuffix,
+    thinkingLevelsFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.__shim2995m2 = { useState: (i) => [typeof i === "function" ? i() : i, () => {}], useRef: (v) => ({ current: v }), useEffect: () => {} };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+
+  // Live Carbon agent with medium+high offered (low only in cached CLI):
+  const carbonCfg = useAgentConfig({
+    agent: { id: "rn-c", provider: "antigravity-cli", model: "gemini-4-carbon-medium", currentModeId: "accept-edits", labels: {}, offered: { models: sessionOffered } },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  const carbonThinkValues = carbonCfg.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.deepEqual(carbonThinkValues, ["medium", "high"]);
+
+  // Live Neon (low) switching to Carbon must resolve to offered gemini-4-carbon-medium, NOT cached gemini-4-carbon-low:
+  const neonCfg = useAgentConfig({
+    agent: { id: "rn-n", provider: "antigravity-cli", model: "gemini-4-neon-low", currentModeId: "accept-edits", labels: {}, offered: { models: sessionOffered } },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  neonCfg.modelControl.props.onChange({ target: { value: "gemini-4-carbon" } });
+  assert.equal(submittedModels.at(-1), "gemini-4-carbon-medium");
+});

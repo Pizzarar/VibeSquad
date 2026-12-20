@@ -297,7 +297,8 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const activeModeObj = modes.find((m) => m.id === stagedModeId) ?? modes[0];
   const activeModeLabel = activeModeObj ? ((activeModeObj as any).label || (activeModeObj as any).name || activeModeObj.id) : (stagedModeId || "default");
   const usesThinkingSuffixes = providerUsesThinkingSuffixes(effectiveProviderId);
-  const rawAvailableModels = [...(Array.isArray(offeredModels) ? offeredModels : []), ...liveModels];
+  const hasOfferedModels = Array.isArray(offeredModels) && offeredModels.length > 0;
+  const rawAvailableModels = hasOfferedModels ? offeredModels : liveModels;
   const rawSelectedModel = staged?.model ?? (modelValue || agent.model || "");
   const parsedModel = usesThinkingSuffixes ? splitThinkingSuffix(rawSelectedModel) : { base: rawSelectedModel, effort: null };
   const selectedModelValue = usesThinkingSuffixes

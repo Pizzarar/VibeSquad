@@ -315,14 +315,15 @@ export function thinkingLevelsFor(
     const suffixRe = /-(minimal|low|medium|high|xhigh|max)$/i;
     const order = ["minimal", "low", "medium", "high", "xhigh", "max"];
     const base = String(selectedModel ?? "").trim().replace(suffixRe, "");
-    const rawIds: string[] = [];
+    const offeredIds: string[] = [];
     if (!useFallback && Array.isArray(agent.offered?.models)) {
       for (const m of agent.offered.models) {
         const raw = typeof m === "string" ? m : m?.id;
-        if (typeof raw === "string" && raw.trim()) rawIds.push(raw.trim());
+        if (typeof raw === "string" && raw.trim()) offeredIds.push(raw.trim());
       }
     }
-    if (Array.isArray(liveModels)) {
+    const rawIds: string[] = offeredIds.length ? offeredIds : [];
+    if (!rawIds.length && Array.isArray(liveModels)) {
       for (const m of liveModels) {
         if (typeof m?.id === "string" && m.id.trim()) rawIds.push(m.id.trim());
       }
