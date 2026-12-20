@@ -48,7 +48,7 @@ const { urlSyncScreen, urlSyncDecision, deskLandingAtLoad, deskLandingGate } = a
 // Stubs for BoringDecisionDesk.tsx
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
-stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");
+stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 writeFileSync(join(dir, "etTime.mjs"), transformSync("etTime.ts", readFileSync(join(ROOT, "src", "etTime.ts"), "utf8"), { lang: "ts" }).code);

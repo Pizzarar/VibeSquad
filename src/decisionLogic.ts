@@ -9,7 +9,7 @@
 //   ```
 //
 // `summary` is required. A `kind: answer` question can omit `do`. The optional riff route must be a lane slug.
-import { messageSourceRef } from "./contextChipLogic.ts";
+import { decodeChatTransfer, messageSourceRef } from "./contextChipLogic.ts";
 
 export const DECISION_MARKER = "vs:decision";
 export const DECISION_MAX_ALTS = 6;
@@ -90,17 +90,21 @@ export function decisionCardId(_agentId: string, d: Decision, sourceRef?: string
   return `decision:*:${d.riffLane ?? "-"}:${hash.toString(36)}`;
 }
 
-/** The last REAL vs:decision fence in a message. A fence nested in another fence (````, ~~~, ```md) is an example, not an offer. */
-export function decisionFromText(agentId: string, text: string, sourceRef?: string): DecisionOffer | null {
+/** A fence nested in another fence is an example. */
+function decisionsFromText(agentId: string, text: string, sourceRef?: string): (DecisionOffer | null)[] {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   let outer: { ch: string; len: number } | null = null;
   let block: string[] | null = null;
-  let last: string[] | null = null;
+  const offers: (DecisionOffer | null)[] = [];
+  const add = (lines: string[]) => {
+    const d = parseDecision(lines.join("\n"));
+    offers.push(d ? { ...d, id: decisionCardId(agentId, d, sourceRef), ...(sourceRef ? { sourceRef } : {}) } : null);
+  };
   for (const line of lines) {
     const f = /^\s{0,3}(`{3,}|~{3,})\s*(\S*)\s*$/.exec(line);
     if (block) {
       if (f && f[1][0] === "`" && f[1].length >= 3 && !f[2]) {
-        last = block;
+        add(block);
         block = null;
       } else block.push(line);
     } else if (outer) {
@@ -110,9 +114,52 @@ export function decisionFromText(agentId: string, text: string, sourceRef?: stri
       else outer = { ch: f[1][0], len: f[1].length };
     }
   }
-  if (block) last = block; // unterminated fence (message cut off)
-  const d = last ? parseDecision(last.join("\n")) : null;
-  return d ? { ...d, id: decisionCardId(agentId, d, sourceRef), ...(sourceRef ? { sourceRef } : {}) } : null;
+  if (block) add(block);
+  return offers;
+}
+
+export function decisionFromText(agentId: string, text: string, sourceRef?: string): DecisionOffer | null {
+  return decisionsFromText(agentId, text, sourceRef).at(-1) ?? null;
+}
+
+type DecisionEntry = NonNullable<Parameters<typeof messageSourceRef>[1]> & {
+  item?: { owner?: boolean; senderId?: string; serverPing?: boolean; resume?: boolean; origin?: string };
+};
+
+export function chatDecisionStates(
+  agentId: string,
+  entries: readonly DecisionEntry[],
+  isDismissed: (id: string) => boolean = () => false,
+) {
+  const offers = new Map<string, { offer: DecisionOffer; chatId: string; answered: boolean }>();
+  for (const entry of entries) {
+    const chatId = entry.sourceAgentId ?? agentId;
+    const item = entry.item;
+    if (typeof item?.text !== "string" || !item.text.trim()) continue;
+    if (item.type === "assistant_message") {
+      for (const offer of decisionsFromText(agentId, item.text, messageSourceRef(agentId, entry))) {
+        if (!offer) continue;
+        const answered = offers.get(offer.id)?.answered ?? false;
+        offers.delete(offer.id);
+        offers.set(offer.id, { offer, chatId, answered });
+      }
+    } else if (item.type === "user_message" && !item.senderId && !item.serverPing && !item.resume &&
+      item.owner !== false && item.origin !== "bg-wake") {
+      const text = item.text.trim();
+      const transfer = decodeChatTransfer(text);
+      const isChoice = text.startsWith("Approved: ") || text.startsWith("Not the recommended fix. Do this instead: ");
+      const replyTo = [...offers.values()].reverse().find(({ offer, chatId: source, answered }) => {
+        if (source !== chatId) return false;
+        if (transfer) return transfer.sourceRef === offer.sourceRef;
+        if (isChoice) return approvalText(offer) === text || offer.alternatives.some(alt => alternativeText(alt) === text);
+        return !answered;
+      });
+      if (replyTo) replyTo.answered = true;
+    }
+  }
+  return [...offers.values()].reverse().map(({ offer, answered }) => ({
+    ...offer, answered: answered || isDismissed(offer.id),
+  }));
 }
 
 /** Show the newest offer or an older unanswered question. */

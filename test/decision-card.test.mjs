@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import {
-  alternativeText, approvalText, decisionCardId, decisionFromEntries, decisionFromText, parseDecision, parseRiffLane,
+  alternativeText, approvalText, chatDecisionStates, decisionCardId, decisionFromEntries, decisionFromText, parseDecision, parseRiffLane,
 } from "../src/decisionLogic.ts";
+import { matchesChatDecision } from "../src/attentionItems.ts";
 import { SOFT_FLAG_REASON, ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
 
@@ -120,4 +121,37 @@ test("wiring: pinned in the Overlord chat, inline in Timeline, bug pill in the c
   assert.match(readFileSync("src/Timeline.tsx", "utf8"), /vs:decision/);
   assert.match(readFileSync("src/App.tsx", "utf8"), /bugSlot=\{view \? <PhoneBugPill view=\{view\} \/> : undefined\}/);
   assert.match(readFileSync("server/hooks/agent-duties.ts", "utf8"), /```vs:decision/);
+});
+
+test("chat decisions include every valid fence newest first and preserve answered history", () => {
+  const assistant = text => ({ item: { type: "assistant_message", text } });
+  const user = (text, extra = {}) => ({ item: { type: "user_message", text, ...extra } });
+  const history = [
+    assistant(FENCE("summary: First\ndo: Do first\nalt: Hold first") +
+      FENCE("summary: Second\ndo: Do second") + FENCE("summary: Invalid")),
+    assistant("Still waiting for direction."),
+    assistant(FENCE("summary: Third\nkind: answer")),
+    user("Automated reply", { serverPing: true }),
+    user("Lane update", { senderId: "rn-feature" }),
+  ];
+  const states = (...extra) => chatDecisionStates("rn-overlord", [...history, ...extra])
+    .map(({ summary, answered }) => [summary, answered]);
+  assert.deepEqual(states(), [["Third", false], ["Second", false], ["First", false]]);
+  assert.deepEqual(states(user(alternativeText("Hold first")), user("My answer")),
+    [["Third", true], ["Second", false], ["First", true]]);
+  assert.deepEqual(states(user(approvalText({ action: "Do second" }))),
+    [["Third", false], ["Second", true], ["First", false]]);
+  assert.deepEqual(states({ ...user("Answer in another conversation"), sourceAgentId: "rn-predecessor" }), states());
+  assert.deepEqual(chatDecisionStates("rn-overlord", [], () => true), []);
+  assert.ok(chatDecisionStates("rn-overlord", history, id => id === chatDecisionStates("rn-overlord", history)[0].id)[0].answered);
+});
+
+test("Needs-you correlates chat offers with Decision Desk IDs and message refs", () => {
+  const offer = { id: "decision:*:-:abc", sourceRef: "message:rn-overlord/2026-12-20T14:31:00.000Z" };
+  assert.ok(matchesChatDecision({ id: offer.id }, offer));
+  assert.ok(matchesChatDecision({ id: "ny-log", decisionId: offer.id }, offer));
+  assert.ok(matchesChatDecision({ id: "ny-log", sourceIds: [offer.id] }, offer));
+  assert.ok(matchesChatDecision({ id: "ny-log", sourceRef: offer.sourceRef }, offer));
+  assert.ok(!matchesChatDecision({ id: "ny-unrelated" }, offer));
+  assert.ok(!matchesChatDecision({ id: "ny-unrelated" }, { id: offer.id }));
 });

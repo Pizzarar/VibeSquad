@@ -1,12 +1,14 @@
 import { stageHandoffDraft, type HandoffDraft } from "./handoffDraft";
 import { useProfiles } from "./profiles";
-import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
 import type { PaseoAgent } from "./agentTypes";
 import type { ActiveTurnBehavior } from "./agentTypes";
 import { ContextAnswerForm } from "./ContextAnswerForm";
-import { ChatDecisionContext, DecisionCard, usePinnedDecision } from "./DecisionCard";
+import { findPinForAgent } from "./PinIdeas";
+import { isHubPin } from "./pins";
+import { ChatDecisionContext, DecisionCard, DecisionStickyStack, useChatDecisions, usePinnedDecision, type ChatDecisionState } from "./DecisionCard";
 import { removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
@@ -151,12 +153,12 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode; decisionFocus?: { id: string }; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
 
-export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts }: DrawerProps) {
+export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts, decisionFocus, onChatDecisions }: DrawerProps) {
   useTeams();
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const prov = providerSpec(agent.provider);
@@ -164,7 +166,13 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
   const switchLabel = `${prov.symbol} ${prov.name}${agent.model ? ` (${agent.model})` : ""}`;
   const { entries, error, hasMore, loadingMore, loadMore, loaded } = useTimeline(agent.id, agent.status, active, predecessorId, switchLabel);
-  const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions);
+  const hubPin = pinDecisions && labels.role === "lead" ? findPinForAgent(agent.id) : null;
+  const stickyDecisions = pinDecisions && (Boolean(compactOverlordChat) ||
+    Boolean(hubPin && isHubPin(hubPin) && hubPin.lead?.agent.id === agent.id));
+  const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions && !stickyDecisions);
+  const chatDecisions = useChatDecisions(agent.id, entries, stickyDecisions);
+  const decisionStates = useMemo(() => new Map(chatDecisions.map(offer => [offer.id, offer.answered])), [chatDecisions]);
+  useEffect(() => onChatDecisions?.(agent.id, chatDecisions), [agent.id, chatDecisions, onChatDecisions]);
   // Staged switches survive a drawer remount (Boring tab changes, re-keying) for the same agent: kept per agent id outside React state.
   const { providers } = useProfiles();
   const [pendingSwitch, setStagedSwitchState] = useState<ProviderSwitchTarget | null>(() => stagedSwitchByAgent.get(agent.id) ?? null);
@@ -607,7 +615,7 @@ ${draft}`);
   const contextAnswerForm = active && <ContextAnswerForm key={agent.id} agentId={agent.id} />;
 
   return (
-    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
+    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}
@@ -736,6 +744,7 @@ ${draft}`);
 
       {!boringChat && permCards}
 
+      {stickyDecisions && <DecisionStickyStack agentId={agent.id} offers={chatDecisions.filter(offer => !offer.answered)} focus={decisionFocus} />}
       {pinnedDecision && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
       {boringChat && <BoringWorkingNow agent={agent} members={working} subs={extraSubs} attention={att} />}
       <div className="drawer-shell">

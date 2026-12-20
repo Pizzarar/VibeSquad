@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { alternativeText, approvalText, decisionFromEntries, type DecisionOffer } from "./decisionLogic";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { alternativeText, approvalText, chatDecisionStates, decisionFromEntries, type DecisionOffer } from "./decisionLogic";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
 import { AgentContextChip } from "./ContextChip";
@@ -18,7 +18,7 @@ import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 
 type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline"; answered?: boolean; /** false when another card in the timeline already shows this proposal (no two live cards). */ applyCard?: boolean };
 
-export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAnswerId?: string }>({ hasHeader: false });
+export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAnswerId?: string; sticky?: boolean; decisionStates?: ReadonlyMap<string, boolean> }>({ hasHeader: false });
 
 async function sendAndClear(agentId: string, text: string): Promise<void> {
   await sendMessage(agentId, text);
@@ -28,7 +28,7 @@ async function sendAndClear(agentId: string, text: string): Promise<void> {
 }
 
 export function DecisionCard({ agentId, offer, variant = "pin", answered = false, applyCard = true }: Props) {
-  const { hasHeader, pinnedAnswerId } = useContext(ChatDecisionContext);
+  const { hasHeader, pinnedAnswerId, sticky, decisionStates } = useContext(ChatDecisionContext);
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion);
   const [hidden, setHidden] = useState(() => isDecisionDismissed(offer.id));
   const [open, setOpen] = useState(false);
@@ -62,6 +62,19 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   useEffect(() => { if (focusTick && applyId) revealApply(applyId); }, [focusTick]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => pendingFocus.current?.(), []);
   // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
+  const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
+  const applySlot = applyId && applyTeam && !notNow &&
+    <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
+  if (variant === "inline" && sticky && decisionStates?.has(offer.id)) {
+    if (answered || hidden) {
+      return <div className="dc-question-source" data-testid="decision-card-history">
+        <p className="dc-summary">{offer.summary}</p>
+        {offer.decides && <p className="dc-decides">{offer.decides}</p>}
+        <span className="muted">Answered</span>
+      </div>;
+    }
+    return applySlot || null;
+  }
   if (variant === "inline" && isAnswer && (answered || hidden || pinnedAnswerId === offer.id)) {
     return <div className="dc-question-source">
       <p className="dc-summary">{offer.summary}</p>
@@ -70,7 +83,6 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   }
   if (hidden) return null;
   const compactPin = isAnswer && variant === "pin";
-  const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
   const showApply = (id: string) => { if (id === applyId && notNow) { setNotNow(false); setFocusTick(t => t + 1); } else revealApply(id); };
   const onOption = (text: string, send: () => void) => {
     const id = applyProposalIn(text);
@@ -147,7 +159,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
           )}
         </>}
       </div>
-      {applyId && applyTeam && !notNow && <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>}
+      {applySlot}
       {missing && <div className="dc-note" role="status" data-testid="decision-apply-missing">No Apply card for {missing} on screen. Open it from its Apply chip or from Proposals.</div>}
       {err && <div className="dc-err" role="alert">{err}</div>}
     </section>
@@ -158,4 +170,45 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
 export function usePinnedDecision(agentId: string, entries: Parameters<typeof decisionFromEntries>[1], pin: boolean) {
   useSyncExternalStore(subscribeDismissed, dismissedVersion);
   return pin ? decisionFromEntries(agentId, entries, isDecisionDismissed) : null;
+}
+
+export type ChatDecisionState = ReturnType<typeof chatDecisionStates>[number];
+const noDecisions: ChatDecisionState[] = [];
+
+export function useChatDecisions(agentId: string, entries: Parameters<typeof chatDecisionStates>[1], enabled = true) {
+  const version = useSyncExternalStore(subscribeDismissed, dismissedVersion);
+  return useMemo(() => enabled ? chatDecisionStates(agentId, entries, isDecisionDismissed) : noDecisions,
+    [agentId, entries, enabled, version]);
+}
+
+export function DecisionStickyStack({ agentId, offers, focus }: {
+  agentId: string;
+  offers: readonly DecisionOffer[];
+  focus?: { id: string };
+}) {
+  const [collapsed, setCollapsed] = useState(false);
+  const bodyId = useId();
+  const target = useRef<HTMLDivElement>(null);
+  const focused = useRef<typeof focus>(undefined);
+  const open = !collapsed || Boolean(focus && focused.current !== focus);
+  useLayoutEffect(() => {
+    if (!focus || focused.current === focus || !target.current) return;
+    focused.current = focus;
+    setCollapsed(false);
+    target.current.focus();
+  }, [focus, offers, open]);
+
+  if (!offers.length) return null;
+  return <section className="decision-sticky-stack" data-testid="decision-sticky-stack" aria-label="Chat decisions">
+    <button type="button" className="btn ghost decision-sticky-toggle" data-testid="decision-sticky-toggle"
+      aria-expanded={open} aria-controls={bodyId} onClick={() => setCollapsed(open)}>
+      <span aria-hidden="true">{open ? "▾" : "▸"}</span> Decisions
+      <span className="badge" data-testid="decision-sticky-count">{offers.length}</span>
+    </button>
+    <div id={bodyId} className="decision-sticky-body" hidden={!open}>
+      {offers.map(offer => <div key={offer.id} ref={focus?.id === offer.id ? target : undefined} tabIndex={-1}>
+        <DecisionCard agentId={agentId} offer={offer} variant="pin" />
+      </div>)}
+    </div>
+  </section>;
 }

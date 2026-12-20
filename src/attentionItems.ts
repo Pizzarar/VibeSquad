@@ -268,3 +268,13 @@ export async function applyLabelsOptimistic(
     throw err;
   }
 }
+
+
+/** A chat offer and a Decision Desk row can point to the same ask. */
+export function matchesChatDecision(
+  item: { id: string; decisionId?: string; sourceIds?: readonly string[]; sourceRef?: string },
+  offer: { id: string; sourceRef?: string },
+): boolean {
+  return item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) ||
+    Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef);
+}
