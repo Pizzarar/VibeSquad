@@ -15,7 +15,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       { workId: "preview", state: "done", nextAction: "Preview port" },
       { workId: "track", state: "done", nextAction: "Promise cards" },
       { workId: "undo", state: "blocked", nextAction: "Undo toast", spend: { usd: 1.9, tokens: 9600 },
-        spendingLimit: { maxUsd: 3 }, promiseRef: "Undo after marking a preview good" },
+        spendingLimit: { maxUsd: 3 }, deadlineAt: new Date(Date.now() + (3 * 60 + 12) * 60_000).toISOString(), promiseRef: "Undo after marking a preview good" },
       { workId: "phone", state: "active", nextAction: "Phone layout" },
     ].map(item => ({ ...item, project, lane: "vibesquad" }));
     const proposal = { laneId: "vibesquad", authorizationState: "none", proposal: {
@@ -27,6 +27,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
+        ["**/__vibesquad/leave?*", route => route.fulfill({ json: { projects: [{ id: project, keepBuilding: true }] } })],
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work, projects: {
           [project]: { waveNumber: 3, kickoffCount: 3, today: { landed: 14, hitsFixed: 2, decided: 4 },
@@ -53,6 +54,19 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       ],
     });
     const grid = page.getByTestId("shell-v2-cockpit-grid");
+    const header = page.locator(".shell-v2-header");
+    await header.getByTestId("shell-v2-ship-wave").waitFor();
+    assert.equal(await header.getByText(/^(Stations|Navigate|Back to Classic|Revert project controller.*)$/).count(), 0);
+    await header.getByText("Wave 3", { exact: true }).waitFor();
+    await header.getByRole("switch", { checked: true }).waitFor();
+    await header.getByText(/^3h 1[12]m left$/).waitFor();
+    const exposure = header.getByTestId("exposed-network-banner");
+    await exposure.waitFor();
+    assert.match(await exposure.innerText(), /LAN\/meshnet access enabled/);
+    assert.ok((await exposure.boundingBox()).width < 160);
+    assert.equal(await page.getByTestId("boring-main").getByTestId("exposed-network-banner").count(), 0);
+    await header.getByTestId("dismiss-lan-banner-btn").click();
+    await exposure.waitFor({ state: "detached" });
     const inspector = grid.getByTestId("shell-v2-inspector");
     const stack = grid.getByTestId("shell-v2-right-stack");
     async function checkComposer(viewportWidth) {
@@ -93,6 +107,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await needs.getByRole("button", { name: "Yes, ship", exact: true }).count(), 1);
     await checkComposer(1920);
     const footer = page.locator(".shell-v2-station-footer");
+    assert.equal(await header.locator(".shell-v2-cockpit-menu, .shell-v2-cockpit-stations").count(), 0);
     const desktopStrip = footer.getByTestId("shell-v2-station-strip");
     assert.equal(await desktopStrip.getByRole("button").count(), 15);
     assert.ok((await footer.boundingBox()).y >= (await grid.boundingBox()).y + (await grid.boundingBox()).height);
@@ -105,7 +120,6 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await draft.clear();
     const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
     const gridShots = process.env.VS_TEST_D9_SHOTS;
-    const header = page.locator(".shell-v2-header");
     if (shots || gridShots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
       if (await dismissLan.isVisible()) await dismissLan.click();
@@ -130,16 +144,17 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await page.keyboard.press("Escape");
     assert.equal(await stations.evaluate(node => node.open), false);
     assert.equal(await stationsToggle.evaluate(node => document.activeElement === node), true);
-    for (const width of [1920, 1440, 1280]) {
-      await page.setViewportSize({ width, height: 1080 });
+    for (const [width, height] of [[2560, 1369], [1920, 1080], [1600, 900], [1440, 1080], [1280, 1080]]) {
+      await page.setViewportSize({ width, height });
       if (shots) {
         await page.getByTestId("shell-v2-frame").screenshot({
           path: join(shots, `cockpit-header-${width}.png`), animations: "disabled",
         });
       }
-      await header.getByText("Metrics", { exact: true }).waitFor({ state: width <= 1440 ? "visible" : "hidden" });
+      await header.getByRole("group", { name: "Run metrics" }).waitFor();
+      assert.equal(await header.getByText("Metrics", { exact: true }).count(), 0);
       const geometry = await page.getByTestId("shell-v2-frame").evaluate(frame =>
-        [...frame.querySelectorAll(".shell-v2-header button, .shell-v2-header summary, .shell-v2-cockpit-stations summary")]
+        [...frame.querySelectorAll(".shell-v2-header button, .shell-v2-header summary")]
           .filter(control => control.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }) && !control.closest("details:not([open]) :not(summary)"))
           .map(control => {
             const { x, y, width, height, right } = control.getBoundingClientRect();
@@ -153,9 +168,10 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.ok(Math.max(...geometry.map(item => item.centerY)) - Math.min(...geometry.map(item => item.centerY)) <= 2,
         `${width}px: the header controls must share a row`);
     }
+    await page.setViewportSize({ width: 900, height: 900 });
     const metrics = header.getByText("Metrics", { exact: true });
     await metrics.click();
-    await header.getByText("Spend $1.90 / $25", { exact: true }).filter({ visible: true }).waitFor();
+    await header.getByText("$1.90 / $25", { exact: true }).filter({ visible: true }).waitFor();
     await page.keyboard.press("Escape");
     assert.equal(await metrics.evaluate(summary => document.activeElement === summary), true);
     await page.setViewportSize({ width: 1920, height: 1080 });

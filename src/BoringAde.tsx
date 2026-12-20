@@ -1,5 +1,5 @@
 import { type OpenSuccessor } from "./handoffDraft";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
 import { useNowTick } from "./useNowTick";
@@ -1300,6 +1300,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
       <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
     </div>
   );
+  // App provides its health banners as siblings in a fragment.
+  const bannerItems = Children.toArray(isValidElement<{ children: ReactNode }>(banners) && banners.type === Fragment
+    ? banners.props.children : banners);
+  const exposure = bannerItems.find(banner => isValidElement<{ className?: string }>(banner)
+    && banner.props.className === "exposed-network-banner");
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-cockpit={cockpit || undefined}>
@@ -1331,18 +1336,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedWork?.workId ?? null} work={selectedWork} setSelected={setShellCardId}
         cockpit={cockpit ? {
-          mainRef, banners: <>{banners}{asleepBar}</>,
+          mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
+          exposure,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
-          navigation: <details className="shell-v2-cockpit-menu" onKeyDown={event => {
-            if (event.key !== "Escape" || !event.currentTarget.open) return;
-            event.stopPropagation();
-            event.currentTarget.open = false;
-            event.currentTarget.querySelector("summary")?.focus();
-          }}>
-            <summary>Navigate</summary>
-            <div onClick={event => {
+          navigation: <div onClick={event => {
               if ((event.target as HTMLElement).closest("button") && !event.defaultPrevented) {
-                const details = event.currentTarget.parentElement as HTMLDetailsElement;
+                const details = event.currentTarget.closest("details");
+                if (!details) return;
                 if (details.contains(document.activeElement)) details.querySelector("summary")?.focus();
                 details.open = false;
               }
@@ -1359,8 +1359,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
               <button type="button" onClick={() => setProjectOverview(true)}>Project overview</button>
               {allViews.filter(({ team }) => team.id !== shellProject.id).map(({ team }) =>
                 <button key={team.id} type="button" onClick={() => { setOverviewTab("overview", team.id); openProject(team.id); }}>{team.name || team.id}</button>)}
-            </div>
-          </details>,
+            </div>,
         } : undefined}
         onCockpit={mode === "project" && !!shellProject && !cockpit ? () => {
           setOverviewTab("overview"); setProjectOverview(false);

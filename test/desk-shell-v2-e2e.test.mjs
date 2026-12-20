@@ -112,11 +112,11 @@ for (const theme of ["dark", "light"]) {
         }
         async function checkSpend(label) {
           const metrics = frame.getByText("Metrics", { exact: true });
-          if (viewport.width <= 1440) await metrics.click();
+          if (await metrics.isVisible()) await metrics.click();
           await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
-          if (viewport.width <= 1440) await metrics.click();
+          if (await metrics.isVisible()) await metrics.click();
         }
-        await checkSpend("Spend $313 / $600");
+        await checkSpend("$313 / $600");
         assert.equal(await id("boring-station-bar").count(), 0);
         // The frame and the bar fit the window: nothing scrolls sideways or is clipped.
         const fits = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame button:not(.shell-v2-station-strip button), .station-spend, .shell-v2-frame [data-weird-slot]")]
@@ -126,7 +126,9 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await page.locator(".shell-v2-slot-mascot, .shell-v2-slot-mascot-more, .shell-v2-slot-stamp, .shell-v2-slot-chrome").count(), 0);
         await shot("v2-track");
 
-        // The Inspector auto-selects an active card. Hold Card still takes one tap.
+        // The Inspector auto-selects an active card. Hold Card is in the footer menu.
+        const navigation = page.locator(".shell-v2-cockpit-menu > summary");
+        await navigation.click();
         assert.equal(await id("shell-v2-hold-card").isEnabled(), true);
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
@@ -155,6 +157,7 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-hold-lane").click();
         await page.locator('[data-testid="shell-v2-hold-lane"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes, [["/hold", "w-active"], ["/hold", "w-queued"]]);
+        await navigation.click();
         await id("shell-v2-hold-all").click();
         await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
@@ -169,12 +172,13 @@ for (const theme of ["dark", "light"]) {
         assert.match(await id("shell-v2-track-empty").innerText(), /^No scheduled work in VibeSquad yet · \+1 exploring$/);
         const emptyHeight = (await box(id("shell-v2-track")))[1];
         assert.ok(emptyHeight <= 96, `Empty Promise track is ${emptyHeight}px tall`);
-        await checkSpend("Spend —");
+        await checkSpend("—");
         await shot("v2-empty");
 
-        // Back to Classic in one tap. The flips themselves sent nothing: every write above is a hold or a lift.
+        // Back to Classic via the footer. Every write above is a hold or a lift.
         const sent = sentWrites.length;
         const reads = statusReads;
+        await navigation.click();
         await id("shell-v2-back-classic").click();
         await frame.waitFor({ state: "detached" });
         assert.equal(await stored("vs.shell"), null);
@@ -183,6 +187,7 @@ for (const theme of ["dark", "light"]) {
         assert.deepEqual(await page.getByTestId("boring-main").boundingBox(), classicMain);
         await enterV2();
         await frame.waitFor();
+        await navigation.click();
         await id("shell-v2-back-classic").click();
         await frame.waitFor({ state: "detached" });
         assert.equal(sentWrites.length, sent);

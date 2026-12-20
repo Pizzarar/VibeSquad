@@ -2,13 +2,12 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNod
 import { fetchLeaveDigest } from "./leaveDigest";
 import { type SchedulerStatus, formatTokens } from "./shellV2Logic";
 import { recordedTokensPerMinute, tokenSample, transportMetrics, type TokenSample } from "./shellV2TransportBarLogic";
+import { useNowTick } from "./useNowTick";
 import { saveKeepBuilding } from "./teams";
 import "./shellV2TransportBar.css";
 
-const compactMetricsQuery = "(max-width: 92rem)";
-
-function subscribeToCompactMetrics(update: () => void) {
-  const query = window.matchMedia(compactMetricsQuery);
+function subscribeToCompactMetrics(widthQuery: string, update: () => void) {
+  const query = window.matchMedia(widthQuery);
   query.addEventListener("change", update);
   return () => query.removeEventListener("change", update);
 }
@@ -68,7 +67,7 @@ function KeepBuilding({ projectId }: { projectId: string }) {
   </>;
 }
 
-function ShipWave({ projectName }: { projectName: string }) {
+function ShipWave({ projectName, waveNumber }: { projectName: string; waveNumber?: number }) {
   const [open, setOpen] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const title = useId();
@@ -76,7 +75,7 @@ function ShipWave({ projectName }: { projectName: string }) {
   useEffect(() => { if (open) dialog.current?.showModal(); }, [open]);
   return <>
     <button type="button" aria-haspopup="dialog" data-testid="shell-v2-ship-wave"
-      onClick={() => setOpen(true)}>Ship wave</button>
+      onClick={() => setOpen(true)}>Ship wave{waveNumber ? ` ${waveNumber}` : ""}</button>
     {open && <dialog ref={dialog} className="shell-v2-ship-dialog" aria-labelledby={title} aria-describedby={detail}
       onClose={() => setOpen(false)}>
       <h2 id={title}>Ship wave · {projectName}</h2>
@@ -89,11 +88,21 @@ function ShipWave({ projectName }: { projectName: string }) {
   </>;
 }
 
-export function ShellV2TransportBar({ project, status, error, owner, children }: {
+function DueTimeLeft({ dueAt }: { dueAt: string }) {
+  const now = useNowTick();
+  const minutes = Math.ceil((Date.parse(dueAt) - now) / 60_000);
+  if (minutes <= 0) return null;
+  const hours = Math.floor(minutes / 60);
+  return <span className="shell-v2-transport-time-left">{hours > 0 && `${hours}h `}{minutes % 60}m left</span>;
+}
+
+export function ShellV2TransportBar({ project, status, error, owner, cockpit, waveNumber, children }: {
   project: { id: string; name: string } | null;
   status: SchedulerStatus | null;
   error: boolean;
   owner: boolean;
+  cockpit: boolean;
+  waveNumber?: number;
   children?: ReactNode;
 }) {
   const projectId = project?.id ?? null;
@@ -115,9 +124,10 @@ export function ShellV2TransportBar({ project, status, error, owner, children }:
 
   const metrics = transportMetrics(status, projectId);
   const lit = rate === null ? 0 : Math.min(10, Math.ceil(rate / 2_000));
+  const widthQuery = cockpit ? "(max-width: 60rem)" : "(max-width: 92rem)";
   const compactMetrics = useSyncExternalStore(
-    subscribeToCompactMetrics,
-    () => window.matchMedia(compactMetricsQuery).matches,
+    update => subscribeToCompactMetrics(widthQuery, update),
+    () => window.matchMedia(widthQuery).matches,
     () => false,
   );
   const readouts = (
@@ -129,11 +139,13 @@ export function ShellV2TransportBar({ project, status, error, owner, children }:
         <span>{rate === null ? "—" : formatTokens(rate)} tok/min</span>
       </span>
       <span className="shell-v2-transport-spend" title="Recorded scheduler spend and configured cap">
-        <span>Spend {metrics.spendLabel}</span>
+        <span>{cockpit ? "" : "Spend "}{metrics.spendLabel}</span>
         {metrics.spendFraction !== null && <progress aria-label="Spend against cap" value={metrics.spendFraction} max={1} />}
       </span>
-      <span className="shell-v2-transport-due" title={metrics.dueTitle}>Next due {metrics.dueAt
-        ? <time dateTime={metrics.dueAt}>{metrics.dueLabel}</time> : "—"}</span>
+      <span className="shell-v2-transport-due" title={metrics.dueTitle}>{cockpit ? "Due " : "Next due "}{metrics.dueAt
+        ? <time dateTime={metrics.dueAt}>{metrics.dueLabel}</time> : "—"}
+        {cockpit && metrics.dueAt && <DueTimeLeft dueAt={metrics.dueAt} />}
+      </span>
     </div>
   );
   return <div className="shell-v2-transport-bar" data-testid="shell-v2-transport-bar">
@@ -141,7 +153,7 @@ export function ShellV2TransportBar({ project, status, error, owner, children }:
       {children}
       {project ? <>
         <KeepBuilding key={project.id} projectId={project.id} />
-        <ShipWave key={project.id} projectName={project.name} />
+        <ShipWave key={project.id} projectName={project.name} waveNumber={cockpit ? waveNumber : undefined} />
       </> : <>
         <button type="button" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span></button>
         <button type="button" disabled title="Open a project first">Ship wave</button>
