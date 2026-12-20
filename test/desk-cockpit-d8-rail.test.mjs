@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -7,6 +8,44 @@ import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, with
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
+
+test("Normal-mode project creation uses the owner edit guard on both surfaces", () => {
+  const source = name => readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8");
+  assert.match(source("App"), /ownerCanEdit=\{deviceRole === "owner" && !localReadOnly\}/);
+  const normal = source("BoringAde");
+  assert.equal(normal.match(/onNewProject=\{ownerCanEdit \? onNewSquad : undefined\}/g)?.length, 2);
+});
+
+test("project creation opens from the cockpit rail and Home for owners", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const openCockpit = localAccess => openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess } })]],
+    });
+    const { page } = await openCockpit("owner");
+    const rail = page.getByRole("navigation", { name: "Projects", exact: true });
+    await rail.waitFor();
+    const create = rail.getByRole("button", { name: "New project", exact: true });
+    assert.equal(await create.count(), 1);
+    assert.equal(await create.getAttribute("data-testid"), "shell-v2-new-project-btn");
+    assert.equal(await create.getAttribute("title"), "New project");
+    await create.click();
+    const modal = page.getByTestId("new-squad-name");
+    await modal.waitFor();
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await page.goto(baseUrl + "/?demo=1&view=home");
+    await page.getByRole("button", { name: "+ New project", exact: true }).click();
+    await modal.waitFor();
+
+    const { page: reader } = await openCockpit("read-only");
+    await reader.getByText("Promise progress is shown to the owner.").waitFor();
+    await reader.getByRole("navigation", { name: "Projects", exact: true }).waitFor();
+    assert.equal(await reader.getByTestId("shell-v2-new-project-btn").count(), 0);
+  });
+});
 
 test("D-8 rail follows project selection, Decide counts, sleep state and the phone breakpoint", { timeout: 90_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
@@ -158,16 +197,28 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await page.getByTestId("shell-v2-project").textContent(), "Studio site");
     await page.getByTestId("boring-asleep-bar").waitFor();
 
-    for (const viewport of [{ width: 2560, height: 1369 }, { width: 1920, height: 1080 }, { width: 1280, height: 800 }]) {
-      await page.setViewportSize(viewport);
+    const create = rail.getByTestId("shell-v2-new-project-btn");
+    const safeArea = await page.context().newCDPSession(page);
+    await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: { left: 17, right: 23, bottom: 31 } });
+    for (const [width, height] of [[3840, 2160], [2560, 1369], [1920, 1080], [1280, 800]]) {
+      await page.setViewportSize({ width, height });
       const railBounds = await rail.boundingBox();
       const track = await grid.locator(":scope > .shell-v2-track").boundingBox();
       assert.ok(railBounds.x + railBounds.width <= track.x);
+      const bounds = await create.boundingBox();
+      const next = await decide.boundingBox();
+      const list = await rail.locator(".shell-v2-rail-scroll").boundingBox();
+      assert.ok(bounds.x >= railBounds.x && bounds.x + bounds.width <= railBounds.x + railBounds.width, `${width}px rail fit`);
+      assert.ok(list.y + list.height <= bounds.y && bounds.y + bounds.height <= next.y, `${width}px rail controls do not overlap`);
+      await create.click({ trial: true });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       assert.match(await rail.evaluate(el => getComputedStyle(el).paddingBottom), /^8px$/);
     }
+    await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+    await safeArea.detach();
     await page.setViewportSize({ width: 700, height: 844 });
     assert.equal(await rail.isVisible(), false);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await page.locator(".shell-v2-project-rail").count(), 0);

@@ -38,10 +38,11 @@ function RailDecide() {
   );
 }
 
-export function ShellV2ProjectRail({ projects, activeId, onProject }: {
+export function ShellV2ProjectRail({ projects, activeId, onProject, onNewProject }: {
   projects: RailProject[];
   activeId: string | null;
   onProject: (id: string) => void;
+  onNewProject?: () => void;
 }) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);
@@ -117,6 +118,8 @@ export function ShellV2ProjectRail({ projects, activeId, onProject }: {
         </div>
       </div>
       <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
+        {onNewProject && <button type="button" title="New project" aria-label="New project"
+          data-testid="shell-v2-new-project-btn" onClick={onNewProject}>+ New</button>}
         {role === "owner" && !readOnly && <RailDecide />}
         <details ref={phoneHint}
           onBlur={event => {
