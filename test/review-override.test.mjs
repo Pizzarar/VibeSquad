@@ -535,3 +535,55 @@ test("idea-2992 H1: override check and audit bind to the runner-assigned (verifi
   assert.match(callerAudit.text, new RegExp(`lane=${otherLane}\\b`));
   assert.equal(postsOther.length, 0);
 });
+
+// H2: standing window model= must require an explicit model pin and verify the FINAL resolved launch model.
+test("idea-2992 H2: standing window model= refuses when routing drops foreign model or hops to another model", async t => {
+  const bkLane = "bk-a-t2";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-h2", role: "lead", lane: bkLane, team };
+  const claudeImpl = {
+    id: "rn-claude-impl-h2", cwd, provider: "claude", model: "claude-sonnet-5-5", status: "idle",
+    labels: { role: "worker", profile: "Implement", team, lane: bkLane },
+  };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, claudeImpl));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; bake-off`, new Date(now - 60_000).toISOString());
+
+  // 1. Foreign model (codex + claude-sonnet-5-5): spawn-route drops claude-sonnet-5-5 and picks codex's rung (gpt-6.2-sol).
+  // Final launch model != claude-sonnet-5-5, so it must be refused.
+  await assert.rejects(
+    () => spawn({ provider: "codex", model, overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane } }),
+    refused,
+  );
+  assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+  assert.equal(posts.length, 0);
+
+  // 2. Disabled provider hop: claude disabled -> hops to antigravity-cli/gemini-4-neon, mismatching grant model=.
+  setPaseo(roster(hubAgent, implementer));
+  try {
+    writeFileSync(profilesPath, JSON.stringify({ ...profiles, providers: { disabled: [provider] } }));
+    await assert.rejects(
+      () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane } }),
+      refused,
+    );
+    assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+  } finally {
+    writeFileSync(profilesPath, JSON.stringify(profiles));
+  }
+  assert.equal(posts.length, 0);
+
+  // 3. Matching explicit pin whose final resolved launch model equals model= still succeeds.
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane } });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].model, model);
+  assert.match(audit().at(-1).text, /review-override=authorized .*auth=decision-window/);
+});

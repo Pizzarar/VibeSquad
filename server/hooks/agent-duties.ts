@@ -17,7 +17,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 
 import fs from "node:fs";
 import { createInterface } from "node:readline";
-import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
+import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, parseReviewOverrideAuth, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -1401,12 +1401,12 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
 // example, a refs array, a malformed head or a record outside scope/window grants nothing.
 async function independentDecision(
   paseo: Paseo, team: string, lane: string, ref: string, caller: string, pinnedModel = "",
-): Promise<"" | "caller" | "window"> {
-  if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return "";
+): Promise<{ kind: "caller" | "window"; model: string } | null> {
+  if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return null;
   const issued = Date.parse(ref);
   const now = Date.now();
   if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > now ||
-      now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) return "";
+      now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) return null;
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -1417,13 +1417,17 @@ async function independentDecision(
           row.agent && row.agent !== caller) {
         const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
         if (!matched) continue;
-        if (!await reviewDecisionIssuer(paseo, team, row.agent)) return "";
-        return matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
+        if (!await reviewDecisionIssuer(paseo, team, row.agent)) return null;
+        const verified = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
+        if (!verified) return null;
+        const parsed = parseReviewOverrideAuth(row.text);
+        const model = parsed && "model" in parsed ? parsed.model : "";
+        return { kind: verified, model };
       }
     }
   } catch { /* unreadable log or unavailable roster grants nothing */ }
   finally { input.destroy(); }
-  return "";
+  return null;
 }
 
 export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { refs?: string[] }): void {
@@ -3107,6 +3111,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const automatic = matchedReview && !keepCaller && (profileMatch?.explicit || roleNameHit(requestedProfileName, spawnRoles));
         const rawPin = (provider && (!automatic || !derivedFields.includes("provider"))) ||
           configuredCallerModel || rawCallerModel || (!automatic && config.model);
+        let pendingWindowModelCheck: {
+          requiredModel: string;
+          grant: { caller: string; reason: string; auth: string; ref: string; cause: string; grantModel?: string };
+          auditLabels: Labels;
+          assignedTeam: string;
+          assignedLane: string;
+        } | null = null;
         if (reviewSpawn && (rawPin || keepCaller || reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV] ||
             reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
           const caller = await reviewCaller?.().catch(() => null);
@@ -3136,12 +3147,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             authorizeDecision: (ref: string, id: string) =>
               independentDecision(paseoApi, assignedTeam, assignedLane, ref, id, pinnedModel),
           });
-          logProfileMetric(
-            { ...auditLabels, team: assignedTeam }, cwd,
-            reviewOverrideMetric(grant, target.provider, target.model, assignedLane),
-            [grant.caller], { ...grant, ...target },
-          );
-          if (grant.cause) throw reviewOverrideRefusal(grant.cause);
+          if (!grant.cause && grant.auth === "decision-window" && grant.grantModel) {
+            // H2 (idea-2992): defer audit until routing resolves the final launch model and verify it matches grant.grantModel.
+            pendingWindowModelCheck = {
+              requiredModel: grant.grantModel,
+              grant,
+              auditLabels,
+              assignedTeam,
+              assignedLane,
+            };
+          } else {
+            logProfileMetric(
+              { ...auditLabels, team: assignedTeam }, cwd,
+              reviewOverrideMetric(grant, target.provider, target.model, assignedLane),
+              [grant.caller], { ...grant, ...target },
+            );
+            if (grant.cause) throw reviewOverrideRefusal(grant.cause);
+          }
         }
         const blockedPin = [routeOverride?.model, configuredCallerModel, rawCallerModel].find(isRegionGated);
         if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
@@ -4394,6 +4416,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
         const { model: finalModel, family: finalFam, pool, role: key } = admission;
+        // H2 (idea-2992): when a standing window carries model=, verify the FINAL resolved launch model matches it.
+        if (pendingWindowModelCheck) {
+          const { requiredModel, grant, auditLabels, assignedTeam, assignedLane } = pendingWindowModelCheck;
+          const mismatch = !finalModel || finalModel !== requiredModel;
+          const finalGrant = mismatch
+            ? { caller: grant.caller, reason: grant.reason, auth: "", ref: "", cause: "invalid-decision" }
+            : { caller: grant.caller, reason: grant.reason, auth: grant.auth, ref: grant.ref, cause: "" };
+          logProfileMetric(
+            { ...auditLabels, team: assignedTeam }, cwd,
+            reviewOverrideMetric(finalGrant, admission.provider, finalModel, assignedLane),
+            [finalGrant.caller], { ...finalGrant, provider: admission.provider, model: finalModel },
+          );
+          if (mismatch) throw reviewOverrideRefusal("invalid-decision");
+        }
         if (ROUTE_POOLS[pool]?.budgetRequired) {
           const warning = await checkPoolBudget(pool, undefined, finalModel);
           if (warning) {

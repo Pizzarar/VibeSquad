@@ -79,15 +79,26 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
   const sameTeam = caller?.kind === "agent" && caller.id && team && caller.team === team;
   const id = owner ? "owner" : caller?.id || "unknown";
   let auth = "";
+  let grantModel = "";
   if (owner) auth = "owner";
   else if (sameTeam && caller.role === "lead" && caller.overlord === true) auth = "overlord";
   else if (sameTeam && reference && why) {
     const verdict = await authorizeDecision?.(reference, id);
-    if (verdict === "window") auth = "decision-window";
-    else if (verdict) auth = "decision";
+    const kind = typeof verdict === "object" && verdict ? verdict.kind : verdict;
+    if (kind === "window") {
+      auth = "decision-window";
+      if (typeof verdict === "object" && typeof verdict.model === "string" && verdict.model) grantModel = verdict.model;
+    } else if (kind) {
+      auth = "decision";
+    }
   }
   const cause = !why ? "missing-reason" : auth ? "" : reference ? "invalid-decision" : "missing-auth";
-  return { caller: id, reason: why, auth, ref: auth === "decision" || auth === "decision-window" ? reference : "", cause };
+  return {
+    caller: id, reason: why, auth,
+    ref: auth === "decision" || auth === "decision-window" ? reference : "",
+    cause,
+    ...(grantModel ? { grantModel } : {}),
+  };
 }
 
 export function reviewOverrideMetric(grant, provider, model, lane = "") {
