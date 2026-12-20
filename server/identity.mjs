@@ -891,3 +891,25 @@ export function resolveLeadWinner(candidates) {
   const pool = sortedDecided.length ? sortedDecided : [...live].sort(compare);
   return { winner: pool[0] ?? null, conflict, pending, stale, contenders };
 }
+
+/**
+ * Shared live-winner Overlord check (idea-2992 M1): true iff `issuer` is the unique live winning
+ * lead for `team`'s non-removed hub lane under `resolveLeadWinner` (excluding orphans, retired/former
+ * leads, pending handoff successors, and roster conflicts). Used at both log write time and redemption.
+ */
+export function isLiveOverlordWinner(agents, teams, team, issuer) {
+  if (!team || !issuer || !Array.isArray(agents)) return false;
+  const squad = (teams ?? []).find((t) => t?.id === team);
+  const hub = squad?.lanes?.find((l) => l.hub === true) ?? squad?.lanes?.find((l) => l.id === team);
+  if (!hub || isRemovedLane(hub)) return false;
+  const leads = agents.filter((a) => {
+    if (!a || typeof a !== "object") return false;
+    const labels = extractLabels(a);
+    if (labels.team !== team || labels.lane !== hub.id || labels.role !== "lead") return false;
+    if (/^(1|true)$/i.test(String(labels.orphan ?? "").trim())) return false;
+    if (isRetiredRole(labels.role) || /^\s*\(old\)/i.test(String(a.title ?? a.name ?? ""))) return false;
+    return true;
+  });
+  const { winner, conflict } = resolveLeadWinner(leads);
+  return !conflict && winner?.id === issuer;
+}

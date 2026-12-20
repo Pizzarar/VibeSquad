@@ -710,3 +710,87 @@ test("idea-2992 M3: Tier A weakest-line floor refuses weakest-line pins on non-s
   assert.equal(posts.length, 2);
   assert.equal(posts[1].model, model);
 });
+
+// Round 3 M1: write-time authority stamp must use the same live-winner Overlord check as redemption
+// (excluding pending handoff successors and roster conflicts).
+test("idea-2992 R3 M1: write-time Overlord stamp rejects pending handoff successor and roster conflict", async t => {
+  const http = await import("node:http");
+  const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+
+  const pred = {
+    id: "rn-hub-pred", title: "★ Hub1 · Overlord", status: "idle",
+    labels: { team, lane: team, role: "lead", ord: "1" },
+  };
+  const succ = {
+    id: "rn-hub-succ", title: "★ Hub2 · Overlord", status: "idle",
+    labels: { team, lane: team, role: "lead", ord: "2", "vs.handoff-from": pred.id },
+  };
+  const tieA = {
+    id: "rn-hub-tie-a", title: "★ Hub · A", status: "idle",
+    labels: { team, lane: team, role: "lead" },
+  };
+  const tieB = {
+    id: "rn-hub-tie-b", title: "★ Hub · B", status: "idle",
+    labels: { team, lane: team, role: "lead" },
+  };
+
+  let rosterList = [pred, succ];
+  const callerByToken = new Map([
+    ["tok-pred", { id: pred.id, team, lane: team, role: "lead", overlord: true }],
+    ["tok-succ", { id: succ.id, team, lane: team, role: "lead", overlord: true }],
+    ["tok-tie-a", { id: tieA.id, team, lane: team, role: "lead", overlord: true }],
+  ]);
+  const backend = {
+    verifyAgent: async (c) => (c?.token ? callerByToken.get(c.token) ?? null : null),
+    listAgents: async () => rosterList,
+  };
+  const api = createVibesquadMiddleware(home, { backend });
+  const srv = http.createServer((req, res) => api(req, res, () => { res.statusCode = 404; res.end("no"); }));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }));
+  const port = srv.address().port;
+
+  const postLog = async (endpoint, id, token, text) => {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-vs-agent-id": id,
+        "x-vs-agent-token": token,
+      },
+      body: JSON.stringify({ teamId: team, team, laneId: team, lane: team, type: "decision", text }),
+    });
+    assert.equal(res.status, 200, `${endpoint} failed: ${await res.clone().text()}`);
+    const body = await res.json();
+    return body.entry ?? body;
+  };
+
+  const until4h = new Date(Date.now() + 4 * 60 * 60_000).toISOString();
+  const winText = `review-override-auth lanes=feat* until=${until4h} model=${model}; m1-test`;
+
+  // 1. Pending handoff successor must NOT receive reviewOverrideAuthority stamp on /vs-log or /log.
+  const succVsLog = await postLog("/__vibesquad/vs-log", succ.id, "tok-succ", winText);
+  assert.equal(succVsLog.reviewOverrideAuthority, undefined);
+  const succLog = await postLog("/__vibesquad/log", succ.id, "tok-succ", winText);
+  assert.equal(succLog.reviewOverrideAuthority, undefined);
+
+  // 2. Live predecessor (the unique settled winner during pending handoff) DOES receive the stamp.
+  const predVsLog = await postLog("/__vibesquad/vs-log", pred.id, "tok-pred", winText);
+  assert.equal(predVsLog.reviewOverrideAuthority, "overlord");
+
+  // 3. Roster conflict (two tied hub leads): neither receives the stamp.
+  rosterList = [tieA, tieB];
+  const tieVsLog = await postLog("/__vibesquad/vs-log", tieA.id, "tok-tie-a", winText);
+  assert.equal(tieVsLog.reviewOverrideAuthority, undefined);
+  const tieLog = await postLog("/__vibesquad/log", tieA.id, "tok-tie-a", winText);
+  assert.equal(tieLog.reviewOverrideAuthority, undefined);
+
+  // 4. Even after pred retires and succ becomes sole live winner, succ's earlier unstamped decision is refused at redemption.
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(succ, implementer));
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: succVsLog.ts }),
+    refused,
+  );
+  assert.equal(posts.length, 0);
+});

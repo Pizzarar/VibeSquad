@@ -145,7 +145,7 @@ import {
   writePushSubscriptions,
 } from "./push.mjs";
 import { removeTeamWorktrees, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
-import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
+import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, isLiveOverlordWinner, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   DEFAULT_PROFILES,
@@ -509,8 +509,7 @@ export function agentLogFields(caller, { type, refs, closes }) {
   const list = Array.isArray(refs) ? refs.map(String) : [];
   if (type === "you" || type === LEGACY_USER_TYPE) throw forbidden(`log type "${type}" is the owner's; an agent cannot write it`);
   if (caller.role === "lead" || caller.role === "brainstorm") {
-    const reviewOverrideAuthority = type === "decision" && caller.role === "lead" && caller.overlord === true ? "overlord" : undefined;
-    return { agent: caller.id, type, refs: list, ...(reviewOverrideAuthority ? { reviewOverrideAuthority } : {}) };
+    return { agent: caller.id, type, refs: list };
   }
   if (caller.digest) {
     if (type !== "done" && type !== "metric") throw forbidden(`a digest worker may only log done or metric, not ${type}`);
@@ -525,6 +524,26 @@ export function agentLogFields(caller, { type, refs, closes }) {
   // G2: the same schedule-spawned worker may close its own needs-you (`vs log decision "<why>" --closes`); refs = itself.
   if (type === "decision" && caller.schedule && closes != null && closes !== "") return { agent: caller.id, type, refs: [caller.id] };
   throw forbidden(`a worker may only log done, blocker or metric, not ${type}; put it in your final message for your lead`);
+}
+
+/**
+ * idea-2992 M1: stamp `reviewOverrideAuthority` at log write time using the exact same unique
+ * live-winner Overlord check (`isLiveOverlordWinner` / `resolveLeadWinner`) enforced at redemption.
+ * Pending handoff successors and leads in a roster conflict do not receive the stamp; roster lookup
+ * failures fail closed.
+ */
+export async function resolveReviewOverrideAuthority(caller, req, { type, teamId, backend, teams, rootDir } = {}) {
+  if (type !== "decision") return undefined;
+  if (!caller) return callerOf(req)?.kind === "owner" ? "owner" : undefined;
+  if (caller.role !== "lead" || caller.overlord !== true) return undefined;
+  let agents;
+  try {
+    agents = await (backend ?? sharedRunnerBackend()).listAgents();
+  } catch {
+    return undefined;
+  }
+  const teamList = teams ?? loadTeamsRegistry(rootDir);
+  return isLiveOverlordWinner(agents, teamList, String(teamId ?? caller.team ?? ""), caller.id) ? "overlord" : undefined;
 }
 
 /**
@@ -957,7 +976,7 @@ async function handleLog(req, res, opts = {}) {
       if (!t) return sendJson(res, 400, { error: "empty text" });
       if (t.length > 240) return sendJson(res, 400, { error: `text is ${t.length} chars, limit 240` });
       const who = caller ? agentLogFields(caller, { type, refs }) : { agent: String(agent), type, refs: Array.isArray(refs) ? refs.map(String) : [] };
-      const reviewOverrideAuthority = caller ? who.reviewOverrideAuthority : (who.type === "decision" && callerOf(req)?.kind === "owner" ? "owner" : undefined);
+      const reviewOverrideAuthority = await resolveReviewOverrideAuthority(caller, req, { type: who.type, teamId: String(team), backend: opts.backend });
       await drainedFeedbackGate(caller, who.type, t, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, t, opts.backend); // idea-883: text + server-attested reviewer verdict
       const { entry } = appendVsLogEntry({
@@ -1683,7 +1702,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       const text = String(body.text ?? (type === "needs-you" ? body.summary : "") ?? "").trim();
       if (!text) return sendJson(res, 400, { ok: false, error: "empty text" });
       const who = caller ? agentLogFields(caller, { type, refs: body.refs, closes: body.closes }) : { agent: body.agent || body.agentId || loadUserSettings().userName, type, refs: body.refs };
-      const reviewOverrideAuthority = caller ? who.reviewOverrideAuthority : (who.type === "decision" && callerOf(req)?.kind === "owner" ? "owner" : undefined);
+      const reviewOverrideAuthority = await resolveReviewOverrideAuthority(caller, req, { type: who.type, teamId, backend: opts.backend, rootDir });
       // G2: `closes` (decision only, a verified agent only) is checked against the open items before anything is written.
       const close = body.closes != null && body.closes !== ""
         ? await resolveLogClose({ caller, type: who.type, closes: body.closes, teamId, backend: opts.backend ?? sharedRunnerBackend(), teams: loadTeamsRegistry(rootDir) })

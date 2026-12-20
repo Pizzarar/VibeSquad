@@ -34,6 +34,7 @@ import {
   isDigestAgent as isDigestIdentity,
   isRetiredAgent,
   isLiveAgent,
+  isLiveOverlordWinner,
   isRemovedLane,
   formatDisplayTitle,
   isRetiredRole,
@@ -1385,15 +1386,9 @@ function doneLoggedSince(team: string, ref: string, sinceMs: number, slackMs = 1
 // Never treat a runner id as an owner name, or infer authority from the log lane.
 async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string): Promise<boolean> {
   if (!issuer.startsWith("rn-")) return issuer === "owner" || issuer === loadUserSettings().userName;
-  const squad = loadTeams().find(t => t.id === team);
-  const hub = squad?.lanes?.find(l => l.hub === true) ?? squad?.lanes?.find(l => l.id === team);
-  if (!paseo || !hub || isRemovedLane(hub)) return false;
+  if (!paseo) return false;
   const { entries } = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true } });
-  const leads = entries.map((e: { agent: AgentSnap }) => e.agent).filter((a: AgentSnap) =>
-    a.labels?.team === team && a.labels.lane === hub.id && a.labels.role === "lead" &&
-    !/^(1|true)$/i.test(String(a.labels.orphan ?? "").trim()) && !isFormerLeadSnap(a));
-  const { winner, conflict } = resolveLeadWinner(leads);
-  return !conflict && winner?.id === issuer;
+  return isLiveOverlordWinner(entries.map((e: { agent: AgentSnap }) => e.agent), loadTeams(), team, issuer);
 }
 
 // Match the exact ISO timestamp and a typed review-override-auth record (idea-2947 / idea-2992,
