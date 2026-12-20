@@ -56,11 +56,15 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
         const why = `writer=${writer} capped=${capped.join("+") || "none"} stakes=${stakes || "normal"}`;
         const r = route(writer, capped, stakes);
         const tier = stakesTier(stakes) ?? "mid";
-        const eligible = CHAIN_FAMS.filter(f => routesOfFamily(f).some(pool =>
-          rungModels(DEFAULT_TIER_LADDER[pool]?.[tier]).some(({ model }) =>
-            reviewFamilyOf(pool, model) === f && automaticRung(pool, tier, "review", model))));
+        const eligibleAt = (t) => CHAIN_FAMS.filter(f => routesOfFamily(f).some(pool =>
+          rungModels(DEFAULT_TIER_LADDER[pool]?.[t]).some(({ model }) =>
+            reviewFamilyOf(pool, model) === f && automaticRung(pool, t, "review", model))));
+        const eligible = eligibleAt(tier);
         // One cap stops every lineage on that meter.
-        const up = eligible.filter(f => f !== writer && routesOfFamily(f).some(p => !capsOf(capped).includes(p)));
+        const upAt = (fams) => fams.filter(f => f !== writer && routesOfFamily(f).some(p => !capsOf(capped).includes(p)));
+        let up = upAt(eligible);
+        // idea-2951: a mechanical Review with no independent cheap route steps up to the mid tier once.
+        if (!up.length && tier === "cheap") up = upAt(eligibleAt("mid"));
         if (up.length) {
           // (1) a reviewer is found whenever >= 1 other family is up, and it is one of the up families (never the writer's).
           assert.equal(r.reviewWaits, undefined, why);

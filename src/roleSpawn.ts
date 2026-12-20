@@ -202,16 +202,26 @@ function checkOverride(override: Override, ladder: LadderLike | undefined, stake
   return { model };
 }
 
-export function landingPick(
-  role: RoleLike,
-  ladder: LadderLike | undefined,
-  stakes: string,
-  opts: { reviewableWriters?: QuotaCaps["reviewableWriters"]; margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
-): { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string } {
+type LandingOpts = { reviewableWriters?: QuotaCaps["reviewableWriters"]; margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string };
+type Landing = { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string };
+
+export function landingPick(role: RoleLike, ladder: LadderLike | undefined, stakes: string, opts: LandingOpts = {}): Landing {
+  const pick = landingPickAt(role, ladder, stakes, opts, stakes);
+  // idea-2951 (server/role-route.mjs resolveRoute): an unpinned mechanical Review with no live cheap route
+  // walks the role's own tier (top -> mid) once, so a capped cheap reviewer never parks ordinary work.
+  if (stakes !== "mechanical" || opts.override || !isReviewRoleKey(role, opts.roleKey) || (pick.provider && !pick.allCapped)) return pick;
+  const roleTier = tierFor(role, "normal");
+  if (roleTier === "cheap") return pick;
+  const up = landingPickAt(role, ladder, stakes, opts, "normal");
+  return up.provider && !up.allCapped ? { ...up, via: `review step-up (${roleTier})` } : pick;
+}
+
+/** `walkStakes` picks the tier and walk order; `stakes` keeps the interruptible / reviewer-coverage view. */
+function landingPickAt(role: RoleLike, ladder: LadderLike | undefined, stakes: string, opts: LandingOpts, walkStakes: string): Landing {
   const disabled = new Set(opts.disabled);
   const ov = opts.override && !disabled.has(opts.override.provider) ? opts.override : null;
   const capped = opts.capped ?? [];
-  const choices = roleChoices(role, ladder, stakes, opts.roleKey, opts.lane);
+  const choices = roleChoices(role, ladder, walkStakes, opts.roleKey, opts.lane);
   const { candidateOf } = choices;
   const covered = REVIEWABLE_ROLES.has(choices.roleKey)
     ? opts.reviewableWriters?.[stakes] ?? opts.reviewableWriters?.normal
@@ -237,7 +247,7 @@ export function landingPick(
       return { provider: ov.provider, model: overrideModel, via: `refused (${providerName(ov.provider)} capped)`, allCapped: false, refused: true };
     }
   }
-  const providers = effectiveWalkOrder(role, ladder, stakes, opts.roleKey).filter(p => !disabled.has(p));
+  const providers = effectiveWalkOrder(role, ladder, walkStakes, opts.roleKey).filter(p => !disabled.has(p));
   if (!providers.length && !ov && disabled.size) {
     return { provider: "", model: "", via: "refused (provider disabled)", allCapped: false, refused: true };
   }

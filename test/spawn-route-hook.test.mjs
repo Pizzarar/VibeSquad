@@ -106,13 +106,6 @@ function harness(overrides = {}) {
 }
 
 const LABELS = (profile, extra = {}) => ({ profile, team: "vibesquad", lane: "vibesquad", role: "worker", ...extra });
-// Only two cheap automatic Review families. With the other capped, an
-// old-name writer pin cannot start, even though its own quota is open.
-function strandedPin(name, caps, stakes) {
-  return stakes === "mechanical" && !a2Rerouted(name, caps)
-    && ["implement", "planner", "work-order", "art-painter"].includes(legacyProfileRole(name)?.role)
-    && (caps.includes(C) || caps.includes(A));
-}
 const capMap = (caps) => Object.fromEntries(caps.map((f) => [f, { capped: true }]));
 const landed = (out) => ({
   provider: out.config.provider,
@@ -139,12 +132,15 @@ test(
             const topOnlyFallback = legacyProfileRole(name)?.role === "art-director" && caps.includes(A)
               && expected.provider === C && normalizeStakes(s) === "normal";
             if (topOnlyFallback || (caps.includes(expected.provider) && !a2Rerouted(name, caps))) {
+              if (/review/i.test(name) && !normalizeStakes(s).startsWith("tierA-")) {
+                // idea-2951: a capped old Review name at ordinary stakes takes the unpinned Review role route.
+                const out = await pending.catch(e => assert.fail(`${at}: ${e.message}`));
+                const pool = String(out.labels[ROUTE_LABEL]).match(/\bfamily=(\S+)/)?.[1] ?? out.config.provider;
+                assert.ok(!caps.includes(pool), `${at}: ${pool} ${out.labels[ROUTE_LABEL]}`);
+                n++;
+                continue;
+              }
               await assert.rejects(pending, { code: /review/i.test(name) ? "REVIEW_WAITS_WRITER_FAMILY" : "NO_ELIGIBLE_POOL" }, at);
-              n++;
-              continue;
-            }
-            if (strandedPin(name, caps, s) || (a2Rerouted(name, caps) && caps.includes(A) && caps.includes(C) && !normalizeStakes(s).startsWith("tierA-"))) {
-              await assert.rejects(pending, { code: "NO_ELIGIBLE_REVIEWER" }, at);
               n++;
               continue;
             }
@@ -221,7 +217,7 @@ test(
 );
 
 test(
-  "R2: mechanical text routes through Helium Medium, Go Flash, then refuses a stranded Haiku",
+  "R2: mechanical text routes through Helium Medium, Go Flash, then a Haiku writer admitted via the mid-tier Review step-up (idea-2951)",
   withEnv(async () => {
     const cases = [
       [[], row(A, "gemini-helium-medium", "medium", "accept-edits"), "reason=ladder tier=cheap role=implement why=ladder"],
@@ -231,12 +227,7 @@ test(
     for (const [caps, want, metric] of cases) {
       const h = harness({ cappedProviders: capMap(caps) });
       try {
-        const pending = h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "mechanical" }) });
-        if (caps.length === 2) {
-          await assert.rejects(pending, { code: "NO_ELIGIBLE_REVIEWER" });
-          continue;
-        }
-        const out = await pending;
+        const out = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "mechanical" }) });
         assert.deepEqual(landed(out), want, `caps=[${caps}]`);
         assert.deepEqual([out.labels.profile, out.labels.tier, out.labels.stakes], ["Implement", "cheap", "mechanical"], `caps=[${caps}]`);
         assert.match(out.labels[ROUTE_LABEL], new RegExp(`^stakes=mechanical model=${want.model} effort=${want.effort} ${metric}$`), `caps=[${caps}]`);
@@ -548,10 +539,8 @@ test(
         for (const name of names) {
           for (const s of STAKES_VALUES) {
             const pending = h.spawn({ provider: "claude" }, { labels: LABELS(name, { stakes: s, ...OV(A, "gemini-4-neon") }) });
-            if (strandedPin(name, caps, s)) {
-              await assert.rejects(pending, { code: "NO_ELIGIBLE_REVIEWER" }, name);
-              continue;
-            }
+            // idea-2951: a mechanical old-name writer pin with the other cheap Review family capped is no longer
+            // stranded (NO_ELIGIBLE_REVIEWER): its Review steps up to the mid tier, so it runs today's walk.
             const out = await pending;
             assert.deepEqual(landed(out), today(name, caps, s), `${name} caps=[${caps}] stakes=${s}`);
             assert.doesNotMatch(String(out.labels[ROUTE_LABEL]), /reason=override/, name);
@@ -1092,8 +1081,14 @@ test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's 
   // A capped preferred family fails over along the role's own list (agy-claude first), reason says so.
   const capped = roleSpawnProfile("Implement", { prefer: A, caps: [A] });
   assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], [A, "claude-sonnet-5-5-medium", AGY, "failover"]);
-  const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY, "codex", OPENCODE_GO_POOL] });
-  assert.equal(capped2.refusal.code, "NO_ELIGIBLE_REVIEWER");
+  // idea-2951: no independent Review family left -> an ordinary writer is admitted for a marked self-review;
+  // Tier A still refuses (hard gate: Tier A review independence).
+  const stranded = [A, AGY, "codex", OPENCODE_GO_POOL];
+  const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: stranded });
+  assert.deepEqual([capped2.refusal, capped2.profile.provider, capped2.route.reviewAdmission], [undefined, C, "self-review"]);
+  for (const stakes of ["tierA-invariant", "tierA-security"]) {
+    assert.equal(roleSpawnProfile("Implement", { prefer: A, caps: stranded, stakes }).refusal.code, "NO_ELIGIBLE_REVIEWER", stakes);
+  }
   // Stakes still pick the tier on the preferred family; the shared ROLE_TABLE is never mutated.
   assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "medium");
   assert.deepEqual(ROLE_TABLE.implement.providers, [A, C, "opencode-go", "codex"]);
@@ -1290,34 +1285,41 @@ test("fuzzy failover applies the same provider and model that admission reserves
   } finally { stop(); }
 }));
 
-test("W1: move a writer off the last Review family, refuse a pin and a stranded chain", withEnv(async ({ profilesPath, vsHome }) => {
+test("W1: move a writer off the last Review family; idea-2951 admits a pin and a stranded chain for self-review (Tier A refuses)", withEnv(async ({ profilesPath, vsHome }) => {
   const h = harness({ cappedProviders: {} });
+  const selfReview = (out, at) => {
+    assert.equal(out.config.provider, "codex", at);
+    assert.equal(out.labels["vs.review-admission"], "self-review", at);
+  };
   try {
     const review = { ...ROLE_TABLE.review, providers: ["codex"] };
     saveRoles({ review, implement: { ...ROLE_TABLE.implement, providers: ["codex", A] } }, profilesPath);
     const out = await h.spawn({ provider: C }, { labels: LABELS("Implement") });
     assert.notEqual(out.config.provider, "codex");
     assert.match(out.labels[ROUTE_LABEL], /reason=review-coverage/);
-    await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", OV("codex")) }), { code: "NO_ELIGIBLE_REVIEWER" });
+    selfReview(await h.spawn({ provider: C }, { labels: LABELS("Implement", OV("codex")) }), "pin");
     saveRoles({ review, implement: { ...ROLE_TABLE.implement, providers: ["codex"] } }, profilesPath);
-    await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement") }), { code: "NO_ELIGIBLE_REVIEWER" });
+    selfReview(await h.spawn({ provider: C }, { labels: LABELS("Implement") }), "stranded chain");
+    // Tier A keeps the refusal (hard gate: Tier A review independence).
+    for (const stakes of ["tierA-invariant", "tierA-security"]) {
+      await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes }) }), { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" }, stakes);
+    }
 
-    // A legacy profile with a caller override bypasses role routing.
-    await assert.rejects(h.spawn({
+    // A legacy profile with a caller override bypasses role routing; the final admission admits it too.
+    selfReview(await h.spawn({
       provider: "codex", model: DEFAULT_TIER_LADDER.codex.mid.model,
-    }, { labels: LABELS("Work Order - DSP", { "profile-override": "1" }) }),
-    { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" });
+    }, { labels: LABELS("Work Order - DSP", { "profile-override": "1" }) }), "legacy override");
 
-    const metrics = readFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"), "utf8")
-      .trim().split("\n").map(JSON.parse)
-      .filter(entry => entry.type === "metric" && entry.text.startsWith("reviewer-ineligible="))
-      .map(entry => entry.text);
-    assert.deepEqual(metrics, [
+    const lines = readFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"), "utf8")
+      .trim().split("\n").map(JSON.parse).filter(entry => entry.type === "metric").map(entry => entry.text);
+    assert.deepEqual(lines.filter(t => t.startsWith("reviewer-ineligible=")), [
       "reviewer-ineligible=codex action=rerouted",
       "reviewer-ineligible=codex action=refused",
       "reviewer-ineligible=codex action=refused",
-      "reviewer-ineligible=codex action=refused",
     ]);
+    const admitted = lines.filter(t => t.startsWith("review-admission: admitted writer=codex"));
+    assert.equal(admitted.length, 3, lines.join("\n"));
+    for (const t of admitted) assert.match(t, /reason=no-independent-reviewer mode=self-review spot-check=after-merge$/);
   } finally {
     h.stop?.();
   }
@@ -1415,7 +1417,11 @@ test("W1 admits a Codex writer while an independent Review pool has temporary he
     now = Date.parse("2026-12-17T07:00:00.000Z");
     assert.equal((await spawn()).config.provider, "codex");
     now = Date.parse("2026-12-19T22:32:05.000Z");
-    await assert.rejects(spawn(), { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" });
+    // idea-2951: headroom gone -> admitted for a marked self-review, not refused; Tier A still refuses.
+    const out = await spawn();
+    assert.deepEqual([out.config.provider, out.labels["vs.review-admission"]], ["codex", "self-review"]);
+    await assert.rejects(h.spawn({ provider: "codex" }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) }),
+      { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" });
   } finally {
     h.stop();
   }
