@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// idea-2832 / idea-2943: `env` and `printenv` for a Review worker (runner/git-guard.mjs readOnlyGitShimDir writes the shims that
-// exec this). A dump (`env`, `env -u X`, `printenv`) prints every variable with secret values redacted (redactEnvLine).
-// `printenv NAME` prints one value, redacted when NAME or the value is a secret. `env [NAME=v] cmd ...` runs the real env
-// unchanged. Hard gate guarded (R0): secrets. Not a sandbox: a program that reads its own environment sees it.
+// idea-2832 / idea-2943: `env` and `printenv` for a Review worker (runner/git-guard.mjs envRedactShimDir / readOnlyGitShimDir
+// write the shims that exec this). A dump (`env`, `env -u X`, `printenv`) prints every variable with secret values redacted
+// (redactEnvLine). `printenv NAME` prints one value, redacted when NAME or the value is a secret. `env [NAME=v] cmd ...` runs
+// the real env unchanged. Hard gate guarded (R0): secrets. Not a sandbox: a program that reads its own environment sees it.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -11,22 +11,23 @@ import { fileURLToPath } from 'node:url';
 export const ENV_SHIM_MARKER = 'VibeSquad Review env redaction shim';
 const REDACTED = '<redacted by VibeSquad Review>';
 
-/** Env var names whose values are secrets (VS_AGENT_TOKEN, *_API_KEY, GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY ...). */
-export const SECRET_ENV_NAME = /(?:^|_)(?:TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|APIKEY|CREDENTIALS?|COOKIE|AUTH|PAT)(?:_|$)|_KEY$|^(?:API|ACCESS|PRIVATE|SECRET)_?KEY/i;
-/** Values that look like a credential whatever their name. */
-const SECRET_VALUE = /^(?:sk-|sk_|rk_|ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|ASIA[0-9A-Z]{8}|AIza|xai-|ya29\.|npm_)|^eyJ[\w-]{8,}\.[\w-]{8,}\./;
+/** Env var names whose values are secrets (VS_AGENT_TOKEN, *_API_KEY, PGPASSWORD, FOO_PASSPHRASE, ACCESSTOKEN ...). */
+export const SECRET_ENV_NAME = /(?:TOKEN|SECRET|PASSWORD|PASSPHRASE|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|COOKIE|OAUTH)|(?:^|_)(?:AUTH|PAT)(?:_|$)|_KEY$/i;
+/** Values that look like a credential anywhere in the value (including `Bearer ghp_...` and multiline values). */
+const SECRET_VALUE = /\b(?:sk-|sk_|rk_|ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|ASIA[0-9A-Z]{8}|AIza|xai-|ya29\.|npm_|eyJ[\w-]{8,}\.[\w-]{8,}\.)/;
 
 export const isSecretEnvName = (name) => SECRET_ENV_NAME.test(String(name ?? ''));
 export const isSecretValue = (value) => SECRET_VALUE.test(String(value ?? ''));
 
-/** One `NAME=value` env line with a secret value replaced (by name, by value shape, or a URL's password). */
+/** One `NAME=value` env line with a secret value replaced (by name, by value shape, or URL credentials). */
 export function redactEnvLine(line) {
   const eq = line.indexOf('=');
   if (eq <= 0) return line;
   const name = line.slice(0, eq);
   const value = line.slice(eq + 1);
   if (isSecretEnvName(name) || isSecretValue(value)) return `${name}=${REDACTED}`;
-  return `${name}=${value.replace(/(\b[a-z][\w+.-]*:\/\/[^\s:/@]+:)[^\s@/]+@/gi, '$1<redacted>@')}`;
+  return `${name}=${value.replace(/(\b[a-z][\w+.-]*:\/\/)(?:([^\s:/@]+):)?[^\s@/]+@/gi, (_, scheme, user) =>
+    (user ? `${scheme}${user}:<redacted>@` : `${scheme}<redacted>@`))}`;
 }
 
 /** The real `name` on PATH: the first that is not a redaction shim (falls back to /usr/bin, /bin). */

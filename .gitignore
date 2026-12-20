@@ -25,6 +25,8 @@ docs/UPSTREAM_ISSUES.md
 build-stamp.json
 # generated read-only worker git shims (runner/git-guard.mjs readOnlyGitShimDir)
 runner/.read-only-git/
+# generated Review env-redaction shims (runner/git-guard.mjs envRedactShimDir)
+runner/.env-redact-shim/
 
 # raw live data dumps from reviewers (personal paths)
 artifacts/**/data/

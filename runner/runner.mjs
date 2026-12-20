@@ -16,7 +16,7 @@ import { acquireWorktreeRunLock, pidAlive as defaultPidAlive, WORKTREE_CLEANUP_B
 import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
-import { applyGitShim, applyReadOnlyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, isWorkerAgent } from './git-guard.mjs';
+import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, isWorkerAgent } from './git-guard.mjs';
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
@@ -103,7 +103,7 @@ export function validateCreate({ model, cwd, meta = {} }) {
 // so every agent id/team/lane/role is overwritten from its own meta. The per-agent token (X1a) is set from the runner's
 // memory only, and an inherited one (the runner was started from an agent's shell) is always dropped first: a child
 // never carries another agent's token. Workers also get the provider-neutral git gate on PATH (idea-888).
-export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir, provider = meta.provider, readOnlyShimOpts } = {}) {
+export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir, provider = meta.provider, envRedactShimOpts } = {}) {
   const env = { ...base, VS_AGENT_ID: id, PASEO_AGENT_ID: id };
   stripProviderEnv(provider, env);
   delete env.VS_AGENT_TOKEN;
@@ -127,12 +127,13 @@ export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentD
   applyBrowserShim(env, { worker });
   applyGitShim(env, { worker });
   if (worker) Object.assign(env, workerBrowserEnv(env, { shimDir: BROWSER_SHIM_DIR }));
-  // idea-2832: a Review / UX Review worker of any family gets the read-only git + env-redaction shims first on PATH.
-  // R0 gates: git writes, secrets. Throws when the shim cannot be written (fail closed).
+  // idea-2832: a Review / UX Review worker of any family gets the env/printenv redaction shims first on PATH
+  // (without VS_GIT_READ_ONLY so tests that run git init/commit in temp dirs succeed; readOnlyWorker in acp.mjs
+  // installs applyReadOnlyGitShim separately). R0 gate: secrets. Throws when the shim cannot be written (fail closed).
   delete env[GIT_READ_ONLY_ENV];
   if (worker && isReviewProfile(meta.profile ?? meta.labels?.profile)) {
     env.GIT_OPTIONAL_LOCKS = '0';
-    applyReadOnlyGitShim(env, readOnlyShimOpts);
+    applyEnvRedactShim(env, envRedactShimOpts);
   }
   return env;
 }
