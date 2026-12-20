@@ -10,6 +10,7 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
 import path from "node:path";
 import { isRunnerId } from "../backend/runner-backend.mjs";
+import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
 import { fetchWithLocalToken, localTokenPath, readLocalToken } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
@@ -1458,6 +1459,9 @@ async function watchTool(ctx, args = {}) {
       if (e?.status === 404 || /not[ _-]?found|no such agent|unknown agent|\b404\b/i.test(String(e?.message ?? e))) rec = null;
     }
     if (!rec) throw new Error(`cannot watch unknown agent "${ref}" (no runner record; check the id with \`vs list\`)`);
+    // @Dra M3b fix5 H1: a mock seat's transcript is owner-only; a watch would carry its final text in the completion ping.
+    // (A fail-open watch armed during a runner outage still only ever reads the stub: RunnerBackend.fetchAgentTimeline.)
+    if (rec !== true && isSeatTranscript(rec)) throw new Error(`cannot watch "${ref}": it is a mock seat (owner-only transcript)`);
     items.push({ kind: "agent", ref });
   }
   // Bind to the verified caller even when a hub lead names a different notification owner.
@@ -1520,7 +1524,7 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
-    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes with exact text review-override-auth caller=<agent-id> lane=<lane-id>). Returns {id, title}.",
+    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes whose text is the record review-override-auth caller=<agent-id> lane=<lane-id>, optionally followed by `; <note>`; issue it with vs log decision --override-caller <id> --override-lane <lane>). Returns {id, title}.",
     inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM, promiseRef: PROMISE_REF_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },

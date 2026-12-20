@@ -1,4 +1,4 @@
-import { WORKER_PREFIX_LABEL, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, workerPrefixUnit } from "../exp-worker-prefix.mjs";
+import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
@@ -17,7 +17,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 
 import fs from "node:fs";
 import { createInterface } from "node:readline";
-import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
+import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideAuthMatches, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -56,6 +56,8 @@ import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
+import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
+import { SEAT_PROVIDER } from "../mock-seat.mjs";
 import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
@@ -168,6 +170,7 @@ const PROVIDERS: Readonly<Partial<Record<string, {
   id: string;
   featureValues?: Record<string, string>;
   legacyApprovalPolicies?: readonly string[];
+  textOnlySeat?: boolean;
 }>>> = registryProviders;
 
 /** idea-419: stands in for forwarded text when the host-path redactor throws (never forward raw). */
@@ -1398,14 +1401,15 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
   return !conflict && winner?.id === issuer;
 }
 
-// Match the exact ISO timestamp and entire directive. A quoted example, a refs
-// array or a decision for a different caller or target lane grants nothing.
+// Match the exact ISO timestamp and a typed review-override-auth record (idea-2947,
+// route-override.mjs parseReviewOverrideAuth): a trailing "; note" is ignored, but a
+// quoted example, a refs array, a malformed head or a record for a different caller
+// or target lane grants nothing.
 async function independentDecision(paseo: Paseo, team: string, lane: string, ref: string, caller: string): Promise<boolean> {
   if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
   const issued = Date.parse(ref);
   if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > Date.now() ||
       Date.now() - issued >= REVIEW_DECISION_TTL_MS) return false;
-  const directive = `review-override-auth caller=${caller} lane=${lane}`;
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -1413,7 +1417,7 @@ async function independentDecision(paseo: Paseo, team: string, lane: string, ref
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
-          row.agent && row.agent !== caller && row.text === directive) {
+          row.agent && row.agent !== caller && reviewOverrideAuthMatches(row.text, caller, lane)) {
         return await reviewDecisionIssuer(paseo, team, row.agent) && Date.now() - issued < REVIEW_DECISION_TTL_MS;
       }
     }
@@ -2666,6 +2670,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
       const hint = String(labels.profile ?? "").trim();
       if (!hint) return;
+      if (isSeatTranscript({ labels })) return; // @Dra M3b fix5 L1: a mock seat keeps the dispatcher's pinned rung (before() skips it too)
       let match = matchStoredProfile(hint, undefined, undefined, undefined, undefined, labels.lane || labels.lead);
       // P5c: a label-only role-name spawn (profile=review, no stored profile of that name) that before(agent.create) never
       // routed (no `tier` stamp, not runner-configured) is held to the role route, as a named profile is. A spawn that
@@ -3007,6 +3012,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
         const callerLane = String(rawReqLabels?.lane || rawReqLabels?.lead || "").trim(); // legacy `lead` label = lane; // before identity resolution rewrites it from cwd
         const reqLabels: Labels = { ...(rawReqLabels ?? {}) };
+        // @Dra M3b fix5 L1: a mock seat (server/mock-seat.mjs) arrives pinned to the Claude text-only Implement rung. Its
+        // `profile: Implement` label must not re-route it (an explicit-profile override swapped its model, and on alternation
+        // its provider to one with no text-only mode, so the seat failed). It is no lane member and holds no dispatch slot:
+        // pass it through untouched. Fail closed: a seat on any other provider is refused here (the runner refuses it too).
+        if (isSeatTranscript({ labels: rawReqLabels })) {
+          const seatProvider = String(config?.provider ?? (request as any).provider ?? "").trim();
+          if (PROVIDERS[seatProvider]?.textOnlySeat !== true) throw new Error(`a mock seat must run on ${SEAT_PROVIDER ?? "a text-only provider"} (text-only), not "${seatProvider || "(none)"}"`);
+          return undefined;
+        }
         const rawRole = (reqLabels.role || config?.role || env?.VS_ROLE || "").trim().toLowerCase();
         const title: string = config?.title ?? (request as any).title ?? (request as any).name ?? "";
         const cwd: string = config?.cwd ?? (request as any).cwd ?? "";
@@ -4095,7 +4109,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         st.team = spawnTeamId;
         st.lane = explicitLane;
         const workerPrefixMode = process.env.VS_WORKER_PREFIX_ARM;
-        const prefixUnit = workerPrefixUnit({
+        // E4 owner trial: sticky labels, checked FIRST. A trial-labelled request never enters formal assignment.
+        const trialLabeled = [reqLabels[WORKER_PREFIX_TRIAL_LABEL], config.labels?.[WORKER_PREFIX_TRIAL_LABEL]].some((v) => v !== undefined);
+        const prefixUnit = trialLabeled ? "" : workerPrefixUnit({
           mode: workerPrefixMode, role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
           team: spawnTeamId, lane: crunchLane,
           workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
@@ -4110,6 +4126,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           } catch (err) {
             log(`worker prefix roster unavailable: ${err}`);
           }
+        }
+        // Owner trial: FRESH spawns only (prompt not composed yet). Carried requests are hands-off.
+        const trialUnit = !renderedArm && !workerPrefixArm && !prefixUnit && readWorkerPrefixTrial() ? workerPrefixTrialUnit({
+          role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
+          team: spawnTeamId, lane: crunchLane,
+          workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
+        }) : "";
+        if (trialUnit && !trialLabeled) {
+          const trialLabels = { [WORKER_PREFIX_TRIAL_LABEL]: WORKER_PREFIX_TRIAL_VALUE, [WORKER_PREFIX_TRIAL_UNIT_LABEL]: trialUnit };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...trialLabels };
+          if (config.labels) next.labels = { ...(next.labels ?? config.labels), ...trialLabels };
+          changed = true;
         }
         // Re-evaluate carried labels on retries, including when the experiment is disabled.
         if (!workerPrefixArm && [WORKER_PREFIX_LABEL, WORKER_PREFIX_UNIT_LABEL]
@@ -4131,13 +4159,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
         const prefix = injectedPrefix(
-          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, workerPrefixArm,
+          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, workerPrefixArm || (trialUnit ? "core" : ""),
         );
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
         let bootPluginChars = 0;
         let bootBriefChars = 0;
         let bootArtifactChars = 0;
-        if (renderedArm === "core" && !workerPrefixArm) {
+        if (renderedArm === "core" && !workerPrefixArm && !trialLabeled) {
           next.systemPrompt = rawSysPrompt.replace(CORE_WORKER_RULES, () => EVERYONE_LAYER);
           changed = true;
         }
@@ -4540,7 +4568,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
@@ -4880,8 +4908,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           await slots.finish(agent?.id, outcome.kind === "failed").catch(e => log(`dispatch release failed: ${e}`));
           markTurnSeen(agent?.id);
           try {
+            const seen = await labelsFor(paseo, agent);
+            // @Dra M3b fix5 H1: a mock seat (owner-only transcript) is driven end to end by server/mock-seat.mjs, which reads the
+            // reply and archives it: no digest ([done] in a team log), no A4 retry, no lead flush, no close before that read.
+            if (isSeatTranscript(agent) || isSeatTranscript({ labels: seen.labels })) return;
             if (outcome.kind === "failed") {
-              const { labels } = await labelsFor(paseo, agent);
+              const { labels } = seen;
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
@@ -4897,7 +4929,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (outcome.kind !== "completed") {
               // Cancelled / other non-completed outcomes produce no digest, but a lead's
               // held wakeups should still flush now that its turn is over.
-              const { labels } = await labelsFor(paseo, agent);
+              const { labels } = seen;
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
@@ -4905,7 +4937,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             retries.delete(agent.id);
 
-            const { snap: me, labels } = await labelsFor(paseo, agent);
+            const { snap: me, labels } = seen;
             if (isDigestAgent(labels)) return;
             await relayFromFormerLead(paseo, agent, labels);
 
@@ -4947,6 +4979,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       upstreamRespawnSeen.add(deadId);
       if (upstreamRespawnSeen.size > 500) upstreamRespawnSeen.delete(upstreamRespawnSeen.values().next().value as string);
       const { snap: me, labels } = await labelsFor(paseo, agent);
+      if (isSeatTranscript({ labels })) return; // @Dra M3b fix5 H1: the dispatcher reports a dead seat to the owner itself
       const cwd = String(me?.cwd ?? agent?.cwd ?? "");
       const where = teamOf(labels, cwd || undefined);
       const fromProvider = String(me?.provider ?? agent?.provider ?? "").trim();
@@ -5101,6 +5134,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           try {
             await slots.finish(payload?.agent?.id, true).catch(e => log(`dispatch release failed: ${e}`));
             if (payload?.quotaExhausted) return;
+            if (isSeatTranscript(payload?.agent)) return; // @Dra M3b fix5 H1: a seat is never respawned (its prompt is owner-only)
             await respawnAfterUpstreamExit(paseo, payload?.agent, payload ?? {});
           } catch (err) {
             log(`upstream respawn failed for ${payload?.agent?.id}: ${err}`);
@@ -5179,7 +5213,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      */
     async function spawnDigest(paseo: Paseo, worker: any, turnId: string | null, labels: Labels, snapWorker?: AgentSnap | null) {
       if (isDigestAgent(labels, worker.title) || isDigestNoise(labels, worker.title)
-        || isArtDirectorRun(worker) || isArtDirectorRun(snapWorker)) return;
+        || isArtDirectorRun(worker) || isArtDirectorRun(snapWorker)
+        || isSeatTranscript({ labels }) || isSeatTranscript(worker) || isSeatTranscript(snapWorker)) return; // @Dra M3b fix5 H1
       const workerId = String(worker.id ?? "").trim();
       if (!workerId) return;
       // An archived worker never gets a new digest.

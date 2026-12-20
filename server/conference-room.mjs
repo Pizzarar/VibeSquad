@@ -376,6 +376,8 @@ export function createConferenceRoom(opts = {}) {
     return room;
   }
   async function create(input) {
+    // The lineup check reads the cached guest CLI version verdict: wait for a cold probe instead of refusing as "checking".
+    await council.warmGuestSeats(opts.capOpts);
     const room = {
       id: randomUUID(), squad: required(input.squad, "squad", 128), title: "Conference",
       archived: false, slate: "", slateFlagged: false, rounds: [], docs: [], pendingImages: [], createdAt: timestamp(),
@@ -399,7 +401,8 @@ export function createConferenceRoom(opts = {}) {
     }
     return created;
   }
-  function patch(id, input) {
+  async function patch(id, input) {
+    if (input.lineup !== undefined) await council.warmGuestSeats(opts.capOpts);
     return write(rooms => {
       const room = roomById(rooms, id);
       if (running(room) && ["lineup", "finalizer", "slate", "docs"].some(k => input[k] !== undefined)) {
@@ -458,6 +461,7 @@ export function createConferenceRoom(opts = {}) {
     let room;
     let dropped = [];
     try {
+      await council.warmGuestSeats(opts.capOpts);
       room = await write(rooms => {
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");

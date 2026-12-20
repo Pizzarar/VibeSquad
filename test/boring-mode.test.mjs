@@ -128,7 +128,7 @@ stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; 
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
+stub("BoringDecisionDesk.mjs", `export function DecisionDeskWorkspace() { return null; } export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => { globalThis.__laneRemove = o?.onRemove; return ["lane", v.team.id, p.lane.id, Boolean(o?.onRemove), o?.displayName]; }; export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
@@ -263,7 +263,8 @@ const props = (view, extra = {}) => ({
 const stationOf = tree => byType(tree, "BoringStationBar");
 const openDecide = p => {
   byId(render(p), "boring-decisions-nav").props.onClick();
-  return byType(render(p), "BoringDecisionDesk").props.attention;
+  const { attention } = byType(render(p), "DecisionDeskWorkspace").props;
+  return byType(attention, "BoringDecisionDesk").props.attention;
 };
 const render = (p) => ((hs.i = 0), BoringApp(p));
 const laneBtn = (t, lane) => walk(byId(t, `boring-lane-row-${lane}`), (n) => n.props?.className === "boring-lane-cell")[0];
@@ -330,7 +331,7 @@ test("H4 station actions and the three project stations remain available", () =>
   assert.deepEqual(globalThis.__calls.map(c => c[0]), ["onAddBuddy", "onSettings"]);
 });
 
-test("U10: both frames use the station bar without Classic sidebar navigation", () => {
+test("D-9: the project cockpit replaces the station bar and keeps Classic sidebar navigation out", () => {
   reset();
   const p = props(squad());
   const checkNavigation = (tree) => {
@@ -342,7 +343,9 @@ test("U10: both frames use the station bar without Classic sidebar navigation", 
   checkNavigation(classic);
   byId(classic, "boring-shell-v2-btn").props.onClick();
   const v2 = render(p);
-  checkNavigation(v2);
+  assert.equal(byId(v2, "boring-station-bar"), null);
+  assert.equal(byId(v2, "boring-sidebar"), null);
+  assert.ok(byType(v2, "BoringShellV2").props.cockpit);
   byType(v2, "BoringShellV2").props.onClassic();
   const restored = render(p);
   checkNavigation(restored);
@@ -1646,7 +1649,7 @@ test("R4-6/R4-7: Ctrl+J routes through BoringAde; composer placeholder uses the 
   assert.match(app, /vs:boring-open-agent/);
   assert.match(ade, /BORING_OPEN_AGENT_EVENT/);
   assert.match(ade, /const openNeedsYou = \(row: NeedsYouRow\) => openAgentIn\(/);
-  assert.match(comp, /placeholder=\{`Message \$\{composerTargetName\(agent\)\}/);
+  assert.match(comp, /placeholder=\{compactOverlordChat \? "Steer Overlord" : `Message \$\{composerTargetName\(agent\)\}/);
   assert.match(ade, /e\.type !== "metric"/);
 });
 

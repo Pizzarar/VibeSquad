@@ -3,7 +3,7 @@ import { defaultSpawnConfigFor } from "./antigravity";
 import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice } from "./coordinatorChoices";
 // @ts-expect-error The shared JS module has no declarations.
-import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, providerUsesThinkingSuffixes, registryRow, resolveSuffixedModelId, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, splitThinkingSuffix } from "../server/provider-registry.mjs";
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
@@ -301,11 +301,48 @@ export function modesFor(agent: { availableModes?: ReadonlyArray<{ id: string }>
   return useFallback ? FALLBACK_MODES : ((agent.availableModes ?? []) as Array<{ id: string; label?: string }>);
 }
 
-/** Thinking levels the agent's provider accepts (toAgent.thinkingOptions); empty = no thinking picker. */
-export function thinkingLevelsFor(agent: { provider?: string; thinkingOptions?: ReadonlyArray<{ id: string }> | null }, useFallback: boolean, provider = agent.provider): string[] {
+/** Thinking levels the agent's provider accepts (toAgent.thinkingOptions or suffixed model variants); empty = no thinking picker. */
+export function thinkingLevelsFor(
+  agent: { provider?: string; thinkingOptions?: ReadonlyArray<{ id: string }> | null; offered?: { models?: ReadonlyArray<string | { id: string }> } | null },
+  useFallback: boolean,
+  provider = agent.provider,
+  selectedModel?: string | null,
+  liveModels?: ReadonlyArray<{ id: string }> | null,
+): string[] {
+  const id = typeof normalizeProviderId === "function" ? normalizeProviderId(provider ?? "") : (provider ?? "");
+  const metadata = typeof PROVIDERS !== "undefined" ? PROVIDERS[id] : undefined;
+  if (metadata?.modelDrift?.thinkingSuffixes) {
+    const suffixRe = /-(minimal|low|medium|high|xhigh|max)$/i;
+    const order = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    const base = String(selectedModel ?? "").trim().replace(suffixRe, "");
+    const offeredIds: string[] = [];
+    if (!useFallback && Array.isArray(agent.offered?.models)) {
+      for (const m of agent.offered.models) {
+        const raw = typeof m === "string" ? m : m?.id;
+        if (typeof raw === "string" && raw.trim()) offeredIds.push(raw.trim());
+      }
+    }
+    const rawIds: string[] = offeredIds.length ? offeredIds : [];
+    if (!rawIds.length && Array.isArray(liveModels)) {
+      for (const m of liveModels) {
+        if (typeof m?.id === "string" && m.id.trim()) rawIds.push(m.id.trim());
+      }
+    }
+    const levels = new Set<string>();
+    for (const raw of rawIds) {
+      const match = suffixRe.exec(raw);
+      if (!match) continue;
+      if (!base || raw.slice(0, match.index) === base) levels.add(match[1].toLowerCase());
+    }
+    if (levels.size) {
+      return [...levels].sort((a, b) => {
+        const ia = order.indexOf(a), ib = order.indexOf(b);
+        return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib);
+      });
+    }
+    return ["low", "medium", "high", "xhigh"];
+  }
   if (useFallback) {
-    const id = normalizeProviderId(provider ?? "");
-    const metadata = PROVIDERS[id];
     // The native runner applies thinking separately. ACP picks effort through its model or session options.
     if (!metadata || metadata.adapter === "acp") return [];
     const ladder = DEFAULT_TIER_LADDER[id];
@@ -379,17 +416,24 @@ export function buildProviderModelOptions(
   const out: string[] = [];
   const providerId = normalizeProviderId(provider);
   const metadata = PROVIDERS[providerId];
+  const usesSuffixes = Boolean(metadata?.modelDrift?.thinkingSuffixes);
+  const suffixRe = /-(minimal|low|medium|high|xhigh|max)$/i;
+  const collapse = (val: string) => (usesSuffixes ? val.replace(suffixRe, "") : val);
   const routedFamilies = new Set(Object.values<{ runner: string; direct?: string; family: string }>(ROUTE_POOLS)
     .filter(pool => pool.runner === providerId && pool.direct)
     .map(pool => pool.family));
-  const current = typeof currentModel === "string" ? currentModel.trim() : "";
+  const current = collapse(typeof currentModel === "string" ? currentModel.trim() : "");
   const add = (val?: string | null) => {
     const trimmed = typeof val === "string" ? val.trim() : "";
-    const family = registryRow(trimmed)?.family || lineageOfModel(trimmed);
-    if (trimmed !== current && routedFamilies.has(family)) return;
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
+    if (!trimmed) return;
+    const collapsed = collapse(trimmed);
+    const row = registryRow(trimmed) ?? registryRow(collapsed);
+    const family = row?.family || lineageOfModel(collapsed);
+    if (collapsed !== current && routedFamilies.has(family)) return;
+    if (usesSuffixes && collapsed !== current && row && row.status !== "active" && row.status !== "trial") return;
+    if (collapsed && !seen.has(collapsed)) {
+      seen.add(collapsed);
+      out.push(collapsed);
     }
   };
   add(currentModel);
@@ -408,6 +452,8 @@ export function buildProviderModelOptions(
 }
 
 export const providerModelsCache = new Map<string, Array<{ id: string }>>();
+
+export { providerUsesThinkingSuffixes, resolveSuffixedModelId, splitThinkingSuffix };
 
 export type ProviderOption = ProviderSwitchTarget & { label: string };
 

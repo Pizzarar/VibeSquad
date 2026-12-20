@@ -1,0 +1,197 @@
+html[data-vibe="boring"] .shell-v2-project-rail {
+  --rail-hover: #1e2239;
+  --rail-selected: #2a2f4e;
+  --rail-line: #2e3454;
+  --rail-text: #eceafa;
+  --rail-label: #b6bad8;
+  --rail-muted: #a6add2;
+  --rail-mint: #5fe3c0;
+  --rail-amber: #f5d76e;
+  --rail-canvas: #0e0f1d;
+  --rail-on-amber: #0e0f1d;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  padding-bottom: 8px;
+  font: 13px/1.35 Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
+  --rail-hover: #fff;
+  --rail-selected: #e3dff4;
+  --rail-line: #bdb8d6;
+  --rail-text: #17152b;
+  --rail-label: #3d3a5c;
+  --rail-muted: #57547c;
+  --rail-mint: #0a7a63;
+  --rail-amber: #8a5a00;
+  --rail-canvas: #e4e1f1;
+  --rail-on-amber: #fff;
+}
+.shell-v2-rail-scroll {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+.shell-v2-rail-scroll[data-more-below]::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 24px;
+  background: linear-gradient(transparent, var(--rail-canvas));
+  pointer-events: none;
+  content: "";
+}
+.shell-v2-rail-projects {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-block: 3px;
+}
+.shell-v2-rail-end { flex: none; width: 1px; height: 1px; }
+.shell-v2-rail-logo {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  margin-block: 8px 4px;
+}
+html[data-vibe="boring"] .shell-v2-rail-projects button {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 70px;
+  max-width: 100%;
+  padding: 6px 0 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--rail-label);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+}
+html[data-vibe="boring"] .shell-v2-rail-projects button:hover { background: var(--rail-hover); }
+html[data-vibe="boring"] .shell-v2-rail-projects button[aria-current="true"] {
+  background: var(--rail-selected);
+  border-color: var(--rail-line);
+  color: var(--rail-text);
+  box-shadow: inset 3px 0 0 var(--rail-mint);
+}
+html[data-vibe="boring"] .shell-v2-project-rail :is(button, a, summary):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.shell-v2-rail-icon-wrap { position: relative; display: block; margin-bottom: 2px; }
+html[data-vibe="boring"] .shell-v2-rail-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--rail-line);
+  border-radius: 7px;
+  background: #12101f;
+}
+.shell-v2-project-rail button[data-state="asleep"] .shell-v2-rail-icon { filter: saturate(.25); }
+.shell-v2-rail-initial {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  font-size: 17px;
+  font-weight: 750;
+}
+html[data-vibe="boring"] .shell-v2-rail-dot {
+  position: absolute;
+  bottom: -3px;
+  right: -3px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--rail-canvas);
+  border-radius: 50%;
+  background: var(--rail-muted);
+}
+.shell-v2-project-rail button[data-state="building"] .shell-v2-rail-dot { background: var(--rail-mint); }
+.shell-v2-project-rail button[data-state="on hold"] .shell-v2-rail-dot { background: var(--rail-amber); }
+html[data-vibe="boring"] .shell-v2-rail-badge {
+  position: absolute;
+  top: -7px;
+  inset-inline-end: -8px;
+  display: inline-grid;
+  place-items: center;
+  min-width: 17px;
+  height: 17px;
+  padding-inline: 4px;
+  border-radius: 9px;
+  background: var(--rail-amber);
+  color: var(--rail-on-amber);
+  font-weight: 750;
+}
+.shell-v2-rail-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 10px;
+  letter-spacing: -.15px;
+  text-align: center;
+}
+.shell-v2-rail-state { color: var(--rail-muted); font-weight: 500; }
+html[data-vibe="boring"] .shell-v2-rail-utilities {
+  position: relative;
+  display: grid;
+  flex: none;
+  gap: 4px;
+  width: calc(100% - 8px);
+}
+html[data-vibe="boring"] .shell-v2-rail-utilities :is(a, button, summary) {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 2px;
+  border: 1px solid var(--rail-line);
+  border-radius: 4px;
+  background: var(--rail-hover);
+  color: var(--rail-label);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-rail-utilities :is(a, button, summary):hover {
+  background: var(--rail-selected);
+  color: var(--rail-text);
+}
+.shell-v2-rail-utilities summary::-webkit-details-marker { display: none; }
+html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-badge { inset-inline-end: -4px; }
+.shell-v2-rail-utilities p {
+  position: absolute;
+  z-index: 3;
+  inset: auto auto 0 calc(100% + 6px);
+  width: 190px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--rail-line);
+  border-radius: 5px;
+  background: var(--rail-hover);
+  color: var(--rail-text);
+}

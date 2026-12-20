@@ -4,7 +4,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
-import { GUEST_ARGV_LIMIT, guestPromptRefusal, guestSeats, parseGuestOutput, runGuestSeat } from "./council-ask.mjs";
+import { GUEST_ARGV_LIMIT, guestPromptRefusal, guestSeats, parseGuestOutput, runGuestSeat, warmGuestSeats } from "./council-ask.mjs";
 import { createDispatchSlots } from "./dispatch-slots.mjs";
 import { earnedTrustRepositoryRoot } from "./earned-trust.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
@@ -73,18 +73,19 @@ async function evidence(home, row, git) {
   }
 }
 
-function capOptions(home) {
-  return { useDiskCaps: true,
+// extra: test-only seat options (e.g. guestCliVersion, idea-2923 M4); production passes none.
+function capOptions(home, extra = {}) {
+  return { ...extra, useDiskCaps: true,
     profilesPath: process.env.VIBESQUAD_PROFILES_PATH || join(home, "profiles.json"),
     cappedProvidersPath: process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH || join(home, "capped-providers.json") };
 }
 
-export function shadowSeat(home, row, model) {
+export function shadowSeat(home, row, model, extra = {}) {
   const writers = row.writerFamilies.map(canonicalFamily);
   const price = priceFor(model);
   if (!price || !STAKES_VALUES.includes(row.stakes) || !writers.length || writers.includes("")) return;
   const usageList = liveQuotaUsage({ home });
-  const opts = { ...capOptions(home), usageList, stakes: row.stakes, role: "review" };
+  const opts = { ...capOptions(home, extra), usageList, stakes: row.stakes, role: "review" };
   const { eligible } = eligibleReviewersForWriter(writers[0], opts);
   const seats = guestSeats(opts);
   for (const choice of eligible) {
@@ -122,7 +123,7 @@ function shadowResult(raw, model) {
   return { model, verdict: answer.verdict, counts: countsOf(answer), cost };
 }
 
-export async function prepareShadow(home, row, { run = runGuestSeat, git = defaultGit } = {}) {
+export async function prepareShadow(home, row, { run = runGuestSeat, git = defaultGit, capOpts: extra = {} } = {}) {
   const original = await evidence(home, row, git);
   if (!original) return { reason: "review-evidence" };
   const { cwd, base, authoritative } = original;
@@ -143,7 +144,8 @@ export async function prepareShadow(home, row, { run = runGuestSeat, git = defau
   // Use the guest CLI byte budget for the entire shadow request. Some seats
   // also have stricter argument escaping limits. Never truncate a review.
   if (Buffer.byteLength(prompt) > GUEST_ARGV_LIMIT) return { reason: "diff-unavailable" };
-  const seat = shadowSeat(home, row, authoritative.model);
+  await warmGuestSeats(extra);
+  const seat = shadowSeat(home, row, authoritative.model, extra);
   if (!seat) return { reason: "no-candidate" };
   if (guestPromptRefusal(seat, prompt)) return { reason: "diff-unavailable" };
   return { authoritative, async run(stillOpen) {
@@ -159,9 +161,9 @@ export async function prepareShadow(home, row, { run = runGuestSeat, git = defau
     try {
       // A fresh cap, stop or settings edit while reserving must not silently
       // switch models or launch a guest after the trial closed.
-      if (shadowSeat(home, row, authoritative.model)?.model !== seat.model || !stillOpen())
+      if (shadowSeat(home, row, authoritative.model, extra)?.model !== seat.model || !stillOpen())
         return { unavailable: "no-candidate" };
-      const raw = await run(seat, { prompt, baseHome: home, capOpts: capOptions(home) });
+      const raw = await run(seat, { prompt, baseHome: home, capOpts: capOptions(home, extra) });
       return shadowResult(raw, seat.model);
     } finally {
       await slots.releasePending(lease.token);

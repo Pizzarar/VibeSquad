@@ -1,5 +1,6 @@
 type TeamLike = { id: string; lanes?: any[]; [k: string]: any };
 export function seedStandingLane<T extends TeamLike>(team: T, kind: "bug" | "audit", existingTeams?: any[]): T;
+export function isThrowawayLane(laneValue: unknown): boolean;
 export function isHubLane(team: any, lane: any): boolean;
 export function cleanLaneCode(raw: unknown): string;
 export function laneCodeCandidates(lane: any): string[];

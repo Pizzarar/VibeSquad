@@ -22,8 +22,8 @@ import { execFileSync } from "node:child_process";
 export const MAX_TRANSITION_COMMITS = 64;
 const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-function defaultGit(args, cwd) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+function defaultGit(args, cwd, input) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", ...(input === undefined ? { stdio: ["ignore", "pipe", "pipe"] } : { input, stdio: ["pipe", "pipe", "pipe"] }), maxBuffer: 256 * 1024 * 1024 });
 }
 
 /** Plumbing patch flags, fixed so user config (renames, algorithm, prefixes, color) cannot change the canonical form. */
@@ -144,4 +144,104 @@ export function reviewAliases({ tip, upstream, cwd = process.cwd(), git = defaul
     if (i > 0 && parents.length < 2) break;
   }
   return out.slice(0, max);
+}
+
+/**
+ * idea-2946 (gate audit 12-19 row 11): does a review of `reviewed` (full sha; optional range `base`) still hold for `candidate`
+ * when the reviewed commits were cherry-picked or rebased onto a newer upstream (a different SHA, not a descendant)? Callers
+ * use it only at ordinary stakes: Tier A stays bound to the exact SHA (or reviewCoversTip). Fail closed, in order:
+ *   1. reviewed base B = the unique merge-base(R, upstream), B != R; a range verdict's own base must be B or below it;
+ *   2. candidate base N = the unique merge-base(C, upstream), N != C, and B is an ancestor of N (the new base contains the
+ *      reviewed base);
+ *   3. the unit change is the same and nothing rides along (M2, rn-3fa14ffe113a): B..R has a non-empty net diff, N..C has
+ *      no merge commit, and either the `git patch-id --stable` sequence of the non-merge commits in B..R equals that of
+ *      N..C (commit-for-commit cherry-pick/rebase) or N..C is one commit whose canonical diff equals B..R's (a squash);
+ *   4. replaying B..R onto N (`merge-tree --write-tree --merge-base B N R`) is clean and gives C's tree exactly, which pins
+ *      every hunk to its place and refuses a whitespace-only drift patch-id would ignore; commit for commit, each prefix
+ *      B..r_i replayed onto N must also give the i-th candidate commit's tree (no unreviewed intermediate tree).
+ * Returns { ok, path: "patch-equivalent"|null, reason }.
+ */
+export function reviewPatchEquivalent({ reviewed, candidate, base = "", upstream = "", cwd = process.cwd(), git = defaultGit } = {}) {
+  const stale = (reason) => ({ ok: false, path: null, reason });
+  const run = (args, input) => git(args, cwd, input);
+  const ok = (args) => {
+    try {
+      run(args);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const commit = (rev) => {
+    try {
+      return run(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]).trim().toLowerCase();
+    } catch {
+      return "";
+    }
+  };
+  const onlyBase = (a, b) => {
+    try {
+      const all = run(["merge-base", "--all", a, b]).trim().split(/\s+/).filter(Boolean);
+      return all.length === 1 ? all[0].toLowerCase() : "";
+    } catch {
+      return "";
+    }
+  };
+  const R = String(reviewed ?? "").trim().toLowerCase();
+  const C = String(candidate ?? "").trim().toLowerCase();
+  const U = String(upstream ?? "").trim().toLowerCase();
+  if (!FULL_SHA_RE.test(R) || !FULL_SHA_RE.test(C) || commit(R) !== R || commit(C) !== C) return stale("reviewed or candidate commit does not resolve");
+  if (R === C) return stale("same commit");
+  if (!FULL_SHA_RE.test(U) || commit(U) !== U) return stale("no verified upstream to compare bases against");
+  try {
+    const B = onlyBase(R, U);
+    const N = onlyBase(C, U);
+    if (!B || !N) return stale("no unique merge base with upstream");
+    if (B === R || N === C) return stale("the reviewed or candidate commit is already upstream");
+    const b0 = String(base ?? "").trim().toLowerCase();
+    if (b0) {
+      const from = commit(b0);
+      if (!from || !from.startsWith(b0) || !ok(["merge-base", "--is-ancestor", from, B])) return stale("the reviewed range does not cover the whole unit");
+    }
+    if (!ok(["merge-base", "--is-ancestor", B, N])) return stale("the candidate's base does not contain the reviewed base");
+    // M2 (rn-3fa14ffe113a): fail closed instead of modelling history. A net-empty reviewed change, or a merge in the
+    // candidate's own commits, never carries; the candidate's commits are the reviewed ones commit for commit (same
+    // patch-id sequence) or one squash commit with the same net diff, so no extra or reverting commit rides along.
+    const reviewedDiff = canonicalUnitDiff(run([...PATCH_ARGS, B, R]));
+    if (!reviewedDiff.trim()) return stale("the reviewed change has an empty net diff");
+    if (run(["rev-list", "--merges", "--max-count=1", C, `^${N}`]).trim()) return stale("the candidate's commits include a merge");
+    const ids = (from, to) => {
+      const shas = run(["rev-list", "--reverse", "--no-merges", `--max-count=${MAX_TRANSITION_COMMITS + 1}`, to, `^${from}`]).split("\n").filter(Boolean);
+      if (shas.length > MAX_TRANSITION_COMMITS) return null;
+      return shas.map((sha) => ({ sha, id: run(["patch-id", "--stable"], run([...PATCH_ARGS, `${sha}^`, sha])).trim().split(/\s+/)[0] ?? "" }));
+    };
+    const a = ids(B, R);
+    const b = ids(N, C);
+    if (!a?.length || !b?.length || [...a, ...b].some((x) => !x.id)) return stale("the candidate's change is not patch-equivalent to the reviewed change");
+    const commitForCommit = a.map((x) => x.id).join(",") === b.map((x) => x.id).join(",");
+    const squash = b.length === 1 && reviewedDiff === canonicalUnitDiff(run([...PATCH_ARGS, N, C]));
+    if (!commitForCommit && !squash) return stale("the candidate's change is not patch-equivalent to the reviewed change");
+    const replayOnto = (rev) => {
+      try {
+        return run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", B, N, rev]).split("\n")[0].trim();
+      } catch {
+        return "";
+      }
+    };
+    // Round 3 M1 (rn-1d1c1e0171f7): patch-id ignores whitespace and hunk positions, so equal ids plus an equal final tree
+    // still let an unreviewed intermediate tree through. Commit for commit, each candidate commit's tree must be the
+    // reviewed prefix B..r_i replayed onto N; any conflict or mismatch refuses.
+    if (commitForCommit && b.length > 1) {
+      for (const [i, r] of a.entries()) {
+        const t = replayOnto(r.sha);
+        if (!t || t !== run(["rev-parse", `${b[i].sha}^{tree}`]).trim()) return stale(`candidate commit ${b[i].sha.slice(0, 8)} is not reviewed commit ${r.sha.slice(0, 8)} on the candidate's base`);
+      }
+    }
+    const replay = replayOnto(R);
+    if (!replay) return stale("the reviewed change does not replay cleanly onto the candidate's base");
+    if (replay !== run(["rev-parse", `${C}^{tree}`]).trim()) return stale("the candidate tree is not the reviewed change on its base");
+    return { ok: true, path: "patch-equivalent", reason: "" };
+  } catch (err) {
+    return stale(`git: ${String(err?.message ?? err).split("\n")[0]}`);
+  }
 }

@@ -22,7 +22,7 @@ html[data-vibe="boring"] .shell-v2-header {
 html[data-vibe="boring"] .shell-v2-title { display: grid; flex: 1 1 0; min-width: 8ch; line-height: 1.25; }
 html[data-vibe="boring"] .shell-v2-title > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .shell-v2-sub { color: var(--text-2); font-size: var(--t-small); }
-html[data-vibe="boring"] .shell-v2-frame button {
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button {
   min-height: 32px;
   padding: 3px 10px;
   border: 1px solid var(--border);
@@ -33,9 +33,9 @@ html[data-vibe="boring"] .shell-v2-frame button {
   white-space: nowrap;
   cursor: pointer;
 }
-html[data-vibe="boring"] .shell-v2-frame button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
-html[data-vibe="boring"] .shell-v2-frame button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-html[data-vibe="boring"] .shell-v2-frame button:disabled { color: var(--text-3); cursor: default; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button:disabled { color: var(--text-3); cursor: default; }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-link { flex: none; }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-classic { flex: none; }
 
@@ -52,7 +52,7 @@ html[data-vibe="boring"] .shell-v2-revert > .shell-v2-revert-note {
   max-width: min(40rem, calc(100% - 16px));
   box-sizing: border-box;
 }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-revert-button { min-width: 0; max-width: 100%; white-space: normal; text-align: start; overflow-wrap: anywhere; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-revert-button { min-width: 0; max-width: 100%; white-space: normal; text-align: start; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .shell-v2-revert[aria-busy="true"] .shell-v2-revert-button { cursor: progress; }
 html[data-vibe="boring"] .shell-v2-revert-note {
   position: absolute;
@@ -76,14 +76,14 @@ html[data-vibe="boring"] .shell-v2-revert-note {
 }
 html[data-vibe="boring"] .shell-v2-revert-note > span { min-width: 0; }
 html[data-vibe="boring"] .shell-v2-revert-error { color: var(--st-err); }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-revert-dismiss { flex: none; min-height: 24px; padding: 0 6px; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-revert-dismiss { flex: none; min-height: 24px; padding: 0 6px; }
 
 /* One-tap Hold. */
 html[data-vibe="boring"] .shell-v2-hold { display: flex; flex: none; align-items: center; gap: 4px; position: relative; }
 html[data-vibe="boring"] .shell-v2-hold-title { color: var(--text-2); font-size: var(--t-small); font-weight: 600; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button { min-width: 5.5ch; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button[data-held],
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button[data-held]:hover:not(:disabled) {
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button { min-width: 5.5ch; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button[data-held]:not(:disabled),
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button[data-held]:hover:not(:disabled) {
   border-color: var(--st-attn);
   background: var(--st-attn-bg);
   color: var(--st-attn);
@@ -106,97 +106,313 @@ html[data-vibe="boring"] .shell-v2-hold-error {
 html[data-vibe="boring"] .shell-v2-lift { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 html[data-vibe="boring"] .shell-v2-hold-error { color: var(--st-err); }
 
-/* Promise track: full width, one fixed-height row. */
-html[data-vibe="boring"] .shell-v2-track { position: relative; padding: 0 12px 4px; border-top: 1px solid var(--border); }
-html[data-vibe="boring"] .shell-v2-track-row {
+/* Promise track pane fits beside the workspace, with a bounded strip on narrow desktops. */
+html[data-vibe="boring"] .boring-app[data-shell="v2"] {
+  grid-template-columns: 310px minmax(0, 1fr);
+  column-gap: 6px;
+}
+html[data-vibe="boring"] .boring-app[data-shell="v2"] > .boring-main { grid-area: 3 / 2; }
+html[data-vibe="boring"] .shell-v2-frame { grid-column: 1 / -1; }
+html[data-vibe="boring"] .shell-v2-track {
+  --track-landed: var(--st-run);
+  --track-building: var(--st-done);
+  --track-review: var(--focus);
+  grid-area: 3 / 1;
+  container-type: inline-size;
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
   min-width: 0;
-  min-height: 32px;
-  padding-inline-end: 80px; /* the stamp box sits here */
-}
-html[data-vibe="boring"] .shell-v2-track-title { flex: none; margin: 0; font-size: var(--t-small); font-weight: 600; color: var(--text-2); }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-summary { flex: none; font-variant-numeric: tabular-nums; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-summary:disabled { color: var(--text-1); border-color: transparent; background: transparent; }
-html[data-vibe="boring"] .shell-v2-segments { display: flex; flex: 1 1 0; align-items: center; gap: 2px; min-width: 0; overflow: hidden; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-segment {
-  flex: 1 1 0;
-  min-width: 10px;
-  min-height: 24px;
-  height: 24px;
-  padding: 5px 0;
-  border: 0;
-  border-radius: 3px;
-  background: transparent;
-  --seg: var(--text-3);
-}
-html[data-vibe="boring"] .shell-v2-segment > i { display: block; height: 100%; border-radius: 2px; border: 2px solid var(--seg); box-sizing: border-box; }
-html[data-vibe="boring"] .shell-v2-segment[data-tone="done"] { --seg: var(--st-done); }
-html[data-vibe="boring"] .shell-v2-segment[data-tone="run"] { --seg: var(--st-run); }
-html[data-vibe="boring"] .shell-v2-segment[data-tone="blocked"] { --seg: var(--st-err); }
-html[data-vibe="boring"] .shell-v2-segment[data-tone="held"] { --seg: var(--st-attn); }
-/* Shape as well as colour: finished and running are filled, blocked is striped, held is dashed, waiting is hollow. */
-html[data-vibe="boring"] .shell-v2-segment[data-tone="done"] > i,
-html[data-vibe="boring"] .shell-v2-segment[data-tone="run"] > i { background: var(--seg); }
-html[data-vibe="boring"] .shell-v2-segment[data-tone="done"] > i { opacity: 0.6; }
-html[data-vibe="boring"] .shell-v2-segment[data-tone="blocked"] > i { background: repeating-linear-gradient(135deg, var(--seg) 0 3px, transparent 3px 6px); }
-html[data-vibe="boring"] .shell-v2-segment[data-tone="held"] > i { border-style: dashed; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-segment[aria-pressed="true"] { background: var(--surface-3); outline: 2px solid var(--text-1); outline-offset: -1px; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-segment:hover:not(:disabled) { background: var(--surface-3); }
-html[data-vibe="boring"] .shell-v2-segment-fold {
-  flex: none;
-  max-width: none;
-  height: auto;
-  padding: 2px 8px;
-  border: 1px solid var(--st-done);
-  color: var(--text-1);
-  font-size: var(--t-small);
-  white-space: nowrap;
-}
-html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-row { align-items: flex-end; }
-html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-title { padding-block-end: 4px; }
-html[data-vibe="boring"] .shell-v2-track-empty { display: grid; justify-items: start; gap: 4px; min-width: 0; padding-block: 4px; color: var(--text-2); }
-
-/* Card picker: every unresolved card by name and state, reachable even when the segments are clipped. */
-html[data-vibe="boring"] .shell-v2-picker { position: relative; flex: none; order: 2; }
-html[data-vibe="boring"] .shell-v2-segments { order: 1; }
-html[data-vibe="boring"] .shell-v2-picker-list {
-  position: absolute;
-  z-index: 3;
-  inset-block-start: 100%;
-  inset-inline-end: 0;
-  display: grid;
-  gap: 2px;
-  width: min(26rem, calc(100vw - 24px));
-  max-height: min(20rem, 50vh);
-  margin: 4px 0 0;
-  padding: 4px;
-  overflow-y: auto;
-  list-style: none;
+  min-height: 0;
+  margin: 6px 0 6px 6px;
+  overflow: auto;
   background: var(--surface-1);
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  box-shadow: 0 6px 18px #0004;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  box-shadow: inset 1px 1px var(--surface-3), inset -1px -1px var(--surface-sunken);
+  color: var(--text-1);
+  font-size: var(--t-ui);
+  line-height: 1.35;
 }
-html[data-vibe="boring"] .shell-v2-picker-list button { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; gap: 0; text-align: start; justify-items: start; }
-html[data-vibe="boring"] .shell-v2-picker-name {
-  max-width: 100%;
+html[data-vibe="boring"] .shell-v2-track-heading,
+html[data-vibe="boring"] .shell-v2-spend-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-track-heading {
+  flex: none;
+  align-items: center;
+  min-height: 32px;
+  gap: 8px;
+  padding-inline: 8px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(var(--surface-2), transparent);
+}
+html[data-vibe="boring"] .shell-v2-track-grip {
+  width: 6px;
+  height: 12px;
+  flex: none;
+  background: radial-gradient(circle, var(--text-3) 1px, transparent 1.3px) 0 0 / 3px 4px;
+}
+html[data-vibe="boring"] .shell-v2-track-heading > :last-child { margin-inline-start: auto; color: var(--text-3); }
+html[data-vibe="boring"] .shell-v2-track h2,
+html[data-vibe="boring"] :is(.shell-v2-track, .shell-v2-approval) h3 {
+  margin: 0;
+  color: var(--text-1);
+  font-size: inherit;
+  font-weight: 650;
+}
+html[data-vibe="boring"] .shell-v2-tiles {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px 8px 6px;
+}
+html[data-vibe="boring"] .shell-v2-tile {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  padding: 3px clamp(3px, calc(5cqi - 8px), 7px) 4px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-3);
+}
+html[data-vibe="boring"] .shell-v2-tile > span { font-size: var(--t-caption); }
+html[data-vibe="boring"] .shell-v2-tile > :is(span, b) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-html[data-vibe="boring"] .shell-v2-picker-meta { color: var(--text-2); font-size: var(--t-small); }
-html[data-vibe="boring"] .shell-v2-picker-list button[aria-pressed="true"] { outline: 2px solid var(--text-1); outline-offset: -1px; }
+html[data-vibe="boring"] .shell-v2-tile b { font-size: var(--t-body); color: var(--text-1); font-variant-numeric: tabular-nums; }
+html[data-vibe="boring"] .shell-v2-tile[data-metric="Built"] b { color: var(--track-landed); }
+html[data-vibe="boring"] .shell-v2-tile[data-metric="Scope"] b { color: var(--st-attn); }
+html[data-vibe="boring"] .shell-v2-slots {
+  flex: 1 1 0;
+  min-height: 82px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 1px 8px 8px;
+  list-style: none;
+}
+html[data-vibe="boring"] .shell-v2-slot { min-width: 0; }
+html[data-vibe="boring"] .shell-v2-track-row {
+  position: relative;
+  flex: none;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  --slot-accent: var(--text-3);
+}
+html[data-vibe="boring"] .shell-v2-track-row::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 3px;
+  border-radius: 3px 0 0 3px;
+  background: var(--slot-accent);
+  pointer-events: none;
+}
+html[data-vibe="boring"] .shell-v2-track-row[data-state="landed"] { --slot-accent: var(--track-landed); }
+html[data-vibe="boring"] .shell-v2-track-row[data-state="active"] { --slot-accent: var(--track-building); background: var(--surface-2); }
+html[data-vibe="boring"] .shell-v2-track-row[data-review] { --slot-accent: var(--track-review); }
+html[data-vibe="boring"] .shell-v2-track-row[data-state="blocked"] { --slot-accent: var(--st-err); background: var(--surface-2); }
+html[data-vibe="boring"] .shell-v2-track-row[data-state="proposed"] { --slot-accent: var(--st-attn); border: 1px dashed var(--text-3); }
+html[data-vibe="boring"] .shell-v2-track-row:is(:hover, [data-open]) { background: var(--surface-3); }
+html[data-vibe="boring"] .shell-v2-track-row[data-open] { border: 1px solid var(--text-2); padding-block: 7px 8px; }
+html[data-vibe="boring"] .shell-v2-track button,
+html[data-vibe="boring"] .shell-v2-approval .shell-v2-spend-head button {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font: inherit;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-track button.shell-v2-slot-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 8px 0 10px;
+  border: 0;
+  background: transparent;
+  text-align: start;
+}
+html[data-vibe="boring"] .shell-v2-track button:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .shell-v2-track button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+html[data-vibe="boring"] .shell-v2-slot-number {
+  color: var(--text-3);
+  flex: 0 0 13px;
+  text-align: end;
+  font-size: var(--t-caption);
+  font-variant-numeric: tabular-nums;
+}
+html[data-vibe="boring"] .shell-v2-slot-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+html[data-vibe="boring"] .shell-v2-track-row:is([data-state="landed"], [data-state="queued"], [data-state="later"], [data-state="proposed"]) .shell-v2-slot-title {
+  color: var(--text-2);
+  font-weight: 500;
+}
+html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-title { color: var(--text-1); font-weight: 650; }
+html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-toggle { min-height: 24px; }
+html[data-vibe="boring"] .shell-v2-slot-meta { color: var(--text-3); white-space: nowrap; }
+html[data-vibe="boring"] .shell-v2-slot-chip {
+  max-width: 55%;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--slot-accent) 16%, var(--surface-sunken));
+  color: var(--slot-accent);
+  font-size: 11.5px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+html[data-vibe="boring"] .shell-v2-slot-segments { display: flex; flex: 0 0 62px; gap: 2px; height: 10px; }
+html[data-vibe="boring"] .shell-v2-slot-segments[data-expanded] { flex: none; height: 18px; margin-block-start: 4px; }
+html[data-vibe="boring"] .shell-v2-slot-segments > span {
+  flex: 1;
+  border: 1px solid var(--text-3);
+  border-radius: 2px;
+}
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="done"] { background: var(--track-landed); border-color: var(--track-landed); }
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="review"] {
+  background: var(--track-review);
+  border-color: var(--track-review);
+  transform: translateY(-2px);
+}
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="run"] {
+  border-color: var(--track-building);
+  background: repeating-linear-gradient(135deg, var(--track-building) 0 4px, var(--st-done-bg) 4px 8px);
+}
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="blocked"] { background: var(--st-err); border-color: var(--st-err); }
+html[data-vibe="boring"] .shell-v2-slot-detail {
+  display: grid;
+  gap: 6px;
+  padding: 6px 8px 0 10px;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .shell-v2-slot-detail p,
+html[data-vibe="boring"] .shell-v2-track-spend p { margin: 0; }
+html[data-vibe="boring"] .shell-v2-track button.shell-v2-approve { justify-self: end; border-color: var(--st-done); }
+html[data-vibe="boring"] .shell-v2-agent-now { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; min-height: 18px; }
+html[data-vibe="boring"] .shell-v2-agent-now b { color: var(--text-1); font-weight: 600; }
+html[data-vibe="boring"] .shell-v2-track-agent-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-sunken);
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 700;
+}
+html[data-vibe="boring"] .shell-v2-kickoff {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: 14px;
+  gap: 8px;
+  color: var(--st-attn);
+  font-size: var(--t-caption);
+}
+html[data-vibe="boring"] .shell-v2-kickoff::before { content: ""; flex: 1 0 8px; border-top: 2px dashed currentColor; }
+html[data-vibe="boring"] .shell-v2-track-spend {
+  display: grid;
+  flex: none;
+  gap: 2px;
+  padding: 8px 10px 9px;
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-track-spend .shell-v2-tiles {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 2px 0 8px;
+}
+html[data-vibe="boring"] .shell-v2-track-spend .shell-v2-spend-head { margin-block-end: 4px; }
+html[data-vibe="boring"] .shell-v2-track-agents {
+  display: grid;
+  gap: 2px;
+  max-height: 25dvh;
+  overflow: auto;
+}
+html[data-vibe="boring"] .shell-v2-agent-spend {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 18px minmax(0, 58px) minmax(16px, 1fr) minmax(40px, auto);
+  gap: 7px;
+  min-height: 20px;
+  font-size: var(--t-small);
+}
+html[data-vibe="boring"] .shell-v2-agent-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html[data-vibe="boring"] .shell-v2-agent-cost { text-align: end; color: var(--text-1); }
+html[data-vibe="boring"] .shell-v2-agent-spend meter {
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--surface-sunken);
+}
+html[data-vibe="boring"] .shell-v2-agent-spend meter::-webkit-meter-bar {
+  height: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+}
+html[data-vibe="boring"] .shell-v2-agent-spend meter::-webkit-meter-optimum-value { background: var(--text-3); }
+html[data-vibe="boring"] .shell-v2-agent-spend meter::-moz-meter-bar { background: var(--text-3); }
+html[data-vibe="boring"] .shell-v2-track-empty,
+html[data-vibe="boring"] .shell-v2-track-notice { padding: 6px 8px; color: var(--text-2); }
+html[data-vibe="boring"] .shell-v2-track-notice { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+html[data-vibe="boring"] .shell-v2-track[data-empty] { align-self: start; }
+html[data-vibe="boring"] .shell-v2-approval {
+  width: min(34rem, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 12px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+}
+html[data-vibe="boring"] .shell-v2-approval::backdrop { background: #0008; }
+
+@container boring-shell (max-width: 64rem) {
+  html[data-vibe="boring"] .shell-v2-track {
+    grid-area: 3 / 1 / 4 / -1;
+    max-height: min(40dvh, 300px);
+    margin-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right));
+  }
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] > .boring-main { grid-area: 4 / 1 / 5 / -1; }
+}
+/* The grid container cannot style itself via its own container query. */
+@media (max-width: 64rem) {
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] {
+    grid-template: auto auto auto minmax(0, 1fr) / minmax(0, 1fr);
+  }
+}
 
 /* Weird-layer slots (contract for @art U7). Fixed boxes, left empty here. Controls never live inside one. */
-html[data-vibe="boring"] .shell-v2-frame [data-weird-slot] { display: block; flex: none; overflow: hidden; pointer-events: none; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-track) [data-weird-slot] { display: block; flex: none; overflow: hidden; pointer-events: none; }
 html[data-vibe="boring"] .shell-v2-slot-mascot { width: 40px; height: 40px; }
 html[data-vibe="boring"] .shell-v2-slot-mascot-more { width: 24px; height: 24px; }
 html[data-vibe="boring"] .shell-v2-slot-chrome { position: relative; width: 100%; height: 6px; }
 html[data-vibe="boring"] .shell-v2-slot-chrome::before { content: ""; position: absolute; inset: 0 0 auto; height: 1px; background: var(--surface-sunken); }
 html[data-vibe="boring"] .shell-v2-slot-stamp { position: absolute; inset-block-start: 12px; inset-inline-end: 12px; width: 72px; height: 20px; }
-html[data-vibe="boring"] .shell-v2-slot-vignette { width: 160px; height: 120px; }
+html[data-vibe="boring"] .shell-v2-slot-vignette { width: 160px; max-width: 100%; height: 120px; overflow: clip; }
 /* Plain mode hides what is inside a slot. The box keeps its size, so nothing moves. */
 html[data-plain="1"] [data-weird-slot] > * { visibility: hidden; }
 
@@ -226,42 +442,14 @@ html[data-vibe="boring"] .station-spend-tokens { color: var(--text-2); }
 html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
 
 /* The pill needs about 7.5rem next to the breadcrumb's 21rem. */
-@container boring-shell (width > 76rem) {
+@container boring-shell (width > 87rem) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-actions { max-width: calc(100% - 28.5rem); }
 }
-/* With the pill in the bar the inline More group stops fitting below 87rem, so it folds into the same
-   popover Classic uses at 76rem (rules mirror boring.css). */
-@container boring-shell (76rem < width <= 87rem) {
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-more > .station-more-trigger { display: inline-flex; font-size: 1.25rem; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-projects,
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-more { position: static; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-projects > .station-popover { inset-inline: auto 6px; inset-block-start: 100%; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary {
-    position: absolute;
-    z-index: 1;
-    inset-block-start: 100%;
-    inset-inline-end: 6px;
-    display: grid;
-    padding: 4px;
-    background: var(--surface-1);
-    border: 1px solid var(--border-strong);
-    border-radius: 4px;
-    box-shadow: 0 6px 18px #0004;
-  }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary[data-open="false"] { display: none; }
-  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary > button { display: inline-flex; justify-content: flex-start; padding-inline: 8px; overflow: visible; }
-}
-
 @container boring-shell (max-width: 52rem) {
   html[data-vibe="boring"] .shell-v2-header { flex-wrap: wrap; justify-content: flex-end; }
   /* The project and the picked card share the first row with the two mascot boxes (40 + 24 + gaps); the controls wrap under it. */
   html[data-vibe="boring"] .shell-v2-title { flex-basis: calc(100% - 80px); }
   html[data-vibe="boring"] .shell-v2-hold-title { display: none; }
-  html[data-vibe="boring"] .shell-v2-track-row { flex-wrap: wrap; }
-  html[data-vibe="boring"] .shell-v2-segments { flex-basis: 100%; }
-  /* The picker list spans the track instead of hanging off the button (which sits at the left edge here). */
-  html[data-vibe="boring"] .shell-v2-picker { position: static; }
-  html[data-vibe="boring"] .shell-v2-picker-list { inset-inline: 12px; width: auto; }
   /* Narrow: the confirmation spans the header instead of hanging off the Hold group. */
   html[data-vibe="boring"] .shell-v2-hold { position: static; }
   html[data-vibe="boring"] .shell-v2-lift,
@@ -271,16 +459,6 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
 }
 
 /* U4 desktop workspace */
-html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-row { align-items: center; }
-html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-title { padding-block-end: 0; }
-html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-empty {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-block: 0;
-}
-html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-slot-vignette { display: none; }
-
 html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) { overflow-y: auto; }
 html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) > * { flex-shrink: 0; }
 html[data-vibe="boring"] .shell-v2-center { container: shell-v2-center / size; }
@@ -289,6 +467,18 @@ html[data-vibe="boring"] .shell-v2-center .drawer > .composer { max-height: 40cq
 html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack {
   max-height: max(0px, calc(100% - 191px));
 }
+
+html[data-vibe="boring"] .shell-v2-center .perm-card {
+  width: calc(100% - 24px);
+  margin-top: 6px;
+  padding-inline: 8px;
+  padding-bottom: 8px;
+  gap: 0;
+}
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-actions { gap: 4px; }
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-actions > .btn { padding-inline: 8px; }
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-head { margin-bottom: 0; padding-block: 6px; }
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-deny-msg { flex: 1 1 140px; width: auto; min-width: 0; }
 
 @container shell-v2-center (max-height: 560px) {
   html[data-vibe="boring"] .shell-v2-center .drawer > .composer { padding-block: 4px; }
@@ -300,9 +490,6 @@ html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack
     resize: none;
   }
   html[data-vibe="boring"] .shell-v2-center .boring-composer-bar { padding-top: 3px; }
-  html[data-vibe="boring"] .shell-v2-center .perm-card { margin-top: 6px; padding-bottom: 8px; gap: 0; }
-  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-head { margin-bottom: 0; padding-block: 6px; }
-  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-deny-msg { flex: 1 1 140px; width: auto; min-width: 0; }
   html[data-vibe="boring"] .shell-v2-center .boring-composer-bar > .boring-composer-config-toggle { display: inline-flex; }
   html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]),
   html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]) + .btn { display: none; }
@@ -316,6 +503,11 @@ html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace {
   grid-template-rows: minmax(0, 1fr);
   gap: 10px;
   padding: 8px 12px 12px;
+}
+@container boring-shell (64rem < width <= 90rem) {
+  html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace {
+    grid-template-columns: minmax(150px, 19%) minmax(0, 1fr) minmax(140px, 17%);
+  }
 }
 html[data-vibe="boring"] .shell-v2-column {
   display: flex;

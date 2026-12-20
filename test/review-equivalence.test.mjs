@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { canonicalUnitDiff, reviewAliases, reviewCoversTip } from "../server/review-equivalence.mjs";
+import { canonicalUnitDiff, reviewAliases, reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { coverAliases, readRecordedVerdicts } from "../server/push-guard.mjs";
 import { evaluateMergeVerdicts } from "../server/verdict.mjs";
 
@@ -370,4 +370,169 @@ test("canonicalUnitDiff drops only hunk positions and text blob ids", () => {
   assert.match(out, /^index 3333333\.\.4444444 100644$/m, "binary keeps its blob ids");
   assert.equal(canonicalUnitDiff(patch.replace("-12,3 +12,4", "-40,3 +41,4")), out);
   assert.notEqual(canonicalUnitDiff(patch.replace("+b", "+B")), out);
+});
+
+// idea-2946 (gate audit 12-19 row 11): below Tier A, a reviewed change cherry-picked or rebased onto a newer upstream (a new,
+// non-descendant SHA) keeps its review when the change is patch-equivalent and the new base contains the reviewed base.
+function cherryShape() {
+  const f = repo();
+  f.git("checkout", "-q", "-b", "unit");
+  f.edit("a.txt", 30, "line 30 unit");
+  f.commit("unit 1");
+  f.write("u.txt", "u\n");
+  const R = f.commit("unit 2");
+  f.git("checkout", "-q", "master");
+  f.edit("a.txt", 2, "line 2 up");
+  const U = f.commit("upstream");
+  const eq = (reviewed, candidate, upstream = U, base = "") => reviewPatchEquivalent({ reviewed, candidate, upstream, base, cwd: f.cwd });
+  return { ...f, R, U, eq };
+}
+
+test("idea-2946: a commit-for-commit cherry-pick and a squashed rebase onto newer upstream are patch-equivalent", () => {
+  const f = cherryShape();
+  f.git("checkout", "-q", "-b", "redo", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  const C = f.git("rev-parse", "HEAD");
+  assert.equal(f.covers(f.R, C, f.U).ok, false, "reviewCoversTip itself stays ancestor-bound");
+  assert.deepEqual(f.eq(f.R, C), { ok: true, path: "patch-equivalent", reason: "" });
+  assert.equal(f.eq(f.R, C, f.U, f.git("rev-parse", `${f.R}~2`)).ok, true, "a range verdict naming the unit's base");
+  f.git("checkout", "-q", "-b", "squash", f.U);
+  f.git("merge", "-q", "--squash", f.R);
+  const S = f.commit("squashed");
+  assert.equal(f.eq(f.R, S).ok, true);
+  // Same base, new commit metadata only (an amended message): N == B.
+  f.git("checkout", "-q", "-b", "amend", `${f.R}~2`);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.git("commit", "-q", "--amend", "-m", "unit 2 reworded");
+  assert.equal(f.eq(f.R, f.git("rev-parse", "HEAD")).ok, true);
+});
+
+test("idea-2946: a changed change, an older base, a narrow range or no upstream is not patch-equivalent", () => {
+  const f = cherryShape();
+  f.git("checkout", "-q", "-b", "redo", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.write("extra.txt", "extra\n");
+  const extra = f.commit("extra unit commit");
+  assert.match(f.eq(f.R, extra).reason, /not patch-equivalent/);
+  f.git("checkout", "-q", "-b", "ws", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.write("u.txt", "u \n"); // whitespace drift patch-id would ignore
+  f.git("add", "-A");
+  f.git("commit", "-q", "--amend", "--no-edit");
+  const ws = f.git("rev-parse", "HEAD");
+  assert.equal(f.eq(f.R, ws).ok, false);
+  // The candidate sits on an older base than the review (rebased backwards).
+  f.git("checkout", "-q", "-b", "newer", f.U);
+  f.write("up2.txt", "up2\n");
+  const U2 = f.commit("upstream 2");
+  f.git("checkout", "-q", "-b", "reviewed2", U2);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  const R2 = f.git("rev-parse", "HEAD");
+  f.git("checkout", "-q", "-b", "older", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  const older = f.git("rev-parse", "HEAD");
+  assert.match(f.eq(R2, older, U2).reason, /does not contain the reviewed base|already upstream|no unique/);
+  const ok = f.git("rev-parse", "redo~1");
+  assert.match(f.eq(f.R, ok, f.U, f.git("rev-parse", `${f.R}~1`)).reason, /does not cover the whole unit/);
+  assert.match(f.eq(f.R, ok, "").reason, /no verified upstream/);
+  assert.match(f.eq(f.R, f.R).reason, /same commit|already upstream/);
+});
+
+test("idea-2946: upstream whitespace in the hunk context: patch-id path accepts; a real context edit refuses", () => {
+  const f = cherryShape();
+  for (const [text, ok] of [["line 28 ", true], ["line 28 changed", false]]) {
+    f.git("checkout", "-q", "-B", "up", f.U);
+    f.edit("a.txt", 28, text);
+    const U2 = f.commit(`upstream ctx ${ok}`);
+    f.git("checkout", "-q", "-B", "redo", U2);
+    f.git("cherry-pick", `${f.R}~2..${f.R}`);
+    const C = f.git("rev-parse", "HEAD");
+    const r = f.eq(f.R, C, U2);
+    assert.equal(r.ok, ok, `${text}: ${r.reason}`);
+  }
+});
+
+// M2 (rn-3fa14ffe113a): the final-tree checks alone let history-only content ride along. Fail closed: a net-empty reviewed
+// change, a merge among the candidate's commits, or an extra commit (an add + its revert) never carries the PASS.
+test("idea-2946 M2: empty net diff, a merge in the candidate, an extra add+revert pair are not patch-equivalent", () => {
+  const f = cherryShape();
+  // A reviewed series that cancels itself (add then remove), replayed onto upstream commit for commit.
+  f.git("checkout", "-q", "-b", "cancel", `${f.R}~2`);
+  f.write("evil.txt", "evil\n");
+  f.commit("add");
+  f.git("rm", "-q", "evil.txt");
+  const R0 = f.commit("remove");
+  f.git("checkout", "-q", "-b", "cancel-redo", f.U);
+  f.git("cherry-pick", `${R0}~2..${R0}`);
+  assert.match(f.eq(R0, f.git("rev-parse", "HEAD")).reason, /empty net diff/);
+  // The reviewed commits replayed, plus a merged side branch that adds and removes a file (same net diff and tree).
+  f.git("checkout", "-q", "-b", "merged", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.git("checkout", "-q", "-b", "side");
+  f.write("evil.txt", "evil\n");
+  f.commit("side add");
+  f.git("rm", "-q", "evil.txt");
+  f.commit("side remove");
+  f.git("checkout", "-q", "merged");
+  const M = f.mergeIn("side", "merge side");
+  assert.match(f.eq(f.R, M).reason, /include a merge/);
+  // The reviewed commits replayed, plus an extra commit and its revert on the same line.
+  f.git("checkout", "-q", "-b", "reverted", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.write("evil.txt", "evil\n");
+  const X = f.commit("extra");
+  f.git("revert", "--no-edit", X);
+  assert.match(f.eq(f.R, f.git("rev-parse", "HEAD")).reason, /not patch-equivalent/);
+});
+
+// Round 3 M1 (rn-1d1c1e0171f7): patch-id ignores whitespace and hunk positions and only the final tree was replayed, so an
+// unreviewed intermediate tree could inherit the PASS. Each candidate commit's tree must be the reviewed prefix on its base.
+test("idea-2946 r3 M1: an intermediate tree that differs by whitespace or hunk position is not patch-equivalent", () => {
+  const f = cherryShape();
+  const block = ["p", "q", "r", "s", "t", "u", "v"];
+  const plain = [...block, ...block, ...block];
+  const withX = (at, x = "X") => [...plain.slice(0, at), x, ...plain.slice(at)];
+  // Reviewed series: add r.txt, insert X in block 1, drop it again, add w.txt (non-empty net diff, same final tree).
+  const series = (insert) => {
+    f.write("r.txt", plain);
+    f.commit("add r");
+    f.write("r.txt", insert);
+    f.commit("insert X");
+    f.write("r.txt", plain);
+    f.commit("drop X");
+    f.write("w.txt", "w\n");
+    return f.commit("add w");
+  };
+  f.git("checkout", "-q", "-b", "rev3", f.R);
+  const R = series(withX(4));
+  for (const [label, insert] of [["hunk position (block 2)", withX(11)], ["whitespace", withX(4, "X ")]]) {
+    f.git("checkout", "-q", "-B", "cand3", f.U);
+    f.git("cherry-pick", `${f.R}~2..${f.R}`);
+    const C = series(insert);
+    assert.equal(f.git("diff", "--name-only", `${C}~4`, C), "r.txt\nw.txt", `${label}: same final change`);
+    const r = f.eq(R, C);
+    assert.equal(r.ok, false, `${label} must refuse`);
+    assert.match(r.reason, /is not reviewed commit .* on the candidate's base/, label);
+  }
+  // Same series replayed faithfully (cherry-pick) still carries.
+  f.git("checkout", "-q", "-B", "cand3", f.U);
+  f.git("cherry-pick", `${f.R}~2..${R}`);
+  assert.deepEqual(f.eq(R, f.git("rev-parse", "HEAD")), { ok: true, path: "patch-equivalent", reason: "" });
+});
+
+test("idea-2946 r3 M1: a clean multi-commit rebase onto upstream that edits the same file still carries", () => {
+  const f = cherryShape();
+  f.git("checkout", "-q", "-b", "rev3", f.R);
+  f.edit("a.txt", 15, "line 15 unit");
+  f.commit("unit 3");
+  f.edit("a.txt", 30, "line 30 unit again");
+  const R = f.commit("unit 4");
+  f.git("checkout", "-q", "-b", "up3", f.U);
+  f.edit("a.txt", 5, "line 5 up");
+  const U2 = f.commit("upstream 2");
+  f.git("checkout", "-q", "-b", "rebased", R);
+  f.git("rebase", "-q", U2);
+  const C = f.git("rev-parse", "HEAD");
+  assert.notEqual(C, R);
+  assert.deepEqual(f.eq(R, C, U2), { ok: true, path: "patch-equivalent", reason: "" });
 });

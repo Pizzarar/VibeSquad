@@ -1,0 +1,260 @@
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { AgentDrawer } from "./AgentDrawer";
+import { bustUrl } from "./boringBusts";
+import {
+  buildAnswerBatch, classifyDecisionRow, dispatchAnswerBatch, hasDecisionOptions, isUnresolvedBareLean,
+  leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
+  type DecisionItem, type StagedChoice,
+} from "./BoringDecisionDesk";
+import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
+import { getDraft, setDraft } from "./drafts";
+import { etClock, etDateTime } from "./etTime";
+import { quickBugsPinForSquad } from "./pins";
+import { applyProposalIn } from "./proposalChatLogic";
+import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
+import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
+import { skyZonesFor } from "./skyZonesLogic";
+import { derived, subscribeTree } from "./ui";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
+import "./shellV2RightStack.css";
+import "./shellV2Chat.css";
+
+const pendingAnswers = new Set<string>();
+const overlordPrompts = [
+  ["Status", "Give me a status update."],
+  ["Cut scope", "What scope could we cut?"],
+  ["What's blocked?", "What's blocked?"],
+  ["Focus on hits", "Focus on the preview hits."],
+] as const;
+
+function addOverlordPrompt(agentId: string, prompt: string) {
+  const key = `${agentId}:draft`;
+  const draft = getDraft(key);
+  setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
+}
+
+function DecisionRow({ item }: { item: DecisionItem }) {
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const [proposalId, setProposalId] = useState<string | null>(null);
+  const hasChoices = hasDecisionOptions(item);
+  const alts = hasChoices ? item.alts ?? [] : [];
+  const letteredLean = resolveLeanAlt(item);
+  const trimmedLean = item.lean?.trim();
+  const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : alts.findIndex(alt => alt.trim() === trimmedLean);
+  const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? trimmedLean : undefined;
+  const lean = leanAlt < 0 ? explicitLean : undefined;
+
+  async function choose(choice: StagedChoice, label: string) {
+    const proposal = applyProposalIn(label);
+    if (proposal) {
+      setProposalId(proposal);
+      return;
+    }
+    if (pendingAnswers.has(item.id)) return;
+    pendingAnswers.add(item.id);
+    setSending(true);
+    setError("");
+    try {
+      const answer = buildAnswerBatch([item], { [item.id]: choice });
+      const response = await dispatchAnswerBatch(answer);
+      setError(rightStackAnswerError(item.id, response) ?? "");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not send the decision.");
+    } finally {
+      pendingAnswers.delete(item.id);
+      setSending(false);
+    }
+  }
+
+  return (
+    <li className="shell-v2-right-decision" aria-busy={sending}>
+      <h3>{item.ask}</h3>
+      <p className="shell-v2-right-reason">{item.decides || item.lane || item.squadName || item.squad}</p>
+      <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
+        {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending}
+          onClick={() => void choose(leanStage(item), lean)}>{lean}</button>}
+        {alts.map((alt, index) => (
+          <button key={index} type="button" className={index === leanAlt ? "boring-decision-choice is-lean suggested" : "boring-decision-choice"}
+            disabled={sending} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
+        ))}
+        {explicitLean && classifyDecisionRow(item) === "yesno" && (
+          <button type="button" className="boring-decision-choice is-not" disabled={sending}
+            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts })}</button>
+        )}
+        {!lean && alts.length === 0 && <a href="?view=decisions">Open Decision Desk</a>}
+      </div>
+      {proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
+        onDismiss={() => setProposalId(null)} />}
+      {error && <p role="alert" className="shell-v2-right-error">{error}</p>}
+    </li>
+  );
+}
+
+function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; openBugs: ReactNode }) {
+  const bugsId = useId();
+  const [open, setOpen] = useState<boolean>();
+  const [data, setData] = useState<BugsHits | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  function retry() {
+    setFailed(false);
+    setAttempt(value => value + 1);
+  }
+
+  useEffect(() => {
+    if (!projectId) return;
+    const id = projectId;
+    let controller: AbortController;
+    function refresh() {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      void fetchBugsHits(id, signal).then(result => {
+        if (signal.aborted) return;
+        setData(result);
+        setFailed(false);
+      }).catch(() => {
+        if (!signal.aborted) setFailed(true);
+      });
+    }
+    const unsubscribe = subscribeBugsHits(id, refresh);
+    refresh();
+    return () => {
+      unsubscribe();
+      controller.abort();
+    };
+  }, [projectId, attempt]);
+
+  const showHits = open ?? (failed || !!data?.hits.length);
+
+  return (
+    <section aria-label="Bugs hits">
+      <header>
+        <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showHits}
+          aria-controls={bugsId} onClick={() => setOpen(!showHits)}>
+          <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits
+        </button></h2>
+        {openBugs}
+      </header>
+      <div id={bugsId} className="shell-v2-right-disclosure-body" hidden={!showHits}>
+        {!projectId ? <p role="status">Choose a project to see its preview hits.</p> : <>
+          {failed && <p role="alert">{data ? "Could not refresh preview hits." : "Could not load preview hits."}{" "}
+            <button type="button" onClick={retry}>Retry</button>
+          </p>}
+          {!data && !failed && <p role="status">Loading preview hits…</p>}
+          {data && data.hits.length === 0 && <p role="status">No hits yet. Tag a spot in Try to send feedback to Bugs.</p>}
+          {!!data?.hits.length && <ul aria-label="Recent preview hits">
+            {data.hits.map(hit => (
+              <li className="shell-v2-right-hit" key={hit.id}>
+                <div className="shell-v2-right-hit-title" title={hit.title}>{hit.title}</div>
+                <div className="shell-v2-right-hit-meta">
+                  <time dateTime={hit.createdAt} title={etDateTime(hit.createdAt)}>{etClock(hit.createdAt)}</time>
+                  <span title={hit.buildTag}>{hit.buildTag}</span>
+                </div>
+              </li>
+            ))}
+          </ul>}
+          {!!data?.more && <p>{data.more} more</p>}
+        </>}
+      </div>
+    </section>
+  );
+}
+
+const readViews = () => derived().views;
+export function ShellV2RightStack({ projectId, onOpenLane }: {
+  projectId: string | null;
+  onOpenLane: (projectId: string, laneId: string) => void;
+}) {
+  const items = useOpenDecisions();
+  const refreshError = useDecisionRefreshError();
+  const [ready, setReady] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [chatClosed, setChatClosed] = useState(false);
+  const [needsOpen, setNeedsOpen] = useState<boolean>();
+  const needsId = useId();
+  const stack = useRef<HTMLElement>(null);
+  const [wide, setWide] = useState(false);
+  const showPanels = wide || expanded;
+  const views = useSyncExternalStore(subscribeTree, readViews, readViews);
+  const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
+  const overlord = skyZonesFor(view).overlord.member?.agent;
+  const laneCount = view?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
+  const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
+  const bugs = quickBugsPinForSquad(view);
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const canDecide = role === "owner" && !readOnly;
+  const decisions = rightStackDecisions(items, projectId);
+  const showNeeds = needsOpen ?? decisions.length > 0;
+  const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
+
+  useLayoutEffect(() => {
+    const cockpit = stack.current?.parentElement?.classList.contains("shell-v2-cockpit-grid");
+    const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1600px)");
+    const update = () => setWide(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void refreshDecisions().then(() => { if (active) setReady(true); });
+    return () => { active = false; };
+  }, []);
+
+  return (
+    <aside ref={stack} className="shell-v2-right-stack" aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+      <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>Needs you, Bugs and Overlord</button>
+      {showPanels && <div className="shell-v2-right-panels">
+        {canDecide && <section aria-label="Needs you">
+          <header>
+            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
+              aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you {decisions.length > 0 && <span className="shell-v2-right-count">{decisions.length}</span>}
+            </button></h2>
+            <a href="?view=decisions">All projects</a>
+          </header>
+          {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
+          <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
+            {decisions.length > 0 ? <>
+              <ul aria-label="Open decisions">
+                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
+              </ul>
+              {moreDecisions > 0 && <p><a href="?view=decisions">{moreDecisions} more</a></p>}
+            </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
+          </div>
+        </section>}
+        <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
+          <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
+        )} />
+        <section className="shell-v2-right-chat-panel" aria-label="Overlord chat">
+          <header>
+            <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>
+            {overlord && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
+            {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
+              {chatClosed ? "Open chat" : "Hide chat"}
+            </button>}
+          </header>
+          {overlord
+            ? !chatClosed && <div className="shell-v2-right-chat">
+                <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
+                  chatOnly pinDecisions compactOverlordChat
+                  composerPrompts={canDecide && (
+                    <div className="shell-v2-right-prompts" role="group" aria-label="Overlord prompts">
+                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
+                        onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
+                    </div>
+                  )}
+                />
+              </div>
+            : <p>{projectId ? "No Overlord is running for this project." : "Choose a project to chat with its Overlord."}</p>}
+        </section>
+      </div>}
+    </aside>
+  );
+}

@@ -20,3 +20,9 @@ export const getMock = (project: string, id: string, version: number, f?: typeof
   call<MockVersion>(`${BASE}/${encodeURIComponent(id)}?project=${encodeURIComponent(project)}&version=${version}`, undefined, f);
 export const pinMock = (project: string, id: string, version: number, spec: WireframeSpec, f?: typeof fetch) =>
   call<{ file: string; version: number }>(`${BASE}/${encodeURIComponent(id)}/pin`, { project, version, spec }, f);
+
+// @Dra M3b2: seat-backed create/riff (server spawns a short-lived seat; can take minutes, server caps at ~5 min).
+export const createMockFromSpec = (project: string, spec: string, title?: string, f?: typeof fetch) =>
+  call<{ artifactId: string; version: number }>(`${BASE}/from-spec`, { project, spec, title }, f);
+export const riffMock = (project: string, id: string, instruction: string, spec?: string, version?: number, f?: typeof fetch) =>
+  call<{ artifactId: string; version: number }>(`${BASE}/${encodeURIComponent(id)}/riff`, { project, instruction, spec, version }, f);

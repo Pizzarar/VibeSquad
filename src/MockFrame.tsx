@@ -9,10 +9,12 @@ export type MockFrameProps = {
   html: string;
   title?: string;
   className?: string;
+  /** @Dra seat fix H2: false = script-less preview (empty sandbox token list, same CSP; mockFrameDoc.ts). The station decides per version. */
+  scripts?: boolean;
 };
 
-export default function MockFrame({ html, title = "Mock", className }: MockFrameProps) {
-  const built = useMemo(() => getMockFrameProps(html, title), [html, title]);
+export default function MockFrame({ html, title = "Mock", className, scripts = true }: MockFrameProps) {
+  const built = useMemo(() => getMockFrameProps(html, title, { scripts }), [html, title, scripts]);
   if (!built.ok) {
     return (
       <div className={className} role="status" data-testid="mock-frame-refused" data-reason={built.reason}>
@@ -25,6 +27,7 @@ export default function MockFrame({ html, title = "Mock", className }: MockFrame
     <iframe
       className={className}
       data-testid="mock-frame"
+      data-scripts={scripts ? "on" : "off"}
       {...props}
       // CSP Embedded Enforcement (Chromium): same policy as the injected meta, enforced by the parent. React 19 passes
       // unknown lowercase attributes through; @types/react has no `csp`, hence the cast.

@@ -96,8 +96,56 @@ export function reviewOverrideMetric(grant, provider, model) {
   ].join(" ");
 }
 
+/**
+ * idea-2947: the review-override-auth decision is a typed record, not an exact-text match.
+ *
+ *   review-override-auth caller=<agent-id> lane=<lane-id>[<sep><annotation>]
+ *
+ * The record head runs up to the first separator: ";", " -- " or a newline. Everything after it is a free-text
+ * annotation, ignored for matching (it can never supply caller= or lane=). Inside the head: the exact leading token,
+ * then exactly one caller= and one lane= field (either order, whitespace-separated). Any other token, an unknown key,
+ * a repeated key or a value outside REVIEW_OVERRIDE_ID refuses the whole record. Values are compared to the caller
+ * and lane by full equality, never by prefix.
+ */
+export const REVIEW_OVERRIDE_AUTH_TOKEN = "review-override-auth";
+const REVIEW_OVERRIDE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const REVIEW_OVERRIDE_SEP = /;| -- |\r?\n/;
+
+/** Decision text -> `{caller, lane, note}`, or null when the head is not a well-formed record. */
+export function parseReviewOverrideAuth(text) {
+  if (typeof text !== "string") return null;
+  const cut = REVIEW_OVERRIDE_SEP.exec(text);
+  const head = (cut ? text.slice(0, cut.index) : text).trim();
+  const note = cut ? text.slice(cut.index + cut[0].length).trim() : "";
+  const [token, ...fields] = head.split(/[ \t]+/);
+  if (token !== REVIEW_OVERRIDE_AUTH_TOKEN || fields.length !== 2) return null;
+  const out = Object.create(null);
+  for (const part of fields) {
+    const m = /^(caller|lane)=(.*)$/.exec(part);
+    if (!m || m[1] in out || !REVIEW_OVERRIDE_ID.test(m[2])) return null;
+    out[m[1]] = m[2];
+  }
+  return out.caller && out.lane ? { caller: out.caller, lane: out.lane, note } : null;
+}
+
+/** True only when `text` is a well-formed record naming exactly this caller and lane. */
+export function reviewOverrideAuthMatches(text, caller, lane) {
+  const rec = parseReviewOverrideAuth(text);
+  return Boolean(rec && caller && lane && rec.caller === caller && rec.lane === lane);
+}
+
+/** `{caller, lane, note}` -> decision text. Throws on ids the parser would refuse; the note follows "; ". */
+export function formatReviewOverrideAuth({ caller, lane, note } = {}) {
+  const c = String(caller ?? "").trim();
+  const l = String(lane ?? "").trim();
+  if (!REVIEW_OVERRIDE_ID.test(c)) throw new Error(`review-override-auth: invalid caller id "${c}"`);
+  if (!REVIEW_OVERRIDE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
+  const n = String(note ?? "").trim();
+  return `${REVIEW_OVERRIDE_AUTH_TOKEN} caller=${c} lane=${l}${n ? "; " + n : ""}`;
+}
+
 export function reviewOverrideRefusal(cause) {
   return Object.assign(new Error(
-    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes: review-override-auth caller=<agent-id> lane=<lane-id>).`,
+    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes: review-override-auth caller=<agent-id> lane=<lane-id>, optional "; <note>").`,
   ), { code: REVIEW_OVERRIDE_UNAUTHORIZED, status: 403, spawnRefused: true });
 }

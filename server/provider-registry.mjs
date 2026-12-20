@@ -140,18 +140,43 @@ const sonnetScores = {
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
 /** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary.
- * transport "images" checks the image transport's own canary (oneShotToolsOff.images) the same way, on top of the main one. */
+ * transport "images" checks the image transport's own canary (oneShotToolsOff.images) the same way, on top of the main one.
+ * A proof that records `args` (and `modelCatalog`) is bound to them: any drift in the transport's argv or generated model
+ * catalog voids the proof until it is re-probed. A transport that writes a model catalog must carry such a bound proof. */
 export function hasValidToolsOffProof(entry, transport) {
-  if (transport === "images") return hasValidToolsOffProof(entry) && isValidProof(entry.oneShotToolsOff.images);
-  return isValidProof(entry?.oneShotToolsOff);
+  if (transport === "images") return hasValidToolsOffProof(entry) && isValidProof(entry.oneShotToolsOff.images, entry.oneShotGuest?.images, entry.oneShotGuest?.models);
+  return isValidProof(entry?.oneShotToolsOff, entry?.oneShotGuest, entry?.oneShotGuest?.models);
 }
 
-function isValidProof(proof) {
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const nonEmptyStrings = a => Array.isArray(a) && a.length > 0 && a.every(x => typeof x === "string" && x.trim());
+
+function isValidProof(proof, spec, models) {
   if (!proof || typeof proof !== "object" || Array.isArray(proof)) return false;
   if (!["probedAt", "transcriptRef"].every(key => typeof proof[key] === "string" && proof[key].trim())) return false;
+  if ("args" in proof || spec?.modelCatalog !== undefined) {
+    if (!Array.isArray(proof.args) || !Array.isArray(spec?.args) || !sameJson(proof.args, spec.args)) return false;
+    if (!sameJson(proof.modelCatalog ?? null, spec.modelCatalog ?? null)) return false;
+    // idea-2923 M1/M4: a bound proof also names the model slugs and CLI versions it was probed on. The transport's model
+    // list must equal the probed slugs (every other slug is refused), and guestSeats checks the CLI version before a run.
+    if (!nonEmptyStrings(proof.models) || !sameJson(proof.models, models)) return false;
+    if (!nonEmptyStrings(proof.cliVersions)) return false;
+  }
   if (!("toolsAllowed" in proof)) return true; // Legacy canaries proved zero tools.
   const tools = proof.toolsAllowed;
   return Array.isArray(tools) && (tools.length === 0 || (tools.length === 1 && tools[0] === "search_web"));
+}
+
+/** idea-2923 M4: the `<cli> --version` lines a bound tools-off proof was probed on, or null (no version binding). */
+export function guestCliVersions(entry) {
+  const proof = entry?.oneShotToolsOff;
+  return entry?.oneShotGuest?.kind === "cli" && hasValidToolsOffProof(entry) && Array.isArray(proof.cliVersions) ? [...proof.cliVersions] : null;
+}
+
+/** idea-2923 M1: true when the proof binds its model slugs and `model` is not one of them (the seat is out of the proof's scope). */
+export function guestModelUnprobed(entry, model) {
+  const probed = entry?.oneShotToolsOff?.models;
+  return Array.isArray(probed) && !probed.includes(model);
 }
 
 /** Launch identity as separate fields: argument boundaries are kept (["agent","stdio"] != ["agent stdio"]). */
@@ -184,14 +209,25 @@ export function getAllowedGuestTools(entry, model) {
   return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
 }
 
-/** Fail closed: taskkill /T cannot find descendants once the grok guest leader exited, so teardown is unprovable on win32. Platform is injected, never read from a mutated global. */
+/** Fail closed: taskkill /T cannot find descendants once the grok guest leader exited, so teardown is unprovable on win32.
+ * A version-bound CLI seat (codex, idea-2923 round 4 M3) is blocked on win32 too: its `--version` probe cannot guarantee
+ * the probe's process tree is gone there, so it is never probed and the seat stays unavailable. The server runs on Linux.
+ * Platform is injected, never read from a mutated global. */
 export function guestPlatformBlocked(entry, platform = process.platform) {
+  if (platform !== "win32") return false;
   const spec = entry?.oneShotGuest;
-  return spec?.kind === "acp" && spec.cli === "grok" && platform === "win32";
+  if (spec?.kind === "acp" && spec.cli === "grok") return true;
+  return spec?.kind === "cli" && Array.isArray(entry?.oneShotToolsOff?.cliVersions) && entry.oneShotToolsOff.cliVersions.length > 0;
 }
 
 /** Reasoning effort pinned on Conference/council guest seats (idea-2751). */
 export const GUEST_EFFORT = "high";
+
+// The codex guest catalog arg, relative to the guest cwd (a sibling of the guest home, idea-2923). Built at runtime so the
+// client bundle (src imports this registry) never holds a literal "/home/" substring (test/remote-build.test.mjs). JSON.parse
+// is deliberate: the remote build's minifier constant-folds a literal [...].join("/") and String.fromCharCode back into it.
+// Bytes: model_catalog_json="../home/.codex/vs-guest-models.json" — bound to the probe proof; change => re-probe.
+const CODEX_GUEST_CATALOG_ARG = `model_catalog_json="${JSON.parse('["..","home",".codex","vs-guest-models.json"]').join("/")}"`;
 
 export const GUEST_PARSERS = Object.freeze({
   result: "claude-json", resultStream: "claude-stream-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json", plain: "plain-text",
@@ -377,6 +413,7 @@ export const MODEL_FAMILIES = deepFreeze({
  * process overrides orphan detection for CLI aliases and runtime wrappers. usageTable describes a CLI quota poll.
  * credentialStore describes vendor credential paths and integration IDs independently of model routing.
  * nativePermissionConfig opts into native permission modes and CLI effort validation.
+ * textOnlySeat marks a runner whose adapter supports text-only (vs.tools=none) mock seats.
  * quotaMatchers names the upstream error classifiers that may cap this route.
  * capPool names a runner's dedicated quota pool, including before it reports a model.
  * implementExperiment declares arm configs and the raw cap aliases / prefixes shared by those arms.
@@ -413,6 +450,7 @@ const providerEntries = {
     cli: "claude",
     adapter: "claude",
     nativePermissionConfig: true,
+    textOnlySeat: true,
     quotaMatchers: ["claude-plan-limit"],
     implementExperiment: {
       arms: { sonnet: { profile: "Implement - Sonnet" } },
@@ -468,12 +506,58 @@ const providerEntries = {
   },
   codex: {
     badge: { match: /codex|openai/i, spec: { key: "codex", name: "Codex", color: "#e2e8f0", dim: "#475569", symbol: "●" } },
-    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "conf-u0-probe/transcript-codex-final.txt" },
-    oneShotGuest: {
-      kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events,
+    // idea-2923: the 12-13 canary missed hidden code-mode calls (codex exec --json does not print them). The proof below is
+    // bound to the exact argv and generated model catalog it was probed with (docs/conf-2700-probe/codex-tools-off.txt):
+    // the session log and the captured Responses request carried no tool definitions. Change either one => re-probe.
+    oneShotToolsOff: {
+      probedAt: "2026-12-19", transcriptRef: "docs/conf-2700-probe/codex-tools-off.txt", toolsAllowed: [],
+      // Only these slugs were request-captured, on this CLI version (`codex --version`). Another slug or version => re-probe.
+      // The version is read from the resolved realpath and re-checked by file identity right before spawn; the remaining
+      // check-to-exec race is an accepted residual (a swapper already runs as the owner; see the transcript's RESIDUAL RISKS).
+      models: ["gpt-6.2-sol", "gpt-6.3-astra"], cliVersions: ["codex-cli 0.177.3"],
       args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
         "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
-        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-c", `model_reasoning_effort="${GUEST_EFFORT}"`, "-"],
+        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state",
+        "--disable", "code_mode_host", "--disable", "goals", "--disable", "image_generation", "--disable", "computer_use",
+        "--disable", "plugins", "--disable", "view_image", "--disable", "default_mode_request_user_input",
+        "-c", "mcp_servers={}", "-c", 'model_reasoning_effort="high"', "-c", 'web_search="disabled"',
+        "-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false",
+        "-c", "tools.experimental_request_user_input={enabled=false}", "-c", "tools.update_plan={enabled=false}",
+        "-c", CODEX_GUEST_CATALOG_ARG, "-"],
+      modelCatalog: {
+        path: [".codex", "vs-guest-models.json"],
+        entry: {
+          display_name: "Guest seat", supported_reasoning_levels: [{ effort: "high", description: "Guest seat effort" }],
+          shell_type: "disabled", visibility: "list", supported_in_api: true, priority: 0, support_verbosity: false,
+          truncation_policy: { mode: "tokens", limit: 10000 }, experimental_supported_tools: [],
+          base_instructions: "You are a guest answering in a text-only discussion. You have no tools, files, shell, network or sub-agents. Answer from the conversation text alone, in plain text.",
+        },
+      },
+    },
+    oneShotGuest: {
+      kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events, models: ["gpt-6.2-sol", "gpt-6.3-astra"],
+      // The server model catalog makes GPT-6 models code-mode-only with multi-agent v2 tools, which no --disable removes.
+      // modelCatalog: runGuestCli writes { models: [{ slug: <model>, ...entry }] } into the guest home, and
+      // model_catalog_json (resolved from the guest cwd, a sibling of home) replaces the server catalog: no tool_mode,
+      // multi_agent_version, apply_patch_tool_type or web_search_tool_type, no experimental tools, shell disabled.
+      args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
+        "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
+        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state",
+        "--disable", "code_mode_host", "--disable", "goals", "--disable", "image_generation", "--disable", "computer_use",
+        "--disable", "plugins", "--disable", "view_image", "--disable", "default_mode_request_user_input",
+        "-c", "mcp_servers={}", "-c", `model_reasoning_effort="${GUEST_EFFORT}"`, "-c", 'web_search="disabled"',
+        "-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false",
+        "-c", "tools.experimental_request_user_input={enabled=false}", "-c", "tools.update_plan={enabled=false}",
+        "-c", CODEX_GUEST_CATALOG_ARG, "-"],
+      modelCatalog: {
+        path: [".codex", "vs-guest-models.json"],
+        entry: {
+          display_name: "Guest seat", supported_reasoning_levels: [{ effort: GUEST_EFFORT, description: "Guest seat effort" }],
+          shell_type: "disabled", visibility: "list", supported_in_api: true, priority: 0, support_verbosity: false,
+          truncation_policy: { mode: "tokens", limit: 10000 }, experimental_supported_tools: [],
+          base_instructions: "You are a guest answering in a text-only discussion. You have no tools, files, shell, network or sub-agents. Answer from the conversation text alone, in plain text.",
+        },
+      },
       authCopyFiles: [[".codex", "auth.json"]],
     },
     quotaMatchers: ["chatgpt-plan-limit"],
@@ -1079,19 +1163,66 @@ export function isRegionGated(rowOrModelId) {
   return Boolean(row?.regionGated);
 }
 
+export const THINKING_SUFFIX_ORDER = Object.freeze(["minimal", "low", "medium", "high", "xhigh", "max"]);
+export const THINKING_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+
+/** Whether a provider encodes thinking/effort as a dash suffix on its model ids (e.g. agy: gemini-4-neon-high). */
+export function providerUsesThinkingSuffixes(provider) {
+  return Boolean(PROVIDERS[provider]?.modelDrift?.thinkingSuffixes);
+}
+
+/** Split an effort-suffixed model id ("gemini-4-neon-high") into { base: "gemini-4-neon", effort: "high" }. */
+export function splitThinkingSuffix(modelId) {
+  const id = String(modelId ?? "").trim();
+  const match = THINKING_SUFFIX_RE.exec(id);
+  if (!match) return { base: id, effort: null };
+  return { base: id.slice(0, match.index), effort: match[1].toLowerCase() };
+}
+
+/** Resolve a base model line + effort to the concrete suffixed id offered by a thinkingSuffixes provider.
+ *  When no advertised variants are available yet (cold catalog), returns the bare base id so base and effort
+ *  stay separate until the destination advertises its models and resolves at spawn. */
+export function resolveSuffixedModelId(modelOrBase, effort = "", available = []) {
+  const raw = String(modelOrBase ?? "").trim();
+  if (!raw) return "";
+  const { base, effort: inlineEffort } = splitThinkingSuffix(raw);
+  const wantEffort = String(effort ?? "").trim().toLowerCase() || inlineEffort || "";
+  const ids = (Array.isArray(available) ? available : [])
+    .map((m) => (typeof m === "string" ? m : m?.modelId ?? m?.id))
+    .map((id) => String(id ?? "").trim())
+    .filter(Boolean);
+  const variants = ids.filter((id) => {
+    const parsed = splitThinkingSuffix(id);
+    return parsed.effort !== null && parsed.base === base;
+  });
+  if (variants.length) {
+    if (wantEffort && variants.includes(`${base}-${wantEffort}`)) return `${base}-${wantEffort}`;
+    if (variants.includes(`${base}-medium`)) return `${base}-medium`;
+    return variants[0];
+  }
+  return base;
+}
+
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
 // ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
-// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
-// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
-export function resolveModelRequest(want, available = [], effort = '') {
+// `effort`: bracketed families (codex-acp: `${want}[${effort}]`) and thinkingSuffixes providers (agy: `${want}-${effort}`)
+// honour a requested effort when listed; otherwise (no effort, or not listed) the medium-first pick applies.
+export function resolveModelRequest(want, available = [], effort = '', provider = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
   const row = rowsById.get(want);
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
-  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+  if (effort) {
+    if (variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+    const effectiveProvider = provider
+      ? (PROVIDERS[provider] ? provider : normalizeProviderFamily(provider))
+      : (row?.provider ?? registryRow(want)?.provider ?? "");
+    if (providerUsesThinkingSuffixes(effectiveProvider) && variants.includes(`${want}-${effort}`)) {
+      return `${want}-${effort}`;
+    }
+  }
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 
@@ -1102,7 +1233,7 @@ export function resolveRegisteredModel(provider, model, effort) {
   const runner = ROUTE_POOLS[route]?.runner ?? route;
   // Keep explicit region-gated pins visible to admission, but skip them for prefix requests.
   const catalog = registry.filter(row => row.provider === runner && (!isRegionGated(row) || routeId(row) === request));
-  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
+  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort, runner);
   const resolved = id || request;
   const row = registryRow(resolved);
   return { model: resolved, row: row?.provider === runner ? row : undefined };

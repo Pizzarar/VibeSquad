@@ -54,6 +54,7 @@ for (const theme of ["dark", "light"]) {
           routeHandlers: [
             ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
             ["**/__vibesquad/scheduler/**", scheduler],
+            ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
             ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: { vibesquad: {
               vibesquad: { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: true },
               riffbot: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
@@ -72,7 +73,7 @@ for (const theme of ["dark", "light"]) {
         const id = name => page.getByTestId(name);
         const shot = name => page.screenshot({ path: join(screenshots, `${name}-${tag}.png`), animations: "disabled" });
         const stored = key => page.evaluate(k => localStorage.getItem(k), key);
-        // Below 76rem the More group is a popover behind "More stations".
+        // At 87rem and below, secondary actions live behind "More stations".
         const enterV2 = async () => {
           const more = station.getByRole("button", { name: "More stations", exact: true });
           if (await more.isVisible()) await more.click();
@@ -100,32 +101,58 @@ for (const theme of ["dark", "light"]) {
         assert.equal(page.url(), classicUrl);
         assert.equal(await id("boring-shell-v2-btn").count(), 0);
         assert.equal(await id("shell-v2-project").innerText(), "VibeSquad");
-        await id("shell-v2-track-summary").waitFor();
-        assert.equal(await id("shell-v2-track-summary").innerText(), "2/5 done · 1 blocked · +1 exploring");
-        assert.equal(await id("shell-v2-segment").count(), 5);
-        assert.equal(await id("boring-spend-usd").innerText(), "$313 / $600");
-        assert.equal(await id("boring-spend-tokens").innerText(), "1.2M / 2M tok");
+        await id("shell-v2-promise-slot").first().waitFor();
+        assert.equal(await page.locator('[data-metric="Cards"] b').innerText(), "2/5");
+        assert.equal(await id("shell-v2-promise-slot").count(), 5);
+        if (viewport.width === 1440) {
+          const tiles = id("shell-v2-track").locator(".shell-v2-tile");
+          const heights = await tiles.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+          assert.equal(heights.length, 7);
+          assert.ok(heights.every(height => height <= 46), `Track tiles should fit two lines at 1440px: ${heights}`);
+        }
+        async function checkSpend(label) {
+          const metrics = frame.getByText("Metrics", { exact: true });
+          if (await metrics.isVisible()) await metrics.click();
+          await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
+          if (await metrics.isVisible()) await metrics.click();
+        }
+        await checkSpend("$313 / $600");
+        assert.equal(await id("boring-station-bar").count(), 0);
         // The frame and the bar fit the window: nothing scrolls sideways or is clipped.
-        const fits = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame button, .station-spend, .shell-v2-frame [data-weird-slot]")]
-          .filter(node => { const r = node.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth + 0.5 || r.width === 0; }).length);
+        const fits = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame button:not(.shell-v2-station-strip button), .station-spend, .shell-v2-frame [data-weird-slot]")]
+          .filter(node => { const r = node.getBoundingClientRect(); return r.width > 0 && (r.left < 0 || r.right > innerWidth + 0.5); }).length);
         assert.equal(fits, 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        // Weird-layer slots: fixed boxes, empty.
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-mascot")), [40, 40]);
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-mascot-more")), [24, 24]);
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-stamp")), [72, 20]);
-        assert.equal((await box(frame.locator(".shell-v2-slot-chrome")))[1], 6);
-        assert.equal(await frame.locator("[data-weird-slot] > *").count(), 0);
-        assert.equal(await frame.locator("[data-weird-slot] button, [data-weird-slot] a, [data-weird-slot] input").count(), 0);
+        assert.equal(await page.locator(".shell-v2-slot-mascot, .shell-v2-slot-mascot-more, .shell-v2-slot-stamp, .shell-v2-slot-chrome").count(), 0);
         await shot("v2-track");
 
-        // Hold Card: off until a card is picked, then one tap, no confirmation.
-        assert.equal(await id("shell-v2-hold-card").isDisabled(), true);
-        assert.equal(await id("shell-v2-hold-lane").isDisabled(), true);
-        await page.getByRole("button", { name: "Shell v2 frame · vibesquad · active" }).click();
+        // The Inspector auto-selects an active card. Hold Card is in the footer menu.
+        const navigation = page.locator(".shell-v2-cockpit-menu > summary");
+        await navigation.click();
+        assert.equal(await id("shell-v2-hold-card").isEnabled(), true);
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
         await page.getByRole("button", { name: "Lift hold: Card (Shell v2 frame)" }).waitFor();
+        if (viewport.width === 1920) {
+          const holdCard = id("shell-v2-hold-card");
+          await page.mouse.move(0, 0);
+          await page.keyboard.press("Tab");
+          await holdCard.focus();
+          const styles = await holdCard.evaluate(button => {
+            const style = getComputedStyle(button);
+            const swatch = document.createElement("span");
+            swatch.style.color = "var(--st-attn)";
+            button.append(swatch);
+            const accent = getComputedStyle(swatch).color;
+            swatch.remove();
+            return { border: style.borderTopColor, outline: style.outlineWidth, accent };
+          });
+          assert.equal(styles.border, styles.accent, "Held menu button uses the amber border");
+          assert.equal(styles.outline, "2px", "Keyboard focus is visible on menu buttons");
+          await page.locator(".shell-v2-cockpit-menu > div").screenshot({
+            path: join(screenshots, `v2-navigation-${tag}.png`), animations: "disabled",
+          });
+        }
         assert.deepEqual(writes, [["/hold", "w-active"]]);
         assert.equal(await id("shell-v2-lift-confirm").count(), 0);
         // Lifting asks first; Keep held sends nothing.
@@ -150,36 +177,28 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-hold-lane").click();
         await page.locator('[data-testid="shell-v2-hold-lane"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes, [["/hold", "w-active"], ["/hold", "w-queued"]]);
+        await navigation.click();
         await id("shell-v2-hold-all").click();
         await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
-        assert.equal(await id("shell-v2-track-summary").innerText(), "2/5 done · 1 blocked · 2 held · +1 exploring · all held");
+        assert.equal(await id("shell-v2-track").getByText("All held", { exact: true }).count(), 1);
+        assert.equal(await page.locator('.shell-v2-track-row[data-state="held"]').count(), 2);
         await shot("v2-held");
 
-        // Plain mode hides what is inside a slot and moves nothing.
-        const layout = () => page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame, .shell-v2-frame button, .shell-v2-frame [data-weird-slot], [data-testid=boring-main]")]
-          .map(node => { const r = node.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(","); }).join(" "));
-        await page.evaluate(() => document.querySelector('[data-weird-slot="mascot"]').append(Object.assign(document.createElement("i"), { id: "art-probe", textContent: "art" })));
-        const before = await layout();
-        await page.evaluate(() => { localStorage.setItem("vs.plain", "1"); window.dispatchEvent(new Event("vs:plain-changed")); });
-        await page.waitForFunction(() => document.documentElement.dataset.plain === "1");
-        assert.equal(await page.locator("#art-probe").evaluate(node => getComputedStyle(node).visibility), "hidden");
-        assert.equal(await layout(), before);
-        await page.evaluate(() => { localStorage.removeItem("vs.plain"); window.dispatchEvent(new Event("vs:plain-changed")); document.querySelector("#art-probe").remove(); });
-        await page.waitForFunction(() => !("plain" in document.documentElement.dataset));
-
-        // Empty track: the vignette box sits above the empty-state text.
+        // The empty pane fits its header and at most two lines of status.
         status = { projects: {}, work: [] };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
         await id("shell-v2-track-empty").waitFor();
         assert.match(await id("shell-v2-track-empty").innerText(), /^No scheduled work in VibeSquad yet · \+1 exploring$/);
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-vignette")), [160, 120]);
-        assert.equal(await id("boring-spend-usd").innerText(), "$0");
+        const emptyHeight = (await box(id("shell-v2-track")))[1];
+        assert.ok(emptyHeight <= 96, `Empty Promise track is ${emptyHeight}px tall`);
+        await checkSpend("—");
         await shot("v2-empty");
 
-        // Back to Classic in one tap. The flips themselves sent nothing: every write above is a hold or a lift.
+        // Back to Classic via the footer. Every write above is a hold or a lift.
         const sent = sentWrites.length;
         const reads = statusReads;
+        await navigation.click();
         await id("shell-v2-back-classic").click();
         await frame.waitFor({ state: "detached" });
         assert.equal(await stored("vs.shell"), null);
@@ -188,6 +207,7 @@ for (const theme of ["dark", "light"]) {
         assert.deepEqual(await page.getByTestId("boring-main").boundingBox(), classicMain);
         await enterV2();
         await frame.waitFor();
+        await navigation.click();
         await id("shell-v2-back-classic").click();
         await frame.waitFor({ state: "detached" });
         assert.equal(sentWrites.length, sent);

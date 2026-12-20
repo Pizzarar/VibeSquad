@@ -45,7 +45,7 @@ for (const theme of ["dark", "light"]) {
       const strip = project.getByTestId("boring-lane-strip");
       for (const role of ["overlord", "riffbot", "bugs"]) await trinity.getByTestId(`boring-project-core-${role}`).waitFor();
       await project.getByTestId("context-chip").waitFor();
-      assert.equal(await trinity.getByText("Thinking space · nothing builds until you authorize a promise", { exact: true }).count(), 1);
+      assert.equal(await trinity.getByText("Chat · view promises", { exact: true }).count(), 1);
       assert.equal(await strip.getByText("RiffBot", { exact: true }).count(), 0);
       const actions = trinity.getByRole("button", { name: /actions$/ });
       await actions.first().waitFor();

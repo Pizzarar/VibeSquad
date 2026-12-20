@@ -14,9 +14,12 @@ export type MockArtifactPaneProps = {
   onRiff: (instruction: string) => void;
   onPin: (version: number) => void;
   onSelect: (version: number) => void;
+  /** @Dra seat fix H2: may the selected version's scripts run? (default false: fail closed) false shows a script-less preview and a "Run it" button. */
+  scriptsAllowed?: boolean;
+  onRunScripts?: (version: number) => void;
 };
 
-export default function MockArtifactPane({ versions, selectedVersion, busy = false, error, initialRiff = "", onCreate, onRiff, onPin, onSelect }: MockArtifactPaneProps) {
+export default function MockArtifactPane({ versions, selectedVersion, busy = false, error, initialRiff = "", onCreate, onRiff, onPin, onSelect, scriptsAllowed = false, onRunScripts }: MockArtifactPaneProps) {
   const [spec, setSpec] = useState("");
   const [riff, setRiff] = useState(initialRiff);
   const current = resolveSelected(versions, selectedVersion);
@@ -41,7 +44,13 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
         <button type="button" data-testid="mock-undo" disabled={prev === null} onClick={() => prev !== null && onSelect(prev)}>Undo</button>
         <button type="button" data-testid="mock-pin" disabled={busy} onClick={() => onPin(current.version)}>Pin as layout spec</button>
       </div>
-      <MockFrame html={current.html ?? ""} title={current.title ?? `Mock v${current.version}`} className="mock-artifact-frame" />
+      {!scriptsAllowed ? (
+        <div className="mock-artifact-inert" role="status" data-testid="mock-scripts-off">
+          <span>Model-written v{current.version}: preview without scripts.</span>
+          {onRunScripts ? <button type="button" data-testid="mock-run-scripts" onClick={() => onRunScripts(current.version)}>Run it</button> : null}
+        </div>
+      ) : null}
+      <MockFrame html={current.html ?? ""} title={current.title ?? `Mock v${current.version}`} className="mock-artifact-frame" scripts={scriptsAllowed} />
       {error ? <div role="alert" data-testid="mock-error">{error}</div> : null}
       <div className="mock-artifact-riff">
         <textarea data-testid="mock-riff-input" aria-label="Riff" placeholder="Riff: what should change?" value={riff} onChange={e => setRiff(e.target.value)} />

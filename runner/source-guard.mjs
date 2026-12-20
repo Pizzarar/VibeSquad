@@ -4,7 +4,7 @@
 import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
-import { PROVIDERS } from '../server/provider-registry.mjs';
+import { createRequire } from 'node:module';
 import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
 import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, withoutEnvGitConfig, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
@@ -147,6 +147,12 @@ function gitRefusal(args, cwd, env, fromPath = false) {
   return checkSource(dir, targets);
 }
 
+// idea-2994: provider-registry (~135 KB, ~12 ms to load) is needed only for worker records, never by the lead/Buddy
+// source shim (runner/cmd-guard-check.mjs runs once per shimmed git/cp/mv/rm/...). Load it on first use (require(esm),
+// as server/provider-registry.mjs:2055 does); an importer that already loaded it gets the same module instance.
+let providerTable;
+const providers = () => (providerTable ??= createRequire(import.meta.url)('../server/provider-registry.mjs').PROVIDERS);
+
 // Worker writes are checked against authoritative state, even in a linked
 // worktree. Match both the requested name and the destination of symlinks.
 export function workerRecords(env = process.env) {
@@ -155,7 +161,7 @@ export function workerRecords(env = process.env) {
   const files = [env.VIBESQUAD_PROFILES_PATH, env.VIBESQUAD_CAPPED_PROVIDERS_PATH,
     path.join(vs, 'profiles.json'), path.join(vs, 'stakes-ladder.json'), path.join(vs, 'capped-providers.json')];
   // Grok auto-runs reads without permission prompts. E5 must verify credential read protection before any row goes active.
-  for (const { setup, credentialStore } of Object.values(PROVIDERS)) {
+  for (const { setup, credentialStore } of Object.values(providers())) {
     // Same data and legacy config roots as runner/limits.mjs.
     if (credentialStore?.directory) {
       const { directory } = credentialStore;

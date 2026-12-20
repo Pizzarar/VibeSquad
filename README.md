@@ -26,6 +26,7 @@ The VibeSquad **agent runner** (`runner/`) manages agent sessions; the VS server
 - Role-tier routing (`server/spawn-route.mjs`): agent spawns route via role-tier ladders (Lead, Brainstorm, Implement, Planner, Review, Pre-check, Art Director, Art Painter) with 70% soft quota failover across providers, rather than fixed profile names
 - Crunch mode (`server/crunch-toggle.mjs`): per-Squad mode where lanes act on their leans end-to-end until there is a tryable build, stopping only for deletes, releases, money, and outward actions
 - Web UI (`src/`): roster view, team settings, idea inbox, role-tier profiles and ladder editor, Decision Desk, Pair a Device modal, per-Squad Crunch mode toggle. **Normal** (a plain layout with a sidebar, chat and project cards) is the default; **Psycho** (the pixel-art Vibespace office) is a legacy option: turn on **Legacy: Psycho mode** in Settings > About
+- Storybook (`server/storybook/`, `src/storybook/`, `cli/story.mjs`): a story desk per Squad. The EFI review view is unchanged; opt a Squad into Studio to check a `studio/` folder (quests, dialogues, flags) with `vs story`, a graph, a path simulator, and a Godot `StoryDB` loader. See [guide/Concepts/Storybook.md](./guide/Concepts/Storybook.md)
 - Push server (`server/push.mjs`): Web Push notifications for agent attention events
 
 ## Where it runs

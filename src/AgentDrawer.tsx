@@ -1,6 +1,6 @@
 import { stageHandoffDraft, type HandoffDraft } from "./handoffDraft";
 import { useProfiles } from "./profiles";
-import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
 import type { PaseoAgent } from "./agentTypes";
@@ -151,12 +151,12 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
 
-export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, pinDecisions = false, noContextPanel = false }: DrawerProps) {
+export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts }: DrawerProps) {
   useTeams();
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const prov = providerSpec(agent.provider);
@@ -429,6 +429,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
                 snapshot.onSpawned();
                 if (stagedSwitchByAgent.get(agent.id) === switchTarget) setStagedSwitch(null);
               },
+              ...(switchTarget.model ? { model: switchTarget.model } : {}),
+              ...(switchTarget.thinkingOptionId !== undefined ? { thinkingOptionId: switchTarget.thinkingOptionId } : {}),
+              ...(switchTarget.modeId ? { modeId: switchTarget.modeId } : {}),
             });
             return true;
           }
@@ -571,6 +574,7 @@ ${draft}`);
       <Timeline
         agentId={agent.id}
         backstageEnabled={isBs || bustRoleForAgent(agent) === "overlord"}
+        compactOverlordChat={compactOverlordChat}
         agentStatus={agent.status}
         queuedAhead={(agent as { queued?: { ahead: number } }).queued?.ahead}
         agentTitle={agent.title}
@@ -790,6 +794,8 @@ ${draft}`);
         onSendQueuedNow={() => void sendQueuedNow()}
         onCancelQueued={cancelQueued}
         boringConfig={boringChat ? boringCfg : undefined}
+        compactOverlordChat={compactOverlordChat}
+        prompts={composerPrompts}
         onAskSecondModel={isRiffBot ? () => setCouncilOpen(true) : undefined}
       />
       {isRiffBot && councilOpen && <CouncilAskModal agentId={agent.id} laneLabel="RiffBot" messages={contextMessages(entries, stripBootPreamble)} onClose={() => setCouncilOpen(false)} />}

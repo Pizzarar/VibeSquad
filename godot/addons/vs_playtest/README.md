@@ -17,7 +17,7 @@ The env var `VS_PLAYTEST_UI_SCALE` sets the dock scale. Without it the addon use
 ## Use
 - `F4` opens and closes the dock. While it is open, it polls for replies every 3 seconds.
 - `Tab` or `Shift+Tab` switches between Chat and Review. `Esc` closes the dock.
-- `F3` starts a bug capture. Click the node you mean, write a note, and send. During capture, `Tab` switches Note/Apply. The Chat tab also has a mode button.
+- `F3` starts a bug capture. Click the node you mean, write a note, and send. During capture, `Tab` switches Note/Apply. The Chat tab also has a mode button. The composer and the Chat tab also have a clickable Bucket choice, Keep / Change / Next (default Change, remembered per team). It is sent as `telemetry.bucket`, and `Tab` does not change it. If the `VS_BUILD_ID` environment variable is set, it is sent as `telemetry.buildId`.
 - Reports retry with one `clientReportId`, so a retry never makes a second card.
 
 ### Hotkey defaults (changed in v1.2)

@@ -21,10 +21,13 @@ import {
   nextProviderSwitchTarget,
   providerModelsCache,
   providerSwitchConfig,
+  providerUsesThinkingSuffixes,
   resolveProviderSwitchTarget,
+  resolveSuffixedModelId,
   setModeHelper,
   setModelHelper,
   setThinkingHelper,
+  splitThinkingSuffix,
   thinkingLevelsFor,
   type ProviderSwitchTarget,
 } from "./DrawerHeader";
@@ -56,8 +59,8 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const [modeBusy, setModeBusy] = useState(false);
   const [modelValue, setModelValue] = useState(agent.model ?? "");
   const [customModelMode, setCustomModelMode] = useState(false);
-  const [liveModels, setLiveModels] = useState<Array<{ id: string }>>(
-    () => providerModelsCache.get(agent.provider) ?? [],
+  const [liveModelsState, setLiveModelsState] = useState<{ provider: string; models: Array<{ id: string }> }>(
+    () => ({ provider: agent.provider, models: providerModelsCache.get(agent.provider) ?? [] }),
   );
   const modelSubmittedRef = useRef<string | null>(null);
   const [modelError, setModelError] = useState("");
@@ -72,6 +75,9 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   };
   const effectiveProvider = staged ? staged.provider : agent.provider;
   const effectiveProv = providerSpec(effectiveProvider);
+  const liveModels = liveModelsState.provider === effectiveProvider
+    ? liveModelsState.models
+    : (providerModelsCache.get(effectiveProvider) ?? []);
   const submitModel = (next: string) => {
     modelSubmittedRef.current = next;
     setModelError("");
@@ -108,10 +114,10 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     const cacheKey = effectiveProvider;
     const cached = providerModelsCache.get(cacheKey);
     if (cached && cached.length > 0) {
-      setLiveModels(cached);
+      setLiveModelsState({ provider: cacheKey, models: cached });
       return;
     }
-    setLiveModels([]);
+    setLiveModelsState({ provider: cacheKey, models: [] });
     if (DEMO || !effectiveProvider) return;
     let cancelled = false;
     listProviderModels(effectiveProvider)
@@ -123,7 +129,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
         if (list.length > 0) {
           providerModelsCache.set(cacheKey, list);
         }
-        setLiveModels(list);
+        setLiveModelsState({ provider: cacheKey, models: list });
       })
       .catch(() => {});
     return () => {
@@ -131,11 +137,12 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     };
   }, [effectiveProvider, agent.id, enabled]);
 
+  const offeredModels = staged ? null : (agent as unknown as { offered?: { models?: Array<string | { id: string }> } }).offered?.models;
   const modelOptions = buildProviderModelOptions(
     effectiveProvider,
     staged?.model ?? (modelValue || agent.model),
     liveModels,
-    staged ? null : (agent as unknown as { offered?: { models?: Array<string | { id: string }> } }).offered?.models,
+    offeredModels,
   );
   const modelListId = `drawer-model-list-${agent.id}`;
 
@@ -292,8 +299,21 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const stagedModeId = staged ? staged.modeId ?? agent.currentModeId ?? "" : agent.currentModeId ?? "";
   const activeModeObj = modes.find((m) => m.id === stagedModeId) ?? modes[0];
   const activeModeLabel = activeModeObj ? ((activeModeObj as any).label || (activeModeObj as any).name || activeModeObj.id) : (stagedModeId || "default");
-  const stagedThinking = staged ? staged.thinkingOptionId ?? agent.thinkingOptionId ?? "" : agent.thinkingOptionId ?? "";
-  const thinkingLevels = thinkingLevelsFor(agent, !DEMO && !!staged, effectiveProvider);
+  const usesThinkingSuffixes = providerUsesThinkingSuffixes(effectiveProviderId);
+  const hasOfferedModels = Array.isArray(offeredModels) && offeredModels.length > 0;
+  const rawAvailableModels = hasOfferedModels ? offeredModels : liveModels;
+  const rawSelectedModel = staged?.model ?? (modelValue || agent.model || "");
+  const parsedModel = usesThinkingSuffixes ? splitThinkingSuffix(rawSelectedModel) : { base: rawSelectedModel, effort: null };
+  const selectedModelValue = usesThinkingSuffixes
+    ? (parsedModel.base || modelOptions[0] || "")
+    : (staged?.model ?? (modelValue || modelOptions[0] || ""));
+  const thinkingLevels = thinkingLevelsFor(agent, !DEMO && !!staged, effectiveProvider, selectedModelValue, liveModels);
+  const defaultThinking = thinkingLevels.includes("medium") ? "medium" : (thinkingLevels[0] ?? "");
+  const stagedThinking = usesThinkingSuffixes
+    ? (staged
+      ? (staged.thinkingOptionId ?? parsedModel.effort ?? defaultThinking)
+      : (parsedModel.effort ?? agent.thinkingOptionId ?? defaultThinking))
+    : (staged ? staged.thinkingOptionId ?? agent.thinkingOptionId ?? "" : agent.thinkingOptionId ?? "");
   const thinkingSelect = !thinkingLevels.length ? null : (
             <select
               data-testid="drawer-thinking-select"
@@ -301,8 +321,23 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
               aria-label="Thinking"
               title="Thinking level"
               value={stagedThinking}
-              disabled={thinkingBusy}
+              disabled={thinkingBusy || (usesThinkingSuffixes && modelBusy)}
               onChange={(e) => {
+                const nextEffort = e.target.value;
+                if (usesThinkingSuffixes) {
+                  const base = selectedModelValue || modelOptions[0] || "";
+                  const resolved = resolveSuffixedModelId(base, nextEffort, rawAvailableModels);
+                  const resolvedEffort = splitThinkingSuffix(resolved).effort ?? (nextEffort || null);
+                  setModelValue(resolved);
+                  if (staged) {
+                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort });
+                    return;
+                  }
+                  if (resolved && resolved !== (agent.model ?? "") && resolved !== modelSubmittedRef.current) {
+                    submitModel(resolved);
+                  }
+                  return;
+                }
                 if (staged) {
                   stageSwitch({ ...staged, thinkingOptionId: e.target.value || null });
                   return;
@@ -364,7 +399,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
               className="drawer-model-input drawer-cfg-ctl drawer-cfg-w120"
               aria-label="Model"
               title={`Model (${effectiveProv.name})`}
-              value={staged?.model ?? (modelValue || modelOptions[0] || "")}
+              value={selectedModelValue}
               onChange={(e) => {
                 const val = e.target.value;
                 if (val === "__custom__") {
@@ -372,6 +407,19 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                   return;
                 }
                 const next = val.trim();
+                if (usesThinkingSuffixes) {
+                  const resolved = resolveSuffixedModelId(next, stagedThinking, rawAvailableModels);
+                  const resolvedEffort = splitThinkingSuffix(resolved).effort ?? (stagedThinking || null);
+                  setModelValue(resolved);
+                  if (staged) {
+                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort });
+                    return;
+                  }
+                  if (resolved && resolved !== (agent.model ?? "") && resolved !== modelSubmittedRef.current) {
+                    submitModel(resolved);
+                  }
+                  return;
+                }
                 setModelValue(next);
                 if (staged || (next && next !== (agent.model ?? "") && next !== modelSubmittedRef.current)) {
                   submitModel(next);
