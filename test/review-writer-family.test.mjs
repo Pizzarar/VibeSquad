@@ -2861,3 +2861,106 @@ test("idea-2741: hook reload preserves the grant, and a failed waiver settlement
     assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
   } finally { h.stop(); }
 }));
+
+test("idea-2990: post-merge UX Review of an FF-landed tip succeeds at stakes=normal while preserving writer independence and Tier A gates", withEnv(async env => {
+  const repo = join(env.dir, "ff-cockpit-repo");
+  mkdirSync(repo, { recursive: true });
+  evGit(repo, ["init", "-q"]);
+  const commitCredited = (file, msg, ms) => {
+    writeFileSync(join(repo, file), `${file}\n`);
+    evGit(repo, ["add", file]);
+    evGit(repo, ["commit", "-q", "-m", msg], ms);
+    return evGit(repo, ["rev-parse", "HEAD"]);
+  };
+  const base = commitCredited("auth.ts", "baseline auth", EV_T0 - 60 * EV_MIN);
+  // Fast-forward-landed slice touching both UI and risk-classified state/approval files, authored by Claude.
+  commitCredited("approval-state.ts", "cockpit state\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>", EV_T0 + 5 * EV_MIN);
+  const tip = commitCredited("cockpit.tsx", "cockpit ui\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>", EV_T0 + 10 * EV_MIN);
+  evGit(repo, ["update-ref", "refs/remotes/origin/master", tip]);
+  assert.equal(evGit(repo, ["rev-parse", "origin/master"]), tip);
+
+  const h = harness();
+  try {
+    await h.attachPaseo([]);
+    const range = `${base}..${tip}`;
+
+    // 1. Post-merge UX Review at stakes=normal succeeds on an FF-landed tip (even with risk-classified paths in range/history).
+    const uxOut = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("UX Review", { stakes: "normal", reviewRange: range }),
+    });
+    assert.equal(uxOut.labels.stakes, "normal");
+    assert.equal(uxOut.labels["vs.review-base"], undefined);
+    assert.equal(uxOut.labels["vs.review-tip"], undefined);
+    assert.notEqual(reviewFamilyOf(uxOut.config.provider, uxOut.config.model), "claude");
+    assert.match(uxOut.labels[ROUTE_LABEL], /skip-writer-family:claude\b/);
+    const { isReviewerAgent } = await import("../server/verdict.mjs");
+    assert.equal(isReviewerAgent({ ...uxOut.config, labels: uxOut.labels }), false);
+
+    // 2. Legacy UX Reviewer alias can fall back to "Review" via legacy-review-fallback, so it stays fail-closed on FF tips.
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("UX Reviewer - Opus", { stakes: "normal", reviewRange: range, "vs.profile-derived": "provider,model" }),
+      }),
+      /verifiable full branch base/,
+    );
+
+    // 3. Writer-family independence still holds on FF-landed UX Review: pinning the writer family (claude) refuses.
+    await assert.rejects(
+      () => h.spawn({ provider: "claude", cwd: repo }, {
+        labels: LABELS("UX Review", { stakes: "normal", reviewRange: range, [ROUTE_OVERRIDE_LABEL]: "provider=claude" }),
+      }),
+      { code: "REVIEW_WAITS_WRITER_FAMILY" },
+    );
+
+    // 4. Non-ancestor / empty reviewRange with no other writer evidence still refuses fail-closed.
+    for (const badRange of [`${tip}..${tip}`, `${tip}..${base}`]) {
+      await assert.rejects(
+        () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+          labels: LABELS("UX Review", { stakes: "normal", reviewRange: badRange }),
+        }),
+        { code: "REVIEW_WAITS_WRITER_FAMILY" },
+        badRange,
+      );
+    }
+
+    // 5. Adversarial bypass checks: code Review, forged UX title, mixed profile/env, explicit Tier A UX Review,
+    //    Opus pin at normal stakes, and verifyReview all still fail closed on the FF-landed tip.
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", reviewRange: range }),
+      }),
+      /verifiable full branch base/,
+    );
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: repo, title: "UX Review · cockpit" }, {
+        labels: LABELS("Review", { stakes: "normal", reviewRange: range }),
+      }),
+      /verifiable full branch base/,
+    );
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("UX Review", { stakes: "normal", reviewRange: range }),
+        env: { VS_PROFILE: "Review" },
+      }),
+      /verifiable full branch base/,
+    );
+    for (const extra of [{ stakes: "tierA-security" }, { stakes: "normal", "vs.min-stakes": "tierA-invariant" }]) {
+      await assert.rejects(
+        () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+          labels: LABELS("UX Review", { reviewRange: range, ...extra }),
+        }),
+        /verifiable full branch base/,
+      );
+    }
+    await assert.rejects(
+      () => h.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, {
+        labels: LABELS("UX Review", { stakes: "normal", reviewRange: range, [ROUTE_OVERRIDE_LABEL]: "provider=claude model=claude-opus-5-5" }),
+      }),
+      { code: "OPUS_REVIEW_TIERA_ONLY" },
+    );
+    await assert.rejects(
+      () => verifyReview(repo, tip, { ...uxOut.config, labels: uxOut.labels }, async () => []),
+      /verifiable full branch base/,
+    );
+  } finally { h.stop?.(); }
+}));

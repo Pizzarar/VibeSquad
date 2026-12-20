@@ -4,7 +4,7 @@ import { defaultGit, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoA
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
-export async function inspectReview(cwd, labels, expectedTip = "") {
+export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
   const git = (...args) => defaultGit(cwd, args);
   let tip = expectedTip;
   let branch = String(labels.branch || "").replace(/^origin\//, "");
@@ -31,24 +31,26 @@ export async function inspectReview(cwd, labels, expectedTip = "") {
   if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
   const historicalRef = expectedTip ? labels["vs.review-base"] : reviewRangeBaseOf(labels);
   const { base, range } = await reviewScope(cwd, tip, historicalRef);
-  let names;
-  if (!base) {
-    // No mainline to compare against. Include deletions too, never let an
-    // unavailable fork point turn an elevated change into ordinary work.
-    names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
-  } else if (range.length > 1) {
-    // Inspect unit changes relative to clean merges. Combined diffs miss
-    // resolutions that discard an upstream change by taking one parent.
-    const paths = (...flags) => git("log", "--format=", "--name-only", "-z", "--no-renames", ...flags, ...range, "--");
-    const changes = await paths("--max-parents=2", "--remerge-diff");
-    // Git cannot remerge octopus merges. Include their full parent diffs.
-    const octopus = await paths("--min-parents=3", "--diff-merges=separate");
-    names = changes == null || octopus == null ? null : changes + octopus;
-  } else {
-    names = await git("diff", "--name-only", "-z", "--no-renames", ...range, "--");
+  let names = "";
+  if (elevateOnPaths) {
+    if (!base) {
+      // No mainline to compare against. Include deletions too, never let an
+      // unavailable fork point turn an elevated change into ordinary work.
+      names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
+    } else if (range.length > 1) {
+      // Inspect unit changes relative to clean merges. Combined diffs miss
+      // resolutions that discard an upstream change by taking one parent.
+      const paths = (...flags) => git("log", "--format=", "--name-only", "-z", "--no-renames", ...flags, ...range, "--");
+      const changes = await paths("--max-parents=2", "--remerge-diff");
+      // Git cannot remerge octopus merges. Include their full parent diffs.
+      const octopus = await paths("--min-parents=3", "--diff-merges=separate");
+      names = changes == null || octopus == null ? null : changes + octopus;
+    } else {
+      names = await git("diff", "--name-only", "-z", "--no-renames", ...range, "--");
+    }
+    if (names == null) throw new Error("Cannot inspect Review paths");
   }
-  if (names == null) throw new Error("Cannot inspect Review paths");
-  const risk = reviewRisk(names.split("\0").filter(Boolean), labels);
+  const risk = reviewRisk(names ? names.split("\0").filter(Boolean) : [], labels);
   if (risk.elevated && !base) throw new Error("Tier A requires a verifiable full branch base");
   return { ...risk, base, tip, branch, range };
 }

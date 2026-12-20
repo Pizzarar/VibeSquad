@@ -3241,7 +3241,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let waiver: ReturnType<typeof reviewWaivers.active> = null;
         let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
-        const risk = reviewSpawn ? await inspectReview(cwd, { ...reqLabels, stakes: stakesRaw }) : null;
+        // idea-2990: UX Review checks UI/UX and cannot attest a code verdict (isReviewerAgent === false).
+        // Skip path-risk Tier A elevation only for unambiguous role-routed UX Review spawns (roleNameHit === "ux-review",
+        // never legacy aliases that can fall back to "Review") so post-merge FF-landed tips (where historicalFork has no
+        // merge boundary) are not falsely refused as unverifiable Tier A. Explicit Tier A stakes still require a base.
+        const uxReviewHints = [requestedProfileName, matchedProfile?.name, matchedProfile?.roleKey, reqLabels.profile, env?.VS_PROFILE].filter(Boolean);
+        const uxReviewSpawn = Boolean(
+          reviewSpawn &&
+          requestedProfileName &&
+          matchedReview &&
+          (!rawRole || rawRole === "worker") &&
+          uxReviewHints.length > 0 &&
+          uxReviewHints.every(name => roleNameHit(name, spawnRoles)?.key === "ux-review") &&
+          !isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name }),
+        );
+        const risk = reviewSpawn
+          ? await inspectReview(cwd, { ...reqLabels, stakes: stakesRaw }, "", { elevateOnPaths: !uxReviewSpawn })
+          : null;
         if (risk) {
           stakesRaw = risk.stakes;
           if (risk.metric) {
