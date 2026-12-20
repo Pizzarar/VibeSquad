@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  applyPlain, formatTokens, formatUsd, holdTargets, parseSchedulerStatus, PLAIN_KEY, promiseTrack, readPlain,
+  applyPlain, exploringLaneKey, exploringLanes, formatTokens, formatUsd, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_KEY, promiseTrack, readPlain,
   readShell, SHELL_KEY, spendPillText, spendSummary, TRACK_COLLAPSE_AT, WEIRD_SLOTS, writePlain, writeShell,
 } from "../src/shellV2Logic.ts";
 
@@ -279,4 +279,29 @@ test("One Chat W2-6: the shell wires a confirmed, focus-safe revert for the owne
   assert.match(src, /aria-busy=\{busy \|\| undefined\}/);
   assert.match(src, /revertProjectToClassic\(project\.id, \{ revision: \(\) => snapshotTeams\(\)\.revision, refresh: refreshTeams \}\)/);
   assert.match(src, /applyControllerRevert\(project\.id, result\.revision\)/);
+});
+
+test("exploration combines real lane stages with unscheduled activity and scopes selection", () => {
+  const stages = { Studio: {
+    art: { stage: "exploring" },
+    code: { stage: "captured" },
+    parked: { stage: "captured" },
+  }, Other: { art: { stage: "exploring" } } };
+  const live = [
+    { projectId: "studio", laneId: "ART", state: "Running" },
+    { projectId: "studio", laneId: "code", state: "Running" },
+    { projectId: "studio", laneId: "notes", state: "Needs you" },
+    { projectId: "other", laneId: "art", state: "Running" },
+  ];
+  assert.deepEqual(exploringLanes(status, "studio", stages, live)
+    .map(({ laneId, stage, state }) => [laneId, stage, state]), [
+    ["ART", "exploring", "Running"],
+    ["notes", "unknown", "Needs you"],
+  ]);
+  assert.deepEqual(exploringLanes(null, null, null, []), []);
+  const key = exploringLaneKey("Studio", "ART");
+  assert.deepEqual(parseExploringLaneKey(key), { projectId: "studio", laneId: "art" });
+  assert.notEqual(key, exploringLaneKey("Other", "art"));
+  assert.equal(parseExploringLaneKey("w2"), null);
+  assert.equal(parseExploringLaneKey("exploring:broken"), null);
 });

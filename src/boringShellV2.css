@@ -378,6 +378,65 @@ html[data-vibe="boring"] .shell-v2-agent-spend meter::-moz-meter-bar { backgroun
 html[data-vibe="boring"] .shell-v2-track-empty,
 html[data-vibe="boring"] .shell-v2-track-notice { padding: 6px 8px; color: var(--text-2); }
 html[data-vibe="boring"] .shell-v2-track-notice { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+html[data-vibe="boring"] .shell-v2-exploring {
+  flex: none;
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border-block-start: 1px solid var(--border);
+}
+html[data-vibe="boring"] .shell-v2-exploring ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+html[data-vibe="boring"] .shell-v2-exploring p {
+  margin: 0;
+  padding: 8px;
+  background: var(--surface-2);
+  border-radius: 4px;
+  color: var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-track button.shell-v2-exploring-card {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: center;
+  width: 100%;
+  padding: 4px 7px;
+  text-align: start;
+  background: var(--surface-2);
+}
+html[data-vibe="boring"] .shell-v2-track .shell-v2-exploring-card:is(:hover, [aria-pressed="true"]) {
+  background: var(--surface-3);
+  border-color: var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-exploring-glyph {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px dashed var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-exploring-card[data-state="Running"] .shell-v2-exploring-glyph {
+  border: 0;
+  background: var(--st-run);
+}
+html[data-vibe="boring"] .shell-v2-exploring-card[data-state="Needs you"] .shell-v2-exploring-glyph {
+  border: 2px solid var(--st-attn);
+}
+html[data-vibe="boring"] .shell-v2-exploring-label > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] :is(.shell-v2-exploring-label small, .shell-v2-exploring-stage, .shell-v2-exploring-more) {
+  color: var(--text-2);
+  font-size: var(--t-caption);
+}
+html[data-vibe="boring"] .shell-v2-exploring-more { padding-inline: 7px; }
 html[data-vibe="boring"] .shell-v2-track[data-empty] { align-self: start; }
 html[data-vibe="boring"] .shell-v2-approval {
   width: min(34rem, calc(100% - 24px));
