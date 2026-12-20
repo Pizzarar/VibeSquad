@@ -2,11 +2,12 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DIST_KEEP_BUILDS,
+  isViteHashedAsset,
   orderSyncFiles,
   pruneOldDistAssets,
   syncRuntimeDir,
@@ -222,36 +223,43 @@ test("idea-2975 P2 H2: index.html is published strictly after stale moves; rollb
   assert.equal(existsSync(join(runtime, "dist", "assets", "app-v1.js")), true);
 });
 
-test("idea-2975 P2: bounded prune keeps chunks from last N distinct builds and files younger than maxAgeMs, prunes older excess", () => {
+test("idea-2975 P2 H3: bounded prune keeps chunks from last N distinct builds and files younger than maxAgeMs, prunes ONLY old Vite-hashed assets", () => {
+  assert.equal(isViteHashedAsset("dist/assets/index-D4f8aK2b.js"), true);
+  assert.equal(isViteHashedAsset("dist/assets/style-1a2b3c4d.css"), true);
+  assert.equal(isViteHashedAsset("dist/assets/orphan-old.js"), false);
+  assert.equal(isViteHashedAsset("dist/assets/custom-manual-file.js"), false);
+  assert.equal(isViteHashedAsset("dist/index.html"), false);
+
   const dir = makeRepo();
   const { runtime, env } = makeEnv();
   const baseTime = Date.parse("2026-12-20T00:00:00Z");
   const DAY = 24 * 60 * 60 * 1000;
+  const hashes = ["A1b2C3d1", "A1b2C3d2", "A1b2C3d3", "A1b2C3d4"];
 
   // Sync 4 distinct UI builds with keepBuilds=2 and maxAgeMs=0 (pure build-count bound)
-  for (let i = 1; i <= 4; i++) {
+  for (let i = 0; i < hashes.length; i++) {
     rmSync(join(dir, "dist"), { recursive: true, force: true });
-    put(dir, `dist/assets/app-v${i}.js`, `v${i}`);
-    put(dir, "dist/index.html", `<script src="/assets/app-v${i}.js"></script>`);
+    put(dir, `dist/assets/app-${hashes[i]}.js`, `v${i + 1}`);
+    put(dir, "dist/index.html", `<script src="/assets/app-${hashes[i]}.js"></script>`);
     const res = syncRuntimeDir(dir, {
       env,
       distKeepBuilds: 2,
       distMaxAgeMs: 0,
-      now: () => baseTime + i * 60_000,
+      now: () => baseTime + (i + 1) * 60_000,
     });
     assert.equal(res.synced, true);
-    if (i <= 2) {
+    if (i < 2) {
       assert.deepEqual(res.prunedDistAssets, []);
     } else {
-      assert.deepEqual(res.prunedDistAssets, [`dist/assets/app-v${i - 2}.js`]);
+      assert.deepEqual(res.prunedDistAssets, [`dist/assets/app-${hashes[i - 2]}.js`]);
     }
   }
 
   // Builds 3 and 4 remain; builds 1 and 2 were pruned.
-  assert.equal(existsSync(join(runtime, "dist", "assets", "app-v1.js")), false);
-  assert.equal(existsSync(join(runtime, "dist", "assets", "app-v2.js")), false);
-  assert.equal(existsSync(join(runtime, "dist", "assets", "app-v3.js")), true);
-  assert.equal(existsSync(join(runtime, "dist", "assets", "app-v4.js")), true);
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${hashes[0]}.js`)), false);
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${hashes[1]}.js`)), false);
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${hashes[2]}.js`)), true);
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${hashes[3]}.js`)), true);
 
   // Repeated syncs of the SAME build (e.g. server-only commits) must NOT evict build 3!
   for (let k = 0; k < 5; k++) {
@@ -264,25 +272,69 @@ test("idea-2975 P2: bounded prune keeps chunks from last N distinct builds and f
     assert.equal(res.synced, true);
     assert.deepEqual(res.prunedDistAssets, []);
   }
-  assert.equal(existsSync(join(runtime, "dist", "assets", "app-v3.js")), true, "same-build re-syncs must not evict previous distinct build");
+  assert.equal(existsSync(join(runtime, "dist", "assets", `app-${hashes[2]}.js`)), true, "same-build re-syncs must not evict previous distinct build");
 
-  // Age retention: a file outside the last N builds is STILL kept if younger than maxAgeMs, and pruned once older.
-  const orphanYoung = join(runtime, "dist", "assets", "orphan-young.js");
-  const orphanOld = join(runtime, "dist", "assets", "orphan-old.js");
-  writeFileSync(orphanYoung, "young");
-  writeFileSync(orphanOld, "old");
+  // Age retention + hashed-only restriction:
+  // - young Vite-hashed file is retained (within maxAgeMs)
+  // - old Vite-hashed file is pruned (beyond maxAgeMs and keepBuilds)
+  // - old UNHASHED file (`orphan-old.js`) is NEVER pruned
+  const hashedYoung = join(runtime, "dist", "assets", "chunk-Young1234.js");
+  const hashedOld = join(runtime, "dist", "assets", "chunk-DeadBeef1.js");
+  const unhashedOld = join(runtime, "dist", "assets", "orphan-old.js");
+  writeFileSync(hashedYoung, "young");
+  writeFileSync(hashedOld, "old-hashed");
+  writeFileSync(unhashedOld, "old-unhashed");
   const nowMs = baseTime + 20 * DAY;
-  utimesSync(orphanYoung, (nowMs - 2 * DAY) / 1000, (nowMs - 2 * DAY) / 1000);
-  utimesSync(orphanOld, (nowMs - 10 * DAY) / 1000, (nowMs - 10 * DAY) / 1000);
+  utimesSync(hashedYoung, (nowMs - 2 * DAY) / 1000, (nowMs - 2 * DAY) / 1000);
+  utimesSync(hashedOld, (nowMs - 10 * DAY) / 1000, (nowMs - 10 * DAY) / 1000);
+  utimesSync(unhashedOld, (nowMs - 30 * DAY) / 1000, (nowMs - 30 * DAY) / 1000);
 
-  const pruned = pruneOldDistAssets(runtime, ["dist/assets/app-v4.js"], {
+  const pruned = pruneOldDistAssets(runtime, [`dist/assets/app-${hashes[3]}.js`], {
     keepBuilds: 2,
     maxAgeMs: 7 * DAY,
     now: () => nowMs,
   });
-  assert.deepEqual(pruned, ["dist/assets/orphan-old.js"]);
-  assert.equal(existsSync(orphanYoung), true, "young file within maxAgeMs is retained");
-  assert.equal(existsSync(orphanOld), false, "old file beyond maxAgeMs and keepBuilds is pruned");
+  assert.deepEqual(pruned, ["dist/assets/chunk-DeadBeef1.js"]);
+  assert.equal(existsSync(hashedYoung), true, "young hashed file within maxAgeMs is retained");
+  assert.equal(existsSync(hashedOld), false, "old hashed file beyond maxAgeMs and keepBuilds is pruned");
+  assert.equal(existsSync(unhashedOld), true, "unhashed file must NEVER be pruned");
   assert.equal(existsSync(join(runtime, "dist", "index.html")), true, "index.html is never pruned");
   assert.ok(DIST_KEEP_BUILDS >= 2, "default keepBuilds keeps at least 2 builds");
+});
+
+test("idea-2975 P2 H3: pruneOldDistAssets enforces realpath containment and refuses symlinks/junctions", () => {
+  const outside = tmp();
+  const outsideFile = join(outside, "victim-DeadBeef9.js");
+  writeFileSync(outsideFile, "precious");
+
+  // Case 1: dist/assets is a symlink pointing outside runtimeDir
+  const rt1 = tmp();
+  mkdirSync(join(rt1, "dist"), { recursive: true });
+  symlinkSync(outside, join(rt1, "dist", "assets"), "dir");
+  const pruned1 = pruneOldDistAssets(rt1, ["dist/assets/app-A1b2C3d4.js"], { keepBuilds: 1, maxAgeMs: 0 });
+  assert.deepEqual(pruned1, []);
+  assert.equal(existsSync(outsideFile), true, "file behind symlinked dist/assets must never be deleted");
+
+  // Case 2: dist itself is a symlink pointing outside runtimeDir
+  const outsideDist = tmp();
+  mkdirSync(join(outsideDist, "assets"), { recursive: true });
+  const outsideDistFile = join(outsideDist, "assets", "victim-DeadBeef8.js");
+  writeFileSync(outsideDistFile, "precious");
+  const rt2 = tmp();
+  symlinkSync(outsideDist, join(rt2, "dist"), "dir");
+  const pruned2 = pruneOldDistAssets(rt2, ["dist/assets/app-A1b2C3d4.js"], { keepBuilds: 1, maxAgeMs: 0 });
+  assert.deepEqual(pruned2, []);
+  assert.equal(existsSync(outsideDistFile), true, "file behind symlinked dist must never be deleted");
+
+  // Case 3: symlinked file and symlinked subdir inside a real dist/assets/
+  const rt3 = tmp();
+  mkdirSync(join(rt3, "dist", "assets"), { recursive: true });
+  const realOld = join(rt3, "dist", "assets", "real-DeadBeef7.js");
+  writeFileSync(realOld, "old");
+  symlinkSync(outsideFile, join(rt3, "dist", "assets", "link-DeadBeef6.js"));
+  symlinkSync(outside, join(rt3, "dist", "assets", "escape-dir"), "dir");
+  const pruned3 = pruneOldDistAssets(rt3, ["dist/assets/app-A1b2C3d4.js"], { keepBuilds: 1, maxAgeMs: 0 });
+  assert.deepEqual(pruned3, ["dist/assets/real-DeadBeef7.js"]);
+  assert.equal(existsSync(outsideFile), true, "external target of symlinked asset/subdir must never be deleted");
+  assert.equal(existsSync(join(rt3, "dist", "assets", "link-DeadBeef6.js")), true, "symlinked asset entry is not followed or unlinked");
 });

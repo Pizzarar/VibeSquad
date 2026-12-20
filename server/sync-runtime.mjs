@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
@@ -164,6 +164,37 @@ const isDistIndex = (rel) => pathKey(rel) === DIST_INDEX_KEY;
 const isDistAsset = (rel) => pathKey(rel).startsWith("dist/assets/");
 
 /**
+ * Match strictly Vite-generated hashed asset filenames under `dist/assets/` (e.g. `index-D4f8aK2b.js`,
+ * `style-1a2b3c4d.css`, `chunk-Ab12Cd34.js.map`). Unhashed files like `orphan-old.js` never match.
+ */
+const VITE_HASHED_ASSET_BASENAME_RE = /^.+-(?=[^./]*[0-9A-Z])[A-Za-z0-9_-]{8,}\.(?:[cm]?js|css|js\.map|css\.map|map|woff2?|ttf|eot|otf|svg|png|jpe?g|webp|gif|avif|ico|wasm)$/;
+export function isViteHashedAsset(rel) {
+  const norm = String(rel ?? "").replace(/\\/g, "/");
+  if (!isDistAsset(norm)) return false;
+  const parts = norm.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) return false;
+  return VITE_HASHED_ASSET_BASENAME_RE.test(parts.at(-1));
+}
+
+function isStrictlyInside(parentReal, childReal) {
+  const rel = relative(parentReal, childReal);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/** Walk `dir` without ever following symlinks/junctions; returns `{ rel, abs }[]` for regular files only. */
+function listRegularFilesNoSymlinks(dir, base, out = []) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, e.name);
+    let lst;
+    try { lst = lstatSync(abs); } catch { continue; }
+    if (lst.isSymbolicLink()) continue;
+    if (lst.isDirectory()) listRegularFilesNoSymlinks(abs, base, out);
+    else if (lst.isFile()) out.push({ rel: relative(base, abs).replace(/\\/g, "/"), abs, mtimeMs: lst.mtimeMs });
+  }
+  return out;
+}
+
+/**
  * Order staged files so `dist/index.html` is always placed strictly last, after all `dist/assets/*` and
  * other non-index files. Combined with single-rename replacement for `dist/*`, a fresh page load never
  * sees an index pointing at a missing chunk or a missing index.
@@ -190,8 +221,23 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
   maxAgeMs = DIST_MAX_ASSET_AGE_MS,
   now = Date.now,
 } = {}) {
-  const assetsDir = join(runtimeDir, "dist", "assets");
+  const distDir = join(runtimeDir, "dist");
+  const assetsDir = join(distDir, "assets");
   if (!currentAssets?.length || !existsSync(assetsDir)) return [];
+
+  // Realpath containment: refuse to prune if dist/ or dist/assets/ is a symlink/junction or escapes runtimeDir.
+  let realRuntime;
+  let realAssetsDir;
+  try {
+    if (lstatSync(distDir).isSymbolicLink() || lstatSync(assetsDir).isSymbolicLink()) return [];
+    realRuntime = realpathSync(runtimeDir);
+    const realDistDir = realpathSync(distDir);
+    realAssetsDir = realpathSync(assetsDir);
+    if (!isStrictlyInside(realRuntime, realDistDir) || !isStrictlyInside(realDistDir, realAssetsDir)) return [];
+  } catch {
+    return [];
+  }
+
   const normalized = [...new Set(currentAssets.filter(isDistAsset))].sort();
   if (!normalized.length) return [];
 
@@ -222,18 +268,17 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
 
   const cutoff = maxAgeMs > 0 ? now() - maxAgeMs : Infinity;
   const removed = [];
-  for (const rel of listFiles(assetsDir, runtimeDir)) {
-    if (!isDistAsset(rel)) continue;
+  for (const { rel, abs, mtimeMs } of listRegularFilesNoSymlinks(assetsDir, runtimeDir)) {
+    if (!isViteHashedAsset(rel)) continue;
     if (keepKeys.has(pathKey(rel))) continue;
-    const abs = join(runtimeDir, rel);
-    if (maxAgeMs > 0) {
-      try {
-        const st = statSync(abs);
-        if (st.mtimeMs >= cutoff) continue;
-      } catch {
-        continue;
-      }
+    let realCandidate;
+    try {
+      realCandidate = realpathSync(abs);
+    } catch {
+      continue;
     }
+    if (!isStrictlyInside(realAssetsDir, realCandidate)) continue;
+    if (maxAgeMs > 0 && mtimeMs >= cutoff) continue;
     try {
       rmSync(abs, { force: true });
       removed.push(rel);
