@@ -953,20 +953,24 @@ async function handleLog(req, res, opts = {}) {
     if (req.method === "GET") {
       const query = new URL(req.url, "http://x").searchParams;
       const team = query.get("team") ?? "";
-      const lane = query.get("lane")?.toLowerCase();
+      const lane = query.get("lane")?.toLowerCase() || undefined;
+      const excludeMetrics = query.get("excludeMetrics") === "1";
       if (!TEAM_ID.test(team)) return sendJson(res, 400, { error: "bad team" });
       if (lane !== undefined && !TEAM_ID.test(lane)) return sendJson(res, 400, { error: "bad lane" });
       const file = join(teamDir(team), "log.jsonl");
       if (!existsSync(file)) return sendJson(res, 200, []);
-      if (lane !== undefined) {
+      if (lane !== undefined || excludeMetrics) {
         const matches = [];
-        // Count matches, since other lanes may write hundreds of entries between two updates.
+        const limit = lane !== undefined ? 40 : 100;
+        // Count matches so busy lanes or metrics cannot crowd out matching events.
         for await (const line of linesFromEnd(file)) {
           let entry;
           try { entry = JSON.parse(line); } catch { continue; }
-          if (typeof entry?.lane !== "string" || entry.lane.toLowerCase() !== lane) continue;
+          if (excludeMetrics && entry?.type === "metric") continue;
+          // Scoped reads require a lane match, including when metrics are shown.
+          if (lane !== undefined && (typeof entry?.lane !== "string" || entry.lane.toLowerCase() !== lane)) continue;
           matches.push(entry);
-          if (matches.length === 40) break;
+          if (matches.length === limit) break;
         }
         return sendJson(res, 200, matches.reverse());
       }
