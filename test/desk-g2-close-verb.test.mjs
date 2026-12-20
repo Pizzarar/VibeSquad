@@ -306,6 +306,39 @@ test("idea-2947: vs log decision --override-caller/--override-lane writes the ty
   assert.equal(teamLog().length, before, "a refused emit writes nothing");
 });
 
+// M1 (idea-2992): write-time verified authority stamp on review-override-auth decisions.
+test("idea-2992 M1: /vs-log stamps verified authority for owner and Overlord only, never ordinary leads or forged bodies", async () => {
+  const hubLead = mk({ team: "sq", lane: "sq", role: "lead", labels: {} });
+  // 1. Overlord (hub lead) gets reviewOverrideAuthority: "overlord".
+  const rHub = await vs(["log", "decision", "hub-win", "--override-lanes", "bk-*", "--override-until", "+4h"], { who: hubLead });
+  assert.equal(rHub.status, 0, rHub.stderr);
+  assert.equal(rHub.json().reviewOverrideAuthority, "overlord");
+  assert.equal(teamLog().find((e) => e.ts === rHub.json().ts)?.reviewOverrideAuthority, "overlord");
+
+  // 2. Owner shell gets reviewOverrideAuthority: "owner".
+  const rOwner = await vs(["log", "decision", "owner-win", "--override-lanes", "bk-*", "--override-until", "+4h", "--team", "sq"]);
+  assert.equal(rOwner.status, 0, rOwner.stderr);
+  assert.equal(rOwner.json().reviewOverrideAuthority, "owner");
+  assert.equal(teamLog().find((e) => e.ts === rOwner.json().ts)?.reviewOverrideAuthority, "owner");
+
+  // 3. Ordinary lane lead gets NO reviewOverrideAuthority stamp.
+  const rLead = await vs(["log", "decision", "lead-win", "--override-lanes", "bk-*", "--override-until", "+4h"], { who: ids.lead });
+  assert.equal(rLead.status, 0, rLead.stderr);
+  assert.equal(rLead.json().reviewOverrideAuthority, undefined);
+  assert.equal(teamLog().find((e) => e.ts === rLead.json().ts)?.reviewOverrideAuthority, undefined);
+
+  // 4. Forged reviewOverrideAuthority in POST /vs-log body from an ordinary lead is ignored.
+  const res = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+    teamId: "sq",
+    laneId: "art",
+    type: "decision",
+    text: `review-override-auth lanes=bk-* until=${new Date(Date.now() + 3600_000).toISOString()}`,
+    reviewOverrideAuthority: "overlord",
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.entry.reviewOverrideAuthority, undefined);
+});
+
 // idea-2992: `vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]`.
 test("idea-2992: vs log decision --override-lanes/--override-until/--override-model writes the standing window record and prints its ref", async () => {
   const { parseReviewOverrideAuth } = await import("../server/route-override.mjs");

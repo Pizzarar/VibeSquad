@@ -284,7 +284,10 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         if (!e?.unreachable) throw e;
         if (closes) throw new Error("vs log --closes: the VS server is not reachable; a close is only checked and written by the server");
         const { appendVsLogEntry } = await import("../brainstorm.mjs");
-        return appendVsLogEntry({ teamId: ctx.identity.team, laneId: ctx.identity.lane, agent: name || "you", type, text, refs, plan, pass, ...structured }).entry;
+        return appendVsLogEntry({
+          teamId: ctx.identity.team, laneId: ctx.identity.lane, agent: name || "you", type, text, refs, plan, pass, ...structured,
+          reviewOverrideAuthority: type === "decision" ? "owner" : undefined,
+        }).entry;
       }
     },
     // fn(backend) runs against the runner. Connect-only: with the runner down this is RUNNER_DOWN. The VS server owns starting it.

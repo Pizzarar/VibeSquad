@@ -25,6 +25,7 @@ import { readAgentLogTail } from "./compact-step.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { effectiveCrunch } from "./crunch-pure.mjs";
 import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mjs";
+import { parseReviewOverrideAuth } from "./route-override.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -225,7 +226,7 @@ function recentPlanHandoff(laneLogPath, entry) {
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, closes, actionAudit, actionRefusal }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, closes, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -259,6 +260,10 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
         } }
       : {}),
     ...(logType === "decision" && Array.isArray(closes) && closes.length ? { closes: closes.map(String) } : {}),
+    // M1 (idea-2992): server-verified issuer authority at write time ("owner" | "overlord"), stamped only on auth grant rows.
+    ...(logType === "decision" && (reviewOverrideAuthority === "owner" || reviewOverrideAuthority === "overlord") && parseReviewOverrideAuth(pf.text)
+      ? { reviewOverrideAuthority }
+      : {}),
   };
   const line = JSON.stringify(entry) + "\n";
 

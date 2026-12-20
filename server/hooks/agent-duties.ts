@@ -1417,6 +1417,9 @@ async function independentDecision(
           row.agent && row.agent !== caller) {
         const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
         if (!matched) continue;
+        // M1 (idea-2992): require BOTH the write-time verified authority stamp AND the live issuer check.
+        const expectedAuthority = row.agent.startsWith("rn-") ? "overlord" : "owner";
+        if (row.reviewOverrideAuthority !== expectedAuthority) return null;
         if (!await reviewDecisionIssuer(paseo, team, row.agent)) return null;
         const verified = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
         if (!verified) return null;

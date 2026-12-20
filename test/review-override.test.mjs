@@ -112,8 +112,14 @@ const implementer = {
 };
 const roster = (...agents) => ({ agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }) } });
 let nextTs = Date.now() - 60_000;
-function logDecision(agent, text = directive, ts = new Date(nextTs++).toISOString(), type = "decision") {
-  appendFileSync(file, JSON.stringify({ ts, type, agent, lane: team, text, refs: ["fake"] }) + "\n");
+function logDecision(agent, text = directive, ts = new Date(nextTs++).toISOString(), type = "decision", authority) {
+  const reviewOverrideAuthority = authority !== undefined
+    ? authority
+    : (type === "decision" ? (String(agent).startsWith("rn-") ? "overlord" : "owner") : undefined);
+  appendFileSync(file, JSON.stringify({
+    ts, type, agent, lane: team, text, refs: ["fake"],
+    ...(reviewOverrideAuthority ? { reviewOverrideAuthority } : {}),
+  }) + "\n");
   return ts;
 }
 
@@ -586,4 +592,32 @@ test("idea-2992 H2: standing window model= refuses when routing drops foreign mo
   assert.equal(posts.length, 1);
   assert.equal(posts[0].model, model);
   assert.match(audit().at(-1).text, /review-override=authorized .*auth=decision-window/);
+});
+
+// M1: redemption requires BOTH the write-time authority stamp on the log row AND the live issuer check.
+test("idea-2992 M1: unstamped decision written before promotion to Overlord is refused even after promotion", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent, implementer));
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winText = `review-override-auth lanes=feat* until=${until4h} model=${model}; promo-test`;
+
+  // Write raw unstamped rows (simulating an ordinary lead who wrote the decision before becoming Overlord).
+  const tsWin = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsWin, type: "decision", agent: hub.id, lane: team, text: winText, refs: [] }) + "\n");
+  const tsCaller = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsCaller, type: "decision", agent: hub.id, lane: team, text: directive, refs: [] }) + "\n");
+  const tsOwnerUnstamped = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsOwnerUnstamped, type: "decision", agent: "owner", lane: team, text: directive, refs: [] }) + "\n");
+  // Wrong stamp kind (owner stamp on rn-* issuer, overlord stamp on owner issuer).
+  const tsWrongKind1 = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsWrongKind1, type: "decision", agent: hub.id, lane: team, text: directive, refs: [], reviewOverrideAuthority: "owner" }) + "\n");
+  const tsWrongKind2 = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsWrongKind2, type: "decision", agent: "owner", lane: team, text: directive, refs: [], reviewOverrideAuthority: "overlord" }) + "\n");
+
+  for (const ref of [tsWin, tsCaller, tsOwnerUnstamped, tsWrongKind1, tsWrongKind2]) {
+    await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: ref }), refused);
+    assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+  }
+  assert.equal(posts.length, 0);
 });
