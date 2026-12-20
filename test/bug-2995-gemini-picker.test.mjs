@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { transformSync } from "rolldown/utils";
+import {
+  PROVIDERS,
+  providerUsesThinkingSuffixes,
+  resolveModelRequest,
+  resolveSuffixedModelId,
+  splitThinkingSuffix,
+} from "../server/provider-registry.mjs";
+import {
+  buildCatalog,
+  clearModelProbeCache,
+  probeModelLists,
+} from "../server/providers-catalog.mjs";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const drawerSrc = readFileSync(resolve(ROOT, "src", "DrawerHeader.tsx"), "utf8");
+
+function sliceDrawer(from, to) {
+  const a = drawerSrc.indexOf(from);
+  const b = drawerSrc.indexOf(to, a);
+  assert.ok(a >= 0 && b > a, `slice ${from} .. ${to}`);
+  return drawerSrc.slice(a, b);
+}
+
+async function loadDrawerHelpers() {
+  const js = `import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
+${stripTypeScriptTypes(sliceDrawer("export function thinkingLevelsFor", "export function nextModeInCycle"))}
+${stripTypeScriptTypes(sliceDrawer("export function normalizeProviderId", "export const providerModelsCache"))}`;
+  return import(`data:text/javascript;charset=utf-8,${encodeURIComponent(js)}`);
+}
+
+// Real `agy models` CLI output including all effort-suffixed lines, drift-seed watch rows, and routed Claude rows.
+const REAL_AGY_CLI_OUTPUT = [
+  "Fetching available models...",
+  "gemini-4-neon-high\tGemini Neon (High)",
+  "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+  "gemini-4-neon-medium\tGemini Neon (Medium)",
+  "gemini-4-neon-low\tGemini Neon (Low)",
+  "gemini-4-carbon-medium\tGemini Carbon (Medium)",
+  "gemini-4-carbon-high\tGemini Carbon (High)",
+  "gemini-4-carbon-low\tGemini Carbon (Low)",
+  "gemini-helium-high\tGemini Helium (High)",
+  "gemini-helium-xhigh\tGemini Helium (XHigh)",
+  "gemini-helium-medium\tGemini Helium (Medium)",
+  "gemini-helium-low\tGemini Helium (Low)",
+  "gemini-4-hydrogen-high\tGemini Hydrogen (High)",
+  "gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)",
+  "gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)",
+  "gemini-4-hydrogen-low\tGemini Hydrogen (Low)",
+  "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+  "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+  "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+  "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+  "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+  "claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)",
+  "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)",
+  "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+].join("\n") + "\n";
+
+const REAL_AGY_IDS = REAL_AGY_CLI_OUTPUT
+  .split("\n")
+  .filter((line) => line.includes("\t"))
+  .map((line) => line.split("\t")[0]);
+
+test("1. buildCatalog excludes drift-seed watch rows from real agy probe output", async () => {
+  clearModelProbeCache();
+  try {
+    await probeModelLists({
+      now: 1000,
+      resolveImpl: (cmd) => ({ file: `/bin/${cmd}`, args: [] }),
+      execImpl: (_file, _args, _opts, cb) => cb(null, REAL_AGY_CLI_OUTPUT),
+    });
+    const catalog = buildCatalog({ home: ROOT });
+    const ids = catalog["antigravity-cli"].models.map((m) => m.id);
+    assert.ok(ids.includes("gemini-4-neon-high"), "active probed ids stay available for effort discovery");
+    const watchIds = PROVIDERS["antigravity-cli"].models.filter((r) => r.status === "watch").map((r) => r.id);
+    assert.ok(watchIds.length >= 3, "real registry has agy watch rows");
+    for (const w of watchIds) {
+      assert.equal(ids.includes(w), false, `watch row ${w} must be excluded from catalog`);
+    }
+  } finally {
+    clearModelProbeCache();
+  }
+});
+
+test("2. buildProviderModelOptions over real agy registry + CLI output yields exactly 4 base lines", async () => {
+  const { buildProviderModelOptions } = await loadDrawerHelpers();
+  const liveModels = REAL_AGY_IDS.map((id) => ({ id }));
+  const opts = buildProviderModelOptions("antigravity-cli", "gemini-4-neon-medium", liveModels, REAL_AGY_IDS);
+  assert.deepEqual(opts, [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+  ]);
+  for (const id of opts) {
+    assert.equal(splitThinkingSuffix(id).effort, null, `${id} must have no effort suffix`);
+  }
+  assert.equal(opts.some((id) => /orchestrator/i.test(id)), false, "no drift-seed watch rows");
+  assert.equal(opts.some((id) => /^claude/i.test(id)), false, "no routed Claude rows");
+});
+
+test("3. thinkingLevelsFor exposes per-line effort levels for Gemini and leaves other providers unchanged", async () => {
+  const { thinkingLevelsFor } = await loadDrawerHelpers();
+  const liveModels = REAL_AGY_IDS.map((id) => ({ id }));
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: REAL_AGY_IDS } }, false, "antigravity-cli", "gemini-4-neon-high", liveModels),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: REAL_AGY_IDS } }, false, "antigravity-cli", "gemini-4-carbon-medium", liveModels),
+    ["low", "medium", "high"],
+  );
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: REAL_AGY_IDS } }, false, "antigravity-cli", "gemini-helium-low", liveModels),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: REAL_AGY_IDS } }, false, "antigravity-cli", "gemini-4-hydrogen-low", liveModels),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli"), ["low", "medium", "high", "xhigh"]);
+  // Other providers unchanged:
+  assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [{ id: "low" }, { id: "high" }] }, false, "claude"), ["low", "high"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "claude"), ["low", "medium", "high"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex"), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "grok"), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "opencode"), []);
+});
+
+test("4. line + effort resolves to concrete suffixed id for spawn, switch, and live edits", () => {
+  assert.equal(resolveSuffixedModelId("gemini-4-neon", "xhigh", REAL_AGY_IDS), "gemini-4-neon-xhigh");
+  assert.equal(resolveSuffixedModelId("gemini-4-carbon", "high", REAL_AGY_IDS), "gemini-4-carbon-high");
+  assert.equal(resolveSuffixedModelId("gemini-4-carbon", "xhigh", REAL_AGY_IDS), "gemini-4-carbon-medium");
+  assert.equal(resolveSuffixedModelId("gemini-helium", "low", REAL_AGY_IDS), "gemini-helium-low");
+  assert.equal(resolveSuffixedModelId("gemini-4-hydrogen", "low", REAL_AGY_IDS), "gemini-4-hydrogen-low");
+
+  // Server/runner spawn resolution via resolveModelRequest:
+  const offered = REAL_AGY_IDS.map((modelId) => ({ modelId }));
+  assert.equal(resolveModelRequest("gemini-4-neon", offered, "high"), "gemini-4-neon-high");
+  assert.equal(resolveModelRequest("gemini-4-neon", offered, "xhigh"), "gemini-4-neon-xhigh");
+  assert.equal(resolveModelRequest("gemini-4-carbon", offered, "low"), "gemini-4-carbon-low");
+  assert.equal(resolveModelRequest("gemini-4-carbon", offered, "xhigh"), "gemini-4-carbon-medium");
+  assert.equal(resolveModelRequest("gemini-helium", offered, "low"), "gemini-helium-low");
+  assert.equal(resolveModelRequest("gemini-4-hydrogen", offered, "medium"), "gemini-4-hydrogen-medium");
+});
+
+test("5. other providers' pickers (Claude, Codex, Grok, OpenCode) keep their models intact", async () => {
+  const { buildProviderModelOptions } = await loadDrawerHelpers();
+  assert.ok(buildProviderModelOptions("claude", "claude-opus-5-5").includes("claude-sonnet-5-5"));
+  assert.ok(buildProviderModelOptions("codex", "gpt-6.2-sol").includes("gpt-6.3-astra"));
+  assert.ok(buildProviderModelOptions("grok", "grok-4.7").includes("grok-4.6"));
+  const oc = buildProviderModelOptions("opencode", "opencode-go/deepseek-v4.1-flash", [{ id: "opencode-go/qwen4-max" }]);
+  assert.ok(oc.includes("opencode-go/deepseek-v4.1-flash"));
+  assert.equal(oc.includes("opencode-go/qwen4-max"), false, "OpenCode watch rows are also excluded");
+});
+
+test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select and submits concrete suffixed ids", async (t) => {
+  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor } = await loadDrawerHelpers();
+  const dir = mkdtempSync(join(tmpdir(), "bug2995-hook-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const submittedModels = [];
+  const stagedCalls = [];
+  const liveCache = new Map([["antigravity-cli", REAL_AGY_IDS.map((id) => ({ id }))]]);
+
+  globalThis.__stubs2995 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => Promise.resolve({ models: liveCache.get("antigravity-cli") }) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Gemini", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh2995 = {
+    providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    buildProviderModelOptions,
+    configNote: () => "",
+    effectiveStagedSwitch: (s) => s,
+    showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
+    nextModeInCycle: () => "accept-edits",
+    normalizeProviderId,
+    nextProviderSwitchTarget: () => null,
+    providerModelsCache: liveCache,
+    providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null,
+    resolveSuffixedModelId,
+    setModeHelper: async () => {},
+    setModelHelper: async (_agent, m) => { submittedModels.push(m); },
+    setThinkingHelper: async () => { throw new Error("Gemini effort must update model id, not setThinkingHelper"); },
+    splitThinkingSuffix,
+    thinkingLevelsFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.__shim2995 = { useState: (i) => [typeof i === "function" ? i() : i, () => {}], useRef: (v) => ({ current: v }), useEffect: () => {} };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+
+  // Live Gemini agent on gemini-4-neon-high:
+  const cfg = useAgentConfig({
+    agent: { id: "rn-gem", provider: "antigravity-cli", model: "gemini-4-neon-high", currentModeId: "accept-edits", labels: {}, offered: { models: REAL_AGY_IDS } },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  const modelOptionValues = cfg.modelControl.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.deepEqual(modelOptionValues, ["gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen", "__custom__"]);
+  assert.equal(cfg.modelControl.props.value, "gemini-4-neon");
+  assert.equal(cfg.thinkingSelect.props.value, "high");
+  const thinkValues = cfg.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.deepEqual(thinkValues, ["low", "medium", "high", "xhigh"]);
+
+  // Switching model line to Carbon preserves effort "high" -> "gemini-4-carbon-high":
+  cfg.modelControl.props.onChange({ target: { value: "gemini-4-carbon" } });
+  assert.equal(submittedModels.at(-1), "gemini-4-carbon-high");
+
+  // Switching effort to "low" on Neon -> "gemini-4-neon-low":
+  cfg.thinkingSelect.props.onChange({ target: { value: "low" } });
+  assert.equal(submittedModels.at(-1), "gemini-4-neon-low");
+
+  // Staged switch to Gemini resolves concrete model + thinkingOptionId:
+  const stagedCfg = useAgentConfig({
+    agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "medium" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  stagedCfg.modelControl.props.onChange({ target: { value: "gemini-helium" } });
+  assert.equal(stagedCalls.at(-1).model, "gemini-helium-medium");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "medium");
+  stagedCfg.thinkingSelect.props.onChange({ target: { value: "xhigh" } });
+  assert.equal(stagedCalls.at(-1).model, "gemini-4-neon-xhigh");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "xhigh");
+});
