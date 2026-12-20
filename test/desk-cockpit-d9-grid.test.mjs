@@ -8,6 +8,181 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
+test("Inspector shows lane activity when the project has only exploring lanes", { skip, timeout: 35_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const project = "inspector-test";
+    const exploringLanes = [
+      { id: "first-look", name: "First look" },
+      { id: "second-look", name: "Second look", state: "done" },
+      ...Array.from({ length: 14 }, (_, index) => ({ id: `explore-${index}`, name: `Explore ${index}` })),
+    ];
+    // The shot keeps the demo Overlord composer and counts its live lanes among the sixteen cards.
+    const shotLaneIds = ["ui-bois", "riffbot", "vibesquad", "bug-chaser", ...exploringLanes.slice(0, 12).map(lane => lane.id)];
+    let lanes = exploringLanes;
+    let showSecond = true;
+    const { page } = await openPage({
+      defaultTimeout: 5000,
+      url: baseUrl + "/?demo=1&riff=1&team=" + project + "&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: { ...TEAMS_REGISTRY, teams: [
+          ...TEAMS_REGISTRY.teams.map(team => ({ ...team, lanes: [...team.lanes, ...exploringLanes] })),
+          { id: project, name: "Inspector test", color: "#b07cf5", lanes },
+        ] } })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { stages: {
+          vibesquad: Object.fromEntries(shotLaneIds.map(id => [id, { stage: "exploring" }])),
+          [project]: Object.fromEntries(lanes.filter(({ id }) => showSecond || id !== "second-look")
+            .map(({ id }) => [id, { stage: "exploring" }])),
+        } } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/inbox?*", route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: {
+          stale: { built: "80de7725", head: "ac123456", behind: 2 },
+        } })],
+        ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+      ],
+    });
+    const inspector = page.getByTestId("shell-v2-inspector");
+    await inspector.getByRole("heading", { name: "First look" }).waitFor({ timeout: 5000 });
+    await inspector.getByRole("heading", { name: "Lane activity" }).waitFor();
+    await inspector.getByText("No lead assigned").waitFor();
+    await inspector.getByText("No activity yet").waitFor();
+    await inspector.getByText("No log events for this lane yet.").or(inspector.getByTestId("boring-ctx-feed")).waitFor();
+    assert.equal(await inspector.locator("dt", { hasText: "In flight" }).locator("+ dd").innerText(), "0");
+    await inspector.getByRole("button", { name: "Open lane" }).waitFor();
+    assert.equal(await inspector.getByTestId("shell-v2-selected-card").count(), 0);
+    const grid = page.getByTestId("shell-v2-cockpit-grid");
+    const exploring = grid.getByRole("region", { name: "Exploring" });
+    const second = exploring.getByRole("button", { name: /Second look/ });
+    await exploring.getByText("+8 more", { exact: true }).waitFor();
+    await second.click();
+    await inspector.getByRole("heading", { name: "Second look" }).waitFor({ timeout: 5000 });
+    assert.equal(await second.getAttribute("aria-pressed"), "true");
+    assert.equal(await inspector.getByTestId("shell-v2-inspector-lane").getAttribute("data-lane-id"), "second-look");
+    await second.click();
+    await inspector.getByRole("heading", { name: "First look" }).waitFor();
+    assert.equal(await second.getAttribute("aria-pressed"), "false");
+
+    await second.click();
+    showSecond = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await second.waitFor({ state: "detached" });
+    await inspector.getByRole("heading", { name: "First look" }).waitFor();
+    showSecond = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await second.waitFor();
+    assert.equal(await second.getAttribute("aria-pressed"), "false");
+
+    lanes = [];
+    await page.reload();
+    await inspector.getByRole("heading", { name: "No lanes to inspect yet" }).waitFor();
+    const emptyGrid = page.getByTestId("shell-v2-cockpit-grid");
+    const emptyTrack = emptyGrid.getByTestId("shell-v2-track");
+    await emptyTrack.locator(":scope[data-empty]").waitFor();
+    const [trackBox, centerBox] = await Promise.all([
+      emptyTrack.boundingBox(), emptyGrid.locator(".shell-v2-cockpit-center").boundingBox(),
+    ]);
+    assert.ok(Math.abs(trackBox.height - centerBox.height) <= 1, "A track with no lanes still fills its column");
+    await inspector.getByText(/Details appear here/).waitFor();
+
+    await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
+    await grid.getByText(/No (scheduled|authorized) work in VibeSquad/).waitFor();
+    await exploring.getByText("+8 more", { exact: true }).waitFor();
+    const dynamicLane = exploring.getByRole("button", { name: /@ui-bois/ });
+    await dynamicLane.click();
+    await inspector.locator('[data-lane-id="ui-bois"]').waitFor();
+    await dynamicLane.click();
+    await inspector.getByRole("heading", { name: "Lane activity" }).waitFor();
+    const stage = grid.getByText("No registered web preview for this project.");
+    await stage.waitFor();
+    await grid.getByText("No recent merges in the project log.").waitFor();
+    assert.equal(await grid.locator("iframe").count(), 0);
+    const notice = page.getByTestId("stale-build-banner");
+    const composer = grid.getByRole("textbox", { name: "Message Overlord" });
+    const shots = process.env.VS_TEST_D9_SHOTS;
+    for (const [width, height] of [[1600, 900], [1920, 1080], [2560, 1369]]) {
+      await page.setViewportSize({ width, height });
+      const toastBox = await notice.boundingBox();
+      const composerBox = await composer.boundingBox();
+      assert.ok(toastBox && composerBox && toastBox.y + toastBox.height <= composerBox.y,
+        `${width}px: build notice clears the composer`);
+      assert.ok(await stage.isVisible() && await inspector.getByRole("heading", { name: "Lane activity" }).isVisible());
+      if (shots) await page.screenshot({ path: join(shots, `cockpit-empty-${width}.png`), animations: "disabled" });
+    }
+  });
+});
+
+test("Overlord chat splitter clamps, persists and resets its width", { skip, timeout: 35_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+    });
+    const splitter = page.getByRole("separator", { name: "Overlord chat width" });
+    const stack = page.getByTestId("shell-v2-right-stack");
+    await splitter.waitFor({ timeout: 5000 });
+    const value = async (name = "now") => Number(await splitter.getAttribute(`aria-value${name}`));
+    const defaultWidth = await value();
+    assert.equal(Math.round((await stack.boundingBox()).width), defaultWidth);
+    const handle = await splitter.boundingBox();
+    const x = handle.x + handle.width / 2;
+    const y = handle.y + handle.height / 2;
+
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x - 96, y, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await value(), defaultWidth + 96);
+    assert.equal(Math.round((await stack.boundingBox()).width), defaultWidth + 96);
+    await page.reload();
+    await splitter.waitFor();
+    assert.equal(await value(), defaultWidth + 96);
+
+    await splitter.press("ArrowRight");
+    const narrower = await value();
+    assert.ok(narrower < defaultWidth + 96);
+    await splitter.press("ArrowLeft");
+    assert.equal(await value(), defaultWidth + 96);
+
+    await splitter.press("End");
+    const wideMaximum = await value("max");
+    assert.equal(await value(), wideMaximum);
+    await splitter.press("ArrowLeft");
+    assert.equal(await value(), wideMaximum);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForFunction(() => {
+      const splitter = document.querySelector('[aria-label="Overlord chat width"]');
+      return Number(splitter?.getAttribute("aria-valuemax")) < 700
+        && splitter?.getAttribute("aria-valuenow") === splitter?.getAttribute("aria-valuemax");
+    });
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.waitForFunction(width =>
+      Number(document.querySelector('[aria-label="Overlord chat width"]')?.getAttribute("aria-valuenow")) === width,
+    wideMaximum);
+
+    await splitter.press("Home");
+    const minimum = await value("min");
+    assert.equal(await value(), minimum);
+    await splitter.press("ArrowRight");
+    assert.equal(await value(), minimum);
+    assert.ok((await stack.getByRole("textbox", { name: "Message Overlord" }).boundingBox()).width >= 98);
+    await splitter.dblclick();
+    assert.equal(await value(), defaultWidth);
+    await page.reload();
+    await splitter.waitFor();
+    assert.equal(await value(), defaultWidth);
+
+    await splitter.press("ArrowLeft");
+    await splitter.press("Enter");
+    assert.equal(await value(), defaultWidth);
+    await page.setViewportSize({ width: 700, height: 844 });
+    assert.equal(await splitter.isVisible(), false);
+  });
+});
+
 test("D-9 project cockpit embeds Try above the Inspector and fits desktop, tablet, and phone", { skip, timeout: 90_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
@@ -115,7 +290,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await selected.getAttribute("data-work-id"), "undo");
     const columns = await grid.locator(":scope > *").evaluateAll(nodes =>
       nodes.map(node => [node.className, node.getBoundingClientRect().left, node.getBoundingClientRect().right]));
-    assert.deepEqual(columns.map(([name]) => name), ["shell-v2-rail-slot", "shell-v2-track", "shell-v2-cockpit-center", "shell-v2-right-stack"]);
+    assert.deepEqual(columns.map(([name]) => name), ["shell-v2-rail-slot", "shell-v2-track", "shell-v2-cockpit-center", "shell-v2-chat-splitter", "shell-v2-right-stack"]);
     for (let i = 1; i < columns.length; i++) assert.ok(columns[i - 1][2] <= columns[i][1]);
     assert.equal(await page.locator(".boring-station-bar:visible").count(), 0);
     assert.equal(await stage.locator("xpath=ancestor::dialog").count(), 0);
@@ -312,7 +487,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         }));
       assert.ok(centers.length >= 3 && centers.every(rect => rect.width >= 24 && rect.height >= 24));
       assert.ok(centers.every(rect => Math.abs(rect.y - centers[0].y) <= 1));
-      assert.equal((await stack.boundingBox()).width, 364);
+      assert.ok(Math.abs((await stack.boundingBox()).width - Math.round(width * 0.34 - 120)) <= 1);
       const selectedPanel = await inspector.boundingBox();
       assert.ok(selectedPanel.y + selectedPanel.height <= bounds.y);
       const center = grid.locator(".shell-v2-cockpit-center");
@@ -395,11 +570,11 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.getByRole("button", { name: "Not now" }).click();
     assert.equal(await stage.getByRole("button", { name: "Approve", exact: true }).count(), 0);
     await grid.getByRole("button", { name: /^Undo toast ·/ }).click();
-    await inspector.getByText("Select a card on the Promise track.").waitFor();
+    await inspector.getByRole("heading", { name: "Active lane", exact: true }).waitFor();
+    assert.equal(await selected.count(), 0);
     await page.setViewportSize({ width: 2560, height: 1369 });
-    assert.ok((await inspector.boundingBox()).height < 70);
-    assert.ok((await stage.locator("iframe").boundingBox()).height > 600);
-    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-empty-inspector.png"), animations: "disabled" });
+    await page.waitForFunction(() => document.querySelector(".shell-v2-try iframe")?.getBoundingClientRect().height > 600);
+    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-lane-inspector.png"), animations: "disabled" });
     for (const [width, height] of [[1440, 900], [1280, 800], [700, 844]]) {
       await page.setViewportSize({ width, height });
       await page.addStyleTag({ content: ".shell-v2-cockpit-grid { padding-inline: 12px; }" });
@@ -421,12 +596,144 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
 
     await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } }));
     await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } }));
+    const exploring = ["riffbot", "vibesquad", "ui-bois", "art-direction", "runner-pilot", "wiki", "bug-chaser",
+      ...Array.from({ length: 9 }, (_, index) => `idle-${index}`)];
+    await page.route("**/__vibesquad/proposals/stages", route => route.fulfill({ json: {
+      stages: { [project]: Object.fromEntries(exploring.map(lane => [lane, { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false }])) },
+    } }));
+    await page.route("**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } }));
+    await page.route("**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } }));
+    await page.route("**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } }));
     await page.setViewportSize({ width: 2560, height: 1369 });
     await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
     await stage.getByText("No registered web preview for this project.").waitFor();
-    await inspector.getByText("Select a card on the Promise track.").waitFor();
-    assert.ok((await inspector.boundingBox()).height < 70);
+    await inspector.getByTestId("shell-v2-inspector-lane").getByRole("heading", { name: "Lane activity" }).waitFor();
+    assert.equal(await selected.count(), 0);
     assert.equal(await stage.locator("iframe").count(), 0);
+    await stage.getByText("No recent merges in the project log.").waitFor({ timeout: 4000 });
+    assert.ok((await stage.boundingBox()).height > 500);
+    const track = grid.getByTestId("shell-v2-track");
+    await track.getByTestId("shell-v2-track-empty").getByText(/No (authorized|scheduled) work/).waitFor();
+    assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
+    const exploringList = track.getByRole("region", { name: "Exploring" });
+    await exploringList.getByText("+8 more", { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await exploringList.getByRole("button").count(), 8);
+    const history = [
+      ["user", "Can you summarize what is ready to try and what is still waiting on a decision?"],
+      ["assistant", "The cockpit layout is ready for a look. The build lane is working through the tablet smoke check and will share a preview when it lands. The activity panel still has one open question about how to show lanes with no recent updates."],
+      ["user", "Keep the layout work moving. I want to see the same screen with the real project before we schedule anything."],
+      ["assistant", "I’ll keep the current lanes in exploration. The next screenshot should show the Promise track, Try and Inspector with no registered preview or scheduled work, while leaving plenty of room to read this thread."],
+    ];
+    await page.addStyleTag({ content: ".timeline:has([data-d9-history]) > :not([data-d9-history]) { display: none; }" });
+    const emptyLayouts = [];
+    for (const [width, height] of [[1600, 900], [1920, 1080], [2560, 1369], [3840, 2160]]) {
+      await page.setViewportSize({ width, height });
+      const layout = await grid.evaluate((node, history) => {
+        // Exercise the same rendered timeline geometry as the short/long thread checks above.
+        const timeline = node.querySelector(".shell-v2-right-chat .timeline");
+        const rows = Array.from({ length: 12 }, () => history.map(([role, message]) => {
+          const row = document.createElement("div");
+          row.className = `tl tl-${role}`;
+          row.setAttribute("data-d9-history", "");
+          row.textContent = message;
+          return row;
+        })).flat();
+        timeline.querySelectorAll("[data-d9-history]").forEach(row => row.remove());
+        timeline.append(...rows);
+        timeline.scrollTop = timeline.scrollHeight;
+        const box = selector => node.querySelector(selector).getBoundingClientRect();
+        const center = box(".shell-v2-cockpit-center");
+        const tryPanel = box(".shell-v2-try");
+        const inspector = box(".shell-v2-inspector");
+        const lanes = box(".shell-v2-lanes");
+        const track = box(".shell-v2-track");
+        const chat = box(".shell-v2-right-chat-panel");
+        const dock = document.querySelector(".shell-v2-station-footer")?.getBoundingClientRect();
+        return {
+          chatWidth: chat.width,
+          centerWidth: center.width,
+          tryShare: tryPanel.height / center.height,
+          inspectorShare: inspector.height / center.height,
+          font: parseFloat(getComputedStyle(rows.at(-1)).fontSize),
+          chatScroll: timeline.scrollHeight - timeline.clientHeight,
+          voidPx: Math.max(0, inspector.top - tryPanel.bottom - 6, lanes.top - inspector.bottom - 6,
+            center.bottom - track.bottom, dock ? dock.top - node.getBoundingClientRect().bottom : 0),
+        };
+      }, history);
+      t.diagnostic(`${width}x${height} empty: ${Math.round(layout.chatWidth)}px chat (${(100 * layout.chatWidth / width).toFixed(1)}%), ${Math.round(layout.centerWidth)}px center, ${layout.font}px type, ${layout.voidPx.toFixed(1)}px void`);
+      if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-layout-empty-${width}.png`), animations: "disabled" });
+      emptyLayouts.push({ width, ...layout });
+    }
+    for (const [index, layout] of emptyLayouts.entries()) {
+      assert.ok(layout.chatWidth / layout.width >= 0.25 && layout.chatWidth / layout.width <= 0.35,
+        `${layout.width}px: chat width is ${layout.chatWidth}px`);
+      assert.ok(layout.font >= 15, `${layout.width}px: chat type is at least 15px`);
+      assert.ok(layout.voidPx <= 1, `${layout.width}px: ${layout.voidPx}px of unused space between panels`);
+      assert.ok(layout.tryShare >= 0.5 && layout.inspectorShare >= 0.32, `${layout.width}px: Try and Inspector fill the center`);
+      assert.ok(layout.chatScroll > 0, `${layout.width}px: long chat history scrolls inside its timeline`);
+      if (index > 0) assert.ok(layout.font > emptyLayouts[index - 1].font, `${layout.width}px: chat type scales up`);
+    }
+    await log.locator("[data-d9-history]").evaluateAll(rows => rows.forEach(row => row.remove()));
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const safeArea = await page.context().newCDPSession(page);
+    await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: { left: 17, right: 23, bottom: 31 } });
+    assert.deepEqual(await grid.evaluate(node => {
+      const style = getComputedStyle(node);
+      return [style.paddingLeft, style.paddingRight, style.paddingBottom];
+    }), ["17px", "23px", "31px"]);
+    assert.equal(await footer.evaluate(node => getComputedStyle(node).paddingBottom), "31px");
+    await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+    await safeArea.detach();
+    await page.setViewportSize({ width: 2560, height: 1369 });
     if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-no-preview.png"), animations: "disabled" });
+
+    await page.route("**/__vibesquad/health", route => route.fulfill({ json: {
+      ok: true, stale: { built: "80de7725", head: "ac123456", behind: 2 },
+    } }));
+    await page.route("**/__vibesquad/brainstorm-summary?*", route => route.fulfill({ json: { cwd: "/projects/VibeSquad" } }));
+    await page.route("**/__vibesquad/git/status?*", route => {
+      assert.equal(new URL(route.request().url()).searchParams.get("cwd"), "/projects/VibeSquad");
+      return route.fulfill({ json: { isGit: true, currentBranch: "master" } });
+    });
+    await page.route("**/__vibesquad/git/commits?*", route => route.fulfill({ json: { commits: [{
+      sha: "ac12345612345678901234567890123456789012", shortSha: "ac123456", subject: "Land the cockpit shell",
+    }] } }));
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: {
+      projects: [{ projectId: project, playable: [], changes: [
+        { plan: null, entries: [
+          { kind: "merge", at: "2026-12-19T19:00:00Z", text: "Merged the project rail" },
+          { kind: "pass", at: "2026-12-19T22:01:00Z", text: "Preview review passed" },
+        ] },
+        { plan: "docs/PLAN_COCKPIT.md", entries: [
+          { kind: "merge", at: "2026-12-19T22:00:00Z", text: "Merged the cockpit shell" },
+        ] },
+      ] }],
+    } }));
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.reload();
+    await stage.getByText("master", { exact: true }).waitFor();
+    await stage.getByText("Land the cockpit shell", { exact: false }).waitFor();
+    await stage.getByText(/2 commits behind/).waitFor();
+    assert.deepEqual(await stage.getByRole("listitem").allTextContents(), ["Merged the cockpit shell", "Merged the project rail"]);
+    if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-1920-checkout.png"), animations: "disabled" });
+    await stage.getByText("Register a preview", { exact: true }).click();
+    await stage.getByText(/vs version register --project vibesquad/).waitFor();
+    await stage.getByText(/vs evidence register --project vibesquad/).waitFor();
+    await stage.getByRole("button", { name: "Open diagnostics" }).click();
+    await page.getByTestId("diagnostics-modal").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("diagnostics-modal").waitFor({ state: "detached" });
+    assert.equal(await stage.getByRole("button", { name: "Open diagnostics" }).evaluate(node => node === document.activeElement), true);
+
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ status: 503 }));
+    await stage.getByRole("button", { name: "Refresh", exact: true }).click();
+    await stage.getByText("Could not check for a playable build.").waitFor();
+    assert.equal(await stage.getByRole("heading", { name: "Project checkout" }).count(), 0);
+    await page.unroute("**/__vibesquad/return?*");
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [{ projectId: project,
+      playable: [{ kind: "version", versionId: "pv_d9fixture", status: "ready", label: "Wave 3 preview", href: baseUrl + "/d9-preview" }],
+    }] } }));
+    await stage.getByRole("button", { name: "Retry" }).click();
+    await stage.frameLocator("iframe").getByText("Wave 3 · Try-first loop").waitFor();
   });
 });

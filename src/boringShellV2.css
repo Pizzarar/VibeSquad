@@ -378,6 +378,65 @@ html[data-vibe="boring"] .shell-v2-agent-spend meter::-moz-meter-bar { backgroun
 html[data-vibe="boring"] .shell-v2-track-empty,
 html[data-vibe="boring"] .shell-v2-track-notice { padding: 6px 8px; color: var(--text-2); }
 html[data-vibe="boring"] .shell-v2-track-notice { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+html[data-vibe="boring"] .shell-v2-exploring {
+  flex: none;
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border-block-start: 1px solid var(--border);
+}
+html[data-vibe="boring"] .shell-v2-exploring ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+html[data-vibe="boring"] .shell-v2-exploring p {
+  margin: 0;
+  padding: 8px;
+  background: var(--surface-2);
+  border-radius: 4px;
+  color: var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-track button.shell-v2-exploring-card {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: center;
+  width: 100%;
+  padding: 4px 7px;
+  text-align: start;
+  background: var(--surface-2);
+}
+html[data-vibe="boring"] .shell-v2-track .shell-v2-exploring-card:is(:hover, [aria-pressed="true"]) {
+  background: var(--surface-3);
+  border-color: var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-exploring-glyph {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px dashed var(--text-2);
+}
+html[data-vibe="boring"] .shell-v2-exploring-card[data-state="Running"] .shell-v2-exploring-glyph {
+  border: 0;
+  background: var(--st-run);
+}
+html[data-vibe="boring"] .shell-v2-exploring-card[data-state="Needs you"] .shell-v2-exploring-glyph {
+  border: 2px solid var(--st-attn);
+}
+html[data-vibe="boring"] .shell-v2-exploring-label > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] :is(.shell-v2-exploring-label small, .shell-v2-exploring-stage, .shell-v2-exploring-more) {
+  color: var(--text-2);
+  font-size: var(--t-caption);
+}
+html[data-vibe="boring"] .shell-v2-exploring-more { padding-inline: 7px; }
 html[data-vibe="boring"] .shell-v2-track[data-empty] { align-self: start; }
 html[data-vibe="boring"] .shell-v2-approval {
   width: min(34rem, calc(100% - 24px));
@@ -552,6 +611,16 @@ html[data-vibe="boring"] .shell-v2-selected-card {
   background: var(--surface-0);
 }
 html[data-vibe="boring"] .shell-v2-selected-card h3 { margin: 8px 0; font-size: var(--t-body); }
+html[data-vibe="boring"] .shell-v2-inspector-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+html[data-vibe="boring"] .shell-v2-inspector-summary dl > :last-child { grid-column: 1 / -1; }
+html[data-vibe="boring"] .shell-v2-inspector-guidance { padding: 8px; }
+html[data-vibe="boring"] .shell-v2-inspector-guidance p { margin-block: 4px 0; color: var(--text-2); }
+@media (min-width: 1091px) {
+  html[data-vibe="boring"] .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-stage)
+    > .shell-v2-inspector:has(.shell-v2-inspector-summary) {
+    flex-basis: 28%;
+  }
+}
 html[data-vibe="boring"] .shell-v2-selected-card p { margin: 0 0 8px; color: var(--text-2); }
 html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-state { padding-inline-end: 76px; text-transform: capitalize; }
 html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-reference { font-family: var(--mono); }
@@ -578,4 +647,67 @@ html[data-vibe="boring"] .shell-v2-center .drawer-shell > .boring-context-panel[
 html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data-open="true"]) > .composer {
   --d4-panel-w: 0px;
   padding-inline-end: 16px;
+}
+
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-center > .shell-v2-try:has(> .shell-v2-try-fallback) {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow: auto;
+  }
+}
+
+.shell-v2-try-fallback {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(8px, 2vw, 28px);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.shell-v2-try-fallback > section {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+.shell-v2-try-fallback :is(h3, p, dl, dd, ul) { margin: 0; }
+.shell-v2-try-fallback h3 { font-size: inherit; }
+.shell-v2-try-fallback dl { display: grid; gap: 6px; }
+.shell-v2-try-fallback dl > div {
+  display: grid;
+  grid-template-columns: 8ch minmax(0, 1fr);
+  gap: 6px;
+}
+.shell-v2-try-fallback :is(dt, p) { color: var(--text-2); }
+.shell-v2-try-fallback ul { display: grid; gap: 6px; padding-inline-start: 20px; }
+.shell-v2-try-fallback-actions {
+  display: flex;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.shell-v2-try-fallback-actions :is(summary, button) {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  cursor: pointer;
+}
+.shell-v2-try-fallback-actions details[open] > p { padding: 6px 0; }
+
+@media (min-width: 1600px) {
+  html[data-vibe="boring"] .shell-v2-cockpit-grid {
+    grid-template-columns: 66px 304px minmax(0, 1fr) 12px var(--cockpit-chat-width, 260px);
+  }
 }
