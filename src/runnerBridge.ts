@@ -7,26 +7,45 @@ export const isRunnerId = (id: string | undefined | null): boolean => typeof id 
 
 const BASE = "/__vibesquad/runner";
 
+class RunnerTransportError extends Error {}
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     ...init,
     ...(init?.body ? { headers: { "content-type": "application/json" } } : {}),
+  }).catch((cause: unknown) => {
+    throw new RunnerTransportError(cause instanceof Error ? cause.message : String(cause), { cause });
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((body as { error?: string }).error ?? `runner ${res.status}`);
+  if (!res.ok) {
+    const message = (body as { error?: string }).error ?? `runner ${res.status}`;
+    if (res.status === 502 || res.status === 504 || message === "VibeSquad server unreachable") {
+      throw new RunnerTransportError(message);
+    }
+    throw new Error(message);
+  }
   return body as T;
 }
 
 const post = (id: string, action: string, body: unknown = {}) => call<unknown>(`/agents/${id}/${action}`, { method: "POST", body: JSON.stringify(body) });
 
-export type RunnerSendOpts = { images?: Array<{ data: string; mimeType: string }>; activeTurnBehavior?: "steer" | "interrupt" };
+export type RunnerSendOpts = { images?: Array<{ data: string; mimeType: string }>; activeTurnBehavior?: "steer" | "interrupt"; clientMsgId?: string };
 /** Composer send. Images are base64 (claude: stream-json image blocks; ACP: image content blocks); 'interrupt' cancels the active turn first. */
-export const runnerSend = (id: string, text: string, opts: RunnerSendOpts = {}) =>
-  post(id, "input", {
+export async function runnerSend(id: string, text: string, opts: RunnerSendOpts = {}): Promise<void> {
+  const body = {
     text,
     ...(opts.images?.length ? { images: opts.images } : {}),
     ...(opts.activeTurnBehavior === "interrupt" ? { activeTurnBehavior: "interrupt" } : {}),
-  }).then(() => undefined);
+    ...(opts.clientMsgId ? { clientMsgId: opts.clientMsgId } : {}),
+  };
+  try {
+    await post(id, "input", body);
+  } catch (error) {
+    if (!body.clientMsgId || !(error instanceof RunnerTransportError)) throw error;
+    await new Promise<void>((resolve) => setTimeout(resolve, 2000));
+    await post(id, "input", body);
+  }
+}
 export const runnerCancel = (id: string) => post(id, "cancel").then(() => undefined);
 export const runnerUnarchive = (id: string) => post(id, "unarchive").then(() => undefined);
 /** Resume a closed agent in place. Resolves the agent as it is after: still "closed" means the runner could not resume it. */
