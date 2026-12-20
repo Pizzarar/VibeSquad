@@ -1046,21 +1046,14 @@ test(
       assert.equal(after.config.modeId, "accept-edits");
       assert.equal(after.labels.tier, "top");
       assert.match(String(after.labels[ROUTE_LABEL]), /tier=top role=implement/);
-      // A cap on the first provider walks the saved order, not the shipped one (R10: agy-claude sits just before claude).
+      // A cap on the first provider walks the saved order directly to claude (idea-3039: Implement never walks agy-claude).
       const capped = harness({ cappedProviders: capMap([A]) });
       try {
         const walked = await capped.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
-        assert.deepEqual([walked.config.provider, walked.config.model], [A, "claude-opus-5-5-high"]);
-      } finally {
-        capped.stop?.();
-      }
-      const capped2 = harness({ cappedProviders: capMap([A, AGY]) });
-      try {
-        const walked = await capped2.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
         assert.equal(walked.config.provider, C);
         assert.equal(walked.config.model, "claude-opus-5-5");
       } finally {
-        capped2.stop?.();
+        capped.stop?.();
       }
     } finally {
       h.stop?.();
@@ -1071,16 +1064,16 @@ test(
 test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's provider first, model from the ladder rung", () => {
   const neon = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "antigravity-cli" });
   assert.deepEqual([neon.profileName, neon.spawnCfg.provider, neon.spawnCfg.model, neon.spawnCfg.modeId, neon.route.reason], ["Implement", A, "gemini-4-neon", "accept-edits", "default"]);
-  // R10: the Sonnet arm runs on agy. Plain Implement uses Neon.
+  // idea-3039: the Sonnet arm runs on direct claude (never agy-claude). Plain Implement uses Neon.
   const sonnet = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "claude" });
-  assert.deepEqual([sonnet.spawnCfg.provider, sonnet.spawnCfg.model], [A, "claude-sonnet-5-5-medium"]);
+  assert.deepEqual([sonnet.spawnCfg.provider, sonnet.spawnCfg.model], [C, "claude-sonnet-5-5"]);
   for (const prefer of [undefined, "", "codex", "bogus"]) {
     const r = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer });
     assert.deepEqual([r.spawnCfg.provider, r.spawnCfg.model], prefer === "codex" ? ["codex", "gpt-6.2-sol"] : [A, "gemini-4-neon"], String(prefer));
   }
-  // A capped preferred family fails over along the role's own list (agy-claude first), reason says so.
+  // A capped preferred family fails over along the role's own list (opencode-go Kimi first; never agy-claude), reason says so.
   const capped = roleSpawnProfile("Implement", { prefer: A, caps: [A] });
-  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], [A, "claude-sonnet-5-5-medium", AGY, "failover"]);
+  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], [O, "opencode-go/kimi-k3.1-pro", OPENCODE_GO_POOL, "failover"]);
   // idea-2951: no independent Review family left -> an ordinary writer is admitted for a marked self-review;
   // Tier A still refuses (hard gate: Tier A review independence).
   const stranded = [A, AGY, "codex", OPENCODE_GO_POOL];
@@ -1103,10 +1096,10 @@ test(
       const run = (extra) => h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Implement", { stakes: "normal", "vs.profile-derived": "model,thinking", ...extra }) });
       const n = await run({ "vs.arm": "neon", "vs.model": "gemini-4-neon" });
       assert.deepEqual([n.config.provider, n.config.model, n.labels.profile], [A, "gemini-4-neon", "Implement"]);
-      // R10: the Sonnet arm uses the suffixed agy id. Plain Implement uses Neon.
+      // idea-3039: the Sonnet arm uses direct claude. Plain Implement uses Neon.
       for (const extra of [{ "vs.arm": "sonnet" }, {}]) {
         const s = await run(extra);
-        assert.deepEqual([s.config.provider, s.config.model, s.labels.profile], extra["vs.arm"] ? [A, "claude-sonnet-5-5-medium", "Implement"] : [A, "gemini-4-neon", "Implement"], JSON.stringify(extra));
+        assert.deepEqual([s.config.provider, s.config.model, s.labels.profile], extra["vs.arm"] ? [C, "claude-sonnet-5-5", "Implement"] : [A, "gemini-4-neon", "Implement"], JSON.stringify(extra));
       }
       // tierA stakes on the neon arm: top rung of the preferred family (arms only exist at normal, but the hook is pure routing).
       const t = await run({ "vs.arm": "neon", stakes: "tierA-invariant" });
@@ -1133,13 +1126,13 @@ test(
     }
     const hc = harness({ cappedProviders: capMap([A]) });
     try {
-      // R10: the next eligible provider is hosted Sonnet.
+      // idea-3039: Implement never walks agy-claude; next eligible provider is opencode-go Kimi.
       const c = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "neon" }) });
-      assert.deepEqual([c.config.provider, c.config.model], [A, "claude-sonnet-5-5-medium"], "a capped arm provider fails over along the role list");
+      assert.deepEqual([c.config.provider, c.config.model], [O, "opencode-go/kimi-k3.1-pro"], "a capped arm provider fails over along the role list");
       const cf = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "flash" }) });
-      assert.deepEqual([cf.config.provider, cf.config.model], [A, "claude-sonnet-5-5-medium"], "a capped flash arm fails over to hosted Sonnet");
+      assert.deepEqual([cf.config.provider, cf.config.model], [O, "opencode-go/kimi-k3.1-pro"], "a capped flash arm fails over along the role list");
       const cc = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "carbon" }) });
-      assert.deepEqual([cc.config.provider, cc.config.model], [A, "claude-sonnet-5-5-medium"], "a capped carbon arm fails over like neon");
+      assert.deepEqual([cc.config.provider, cc.config.model], [O, "opencode-go/kimi-k3.1-pro"], "a capped carbon arm fails over like neon");
     } finally {
       hc.stop?.();
     }

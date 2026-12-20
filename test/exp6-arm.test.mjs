@@ -66,9 +66,9 @@ test("decideArm caps (idea-703): a capped arm is never picked; both capped keeps
   // Capped claude: Neon even when Sonnet's turn (legacy Implement - Sonnet does not walk agy-claude).
   const c = await decideArm(base({ capProbe: async () => ({ claude: { reason: "cap" } }) }));
   assert.deepEqual(pick3(c), ["neon", "capped:claude", true, NEON]);
-  // R10 fu3: role-spawn Implement walks agy-claude first, so direct claude alone does not cap its sonnet arm.
+  // idea-3039: Implement never walks agy-claude, so direct claude caps the sonnet arm on role-spawn Implement too.
   const rc = await decideArm(base({ profile: "Implement", capProbe: async () => ({ claude: {} }) }));
-  assert.deepEqual([rc.arm, rc.reason, rc.swapped, rc.profile, rc.provider], ["sonnet", "alternation", false, "Implement", "claude"]);
+  assert.deepEqual([rc.arm, rc.reason, rc.swapped, rc.profile, rc.provider], ["carbon", "capped:claude", true, "Implement", "antigravity-cli"]);
   // A cap on the arm that would not be picked anyway is not a reason.
   assert.deepEqual(pick3(await decideArm(base({ capProbe: async () => ({ claude: {} }), listAgents: async () => [ag("sonnet")] }))), ["neon", "alternation", true, NEON]);
   // DSP cap is irrelevant (not an arm).
@@ -265,13 +265,13 @@ test("R1 spawn_worker: role-name Implement alternates Sonnet -> Carbon -> Carbon
   const agents = [];
   const logs = [];
   const { ctx, creates } = ctxWith(agents, logs);
-  // R10: the sonnet arm on role-name Implement walks agy-claude first (runner antigravity-cli, claude-sonnet-5-5-medium).
+  // idea-3039: the sonnet arm on role-name Implement runs on direct claude (never agy-claude).
   // Neon's model is the ladder rung; X2: the Carbon arm pins gemini-4-carbon on the same provider.
   const want = [
-    ["sonnet", "antigravity-cli", "claude-sonnet-5-5-medium", false],
+    ["sonnet", "claude", "claude-sonnet-5-5", false],
     ["carbon", "antigravity-cli", "gemini-4-carbon", true],
     ["carbon", "antigravity-cli", "gemini-4-carbon", true],
-    ["sonnet", "antigravity-cli", "claude-sonnet-5-5-medium", false],
+    ["sonnet", "claude", "claude-sonnet-5-5", false],
     ["carbon", "antigravity-cli", "gemini-4-carbon", true],
     ["carbon", "antigravity-cli", "gemini-4-carbon", true],
   ];
@@ -290,10 +290,10 @@ test("R1 spawn_worker: role-name Implement alternates Sonnet -> Carbon -> Carbon
     const res = await go(c2, { profile: "Implement", stakes: "normal", ...args });
     assert.deepEqual([res.ab.reason, res.ab.swapped, cr2[0].labels["vs.arm"], cr2[0].labels.profile], [reason, false, undefined, "Implement"], reason);
   }
-  // Capped Gemini: the Neon arm is skipped, the role stays on the Sonnet arm (R10: agy-claude, separate cap from Gemini).
+  // Capped Gemini: the Neon/Carbon arms are skipped, the role stays on the Sonnet arm (direct claude).
   const { ctx: c3, creates: cr3 } = ctxWith([ag("sonnet")], [], { env: { VIBESQUAD_HOME: home({ "antigravity-cli": {} }) } });
   const r3 = await go(c3, { profile: "Implement", stakes: "normal" });
-  assert.deepEqual([cr3[0].config.provider, cr3[0].config.model, r3.ab.reason, cr3[0].labels.profile], ["antigravity-cli", "claude-sonnet-5-5-medium", "capped:antigravity-cli", "Implement"]);
+  assert.deepEqual([cr3[0].config.provider, cr3[0].config.model, r3.ab.reason, cr3[0].labels.profile], ["claude", "claude-sonnet-5-5", "capped:antigravity-cli", "Implement"]);
 });
 
 test("spawn_worker: caller-supplied vs.arm / vs.model labels are replaced; a throwing writeLog never fails the spawn", async () => {

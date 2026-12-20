@@ -11,7 +11,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { MAX_MONTHLY_USD } from "./provider-budget.mjs";
-import { ROUTE_POOLS, providerModeKey } from "./provider-registry.mjs";
+import { ROUTE_POOLS, hostedPoolAllowsRole, providerModeKey } from "./provider-registry.mjs";
 import { isRegistryOrder } from "./headroom-spill.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
@@ -52,10 +52,13 @@ function ladderFamily(raw) {
   return ROLE_PROVIDERS.includes(fam) ? fam : "";
 }
 
-function isRoleProvider(raw) {
+function isRoleProvider(raw, roleKey = "") {
   // Disabled providers stay saveable so a role can retain its configured order when they are re-enabled.
   const family = routeProviderFamily(raw);
-  return ROLE_PROVIDERS.includes(family) || COORDINATOR_PROVIDERS.some(({ id, status }) => id === family && (status === "active" || status === "trial"));
+  if (ROLE_PROVIDERS.includes(family) || COORDINATOR_PROVIDERS.some(({ id, status }) => id === family && (status === "active" || status === "trial"))) {
+    return true;
+  }
+  return Boolean(roleKey) && hostedPoolAllowsRole(family, roleKey);
 }
 
 function checkEffort(value, where) {
@@ -131,6 +134,7 @@ export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
  */
 function validateRole(label, raw, fallback) {
   if (!isObj(raw)) throw bad(`Role "${label}" must be an object`);
+  const roleKey = roleKeyOf(label);
   if (own(raw, "name") ? typeof raw.name !== "string" || !raw.name.trim() : !fallback) throw bad(`Role "${label}" needs a name`);
   if (own(raw, "tier") ? !TIERS.includes(raw.tier) : !fallback) {
     throw bad(`Role "${label}": unknown tier "${raw.tier ?? ""}" (${TIERS.join(", ")})`);
@@ -138,13 +142,21 @@ function validateRole(label, raw, fallback) {
   if (own(raw, "providers") || !fallback) {
     if (!Array.isArray(raw.providers) || !raw.providers.length) throw bad(`Role "${label}" needs at least one provider`);
     for (const p of raw.providers) {
-      if (!isRoleProvider(p)) throw bad(`Role "${label}": unknown provider "${p}"`);
+      if (!isRoleProvider(p, roleKey)) {
+        const fam = routeProviderFamily(p);
+        if (ROUTE_POOLS[fam]?.direct) throw bad(`Role "${label}": provider "${p}" is not supported for role "${roleKey}"`);
+        throw bad(`Role "${label}": unknown provider "${p}"`);
+      }
     }
   }
   if (own(raw, "modes")) {
     if (!isObj(raw.modes)) throw bad(`Role "${label}": modes must be an object`);
     for (const [prov, mode] of Object.entries(raw.modes)) {
-      if (!isRoleProvider(prov)) throw bad(`Role "${label}": unknown provider "${prov}" in modes`);
+      if (!isRoleProvider(prov, roleKey)) {
+        const fam = routeProviderFamily(prov);
+        if (ROUTE_POOLS[fam]?.direct) throw bad(`Role "${label}": provider "${prov}" is not supported for role "${roleKey}" in modes`);
+        throw bad(`Role "${label}": unknown provider "${prov}" in modes`);
+      }
       if (!isObj(mode)) throw bad(`Role "${label}": mode for ${prov} must be an object`);
       checkEffort(mode.effort, `Role "${label}" ${prov}`);
     }
@@ -211,7 +223,7 @@ export function saveProviderChain({ roles, providers }, profilesPath, lock) {
     // Exact registry aliases only. routeProviderFamily alone also accepts model prefixes.
     if (typeof raw !== "string") throw bad("Provider IDs must be strings");
     const id = providerModeKey(raw);
-    if (!id || !isRoleProvider(id)) throw bad(`Unknown or unsupported role provider "${raw}"`);
+    if (!id || (!isRoleProvider(id) && !ROUTE_POOLS[id]?.direct)) throw bad(`Unknown or unsupported role provider "${raw}"`);
     return id;
   });
   if (new Set(chain).size !== chain.length) throw bad("Duplicate provider in chain");
@@ -241,6 +253,9 @@ export function saveProviderChain({ roles, providers }, profilesPath, lock) {
     const key = roleKeyOf(rawKey);
     if (!ROLE_KEY_RE.test(key) || RESERVED_KEYS.has(key) || !own(current, key)) throw bad(`Unknown role "${rawKey}"`);
     if (own(after, key)) throw bad(`Duplicate role "${key}"`);
+    for (const id of chain) {
+      if (!isRoleProvider(id, key)) throw bad(`Provider "${id}" is not supported for role "${key}"`);
+    }
     const stored = Object.keys(doc.roles).find(k => roleKeyOf(k) === key) ?? key;
     if (own(doc.roles, stored) && !isObj(doc.roles[stored])) throw httpError(409, `Invalid stored role "${key}"`);
     before[key] = current[key].providers;

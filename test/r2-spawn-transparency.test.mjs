@@ -157,7 +157,7 @@ test(
     const { go, creates, logs, stop } = rig();
     try {
       const a = await go({ profile: "Implement", stakes: "normal", labels: { ab: "on" } });
-      assert.equal(a.spawned, "Implement · claude-sonnet-5-5-medium · arm");
+      assert.equal(a.spawned, "Implement · claude-sonnet-5-5 · arm");
       assertNoLabelDrift(a, last(creates), "arm sonnet");
       const b = await go({ profile: "Implement", stakes: "normal", labels: { ab: "on" } });
       assert.equal(b.spawned, "Implement · gemini-4-carbon · arm"); // E1: neon weight 0
@@ -211,7 +211,7 @@ test(
 );
 
 test(
-  "failover: the arm picked Carbon but the hook found Gemini capped -> the result names the hosted Sonnet model that runs, reason failover",
+  "failover: the arm picked Carbon but the hook found Gemini capped -> the result names the failover model that runs, reason failover",
   withEnv(async () => {
     // One Sonnet already in the lane: the alternation picks Carbon (E1; arm caps read {}), the hook then hops off capped Gemini.
     const agents = [{ createdAt: "2026-11-25T00:00:00Z", labels: { team: "vibesquad", lane: "feat", role: "worker", "vs.arm": "sonnet" } }];
@@ -221,8 +221,8 @@ test(
       const c = last(creates);
       assert.equal(res.ab.arm, "carbon", "the pick did not know about the cap");
       assert.equal(c.pre.labels["vs.model"], "gemini-4-carbon", "spawn_worker's pre-hook pick");
-      assert.equal(c.out.config.provider, "antigravity-cli");
-      assert.equal(c.out.config.model, "claude-sonnet-5-5-medium");
+      assert.equal(c.out.config.provider, ROUTE_POOLS[OPENCODE_GO_POOL].runner);
+      assert.equal(c.out.config.model, "opencode-go/kimi-k3.1-pro");
       assert.equal(res.spawned, `Implement · ${c.out.config.model} · failover`);
       assertNoLabelDrift(res, c, "failover");
       assert.equal(res.ab.model, c.out.config.model, "result.ab.model = the actual model");

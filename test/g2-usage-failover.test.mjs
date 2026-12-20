@@ -443,23 +443,22 @@ test("G2 r1 M1: at claude >=95% live quota an opt-in Implement experiment picks 
       rmSync(h, { recursive: true, force: true });
     }
   };
-  // Baseline (no quota data): the first pick ties and keeps the requested Sonnet arm.
+  // Baseline (no quota data): the first pick ties and keeps the requested Sonnet arm (idea-3039: direct claude, never agy-claude).
   const base = await spawnOnce(null);
-  // R10: the sonnet arm runs Sonnet on agy (agy-claude: no pool rows = headroom).
-  assert.deepEqual([base.res.ab.arm, base.res.ab.reason, base.c.config.provider, base.c.config.model], ["sonnet", "alternation", "antigravity-cli", "claude-sonnet-5-5-medium"]);
-  // R10 fu2: 96% on direct claude alone leaves agy-claude, so the sonnet arm is NOT capped (it lands on agy-claude).
+  assert.deepEqual([base.res.ab.arm, base.res.ab.reason, base.c.config.provider, base.c.config.model], ["sonnet", "alternation", "claude", "claude-sonnet-5-5"]);
+  // idea-3039: 96% on direct claude alone caps the sonnet arm (Implement never walks agy-claude), so the pick goes to Carbon.
   const claudeOnly = await spawnOnce(96);
   assert.deepEqual(claudeOnly.caps.claude, { reason: "claude usage 96% >= 95%", quota: true });
-  assert.deepEqual([claudeOnly.res.ab.arm, claudeOnly.res.ab.reason, claudeOnly.c.config.provider], ["sonnet", "alternation", "antigravity-cli"]);
-  // 96% claude AND an exhausted agy-claude pool (>= 85%): the sonnet arm is capped by quota, the pick (and its labels) go to the Gemini arm (Carbon since E1).
+  assert.deepEqual([claudeOnly.res.ab.arm, claudeOnly.res.ab.reason, claudeOnly.c.config.provider], ["carbon", "capped:claude", "antigravity-cli"]);
+  // 96% claude AND an exhausted agy-claude pool (>= 85%): still capped:claude -> Carbon.
   const over = await spawnOnce(96, 90);
   assert.deepEqual(over.caps.claude, { reason: "claude usage 96% >= 95%", quota: true });
   assert.deepEqual([over.res.ab.arm, over.res.ab.reason, over.c.config.provider], ["carbon", "capped:claude", "antigravity-cli"]);
   assert.deepEqual([over.c.labels["vs.arm"], over.c.labels["vs.arm-reason"], over.c.labels["vs.model"]], ["carbon", "capped:claude", over.c.config.model]);
   assert.match(over.c.config.model, /^gemini-/);
-  // 94%: no quota cap, Sonnet as before.
-  const under = await spawnOnce(94);
-  assert.deepEqual([under.res.ab.arm, under.res.ab.reason, under.c.config.provider], ["sonnet", "alternation", "antigravity-cli"]);
+  // 60%: under both soft (70%) and hard (95%), Sonnet on direct claude.
+  const under = await spawnOnce(60);
+  assert.deepEqual([under.res.ab.arm, under.res.ab.reason, under.c.config.provider], ["sonnet", "alternation", "claude"]);
 });
 
 test("idea-1330 / idea-1439: usageFromLimits treats epoch-0 resetsAt as unknown (bounded by 5h age) and liveQuotaUsage expires cached rows as now advances", () => {

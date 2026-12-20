@@ -141,10 +141,10 @@ test("Tier A Implement defers spill-last models when quota readings are all unkn
     assert.deepEqual([r.provider, r.model, r.effort, r.modeId, r.tier, r.reason], [A, "gemini-4-neon", "medium", "accept-edits", "top", "stakes"]);
     const spill = resolveRoute({ role: "Implement", stakes, caps: [A] });
     assert.deepEqual([spill.provider, spill.model], ["codex", "gpt-6.3-astra"]);
-    const agy = resolveRoute({ role: "Implement", stakes, caps: ["codex", A] });
-    assert.deepEqual([agy.provider, agy.model, agy.effort, agy.modeId, agy.tier], [AGY, "claude-opus-5-5-high", "medium", "accept-edits", "top"]);
-    const d = resolveRoute({ role: "Implement", stakes, caps: ["codex", A, AGY] });
+    // idea-3039: Implement never walks agy-claude; capping codex and Gemini lands directly on claude.
+    const d = resolveRoute({ role: "Implement", stakes, caps: ["codex", A] });
     assert.deepEqual([d.provider, d.model, d.effort, d.modeId, d.tier, d.reasons], [C, "claude-opus-5-5", "medium", "auto", "top", ["failover", "stakes"]]);
+    assert.ok(!d.walk.includes(AGY), "Implement walk excludes agy-claude");
   }
 });
 
@@ -159,16 +159,14 @@ test("Art Painter uses Neon and mid-tier failover at normal stakes, and the top 
   const role = "Art Painter";
   const normal = resolveRoute({ role, stakes: "normal" });
   assert.deepEqual([normal.provider, normal.model, normal.effort, normal.tier], [A, "gemini-4-neon", "medium", "mid"]);
-  const direct = resolveRoute({ role, caps: [A, AGY] });
+  const direct = resolveRoute({ role, caps: [A] });
   assert.deepEqual(pick(direct), SONNET_MED);
   assert.equal(direct.tier, "mid");
-  const hosted = resolveRoute({ role, caps: [A, C] });
-  assert.equal(hosted.model, "claude-sonnet-5-5-medium");
-  assert.equal(hosted.tier, "mid");
+  assert.ok(!direct.walk.includes(AGY), "Art Painter walk excludes agy-claude");
   for (const stakes of ["tierA-security", "tierA-invariant"]) {
     const spill = resolveRoute({ role, stakes, caps: [AGY] });
     assert.equal(spill.provider, A);
-    const top = resolveRoute({ role, stakes, caps: [AGY, A] });
+    const top = resolveRoute({ role, stakes, caps: [A] });
     assert.deepEqual([top.provider, top.model, top.effort, top.tier], [C, "claude-opus-5-5", "medium", "top"]);
   }
 });
@@ -184,7 +182,7 @@ test("done check: capped claude + Lead -> antigravity top rung", () => {
 test("role failover only walks providers with an active rung for that role and tier", () => {
   const normal = resolveRoute({ role: "Implement" });
   assert.deepEqual(pick(normal), NEON_AE);
-  assert.deepEqual(normal.walk, [A, AGY, OPENCODE_GO_POOL, C, "codex"]);
+  assert.deepEqual(normal.walk, [A, OPENCODE_GO_POOL, C, "codex"]);
   for (const role of ["lead", "Review", "Art Director", "Art Painter", "Planner"]) {
     const r = resolveRoute({ role, caps: [AGY, A, C, "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });
     assert.equal(r.capped, true, role);

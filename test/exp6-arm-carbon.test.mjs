@@ -129,7 +129,7 @@ test("X2 caps: a capped (or past-soft-line) antigravity-cli caps neon and carbon
   // spawn_worker end to end: a capped Gemini never lands a Carbon spawn.
   const { ctx, creates } = ctxWith([ag("sonnet"), ag("neon")], { env: { VIBESQUAD_HOME: home({ "antigravity-cli": {} }) } });
   const res = await go(ctx, { profile: "Implement", stakes: "normal" });
-  assert.deepEqual([res.ab.arm, creates[0].labels["vs.arm"], creates[0].config.model], ["sonnet", "sonnet", "claude-sonnet-5-5-medium"]);
+  assert.deepEqual([res.ab.arm, creates[0].labels["vs.arm"], creates[0].config.model], ["sonnet", "sonnet", "claude-sonnet-5-5"]);
 });
 
 test("X2 spawn_worker: a Carbon pick runs gemini-4-carbon on antigravity-cli, visibly", async () => {

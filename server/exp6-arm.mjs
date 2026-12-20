@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { HOSTED_POOLS, PROVIDERS, modelIdByKey, isCheapModelCap, cheapModelCapKey, catalogFallbacks, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { HOSTED_POOLS, PROVIDERS, hostedPoolAllowsRole, modelIdByKey, isCheapModelCap, cheapModelCapKey, catalogFallbacks, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { isInterruptibleWork, normalizeProviderFamily } from "./provider-failover.mjs";
 
 // EXP6 (Sonnet vs DSP, 11-19..11-23) is closed; these stay for the history readers (verdict probe, EXP6.md re-reads).
@@ -26,7 +26,7 @@ const experimentArms = Object.values(PROVIDERS).flatMap(({ id, capAliases, imple
   if (!implementExperiment) return [];
   const { arms = {}, capOnlyArms = [], capAliases: armAliases = capAliases ?? [], capPrefixes = [] } = implementExperiment;
   const capFamilies = [id, ...armAliases];
-  const hostedPool = HOSTED_POOLS.find(([, pool]) => pool.direct === id)?.[0] ?? "";
+  const hostedPool = HOSTED_POOLS.find(([poolId, pool]) => pool.direct === id && hostedPoolAllowsRole(poolId, "implement"))?.[0] ?? "";
   const capRules = { capFamilies, capPrefixes, hostedPool };
   return [
     ...Object.entries(arms).map(([wf, { modelKey, ...config }]) => [wf, {

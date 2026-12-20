@@ -311,19 +311,19 @@ test("R10 fu1: effectiveWalkOrder keeps empty provider list empty without splici
   assert.notEqual(landingPick(emptyRole, DEFAULT_TIER_LADDER, "normal", { roleKey: "custom" }).provider, "agy-claude");
 });
 
-test("R10 fu1: agy-claude exclusion uses role key (lead/brainstorm), not lowercased role.name (matches server resolveRoute)", async () => {
+test("R10 fu1: agy-claude exclusion uses role key (review/ux-review/planner allowed; lead/brainstorm/implement excluded), not lowercased role.name", async () => {
   const { resolveRoute } = await import("../server/role-route.mjs");
   const { DEFAULT_TIER_LADDER } = await import("../server/stakes-ladder.mjs");
-  const customNamedLead = { name: "lead", tier: "mid", providers: ["claude", "antigravity-cli"] };
+  const plannerNamedLead = { name: "lead", tier: "mid", providers: ["claude", "antigravity-cli"] };
   const leadRenamedBoss = { name: "Boss", tier: "top", providers: ["claude", "antigravity-cli"] };
-  const roles = { "custom-worker": customNamedLead, lead: leadRenamedBoss };
+  const roles = { planner: plannerNamedLead, lead: leadRenamedBoss };
 
-  // Custom role renamed "lead" -> key is "custom-worker" -> NOT excluded -> walks agy-claude first.
-  const srvCustom = resolveRoute({ role: "custom-worker", stakes: "normal", ladder: DEFAULT_TIER_LADDER }, { roles });
-  assert.equal(srvCustom.provider, "agy-claude");
-  assert.deepEqual(effectiveWalkOrder(customNamedLead, DEFAULT_TIER_LADDER, "normal", "custom-worker"), ["agy-claude", "claude", "antigravity-cli"]);
-  assert.equal(landingPick(customNamedLead, DEFAULT_TIER_LADDER, "normal", { roleKey: "custom-worker" }).provider, "agy-claude");
-  assert.equal(buildRoleSpawn({ roleKey: "custom-worker", role: customNamedLead, ladder: DEFAULT_TIER_LADDER }).provider, "antigravity-cli");
+  // Planner role renamed "lead" -> key is "planner" -> allowed -> walks agy-claude first.
+  const srvPlanner = resolveRoute({ role: "planner", stakes: "normal", ladder: DEFAULT_TIER_LADDER }, { roles });
+  assert.equal(srvPlanner.provider, "agy-claude");
+  assert.deepEqual(effectiveWalkOrder(plannerNamedLead, DEFAULT_TIER_LADDER, "normal", "planner"), ["agy-claude", "claude", "antigravity-cli"]);
+  assert.equal(landingPick(plannerNamedLead, DEFAULT_TIER_LADDER, "normal", { roleKey: "planner" }).provider, "agy-claude");
+  assert.equal(buildRoleSpawn({ roleKey: "planner", role: plannerNamedLead, ladder: DEFAULT_TIER_LADDER }).provider, "antigravity-cli");
 
   // Lead role renamed "Boss" -> key is "lead" -> excluded -> stays direct claude.
   const srvLead = resolveRoute({ role: "lead", stakes: "normal", ladder: DEFAULT_TIER_LADDER }, { roles });

@@ -129,18 +129,22 @@ test("1077-4: an owner cli cap on agy-claude is never overwritten or cleared: th
 
 // ---- 3. routing while the pool is capped ----
 
-test("1077-5: a capped agy-claude pool routes a ladder Claude spawn to native claude, same model; agy Gemini stays routable", () => {
+test("1077-5: a capped agy-claude pool routes a ladder Claude spawn (Planner) to native claude, same model; Implement never uses agy-claude; agy Gemini stays routable", () => {
   const topCaps = ["codex", "antigravity-cli"];
   assert.equal(resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["codex"] }).provider, "antigravity-cli", "B5 uses an eligible Gemini rung before spilling onto Opus");
-  const top = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: topCaps });
-  assert.equal(top.provider, AGY_CLAUDE_FAMILY, "the agy-claude Opus rung leads when the regular top rungs are capped");
+  // idea-3039: Implement never walks agy-claude; Planner/Review/UX Review do.
+  const implTop = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: topCaps });
+  assert.equal(implTop.provider, "claude", "Implement skips agy-claude and uses direct claude");
+  assert.equal(implTop.model, "claude-opus-5-5");
+  const top = resolveRoute({ role: "Planner", stakes: "tierA-invariant", caps: topCaps });
+  assert.equal(top.provider, AGY_CLAUDE_FAMILY, "the agy-claude Opus rung leads for Planner when the regular top rungs are capped");
   assert.equal(top.model, "claude-opus-5-5-high");
-  const capped = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [...topCaps, AGY_CLAUDE_FAMILY] });
+  const capped = resolveRoute({ role: "Planner", stakes: "tierA-invariant", caps: [...topCaps, AGY_CLAUDE_FAMILY] });
   assert.equal(capped.provider, "claude");
   assert.equal(capped.model, "claude-opus-5-5");
-  assert.equal(capped.effort, "medium", "medium-all: a tierA writer keeps Opus at medium after failover");
+  assert.equal(capped.effort, "medium", "medium-all: a tierA writer/planner keeps Opus at medium after failover");
   assert.ok(capped.reasons.includes("failover"));
-  const mid = resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY], quota: { claude: { usedPct: 10, hard: 95 } } });
+  const mid = resolveRoute({ role: "Planner", caps: ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY], quota: { claude: { usedPct: 10, hard: 95 } } });
   assert.equal(mid.provider, "claude");
   assert.equal(mid.model, "claude-sonnet-5-5");
   // With Go, Codex and both Claude pools capped, Gemini remains available.

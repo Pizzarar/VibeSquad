@@ -119,12 +119,11 @@ test("R8 spawn-route: roleSpawnProfile / roleSpawnConfig land on cheap rung (gem
     [cfg.profileName, cfg.spawnCfg.provider, cfg.spawnCfg.model, cfg.spawnCfg.modeId, cfg.route.tier],
     ["Implement", "antigravity-cli", "gemini-helium-medium", "accept-edits", "cheap"],
   );
-  // Capped antigravity fails over to Claude at the role's default mid tier (not cheap): R10 agy-claude first (own quota,
-  // a Gemini cap never touches it), Kimi once agy-claude is capped too.
+  // Capped antigravity fails over along Implement's mid-tier chain (idea-3039: never agy-claude -> opencode-go Kimi first).
   const capped = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", caps: ["antigravity-cli"] });
-  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.tier, capped.route.reason], ["antigravity-cli", "claude-sonnet-5-5-medium", "agy-claude", "mid", "failover"]);
-  const both = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", caps: ["antigravity-cli", "agy-claude"] });
-  assert.deepEqual([both.profile.provider, both.profile.model, both.route.tier, both.route.reason], ["opencode", "opencode-go/kimi-k3.1-pro", "mid", "failover"]);
+  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.tier, capped.route.reason], ["opencode", "opencode-go/kimi-k3.1-pro", "opencode-go", "mid", "failover"]);
+  const both = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", caps: ["antigravity-cli", "opencode-go"] });
+  assert.deepEqual([both.profile.provider, both.profile.model, both.route.tier, both.route.reason], ["claude", "claude-sonnet-5-5", "mid", "failover"]);
   // tierA stakes still force top tier even if tier=cheap is passed.
   const tierA = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", stakes: "tierA-invariant" });
   assert.deepEqual([tierA.profile.provider, tierA.profile.model, tierA.route.tier], ["antigravity-cli", "gemini-4-neon", "top"]);
@@ -147,11 +146,10 @@ test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-hel
   assert.ok(!plain.ab);
   assert.equal(creates[1].config.model, "gemini-4-neon");
 
-  // Capped antigravity falls back to Claude Sonnet with reason capped:antigravity-cli (R10: Sonnet on agy, whose
-  // agy-claude quota the Gemini cap does not touch).
+  // Capped antigravity falls back to direct Claude Sonnet with reason capped:antigravity-cli (idea-3039: Implement never uses agy-claude).
   const { ctx: c2, creates: cr2 } = ctxWith([], [], { env: { VIBESQUAD_HOME: home({ "antigravity-cli": {} }) } });
   const capped = await go(c2, { profile: "Implement", stakes: "normal", labels: { ab: "flash" } });
-  assert.deepEqual([cr2[0].labels.profile, cr2[0].config.provider, cr2[0].config.model], ["Implement", "antigravity-cli", "claude-sonnet-5-5-medium"]);
+  assert.deepEqual([cr2[0].labels.profile, cr2[0].config.provider, cr2[0].config.model], ["Implement", "claude", "claude-sonnet-5-5"]);
   assert.deepEqual([cr2[0].labels["vs.arm"], cr2[0].labels["vs.arm-reason"], capped.ab.reason, capped.ab.capped], ["sonnet", "capped:antigravity-cli", "capped:antigravity-cli", true]);
 });
 

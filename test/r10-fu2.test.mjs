@@ -64,13 +64,12 @@ test("fu2-1d (L1): a replayed exit older than 35 min writes no cap even when the
   assert.equal(liveOut.ttlMs, 3 * 3600_000);
 });
 
-// 2. The two-family rule applies only to the role-spawn (`Implement`) path; legacy `Implement - Sonnet` does not walk agy-claude.
-test("fu2-2 (L3): role-spawn sonnet needs BOTH agy-claude and claude capped; legacy Implement - Sonnet caps on direct claude alone", async () => {
-  // Role-spawn (`Implement` role): two-family rule
-  assert.equal(armCapped("sonnet", { claude: { reason: "x" } }, { role: true }), false, "role: direct claude alone leaves agy-claude");
-  assert.equal(armCapped("sonnet", { "agy-claude": { reason: "x" } }, { role: true }), false, "role: agy-claude alone leaves direct claude");
-  assert.equal(armCapped("sonnet", { claude: {}, "agy-claude": {} }, { role: true }), true);
-  assert.equal(armCapKey("sonnet", { claude: {}, "agy-claude": {} }, { role: true }), "claude");
+// 2. idea-3039: Implement never walks agy-claude, so direct claude caps both role-spawn Implement and legacy Implement - Sonnet.
+test("fu2-2 (L3): direct claude alone caps both role-spawn Implement and legacy Implement - Sonnet (agy-claude is excluded from Implement)", async () => {
+  // Role-spawn (`Implement` role): direct claude alone caps sonnet (never falls back to agy-claude)
+  assert.equal(armCapped("sonnet", { claude: { reason: "x" } }, { role: true }), true, "role: direct claude alone caps Implement sonnet");
+  assert.equal(armCapped("sonnet", { "agy-claude": { reason: "x" } }, { role: true }), false, "role: agy-claude alone does not cap direct claude");
+  assert.equal(armCapKey("sonnet", { claude: { reason: "x" } }, { role: true }), "claude");
   // Legacy `Implement - Sonnet`: direct claude alone caps it
   assert.equal(armCapped("sonnet", { claude: { reason: "x" } }), true, "legacy: direct claude alone caps sonnet");
   assert.equal(armCapKey("sonnet", { claude: { reason: "x" } }), "claude");
@@ -79,8 +78,8 @@ test("fu2-2 (L3): role-spawn sonnet needs BOTH agy-claude and claude capped; leg
   // End-to-end decideArm for both paths with only direct claude capped
   const base = { stakes: "normal", lane: "perfection", team: "vibesquad", listAgents: async () => [], capProbe: async () => ({ claude: { reason: "cap" } }) };
   const rolePick = await decideArm({ ...base, profile: "Implement", labels: { ab: "on" } });
-  assert.equal(rolePick.arm, "sonnet", "role-spawn Implement still picks sonnet when only direct claude is capped");
-  assert.equal(rolePick.reason, "alternation");
+  assert.equal(rolePick.arm, "carbon", "role-spawn Implement swaps to carbon when direct claude is capped");
+  assert.equal(rolePick.reason, "capped:claude");
   const legacyPick = await decideArm({ ...base, profile: "Implement - Sonnet" });
   assert.equal(legacyPick.arm, "neon", "legacy Implement - Sonnet swaps to neon when direct claude is capped");
   assert.equal(legacyPick.reason, "capped:claude");
