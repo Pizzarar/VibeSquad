@@ -17,7 +17,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 
 import fs from "node:fs";
 import { createInterface } from "node:readline";
-import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideAuthMatches, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
+import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -1380,8 +1380,6 @@ function doneLoggedSince(team: string, ref: string, sinceMs: number, slackMs = 1
   }
 }
 
-const REVIEW_DECISION_TTL_MS = 15 * 60_000;
-
 // vs-log attributes agents by runner id and the owner's shell by user name.
 // Never treat a runner id as an owner name, or infer authority from the log lane.
 async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string): Promise<boolean> {
@@ -1397,15 +1395,18 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
   return !conflict && winner?.id === issuer;
 }
 
-// Match the exact ISO timestamp and a typed review-override-auth record (idea-2947,
-// route-override.mjs parseReviewOverrideAuth): a trailing "; note" is ignored, but a
-// quoted example, a refs array, a malformed head or a record for a different caller
-// or target lane grants nothing.
-async function independentDecision(paseo: Paseo, team: string, lane: string, ref: string, caller: string): Promise<boolean> {
-  if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
+// Match the exact ISO timestamp and a typed review-override-auth record (idea-2947 / idea-2992,
+// route-override.mjs matchReviewOverrideAuth): either a 15-min caller+lane record or a standing
+// lane-glob+until[+model] window (capped at 12h). A trailing "; note" is ignored, but a quoted
+// example, a refs array, a malformed head or a record outside scope/window grants nothing.
+async function independentDecision(
+  paseo: Paseo, team: string, lane: string, ref: string, caller: string, pinnedModel = "",
+): Promise<"" | "caller" | "window"> {
+  if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return "";
   const issued = Date.parse(ref);
-  if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > Date.now() ||
-      Date.now() - issued >= REVIEW_DECISION_TTL_MS) return false;
+  const now = Date.now();
+  if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > now ||
+      now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) return "";
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -1413,13 +1414,16 @@ async function independentDecision(paseo: Paseo, team: string, lane: string, ref
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
-          row.agent && row.agent !== caller && reviewOverrideAuthMatches(row.text, caller, lane)) {
-        return await reviewDecisionIssuer(paseo, team, row.agent) && Date.now() - issued < REVIEW_DECISION_TTL_MS;
+          row.agent && row.agent !== caller) {
+        const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
+        if (!matched) continue;
+        if (!await reviewDecisionIssuer(paseo, team, row.agent)) return "";
+        return matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
       }
     }
   } catch { /* unreadable log or unavailable roster grants nothing */ }
   finally { input.destroy(); }
-  return false;
+  return "";
 }
 
 export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { refs?: string[] }): void {
@@ -3109,14 +3113,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const auditLabels = { ...reqLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: routeLane };
           const scope = teamOf(auditLabels, cwd);
           const team = scope?.team || UNASSIGNED_TEAM_ID;
+          const target = splitProviderModel(routeOverride?.provider || provider, routeOverride?.model || config.model);
+          const pinnedModel = splitProviderModel(
+            routeOverride?.provider || provider,
+            routeOverride?.model || configuredCallerModel || (!automatic ? config.model : ""),
+          ).model;
           const grant = await reviewOverrideGrant({
             caller, team,
             reason: reqLabels[OVERRIDE_REASON] ?? env?.VS_OVERRIDE_REASON,
             ref: reqLabels[OVERRIDE_AUTH_REF] ?? env?.VS_OVERRIDE_AUTH_REF,
-            authorizeDecision: (ref: string, id: string) => independentDecision(paseoApi, team, scope?.lane || "", ref, id),
+            authorizeDecision: (ref: string, id: string) =>
+              independentDecision(paseoApi, team, scope?.lane || "", ref, id, pinnedModel),
           });
-          const target = splitProviderModel(routeOverride?.provider || provider, routeOverride?.model || config.model);
-          logProfileMetric({ ...auditLabels, team }, cwd, reviewOverrideMetric(grant, target.provider, target.model), [grant.caller], { ...grant, ...target });
+          logProfileMetric(
+            { ...auditLabels, team }, cwd,
+            reviewOverrideMetric(grant, target.provider, target.model, scope?.lane || ""),
+            [grant.caller], { ...grant, ...target },
+          );
           if (grant.cause) throw reviewOverrideRefusal(grant.cause);
         }
         const blockedPin = [routeOverride?.model, configuredCallerModel, rawCallerModel].find(isRegionGated);

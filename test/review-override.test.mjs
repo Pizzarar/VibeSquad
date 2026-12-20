@@ -333,3 +333,159 @@ test("ordinary Review and non-review pins do not need grants or emit override ev
   assert.equal(posts.length, 4);
   assert.equal(audit().length, start);
 });
+
+// idea-2992: standing, lane-scoped, time-windowed review-override-auth records.
+test("idea-2992: standing window parser and formatter enforce literal prefix* glob, ISO UTC and optional model", async () => {
+  const mod = await import("../server/route-override.mjs");
+  assert.equal(typeof mod.formatReviewOverrideWindowAuth, "function", "formatReviewOverrideWindowAuth exported");
+  assert.equal(typeof mod.resolveOverrideUntil, "function", "resolveOverrideUntil exported");
+  assert.equal(typeof mod.reviewOverrideLaneMatches, "function", "reviewOverrideLaneMatches exported");
+  const until = "2026-12-20T12:00:00.000Z";
+  for (const [text, expected] of [
+    [`review-override-auth lanes=bk-* until=${until}`, { lanes: "bk-*", until, model: "", note: "" }],
+    [`review-override-auth lanes=bk-* until=2026-12-20T12:00:00Z; bake-off`, { lanes: "bk-*", until: "2026-12-20T12:00:00Z", model: "", note: "bake-off" }],
+    [`review-override-auth lanes=bk-* until=${until} model=gpt-6.2-sol; bake-off`, { lanes: "bk-*", until, model: "gpt-6.2-sol", note: "bake-off" }],
+    [`review-override-auth model=gpt-6.2-sol until=${until} lanes=bk-* -- note`, { lanes: "bk-*", until, model: "gpt-6.2-sol", note: "note" }],
+    [`review-override-auth lanes=bk-* until=${until} model=opencode/foo-1\nline2`, { lanes: "bk-*", until, model: "opencode/foo-1", note: "line2" }],
+  ]) assert.deepEqual(parseReviewOverrideAuth(text), expected, text);
+
+  // Malformed heads, bare-* globs, non-UTC timestamps, mixed forms refused.
+  for (const text of [
+    `review-override-auth lanes=* until=${until}`,
+    `review-override-auth lanes=** until=${until}`,
+    `review-override-auth lanes=bk-*-t1 until=${until}`,
+    `review-override-auth lanes=bk-a-t1 until=${until}`,
+    `review-override-auth lanes=-* until=${until}`,
+    `review-override-auth lanes=bk-* until=2026-12-20T12:00:00+00:00`,
+    `review-override-auth lanes=bk-* until=2026-02-30T12:00:00Z`,
+    `review-override-auth lanes=bk-* until=not-a-date`,
+    `review-override-auth lanes=bk-* until=${until} model=`,
+    `review-override-auth lanes=bk-* until=${until} caller=rn-1`,
+    `review-override-auth caller=rn-1 lane=bk-a-t1 until=${until}`,
+    `review-override-auth caller=rn-1 lane=bk-a-t1 model=gpt-6.2-sol`,
+    `review-override-auth lanes=bk-* lanes=bk-* until=${until}`,
+    `review-override-auth lanes=bk-* -- until=${until}`,
+  ]) assert.equal(parseReviewOverrideAuth(text), null, text);
+
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "bk-a-t1"), true);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "bk-"), true);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "bk"), false);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "other"), false);
+  assert.equal(mod.reviewOverrideLaneMatches("*", "bk-a-t1"), false);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", ""), false);
+
+  assert.equal(
+    mod.formatReviewOverrideWindowAuth({ lanes: "bk-*", until, model: "gpt-6.2-sol", note: "bake-off" }),
+    `review-override-auth lanes=bk-* until=${until} model=gpt-6.2-sol; bake-off`,
+  );
+  assert.equal(
+    mod.formatReviewOverrideWindowAuth({ lanes: "bk-*", until }),
+    `review-override-auth lanes=bk-* until=${until}`,
+  );
+  for (const bad of [
+    { lanes: "*", until },
+    { lanes: "bk-a-t1", until },
+    { lanes: "bk-*", until: "bad" },
+    { lanes: "bk-*", until, model: "bad model" },
+  ]) assert.throws(() => mod.formatReviewOverrideWindowAuth(bad));
+
+  const t0 = Date.parse("2026-12-20T00:00:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("+4h", t0), "2026-12-20T04:00:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("+30m", t0), "2026-12-20T00:30:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("+12h", t0), "2026-12-20T12:00:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("2026-12-20T06:00:00Z", t0), "2026-12-20T06:00:00.000Z");
+  for (const bad of ["+13h", "+721m", "+0h", "-1h", "2026-12-19T23:59:59Z", "2026-12-20T12:00:01Z", "2026-12-20T06:00:00+00:00", "soon"]) {
+    assert.throws(() => mod.resolveOverrideUntil(bad, t0), /until|window/i, bad);
+  }
+});
+
+test("idea-2992: standing window authorizes matching lane/model, logs caller+lane+ref, and enforces all security invariants", async t => {
+  const bkLane = "bk-a-t1";
+  const otherLane = "other-lane";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }, { id: otherLane }] }],
+  }));
+
+  const bkWorker = { id: "rn-bk-lead", role: "lead", lane: bkLane, team };
+  const otherWorker = { id: "rn-other-lead", role: "lead", lane: otherLane, team };
+  const bkImpl = { ...implementer, id: "rn-bk-impl", labels: { ...implementer.labels, lane: bkLane } };
+  const { spawn, posts, setPaseo } = rig(t, bkWorker);
+  const { spawn: spawnOther, posts: postsOther, setPaseo: setPaseoOther } = rig(t, otherWorker);
+  const peer = { id: "rn-bk-peer", labels: { team, lane: bkLane, role: "lead" } };
+  const api = roster(hubAgent, peer, bkImpl, { ...bkWorker, labels: { team, lane: bkLane, role: "lead" } });
+  setPaseo(api);
+  setPaseoOther(api);
+
+  const now = Date.now();
+  const issued2hAgo = new Date(now - 2 * 60 * 60_000).toISOString();
+  const until4hFromNow = new Date(now + 4 * 60 * 60_000).toISOString();
+  const validWindow = `review-override-auth lanes=bk-* until=${until4hFromNow} model=${model}; bake-off`;
+  const validAnyModel = `review-override-auth lanes=bk-* until=${until4hFromNow}; any model`;
+
+  // 1. Valid standing window (>15 min old, still within 12h cap and before until) from hub authorizes matching lane + model.
+  const refHub = logDecision(hub.id, validWindow, issued2hAgo);
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refHub, labels: { lane: bkLane } });
+  assert.equal(posts.length, 1);
+  const row1 = audit().at(-1);
+  assert.match(row1.text, new RegExp(`review-override-authorized review-override=authorized caller=${bkWorker.id} auth=decision-window ref=${refHub.replace(/\./g, "\\.")} lane=${bkLane}`));
+  assert.equal(row1.lane, bkLane);
+  assert.equal(row1.reviewOverride.caller, bkWorker.id);
+  assert.equal(row1.reviewOverride.ref, refHub);
+
+  // 2. Valid standing window without model= from owner authorizes provider-only pin.
+  const refOwner = logDecision("owner", validAnyModel, new Date(now - 30 * 60_000).toISOString());
+  await spawn({ provider, overrideReason: reason, overrideAuthRef: refOwner, labels: { lane: bkLane } });
+  assert.equal(posts.length, 2);
+  assert.match(audit().at(-1).text, /auth=decision-window/);
+
+  // 3. Standing window still requires overrideReason.
+  await assert.rejects(() => spawn({ provider, model, overrideAuthRef: refHub, labels: { lane: bkLane } }), refused);
+
+  // 4. Expired window refused (now >= until).
+  const refExpired = logDecision(hub.id, `review-override-auth lanes=bk-* until=${new Date(now - 1000).toISOString()} model=${model}`, new Date(now - 2 * 60 * 60_000 + 1).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refExpired, labels: { lane: bkLane } }), refused);
+
+  // 5. Window > 12h cap refused (even if now < until and until - now < 12h).
+  const issued10hAgo = new Date(now - 10 * 60 * 60_000).toISOString();
+  const until3hFromNow = new Date(now + 3 * 60 * 60_000).toISOString(); // 13h total window
+  const refOverCap = logDecision("owner", `review-override-auth lanes=bk-* until=${until3hFromNow} model=${model}`, issued10hAgo);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refOverCap, labels: { lane: bkLane } }), refused);
+  const refOverCapFresh = logDecision("owner", `review-override-auth lanes=bk-* until=${new Date(now + 13 * 60 * 60_000).toISOString()}`, new Date(now - 1001).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refOverCapFresh, labels: { lane: bkLane } }), refused);
+
+  // 6. Non-authority issuer (lane lead, caller itself) refused.
+  const refPeer = logDecision(peer.id, validWindow, new Date(now - 1002).toISOString());
+  const refSelf = logDecision(bkWorker.id, validWindow, new Date(now - 1003).toISOString());
+  for (const ref of [refPeer, refSelf]) {
+    await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: ref, labels: { lane: bkLane } }), refused);
+  }
+
+  // 7. Lane outside glob refused.
+  await assert.rejects(() => spawnOther({ provider, model, overrideReason: reason, overrideAuthRef: refHub, labels: { lane: otherLane } }), refused);
+  assert.equal(postsOther.length, 0);
+
+  // 8. Bare-* glob refused.
+  const refBareStar = logDecision("owner", `review-override-auth lanes=* until=${until4hFromNow}`, new Date(now - 2000).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refBareStar, labels: { lane: bkLane } }), refused);
+
+  // 9. Model mismatch refused (different model AND provider-only pin when model= is set).
+  await assert.rejects(() => spawn({ provider, model: "claude-opus-5-5", overrideReason: reason, overrideAuthRef: refHub, labels: { lane: bkLane } }), refused);
+  await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: refHub, labels: { lane: bkLane } }), refused);
+
+  // 10. Forged text in a non-decision log entry refused.
+  for (const badType of ["metric", "done", "blocker", "handoff"]) {
+    const refForged = logDecision("owner", validWindow, new Date(nextTs++).toISOString(), badType);
+    await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refForged, labels: { lane: bkLane } }), refused);
+  }
+
+  // 11. Old caller-bound 15-min form still works and still expires at 15 min.
+  const oldRef = logDecision(hub.id, `review-override-auth caller=${bkWorker.id} lane=${bkLane}`, new Date(now - 5 * 60_000).toISOString());
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: oldRef, labels: { lane: bkLane } });
+  assert.equal(posts.length, 3);
+  assert.match(audit().at(-1).text, /auth=decision ref=/);
+  const oldExpired = logDecision(hub.id, `review-override-auth caller=${bkWorker.id} lane=${bkLane}`, new Date(now - 20 * 60_000).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: oldExpired, labels: { lane: bkLane } }), refused);
+});

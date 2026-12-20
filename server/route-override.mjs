@@ -65,6 +65,8 @@ export function parseRouteOverride(raw) {
 export const OVERRIDE_REASON = "vs.override-reason";
 export const OVERRIDE_AUTH_REF = "vs.override-auth-ref";
 export const REVIEW_OVERRIDE_UNAUTHORIZED = "REVIEW_OVERRIDE_UNAUTHORIZED";
+export const REVIEW_DECISION_TTL_MS = 15 * 60_000;
+export const REVIEW_OVERRIDE_MAX_WINDOW_MS = 12 * 60 * 60_000;
 
 const field = value => typeof value === "string" ? value.trim() : "";
 
@@ -79,12 +81,16 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
   let auth = "";
   if (owner) auth = "owner";
   else if (sameTeam && caller.role === "lead" && caller.overlord === true) auth = "overlord";
-  else if (sameTeam && reference && why && await authorizeDecision?.(reference, id)) auth = "decision";
+  else if (sameTeam && reference && why) {
+    const verdict = await authorizeDecision?.(reference, id);
+    if (verdict === "window") auth = "decision-window";
+    else if (verdict) auth = "decision";
+  }
   const cause = !why ? "missing-reason" : auth ? "" : reference ? "invalid-decision" : "missing-auth";
-  return { caller: id, reason: why, auth, ref: auth === "decision" ? reference : "", cause };
+  return { caller: id, reason: why, auth, ref: auth === "decision" || auth === "decision-window" ? reference : "", cause };
 }
 
-export function reviewOverrideMetric(grant, provider, model) {
+export function reviewOverrideMetric(grant, provider, model, lane = "") {
   const { caller, reason, auth, ref, cause } = grant;
   const outcome = cause ? "refused" : "authorized";
   // Keep scorecard tokens unambiguous even when a free-form reason quotes another metric.
@@ -92,46 +98,128 @@ export function reviewOverrideMetric(grant, provider, model) {
   return [
     `review-override-${outcome} review-override=${outcome} caller=${caller}`,
     cause ? `cause=${cause}` : `auth=${auth}${ref ? " ref=" + ref : ""}`,
+    lane ? `lane=${lane}` : "",
     `provider=${value(provider)} model=${value(model)} reason=${value(reason)}`,
-  ].join(" ");
+  ].filter(Boolean).join(" ");
 }
 
 /**
- * idea-2947: the review-override-auth decision is a typed record, not an exact-text match.
+ * idea-2947 / idea-2992: the review-override-auth decision is a typed record, not an exact-text match.
  *
+ * Caller-bound (15-min TTL):
  *   review-override-auth caller=<agent-id> lane=<lane-id>[<sep><annotation>]
  *
+ * Standing lane-scoped window (up to 12h cap):
+ *   review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][<sep><annotation>]
+ *
  * The record head runs up to the first separator: ";", " -- " or a newline. Everything after it is a free-text
- * annotation, ignored for matching (it can never supply caller= or lane=). Inside the head: the exact leading token,
- * then exactly one caller= and one lane= field (either order, whitespace-separated). Any other token, an unknown key,
- * a repeated key or a value outside REVIEW_OVERRIDE_ID refuses the whole record. Values are compared to the caller
- * and lane by full equality, never by prefix.
+ * annotation, ignored for matching (it can never supply record fields). Inside the head: the exact leading token,
+ * then the fields for one of the two forms (any order, whitespace-separated). Any other token, an unknown key,
+ * a repeated key, mixed forms, or an invalid value refuses the whole record.
  */
 export const REVIEW_OVERRIDE_AUTH_TOKEN = "review-override-auth";
 const REVIEW_OVERRIDE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const REVIEW_OVERRIDE_LANE_GLOB = /^[A-Za-z0-9][A-Za-z0-9._:-]*\*$/;
+const REVIEW_OVERRIDE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+const REVIEW_OVERRIDE_ISO_UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
 const REVIEW_OVERRIDE_SEP = /;| -- |\r?\n/;
 
-/** Decision text -> `{caller, lane, note}`, or null when the head is not a well-formed record. */
+function parseIsoUtc(raw) {
+  if (typeof raw !== "string" || !REVIEW_OVERRIDE_ISO_UTC.test(raw)) return NaN;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return NaN;
+  const canon = new Date(ms).toISOString();
+  return raw === canon || raw === canon.replace(/\.000Z$/, "Z") ? ms : NaN;
+}
+
+/**
+ * Decision text -> `{caller, lane, note}` (caller-bound form) or `{lanes, until, model, note}` (standing window form),
+ * or null when the head is not a well-formed record.
+ */
 export function parseReviewOverrideAuth(text) {
   if (typeof text !== "string") return null;
   const cut = REVIEW_OVERRIDE_SEP.exec(text);
   const head = (cut ? text.slice(0, cut.index) : text).trim();
   const note = cut ? text.slice(cut.index + cut[0].length).trim() : "";
   const [token, ...fields] = head.split(/[ \t]+/);
-  if (token !== REVIEW_OVERRIDE_AUTH_TOKEN || fields.length !== 2) return null;
+  if (token !== REVIEW_OVERRIDE_AUTH_TOKEN || fields.length < 2 || fields.length > 3) return null;
   const out = Object.create(null);
   for (const part of fields) {
-    const m = /^(caller|lane)=(.*)$/.exec(part);
-    if (!m || m[1] in out || !REVIEW_OVERRIDE_ID.test(m[2])) return null;
+    const m = /^(caller|lane|lanes|until|model)=(.*)$/.exec(part);
+    if (!m || m[1] in out) return null;
     out[m[1]] = m[2];
   }
-  return out.caller && out.lane ? { caller: out.caller, lane: out.lane, note } : null;
+  const hasCallerForm = "caller" in out || "lane" in out;
+  const hasWindowForm = "lanes" in out || "until" in out || "model" in out;
+  if (hasCallerForm && hasWindowForm) return null;
+  if (hasCallerForm) {
+    if (fields.length !== 2 || !REVIEW_OVERRIDE_ID.test(out.caller || "") || !REVIEW_OVERRIDE_ID.test(out.lane || "")) return null;
+    return { caller: out.caller, lane: out.lane, note };
+  }
+  if (!("lanes" in out) || !("until" in out)) return null;
+  if (!REVIEW_OVERRIDE_LANE_GLOB.test(out.lanes) || !Number.isFinite(parseIsoUtc(out.until))) return null;
+  if ("model" in out && !REVIEW_OVERRIDE_MODEL.test(out.model)) return null;
+  return { lanes: out.lanes, until: out.until, model: out.model || "", note };
 }
 
-/** True only when `text` is a well-formed record naming exactly this caller and lane. */
+/** True only when `glob` is a literal prefix + trailing `*` and `lane` starts with that prefix. */
+export function reviewOverrideLaneMatches(glob, lane) {
+  if (typeof glob !== "string" || typeof lane !== "string") return false;
+  if (!REVIEW_OVERRIDE_LANE_GLOB.test(glob) || !REVIEW_OVERRIDE_ID.test(lane)) return false;
+  return lane.startsWith(glob.slice(0, -1));
+}
+
+/** True only when `text` is a well-formed caller-bound record naming exactly this caller and lane. */
 export function reviewOverrideAuthMatches(text, caller, lane) {
   const rec = parseReviewOverrideAuth(text);
-  return Boolean(rec && caller && lane && rec.caller === caller && rec.lane === lane);
+  return Boolean(rec && "caller" in rec && caller && lane && rec.caller === caller && rec.lane === lane);
+}
+
+/**
+ * Match either a caller-bound 15-min record or a standing lane-scoped window record (max 12h cap).
+ * Returns "caller", "window", or "" (refused).
+ */
+export function matchReviewOverrideAuth(text, { caller, lane, model = "", issuedAt, now = Date.now() } = {}) {
+  const rec = parseReviewOverrideAuth(text);
+  if (!rec || !lane || !Number.isFinite(issuedAt) || issuedAt > now) return "";
+  if ("caller" in rec) {
+    if (!caller || rec.caller !== caller || rec.lane !== lane) return "";
+    return now - issuedAt < REVIEW_DECISION_TTL_MS ? "caller" : "";
+  }
+  if (!reviewOverrideLaneMatches(rec.lanes, lane)) return "";
+  const untilMs = parseIsoUtc(rec.until);
+  if (!Number.isFinite(untilMs) || untilMs <= issuedAt || untilMs - issuedAt > REVIEW_OVERRIDE_MAX_WINDOW_MS) return "";
+  if (now >= untilMs) return "";
+  if (rec.model && rec.model !== model) return "";
+  return "window";
+}
+
+/** Resolve `--override-until` (`<ISO UTC>` or `+<N>h`/`+<N>m`, max 12h) to a canonical UTC ISO timestamp. */
+export function resolveOverrideUntil(raw, now = Date.now()) {
+  const s = String(raw ?? "").trim();
+  if (!s) throw new Error('review-override-auth: invalid until "" (use ISO UTC or +Nh/+Nm, max 12h)');
+  const rel = /^\+(\d+(?:\.\d+)?)([hm])$/i.exec(s);
+  if (rel) {
+    const n = Number(rel[1]);
+    const unitMs = rel[2].toLowerCase() === "h" ? 3_600_000 : 60_000;
+    const ms = Math.round(n * unitMs);
+    if (!Number.isFinite(n) || n <= 0 || ms <= 0) {
+      throw new Error(`review-override-auth: invalid until duration "${s}"`);
+    }
+    if (ms > REVIEW_OVERRIDE_MAX_WINDOW_MS) {
+      throw new Error(`review-override-auth: window "${s}" exceeds 12h cap`);
+    }
+    return new Date(now + ms).toISOString();
+  }
+  const abs = parseIsoUtc(s);
+  if (!Number.isFinite(abs)) {
+    throw new Error(`review-override-auth: invalid until "${s}" (use ISO UTC or +Nh/+Nm, max 12h)`);
+  }
+  if (abs <= now) throw new Error(`review-override-auth: until "${s}" must be in the future`);
+  if (abs - now > REVIEW_OVERRIDE_MAX_WINDOW_MS) {
+    throw new Error(`review-override-auth: window until "${s}" exceeds 12h cap`);
+  }
+  return new Date(abs).toISOString();
 }
 
 /** `{caller, lane, note}` -> decision text. Throws on ids the parser would refuse; the note follows "; ". */
@@ -144,8 +232,24 @@ export function formatReviewOverrideAuth({ caller, lane, note } = {}) {
   return `${REVIEW_OVERRIDE_AUTH_TOKEN} caller=${c} lane=${l}${n ? "; " + n : ""}`;
 }
 
+/** `{lanes, until, model, note}` -> standing window decision text. Throws on values the parser would refuse. */
+export function formatReviewOverrideWindowAuth({ lanes, until, model, note } = {}) {
+  const g = String(lanes ?? "").trim();
+  const u = String(until ?? "").trim();
+  const m = String(model ?? "").trim();
+  if (!REVIEW_OVERRIDE_LANE_GLOB.test(g)) {
+    throw new Error(`review-override-auth: invalid lanes glob "${g}" (must be a literal prefix plus trailing *)`);
+  }
+  const ms = parseIsoUtc(u);
+  if (!Number.isFinite(ms)) throw new Error(`review-override-auth: invalid until timestamp "${u}" (must be ISO UTC)`);
+  if (m && !REVIEW_OVERRIDE_MODEL.test(m)) throw new Error(`review-override-auth: invalid model id "${m}"`);
+  const n = String(note ?? "").trim();
+  const canonUntil = new Date(ms).toISOString();
+  return `${REVIEW_OVERRIDE_AUTH_TOKEN} lanes=${g} until=${canonUntil}${m ? " model=" + m : ""}${n ? "; " + n : ""}`;
+}
+
 export function reviewOverrideRefusal(cause) {
   return Object.assign(new Error(
-    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes: review-override-auth caller=<agent-id> lane=<lane-id>, optional "; <note>").`,
+    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: review-override-auth caller=<agent-id> lane=<lane-id> within 15 minutes, or standing review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>] up to 12h; optional "; <note>").`,
   ), { code: REVIEW_OVERRIDE_UNAUTHORIZED, status: 403, spawnRefused: true });
 }
