@@ -207,7 +207,8 @@ export function SquadStationBody({ project }: { project: string }) {
     return all.map(pinToSquadTeam);
   }, [view]);
 
-  const baseTeams = liveTeams.length > 0 ? liveTeams : FALLBACK_TEAMS;
+  const isSample = view == null;
+  const baseTeams = isSample ? FALLBACK_TEAMS : liveTeams;
 
   const [extraTeams, setExtraTeams] = useState<SquadTeam[]>([]);
   const [mergedCodes, setMergedCodes] = useState<string[]>([]);
@@ -295,11 +296,15 @@ export function SquadStationBody({ project }: { project: string }) {
       <div className="sq-box">
         <div className="sq-bh">
           <span>{visibleTeams.length} teams</span>
+          {isSample && <span className="sq-chip sq-c-queued">Sample</span>}
           <span className="sq-grow" />
           <span className="sq-dim sq-xs">tick two to merge · click a row to see its workers</span>
         </div>
         <div className="sq-bb">
-          {visibleTeams.map((team, index) => {
+          {visibleTeams.length === 0 ? (
+            <div className="sq-empty">No teams pinned yet — use @code + Goal above to pin one</div>
+          ) : (
+            visibleTeams.map((team, index) => {
             const asleep = asleepOverrides[team.code] ?? Boolean(team.defaultAsleep);
             const shipped = shippedOverrides[team.code] ?? Boolean(team.defaultShipped);
             const open = openMap ? Boolean(openMap[team.code]) : index === 0;
@@ -375,7 +380,8 @@ export function SquadStationBody({ project }: { project: string }) {
                 )}
               </div>
             );
-          })}
+            })
+          )}
         </div>
       </div>
     </div>
