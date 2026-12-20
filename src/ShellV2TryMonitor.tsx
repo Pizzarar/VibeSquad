@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
-import { fetchReturnDigest } from "./returnDigest";
+import { DiagnosticsModal } from "./DiagnosticsModal";
+import { fetchReturnDigest, type ReturnProject } from "./returnDigest";
+import { getTeams, isHubLane, useTeams } from "./teams";
+import { useStaleBuild } from "./userName";
+import { vsGitCommits, vsGitStatus, type VsCommitMeta } from "./vsGit";
 import { selectTryBuild, sendTryHit, tagTryPoint, TryHitError, TRY_HIT_TEXT_LIMIT, type TryBuild, type TryTag } from "./shellV2TryMonitorLogic";
 import "./shellV2TryMonitor.css";
 
@@ -8,6 +12,7 @@ const PRESETS = ["Looks wrong", "Doesn't click", "Too slow"];
 export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
+  const [diagnostics, setDiagnostics] = useState(false);
   function close() { dialog.current?.close(); }
   return (
     <>
@@ -16,14 +21,20 @@ export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
         dialog.current?.showModal();
       }}>Try</button>
       <dialog ref={dialog} className="shell-v2-try-dialog" aria-label="Try monitor" onClose={() => setOpen(false)}>
-        {open && <ShellV2TryPanel {...{ projectId, close }} />}
+        {open && <ShellV2TryPanel {...{ projectId, close }} onOpenDiagnostics={() => {
+          close();
+          setDiagnostics(true);
+        }} />}
       </dialog>
+      {diagnostics && <DiagnosticsModal onClose={() => setDiagnostics(false)} />}
     </>
   );
 }
 
-export function ShellV2TryPanel({ projectId, close, children, reportHits = true }: { projectId: string | null; close?: () => void; children?: ReactNode; reportHits?: boolean }) {
+export function ShellV2TryPanel({ projectId, close, children, reportHits = true, onOpenDiagnostics }: { projectId: string | null; close?: () => void; children?: ReactNode; reportHits?: boolean; onOpenDiagnostics?: () => void }) {
   const [build, setBuild] = useState<TryBuild | null>(null);
+  const [changes, setChanges] = useState<ReturnProject["changes"]>([]);
+  const [diagnostics, setDiagnostics] = useState(false);
   const [loading, setLoading] = useState(Boolean(projectId));
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -32,7 +43,9 @@ export function ShellV2TryPanel({ projectId, close, children, reportHits = true 
     const controller = new AbortController();
     fetchReturnDigest({ project: projectId, portfolio: true, signal: controller.signal })
       .then(digest => {
-        if (!controller.signal.aborted) setBuild(selectTryBuild(digest, projectId));
+        if (controller.signal.aborted) return;
+        setBuild(selectTryBuild(digest, projectId));
+        setChanges(digest.projects.find(project => project.projectId.toLowerCase() === projectId.toLowerCase())?.changes ?? []);
       })
       .catch(() => {
         if (!controller.signal.aborted) setError(true);
@@ -64,9 +77,79 @@ export function ShellV2TryPanel({ projectId, close, children, reportHits = true 
           {close && <button type="button" onClick={close}>Close Try</button>}
         </header>
       )}
+      {projectId && !build && !loading && !error && <TryFallback projectId={projectId} changes={changes}
+        onOpenDiagnostics={onOpenDiagnostics ?? (() => setDiagnostics(true))} />}
       {children}
+      {diagnostics && <DiagnosticsModal onClose={() => setDiagnostics(false)} />}
     </section>
   );
+}
+
+function TryFallback({ projectId, changes, onOpenDiagnostics }: {
+  projectId: string;
+  changes: ReturnProject["changes"];
+  onOpenDiagnostics: () => void;
+}) {
+  useTeams();
+  const team = getTeams().find(item => item.id.toLowerCase() === projectId.toLowerCase());
+  const hub = team?.lanes.find(lane => isHubLane(team, lane));
+  // Registry paths may be relative. The hub summary resolves them on the host.
+  const laneId = hub?.id ?? projectId;
+  const stale = useStaleBuild();
+  const runtime = projectId.toLowerCase() === "vibesquad" ? stale : null;
+  const [checkout, setCheckout] = useState<{ branch?: string; head?: VsCommitMeta }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ teamId: projectId, lane: laneId });
+    fetch(`/__vibesquad/brainstorm-summary?${query}`, { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) return;
+        const { cwd } = await response.json();
+        if (typeof cwd !== "string" || !cwd || controller.signal.aborted) return;
+        const [status, history] = await Promise.allSettled([vsGitStatus(cwd), vsGitCommits(cwd)]);
+        const branch = status.status === "fulfilled" && status.value.isGit
+          ? status.value.currentBranch ?? "Detached HEAD" : undefined;
+        const head = history.status === "fulfilled" ? history.value.commits?.[0] as VsCommitMeta | undefined : undefined;
+        if (!controller.signal.aborted) setCheckout({ branch, head });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setCheckout(previous => previous ?? {});
+      });
+    return () => controller.abort();
+  }, [projectId, laneId]);
+
+  const merges = changes.flatMap(group => group.entries).filter(entry => entry.kind === "merge")
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 3);
+
+  return <div className="shell-v2-try-fallback">
+    <section>
+      <h3>Project checkout</h3>
+      {!checkout ? <p role="status">Checking the project checkout…</p>
+        : <dl>
+          <div><dt>Branch</dt><dd>{checkout.branch ?? "Unavailable"}</dd></div>
+          <div><dt>HEAD</dt><dd>{checkout.head ? <>
+            <code title={checkout.head.sha}>{checkout.head.shortSha}</code> {checkout.head.subject}
+          </> : "Unavailable"}</dd></div>
+        </dl>}
+      {runtime && <p>VibeSquad runtime build <code>{runtime.built}</code> is {runtime.behind} {runtime.behind === 1 ? "commit" : "commits"} behind <code>{runtime.head}</code>.</p>}
+    </section>
+    <section>
+      <h3>Recently landed</h3>
+      {merges.length ? <ul>{merges.map((merge, index) => <li key={`${merge.at}:${index}`}>{merge.text}</li>)}</ul>
+        : <p>No recent merges in the project log.</p>}
+    </section>
+    <div className="shell-v2-try-fallback-actions">
+      <details>
+        <summary>Register a preview</summary>
+        <p>Register a build from your terminal, then attach its web URL using the version ID returned by the first command.</p>
+        <p><code>vs version register --project {projectId} --commit &lt;sha&gt;</code></p>
+        <p><code>vs evidence register --project {projectId} --kind playable --version &lt;version-id&gt; --uri "&lt;url&gt;"</code></p>
+        <p>Choose Refresh to load the preview.</p>
+      </details>
+      <button type="button" onClick={onOpenDiagnostics}>Open diagnostics</button>
+    </div>
+  </div>;
 }
 
 function TryPreview({ projectId, build, refresh, revision, loading, error, close, reportHits }: {

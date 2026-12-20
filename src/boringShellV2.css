@@ -648,3 +648,60 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
   --d4-panel-w: 0px;
   padding-inline-end: 16px;
 }
+
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-center > .shell-v2-try:has(> .shell-v2-try-fallback) {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow: auto;
+  }
+}
+
+.shell-v2-try-fallback {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(8px, 2vw, 28px);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.shell-v2-try-fallback > section {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+.shell-v2-try-fallback :is(h3, p, dl, dd, ul) { margin: 0; }
+.shell-v2-try-fallback h3 { font-size: inherit; }
+.shell-v2-try-fallback dl { display: grid; gap: 6px; }
+.shell-v2-try-fallback dl > div {
+  display: grid;
+  grid-template-columns: 8ch minmax(0, 1fr);
+  gap: 6px;
+}
+.shell-v2-try-fallback :is(dt, p) { color: var(--text-2); }
+.shell-v2-try-fallback ul { display: grid; gap: 6px; padding-inline-start: 20px; }
+.shell-v2-try-fallback-actions {
+  display: flex;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.shell-v2-try-fallback-actions :is(summary, button) {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  cursor: pointer;
+}
+.shell-v2-try-fallback-actions details[open] > p { padding: 6px 0; }
