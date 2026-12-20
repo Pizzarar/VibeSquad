@@ -4328,6 +4328,20 @@ button.file-chip { cursor: pointer; font: inherit; }
   font-weight: 700;
 }
 
+.boring-app[data-cockpit] > .boring-main > .stale-build-banner {
+  position: static;
+  z-index: auto;
+  align-self: center;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: center;
+  box-sizing: border-box;
+  max-width: calc(100% - max(6px, env(safe-area-inset-left)) - max(6px, env(safe-area-inset-right)));
+  margin-block: 4px;
+  padding: 0 6px;
+  border-radius: 6px;
+}
+
 .read-only-banner {
   font-size: 13px;
 }
