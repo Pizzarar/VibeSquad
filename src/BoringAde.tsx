@@ -1352,7 +1352,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         needsProjectIds={[
           ...decisionScope.portfolioItems.map(item => item.squad),
           ...pendingAttention.map(row => row.teamId),
-        ]} onProject={openProjectOverview}
+        ]} onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedCard} work={selectedWork} setSelected={setShellCardId}
@@ -1475,7 +1475,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         {!opening && homeView && (
           <div className="boring-dashboard-wrap">
             <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
-              onNewProject={onNewSquad} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
+              onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => { setDecisionProject(null); setMode("decisions"); }}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}
               renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}

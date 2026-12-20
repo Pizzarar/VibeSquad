@@ -29,7 +29,7 @@ type Props = {
   folders: FolderDef[];
   projectModel: typeof boringSidebarModel;
   renderDirection: (team: TeamDef) => ReactNode;
-  onNewProject: () => void;
+  onNewProject?: () => void;
   now: number;
   onOpenDecide: (projectId: string) => void;
   onOpenProject: (projectId: string) => void;
@@ -398,7 +398,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       <div className="home-header">
         <h2 id="home-projects">Projects</h2>
         <button type="button" className="home-action" disabled={pending} onClick={createFolder}>+ New folder</button>
-        <button type="button" id="home-new-project" className="home-action" onClick={onNewProject}>+ New project</button>
+        {onNewProject && <button type="button" id="home-new-project" className="home-action" onClick={onNewProject}>+ New project</button>}
       </div>
       {error && !removing && <p className="home-message" role="alert">{error}</p>}
       {(main || allActive.length > 0) && <div className="home-columns">

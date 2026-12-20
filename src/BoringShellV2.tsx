@@ -295,12 +295,13 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, onProject, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
   needsProjectIds: string[];
   onProject: (id: string) => void;
+  onNewProject?: () => void;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
@@ -390,7 +391,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
     {cockpit && project ? <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right}
-        rail={<ShellV2ProjectRail projects={railProjects} activeId={project?.id ?? null} onProject={onProject} />}
+        rail={<ShellV2ProjectRail projects={railProjects} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} />}
         status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
     </main> : <>{track}{right}</>}
