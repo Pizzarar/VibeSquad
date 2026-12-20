@@ -231,22 +231,30 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   }
 }
 
-html[data-vibe="boring"] .boring-app[data-shell="v2"][data-cockpit]:has(> .shell-v2-station-footer) {
-  grid-template-rows: auto minmax(0, 1fr) auto;
-}
-.shell-v2-station-footer {
-  grid-area: 3 / 1;
+.shell-v2-station-bar {
   position: relative;
   z-index: 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
-  padding-block-end: env(safe-area-inset-bottom);
+  padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right));
   background: var(--surface-1);
   border-top: 1px solid var(--border);
 }
-.shell-v2-station-footer > .shell-v2-station-scroll { border: 0; }
-.shell-v2-station-footer button {
+.shell-v2-station-bar > .shell-v2-station-scroll { border: 0; padding-inline: 0; }
+.shell-v2-station-bar > .shell-v2-cockpit-menu { justify-self: end; }
+.shell-v2-station-bar > .shell-v2-cockpit-menu:not([open]) > div { display: none; }
+.shell-v2-station-bar > .shell-v2-cockpit-menu > div {
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: max(8px, env(safe-area-inset-right));
+  width: min(17rem, calc(100vw - 24px));
+  max-height: 65vh;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll button {
   min-height: 26px;
-  padding: 2px 7px;
+  padding: 2px 4px;
   border: 1px solid transparent;
   border-radius: 4px;
   background: transparent;
@@ -254,43 +262,38 @@ html[data-vibe="boring"] .boring-app[data-shell="v2"][data-cockpit]:has(> .shell
   font: inherit;
   cursor: pointer;
 }
-.shell-v2-station-footer .shell-v2-station-strip button {
+.shell-v2-station-bar .shell-v2-station-strip button {
   display: inline-flex;
   align-items: center;
   flex: none;
-  padding-inline: 5px;
   gap: 4px;
+  white-space: nowrap;
 }
-.shell-v2-station-footer button:hover,
-.shell-v2-station-footer button[aria-pressed="true"] { background: var(--surface-3); }
-.shell-v2-station-footer button[aria-pressed="true"] {
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip button {
+  font-size: 12px;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll button:hover:not(:disabled),
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll button[aria-pressed="true"] { background: var(--surface-3); }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll button[aria-pressed="true"] {
   border-color: var(--border-strong);
   color: var(--text-1);
   box-shadow: inset 0 -2px var(--accent);
 }
-.shell-v2-station-footer :is(button, summary):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.shell-v2-station-footer > .shell-v2-cockpit-stations {
-  position: static;
-  padding: 4px max(6px, env(safe-area-inset-right)) 4px max(6px, env(safe-area-inset-left));
+.shell-v2-station-bar :is(button, summary):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.shell-v2-station-bar > .shell-v2-cockpit-stations {
+  padding-block: 4px;
 }
-.shell-v2-station-footer summary { width: fit-content; }
+.shell-v2-station-bar summary { width: fit-content; }
 .shell-v2-cockpit-stations > .shell-v2-station-scroll {
   position: absolute;
   z-index: 2;
   inset-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right));
-  inset-block-end: 100%;
+  inset-block-start: 100%;
   background: var(--surface-1);
   border: 1px solid var(--border-strong);
   border-radius: 5px;
 }
-.shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-station-scroll {
-  inset-block: 100% auto;
-  inset-inline: 0 auto;
-  width: min(80vw, 1000px);
-}
-.shell-v2-cockpit-stations .shell-v2-station-scroll > .shell-v2-station-strip {
-  position: static;
-  width: auto;
-  max-width: none;
-  border: 0;
+
+@media (min-width: 1400px) and (max-width: 1500px) {
+  .shell-v2-station-bar .shell-v2-station-strip button[aria-pressed="false"] img { display: none; }
 }

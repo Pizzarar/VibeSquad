@@ -352,65 +352,73 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />;
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} onOpenLane={onOpenLane} />;
-  return (<>
+  const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
+    <div className="shell-v2-title">
+      {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">
+        {railProject.id.toLowerCase() === "vibesquad"
+          ? <svg viewBox="0 0 8 8" width={20} height={20} shapeRendering="crispEdges">
+              <path fill={railProject.color} d="M0 0h8v8H0z" />
+              <path fill="#12101f" d="M2 2h1v2H2zM5 2h1v2H5z" />
+              <path fill="#f4f0ff" d="M1 5h1v1H1zM6 5h1v1H6zM2 6h4v1H2z" />
+            </svg>
+          : <TeamEmblem name={railProject.name} color={railProject.color} size={24} />}
+      </span>}
+      <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
+      <span className={cockpit ? "shell-v2-selection-hidden" : "shell-v2-sub"} data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
+        {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}`
+          : laneName ? `Lane: ${laneName}` : "Shell v2 preview"}
+      </span>
+      {cockpit && <>
+        <span className="shell-v2-sub">Wave {waveNumber ?? "—"}</span>
+        {railProject && <span className="shell-v2-project-state" data-state={railProject.state}>{railProject.state}</span>}
+      </>}
+    </div>
+    {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
+    {owner && <ShellV2Decide />}
+    {!cockpit && controllerFlip}
+    {!cockpit && revert}
+    {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
+    <ShellV2TransportBar key={`transport:${project?.id ?? ""}`} project={project} status={feed.status} error={feed.error}
+      owner={owner} cockpit={!!cockpit} waveNumber={waveNumber}>
+      {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement={cockpit ? "transport" : undefined} />}
+    </ShellV2TransportBar>
+    {owner && !cockpit && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
+    {onCockpit && <button type="button" onClick={onCockpit}>Back to Cockpit</button>}
+    {!cockpit && classic}
+  </header>;
+  const navigate = cockpit && <details className="shell-v2-cockpit-menu" onKeyDown={event => {
+    if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.open) return;
+    event.stopPropagation();
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary")?.focus();
+  }}>
+    <summary>Navigate</summary>
+    <div>
+      {cockpit.navigation}
+      {controllerFlip}
+      {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
+      {revert}
+      {classic}
+    </div>
+  </details>;
+
+  const frame = (stations: ReactNode) => (
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
-      <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
-        <div className="shell-v2-title">
-          {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">
-            {railProject.id.toLowerCase() === "vibesquad"
-              ? <svg viewBox="0 0 8 8" width={20} height={20} shapeRendering="crispEdges">
-                  <path fill={railProject.color} d="M0 0h8v8H0z" />
-                  <path fill="#12101f" d="M2 2h1v2H2zM5 2h1v2H5z" />
-                  <path fill="#f4f0ff" d="M1 5h1v1H1zM6 5h1v1H6zM2 6h4v1H2z" />
-                </svg>
-              : <TeamEmblem name={railProject.name} color={railProject.color} size={24} />}
-          </span>}
-          <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
-          <span className={cockpit ? "shell-v2-selection-hidden" : "shell-v2-sub"} data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
-            {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}`
-              : laneName ? `Lane: ${laneName}` : "Shell v2 preview"}
-          </span>
-          {cockpit && <>
-            <span className="shell-v2-sub">Wave {waveNumber ?? "—"}</span>
-            {railProject && <span className="shell-v2-project-state" data-state={railProject.state}>{railProject.state}</span>}
-          </>}
-        </div>
-        {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-        {owner && <ShellV2Decide />}
-        {!cockpit && controllerFlip}
-        {!cockpit && revert}
-        {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
-        <ShellV2TransportBar key={`transport:${project?.id ?? ""}`} project={project} status={feed.status} error={feed.error}
-          owner={owner} cockpit={!!cockpit} waveNumber={waveNumber}>
-          {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement={cockpit ? "transport" : undefined} />}
-        </ShellV2TransportBar>
-        {owner && !cockpit && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
-        {onCockpit && <button type="button" onClick={onCockpit}>Back to Cockpit</button>}
-        {!cockpit && classic}
-      </header>
-      <ShellV2StationStrip project={project} owner={owner} compact={!!cockpit} />
+      {header}
+      {stations}
     </section>
-    {cockpit && project ? <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
+  );
+
+  if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} renderCockpit={(tabs, station) => <>
+    {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
+    <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
-      <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right}
+      <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station}
         rail={<ShellV2ProjectRail projects={railProjects} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} />}
         status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
-    </main> : <>{track}{right}</>}
-    {cockpit && <details className="shell-v2-cockpit-menu" onKeyDown={event => {
-      if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.open) return;
-      event.stopPropagation();
-      event.currentTarget.open = false;
-      event.currentTarget.querySelector("summary")?.focus();
-    }}>
-      <summary>Navigate</summary>
-      <div>
-        {cockpit.navigation}
-        {controllerFlip}
-        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
-        {revert}
-        {classic}
-      </div>
-    </details>}
-  </>);
+    </main>
+  </>} />;
+
+  return <>{frame(<ShellV2StationStrip project={project} owner={owner} />)}{track}{right}{navigate}</>;
 }

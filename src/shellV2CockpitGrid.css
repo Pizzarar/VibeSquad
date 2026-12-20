@@ -39,7 +39,6 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   min-height: 0;
   overflow: auto;
 }
-.shell-v2-cockpit-center:has(> .shell-v2-station-panel) > :not(.shell-v2-station-panel) { display: none; }
 .shell-v2-cockpit-center > .shell-v2-station-panel { flex: 1; margin: 0; }
 .shell-v2-cockpit-center > :is(.shell-v2-try, .shell-v2-inspector) {
   border: 1px solid var(--border);
@@ -75,7 +74,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   .shell-v2-cockpit-grid { grid-template-rows: minmax(0, 1fr); }
   html[data-vibe="boring"] .shell-v2-cockpit-grid > .shell-v2-track[data-empty] { align-self: stretch; }
 
-  .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-fallback):not(:has(> .shell-v2-station-panel)) {
+  .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-fallback) {
     display: grid;
     grid-template-rows: minmax(0, 3fr) minmax(0, 2fr) auto;
   }
@@ -273,8 +272,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
 .shell-v2-cockpit-center :is(button, summary),
 .shell-v2-cockpit-menu summary,
 .shell-v2-cockpit-stations summary { cursor: pointer; }
-.shell-v2-cockpit-menu > div,
-.shell-v2-cockpit-stations .shell-v2-station-strip {
+.shell-v2-cockpit-menu > div {
   position: absolute;
   z-index: 2;
   inset-inline-end: 8px;
@@ -288,11 +286,10 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
 }
 .shell-v2-cockpit-menu > div { display: grid; gap: 4px; }
 .shell-v2-cockpit-menu button { overflow-wrap: anywhere; }
-.shell-v2-cockpit-stations { position: absolute; inset-inline-start: max(6px, env(safe-area-inset-left)); inset-block-start: 12px; }
-.shell-v2-cockpit-stations .shell-v2-station-strip { inset-inline: 0 auto; width: max-content; max-width: calc(100vw - 16px); }
 @media (max-width: 1090px) {
   .shell-v2-cockpit-grid { grid-template-columns: 64px minmax(150px, 24%) minmax(0, 1fr); overflow: auto; }
   .shell-v2-cockpit-center { overflow: visible; }
+  .shell-v2-cockpit-center > .shell-v2-station-panel { min-height: 55dvh; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid > .shell-v2-right-stack { grid-column: 2 / -1; }
 }
 @media (max-width: 767px) {

@@ -191,25 +191,27 @@ function LaneStrip({ projectId, lanes, status, work, onOpenLane }: Pick<CockpitC
   </nav>;
 }
 
-export function ShellV2CockpitGrid({ rail, track, right, ...center }: CockpitCenterProps & {
+export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: CockpitCenterProps & {
   rail: ReactNode;
   track: ReactNode;
   right: ReactNode;
+  station: ReactNode;
 }) {
   return <div className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid">
     <div className="shell-v2-rail-slot">{rail}</div>
     {track}
-    <CockpitCenter key={center.projectId} {...center} />
+    <CockpitCenter key={center.projectId} {...center} station={station} />
     <ShellV2ChatSplitter />
     {right}
   </div>;
 }
 
-function CockpitCenter(props: CockpitCenterProps) {
-  const { projectId, owner, status, work, lanes, onOpenLane, proposal, onRefresh } = props;
+function CockpitCenter(props: CockpitCenterProps & { station: ReactNode }) {
+  const { projectId, owner, status, work, lanes, onOpenLane, proposal, onRefresh, station } = props;
   const [deferred, setDeferred] = useState<string>();
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const slot = work && cockpitTrack(status, projectId, []).slots.find(item => item.state !== "proposed" && item.work === work);
+  if (station) return <div className="shell-v2-cockpit-center">{station}</div>;
   return <div className="shell-v2-cockpit-center">
     <ShellV2TryPanel key={projectId} projectId={projectId} reportHits={owner}>
       {owner && <div className="shell-v2-stage-actions">

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
@@ -18,21 +18,17 @@ const subscribeCompact = (onChange: () => void) => {
 };
 const readCompactOnServer = () => false;
 
-export function ShellV2StationStrip({ project, owner, compact = false }: {
+export function ShellV2StationStrip({ project, owner, renderCockpit }: {
   project: { id: string; name: string } | null;
   owner: boolean;
-  compact?: boolean;
+  renderCockpit?: (controls: ReactNode, station: ReactNode) => ReactNode;
 }) {
-  const strip = useRef<HTMLDivElement>(null);
-  const anchor = useRef<HTMLSpanElement>(null);
+  const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
-  const [footerHost, setFooterHost] = useState<Element | null>(null);
   const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
-  const collapsed = compact && (!footerHost || narrow);
+  const cockpit = !!renderCockpit;
+  const collapsed = cockpit && narrow;
 
-  useLayoutEffect(() => {
-    setFooterHost(compact && project ? anchor.current?.closest(".boring-app[data-cockpit]") ?? null : null);
-  }, [compact, project?.id]);
   const [edges, setEdges] = useState({ left: false, right: false });
   const updateEdges = useCallback(() => {
     const node = strip.current;
@@ -54,7 +50,7 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
     observer.observe(node);
     for (const station of node.children) observer.observe(station);
     return () => observer.disconnect();
-  }, [updateEdges, collapsed, footerHost]);
+  }, [updateEdges, collapsed]);
 
   const scrollStations = (direction: number) => {
     const node = strip.current;
@@ -77,22 +73,23 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
   }, []);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open || cockpit) return;
     const app = strip.current?.closest(".boring-app");
     const main = app?.querySelector(":scope > .boring-main");
     if (!app || !main) return;
-    const place = () => setHost(main.querySelector(".shell-v2-cockpit-center, :scope > .shell-v2-workspace") ?? main);
+    const place = () => setHost(main.querySelector(":scope > .shell-v2-workspace") ?? main);
     place();
     const observer = new MutationObserver(place);
     observer.observe(main, { childList: true });
     return () => observer.disconnect();
-  }, [open, collapsed, footerHost]);
+  }, [open, cockpit]);
 
   useLayoutEffect(() => {
     if (!open && !collapsed) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      if (event.target instanceof Element && event.target.closest(".shell-v2-cockpit-menu[open]")) return;
       const details = disclosure.current;
       if (!details?.open && !open) return;
       event.preventDefault();
@@ -113,7 +110,7 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
   const controls = <div className="shell-v2-station-scroll">
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations left"
         disabled={!edges.left} onClick={() => scrollStations(-1)}>‹</button>
-      <div ref={strip} onScroll={updateEdges} className="shell-v2-station-strip" role="group" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
+      <nav ref={strip} onScroll={updateEdges} className="shell-v2-station-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
         onKeyDown={event => {
           const index = stationTabs.findIndex(item => `station-tab-${item.id}` === (event.target as HTMLElement).id);
           if (index < 0) return;
@@ -141,22 +138,21 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
             {next && <i aria-hidden="true" />}
           </button>;
         })}
-      </div>
+      </nav>
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations right"
         disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
     </div>;
   const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
     <summary>Stations</summary>{controls}
   </details> : controls;
-  return <>
-    {compact && <span ref={anchor} hidden />}
-    {footerHost ? createPortal(<div className="shell-v2-station-footer">{stripContent}</div>, footerHost) : stripContent}
-    {open && host?.isConnected && createPortal(
-      <ShellV2StationFrame key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
-        project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner}
-        screenId={tab.id === route?.kind ? route?.screenId : undefined}
-        artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />,
-      host,
-    )}
+  const panel = open ? <ShellV2StationFrame
+    key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
+    project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner}
+    screenId={tab.id === route?.kind ? route?.screenId : undefined}
+    artifactId={tab.id === route?.kind ? route?.artifactId : undefined} /> : null;
+
+  return renderCockpit ? renderCockpit(stripContent, panel) : <>
+    {stripContent}
+    {panel && host?.isConnected && createPortal(panel, host)}
   </>;
 }
