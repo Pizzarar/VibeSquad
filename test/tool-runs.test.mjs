@@ -219,3 +219,26 @@ test("keyboard helper and Timeline wiring: aria-expanded, aria-hidden caret, Ent
   const css = fs.readFileSync(path.join(root, "src/styles.css"), "utf8");
   assert.match(css, /\.tl-cursor \{ cursor: pointer; \}/, ".tl-cursor sets cursor: pointer");
 });
+
+test("compact chat groups adjacent thinking and completed tools and preserves other rows", () => {
+  const entries = [
+    msg("user_message", "Please check", 1),
+    msg("reasoning", "Think", 2),
+    tc("Read", {}, {}, 3),
+    tc("Bash", {}, {}, 4),
+    msg("assistant_message", "Done", 5),
+    tc("Write", { status: "awaiting_permission" }, {}, 6),
+    tc("Bash", { status: "failed" }, {}, 7),
+    msg("error", "Failed", 8),
+    msg("decision", "Choose", 9),
+    msg("needs-you", "Reply", 10),
+    msg("needs_you", "Reply", 11),
+  ];
+  const compact = groupToolRuns(entries, true, undefined, undefined, true);
+  assert.deepEqual(compact[1].entries, entries.slice(1, 4));
+  assert.deepEqual(compact.filter(row => row.kind === "entry").map(row => row.entry),
+    [entries[0], ...entries.slice(4)]);
+  const regular = groupToolRuns(entries, true);
+  assert.equal(regular[1].entry, entries[1]);
+  assert.deepEqual(regular[2].entries, entries.slice(2, 4));
+});
