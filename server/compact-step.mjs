@@ -311,7 +311,7 @@ export function createCompactor({
       attempts = 1;
       let sent;
       try {
-        sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus));
+        sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus), { serverPing: true });
       } catch {
         return await failNotCounted("send");
       }

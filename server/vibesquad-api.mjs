@@ -821,7 +821,7 @@ function handleTeams(req, res, rootDir, opts = {}) {
           rootDir,
           baseHome: opts.baseHome,
           listAgents: () => backend.listAgents(),
-          send: (id, text, o) => backend.sendAgentPrompt(id, text, o),
+          send: (id, text, o) => backend.sendAgentPrompt(id, text, { ...o, serverPing: true }),
           ...opts.crunchToggle,
         })
           .onTeamsSave(result.prevTeams, result.body.teams)

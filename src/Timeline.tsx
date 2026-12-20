@@ -1988,7 +1988,6 @@ export function Timeline({
     ));
     return (
       <Fragment key={e.kind === "run" ? `g-run-${e.entries[0]?.seqStart ?? e.startIndex}` : `g-${e.entry.seqStart ?? e.index}`}>
-        {guestSlots.before[i]?.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
         {run && rows?.first === i && (
           <div className="tl tl-compaction tl-backstage">
             <button type="button" className="tl-backstage-toggle" aria-expanded={expanded} onClick={() => {
@@ -2108,11 +2107,15 @@ export function Timeline({
         )
       )}
       <ProposalTimelineContext.Provider value={{ slots, openChips, setChip }}>
-        {shown.map((e, i) => agentTrafficRows.has(i) ? null : renderShownRow(e, i))}
+        {shown.flatMap((e, i) => [
+          ...(guestSlots.before[i] ?? []).map((a) => <CouncilGuestCard key={a.askId} ask={a} />),
+          ...(agentTrafficRows.has(i) ? [] : [renderShownRow(e, i)]),
+        ])}
         {agentTraffic.length > 0 && (
           <div className="shell-v2-chat-traffic">
             <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
               pinned.current = false;
+              setIsPinned(false);
               setAgentTrafficOpen(open => !open);
             }}>
               Agent traffic ({agentTraffic.length})

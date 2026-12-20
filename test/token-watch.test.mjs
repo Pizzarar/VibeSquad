@@ -55,7 +55,7 @@ function makeRunner() {
       return { applied: true };
     },
     async sendAgentPrompt(id, text, opts) {
-      sent.push({ id, text, ...(opts?.steerOnly ? { steerOnly: true } : {}) });
+      sent.push({ id, text, ...opts });
     },
     async createAgent(p) {
       const id = `rn-new${created.length}`;
@@ -193,6 +193,7 @@ test("buddy: one warn at 80k, one restart at the hard limit, none after restart"
   await tick();
   assert.deepEqual(r.sent.map((s) => s.text), [BRAINSTORM_WARN_NUDGE]);
   // idea-214: a plain send. It starts the brief-update turn that compaction/restart waits on, and fires once (WARN_LABEL).
+  assert.equal(r.sent[0].serverPing, true);
   assert.equal(r.sent[0].steerOnly, undefined, "the Buddy warn nudge may wake an idle Buddy");
   assert.equal(r.agents.get("rn-bud").labels[WARN_LABEL], "1");
   assert.equal(restarts.length, 0);
@@ -321,13 +322,13 @@ function idleAwareRunner(r, state) {
   r.sendAgentPrompt = async (id, text, opts) => {
     if (opts?.steerOnly) {
       if (state.running) {
-        r.sent.push({ id, text, steerOnly: true });
+        r.sent.push({ id, text, ...opts });
         return { delivered: true };
       }
       r.steerDrops = (r.steerDrops ?? 0) + 1;
       return { delivered: false, reason: "idle" };
     }
-    r.sent.push({ id, text });
+    r.sent.push({ id, text, ...opts });
   };
   return r;
 }
@@ -339,7 +340,7 @@ test("idea-353: running lead gets the wrap-up as a steer (delivered, no wake)", 
   const w = startTokenWatcher({ runner: r, rootDir, baseHome: makeRoot() });
   r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
   await tick();
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true }]);
+  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
   w.stop();
 });
 
@@ -352,7 +353,7 @@ test("idea-353: idle lead, nothing armed, no wake coming: held one cycle, then w
   await tick();
   assert.equal(r.sent.length, 0, "not woken on the first idle attempt");
   await new Promise((x) => setTimeout(x, 80));
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE }]);
+  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, serverPing: true }]);
   await new Promise((x) => setTimeout(x, 80));
   assert.equal(r.sent.length, 1, "once");
   w.stop();
@@ -368,7 +369,7 @@ test("idea-353: idle lead with nothing armed but a wake starting a turn meanwhil
   await tick();
   state.running = true; // a pending log wake started a turn
   await new Promise((x) => setTimeout(x, 80));
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true }]);
+  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
   w.stop();
 });
 
@@ -385,7 +386,7 @@ test("idea-353: idle lead with an armed watch: notice held (no wake), then steer
   assert.equal(r.sent.length, 0, "armed + idle: held, not woken");
   state.running = true; // the watch ping started a turn
   await new Promise((x) => setTimeout(x, 60));
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true }]);
+  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
   w.stop();
 
   // cancel path: a held notice is flushed as one plain send once nothing is armed
@@ -400,7 +401,7 @@ test("idea-353: idle lead with an armed watch: notice held (no wake), then steer
   cancelWatch(s2.id, "rn-lead", { home: home2 });
   await new Promise((x) => setTimeout(x, 100));
   await new Promise((x) => setTimeout(x, 100)); // the flush path is the same idle+unarmed rule: one more cycle, then one plain send
-  assert.deepEqual(r2.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE }]);
+  assert.deepEqual(r2.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, serverPing: true }]);
   w2.stop();
   void id;
 });
@@ -674,7 +675,7 @@ for (const [what, droppedText, renudged] of [["the flag nudge", SOFT_FLAG_NUDGE,
     t.after(() => w.stop());
     r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
     await tick();
-    assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true }]);
+    assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
     assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
     log.push({ seq: 5, type: "input", text: droppedText, steerOnly: true }, { seq: 6, type: "steer_dropped", reason: "turn-ended", chars: droppedText.length, input: 5 });
     r.emit({ kind: "timeline", agentId: "rn-lead", seq: 6, type: "steer_dropped" });
