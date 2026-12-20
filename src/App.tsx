@@ -1709,7 +1709,7 @@ export function App() {
     };
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
     const onWindowMessage = (event: MessageEvent) => {
-      if (!isTrustedWindowMessage(event, location.origin)) return; // sandboxed mock frames post with origin "null"
+      if (!isTrustedWindowMessage(event, window.location.origin, window)) return; // sandboxed mock frames post with origin "null"; reject child iframes
       onSwMessage(event);
     };
     window.addEventListener("message", onWindowMessage);
