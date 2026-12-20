@@ -232,7 +232,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
         <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
         )} />
-        <section className="shell-v2-right-chat-panel" aria-label="Overlord chat">
+        <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
             <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>
             {overlord && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
