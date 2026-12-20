@@ -1361,7 +1361,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         }}
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
-      {shellV2 && <BoringShellV2 project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         needsProjectIds={[
           ...decisionScope.portfolioItems.map(item => item.squad),
           ...pendingAttention.map(row => row.teamId),

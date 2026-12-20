@@ -1,3 +1,5 @@
+import { useDirectionQueue } from "./ShellV2DirectionQueue";
+import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header and the Promise track beside the workspace.
 // Flipping it reads and writes one localStorage key.
@@ -295,7 +297,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, openAttention, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -308,6 +310,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   laneLabel: (projectId: string, laneId: string) => string;
   projectLabel?: (projectId: string) => string;
   owner: boolean;
+  openAttention: (row: NeedsYouRow) => void;
   controllerFlip?: ReactNode;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;
@@ -348,6 +351,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   const exploring = parseExploringLaneKey(selected);
   const selectedLaneId = exploring && exploring.projectId === project?.id.toLowerCase() ? exploring.laneId : null;
+  const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), owner);
   const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />;
@@ -374,7 +378,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-    {owner && <ShellV2Decide />}
+    {owner && <ShellV2Decide projectId={project?.id ?? null} chatOffers={direction.offers} />}
     {!cockpit && controllerFlip}
     {!cockpit && revert}
     {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
@@ -409,7 +413,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
     </section>
   );
 
-  if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} renderCockpit={(tabs, station) => <>
+  if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} openAttention={openAttention} renderCockpit={(tabs, station) => <>
+    {direction.observer}
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
@@ -420,5 +425,5 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
     </main>
   </>} />;
 
-  return <>{frame(<ShellV2StationStrip project={project} owner={owner} />)}{track}{right}{navigate}</>;
+  return <>{direction.observer}{frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} openAttention={openAttention} />)}{track}{right}{navigate}</>;
 }

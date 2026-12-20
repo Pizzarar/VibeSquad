@@ -147,6 +147,7 @@ export function useDeviceRole(): DeviceRole {
       return () => listeners.delete(cb);
     },
     getDeviceRole,
+    getDeviceRole,
   );
 }
 
@@ -179,7 +180,8 @@ export function useLocalReadOnly() {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },
-    () => (isRemote() ? false : localReadOnly),
+    getLocalReadOnly,
+    getLocalReadOnly,
   );
 }
 

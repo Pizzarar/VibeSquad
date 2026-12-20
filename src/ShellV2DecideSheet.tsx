@@ -1,3 +1,5 @@
+import { withoutChatDecisionMirrors } from "./attentionItems";
+import type { ChatDecisionState } from "./DecisionCard";
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { BoringDecisionDesk, useOpenDecisions } from "./BoringDecisionDesk";
@@ -48,10 +50,11 @@ export function ShellV2DecideSheet({ count, children }: { count: number; childre
 }
 
 /** Use the Decision Desk’s existing approval cards, decision delivery and Undo controls in the cockpit. */
-export function ShellV2Decide() {
+export function ShellV2Decide({ projectId, chatOffers }: { projectId: string | null; chatOffers: readonly ChatDecisionState[] }) {
   const allViews = derived().views;
   const views = useMemo(() => allViews.filter(view => view.team.id !== UNASSIGNED.id), [allViews]);
-  const items = useOpenDecisions();
+  const open = useOpenDecisions();
+  const items = useMemo(() => withoutChatDecisionMirrors(open, projectId, chatOffers), [open, projectId, chatOffers]);
   const proposals = useProposalCounts();
   const [overrides, updateOverrides] = useState<DecisionFilterOverrides>({});
   const pills = useMemo(() => buildDecisionPills(views, [], items, overrides, proposals), [views, items, overrides, proposals]);

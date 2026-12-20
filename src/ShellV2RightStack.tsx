@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { matchesChatDecision } from "./attentionItems";
+import { withoutChatDecisionMirrors } from "./attentionItems";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
@@ -197,8 +197,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   const canDecide = role === "owner" && !readOnly;
   const chatOffers = chatDecisions?.agentId === overlord?.id ? chatDecisions?.offers ?? [] : [];
   const openChatOffers = chatOffers.filter(offer => !offer.answered);
-  const decisions = rightStackDecisions(items, projectId)
-    .filter(item => !chatOffers.some(offer => matchesChatDecision(item, offer)));
+  const decisions = withoutChatDecisionMirrors(rightStackDecisions(items, projectId), projectId, chatOffers);
   const decisionCount = openChatOffers.length + decisions.length;
   const showNeeds = needsOpen ?? decisionCount > 0;
   const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;

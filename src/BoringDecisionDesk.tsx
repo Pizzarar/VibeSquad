@@ -1710,6 +1710,7 @@ export function BoringDecisionDesk({
   scope,
   attention,
   inWorkspace = false,
+  embedded = false,
 }: {
   views: TeamView[];
   now: number;
@@ -1719,6 +1720,7 @@ export function BoringDecisionDesk({
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
   inWorkspace?: boolean;
+  embedded?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
@@ -1763,10 +1765,11 @@ export function BoringDecisionDesk({
 
   // Load decisions on mount and publish the active Decision Desk view for App's URL sync (?view=decisions).
   useEffect(() => {
-    setBoringDecisionView(true);
     void refreshDecisions();
+    if (embedded) return;
+    setBoringDecisionView(true);
     return () => setBoringDecisionView(false);
-  }, []);
+  }, [embedded]);
 
   // Load per-Squad logs for the live status strip (refetches when logRev bumps after sending).
   useEffect(() => {
@@ -2271,7 +2274,7 @@ export function BoringDecisionDesk({
         <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
           {store.loading ? "Refreshing…" : "Refresh"}
         </button>
-        {pills.all.length > 0 && (
+        {!embedded && pills.all.length > 0 && (
           <div className="boring-decision-pills" data-testid="boring-decision-pills" role="region" aria-label="Filter by project">
             <div className="boring-decision-pill-presets">
               <button
@@ -2538,7 +2541,7 @@ export function BoringDecisionDesk({
       )}
 
       {/* 3. Live Status Strip: one line per lane, grouped by Squad (after off-screen & scroll-capped < 1900px; right rail in .is-wide) */}
-      <section
+      {!embedded && <section
         ref={stripRef}
         className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
         data-testid="boring-decision-strip"
@@ -2612,7 +2615,7 @@ export function BoringDecisionDesk({
           ))}
         </div>
         {!wide && <div className="boring-decision-strip-fade" data-testid="boring-decision-strip-fade" aria-hidden="true" />}
-      </section>
+      </section>}
 
       {/* 4. Sticky batch Send bar with 5s Undo */}
       <footer className="boring-decision-bar" data-testid="boring-decision-bar">

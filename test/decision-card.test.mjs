@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import {
   alternativeText, approvalText, chatDecisionStates, decisionCardId, decisionFromEntries, decisionFromText, parseDecision, parseRiffLane,
 } from "../src/decisionLogic.ts";
-import { matchesChatDecision } from "../src/attentionItems.ts";
+import { matchesChatDecision, withoutChatDecisionMirrors } from "../src/attentionItems.ts";
 import { encodeChatTransfer, messageSourceRef } from "../src/contextChipLogic.ts";
 import { SOFT_FLAG_REASON, ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
@@ -189,4 +189,18 @@ test("Needs-you correlates chat offers with Decision Desk IDs and message refs",
   assert.ok(matchesChatDecision({ id: "ny-log", sourceRef: offer.sourceRef }, offer));
   assert.ok(!matchesChatDecision({ id: "ny-unrelated" }, offer));
   assert.ok(!matchesChatDecision({ id: "ny-unrelated" }, { id: offer.id }));
+});
+
+
+test("Direction queue keeps unrelated log decisions and suppresses a chat mirror after the answer", () => {
+  const entries = [{ item: { type: "assistant_message", text: FENCE(GOOD) }, timestamp: "2026-12-20T14:31:00Z" }];
+  const [offer] = chatDecisionStates("overlord", entries);
+  const mirror = { id: "ny-mirror", squad: "desk", sourceRef: offer.sourceRef };
+  const other = { ...mirror, id: "ny-other", squad: "other" };
+  const independent = { id: "ny-independent", squad: "desk" };
+  const log = [mirror, other, independent];
+
+  assert.deepEqual(withoutChatDecisionMirrors(log, "Desk", [offer]), [other, independent]);
+  assert.deepEqual(withoutChatDecisionMirrors(log, "desk", chatDecisionStates("overlord", entries, () => true)), [other, independent]);
+  assert.deepEqual(withoutChatDecisionMirrors(log, "desk", []), log);
 });
