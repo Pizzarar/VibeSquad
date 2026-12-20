@@ -4156,3 +4156,106 @@ test(
     }
   }),
 );
+
+test(
+  "idea-3047 H1: mid-turn raw fallback in one-chat keeps raw path across classic switch retry and wakes lead exactly once",
+  withPluginEnv(async (sb) => {
+    const teamsFile = join(sb.home, "teams.json");
+    const writeTeams = (controller) =>
+      writeFileSync(
+        teamsFile,
+        JSON.stringify({
+          teams: [
+            {
+              id: "vibesquad",
+              name: "VibeSquad",
+              lanes: [{ id: "model-agnostic-ops", name: "Mod", controller, paths: ["VibeSquad"] }],
+              paths: ["VibeSquad"],
+            },
+          ],
+        }),
+        "utf8",
+      );
+    writeTeams("one-chat");
+
+    const clock = { t: Date.now() };
+    const lead = { ...mk("mod-lead", "lead", "model-agnostic-ops"), status: "running" };
+    const refs = ["w-1", "w-2", "w-3", "w-4", "w-5", "w-6"];
+    const agents = new Map([["mod-lead", lead]]);
+    for (const ref of refs) {
+      agents.set(ref, { ...mk(ref, "worker", "model-agnostic-ops"), status: "closed", archivedAt: new Date(clock.t + 1000).toISOString() });
+    }
+    let digestSpawns = 0;
+    const h = await pluginHarness(sb, agents, {
+      watchSets: { now: () => clock.t },
+      create: async () => {
+        digestSpawns++;
+        return {
+          id: "unexpected-digest",
+          waitForFinish: async () => {
+            await wait(80);
+            return { status: "idle" };
+          },
+        };
+      },
+      timelineFor: (id) => {
+        if (id === "unexpected-digest") return [{ item: { type: "assistant_message", text: "MERGED: 6 done" }, turnEnd: true }];
+        if (id === "w-1") return [{ item: { type: "assistant_message", text: `FAIL 1/0/0 deadbeef\n${"detail ".repeat(60)}` }, turnEnd: true }];
+        if (refs.includes(id)) return [{ item: { type: "assistant_message", text: `PASS 0/0/0 12345678\n${"detail ".repeat(60)}` }, turnEnd: true }];
+        return [];
+      },
+    });
+    try {
+      const { id: watchId } = addWatch(
+        { owner: "mod-lead", team: "vibesquad", lane: "model-agnostic-ops", items: refs.map((ref) => ({ kind: "agent", ref })) },
+        { home: sb.home, now: clock.t },
+      );
+
+      // 1) Long watch ping fires while one-chat lead is mid-turn: queued as raw fallback, attemptedAt stays unset.
+      clock.t += 2000;
+      await h.watch.tick();
+      await wait(100);
+      const afterTick1 = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId);
+      assert.ok((afterTick1?.pings?.[0]?.text?.length ?? 0) > DIGEST_MERGE_MAX, `expected ping > ${DIGEST_MERGE_MAX} chars`);
+      assert.equal(digestSpawns, 0, "one-chat must not spawn a digest worker");
+      assert.equal(h.sent.length, 0, "mid-turn lead holds raw fallback in pendingWake");
+      assert.ok(!afterTick1?.pings?.[0]?.attemptedAt, "attemptedAt must remain unset while held mid-turn");
+      assert.ok(!afterTick1?.digestSpawnedAt, "digestSpawnedAt must remain unset");
+
+      // 2) Lane switches to classic before the next retry tick: retry must keep the raw path and NOT spawn a digest.
+      writeTeams("classic");
+      clock.t += 15_000;
+      await h.watch.tick();
+      await wait(100);
+      const afterRetry = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId);
+      assert.equal(digestSpawns, 0, "retry after switching to classic must not spawn a digest for a raw-queued ping");
+      assert.equal(h.sent.length, 0, "lead is still mid-turn");
+      assert.ok(!afterRetry?.pings?.[0]?.attemptedAt, "attemptedAt must still remain unset until send");
+      assert.ok(!afterRetry?.digestSpawnedAt, "digestSpawnedAt must remain unset");
+
+      // 3) Lead finishes turn: receives exactly 1 wake (the truncated raw fallback), never 2.
+      lead.status = "idle";
+      await h.emit("agent.turn_ended", { agent: lead, turnId: "t-1", outcome: { kind: "completed" } });
+      await wait(160);
+      assert.equal(digestSpawns, 0, "no digest worker should ever have been spawned");
+      assert.equal(h.sent.length, 1, `expected exactly 1 wake (raw), got ${h.sent.length}: ${JSON.stringify(h.sent)}`);
+      assert.equal(h.sent[0].to, "mod-lead");
+      assert.match(h.sent[0].text, /^Verdicts \(read in code/);
+      assert.match(h.sent[0].text, /- agent w-1: FAIL 1\/0\/0 deadbeef/);
+      assert.match(h.sent[0].text, /\(\+\d+ chars, see vs log\)/);
+      assert.doesNotMatch(h.sent[0].text, /MERGED:/);
+      const done = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId);
+      assert.ok(done?.pings?.[0]?.attemptedAt, "attemptedAt must be persisted after send");
+      assert.ok(done?.pings?.[0]?.deliveredAt, "deliveredAt must be persisted after send");
+
+      // 4) Subsequent retry tick does nothing.
+      clock.t += 60_000;
+      await h.watch.tick();
+      await wait(100);
+      assert.equal(h.sent.length, 1);
+      assert.equal(digestSpawns, 0);
+    } finally {
+      h.stop();
+    }
+  }),
+);

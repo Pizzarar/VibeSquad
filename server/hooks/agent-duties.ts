@@ -5881,6 +5881,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     /** idea-450: queued watch-ping entry -> the (worker, hash) finals it carries, marked forward only after the send succeeds. */
     const watchEntryFinals = new WeakMap<LogEntry, Array<{ worker: string; hash: string }>>();
     const watchSending = new Set<string>(); // ping keys inside an in-flight flushWake send
+    const watchDelivered = new Set<string>(); // ping keys already sent via flushWake (never wake twice)
     const watchOpts =
       deps.watchSets === false ? null : (deps.watchSets ?? (deps.startWatcher && deps.subscribeRunnerEvents ? {} : null));
     const watch: WatchEngine | null = watchOpts
@@ -6002,6 +6003,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     async function deliverWatchPing(d: WatchDelivery) {
       const paseo = paseoApi;
       if (!paseo) return;
+      if (watchDelivered.has(d.key)) return;
       const queuedAt = watchQueuedAt(d.key);
       if (queuedAt !== null) {
         if (queuedAt) void flushWake(paseo, queuedAt);
@@ -6010,11 +6012,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const toOverlord = d.target === "overlord";
       const target = toOverlord ? await resolveWatchOverlord(paseo, d.set) : await resolveWatchTarget(paseo, d.set);
       if (!target) return log(`watch ${d.setId}: no live ${toOverlord ? "Overlord" : "owner or lead"} for ${d.team}/${d.lane}; ping held`);
-      if (watchQueuedAt(d.key) !== null) return; // queued by a concurrent offer meanwhile
+      if (watchDelivered.has(d.key) || watchQueuedAt(d.key) !== null) return; // queued or delivered by a concurrent offer meanwhile
       // idea-419: the ping text carries raw item reports (watch-sets.mjs itemLine) or a W4 merged digest: redacted like the finals.
       const head = (await redactReportText(d.text, [target.cwd])) || REDACTION_WITHHELD;
       const adopted = !toOverlord && target.id !== d.owner && (await adoptRetiredWatch(paseo, d.set, target));
-      if (watchQueuedAt(d.key) !== null) return; // queued by a concurrent offer while the re-own write waited on the lock
+      if (watchDelivered.has(d.key) || watchQueuedAt(d.key) !== null) return; // queued or delivered while the re-own write waited on the lock
       const text = toOverlord
         ? `${head}\n(Escalated to you as the Squad Overlord; watch owner ${d.owner}.)`
         : target.id === d.owner
@@ -6683,11 +6685,11 @@ ${detail}` : text, refs: [d.setId] };
         if (!queue?.length) return;
         pendingWake.delete(leadId);
         tookQueue = true;
-        // idea-219: a ping whose set the owner cancelled while it waited here is dropped, never sent.
+        // idea-219: a ping whose set the owner cancelled (or that was already delivered) while it waited here is dropped, never sent.
         for (let i = queue.length - 1; i >= 0; i--) {
           const k = watchKeyOf.get(queue[i]!);
-          if (k && watch?.isCancelled(k)) {
-            log(`watch ping ${k} dropped: set cancelled before delivery`);
+          if (k && (watch?.isCancelled(k) || watchDelivered.has(k))) {
+            log(`watch ping ${k} dropped: ${watchDelivered.has(k) ? "already delivered" : "set cancelled before delivery"}`);
             queue.splice(i, 1);
           }
         }
@@ -6725,6 +6727,7 @@ ${detail}` : text, refs: [d.setId] };
         try {
           if (watchKeys.length) await watch?.markAttempted(watchKeys, leadId); // persisted before the send: never sent twice
           await paseo.agents.ref(leadId).send(text, { serverPing: true });
+          for (const k of watchKeys) watchDelivered.add(k);
           if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
           // idea-450: mark on delivery — only after the send succeeded is a final "forwarded" (a failed send must not suppress it).
           for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);

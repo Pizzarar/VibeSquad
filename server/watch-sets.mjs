@@ -1014,6 +1014,7 @@ export function createWatchEngine({
   const authorKinds = new Map(); // author id -> "digest" | "manager" | "other"
   const lastSnap = new Map(); // agent id -> ms of the last getAgent
   const lastOffer = new Map(); // ping key -> ms of the last deliver call
+  const rawFallback = new Set(); // ping key -> already offered via raw fallback (retries stay raw, never spawn a digest)
   const restartCache = new Map(); // file name -> { mtimeMs, rec }
   let ticking = false;
 
@@ -1487,8 +1488,9 @@ export function createWatchEngine({
           // one Flash worker per set: any later over-long ping on the same set falls straight to the truncated raw fallback.
           // idea-3047: when only the digest role is paused (e.g. a one-chat lane whose lead is awake), skip spawning the Flash
           // merge worker and deliver the truncated raw fallback directly (with verdictBlock first, idea-883) so the watch wakes
-          // its owner instead of stalling forever.
-          if (!set.digestSpawnedAt && !isAsleep(set.team, set.lane, "digest")) {
+          // its owner instead of stalling forever. Once a ping commits to raw fallback (rawFallback), retries keep the raw path
+          // even if the lane switches back to classic before the lead finishes its turn, preventing a raw + digest double-wake.
+          if (!set.digestSpawnedAt && !rawFallback.has(key) && !isAsleep(set.team, set.lane, "digest")) {
             await markDigestSpawned(set.id);
             await markAttempted([key], d.owner);
             let merged = false;
@@ -1500,6 +1502,7 @@ export function createWatchEngine({
             if (merged) continue; // the Flash worker delivered the merged digest to the owner
           }
           // Fallback: a failed spawn, paused digest role (one-chat), or a later over-long ping gets the raw text truncated, so the owner always gets something.
+          rawFallback.add(key);
           try {
             // idea-883: the code-built verdict block leads, so truncation never drops a verdict.
             const vb = verdictBlock(set);
@@ -1600,6 +1603,8 @@ export function createWatchEngine({
     markPings(keys, (p) => {
       p.deliveredAt ??= iso(now());
       p.to = to;
+    }).then(() => {
+      for (const k of keys ?? []) rawFallback.delete(k);
     });
   const markFailed = (keys, error) =>
     markPings(keys, (p) => {
