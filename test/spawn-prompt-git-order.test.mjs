@@ -31,8 +31,8 @@ const ROLES = [
   ["review", { role: "worker", job: "review" }],
 ];
 const PROVIDERS = ["claude", "codex", "antigravity-cli", "opencode", "grok"];
-// Grok has no lead/Buddy rung (inactive-or-role-tier): those pairs never spawn.
-const NO_RUNG = new Set(["lead×grok", "brainstorm×grok"]);
+// Grok has no Buddy rung (inactive-or-role-tier): brainstorm×grok never spawns (explicit lead×grok is allowed, idea-2976).
+const NO_RUNG = new Set(["brainstorm×grok"]);
 const CALLER = "Caller notes for this spawn.\nSecond caller line.";
 
 const sorted = (s) => s.split("\n").slice().sort();

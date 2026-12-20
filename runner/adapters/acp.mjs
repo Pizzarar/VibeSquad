@@ -294,11 +294,13 @@ export function stripProviderEnv(provider, env) {
 }
 
 // roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
+// allowExplicitLead: test override for PROVIDERS[id].allowExplicitLead (default null -> read from registry).
 // platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, platform = process.platform } = {}) {
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
-  const readOnly = PROVIDERS[id]?.readOnlyWorker;
+  const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
+  const explicitLeadAllowed = Boolean(allowExplicitLead ?? PROVIDERS[id]?.allowExplicitLead);
   const grok = def === ACP_PROVIDERS.grok;
   const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
@@ -313,6 +315,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
+      // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
+      // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
+      const isExplicitLead = explicitLeadAllowed
+        && !isWorkerAgent(meta, env)
+        && String(meta.role ?? meta.labels?.role ?? '').trim().toLowerCase() === 'lead'
+        && !isReviewProfile(meta.profile ?? meta.labels?.profile);
+      const readOnly = providerReadOnly && !isExplicitLead;
       // strictMode: a readOnlyModes mode (grok ask) is confirmed before any prompt and denies every ACP permission
       // except a validated HTTP(S) GET/HEAD `fetch` for its own session.
       // Other readOnlyWorker modes (grok default for Review/Pre-check, idea-2839) keep the shell; reviewToolRefusal and
@@ -337,6 +346,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // itself, so the worker's `env -u VS_GIT_READ_ONLY git ...` still runs the helper-off plan. Throws (no start) if it
         // cannot be written. win32 runs the strict mode above instead.
         if (platform !== 'win32') applyReadOnlyGitShim(env, { platform });
+        stripProviderEnv(id, env);
+      } else if (isExplicitLead) {
+        meta = { ...meta, acpMode: meta.acpMode ?? PROVIDERS[id]?.modes?.[0]?.[0] ?? 'default' };
+        env = { ...(env ?? process.env) };
         stripProviderEnv(id, env);
       }
       if (grok) {
