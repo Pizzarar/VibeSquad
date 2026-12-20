@@ -88,3 +88,41 @@ test("station takeover preserves the track and attention, renders all 14 station
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   });
 });
+
+test("project cockpit stations replace the Try workspace beneath the top strip", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
+      defaultTimeout: 8_000,
+    });
+    const strip = page.getByTestId("shell-v2-station-strip");
+    const center = page.locator(".shell-v2-cockpit-center");
+    const monitor = center.getByTestId("shell-v2-try-monitor");
+    const inspector = center.getByTestId("shell-v2-inspector");
+    const panel = center.getByTestId("shell-v2-station-panel");
+    const tryTab = strip.getByRole("button", { name: "Try", exact: true });
+    await monitor.waitFor();
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
+    assert.ok((await strip.boundingBox()).y < (await center.boundingBox()).y, "Station tabs appear above the workspace");
+
+    for (const name of ["Storybook", "Wireframe", "Inbox", "Gallery"]) {
+      const tab = strip.getByRole("button", { name, exact: true });
+      await tab.click();
+      await panel.getByText("Live", { exact: true }).waitFor();
+      assert.equal(await tab.getAttribute("aria-pressed"), "true");
+      assert.equal(await monitor.isVisible(), false);
+      assert.equal(await inspector.isVisible(), false);
+      assert.deepEqual(await panel.boundingBox(), await center.boundingBox(), name + " fills the center column");
+      assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
+      assert.equal(await page.locator(".shell-v2-right-stack").isVisible(), true);
+    }
+
+    await tryTab.click();
+    await panel.waitFor({ state: "detached" });
+    await monitor.waitFor();
+    await inspector.waitFor();
+  });
+});

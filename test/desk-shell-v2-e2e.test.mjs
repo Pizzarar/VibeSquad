@@ -126,7 +126,7 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await page.locator(".shell-v2-slot-mascot, .shell-v2-slot-mascot-more, .shell-v2-slot-stamp, .shell-v2-slot-chrome").count(), 0);
         await shot("v2-track");
 
-        // The Inspector auto-selects an active card. Hold Card is in the footer menu.
+        // The Inspector auto-selects an active card. Hold Card is in the top Navigate menu.
         const navigation = page.locator(".shell-v2-cockpit-menu > summary");
         await navigation.click();
         assert.equal(await id("shell-v2-hold-card").isEnabled(), true);

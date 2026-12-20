@@ -393,11 +393,19 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await log.getAttribute("role"), "log");
     assert.equal(await log.getAttribute("aria-live"), "polite");
     assert.equal(await log.getAttribute("aria-relevant"), "additions");
-    const footer = page.locator(".shell-v2-station-footer");
+    const stationBar = page.locator(".shell-v2-station-bar");
     assert.equal(await header.locator(".shell-v2-cockpit-menu, .shell-v2-cockpit-stations").count(), 0);
-    const desktopStrip = footer.getByTestId("shell-v2-station-strip");
+    const desktopStrip = stationBar.getByTestId("shell-v2-station-strip");
     assert.equal(await desktopStrip.getByRole("button").count(), 15);
-    assert.ok((await footer.boundingBox()).y >= (await grid.boundingBox()).y + (await grid.boundingBox()).height);
+    for (const width of [1440, 1920, 2560, 3840]) {
+      await page.setViewportSize({ width, height: 1080 });
+      const [transport, tabs, workspace] = await Promise.all([header.boundingBox(), stationBar.boundingBox(), grid.boundingBox()]);
+      assert.ok(transport.y + transport.height <= tabs.y && tabs.y + tabs.height <= workspace.y,
+        `${width}px: station bar fits between transport and workspace`);
+      assert.ok(await desktopStrip.evaluate(strip => strip.scrollWidth <= strip.clientWidth + 1),
+        `${width}px: all station tabs fit`);
+    }
+    await page.setViewportSize({ width: 1920, height: 1080 });
 
     const chat = stack.getByRole("region", { name: "Overlord chat" });
     const draft = chat.getByPlaceholder("Steer Overlord");
@@ -592,6 +600,8 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stationsToggle.click();
     const rightArrow = stations.getByRole("button", { name: "Scroll stations right" });
     const strip = stations.getByTestId("shell-v2-station-strip");
+    // Exercise the scroll controls with the same top popover in a constrained viewport.
+    await stations.locator(".shell-v2-station-scroll").evaluate(node => { node.style.maxWidth = "480px"; });
     const [stripBounds, arrowBounds] = await Promise.all([strip.boundingBox(), rightArrow.boundingBox()]);
     assert.ok(stripBounds.x + stripBounds.width <= arrowBounds.x + 1);
     await rightArrow.click();
@@ -731,7 +741,6 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         const lanes = box(".shell-v2-lanes");
         const track = box(".shell-v2-track");
         const chat = box(".shell-v2-right-chat-panel");
-        const dock = document.querySelector(".shell-v2-station-footer")?.getBoundingClientRect();
         return {
           chatWidth: chat.width,
           centerWidth: center.width,
@@ -740,7 +749,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
           font: parseFloat(getComputedStyle(rows.at(-1)).fontSize),
           chatScroll: timeline.scrollHeight - timeline.clientHeight,
           voidPx: Math.max(0, inspector.top - tryPanel.bottom - 6, lanes.top - inspector.bottom - 6,
-            center.bottom - track.bottom, dock ? dock.top - node.getBoundingClientRect().bottom : 0),
+            center.bottom - track.bottom),
         };
       }, history);
       t.diagnostic(`${width}x${height} empty: ${Math.round(layout.chatWidth)}px chat (${(100 * layout.chatWidth / width).toFixed(1)}%), ${Math.round(layout.centerWidth)}px center, ${layout.font}px type, ${layout.voidPx.toFixed(1)}px void`);
@@ -764,7 +773,10 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       const style = getComputedStyle(node);
       return [style.paddingLeft, style.paddingRight, style.paddingBottom];
     }), ["17px", "23px", "31px"]);
-    assert.equal(await footer.evaluate(node => getComputedStyle(node).paddingBottom), "31px");
+    assert.deepEqual(await stationBar.evaluate(node => {
+      const style = getComputedStyle(node);
+      return [style.paddingLeft, style.paddingRight];
+    }), ["17px", "23px"]);
     await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
     await safeArea.detach();
     await page.setViewportSize({ width: 2560, height: 1369 });
