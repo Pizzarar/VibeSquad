@@ -25,7 +25,7 @@ import { readAgentLogTail } from "./compact-step.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { effectiveCrunch } from "./crunch-pure.mjs";
 import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mjs";
-import { parseReviewOverrideAuth } from "./route-override.mjs";
+import { fitReviewOverrideAuthText, parseReviewOverrideAuth } from "./route-override.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -230,9 +230,11 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
-  const rawText = String(text ?? "").trim().slice(0, MAX_LOG_TEXT);
-  if (!rawText) throw new Error("log text cannot be empty");
   const logType = String(type || "metric");
+  const fullText = String(text ?? "").trim();
+  const fittedAuth = logType === "decision" ? fitReviewOverrideAuthText(fullText, MAX_LOG_TEXT) : null;
+  const rawText = fittedAuth ?? fullText.slice(0, MAX_LOG_TEXT);
+  if (!rawText) throw new Error("log text cannot be empty");
   const pf = planLogFields(logType, rawText, plan, pass === true);
   const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, action });
 

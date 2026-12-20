@@ -337,6 +337,19 @@ test("idea-2992 M1: /vs-log stamps verified authority for owner and Overlord onl
   });
   assert.equal(res.status, 200);
   assert.equal(res.body.entry.reviewOverrideAuthority, undefined);
+
+  // M2: POST /vs-log refuses an overlong review-override-auth head with HTTP 400 (never silently truncating model=).
+  const before = teamLog().length;
+  const overlongHead = `review-override-auth lanes=bk-${"z".repeat(185)}* until=${new Date(Date.now() + 3600_000).toISOString()} model=claude-sonnet-5-5`;
+  const badRes = await post(agentHeaders(hubLead), "/__vibesquad/vs-log", {
+    teamId: "sq",
+    laneId: "sq",
+    type: "decision",
+    text: overlongHead,
+  });
+  assert.equal(badRes.status, 400);
+  assert.match(badRes.body.error, /exceeds 240-char limit/);
+  assert.equal(teamLog().length, before);
 });
 
 // idea-2992: `vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]`.

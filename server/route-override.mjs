@@ -173,6 +173,35 @@ export function parseReviewOverrideAuth(text) {
   return { lanes: out.lanes, until: out.until, model: out.model || "", note };
 }
 
+function sameReviewOverrideFields(a, b) {
+  if (!a || !b) return false;
+  if ("caller" in a) return "caller" in b && a.caller === b.caller && a.lane === b.lane;
+  return "lanes" in b && a.lanes === b.lanes && a.until === b.until && a.model === b.model;
+}
+
+/**
+ * M2 (idea-2992): validate a full `review-override-auth` decision record before storage truncation.
+ * Returns null if `text` is not a `review-override-auth` record. Otherwise throws if malformed or if
+ * the auth head exceeds `maxLen`; only the trailing annotation after the separator may be truncated.
+ */
+export function fitReviewOverrideAuthText(text, maxLen = 240) {
+  const full = String(text ?? "").trim();
+  if (!/^review-override-auth(?=$|[\s;])/.test(full)) return null;
+  const parsed = parseReviewOverrideAuth(full);
+  if (!parsed) throw new Error("review-override-auth: malformed auth record");
+  const sep = REVIEW_OVERRIDE_SEP.exec(full);
+  const head = (sep ? full.slice(0, sep.index) : full).trimEnd();
+  if (head.length > maxLen) {
+    throw new Error(`review-override-auth: auth record head (${head.length} chars) exceeds ${maxLen}-char limit`);
+  }
+  if (full.length <= maxLen) return full;
+  if (!sep || sep.index + sep[0].length >= maxLen) return head;
+  const sliced = full.slice(0, maxLen).trimEnd();
+  const after = parseReviewOverrideAuth(sliced);
+  if (!after || !sameReviewOverrideFields(parsed, after)) return head;
+  return sliced;
+}
+
 /** True only when `glob` is a literal prefix + trailing `*` and `lane` starts with that prefix. */
 export function reviewOverrideLaneMatches(glob, lane) {
   if (typeof glob !== "string" || typeof lane !== "string") return false;

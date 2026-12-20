@@ -621,3 +621,40 @@ test("idea-2992 M1: unstamped decision written before promotion to Overlord is r
   }
   assert.equal(posts.length, 0);
 });
+
+// M2: appendVsLogEntry must validate the full auth record before storage, refuse if its auth head exceeds 240 chars,
+// and only ever truncate the trailing annotation (never dropping model= or other auth fields).
+test("idea-2992 M2: log writer refuses overlong auth head and only truncates trailing note", async () => {
+  const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
+  const until = "2026-12-20T12:00:00.000Z";
+  // Auth head > 240 chars where slicing at 240 would cut off model=claude-sonnet-5-5 and leave a valid unrestricted window!
+  const longPrefix = "bk-" + "a".repeat(185) + "*";
+  const overlongHead = `review-override-auth lanes=${longPrefix} until=${until} model=${model}`;
+  assert.ok(overlongHead.length > 240, `expected >240, got ${overlongHead.length}`);
+  assert.throws(
+    () => appendVsLogEntry({ teamId: team, laneId: team, agent: "owner", type: "decision", text: overlongHead, reviewOverrideAuthority: "owner" }),
+    /review-override-auth|240|exceeds/i,
+  );
+
+  // Auth head <= 240 chars with an overlong `; note`: succeeds and preserves exact auth fields while truncating only the note.
+  const longNote = "x".repeat(300);
+  const withLongNote = `review-override-auth lanes=bk-* until=${until} model=${model}; ${longNote}`;
+  const { entry } = appendVsLogEntry({ teamId: team, laneId: team, agent: "owner", type: "decision", text: withLongNote, reviewOverrideAuthority: "owner" });
+  assert.ok(entry.text.length <= 240);
+  const parsed = parseReviewOverrideAuth(entry.text);
+  assert.equal(parsed?.lanes, "bk-*");
+  assert.equal(parsed?.until, until);
+  assert.equal(parsed?.model, model);
+  assert.ok(parsed.note.length > 0 && parsed.note.length < longNote.length);
+  assert.equal(entry.reviewOverrideAuthority, "owner");
+
+  // Auth head near 240 chars (238 chars) with " -- note" that would split mid-separator: drops note cleanly, keeps intact auth head.
+  const nearMaxHead = `review-override-auth lanes=bk-${"b".repeat(152)}* until=${until} model=${model}`;
+  assert.equal(nearMaxHead.length, 238, `got ${nearMaxHead.length}`);
+  const { entry: nearEntry } = appendVsLogEntry({
+    teamId: team, laneId: team, agent: "owner", type: "decision",
+    text: `${nearMaxHead} -- trailing note`, reviewOverrideAuthority: "owner",
+  });
+  assert.ok(nearEntry.text.length <= 240);
+  assert.deepEqual(parseReviewOverrideAuth(nearEntry.text), { lanes: `bk-${"b".repeat(152)}*`, until, model, note: "" });
+});
