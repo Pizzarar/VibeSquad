@@ -31,6 +31,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
       promise: { kind: "deliver", direction: "Deploy to Preview", spendingLimit: { maxUsd: 12 } } };
     const item = { proposal, laneId: "vibesquad", authorizationState: "none" };
     const writes = [];
+    let proposalsUnavailable = true;
     const { page } = await openPage({
       url: `${baseUrl}/?demo=1&focus=1`, defaultTimeout: 8_000,
       initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
@@ -41,6 +42,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
         ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [{ projectId: "vibesquad", playable: [{ kind: "storybook", label: "Test preview", href: "/test-preview" }] }] } })],
         ["**/__vibesquad/proposals/find?*", route => {
           const query = new URL(route.request().url()).searchParams;
+          if (proposalsUnavailable && query.has("pending")) return route.fulfill({ status: 503, json: { error: "Unavailable" } });
           const items = query.get("teamId") === "vibesquad" && item.authorizationState === "none" ? [item] : [];
           return route.fulfill({ json: { ok: true, ...(query.has("pending") ? { items } : item) } });
         }],
@@ -71,6 +73,18 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     await pick("Chat");
     await page.getByRole("tablist", { name: "Chats" }).waitFor();
     await pick("Decide");
+    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    await retry.waitFor();
+    assert.deepEqual(await retry.evaluate(el => {
+      const text = document.createRange();
+      text.selectNodeContents(el);
+      const header = el.parentElement;
+      return { lines: text.getClientRects().length, whiteSpace: getComputedStyle(el).whiteSpace,
+        shrink: getComputedStyle(el).flexShrink, fits: header.scrollWidth <= header.clientWidth &&
+          document.documentElement.scrollWidth <= innerWidth };
+    }), { lines: 1, whiteSpace: "nowrap", shrink: "0", fits: true });
+    proposalsUnavailable = false;
+    await retry.tap();
     const card = page.getByTestId("proposal-apply-card");
     const track = card.getByTestId("phone-action-slide");
     const undo = page.getByTestId("proposal-apply-undo");

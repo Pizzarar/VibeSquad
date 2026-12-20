@@ -31,6 +31,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
   const now = Date.now();
   const projects = new Map<string, { offers: ChatDecisionState[]; rows: NeedsYouRow[] }>();
   const counts = new Map<string, number>();
+  const queueOnly = new Map<string, number>();
   let items = open;
   const observers = canDecide ? views.map(view => {
     const project = view.team.id.toLowerCase();
@@ -42,8 +43,9 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
     const unanswered = offers.filter(offer => !offer.answered);
     if (member && unanswered.length) askers.add(member.agent.id);
     const rows = needsYouRows([view], now).filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
-    const count = visibleItems.length + unanswered.length + (proposals[project] ?? 0) +
-      rows.filter(({ item }) => isCountedAttention(item)).length;
+    const extra = unanswered.length + rows.filter(({ item }) => isCountedAttention(item)).length;
+    if (extra > 0) queueOnly.set(view.team.id, extra);
+    const count = visibleItems.length + (proposals[project] ?? 0) + extra;
     projects.set(project, { offers, rows });
     counts.set(project, count);
     return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
@@ -51,8 +53,24 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
   // The portfolio still includes open records for projects absent from the registry.
   const otherItems = items.filter(item => !projects.has(item.squad.toLowerCase())).length;
   const otherProposals = Object.entries(proposals).reduce((sum, [id, count]) => sum + (projects.has(id) ? 0 : count), 0);
-  const total = [...counts.values()].reduce((sum, count) => sum + count, otherItems + otherProposals);
-  return { canDecide, counts, items, now, observers, projects, total };
+  const total = canDecide ? [...counts.values()].reduce((sum, count) => sum + count, otherItems + otherProposals) : 0;
+  return { canDecide, counts, items, now, observers, projects, queueOnly, total };
+}
+
+export function DirectionQueueSummary({ counts, projectId, onOpen }: {
+  counts: ReadonlyMap<string, number>;
+  projectId?: string;
+  onOpen: (id: string) => void;
+}) {
+  const target = projectId && counts.has(projectId) ? projectId : counts.keys().next().value;
+  if (!target) return null;
+  const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
+  return <div className="boring-decision-card">
+    <span role="status">{total} {total === 1 ? "item" : "items"} in Direction queue</span>
+    <div className="boring-decision-choices">
+      <button type="button" className="btn" onClick={() => onOpen(target)}>Open Direction queue</button>
+    </div>
+  </div>;
 }
 
 export function useDirectionQueue(view: TeamView | undefined, attention: ReturnType<typeof useCockpitAttention>) {

@@ -1283,11 +1283,12 @@ export function useOwnerActionItems(): DecisionItem[] {
  * Phone Decide surface with the shared OwnerActionCard approval flow.
  * The cockpit also shows the other open decisions counted by its tab badge.
  */
-export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false, showAllDecisions = false, decisions }: {
+export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false, showAllDecisions = false, decisions, queueSummary }: {
   onWaiverAvailability?: (available: boolean) => void;
   slideConfirm?: boolean;
   showAllDecisions?: boolean;
   decisions?: DecisionItem[];
+  queueSummary?: React.ReactNode;
   views?: TeamView[]; teamIds?: readonly string[]; nameOf?: (teamId: string) => string } = {}) {
   useDecisionRefresh();
   const proposalTotal = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -1309,8 +1310,9 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
           </div>
         </div>
       ))}
+      {queueSummary}
       {teamIds.length > 0 && <BoringProposalsWaiting teamIds={teamIds} visibleIds={visibleIds} nameOf={nameOf} />}
-      {items.length === 0 && notes.length === 0 && proposalTotal === 0 && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">{showAllDecisions ? "No open decisions." : "No owner actions waiting."}</div>}
+      {items.length === 0 && notes.length === 0 && proposalTotal === 0 && !queueSummary && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">{showAllDecisions ? "No open decisions." : "No owner actions waiting."}</div>}
       {items.map((item) => {
         const rowType = classifyDecisionRow(item);
         return <article key={item.id} className="boring-decision-card" id={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-row-type={rowType}>
@@ -1710,6 +1712,7 @@ export function BoringDecisionDesk({
   undoMs = DECISION_UNDO_MS,
   scope,
   attention,
+  hasQueueAttention = false,
   inWorkspace = false,
   embedded = false,
 }: {
@@ -1720,6 +1723,7 @@ export function BoringDecisionDesk({
   undoMs?: number;
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
+  hasQueueAttention?: boolean;
   inWorkspace?: boolean;
   embedded?: boolean;
 }) {
@@ -1807,15 +1811,16 @@ export function BoringDecisionDesk({
   const proposalStatus = useProposalStatus();
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   const summaryText = (() => {
+    if (hasQueueAttention && visibleItems.length === 0 && totalProposals === 0) return "";
     const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);
     if (totalProposals === 0 && proposalStatus === "loading" && visibleItems.length === 0) return "Checking for proposals…";
-    if (proposalStatus === "error" && visibleItems.length === 0) return `No open decisions · Couldn't check proposals`;
+    if (proposalStatus === "error" && visibleItems.length === 0 && !hasQueueAttention) return `No open decisions · Couldn't check proposals`;
     if (proposalStatus === "error" && totalProposals === 0) return `${base} · Couldn't check proposals`;
     if (totalProposals === 0) return base;  // all-clear only when no proposal is pending anywhere, filter or not
-    const hiddenTail = hiddenProposals > 0 ? ` · ${hiddenProposals} waiting in projects hidden by the filter` : "";
+    const hiddenTail = hiddenProposals > 0 ? `${hiddenProposals} waiting in projects hidden by the filter` : "";
     const tail = waitingProposals > 0 ? `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting` : "";
-    const lead = visibleItems.length === 0 ? "No open decisions" : base;
-    return `${lead}${tail ? ` · ${tail}` : ""}${hiddenTail}`;
+    const lead = visibleItems.length > 0 ? base : hasQueueAttention ? "" : "No open decisions";
+    return [lead, tail, hiddenTail].filter(Boolean).join(" · ");
   })();
   const visibleViews = useMemo(() => views.filter((v) => visibleIds.has(v.team.id.toLowerCase())), [views, visibleIds]);
 
@@ -2417,7 +2422,7 @@ export function BoringDecisionDesk({
           </div>
         )}
 
-        {feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && (
+        {feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention && (
           <div className="boring-decision-empty" data-testid="boring-decision-empty">
             {store.items.length > 0 ? (
               <>
