@@ -30,7 +30,10 @@ test("Buddy pack is byte-identical with Crunch mode off and gains only the rule 
   assert.match(on, /Crunch mode is ON for this Squad:/);
   assert.match(on, /\(auto\)/);
   assert.match(on, /ONE needs-you digest/);
-  assert.match(on, /UX Review and merge gates/);
+  // R0: UX Review runs alongside the merge gates, not as one of them.
+  assert.match(on, /Review, suite and merge gates still apply/);
+  assert.match(on, /UX Review runs alongside \(not a gate\)/);
+  assert.doesNotMatch(on, /UX Review and merge gates/);
   console.log(`crunch pack char delta: +${on.length - BRAINSTORM_PACK.length}`);
 });
 
