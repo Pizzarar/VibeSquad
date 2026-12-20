@@ -336,7 +336,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     return { profile: null, route, explicitCapped: false, override: null,
       refusal: spillRefusal(found.key, route.spill.exclusions, route.reason === "region-blocked" ? route.reason : undefined) };
   }
-  const callerPool = registryRow(explicitModel)?.pool;
+  const callerPool = modelDropped ? undefined : registryRow(explicitModel)?.pool;
   if (callerPool && !sharedPoolAllows(callerPool, route.tier, found.key, explicitModel, rungs)) {
     return { profile: null, route: null, explicitCapped: false, override: null,
       refusal: spillRefusal(found.key, { [callerPool]: "inactive-or-role-tier" }) };

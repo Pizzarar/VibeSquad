@@ -129,7 +129,7 @@ import {
   PROVIDERS as registryProviders,
   ROUTE_POOLS,
   automaticRung,
-  topReviewAllowed,
+  isWeakestReviewLine,
   crossLineProviderOf,
   isRegionGated,
   isCheapModelCap,
@@ -4545,7 +4545,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
         }
         // M3 (idea-2992): enforce the Tier A weakest-line floor on the final review model for pinned/override spawns too.
-        if (admission.review && (admission.tier === "top" || admission.stakes === "tierA" || risk?.elevated) && !topReviewAllowed(pool, finalModel)) {
+        if (admission.review && (admission.tier === "top" || admission.stakes === "tierA" || risk?.elevated) && isWeakestReviewLine(pool, finalModel)) {
           throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
         }
         if (!supportsRequestModality(admission.row, admission.modality)) {

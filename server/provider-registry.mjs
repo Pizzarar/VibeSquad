@@ -1212,12 +1212,23 @@ export function rungFit(row, tier, role, requestedTier = tier) {
 
 // Independent review still observes the weakest line when a family grants
 // no same-family review. Families without lines (Kimi, GLM) have no floor.
-export function topReviewAllowed(pool, model) {
+function topReviewAllowed(pool, model) {
   const family = familyOfProviderModel(pool, model);
   const { lines, reviewLines, weakest, tierAArms } = familyLines(family);
   if (!lines.length) return true;
   const line = modelLineOf(family, model);
   return line !== weakest && (!reviewLines.length || reviewLines.includes(line) || tierAArms.includes(line));
+}
+
+// M3 (idea-2992): Tier A weakest-line floor for explicit/pinned review models on any pool.
+// Blocks the family's weakest line (e.g. Haiku, Flash/Hydrogen, Mini) while preserving explicit-only Tier A pins (e.g. Fable, Carbon).
+export function isWeakestReviewLine(pool, model) {
+  const m = String(model ?? "").trim();
+  if (!m) return false;
+  const family = familyOfProviderModel(pool, m);
+  const { lines, weakest } = familyLines(family);
+  if (!lines.length || !weakest) return false;
+  return modelLineOf(family, m) === weakest;
 }
 
 const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
@@ -1246,7 +1257,7 @@ export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_
     if (role === "review" && tier !== "mid") return false;
   }
   // M3 (idea-2992): Tier A review weakest-line floor applies to explicit pins on non-shared pools too.
-  if (role === "review" && tier === "top" && !topReviewAllowed(pool, model)) return false;
+  if (role === "review" && tier === "top" && isWeakestReviewLine(pool, model)) return false;
   const levels = ladder[pool];
   const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r =>
     (ROUTE_POOLS[pool] && r.alternatives) || r.customRows);
