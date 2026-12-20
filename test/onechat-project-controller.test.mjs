@@ -260,13 +260,13 @@ test("review LOW: a present-but-invalid PATCH revision is a 400 and never writes
 test("review LOW (065871dc): canonical registry rows round-trip byte-identically through controller PATCHes", async t => {
   const { file, setProject, setLane, patch } = setup(t);
   const canonical = registry => JSON.stringify(registry, null, 2) + "\n";
-  // The live registry shape: canonical 2-space JSON with the seeded lead token fields.
+  // The live registry shape: canonical 2-space JSON with the seeded lead token fields and permanent Sleep folder.
   const rows = {
     teams: [
       { id: "site", name: "Café ✓ \"quoted\"", direction: { polishStopped: true }, lanes: [{ id: "art" }, { id: "web" }, { id: "ui" }] },
       { id: "other", name: "Other Squad", folder: "Now", lanes: [{ id: "art", controller: "one-chat" }] },
     ],
-    folders: [{ name: "Now", asleep: false }],
+    folders: [{ name: "Now", asleep: false }, { name: "Sleep", asleep: true }],
     leadHandoffTokens: 100000, leadFlagTokens: 100000, leadAutoHandoffTokens: 250000, leadHardCapTokens: 300000,
   };
   writeFileSync(file, canonical(rows));
