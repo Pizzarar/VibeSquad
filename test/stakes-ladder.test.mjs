@@ -37,7 +37,11 @@ test("gemini rungs and opencode keeps the profile model", () => {
 test("legacy stakes ladder has no direct DeepSeek models", () => {
   assert.equal(DEFAULT_STAKES_LADDER.opencode, undefined);
   assert.deepEqual(DEFAULT_STAKES_LADDER.claude.mechanical, { model: "claude-haiku-5-5", effort: "low" }); // A2: was sonnet/low
-  assert.deepEqual(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical, { model: "gemini-helium-medium", effort: "medium" });
+  assert.deepEqual(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical, {
+    model: "gemini-helium-medium",
+    effort: "medium",
+    alternatives: [{ model: "gemini-4-hydrogen-low", effort: "low" }],
+  });
 });
 
 test("missing / unknown stakes = normal = profile unchanged", () => {

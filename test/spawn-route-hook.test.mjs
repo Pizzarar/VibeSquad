@@ -590,7 +590,7 @@ test(
     try {
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS("lead", { role: "lead" }) });
       assert.equal(out.config.provider, A);
-      assert.equal(out.config.model, "gemini-4-neon");
+      assert.equal(out.config.model, "gemini-4-hydrogen-medium");
       assert.equal(out.config.thinkingOptionId, "medium");
       assert.equal(out.labels.profile, "lead");
       assert.equal(out.labels.tier, "top");
@@ -681,10 +681,10 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(roleSpawnConfig("Lead", { profiles: USER_PROFILES }), null, "bare Lead stays the old alias");
   const lead = roleSpawnConfig("lead", { profiles: USER_PROFILES });
   assert.equal(lead.profileName, "lead");
-  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
+  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
-  assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
+  assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
   // A2 (idea-986): mechanical work orders use Hydrogen.
   const wo = roleSpawnConfig("Work Order", { profiles: USER_PROFILES, stakes: "mechanical" });
   assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [A, "gemini-helium-medium"]);
@@ -698,11 +698,11 @@ test(
     const noDisk = { cappedProvidersPath: join(vsHome, "none.json") };
     const fresh = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: [] });
     assert.equal(fresh.profileName, "lead");
-    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
+    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
 
     const capped = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     assert.equal(capped.profileName, "lead");
-    assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
+    assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
 
     const old = resolveLeadProfile({ provider: "claude", labels: { profile: "Lead - Claude" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     // @per G2 L1: a stored name with its provider capped fails over here (same walk as the hook), so prompt + labels match.
@@ -897,7 +897,7 @@ test(
       usageProviders: [{ id: "claude", usedPct: 99 }],
     });
     assert.equal(over.profileName, "lead");
-    assert.deepEqual([over.spawnCfg.provider, over.spawnCfg.model, over.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "medium"]);
+    assert.deepEqual([over.spawnCfg.provider, over.spawnCfg.model, over.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
   }),
 );
 

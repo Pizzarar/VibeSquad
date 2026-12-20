@@ -15,13 +15,13 @@ const pick = (r) => ({ provider: r.provider, model: r.model, effort: r.effort, m
 const CAP_SETS = [[], ["antigravity-cli"], ["claude"], ["antigravity-cli", "claude"]];
 const CODEX_FALLBACK = { provider: "codex", model: "gpt-6.2-sol", effort: "low", modeId: "default" };
 
-test("pre-check prefers Helium, then Go Flash, Codex and Haiku on pool caps", () => {
+test("pre-check prefers Hydrogen low, then Go Flash, Codex and Haiku on pool caps", () => {
   for (const stakes of ["normal", "mechanical"]) {
     const route = caps => resolveRoute({ role: "pre-check", stakes, caps, advertisedModels: {} });
     const old = resolveRoute({ role: "Pre-check - Flash", stakes, advertisedModels: {} });
     assert.deepEqual(pick(route([])), pick(old));
     assert.deepEqual(pick(route([])), {
-      provider: "antigravity-cli", model: "gemini-helium-medium", modeId: "default", effort: "medium", role: "pre-check",
+      provider: "antigravity-cli", model: "gemini-4-hydrogen-low", modeId: "default", effort: "low", role: "pre-check",
     });
     assert.deepEqual(pick(route(["antigravity-cli"])), {
       provider: "opencode-go", model: "opencode-go/deepseek-v4.1-flash", modeId: "plan", effort: "low", role: "pre-check",

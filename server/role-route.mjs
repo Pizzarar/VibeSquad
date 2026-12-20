@@ -10,9 +10,9 @@ import { isRegistryOrder, rankRoleWalk, rankSpill, roleRungs } from "./headroom-
 // (failover hop profiles + the old per-stakes ladder), with the Review ceiling applied to legacy model defaults.
 import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
-import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
+import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -66,9 +66,12 @@ export const ROLE_TABLE = deepFreeze({
 // including for retired models. The user-file-only trial shared the lead's settings.
 const packPins = DEFAULT_PACK_PROFILES.filter(p => Object.hasOwn(LEGACY_PROFILE_ROLES, p.name));
 const pin = p => ({ provider: p.provider, model: p.model, effort: p.thinkingOptionId, modeId: p.modeId });
+const GEMINI_PROVIDER = modelRowByKey("GEMINI_TOP_MODEL").provider;
+const implementGeminiPin = { provider: GEMINI_PROVIDER, model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" };
 export const LEGACY_HOP_PROFILES = deepFreeze({
   ...Object.fromEntries(packPins.map(p => [p.name, pin(p)])),
-  "Implement - Gemini (trial)": pin(packPins.find(p => p.name === "Lead - Gemini")),
+  "Implement - Gemini": implementGeminiPin,
+  "Implement - Gemini (trial)": implementGeminiPin,
 });
 
 // Only shipped pins can replay an old profile hop. Walk the registry in historical role
@@ -89,7 +92,7 @@ function legacyVia(name, role) {
       || (["Audit - DSF", "Scout - Flash"].includes(name) && byRole("implement"))
       || byRole(source)
       || (role.startsWith("art-") && candidates.find(p => LEGACY_PROFILE_ROLES[p.name].startsWith("art-")))
-      || byRole("implement") || byRole("lead");
+      || byRole("implement") || byRole("brainstorm") || byRole("lead");
     if (profile) via.push(profile.name);
   }
   return via;
@@ -342,15 +345,18 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     .map(h => ({ ...h, model: migrateProviderModelId(h.provider, h.model) }));
   const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
     && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
-  // medium-all (owner 12-19): the shared top rung carries /high for writers and reviewers alike. Coordinators take the
-  // registry coordinator.effort (the role's mode); tierA writers drop to medium; tierA Review/UX Review keep high.
+  // medium-all (owner 12-19) + idea-3050 (owner 12-20): the shared top rung carries /high for writers and reviewers alike.
+  // Coordinators take the registry coordinator.effort (the role's mode); tierA writers and all default Implement/fix turns
+  // drop /high to medium (reserving high for explicit escalation); tierA Review/UX Review keep high.
   // r2 H1: applied to the availability check too (choice / pinned below), so the variant looked up is the one launched.
   const modeOf = pool => roleDef?.modes?.[pool] ?? (ROUTE_POOLS[pool] ? roleDef?.modes?.[ROUTE_POOLS[pool].runner] : undefined) ?? {};
   const launchEffort = (pool, rungEffort) => {
-    const topHigh = rungEffort === "high" && tier === "top";
+    const eff = rungEffort ?? modeOf(pool).effort;
+    const topHigh = eff === "high" && tier === "top";
     return topHigh && coordinator ? modeOf(pool).effort ?? "medium"
-      : topHigh && forced && !REVIEW_ROLES.has(found?.key) ? "medium"
-      : rungEffort ?? modeOf(pool).effort;
+      : topHigh && !REVIEW_ROLES.has(found?.key) ? "medium"
+      : found?.key === "implement" && eff === "high" ? "medium"
+      : eff;
   };
   const checkEffort = (pool, rungEffort) => exEffort || launchEffort(pool, rungEffort);
   const callerPool = callerModel && spawnFamily(callerModel.provider, callerModel.model);
@@ -379,6 +385,13 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     }
     return choices.get(pool);
   }
+  const legacyLeadTop = (p) => {
+    if (found?.key !== "lead" || p !== GEMINI_PROVIDER || stakesTier(s) !== "top") return null;
+    if (stakesLadder?.[p]?.[s]?.model && stakesLadder[p][s].model !== DEFAULT_STAKES_LADDER[p]?.[s]?.model) return null;
+    return roleRungs(p, "top", "lead", rungs[p]?.top, {
+      routingModes, explicit: false, writers, modality, now, lookup, stakes: s,
+    })[0] ?? null;
+  };
   const exclusions = {};
   let order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
@@ -390,8 +403,9 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       const review = REVIEW_ROLES.has(found?.key);
       const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER, review });
       const mid = review && legacyReviewMidRung(p, hop.model, s);
-      const target = migrateProviderModelId(p, mid?.model || (sr.apply && sr.model) || hop.model);
-      if (selectCheap(p, target, mid?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
+      const leadTop = legacyLeadTop(p);
+      const target = migrateProviderModelId(p, mid?.model || leadTop?.model || (sr.apply && sr.model) || hop.model);
+      if (selectCheap(p, target, mid?.effort || leadTop?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
       if (routingMode(p, hop.model, routingModes) !== "active" || routingMode(p, target, routingModes) !== "active") { exclusions[p] = "disabled"; continue; }
     } else if (!choice(p)) {
       exclusions[p] = "inactive-or-role-tier";
@@ -503,8 +517,9 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       review,
     });
     const reviewMid = review && legacyReviewMidRung(hop.provider, hop.model, s);
-    model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model);
-    effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;
+    const leadTop = legacyLeadTop(provider);
+    model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : leadTop ? leadTop.model : (sr.apply && sr.model) || hop.model);
+    effort = reviewMid ? reviewMid.effort : leadTop ? leadTop.effort : (sr.apply && sr.effort) || hop.effort;
     if (reviewMid) tier = "mid";
     if (!exModel && !exProvider) model = selectCheap(provider, model, effort);
     modeId = hop.modeId;

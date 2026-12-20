@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { automaticRung, customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { automaticRung, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
@@ -66,6 +66,25 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const ladder = opts.ladder ?? loadStakesLadder();
   const family = normalizeProviderFamily(provider);
   let rung = ladder[family]?.[s];
+  // idea-3050: legacy Gemini lead/pre-check profiles use their registry-pinned role rungs at Tier A / mechanical unless overridden by a custom stakes ladder.
+  const geminiProvider = modelRowByKey("GEMINI_TOP_MODEL").provider;
+  if (family === geminiProvider && rung?.model === DEFAULT_STAKES_LADDER[family]?.[s]?.model) {
+    const models = PROVIDERS[family]?.models ?? [];
+    if (profile?.role === "lead" && stakesTier(s) === "top") {
+      const leadRow = models.find((m) => m.status === "active" && m.bestRoles?.some((b) => b.role === "lead" && b.stakes === "top"));
+      if (leadRow) {
+        const fit = leadRow.bestRoles.find((b) => b.role === "lead" && b.stakes === "top");
+        rung = { model: leadRow.routeId ?? leadRow.id, effort: fit?.thinking ?? "medium" };
+      }
+    } else if (stakesTier(s) === "cheap") {
+      const precheckRow = models.find((m) => m.status === "active" && m.preferredFor?.includes("pre-check"));
+      const precheckId = precheckRow?.routeId ?? precheckRow?.id;
+      if (precheckId && profile?.model === precheckId) {
+        const fit = precheckRow.bestRoles?.find((b) => b.stakes === "cheap" || b.stakes === "mechanical");
+        rung = { model: precheckId, effort: fit?.thinking ?? "low" };
+      }
+    }
+  }
   if (opts.review && stakesTier(s) === "top") {
     const eligible = (candidate) => candidate?.model && automaticRung(family, "top", "review", candidate.model);
     // Preserve profile-only routes and effort-only overrides unless the legacy model is ineligible.

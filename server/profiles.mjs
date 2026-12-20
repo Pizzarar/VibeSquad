@@ -79,6 +79,10 @@ export const PRIOR_ART_CHECK_RULE =
 export const STAKES_RULE =
   "Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.";
 
+/** idea-3050: cheap Pre-check advisory before Tier A Sol/Opus Review (non-blocking per R0). */
+export const TIER_A_PRECHECK_RULE =
+  "Before dispatching a Tier A Review (Sol/Opus), run a cheap Pre-check (claude-haiku-5-5 / gemini-4-hydrogen-low, ~$0.005/run vs $0.60/run) to verify typecheck, diff cleanliness, and targeted tests (or skip only if the lead/fixer already ran them cleanly on the exact tip).";
+
 export const SPIN_UP_BUDDY_RULE =
   '"Spin up a buddy (for X)" / "spin up another buddy" / "get me a buddy for X": spawn a new Buddy (role=brainstorm, title = the lane name, or lane name · <topic X> for a topic Buddy) in a new feature lane (lane=<slug from X>) under the same Squad (team=<product>). First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if X overlaps an existing Buddy, say so and suggest using that Buddy instead. Otherwise spawn the new Buddy with a 2-3 line context brief (its Lead comes later at plan handoff). To restart an EXISTING Buddy of a lane instead (fresh context, same lane), run `vs buddy restart --lane <code> [--reason "<why>"]`; never archive it by hand. If a pinned lane has no Buddy yet, `vs buddy restart --lane <code>` starts its first one (one per lane); do not hand-spawn it.';
 
@@ -93,6 +97,7 @@ export const LEAD_NOTE_BODY = [
   "Never read sweeps, long logs or raw worker output yourself. Send them to a Pre-check worker and read only the result.",
   "Routing: spawn by role name (`vs profiles`); stakes picks the model and effort from the tier ladder, provider/model only to override. Code → Implement. Work orders and specs → Planner. Read-only checks, lookups and censuses → Pre-check. Art work → Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties. Normal-mode UI phases (src/Boring*.tsx, src/boring*.ts, src/boring.css, src/Timeline.tsx, src/PermissionCard.tsx, src/BoringContextPanel.tsx) also go to UX Review at phase end, and are not done while it has a critical or major finding open.",
   STAKES_RULE,
+  TIER_A_PRECHECK_RULE,
   // U4: the Review rule text is rendered from server/review-rule.mjs (the rule the server routes by), never written by hand.
   renderReviewRule(),
   "Durable lane state & failover: keep `docs/lanes/<lane>/SPEC.md` and `TASKS.json` current (`vs spec @<lane>`, `vs task @<lane> list|add|done`), record root-cause lessons via `vs lesson add`, and check/set provider quota caps with `vs cap list|set|clear` (automatic failover walks each role's provider chain, see `vs profiles`).",
@@ -700,6 +705,59 @@ function upgradeCheapDefaults(profiles) {
   return changed;
 }
 
+// idea-3050: upgrade unmodified previous shipped Lead - Gemini (gemini-4-neon -> gemini-4-hydrogen-medium),
+// while preserving user-edited notes or deliberate model pins.
+export function upgradeLeadGeminiDefault(profiles) {
+  const top = modelRowByKey("GEMINI_TOP_MODEL");
+  const def = DEFAULT_PACK_PROFILES.find(
+    (p) => p.role === "lead" && p.model === "gemini-4-hydrogen-medium",
+  );
+  if (!def) return false;
+  let changed = false;
+  for (const profile of profiles) {
+    if (
+      profile.role !== def.role ||
+      profile.provider !== def.provider ||
+      profile.model !== top.id ||
+      !matchesProfileIdentity(def, profile) ||
+      !isKnownDefaultNote(profile.notes)
+    ) {
+      continue;
+    }
+    profile.model = def.model;
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
+// idea-3050: upgrade unmodified previous shipped pre-check profile (gemini-helium-medium/medium -> gemini-4-hydrogen-low/low),
+// while preserving user-edited notes or deliberate model/effort pins.
+export function upgradePrecheckFlashDefault(profiles) {
+  const cheap = modelRowByKey("GEMINI_CHEAP_MODEL");
+  const def = DEFAULT_PACK_PROFILES.find(
+    (p) => p.role === "worker" && p.model === "gemini-4-hydrogen-low",
+  );
+  if (!def) return false;
+  let changed = false;
+  for (const profile of profiles) {
+    if (
+      profile.role !== def.role ||
+      profile.provider !== def.provider ||
+      profile.model !== cheap.routeId ||
+      (profile.thinkingOptionId && profile.thinkingOptionId !== "medium") ||
+      !matchesProfileIdentity(def, profile) ||
+      !isKnownDefaultNote(profile.notes)
+    ) {
+      continue;
+    }
+    profile.model = def.model;
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
 export function loadProfiles(profilesPath, options = {}) {
   const targetPath = getProfilesPath(profilesPath);
   const paseoInfo =
@@ -728,6 +786,8 @@ export function loadProfiles(profilesPath, options = {}) {
         let dirty = upgradeStaleDefaultNotes(profiles);
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
+        if (upgradeLeadGeminiDefault(profiles)) dirty = true;
+        if (upgradePrecheckFlashDefault(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
         const normalizedPaseo = paseoInfo.agentProfiles.map(normalizeProfile).filter(Boolean);
         if (
@@ -775,6 +835,7 @@ export function loadProfiles(profilesPath, options = {}) {
   if (paseoInfo.agentProfiles.length > 0) {
     const imported = importPaseoProfiles(paseoInfo.agentProfiles);
     upgradeCheapDefaults(imported.profiles);
+    upgradeLeadGeminiDefault(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {
       const mergedProfiles = [...imported.profiles];
       if (options.mergeDefaultPack !== false) {

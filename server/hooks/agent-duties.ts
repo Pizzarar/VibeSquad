@@ -55,7 +55,7 @@ import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
-import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole, legacyProfileRole } from "../profiles.mjs";
+import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
@@ -667,6 +667,7 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
     "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
     "- " + STAKES_RULE,
+    "- " + TIER_A_PRECHECK_RULE,
     "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
     "- " + leadContextNote(thresholds) + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
     "- " + PRIOR_ART_CHECK_RULE,
@@ -744,7 +745,12 @@ export function loadStoredProfiles(): StoredProfile[] {
           : [];
     // Stored profiles may lack `role` (paseo config.json strips it): derive it from the name. A retired model (N1:
     // gemini-4-argon) reads as its replacement even before server/profiles.mjs loadProfiles() rewrites the file.
-    if (list.length > 0) return list.map((p: any) => (p && typeof p === "object" ? { ...p, role: deriveRole(p.name, p.role), model: migrateModelId(p.model) } : p)) as StoredProfile[];
+    if (list.length > 0) {
+      const normalized = list.map((p: any) => (p && typeof p === "object" ? { ...p, role: deriveRole(p.name, p.role), model: migrateModelId(p.model) } : p)) as StoredProfile[];
+      upgradeLeadGeminiDefault(normalized);
+      upgradePrecheckFlashDefault(normalized);
+      return normalized;
+    }
   }
   return [];
 }
@@ -2666,6 +2672,35 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const claudeCrossQueued = new Set<string>();
     /** Spawns before(agent.create) routed by the stakes ladder: key (agent id or title::cwd) -> time. enforceProfileAfterSpawn keeps their model/effort. */
     const ladderSpawns = new Map<string, number>();
+    /** idea-3050: completed non-digest Pre-check runs by resolved cwd -> { at, branch, tip }, for the non-blocking Tier A Review advisory. */
+    const completedPrechecks = new Map<string, { at: number; branch: string; tip: string }>();
+    const PRECHECK_ADVISORY_WINDOW_MS = 60 * 60 * 1000;
+    const readPrecheckGitRef = async (dirPath: string): Promise<{ branch: string; tip: string }> => {
+      if (!dirPath) return { branch: "", tip: "" };
+      try {
+        const dirs = await gitDirsFs(dirPath);
+        if (!dirs) return { branch: "", tip: "" };
+        const [head, resolved] = await Promise.all([readHeadFs(dirs), resolveRefsFs(dirs, ["HEAD"])]);
+        const tip = String(resolved?.get("HEAD") ?? head?.sha ?? "").trim().toLowerCase();
+        return { branch: String(head?.branch ?? "").trim(), tip };
+      } catch {
+        return { branch: "", tip: "" };
+      }
+    };
+    const recordCompletedPrecheck = (dirPath: string, branch = "", tip = "") => {
+      if (!dirPath) return;
+      const now = Date.now();
+      for (const [k, v] of completedPrechecks) if (now - v.at > PRECHECK_ADVISORY_WINDOW_MS) completedPrechecks.delete(k);
+      completedPrechecks.set(path.resolve(dirPath), { at: now, branch: String(branch ?? "").trim(), tip: String(tip ?? "").trim().toLowerCase() });
+    };
+    const hasCompletedPrecheck = (dirPath: string, _branch = "", tip = ""): boolean => {
+      if (!dirPath) return false;
+      const now = Date.now();
+      const entry = completedPrechecks.get(path.resolve(dirPath));
+      if (!entry || now - entry.at > PRECHECK_ADVISORY_WINDOW_MS) return false;
+      const wantTip = String(tip ?? "").trim().toLowerCase();
+      return Boolean(entry.tip && wantTip && entry.tip.toLowerCase() === wantTip);
+    };
     /**
      * P5c: the tier before(agent.create) routed a named spawn at: key (agent id or title::cwd) -> {tier, at}. Env/config-only
      * spawns (UI spawnEnvFor, MCP create_agent) carry no labels into before(), so it routes them at the stakes it saw
@@ -4792,6 +4827,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // on the spawn record so the runner can block pre-launch model/effort changes, verify at queued first
         // launch, and check adapter-reported concrete model variants at session start.
         const attestedReview = admission.review && Boolean(finalModel);
+        const precheckLane = String(crunchLane || spawnLoc?.lane || reqLabels.lane || env?.VS_LANE || "").trim();
         if (attestedReview) {
           const tierA = /^tierA/i.test(String(admission.stakes ?? "")) || Boolean(risk?.elevated);
           const attestedFamily = normalizeProviderFamily(launch.provider);
@@ -4830,6 +4866,27 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             "vs.attested-tier-a": tierA ? "pass" : "na",
           };
           if (!attestedEffort) delete nextReqLabels["vs.attested-effort"];
+          if (tierA) {
+            const gitRef = await readPrecheckGitRef(cwd);
+            const reviewBranch = String(risk?.branch || reqLabels["vs.review-branch"] || reqLabels.branch || reqLabels.unit || reviewWriter?.branch || gitRef.branch || "").trim();
+            const reviewTip = String(risk?.tip || reqLabels["vs.review-tip"] || gitRef.tip || "").trim();
+            if (!hasCompletedPrecheck(cwd, reviewBranch, reviewTip)) {
+              // idea-3050 (non-blocking per R0): advise running a cheap Pre-check before Tier A Review; never refuse.
+              nextReqLabels["vs.precheck-gate"] = "advisory";
+              if (config.labels) next.labels = nextReqLabels;
+              log(
+                `tierA-precheck-advisory: spawning Tier A Review (${finalModel}) without a completed Pre-check in ` +
+                `cwd=${cwd || "unknown"} lane=${precheckLane || "unknown"} — run a cheap Pre-check ` +
+                `(claude-haiku-5-5 / gemini-4-hydrogen-low) first (non-blocking)`,
+              );
+              logProfileMetric(
+                reqLabels,
+                cwd,
+                `tierA-precheck-advisory: precheckGate=advisory lane=${precheckLane || "unknown"} cwd=${cwd || "unknown"} model=${finalModel} stakes=${admission.stakes || "tierA"}`,
+                reqAgentId ? [reqAgentId] : [],
+              );
+            }
+          }
           changed = true;
         }
 
@@ -5237,6 +5294,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
             const { snap: me, labels } = seen;
             if (isDigestAgent(labels)) return;
+            const precheckProfile = String(labels.profile || (me as any)?.profile || agent?.profile || "").trim();
+            const precheckRoleKey = routeRoleKeyOf(precheckProfile) || (/\brole=pre-check\b/.test(String(labels[ROUTE_LABEL] ?? "")) ? "pre-check" : "");
+            const precheckIdle = !isWorkerBusy(agent) && !isWorkerBusy(me)
+              && !((me as any)?.pendingPermissions?.length > 0 || (agent as any)?.pendingPermissions?.length > 0)
+              && !(me as any)?.requiresAttention && !(agent as any)?.requiresAttention;
+            if (precheckRoleKey === "pre-check" && !labels.digestFor && precheckIdle) {
+              const pcCwd = String(agent?.cwd || (me as any)?.cwd || "").trim();
+              const gitRef = await readPrecheckGitRef(pcCwd);
+              const pcBranch = String(gitRef.branch || labels.branch || labels.unit || "").trim();
+              const pcTip = String(gitRef.tip || labels["vs.tip"] || "").trim();
+              if (pcTip) recordCompletedPrecheck(pcCwd, pcBranch, pcTip);
+            }
             await relayFromFormerLead(paseo, agent, labels);
 
             const role = effectiveAgentRole({ labels });

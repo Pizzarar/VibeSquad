@@ -9,8 +9,8 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
-import { AGY_CLAUDE_FAMILY, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
+import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -152,14 +152,14 @@ export const COUNTERPART_PROFILES = {
   "Pre-check - Flash": "Check - Haiku",
   "Art Painter - Opus": "Art Director - Gemini",
   "Art Director - Gemini": "Art Painter - Opus",
-  "Implement - Sonnet": "Lead - Gemini",
-  "Implement - Opus": "Lead - Gemini",
-  "Planner - Sonnet": "Lead - Gemini",
-  "Spec - Opus": "Lead - Gemini",
+  "Implement - Sonnet": "Implement - Gemini",
+  "Implement - Opus": "Implement - Gemini",
+  "Planner - Sonnet": "Implement - Gemini",
+  "Spec - Opus": "Implement - Gemini",
   "Work Order - DSP": "Implement - Sonnet",
   "Mechanical - DSF": "Pre-check - Flash",
   "Audit - DSF": "Scout - Flash",
-  "Senior Reasoning - DSP": "Lead - Gemini",
+  "Senior Reasoning - DSP": "Implement - Gemini",
 };
 
 // Old/short names -> canonical old profile name: the one table in profile-aliases.mjs (P5c dedupe). Removed in P5f.
@@ -170,7 +170,18 @@ const manualOnly = new Set(COORDINATOR_PROFILES.filter(p =>
   !automaticCoordinator(p.role, COORDINATOR_PROVIDERS.find(row => row.id === p.provider)),
 ).map(p => p.name));
 
-const BUILTIN_FALLBACK_PROFILES = [...COORDINATOR_PROFILES, ...PACK_FALLBACK_PROFILES];
+// Worker-role Gemini fallback so Implement/Planner/Spec/Work Order/Senior Reasoning never fail over to a Brainstorm (Buddy) profile.
+const IMPLEMENT_GEMINI_FALLBACK = {
+  name: "Implement - Gemini",
+  role: "worker",
+  provider: modelRowByKey("GEMINI_TOP_MODEL").provider,
+  model: GEMINI_TOP_MODEL,
+  modeId: "accept-edits",
+  thinkingOptionId: "medium",
+  featureValues: { approvalPolicy: "skip" },
+};
+
+const BUILTIN_FALLBACK_PROFILES = [...COORDINATOR_PROFILES, ...PACK_FALLBACK_PROFILES, IMPLEMENT_GEMINI_FALLBACK];
 
 export const ROLE_FAILOVER_CHAINS = {
   "Lead - Claude": ["Lead - Gemini", "Senior Reasoning - DSP"],
@@ -179,11 +190,11 @@ export const ROLE_FAILOVER_CHAINS = {
   "Brainstorm - Claude": ["Brainstorm - Gemini", "Senior Reasoning - DSP"],
   "Brainstorm - Sonnet": ["Brainstorm - Gemini", "Senior Reasoning - DSP"],
   "Brainstorm - Gemini": ["Brainstorm - Claude", "Senior Reasoning - DSP"],
-  "Implement - Sonnet": ["Lead - Gemini", "Work Order - DSP"],
-  "Implement - Opus": ["Lead - Gemini", "Work Order - DSP"],
-  "Planner - Sonnet": ["Lead - Gemini", "Senior Reasoning - DSP"],
-  "Spec - Opus": ["Lead - Gemini", "Senior Reasoning - DSP"],
-  "Work Order - DSP": ["Implement - Sonnet", "Lead - Gemini"],
+  "Implement - Sonnet": ["Implement - Gemini", "Work Order - DSP"],
+  "Implement - Opus": ["Implement - Gemini", "Work Order - DSP"],
+  "Planner - Sonnet": ["Implement - Gemini", "Senior Reasoning - DSP"],
+  "Spec - Opus": ["Implement - Gemini", "Senior Reasoning - DSP"],
+  "Work Order - DSP": ["Implement - Sonnet", "Implement - Gemini"],
   "Mechanical - DSF": ["Pre-check - Flash", "Check - Haiku"],
   "Review - Sonnet": ["Review - Gemini", "Senior Reasoning - DSP"],
   "Review - Gemini": ["Review - Sonnet", "Check - Haiku"],
@@ -1135,7 +1146,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
 
   const seen = new Set([profile.name]);
   const candidates = [];
-  const lookup = name => lookupProfileInList(name, effectiveProfiles) || lookupProfileInList(name, defaultPool);
+  const lookup = name =>
+    lookupProfileInList(name, effectiveProfiles) ||
+    lookupProfileInList(name, defaultPool) ||
+    lookupProfileInList(name, BUILTIN_FALLBACK_PROFILES);
   const push = candidate => {
     if (!candidate?.name || seen.has(candidate.name)) return;
     seen.add(candidate.name);
@@ -1219,9 +1233,13 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   }
   if (pick.profile === profile) return { profile, failedOver: false, fromProfile: null, toProfile: null, reason: null, spill };
   const softOnly = !check.overQuota && check.softOverQuota;
+  const resolvedProfile =
+    !pick.profile.notes && profile.notes && pick.profile.role === "worker" && profile.role === "worker"
+      ? { ...pick.profile, notes: profile.notes }
+      : pick.profile;
   return {
-    profile: pick.profile, failedOver: true, fromProfile: profile.name, toProfile: pick.profile.name, spill,
-    reason: softOnly ? `${check.softReason} -> ${normalizeProviderFamily(pick.profile.provider)}` : check.reason ?? exclusions[primary],
+    profile: resolvedProfile, failedOver: true, fromProfile: profile.name, toProfile: resolvedProfile.name, spill,
+    reason: softOnly ? `${check.softReason} -> ${normalizeProviderFamily(resolvedProfile.provider)}` : check.reason ?? exclusions[primary],
     ...(softOnly ? { softFailover: true } : {}),
   };
 }

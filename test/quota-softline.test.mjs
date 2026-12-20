@@ -117,11 +117,11 @@ test("3. normal & tierA-* Implement at 75% claude pool route to next family and 
   assert.equal(agyOnly.route.softFailover, true);
   assert.equal(agyOnly.route.softReason, "agy-claude pool 78% >= soft 70: interruptible only -> claude");
 
-  // Legacy profile resolveProfileWithFailover: Implement - Sonnet at 78% claude -> Lead - Gemini with soft reason.
+  // Legacy profile resolveProfileWithFailover: Implement - Sonnet at 78% claude -> Implement - Gemini with soft reason.
   const fo = resolveProfileWithFailover("Implement - Sonnet", DEFAULT_PACK_PROFILES, [row("claude", 78), row("antigravity-cli", 20)], { stakes: "normal" });
   assert.equal(fo.failedOver, true);
   assert.equal(fo.softFailover, true);
-  assert.equal(fo.profile.name, "Lead - Gemini");
+  assert.equal(fo.profile.name, "Implement - Gemini");
   assert.equal(fo.reason, "claude pool 78% >= soft 70: interruptible only -> antigravity-cli");
 });
 

@@ -11,6 +11,15 @@ import { verifiedIdentity } from "./helpers/agent-token.mjs";
 const PROFILES = [
   { name: "Implement - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
   {
+    name: "Implement - Gemini",
+    role: "worker",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-low",
+    modeId: "accept-edits",
+    thinkingOptionId: "medium",
+    featureValues: { approvalPolicy: "skip" },
+  },
+  {
     name: "Lead - Gemini",
     role: "worker",
     provider: "antigravity-cli",

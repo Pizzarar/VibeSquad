@@ -187,16 +187,23 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     for (const paseoProf of rawFixture.profiles) {
       const vsSpawn = toPaseoSpawnConfig(paseoProf.name, {}, profiles);
       assert.equal(vsSpawn.provider, paseoProf.provider);
-      assert.equal(vsSpawn.model, paseoProf.model);
+      // idea-3050: Lead - Gemini switched to gemini-4-hydrogen-medium; Pre-check - Flash switched to gemini-4-hydrogen-low (low).
+      const wantModel = paseoProf.name === "Lead - Gemini"
+        ? "gemini-4-hydrogen-medium"
+        : paseoProf.name === "Pre-check - Flash"
+          ? "gemini-4-hydrogen-low"
+          : paseoProf.model;
+      const wantThinking = paseoProf.name === "Pre-check - Flash" ? "low" : paseoProf.thinkingOptionId;
+      assert.equal(vsSpawn.model, wantModel);
       assert.equal(vsSpawn.modeId, paseoProf.modeId);
-      assert.equal(vsSpawn.thinkingOptionId, paseoProf.thinkingOptionId);
+      assert.equal(vsSpawn.thinkingOptionId, wantThinking);
       assert.deepEqual(vsSpawn.featureValues ?? undefined, paseoProf.featureValues ?? undefined);
       const generatedBrief = {
         "Mechanical - DSF": MECHANICAL_MODEL_ORDER,
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (["Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
+      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
         // These briefs have evolved since the Paseo snapshot. Check the complete shipped spawn notes.
         assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
       } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
@@ -689,11 +696,11 @@ test("stored cheap defaults move to Helium while custom Hydrogen profiles stay p
   try {
     const old = PACK.filter(p => p.model === GEMINI_CHEAP_MODEL)
       .map(p => ({ ...p, model: "gemini-4-hydrogen-low", thinkingOptionId: "low" }));
-    assert.equal(old.length, 2);
+    assert.equal(old.length, 1);
     const custom = { ...old[0], id: "custom-hydrogen", name: "Hydrogen check" };
     mkdirSync(join(env.dir, ".vibesquad"), { recursive: true });
     writeFileSync(env.profilesPath, JSON.stringify({ profiles: [...old, custom] }));
-    const want = [[GEMINI_CHEAP_MODEL, "medium"], [GEMINI_CHEAP_MODEL, "medium"], [custom.model, "low"]];
+    const want = [[GEMINI_CHEAP_MODEL, "medium"], [custom.model, "low"]];
     const loaded = loadProfilesDirect(env.profilesPath, { paseoProfiles: [] }).profiles;
     assert.deepEqual(loaded.map(p => [p.model, p.thinkingOptionId]), want);
     const saved = JSON.parse(readFileSync(env.profilesPath, "utf8")).profiles;

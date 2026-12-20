@@ -23,6 +23,7 @@ test("deriveWfArm: the default pack and Tier A Codex model map to their workflow
     "gpt-6.3-astra": "codex",
     "gemini-4-neon": "gemini",
     "gemini-4-hydrogen-low": "flash",
+    "gemini-4-hydrogen-medium": "flash",
     "gemini-helium": "flash",
     "gemini-helium-medium": "flash",
     "deepseek/deepseek-v4-pro": "dsp",
@@ -49,7 +50,7 @@ test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, fa
   assert.equal(deriveWfArm({ provider: "opencode", model: "deepseek/deepseek-v4-pro" }), "dsp");
   assert.equal(deriveWfArm({ model: "deepseek/deepseek-flash" }), "dsf");
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-3.8-flash" }), "flash");
-  for (const model of ["gemini-4-hydrogen", "gemini-4-hydrogen-low", "gemini-4-hydrogen-high", "gemini-helium", "gemini-helium-medium"]) {
+  for (const model of ["gemini-4-hydrogen", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-helium", "gemini-helium-medium"]) {
     assert.equal(deriveWfArm({ provider: "agy", model }), "flash", model);
   }
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-neon-low" }), "gemini");

@@ -29,19 +29,25 @@ export function roleRungs(pool, tier, role, rung, {
     if (mode === "off" || (!explicit && mode === "manual-only")) continue;
     if (writers.length && writers.includes(familyOfProviderModel(pool, model))) continue;
     const fit = rungRow && rungFit(rungRow, tier, role, requestedTier);
+    const rolePreferred = !!rungRow?.preferredFor?.includes(role);
+    const tierPreferred = !!rungRow?.preferredFor?.includes(tier);
     eligible.push({
       model, effort: candidate.effort, row, stakes, tier, requestedTier,
       stakesFit: tier === "top" && !!(stakes && row && rungFit(row, stakes, role)),
       unsupported: !!(modality && row?.modalities && !row.modalities.includes(modality)),
       late: !!row?.lateFor?.includes(role),
       wildcard: fit?.role === "*",
-      preferred: !!(rungRow?.preferredFor?.includes(role) || rungRow?.preferredFor?.includes(tier)),
+      rolePreferred,
+      tierPreferred,
+      preferred: rolePreferred || tierPreferred,
     });
   }
   if (eligible.length > 1) {
     for (const c of eligible) c.cost = spillCost(c.row ?? { id: c.model }, now, lookup);
     eligible.sort((a, b) => Number(a.unsupported) - Number(b.unsupported)
       || Number(b.stakesFit) - Number(a.stakesFit)
+      || Number(b.rolePreferred) - Number(a.rolePreferred)
+      || Number(b.tierPreferred) - Number(a.tierPreferred)
       || compareRoleRank(a, b, role));
   }
   return eligible;
