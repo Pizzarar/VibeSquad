@@ -741,11 +741,11 @@ export function Composer({
           compact={compactOverlordChat}
           config={compactOverlordChat && boringConfig ? {
             model: agent.model || "Default",
-            thinking: boringConfig.thinkingSelect ? agent.thinkingOptionId || "Default" : undefined,
+            thinking: boringConfig.thinkingSelect ? boringConfig.stagedThinking || "Default" : undefined,
             fields: (
               <>
                 <label><span>Model</span>{boringConfig.modelControl}</label>
-                {boringConfig.thinkingSelect && <label><span>Thinking</span>{boringConfig.thinkingSelect}</label>}
+                {boringConfig.thinkingSelect && <label><span>Think</span>{boringConfig.thinkingSelect}</label>}
                 {boringConfig.modelError && <span role="alert">{boringConfig.modelError}</span>}
                 {boringConfig.reloadError && <span role="status">{boringConfig.reloadError}</span>}
               </>

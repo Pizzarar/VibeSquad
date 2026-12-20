@@ -247,10 +247,13 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       const { width, height } = await control.boundingBox();
       assert.ok(width >= 24 && height >= 24);
     }
-    const newModel = await model.locator("option:not([value='__custom__'])").evaluateAll(options =>
-      options.find(option => !option.selected)?.value);
-    assert.ok(newModel);
+    const newModel = "gemini-4-carbon";
+    assert.notEqual(await model.inputValue(), newModel);
     await model.selectOption(newModel);
+    assert.equal(await config.getByText("Think", { exact: true }).count(), 1);
+    assert.equal(await effort.count(), 1);
+    assert.equal(await config.getByRole("combobox").count(), 2);
+    assert.equal(await effort.locator("option[value='high']").count(), 1);
     await effort.selectOption("high");
     assert.ok((await picker.getAttribute("aria-label")).includes(newModel));
     assert.match(await picker.getAttribute("aria-label"), /Thinking: high$/);
