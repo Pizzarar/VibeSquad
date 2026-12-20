@@ -78,11 +78,15 @@ test("launch: agy-claude tierA writer routes medium and launches the -medium sib
 test("launch: Neon with every variant advertised launches the variant of the routed effort", () => {
   const adv = ids("gemini-4-neon");
   for (const stakes of ["tierA-security", "tierA-invariant"]) {
-    for (const role of ["review", "ux-review", "implement", "lead"]) {
+    for (const role of ["review", "ux-review", "implement", "brainstorm"]) {
       const r = route(role, stakes, "antigravity-cli");
       assert.equal(r.model, "gemini-4-neon");
       assert.equal(pickModel(r.model, adv, r.effort), `gemini-4-neon-${r.effort}`, `${role}/${stakes}`);
     }
+    const leadRoute = route("lead", stakes, "antigravity-cli");
+    assert.equal(leadRoute.model, "gemini-4-hydrogen-medium");
+    assert.equal(leadRoute.effort, "medium");
+    assert.equal(pickModel(leadRoute.model, ids("gemini-4-hydrogen"), leadRoute.effort), "gemini-4-hydrogen-medium");
   }
   // No effort keeps the old medium-first pick; an effort the catalog lacks is unavailable, never another effort (r2 H1).
   assert.equal(pickModel("gemini-4-neon", adv), "gemini-4-neon-medium");

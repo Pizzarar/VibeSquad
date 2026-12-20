@@ -123,7 +123,7 @@ test("a Buddy spawns its lane lead by the lead ROLE (profile 'lead'), labelled l
     assert.equal(creates[0].labels.role, "lead");
     assert.equal(creates[0].labels.lead, "feat");
     assert.equal(creates[0].config.provider, "antigravity-cli");
-    assert.equal(creates[0].config.model, "gemini-4-neon");
+    assert.equal(creates[0].config.model, "gemini-4-hydrogen-medium");
     assert.equal(creates[0].config.thinkingOptionId, "medium");
   }
   {

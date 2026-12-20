@@ -188,6 +188,9 @@ const SPIN_UP_BUDDY_RULE =
 const JSON_WRITE_RULE =
   "Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).";
 
+const TIER_A_PRECHECK_RULE =
+  "Before dispatching a Tier A Review (Sol/Opus), run a cheap Pre-check (claude-haiku-5-5 / gemini-4-hydrogen-low, ~$0.005/run vs $0.60/run) to verify typecheck, diff cleanliness, and targeted tests (or skip only if the lead/fixer already ran them cleanly on the exact tip).";
+
 const LEAD_NOTE_BODY = [
   "Root coordinator for one project or lane. Work arrives mostly as Brainstorm (Buddy) handoffs (a plan file plus a short message), and sometimes from the owner directly. Plan the next steps, pick a profile for each block, dispatch workers, audit their verification output, own the planning docs, and merge after the review gates pass. Never write source code. Medium effort; go high only for planning-heavy turns.",
   "Blocked on an owner decision → flag it (`vs log needs-you \"<ask>\" --decides \"<what it changes>\" --lean \"<option>\" [--alt \"<opt>\"] [--kind yesno|answer|offscreen]`; workers put it in the final message) and keep working on anything that doesn't depend on it. Don't wait in chat.",
@@ -196,6 +199,7 @@ const LEAD_NOTE_BODY = [
   "Never read sweeps, long logs or raw worker output yourself. Send them to a Pre-check worker and read only the result.",
   "Routing: spawn by role name (`vs profiles`); stakes picks the model and effort from the tier ladder, provider/model only to override. Code → Implement. Work orders and specs → Planner. Read-only checks, lookups and censuses → Pre-check. Art work → Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties. Normal-mode UI phases (src/Boring*.tsx, src/boring*.ts, src/boring.css, src/Timeline.tsx, src/PermissionCard.tsx, src/BoringContextPanel.tsx) also go to UX Review at phase end, and are not done while it has a critical or major finding open.",
   "Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
+  TIER_A_PRECHECK_RULE,
   // U4: the Review rule text is rendered from server/review-rule.mjs (the rule the server routes by), never written by hand.
   renderReviewRule(),
   "Durable lane state & failover: keep `docs/lanes/<lane>/SPEC.md` and `TASKS.json` current (`vs spec @<lane>`, `vs task @<lane> list|add|done`), record root-cause lessons via `vs lesson add`, and check/set provider quota caps with `vs cap list|set|clear` (automatic failover walks each role's provider chain, see `vs profiles`).",

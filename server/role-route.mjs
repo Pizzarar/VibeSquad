@@ -68,7 +68,7 @@ const packPins = DEFAULT_PACK_PROFILES.filter(p => Object.hasOwn(LEGACY_PROFILE_
 const pin = p => ({ provider: p.provider, model: p.model, effort: p.thinkingOptionId, modeId: p.modeId });
 export const LEGACY_HOP_PROFILES = deepFreeze({
   ...Object.fromEntries(packPins.map(p => [p.name, pin(p)])),
-  "Implement - Gemini (trial)": pin(packPins.find(p => p.name === "Lead - Gemini")),
+  "Implement - Gemini (trial)": pin(packPins.find(p => p.name === "Brainstorm - Gemini")),
 });
 
 // Only shipped pins can replay an old profile hop. Walk the registry in historical role
@@ -89,7 +89,7 @@ function legacyVia(name, role) {
       || (["Audit - DSF", "Scout - Flash"].includes(name) && byRole("implement"))
       || byRole(source)
       || (role.startsWith("art-") && candidates.find(p => LEGACY_PROFILE_ROLES[p.name].startsWith("art-")))
-      || byRole("implement") || byRole("lead");
+      || byRole("implement") || byRole("brainstorm") || byRole("lead");
     if (profile) via.push(profile.name);
   }
   return via;
@@ -342,15 +342,18 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     .map(h => ({ ...h, model: migrateProviderModelId(h.provider, h.model) }));
   const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
     && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
-  // medium-all (owner 12-19): the shared top rung carries /high for writers and reviewers alike. Coordinators take the
-  // registry coordinator.effort (the role's mode); tierA writers drop to medium; tierA Review/UX Review keep high.
+  // medium-all (owner 12-19) + idea-3050 (owner 12-20): the shared top rung carries /high for writers and reviewers alike.
+  // Coordinators take the registry coordinator.effort (the role's mode); tierA writers and all default Implement/fix turns
+  // drop /high to medium (reserving high for explicit escalation); tierA Review/UX Review keep high.
   // r2 H1: applied to the availability check too (choice / pinned below), so the variant looked up is the one launched.
   const modeOf = pool => roleDef?.modes?.[pool] ?? (ROUTE_POOLS[pool] ? roleDef?.modes?.[ROUTE_POOLS[pool].runner] : undefined) ?? {};
   const launchEffort = (pool, rungEffort) => {
-    const topHigh = rungEffort === "high" && tier === "top";
+    const eff = rungEffort ?? modeOf(pool).effort;
+    const topHigh = eff === "high" && tier === "top";
     return topHigh && coordinator ? modeOf(pool).effort ?? "medium"
-      : topHigh && forced && !REVIEW_ROLES.has(found?.key) ? "medium"
-      : rungEffort ?? modeOf(pool).effort;
+      : topHigh && !REVIEW_ROLES.has(found?.key) ? "medium"
+      : found?.key === "implement" && eff === "high" ? "medium"
+      : eff;
   };
   const checkEffort = (pool, rungEffort) => exEffort || launchEffort(pool, rungEffort);
   const callerPool = callerModel && spawnFamily(callerModel.provider, callerModel.model);

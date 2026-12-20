@@ -21,13 +21,14 @@ import { A, C, CAP_SETS, GOLDEN, O, TODAY_FIXTURE, USER_PROFILES, pick, row, tod
 const OPUS_MED = row(C, "claude-opus-5-5", "medium", "auto");
 const SONNET_MED = row(C, "claude-sonnet-5-5", "medium", "auto");
 const NEON_AE = row(A, "gemini-4-neon", "medium", "accept-edits");
+const HYD_AE = row(A, "gemini-4-hydrogen-medium", "medium", "accept-edits");
 const NEON_DEF = row(A, "gemini-4-neon", "medium", "default");
 const DSP = row(O, "deepseek/deepseek-v4-pro", "high", "build");
 const AGY = "agy-claude"; // R10: Claude on agy, walked just before direct claude by worker roles
 
 // Failover golden (normal stakes): [name, caps, expected]. Own provider capped, then own + the first hop's provider.
 const FAILOVER_GOLDEN = [
-  ["Lead - Claude", [C], NEON_AE],
+  ["Lead - Claude", [C], HYD_AE],
   ["Lead - Claude", [C, A], DSP],
   ["Lead - Gemini", [A], OPUS_MED],
   ["Lead - Gemini", [A, C], DSP],
@@ -79,7 +80,7 @@ test("bare coordinator aliases prefer Gemini and fall back to lane-specific Clau
   for (const [alias, role] of [["Lead", "Lead"], ["Brainstorm", "Brainstorm"], ["Buddy", "Brainstorm"]]) {
     for (const [lane, suffix, model] of [["usage", "Sonnet", "claude-sonnet-5-5"], ["vibesquad", "Claude", "claude-opus-5-5"]]) {
       const r = resolveRoute({ role: alias, lane, stakes: "normal" });
-      assert.deepEqual(pick(r), NEON_AE, alias);
+      assert.deepEqual(pick(r), role === "Lead" ? HYD_AE : NEON_AE, alias);
       assert.deepEqual([r.reason, r.legacy, r.alias], ["legacy-name", `${role} - Gemini`, alias]);
       assert.equal(resolveRoute({ role: alias, lane, caps: [A] }).model, model, suffix);
     }
@@ -174,7 +175,7 @@ test("Art Painter uses Neon and mid-tier failover at normal stakes, and the top 
 test("done check: capped claude + Lead -> antigravity top rung", () => {
   for (const caps of [[C], new Set(["anthropic"]), { claude: true, opencode: false }]) {
     const r = resolveRoute({ role: "lead", stakes: "normal", caps });
-    assert.deepEqual(pick(r), row(A, "gemini-4-neon", "medium", "accept-edits"));
+    assert.deepEqual(pick(r), row(A, "gemini-4-hydrogen-medium", "medium", "accept-edits"));
     assert.deepEqual([r.tier, r.reason, r.capped], ["top", "default", false]);
   }
 });
@@ -308,7 +309,7 @@ test("R1: ROLE_TABLE.providers reads the role-keyed failover chains; old-name ch
   assert.deepEqual(ROLE_PROVIDER_CHAINS["work-order"], [A, C, "codex", "opencode-go"]);
   // Old names keep their own hop tables (read-only until R5): unchanged by the role table.
   assert.equal(COUNTERPART_PROFILES["Work Order - DSP"], "Implement - Sonnet");
-  assert.deepEqual(ROLE_FAILOVER_CHAINS["Implement - Sonnet"], ["Lead - Gemini", "Work Order - DSP"]);
+  assert.deepEqual(ROLE_FAILOVER_CHAINS["Implement - Sonnet"], ["Brainstorm - Gemini", "Work Order - DSP"]);
 });
 
 test("unknown role -> null; unknown role with an explicit provider still routes", () => {
@@ -322,7 +323,7 @@ test("all providers capped -> first preference kept, reason all-capped, capped=t
   const r = resolveRoute({ role: "review", caps: [A, AGY, C, O, "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });
   assert.deepEqual([r.provider, r.model, r.reason, r.capped], [A, "gemini-4-neon", "all-capped", true]);
   const l = resolveRoute({ role: "Lead - Gemini", caps: [A, C, O] });
-  assert.deepEqual([pick(l), l.reasons, l.capped], [NEON_AE, ["legacy-name", "all-capped"], true]);
+  assert.deepEqual([pick(l), l.reasons, l.capped], [row(A, "gemini-4-hydrogen-medium", "medium", "accept-edits"), ["legacy-name", "all-capped"], true]);
 });
 
 test("ladder inputs are honoured and the resolver never mutates them", () => {
@@ -400,7 +401,7 @@ test("R1: planner role (mid, Gemini first) and work-order hidden from listings w
   // old names keep their exact routing; only the role stamp moved implement -> planner
   assert.equal(resolveRoute({ role: "Spec - Opus" }).role, "planner");
   assert.equal(resolveRoute({ role: "Spec - Opus" }).model, "claude-opus-5-5");
-  assert.equal(resolveRoute({ role: "Planner - Sonnet", caps: [C] }).hop, "Lead - Gemini");
+  assert.equal(resolveRoute({ role: "Planner - Sonnet", caps: [C] }).hop, "Brainstorm - Gemini");
   // work-order: still resolves, but a listing leaves it out
   assert.equal(resolveRoute({ role: "Work Order" }).provider, A);
   assert.equal(isHiddenRole("work-order"), true);

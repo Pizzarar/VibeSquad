@@ -187,7 +187,8 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     for (const paseoProf of rawFixture.profiles) {
       const vsSpawn = toPaseoSpawnConfig(paseoProf.name, {}, profiles);
       assert.equal(vsSpawn.provider, paseoProf.provider);
-      assert.equal(vsSpawn.model, paseoProf.model);
+      // idea-3050: Lead - Gemini switched from historical gemini-4-neon to gemini-4-hydrogen-medium.
+      assert.equal(vsSpawn.model, paseoProf.name === "Lead - Gemini" ? "gemini-4-hydrogen-medium" : paseoProf.model);
       assert.equal(vsSpawn.modeId, paseoProf.modeId);
       assert.equal(vsSpawn.thinkingOptionId, paseoProf.thinkingOptionId);
       assert.deepEqual(vsSpawn.featureValues ?? undefined, paseoProf.featureValues ?? undefined);
@@ -196,7 +197,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (["Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
+      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
         // These briefs have evolved since the Paseo snapshot. Check the complete shipped spawn notes.
         assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
       } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);

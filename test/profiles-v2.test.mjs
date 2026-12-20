@@ -34,7 +34,7 @@ const USER_PROFILES = FIXTURE_DATA.profiles;
 // The routing oracle reads the file as the server sees it after the N1 load-time migration (gemini-4-argon -> gemini-4-neon,
 // server/profiles.mjs migrateRetiredProfileModels); the raw fixture stays the v2-migration input.
 const LIVE_PROFILES = USER_PROFILES.map(p => {
-  const model = migrateModelId(p.model);
+  const model = p.name === "Lead - Gemini" ? "gemini-4-hydrogen-medium" : migrateModelId(p.model);
   return { ...p, model, thinkingOptionId: model === "gemini-helium-medium" ? "medium" : p.thinkingOptionId };
 });
 
@@ -94,7 +94,7 @@ function today(name, caps, stakes) {
   // filters by role fit and can refuse while the route preview still has a hop.
   let fallback;
   if (caps.includes(C) && caps.includes(A) && name.endsWith(" - DSP")) {
-    fallback = "Lead - Gemini";
+    fallback = "Brainstorm - Gemini";
   } else if (caps.includes(C) && caps.includes(A) && name.endsWith(" - DSF")) {
     fallback = name === "Audit - DSF" ? "Scout - Flash" : "Pre-check - Flash";
   } else if (caps.includes(C) && !caps.includes(A) && name === "UX Reviewer - Opus") {

@@ -12,7 +12,7 @@ export const O = "opencode";
 // (trial)" exists only in the user file.
 export const GOLDEN = [
   ["Lead - Claude", "lead", C, "claude-opus-5-5", "medium", "auto"],
-  ["Lead - Gemini", "lead", A, "gemini-4-neon", "medium", "accept-edits"],
+  ["Lead - Gemini", "lead", A, "gemini-4-hydrogen-medium", "medium", "accept-edits"],
   ["Brainstorm - Claude", "brainstorm", C, "claude-opus-5-5", "medium", "auto"],
   ["Brainstorm - Gemini", "brainstorm", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Implement - Sonnet", "worker", C, "claude-sonnet-5-5", "medium", "auto"],
@@ -64,6 +64,11 @@ export function today(name, caps, stakes) {
     return today("Implement - Sonnet", [], stakes);
   }
   let model = pinnedModel === "gemini-4-neon-low" ? "gemini-helium-medium" : pinnedModel;
+  // idea-3050 (owner 12-20): Gemini Lead default rung switched from gemini-4-neon to gemini-4-hydrogen-medium.
+  const isTierA = typeof stakes === "string" && stakes.startsWith("tierA-");
+  if (provider === A && model === "gemini-4-neon" && !isTierA && LEAD_GEMINI_HOP_NAMES.has(name)) {
+    model = "gemini-4-hydrogen-medium";
+  }
   if (stakes === "mechanical" && provider === C) {
     if (pinnedModel !== A2_CLAUDE_MECHANICAL_FROM || effort !== "low") {
       throw new Error(`A2 delta: pinned claude mechanical row for ${name} caps=[${caps}] is ${pinnedModel}/${effort}, not Sonnet/low`);
@@ -72,9 +77,10 @@ export function today(name, caps, stakes) {
   }
   // medium-all r2 H2 (owner 12-19): a legacy writer / coordinator name at tierA-* drops the old ladder's /high to medium;
   // legacy Review names keep high.
-  const tierAWriterHigh = typeof stakes === "string" && stakes.startsWith("tierA-") && effort === "high" && !LEGACY_REVIEW_NAMES.has(name);
+  const tierAWriterHigh = isTierA && effort === "high" && !LEGACY_REVIEW_NAMES.has(name);
   return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : tierAWriterHigh ? "medium" : effort, modeId };
 }
+const LEAD_GEMINI_HOP_NAMES = new Set(["Lead", "Lead - Claude", "Lead - Gemini", "Lead - Opus", "Builder - Gemini"]);
 const LEGACY_REVIEW_NAMES = new Set(["Review - Gemini", "Review - Sonnet", "Reviewer - Gemini", "Reviewer", "UX Reviewer - Opus"]);
 
 // A2 (idea-986): old names that pin DeepSeek (server/spawn-route.mjs LEGACY_DEEPSEEK_PIN_ROUTES; "Coder" reaches

@@ -43,6 +43,10 @@ All of `AGENTS.md` still applies to the Lead. These rules only add to it.
    **Pre-check first (Level 2, optional).** A cheap read-only checker reads the report before the Lead
    does: raw output present, `git diff --stat` files match the scope, the commit exists on the branch,
    test counts present. On FAIL the Lead bounces it without reading it in full.
+   **Tier A Review Pre-check (advisory).** Before dispatching a Tier A Review (Sol/Opus), run a cheap
+   Pre-check (`claude-haiku-5-5` / `gemini-4-hydrogen-low`, ~$0.005/run vs $0.60/run) to verify
+   typecheck, diff cleanliness, and targeted tests (or skip only if the lead/fixer already ran them
+   cleanly on the exact tip).
 6. **No overlapping workers.** Never run two workers on overlapping files at once. Each gets its own
    branch/worktree. Before each dispatch, list the block's files and check them against every running
    block. Start with 1-2 parallel workers and add more only when the file check keeps conflicts at zero.
