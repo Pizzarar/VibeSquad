@@ -29,7 +29,7 @@ const leaveProject = {
 async function checkTopbar(header) {
   const problems = await header.evaluate(root => {
     const actions = root.querySelector(".boring-topbar-actions");
-    const buttons = [...actions.children];
+    const buttons = [...actions.querySelectorAll("button")];
     const expectedLast = "crunch-toggle";
     const errors = [];
     const summary = () => [...root.querySelectorAll(".boring-topbar-lead > *, .boring-topbar-switcher, .boring-topbar-switcher > button, .boring-topbar-actions, .boring-topbar-actions > button")].map(el => [el.textContent.trim().slice(0, 35), Math.round(el.getBoundingClientRect().width)]);
@@ -157,7 +157,7 @@ for (const theme of ["dark", "light"]) {
           await page.keyboard.press("Escape");
           await project(main.name);
           await page.getByTestId("boring-lane-row-ui-bois").locator(".boring-project-lane-head .boring-lane-cell").click();
-          for (const id of ["boring-direction-chip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-split-toggle", "boring-details-toggle", "crunch-toggle"]) {
+          for (const id of ["boring-direction-chip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-split-toggle", "boring-details-toggle", "crunch-toggle", "lane-controller-flip-btn"]) {
             await header.getByTestId(id).waitFor();
           }
           assert.equal(await page.locator("html").getAttribute("data-theme"), theme);

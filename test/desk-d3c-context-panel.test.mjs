@@ -41,7 +41,8 @@ test("AgentDrawer: Normal mounts the panel and hides the inner RightDock; Psycho
 test("Workers/Plan/Feed sources: live workers, pinned todo, lane log", () => {
   assert.match(panel, /boringWorkerIsLive/);
   assert.match(panel, /findPinnedTodo/);
-  assert.match(panel, /__vibesquad\/log\?team=/);
+  assert.match(panel, /const query = new URLSearchParams\(\{ team: teamId, lane: laneId \}\);/);
+  assert.match(panel, /fetch\(`\/__vibesquad\/log\?\$\{query\}`\)/);
 });
 
 test("header role subtitle is sentence case", () => {

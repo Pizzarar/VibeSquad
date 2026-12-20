@@ -1749,6 +1749,13 @@ html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topba
   html[data-vibe="boring"] .boring-topbar:has(.project-tabs) .project-tabs .boring-switch-pill { padding-inline: 1px; }
 }
 
+/* The owner lane flip needs the compact action spacing before the other Classic controls do. */
+@container boring-main (1330px < width <= 1550px) {
+  html[data-vibe="boring"] .boring-topbar:has([data-testid="lane-controller-flip-btn"]) { gap: 6px; padding-inline: 8px; }
+  html[data-vibe="boring"] .boring-topbar:has([data-testid="lane-controller-flip-btn"]) .boring-topbar-actions { gap: 4px; }
+  html[data-vibe="boring"] .boring-topbar:has([data-testid="lane-controller-flip-btn"]) .boring-topbar-actions .boring-switch-pill { padding-inline: 4px; }
+}
+
 /* Let the Classic workspace content participate directly in the main flex layout. */
 html[data-vibe="boring"] .boring-frame-content { display: contents; }
 /* Station navigation sits above the workspace. */
