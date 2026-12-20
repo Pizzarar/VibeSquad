@@ -794,3 +794,38 @@ test("idea-2992 R3 M1: write-time Overlord stamp rejects pending handoff success
   );
   assert.equal(posts.length, 0);
 });
+
+// Round 3 L1: hook must ignore legacy `lead` label as a lane hint (matching runner-backend/runner).
+test("idea-2992 R3 L1: hook ignores legacy lead label so override scope/audit matches runner lane", async t => {
+  const bkLane = "bk-l1";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const overlordCaller = { id: "rn-hub-caller", role: "lead", lane: team, team, overlord: true };
+  const { create, posts, setPaseo } = rig(t, overlordCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  // Legacy `lead` label is stripped by the runner (child lands on hub lane `team`, not `bk-l1`).
+  // Hook must ignore `labels.lead` and bind audit/scope to `caller.lane` (`team`), not `bk-l1`.
+  await create({
+    config: { cwd, provider, model, title: "Review L1" },
+    labels: { team, lead: bkLane, profile: "Review", "vs.override-reason": reason },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].meta.lane, undefined);
+  assert.match(audit().at(-1).text, new RegExp(`lane=${team}\\b`));
+  assert.doesNotMatch(audit().at(-1).text, new RegExp(`lane=${bkLane}\\b`));
+
+  // Real `lane` label (forwarded by runner-backend) is honored for Overlord.
+  await create({
+    config: { cwd, provider, model, title: "Review L1 real lane" },
+    labels: { team, lane: bkLane, profile: "Review", "vs.override-reason": reason },
+  });
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].meta.lane, bkLane);
+  assert.match(audit().at(-1).text, new RegExp(`lane=${bkLane}\\b`));
+});
