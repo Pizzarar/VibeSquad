@@ -361,6 +361,9 @@ test('Grok Review in default mode allows reads and tests, denies edits, checkout
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git status && git log --oneline -3 && git diff HEAD~1' } },
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'npx tsc --noEmit 2>/dev/null' } },
     { kind: 'read', title: 'read_file', rawInput: { path: 'README.md' } },
+    // idea-2832 slice 2: validated GET fetch and titled read commands (omitted kind) pass; explicit null/empty/unknown kind fails closed.
+    { kind: 'fetch', title: 'web', rawInput: { url: 'https://example.com', method: 'GET' } },
+    { title: 'run_terminal_command', rawInput: { command: 'git status' } },
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git commit -am fix' } },
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'cd sub && git -C .. add -A' } },
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git push origin HEAD' } },
@@ -368,9 +371,9 @@ test('Grok Review in default mode allows reads and tests, denies edits, checkout
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'rm -rf server' } },
     { kind: 'edit', title: 'ApplyPatchInput' },
     { kind: 'write', title: 'write_file', rawInput: { path: 'x.js' } },
-    // 1219C-G review M1: only read/search/execute kinds are granted; a missing tool call or an unknown kind is denied.
+    // 1219C-G review M1 / idea-2832 slice 2: only read/search/execute/validated-fetch kinds are granted; missing, null, empty, or unknown kinds are denied.
     undefined, {}, { kind: 'unknown', title: 'future_tool' }, { kind: 'fetch', title: 'web' }, { kind: 'other', title: 'x' },
-    { title: 'run_terminal_command', rawInput: { command: 'git status' } },
+    { kind: null, title: 'run_terminal_command', rawInput: { command: 'git status' } },
     // L2: every command shape the tool-call log reads is judged; an execute with no readable command is denied.
     { kind: 'execute', title: 'run_terminal_command', rawInput: { CommandLine: 'git commit -am x' } },
     { kind: 'execute', title: 'run_terminal_command', rawInput: { cmd: 'echo x > out.txt' } },
@@ -388,7 +391,7 @@ test('Grok Review in default mode allows reads and tests, denies edits, checkout
     { kind: 'execute', title: 'run_terminal_command', rawInput: 'git diff HEAD' },
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: ['git', 'show', 'HEAD:a b'] } },
   );
-  const allowed = 8;
+  const allowed = 10;
   const { start, messages, events, home } = fixture(t, { roleModes: null, tools });
   assert.equal(git(home, ['init', '-q']).status, 0);
   const handle = start(review);

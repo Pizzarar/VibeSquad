@@ -675,7 +675,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
 export function toolCommandText(tool) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
   if (typeof input === 'string') return input.trim() ? input : null;
-  const raw = input?.command ?? input?.CommandLine ?? input?.cmd;
+  const raw = input?.command ?? input?.CommandLine ?? input?.Command ?? input?.cmd;
   if (Array.isArray(raw) && raw.length && raw.every((w) => typeof w === 'string')) {
     return raw.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`)).join(' ');
   }
@@ -695,6 +695,20 @@ export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, 
     ...(Array.isArray(tool.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])]);
 }
 
+/** idea-2832: a Review / UX Review worker (any family) or a read-only worker (Grok Review/Pre-check): VS_GIT_READ_ONLY=1
+ * (set by the ACP adapter for `readOnlyWorker` providers), or a review `VS_PROFILE` with `VS_ROLE=worker` (set by
+ * `runner.mjs` `agentEnv`). Hook and `$SHELL` gate processes inherit that env. */
+export function isReviewWorkerEnv(env = process.env) {
+  if (String(env?.VS_GIT_READ_ONLY ?? '') === '1') return true;
+  return isReviewProfile(env?.VS_PROFILE) && String(env?.VS_ROLE ?? '').trim().toLowerCase() === 'worker';
+}
+
+/** Review and UX Review profile names ('Review', 'Review - Gemini', 'UX Review', 'UX Reviewer - Opus', 'Reviewer', ...). */
+export function isReviewProfile(profile) {
+  const norm = String(profile ?? '').normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  return /^(?:ux ?)?review(?:er)?(?:\s|$)/.test(norm);
+}
+
 export function workerToolRefusal(tool, cwd = process.cwd(), env = process.env) {
   return sourceToolRefusal(tool, cwd, env, recordChecker(env));
 }
@@ -703,8 +717,96 @@ const REVIEW_WRITE_TOOL = /^(edit|delete|move|write|multiedit|notebookedit|apply
 
 const READ_ONLY_GATE_ENV = /VS_GIT_(READ_ONLY|GUARD_NODE)/i;
 
-/** ACP tool kinds a readOnlyWorker may be granted (1219C-G review M1). Any other kind, or none, is denied. */
-export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute']);
+// Tool names (Claude, Codex, agy, Grok/opencode ACP titles) -> the ACP kind the Review policy judges them as.
+const TOOL_KIND = new Map([
+  ...['execute', 'bash', 'powershell', 'run_command', 'shell', 'shell_exec', 'run_terminal_command', 'exec_command', 'local_shell'].map(n => [n, 'execute']),
+  ...['edit', 'write', 'multiedit', 'notebookedit', 'apply_patch', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content',
+    'multi_replace_file_content', 'search_replace', 'str_replace', 'create_file'].map(n => [n, 'edit']),
+  ...['delete', 'delete_file', 'remove_file'].map(n => [n, 'delete']),
+  ['move', 'move'],
+  ...['read', 'read_file', 'view_file', 'notebookread', 'cat'].map(n => [n, 'read']),
+  ...['search', 'grep', 'glob', 'grep_search', 'find_by_name', 'list_dir', 'ls', 'codebase_search'].map(n => [n, 'search']),
+  ...['fetch', 'webfetch', 'read_url_content', 'web_fetch', 'websearch', 'web_search', 'search_web'].map(n => [n, 'fetch']),
+]);
+const READ_METHODS = new Set(['GET', 'HEAD']);
+const FETCH_ALLOWED_KEYS = new Set(['url', 'method', 'format', 'timeout', 'prompt']);
+const COMMAND_INPUT_KEYS = ['command', 'cmd', 'CommandLine', 'Command'];
+
+/** The kind a tool request is judged as: an explicit ACP kind is authoritative (an unknown, null, or empty kind fails closed
+ * and cannot be reclassified by tool_name/name/title); only when kind is omitted (undefined / key absent) do we fall back
+ * to command-bearing input (-> 'execute') and then tool_name/name/title (idea-2832 H4/M1/M2). */
+export function reviewToolKind(tool) {
+  if (!tool || typeof tool !== 'object') return undefined;
+  if (Object.hasOwn(tool, 'kind') && tool.kind !== undefined) {
+    const declared = typeof tool.kind === 'string' ? tool.kind.trim().toLowerCase() : '';
+    return TOOL_KIND.has(declared) ? TOOL_KIND.get(declared) : (declared || 'other');
+  }
+  const input = tool.tool_input ?? tool.args ?? tool.rawInput;
+  if (input && typeof input === 'object' && !Array.isArray(input)
+    && COMMAND_INPUT_KEYS.some((key) => Object.hasOwn(input, key) && input[key] !== undefined)) {
+    return 'execute';
+  }
+  for (const n of [tool.tool_name, tool.name, tool.title]) {
+    const k = typeof n === 'string' ? TOOL_KIND.get(n.trim().toLowerCase()) : undefined;
+    if (k) return k;
+  }
+  return undefined;
+}
+
+/** Hardened ACP fetch validation for Review workers: requires an object input with only allowlisted scalar top-level keys
+ * (`url`, `method`, `format`, `timeout`, `prompt`), no duplicate keys or nested objects/arrays, an optional GET/HEAD method
+ * (omitted defaults to GET), and an explicit HTTP(S) URL with a hostname and no embedded credentials. */
+export function reviewFetchRefusal(tool) {
+  const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return 'vs review read-only: refused a fetch request with missing or unrecognized input.';
+  }
+  const seen = new Set();
+  let rawUrl;
+  let rawMethod;
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined) continue;
+    const norm = key.toLowerCase();
+    if (!FETCH_ALLOWED_KEYS.has(norm)) {
+      return `vs review read-only: refused a fetch request with disallowed field \`${key.slice(0, 40)}\` (allowed: ${[...FETCH_ALLOWED_KEYS].join(', ')}).`;
+    }
+    if (seen.has(norm)) {
+      return `vs review read-only: refused a fetch request with duplicate \`${norm}\` field.`;
+    }
+    seen.add(norm);
+    if (value === null || typeof value === 'object') {
+      return `vs review read-only: refused a fetch request with non-scalar value in \`${key.slice(0, 40)}\`.`;
+    }
+    if (norm === 'url') rawUrl = value;
+    if (norm === 'method') rawMethod = value;
+  }
+  let method = 'GET';
+  if (rawMethod !== undefined) {
+    if (typeof rawMethod !== 'string' || !rawMethod.trim()) {
+      return 'vs review read-only: refused a fetch request with an invalid HTTP method (must be GET or HEAD).';
+    }
+    method = rawMethod.trim().toUpperCase();
+  }
+  if (!READ_METHODS.has(method)) {
+    return `vs review read-only: refused a ${method} fetch (a network post). Reviewers may fetch (GET/HEAD) but never send; put it in your report.`;
+  }
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return 'vs review read-only: refused a fetch request with no explicit HTTP(S) URL.';
+  }
+  const trimmedUrl = rawUrl.trim();
+  let parsed;
+  try { parsed = new URL(trimmedUrl); } catch { parsed = null; }
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    return `vs review read-only: refused a fetch request with an invalid or non-HTTP(S) URL (\`${trimmedUrl.slice(0, 80)}\`).`;
+  }
+  if (parsed.username || parsed.password) {
+    return 'vs review read-only: refused a fetch request with embedded URL credentials.';
+  }
+  return null;
+}
+
+/** ACP tool kinds a readOnlyWorker may be granted (1219C-G review M1; idea-2832 slice 2 adds validated fetch). Any other kind, or none, is denied. */
+export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute', 'fetch']);
 
 // idea-2839: the ACP permission answer for a readOnlyWorker run (Grok Review/Pre-check in default mode). Fails closed: only
 // the REVIEW_TOOL_KINDS are granted (a missing tool call or an unknown kind is denied). Shell reads and tests run; file edit
@@ -713,10 +815,11 @@ export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute']);
 // Only what reaches session/request_permission is judged: the read-only git shim (applyReadOnlyGitShim) covers git run without asking.
 // `protect` (tests): readOnlyProtectedPaths options ({ execPath, shimDir }); the adapter uses the loaded runner's own.
 export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env, protect = {}) {
-  const kind = tool && typeof tool === 'object' ? (tool.kind ?? tool.tool_name ?? tool.name) : undefined;
+  const kind = reviewToolKind(tool);
   if (!REVIEW_TOOL_KINDS.includes(kind)) {
-    return `vs review read-only: refused a \`${typeof kind === 'string' && kind ? kind.slice(0, 40) : 'missing'}\` tool request. Review and Pre-check workers may only read, search and run commands.`;
+    return `vs review read-only: refused a \`${typeof kind === 'string' && kind ? kind.slice(0, 40) : 'missing'}\` tool request. Review and Pre-check workers may only read, search, fetch (GET/HEAD) and run commands.`;
   }
+  if (kind === 'fetch') return reviewFetchRefusal(tool);
   if (kind === 'execute' && !toolCommandText(tool)) {
     return 'vs review read-only: refused a shell request with no readable command.';
   }
