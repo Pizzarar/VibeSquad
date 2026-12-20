@@ -50,6 +50,12 @@ function Tile({ label, value, title }: { label: string; value: string | number |
   </div>;
 }
 
+function AgentMark({ agent }: { agent: string }) {
+  return <span className="shell-v2-track-agent-mark" aria-hidden="true" title={agent}>
+    {Array.from(agent.trim())[0]?.toUpperCase() ?? "?"}
+  </span>;
+}
+
 function Segments({ slot, expanded = false }: { slot: Exclude<CockpitSlot, ProposedSlot>; expanded?: boolean }) {
   return <span className="shell-v2-slot-segments" data-expanded={expanded || undefined} aria-hidden={!expanded || undefined}>
     {slot.segments.map(segment => <span key={segment.label} data-tone={segment.tone} title={segment.label}
@@ -77,7 +83,9 @@ function SlotDetail({ slot, onApprove }: { slot: CockpitSlot; onApprove: (slot: 
   }[slot.state];
   return <div className="shell-v2-slot-detail">
     {slot.state === "active" && <Segments slot={slot} expanded />}
-    {slot.now.length ? slot.now.map(row => <div className="shell-v2-agent-now" key={row.agent}><b>{row.agent}</b><span>{row.text}</span></div>)
+    {slot.now.length ? slot.now.map(row => <div className="shell-v2-agent-now" key={row.agent}>
+      <AgentMark agent={row.agent} /><b>{row.agent}</b><span>{row.text}</span>
+    </div>)
       : <p>{detail}</p>}
   </div>;
 }
@@ -124,11 +132,13 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const scope = project?.name ?? "all projects";
   const empty = track.slots.length === 0;
   const loadError = owner && feed.error && !feed.status;
+  const kickoffLabel = `kickoff scope above, ${track.growth} added since`;
   const spendTop = track.agentSpend[0]?.usd || 1;
   const titleId = useId();
   return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
     data-empty={empty || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
     <div className="shell-v2-track-heading">
+      <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}>Promise track</h2>
       <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>
     </div>
@@ -154,7 +164,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       {pending.error && <button type="button" onClick={pending.refresh}>Retry proposals</button>}
     </div>}
     {!empty && <ol className="shell-v2-slots" aria-label="Promise cards" onKeyDown={moveSlotFocus}>
-      {track.kickoffAfter === null && (track.growth ?? 0) > 0 && <li className="shell-v2-kickoff">Kickoff scope above · {track.growth} added since</li>}
+      {track.kickoffAfter === null && (track.growth ?? 0) > 0 && <li className="shell-v2-kickoff">{kickoffLabel}</li>}
       {track.slots.map((slot, index) => {
         const expanded = slot.state === "proposed" ? !selected && proposalKey === slot.key : selected === slot.work.workId;
         const projectId = slot.state === "proposed" ? slot.row.teamId : slot.work.project;
@@ -170,20 +180,24 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           }
         };
         return <Fragment key={slot.key}>
-          <li className="shell-v2-slot" data-state={slot.state} data-open={expanded || undefined}>
+          <li className="shell-v2-slot shell-v2-track-row" data-state={slot.state}
+            data-review={slot.state === "active" && slot.segments.some(segment => segment.tone === "review") || undefined} data-open={expanded || undefined}>
             <button type="button" className="shell-v2-slot-toggle" data-testid="shell-v2-promise-slot" aria-expanded={expanded}
               aria-label={`${slot.title} · ${location} · ${slot.label}`} title={`${slot.title} · ${location}`} onClick={toggle}>
               <span className="shell-v2-slot-number" aria-hidden="true">{index + 1}</span>
               <span className="shell-v2-slot-title">{slot.title}</span>
               {expanded ? <span className="shell-v2-slot-chip">{slot.label}</span>
-                : slot.state === "proposed" ? <span>{slot.cost === null ? "Cost —" : formatUsd(slot.cost)}</span>
+                : slot.state === "proposed" ? <span className="shell-v2-slot-meta">{slot.cost === null ? "Cost —" : formatUsd(slot.cost)}</span>
                 : slot.state === "later" || slot.state === "held" || slot.state === "parked" || slot.state === "ready" || slot.state === "unknown"
-                  ? <span>{slot.label}</span>
-                  : <Segments slot={slot} />}
+                  ? <span className="shell-v2-slot-meta">{slot.label}</span>
+                  : <>
+                    {slot.now.map(row => <AgentMark key={row.agent} agent={row.agent} />)}
+                    <Segments slot={slot} />
+                  </>}
             </button>
             {expanded && <SlotDetail slot={slot} onApprove={setApproval} />}
           </li>
-          {track.kickoffAfter === slot.key && <li className="shell-v2-kickoff">Kickoff scope above · {track.growth} added since</li>}
+          {track.kickoffAfter === slot.key && <li className="shell-v2-kickoff">{kickoffLabel}</li>}
         </Fragment>;
       })}
     </ol>}
@@ -194,11 +208,14 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       <div className="shell-v2-spend-head"><h3>Spend</h3><span>
         {track.usd === null ? "—" : formatUsd(track.usd)}{track.capUsd !== null && ` of ${formatUsd(track.capUsd)}`}
       </span></div>
-      {track.agentSpend.length ? track.agentSpend.map(row => <div className="shell-v2-agent-spend" key={row.agent}>
-        <span title={row.agent}>{row.agent}</span>
-        <meter min={0} max={spendTop} value={row.usd} aria-label={`${row.agent} spend`} />
-        <span>{formatUsd(row.usd)}</span>
-      </div>) : <p>Per-agent spend unavailable</p>}
+      {track.agentSpend.length ? <div className="shell-v2-track-agents">
+        {track.agentSpend.map(row => <div className="shell-v2-agent-spend" key={row.agent}>
+          <AgentMark agent={row.agent} />
+          <span className="shell-v2-agent-name" title={row.agent}>{row.agent}</span>
+          <meter min={0} max={spendTop} value={row.usd} aria-label={`${row.agent} spend`} />
+          <span className="shell-v2-agent-cost">{formatUsd(row.usd)}</span>
+        </div>)}
+      </div> : <p>Per-agent spend unavailable</p>}
     </footer>}
     {approval && owner && <ApprovalDialog slot={approval} close={() => setApproval(null)}
       refresh={() => { pending.refresh(); feed.refresh(); }} />}

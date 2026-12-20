@@ -104,6 +104,12 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-promise-slot").first().waitFor();
         assert.equal(await page.locator('[data-metric="Cards"] b').innerText(), "2/5");
         assert.equal(await id("shell-v2-promise-slot").count(), 5);
+        if (viewport.width === 1440) {
+          const tiles = id("shell-v2-track").locator(".shell-v2-tile");
+          const heights = await tiles.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+          assert.equal(heights.length, 7);
+          assert.ok(heights.every(height => height <= 46), `Track tiles should fit two lines at 1440px: ${heights}`);
+        }
         await frame.locator(".shell-v2-transport-spend").getByText("Spend $313 / $600", { exact: true }).waitFor();
         assert.equal(await id("boring-station-bar").count(), 0);
         // The frame and the bar fit the window: nothing scrolls sideways or is clipped.
