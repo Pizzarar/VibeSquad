@@ -15,6 +15,10 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
       folders: [{ name: "Backlog", asleep: true }],
       teams: [
         ...TEAMS_REGISTRY.teams.map(team => ({ ...team, color: "#8f7bff" })),
+        { id: "escape", name: "Escape From The Workshop", color: "#645fce", lanes: [], paths: [] },
+        ...Array.from({ length: 12 }, (_, n) => ({
+          id: `overflow-${n}`, name: `Project ${n + 1}`, color: "", lanes: [], paths: [],
+        })),
         { id: "slimedrift", name: "SlimeDrift (Godot)", color: "#7be06a", lanes: [], paths: [] },
         { id: "studiosite", name: "Studio site", color: "#6cc4ff", folder: "Backlog", lanes: [], paths: [] },
       ],
@@ -24,7 +28,7 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
       ask: `Decide item ${n}`, kind: "answer", ts: new Date().toISOString(),
     }));
     const { page } = await openPage({
-      url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
@@ -42,11 +46,47 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await site.locator(".shell-v2-rail-badge").count(), 0);
     assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).filter), "saturate(0.25)");
 
+    const fallback = rail.getByRole("button", { name: /^Escape From The Workshop/ }).locator(".shell-v2-rail-icon").getByText("E", { exact: true });
+    assert.ok(await fallback.isVisible(), "an unmarked project must paint its fallback initial");
+    assert.equal(await fallback.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(100, 95, 206)");
+    const missingColor = rail.getByRole("button", { name: /^Project 1,/ }).getByText("P", { exact: true });
+    assert.equal(await missingColor.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(185, 162, 255)");
+
+    const utilities = rail.getByRole("group", { name: "Cockpit utilities" });
+    const decide = utilities.getByRole("link", { name: "Decide (2)", exact: true });
+    assert.equal(await decide.getAttribute("href"), "?view=decisions");
+    assert.equal(await decide.locator(".shell-v2-rail-badge").textContent(),
+      await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").textContent());
+    assert.equal(await decide.locator(".shell-v2-rail-badge").evaluate(el => getComputedStyle(el).insetInlineEnd), "-4px");
+    const phone = utilities.locator("summary");
+    await phone.press("Enter");
+    const hint = utilities.getByText("Open a playable build in Try and choose Phone under Preview size.");
+    assert.ok(await hint.isVisible());
+    await rail.evaluate(el => {
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape") el.dataset.escapeBubbled = "true";
+      }, { once: true });
+    });
+    await phone.press("Escape");
+    assert.equal(await hint.isVisible(), false);
+    assert.equal(await rail.getAttribute("data-escape-bubbled"), null);
+    await phone.press("Enter");
+    await decide.focus();
+    assert.equal(await hint.isVisible(), false);
+    await phone.press("Enter");
+    await hint.dispatchEvent("pointerdown");
+    assert.ok(await hint.isVisible(), "pressing inside the hint keeps it open");
+    await rail.locator(".shell-v2-rail-logo").dispatchEvent("pointerdown");
+    assert.equal(await hint.isVisible(), false);
+
     const shots = process.env.VS_TEST_RAIL_SHOTS;
     if (shots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
       if (await dismissLan.isVisible()) await dismissLan.click();
       await page.screenshot({ path: join(shots, "cockpit-1920.png"), animations: "disabled" });
+      await page.setViewportSize({ width: 2560, height: 1369 });
+      await page.screenshot({ path: join(shots, "cockpit-2560.png"), animations: "disabled" });
+      await page.setViewportSize({ width: 1920, height: 1080 });
     }
 
     assert.deepEqual(await slime.locator(".shell-v2-rail-icon, .shell-v2-rail-dot, .shell-v2-rail-badge")
@@ -58,8 +98,15 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await slime.locator(".shell-v2-rail-name").textContent(), "SlimeDrift");
     assert.match(await slime.getAttribute("title"), /^SlimeDrift \(Godot\): .+, 2 need you$/);
     assert.equal(await site.getAttribute("title"), "Studio site: Asleep");
-    assert.ok(await rail.locator(".shell-v2-rail-name").evaluateAll(labels =>
-      labels.every(label => label.scrollWidth <= label.clientWidth)));
+    const longName = rail.getByRole("button", { name: /^Escape From The Workshop/ });
+    assert.match(await longName.getAttribute("title"), /^Escape From The Workshop:/);
+    assert.equal(await longName.locator(".shell-v2-rail-name").evaluate(el => getComputedStyle(el).webkitLineClamp), "2");
+    assert.deepEqual(await rail.locator(".shell-v2-rail-name").evaluateAll(labels =>
+      labels.filter(label => {
+        const box = label.getBoundingClientRect();
+        const button = label.closest("button").getBoundingClientRect();
+        return box.left < button.left || box.right > button.right || getComputedStyle(label).overflow !== "hidden";
+      }).map(label => label.textContent)), []);
     await slime.hover();
     assert.equal(await slime.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(30, 34, 57)");
     const light = rail.getByRole("button", { name: "Light", exact: true });
@@ -72,11 +119,25 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
 
     const list = rail.locator(".shell-v2-rail-projects");
+    const fading = rail.locator(".shell-v2-rail-scroll[data-more-below]");
     await list.evaluate(el => { el.style.maxHeight = "100px"; });
     await rail.locator("button[aria-current=true]").focus();
+    await fading.waitFor();
+    const controlsBeforeScroll = await utilities.boundingBox();
     await page.keyboard.press("End");
     assert.equal(await site.evaluate(el => el === document.activeElement), true);
     assert.ok(await list.evaluate(el => el.scrollTop > 0));
+    await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await fading.waitFor({ state: "detached" });
+    assert.deepEqual(await utilities.boundingBox(), controlsBeforeScroll);
+    for (const control of [decide, phone, light]) {
+      const { width, height } = await control.boundingBox();
+      assert.ok(width >= 24 && height >= 24);
+      assert.ok(await control.evaluate(el => {
+        const bounds = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+      }));
+    }
     assert.ok(await light.isVisible());
     await list.evaluate(el => { el.style.removeProperty("max-height"); });
 
@@ -97,7 +158,7 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await page.getByTestId("shell-v2-project").textContent(), "Studio site");
     await page.getByTestId("boring-asleep-bar").waitFor();
 
-    for (const viewport of [{ width: 1920, height: 1080 }, { width: 1280, height: 800 }]) {
+    for (const viewport of [{ width: 2560, height: 1369 }, { width: 1920, height: 1080 }, { width: 1280, height: 800 }]) {
       await page.setViewportSize(viewport);
       const railBounds = await rail.boundingBox();
       const track = await grid.locator(":scope > .shell-v2-track").boundingBox();
@@ -111,5 +172,12 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await page.locator(".shell-v2-project-rail").count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    items.length = 0;
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.reload();
+    const emptyDecide = utilities.getByRole("link", { name: "Decide (0)", exact: true });
+    await emptyDecide.waitFor();
+    assert.equal(await emptyDecide.locator(".shell-v2-rail-badge").count(), 0);
   });
 });

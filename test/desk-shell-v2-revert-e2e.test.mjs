@@ -51,6 +51,7 @@ async function session(t, viewport, server, body) {
     await page.getByTestId("boring-station-bar").waitFor();
     await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
     await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
+    await page.getByText("Navigate", { exact: true }).click();
     await page.getByTestId("shell-v2-revert-classic").waitFor();
     const focused = () => page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
     await body({ page, patches, focused, id: name => page.getByTestId(name) });

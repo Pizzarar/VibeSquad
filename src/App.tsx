@@ -2279,7 +2279,7 @@ export function App() {
 
   const topBanners = (
     <>
-      <QuotaAlertBanner />
+      <QuotaAlertBanner readOnly={localReadOnly && !isRemote()} />
       {exposedIps.length > 0 && !isRemote() && !isLanBannerDismissed(exposedIps, dismissedLanKey) && (
         <div className="exposed-network-banner" data-testid="exposed-network-banner" role="alert" style={{ gridColumn: "1 / -1", background: "#ff2a85", color: "#05060d", fontWeight: 800, padding: "6px 12px", textAlign: "center", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
           <span title={`EXPOSED ON ${exposedIps.join(", ")}: LAN/meshnet access enabled`}>{`⚠ EXPOSED ON ${exposedIps.join(", ")} — LAN/meshnet access enabled`}</span>
@@ -2296,16 +2296,6 @@ export function App() {
           >
             ✕
           </button>
-        </div>
-      )}
-      {localReadOnly && !isRemote() && (
-        <div
-          className="read-only-banner"
-          data-testid="read-only-banner"
-          role="alert"
-          style={{ gridColumn: "1 / -1", background: "#ffb000", color: "#05060d", fontWeight: 800, padding: "6px 12px", textAlign: "center" }}
-        >
-          Read-only: this tab has no VibeSquad local token. Open VibeSquad from its launcher or desktop app, or run vs open.
         </div>
       )}
       {staleBuild && !isRemote() && !staleBuildDismissed && (

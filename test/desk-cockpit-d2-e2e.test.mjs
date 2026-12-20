@@ -43,7 +43,7 @@ test("transport controls fit, save once, retain saved settings and gate shipping
     };
     await bar.waitFor();
     await chooseProject();
-    await bar.getByText("Spend $5 / $20", { exact: true }).waitFor();
+    await bar.getByText("$5 / $20", { exact: true }).waitFor();
     await bar.getByText("8:00 PM ET", { exact: true }).waitFor();
     assert.equal(await bar.getByTestId("shell-v2-hold-all").count(), 1);
 

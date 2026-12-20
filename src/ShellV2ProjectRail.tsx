@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useOpenDecisions } from "./BoringDecisionDesk";
 import { setPref } from "./prefs";
+import { useProposalCounts } from "./proposalCounts";
 import { useTheme } from "./useBotFace";
-import { TeamEmblem } from "./pixel";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
+import { initials, inkFor } from "./pixel";
 import { nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
 import "./shellV2ProjectRail.css";
 
-// Pixel marks from the final cockpit mock. Other projects use the app's team emblem.
+// Pixel marks from the final cockpit mock. Other projects use a rail-local initial.
 const marks: ReadonlyMap<string, readonly string[]> = new Map([
   ["vibesquad", ["aaaaaaaa", "aaaaaaaa", "aadaadaa", "aadaadaa", "aaaaaaaa", "awaaaawa", "aawwwwaa", "aaaaaaaa"]],
   ["slimedrift", ["........", "...aa...", "..aaaa..", ".aawaaa.", ".aaaaaa.", "aadaadaa", "aaaaaaaa", "a.aa.aa."]],
@@ -24,56 +27,116 @@ function RailMark({ rows, color, size }: { rows: readonly string[]; color: strin
   );
 }
 
+function RailDecide() {
+  const items = useOpenDecisions();
+  const proposals = useProposalCounts();
+  const count = Object.values(proposals).reduce((total, pending) => total + pending, items.length);
+  return (
+    <a href="?view=decisions" aria-label={`Decide (${count})`}>
+      Decide{count > 0 && <span className="shell-v2-rail-badge" aria-hidden="true">{count}</span>}
+    </a>
+  );
+}
+
 export function ShellV2ProjectRail({ projects, activeId, onProject }: {
   projects: RailProject[];
   activeId: string | null;
   onProject: (id: string) => void;
 }) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [moreBelow, setMoreBelow] = useState(false);
+  const list = useRef<HTMLDivElement>(null);
+  const end = useRef<HTMLSpanElement>(null);
+  const phoneHint = useRef<HTMLDetailsElement>(null);
   const theme = useTheme();
   const nextTheme = theme === "dark" ? "light" : "dark";
-  if (!projects.length) return null;
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const hasProjects = projects.length > 0;
+  useEffect(() => {
+    if (!list.current || !end.current) return;
+    const observer = new IntersectionObserver(([entry]) => setMoreBelow(!entry.isIntersecting), {
+      root: list.current,
+      rootMargin: "0px 0px 5px",
+    });
+    observer.observe(end.current);
+    return () => observer.disconnect();
+  }, [hasProjects]);
+  useEffect(() => {
+    if (!hasProjects) return;
+    const dismissOutside = (event: PointerEvent) => {
+      const hint = phoneHint.current;
+      if (hint?.open && event.target instanceof Node && !hint.contains(event.target)) hint.open = false;
+    };
+    document.addEventListener("pointerdown", dismissOutside, true);
+    return () => document.removeEventListener("pointerdown", dismissOutside, true);
+  }, [hasProjects]);
+  if (!hasProjects) return null;
   const active = projects.find(project => project.id === activeId);
   const tabId = projects.find(project => project.id === focusedId)?.id ?? active?.id ?? projects[0].id;
   return (
     <nav className="shell-v2-project-rail" aria-label="Projects"
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(null); }}>
-      <div className="shell-v2-rail-projects">
-        <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="#b9a2ff" size={32} /></span>
-        {projects.map((project, index) => {
-          const { id, name, color, needsYou, state } = project;
-          const mark = marks.get(id.toLowerCase());
-          const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
-          const status = state[0].toUpperCase() + state.slice(1);
-          const title = `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
-          const label = `${name}, ${needsYou} need you, ${state}`;
-          return (
-            <button key={id} type="button" aria-current={id === active?.id ? "true" : undefined}
-              aria-label={label} title={title} tabIndex={id === tabId ? 0 : -1} data-state={state}
-              onFocus={() => setFocusedId(id)} onClick={() => onProject(id)}
-              onKeyDown={event => {
-                const next = nextRailIndex(event.key, index, projects.length);
-                if (next === null) return;
-                event.preventDefault();
-                event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
-              }}>
-              <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
-                <span className="shell-v2-rail-icon">
-                  {mark ? <RailMark rows={mark} color={color} size={26} /> : <TeamEmblem name={name} color={color} size={26} />}
+      <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="#b9a2ff" size={32} /></span>
+      <div className="shell-v2-rail-scroll" data-more-below={moreBelow || undefined}>
+        <div className="shell-v2-rail-projects" ref={list}>
+          {projects.map((project, index) => {
+            const { id, name, needsYou, state } = project;
+            const color = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(project.color) ? project.color : "#b9a2ff";
+            const mark = marks.get(id.toLowerCase());
+            const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
+            const status = state[0].toUpperCase() + state.slice(1);
+            const title = `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
+            const label = `${name}, ${needsYou} need you, ${state}`;
+            return (
+              <button key={id} type="button" aria-current={id === active?.id ? "true" : undefined}
+                aria-label={label} title={title} tabIndex={id === tabId ? 0 : -1} data-state={state}
+                onFocus={() => setFocusedId(id)} onClick={() => onProject(id)}
+                onKeyDown={event => {
+                  const next = nextRailIndex(event.key, index, projects.length);
+                  if (next === null) return;
+                  event.preventDefault();
+                  event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
+                }}>
+                <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
+                  <span className="shell-v2-rail-icon">
+                    {mark ? <RailMark rows={mark} color={color} size={26} /> :
+                      <span className="shell-v2-rail-initial" style={{ backgroundColor: color, color: inkFor(color) }}>
+                        {initials(name)}
+                      </span>}
+                  </span>
+                  <span className="shell-v2-rail-dot" />
+                  {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
                 </span>
-                <span className="shell-v2-rail-dot" />
-                {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
-              </span>
-              <span className="shell-v2-rail-name">{shortName}</span>
-              <span className="shell-v2-rail-state">{state}</span>
-            </button>
-          );
-        })}
+                <span className="shell-v2-rail-name">{shortName}</span>
+                <span className="shell-v2-rail-state">{state}</span>
+              </button>
+            );
+          })}
+          <span className="shell-v2-rail-end" ref={end} aria-hidden="true" />
+        </div>
       </div>
-      <button type="button" className="shell-v2-rail-theme" title={`Switch to ${nextTheme} theme`}
-        onClick={() => setPref("app.theme", nextTheme)}>
-        {theme === "dark" ? "Light" : "Dark"}
-      </button>
+      <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
+        {role === "owner" && !readOnly && <RailDecide />}
+        <details ref={phoneHint}
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+          }}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !event.currentTarget.open) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }}>
+          <summary>Phone</summary>
+          <p>Open a playable build in Try and choose Phone under Preview size.</p>
+        </details>
+        <button type="button" title={`Switch to ${nextTheme} theme`}
+          onClick={() => setPref("app.theme", nextTheme)}>
+          {theme === "dark" ? "Light" : "Dark"}
+        </button>
+      </div>
     </nav>
   );
 }

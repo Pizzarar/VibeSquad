@@ -4,7 +4,7 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   --rail-line: #2e3454;
   --rail-text: #eceafa;
   --rail-label: #b6bad8;
-  --rail-muted: #8f95ba;
+  --rail-muted: #a6add2;
   --rail-mint: #5fe3c0;
   --rail-amber: #f5d76e;
   --rail-canvas: #0e0f1d;
@@ -32,25 +32,40 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
   --rail-canvas: #e4e1f1;
   --rail-on-amber: #fff;
 }
+.shell-v2-rail-scroll {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+.shell-v2-rail-scroll[data-more-below]::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 24px;
+  background: linear-gradient(transparent, var(--rail-canvas));
+  pointer-events: none;
+  content: "";
+}
 .shell-v2-rail-projects {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   width: 100%;
-  min-height: 0;
-  container-type: inline-size;
-  overflow: auto;
+  height: 100%;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
   scrollbar-width: thin;
-  padding-block: 8px 3px;
+  padding-block: 3px;
 }
+.shell-v2-rail-end { flex: none; width: 1px; height: 1px; }
 .shell-v2-rail-logo {
   display: grid;
   place-items: center;
   flex: none;
   width: 40px;
   height: 40px;
-  margin-bottom: 4px;
+  margin-block: 8px 4px;
 }
 html[data-vibe="boring"] .shell-v2-rail-projects button {
   display: flex;
@@ -76,7 +91,7 @@ html[data-vibe="boring"] .shell-v2-rail-projects button[aria-current="true"] {
   color: var(--rail-text);
   box-shadow: inset 3px 0 0 var(--rail-mint);
 }
-html[data-vibe="boring"] .shell-v2-project-rail button:focus-visible {
+html[data-vibe="boring"] .shell-v2-project-rail :is(button, a, summary):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
@@ -91,6 +106,15 @@ html[data-vibe="boring"] .shell-v2-rail-icon {
   background: #12101f;
 }
 .shell-v2-project-rail button[data-state="asleep"] .shell-v2-rail-icon { filter: saturate(.25); }
+.shell-v2-rail-initial {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  font-size: 17px;
+  font-weight: 750;
+}
 html[data-vibe="boring"] .shell-v2-rail-dot {
   position: absolute;
   bottom: -3px;
@@ -106,7 +130,7 @@ html[data-vibe="boring"] .shell-v2-rail-dot {
 html[data-vibe="boring"] .shell-v2-rail-badge {
   position: absolute;
   top: -7px;
-  right: -8px;
+  inset-inline-end: -8px;
   display: inline-grid;
   place-items: center;
   min-width: 17px;
@@ -118,34 +142,56 @@ html[data-vibe="boring"] .shell-v2-rail-badge {
   font-weight: 750;
 }
 .shell-v2-rail-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   max-width: 100%;
   overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 10px;
+  letter-spacing: -.15px;
   text-align: center;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* The current cockpit grid gives the rail less than the mock's 78px. */
-@container (width < 70px) {
-  .shell-v2-rail-name { font-size: 10px; letter-spacing: -.25px; }
 }
 .shell-v2-rail-state { color: var(--rail-muted); font-weight: 500; }
-html[data-vibe="boring"] .shell-v2-rail-theme {
+html[data-vibe="boring"] .shell-v2-rail-utilities {
+  position: relative;
+  display: grid;
   flex: none;
-  width: 64px;
-  max-width: 100%;
-  height: 28px;
-  margin-top: auto;
-  padding: 0;
+  gap: 4px;
+  width: calc(100% - 8px);
+}
+html[data-vibe="boring"] .shell-v2-rail-utilities :is(a, button, summary) {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 2px;
   border: 1px solid var(--rail-line);
   border-radius: 4px;
   background: var(--rail-hover);
   color: var(--rail-label);
   font: inherit;
   font-size: 11.5px;
-  text-align: center;
   font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
 }
-html[data-vibe="boring"] .shell-v2-rail-theme:hover {
+html[data-vibe="boring"] .shell-v2-rail-utilities :is(a, button, summary):hover {
   background: var(--rail-selected);
+  color: var(--rail-text);
+}
+.shell-v2-rail-utilities summary::-webkit-details-marker { display: none; }
+html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-badge { inset-inline-end: -4px; }
+.shell-v2-rail-utilities p {
+  position: absolute;
+  z-index: 3;
+  inset: auto auto 0 calc(100% + 6px);
+  width: 190px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--rail-line);
+  border-radius: 5px;
+  background: var(--rail-hover);
   color: var(--rail-text);
 }

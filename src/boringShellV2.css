@@ -22,7 +22,7 @@ html[data-vibe="boring"] .shell-v2-header {
 html[data-vibe="boring"] .shell-v2-title { display: grid; flex: 1 1 0; min-width: 8ch; line-height: 1.25; }
 html[data-vibe="boring"] .shell-v2-title > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .shell-v2-sub { color: var(--text-2); font-size: var(--t-small); }
-html[data-vibe="boring"] .shell-v2-frame button {
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button {
   min-height: 32px;
   padding: 3px 10px;
   border: 1px solid var(--border);
@@ -33,9 +33,9 @@ html[data-vibe="boring"] .shell-v2-frame button {
   white-space: nowrap;
   cursor: pointer;
 }
-html[data-vibe="boring"] .shell-v2-frame button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
-html[data-vibe="boring"] .shell-v2-frame button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-html[data-vibe="boring"] .shell-v2-frame button:disabled { color: var(--text-3); cursor: default; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) button:disabled { color: var(--text-3); cursor: default; }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-link { flex: none; }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-classic { flex: none; }
 
@@ -52,7 +52,7 @@ html[data-vibe="boring"] .shell-v2-revert > .shell-v2-revert-note {
   max-width: min(40rem, calc(100% - 16px));
   box-sizing: border-box;
 }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-revert-button { min-width: 0; max-width: 100%; white-space: normal; text-align: start; overflow-wrap: anywhere; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-revert-button { min-width: 0; max-width: 100%; white-space: normal; text-align: start; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .shell-v2-revert[aria-busy="true"] .shell-v2-revert-button { cursor: progress; }
 html[data-vibe="boring"] .shell-v2-revert-note {
   position: absolute;
@@ -76,14 +76,14 @@ html[data-vibe="boring"] .shell-v2-revert-note {
 }
 html[data-vibe="boring"] .shell-v2-revert-note > span { min-width: 0; }
 html[data-vibe="boring"] .shell-v2-revert-error { color: var(--st-err); }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-revert-dismiss { flex: none; min-height: 24px; padding: 0 6px; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-revert-dismiss { flex: none; min-height: 24px; padding: 0 6px; }
 
 /* One-tap Hold. */
 html[data-vibe="boring"] .shell-v2-hold { display: flex; flex: none; align-items: center; gap: 4px; position: relative; }
 html[data-vibe="boring"] .shell-v2-hold-title { color: var(--text-2); font-size: var(--t-small); font-weight: 600; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button { min-width: 5.5ch; }
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button[data-held],
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button[data-held]:hover:not(:disabled) {
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button { min-width: 5.5ch; }
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button[data-held]:not(:disabled),
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button[data-held]:hover:not(:disabled) {
   border-color: var(--st-attn);
   background: var(--st-attn-bg);
   color: var(--st-attn);
@@ -265,7 +265,7 @@ html[data-vibe="boring"] .shell-v2-track-row:is([data-state="landed"], [data-sta
   font-weight: 500;
 }
 html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-title { color: var(--text-1); font-weight: 650; }
-html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-toggle { min-height: 20px; }
+html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-toggle { min-height: 24px; }
 html[data-vibe="boring"] .shell-v2-slot-meta { color: var(--text-3); white-space: nowrap; }
 html[data-vibe="boring"] .shell-v2-slot-chip {
   max-width: 55%;

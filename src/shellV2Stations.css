@@ -258,7 +258,8 @@ html[data-vibe="boring"] .boring-app[data-shell="v2"][data-cockpit]:has(> .shell
   display: inline-flex;
   align-items: center;
   flex: none;
-  gap: 5px;
+  padding-inline: 5px;
+  gap: 4px;
 }
 .shell-v2-station-footer button:hover,
 .shell-v2-station-footer button[aria-pressed="true"] { background: var(--surface-3); }

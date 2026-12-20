@@ -269,9 +269,9 @@ test("One Chat W2-6: an unusable revision refreshes first and never sends an ung
   assert.equal(sent.length, 1);
 });
 
-test("One Chat W2-6: the shell header wires a confirmed, focus-safe revert for the owner with a selected project only", () => {
+test("One Chat W2-6: the shell wires a confirmed, focus-safe revert for the owner with a selected project only", () => {
   const src = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
-  assert.match(src, /\{owner && project && <RevertToClassic key=\{project\.id\} project=\{project\} \/>\}/);
+  assert.match(src, /const revert = owner && project && <RevertToClassic key=\{project\.id\} project=\{project\} \/>/);
   assert.match(src, /data-testid="shell-v2-revert-classic"[^>]*\n?[^>]*disabled=\{busy \|\| !enabled\}/);
   // The trigger only opens the confirm; only the confirm's yes button writes.
   assert.match(src, /role="alertdialog"[^>]*data-testid="shell-v2-revert-confirm"/);
