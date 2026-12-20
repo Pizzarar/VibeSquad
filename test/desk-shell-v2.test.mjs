@@ -305,3 +305,31 @@ test("exploration combines real lane stages with unscheduled activity and scopes
   assert.equal(parseExploringLaneKey("w2"), null);
   assert.equal(parseExploringLaneKey("exploring:broken"), null);
 });
+
+test("exploration omits synthetic lanes from stage summaries and live activity in all projects", () => {
+  const stages = {
+    Studio: { art: { stage: "exploring" }, _other: { stage: "exploring" } },
+    _unassigned: { _other: { stage: "exploring" } },
+  };
+  const live = [
+    { projectId: "studio", laneId: "_other", state: "Running" },
+    { projectId: "_unassigned", laneId: "_other", state: "Needs you" },
+    { projectId: "studio", laneId: "_unassigned", state: "Running" },
+    { projectId: "other", laneId: "art", state: "Running" },
+  ];
+  assert.deepEqual(exploringLanes(null, null, stages, live), [
+    { projectId: "Studio", laneId: "art", stage: "exploring", state: "Exploring" },
+    { projectId: "other", laneId: "art", stage: "unknown", state: "Running" },
+  ]);
+  assert.deepEqual(exploringLanes(null, "Studio", null, live), []);
+});
+
+test("exploration selection keys round-trip punctuation and empty IDs", () => {
+  for (const [projectId, laneId] of [['A:"/B[', 'C["/:D'], ["", "Art"], ["Studio", ""], ["", ""]]) {
+    assert.deepEqual(parseExploringLaneKey(exploringLaneKey(projectId, laneId)), {
+      projectId: projectId.toLowerCase(),
+      laneId: laneId.toLowerCase(),
+    });
+  }
+  assert.equal(parseExploringLaneKey(null), null);
+});

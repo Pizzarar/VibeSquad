@@ -1,3 +1,4 @@
+import { UNASSIGNED_TEAM_ID } from "./identity.ts";
 import type { WaitingRow } from "./proposalsWaiting";
 
 // Shell v2 (PLAN_DESK_SHELL_V2 U3): pure logic for the frame toggle, plain mode, the spend pill,
@@ -197,13 +198,17 @@ export function parseExploringLaneKey(selected: string | null | undefined): Lane
   if (!selected?.startsWith(EXPLORING_PREFIX)) return null;
   try {
     const pair: unknown = JSON.parse(selected.slice(EXPLORING_PREFIX.length));
-    if (Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === "string" && item)) {
+    if (Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === "string")) {
       return { projectId: pair[0], laneId: pair[1] };
     }
   } catch {
     return null;
   }
   return null;
+}
+
+function isSyntheticLane(projectId: string, laneId: string): boolean {
+  return same(projectId, UNASSIGNED_TEAM_ID) || same(laneId, "_other") || same(laneId, UNASSIGNED_TEAM_ID);
 }
 
 /** One lane card per exploration, plus live lanes whose activity has no scheduled card. */
@@ -216,6 +221,7 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
   for (const [team, lanes] of Object.entries(stages ?? {})) {
     if (projectId && !same(team, projectId)) continue;
     for (const [laneId, { stage }] of Object.entries(lanes)) {
+      if (isSyntheticLane(team, laneId)) continue;
       const key = exploringLaneKey(team, laneId);
       const lane = { projectId: team, laneId, stage, state: "Exploring" } as const;
       summaries.set(key, lane);
@@ -223,6 +229,7 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
     }
   }
   for (const lane of live) {
+    if (isSyntheticLane(lane.projectId, lane.laneId)) continue;
     if (projectId && !same(lane.projectId, projectId)) continue;
     const key = exploringLaneKey(lane.projectId, lane.laneId);
     const summary = summaries.get(key);

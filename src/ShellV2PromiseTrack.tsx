@@ -230,7 +230,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             <button type="button" className="shell-v2-exploring-card" data-state={state}
               aria-pressed={selected === key} title={`${name} · ${location} · ${explorationStages[stage]} · ${state}`}
               onClick={() => { setProposalKey(null); setSelected(selected === key ? null : key); }}>
-              <span className="shell-v2-exploring-glyph" aria-label={state} role="img" />
+              <span className="shell-v2-exploring-glyph" aria-hidden={state === "Exploring"}
+                aria-label={state === "Exploring" ? undefined : state} role="img" />
               <span className="shell-v2-exploring-label"><b>{name}</b><small>{location}</small></span>
               <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>
             </button>

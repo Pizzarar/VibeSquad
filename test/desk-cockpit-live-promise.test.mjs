@@ -1,6 +1,9 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { Children } from "react";
+import { transformSync } from "rolldown/utils";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const pw = resolvePlaywright({ npx: false });
@@ -35,13 +38,53 @@ test("the Promise track shows real exploring lanes with no scheduled cards on co
     assert.equal(await cards.count(), 8);
     const overflow = group.getByText(/^\+\d+ more$/);
     assert.ok(Number((await overflow.innerText()).match(/\d+/)[0]) >= 8);
-    const card = group.getByRole("button", { name: /Explore lane 0.*@explore-0.*Exploring/ });
+    const card = group.getByRole("button", { name: /^Explore lane 0 @explore-0 Exploring$/ });
     await card.waitFor();
     await card.focus();
     assert.equal(await card.evaluate(node => node === document.activeElement), true);
+    assert.equal(await card.getAttribute("aria-pressed"), "false");
     assert.ok(await track.evaluate(node => node.scrollWidth <= node.clientWidth));
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   });
+});
+
+test("clicking an exploring card toggles aria-pressed with a controlled selection", async () => {
+  const moduleUrl = code => `data:text/javascript,${encodeURIComponent(code)}`;
+  const src = readFileSync(new URL("../src/ShellV2PromiseTrack.tsx", import.meta.url), "utf8");
+  const { code } = transformSync("ShellV2PromiseTrack.tsx", src, { lang: "tsx", jsx: { runtime: "automatic" } });
+  const imports = {
+    react: moduleUrl(`
+      export { Fragment } from ${JSON.stringify(import.meta.resolve("react"))};
+      export const useEffect = () => {}, useId = () => "id", useRef = () => ({}),
+        useState = value => [value, () => {}], useSyncExternalStore = () => [];
+    `),
+    "./ProposalApplyCard": moduleUrl("export const ProposalApplyCard = () => null;"),
+    "./proposalApplyLogic": moduleUrl("export const capsText = () => '';"),
+    "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./teams": moduleUrl("export const countsAsNeedsYou = () => false, isHiddenLane = () => false;"),
+    "./ui": moduleUrl("export const derived = () => ({ views: [] }), subscribeTree = () => {};"),
+  };
+  const { ShellV2PromiseTrack } = await import(moduleUrl(code.replace(/from "([^"]+)"/g,
+    (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)));
+
+  let selected = null;
+  const renderCard = () => {
+    const track = ShellV2PromiseTrack({
+      owner: true, project: null, pending: { rows: [] }, feed: { status: { work: [], projects: {} } },
+      stages: { studio: { art: { stage: "exploring" } } }, laneLabel: () => "Art",
+      selected, setSelected: id => { selected = id; },
+    });
+    const region = Children.toArray(track.props.children).find(child => child.type === "section");
+    return region.props.children[1].props.children[0][0].props.children;
+  };
+
+  const card = renderCard();
+  assert.equal(card.props["aria-pressed"], false);
+  card.props.onClick();
+  const pressed = renderCard();
+  assert.equal(pressed.props["aria-pressed"], true);
+  pressed.props.onClick();
+  assert.equal(renderCard().props["aria-pressed"], false);
 });
