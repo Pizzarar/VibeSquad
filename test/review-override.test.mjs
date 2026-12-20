@@ -489,3 +489,49 @@ test("idea-2992: standing window authorizes matching lane/model, logs caller+lan
   const oldExpired = logDecision(hub.id, `review-override-auth caller=${bkWorker.id} lane=${bkLane}`, new Date(now - 20 * 60_000).toISOString());
   await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: oldExpired, labels: { lane: bkLane } }), refused);
 });
+
+// H1: non-overlord caller cannot spoof labels.lane to match a standing window or caller-bound grant for another lane.
+test("idea-2992 H1: override check and audit bind to the runner-assigned (verified) lane, not spoofed request lane", async t => {
+  const bkLane = "bk-a-t1";
+  const otherLane = "other-lane";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }, { id: otherLane }] }],
+  }));
+
+  const otherCaller = { id: "rn-other-h1", role: "lead", lane: otherLane, team };
+  const { create: createOther, posts: postsOther, setPaseo } = rig(t, otherCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; bake-off`, new Date(now - 60_000).toISOString());
+  const callerRef = logDecision(hub.id, `review-override-auth caller=${otherCaller.id} lane=${bkLane}`, new Date(now - 60_000).toISOString());
+
+  // Non-overlord on otherLane passes spoofed labels.lane = bkLane: runner would assign otherLane, so both forms must refuse
+  // and the audit record must log the verified lane (otherLane), never the spoofed bkLane.
+  await assert.rejects(
+    () => createOther({
+      config: { cwd, provider, model },
+      labels: { team, lane: bkLane, profile: "Review", "vs.override-reason": reason, "vs.override-auth-ref": winRef },
+    }),
+    refused,
+  );
+  const winAudit = audit().at(-1);
+  assert.equal(winAudit.lane, otherLane);
+  assert.match(winAudit.text, new RegExp(`lane=${otherLane}\\b`));
+
+  await assert.rejects(
+    () => createOther({
+      config: { cwd, provider, model },
+      labels: { team, lane: bkLane, profile: "Review", "vs.override-reason": reason, "vs.override-auth-ref": callerRef },
+    }),
+    refused,
+  );
+  const callerAudit = audit().at(-1);
+  assert.equal(callerAudit.lane, otherLane);
+  assert.match(callerAudit.text, new RegExp(`lane=${otherLane}\\b`));
+  assert.equal(postsOther.length, 0);
+});

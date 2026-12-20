@@ -3110,24 +3110,35 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (reviewSpawn && (rawPin || keepCaller || reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV] ||
             reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
           const caller = await reviewCaller?.().catch(() => null);
-          const auditLabels = { ...reqLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: routeLane };
-          const scope = teamOf(auditLabels, cwd);
-          const team = scope?.team || UNASSIGNED_TEAM_ID;
+          const isAgentCaller = caller?.kind === "agent";
+          const requestedScope = teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: routeLane }, cwd);
+          // H1 (idea-2992): runner/runner.mjs spawnMetaForAgent assigns a non-overlord agent's child to caller.team/caller.lane
+          // regardless of labels.lane / env.VS_LANE. Bind both the grant check (standing + caller-bound) and audit to the
+          // runner-assigned team/lane.
+          const assignedTeam = isAgentCaller
+            ? (caller.team ? teamIdOf(caller.team, currentTeams()) : UNASSIGNED_TEAM_ID)
+            : (requestedScope?.team || UNASSIGNED_TEAM_ID);
+          const assignedLane = isAgentCaller
+            ? (caller.overlord ? (routeLane || caller.lane || "") : (caller.lane || ""))
+            : (requestedScope?.lane || "");
+          const auditLabels: Labels = isAgentCaller
+            ? { team: assignedTeam, ...(assignedLane ? { lane: assignedLane } : {}) }
+            : { ...reqLabels, team: assignedTeam, lane: assignedLane };
           const target = splitProviderModel(routeOverride?.provider || provider, routeOverride?.model || config.model);
           const pinnedModel = splitProviderModel(
             routeOverride?.provider || provider,
             routeOverride?.model || configuredCallerModel || (!automatic ? config.model : ""),
           ).model;
           const grant = await reviewOverrideGrant({
-            caller, team,
+            caller, team: assignedTeam,
             reason: reqLabels[OVERRIDE_REASON] ?? env?.VS_OVERRIDE_REASON,
             ref: reqLabels[OVERRIDE_AUTH_REF] ?? env?.VS_OVERRIDE_AUTH_REF,
             authorizeDecision: (ref: string, id: string) =>
-              independentDecision(paseoApi, team, scope?.lane || "", ref, id, pinnedModel),
+              independentDecision(paseoApi, assignedTeam, assignedLane, ref, id, pinnedModel),
           });
           logProfileMetric(
-            { ...auditLabels, team }, cwd,
-            reviewOverrideMetric(grant, target.provider, target.model, scope?.lane || ""),
+            { ...auditLabels, team: assignedTeam }, cwd,
+            reviewOverrideMetric(grant, target.provider, target.model, assignedLane),
             [grant.caller], { ...grant, ...target },
           );
           if (grant.cause) throw reviewOverrideRefusal(grant.cause);
