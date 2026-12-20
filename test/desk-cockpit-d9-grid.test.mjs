@@ -59,13 +59,17 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       const toggle = stack.getByRole("button", { name: "Needs you, Bugs and Overlord" });
       if (await toggle.isVisible() && await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
       const chat = stack.getByRole("region", { name: "Overlord chat" });
-      const draft = chat.getByPlaceholder(/^Message /);
+      const draft = chat.getByPlaceholder("Steer Overlord");
       await draft.waitFor();
       const textarea = await draft.boundingBox();
       const bounds = await stack.boundingBox();
-      const queue = await chat.getByRole("button", { name: "Queue", exact: true }).boundingBox();
-      assert.ok(textarea.width >= .75 * bounds.width, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
-      assert.ok(queue.x >= bounds.x && queue.x + queue.width <= bounds.x + bounds.width);
+      const send = await chat.getByRole("button", { name: "Send", exact: true }).boundingBox();
+      assert.ok(textarea.width >= .55 * bounds.width, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
+      assert.ok(send.x >= bounds.x && send.x + send.width <= bounds.x + bounds.width);
+      assert.ok(Math.abs(send.y + send.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
+      const messages = await chat.locator(".timeline").boundingBox();
+      assert.ok(messages.height >= .65 * bounds.height, `${viewportWidth}px viewport: messages should fill most of the column`);
+      assert.ok(Math.abs(bounds.y + bounds.height - (send.y + send.height)) <= 12);
       assert.ok(await stack.evaluate(node => node.scrollWidth <= node.clientWidth));
       assert.ok(await stack.evaluate(node => {
         const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
@@ -90,7 +94,15 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.getByRole("button", { name: "Approve", exact: true }).waitFor();
     await stage.getByText("Your hits (1)").waitFor();
     const needs = stack.getByRole("region", { name: "Needs you" });
-    assert.equal(await needs.getByRole("button", { name: "Yes, ship", exact: true }).count(), 1);
+    const needsToggle = needs.getByRole("button", { name: /^Needs you/ });
+    const yes = needs.getByRole("button", { name: "Yes, ship", exact: true });
+    assert.equal(await needsToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await yes.count(), 0);
+    await needsToggle.click();
+    await yes.waitFor();
+    await needsToggle.click();
+    assert.equal(await stack.getByRole("region", { name: "Bugs hits" })
+      .getByRole("button", { name: "Bugs hits", exact: true }).getAttribute("aria-expanded"), "false");
     await checkComposer(1920);
     const footer = page.locator(".shell-v2-station-footer");
     const desktopStrip = footer.getByTestId("shell-v2-station-strip");
@@ -98,11 +110,20 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.ok((await footer.boundingBox()).y >= (await grid.boundingBox()).y + (await grid.boundingBox()).height);
 
     const chat = stack.getByRole("region", { name: "Overlord chat" });
-    const draft = chat.getByPlaceholder(/^Message /);
+    const draft = chat.getByPlaceholder("Steer Overlord");
     await draft.fill("Keep this draft.");
     await chat.getByRole("button", { name: "Focus on hits", exact: true }).click();
     assert.equal(await draft.inputValue(), "Keep this draft.\nFocus on the preview hits.");
     await draft.clear();
+    const chatShots = process.env.VS_TEST_CHAT_SHOTS;
+    for (const [width, height] of [[2560, 1369], [1920, 1080], [1600, 900]]) {
+      await page.setViewportSize({ width, height });
+      await checkComposer(width);
+      if (chatShots) {
+        await stack.screenshot({ path: join(chatShots, `chat-${width}x${height}.png`), animations: "disabled" });
+      }
+    }
+    await page.setViewportSize({ width: 1920, height: 1080 });
     const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
     const gridShots = process.env.VS_TEST_D9_SHOTS;
     const header = page.locator(".shell-v2-header");

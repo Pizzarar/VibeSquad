@@ -51,7 +51,7 @@ import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./C
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { decisionCardId, parseDecision } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
-import { etClock } from "./etTime";
+import { etClock, etDateTime } from "./etTime";
 
 export class TimelineErrorBoundary extends Component<
   { children: ReactNode; fallbackLabel?: string },
@@ -920,6 +920,11 @@ function onMessageClick(ev: React.MouseEvent<HTMLElement>, onSelect?: () => void
   if (shouldSelectMessageOnClick(names, window.getSelection()?.toString() ?? "")) onSelect();
 }
 
+function ChatBubbleMeta({ speaker, timestamp }: { speaker: string; timestamp?: string }) {
+  const clock = etClock(timestamp);
+  return <div className="shell-v2-chat-meta">{speaker}{clock && <> · <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock}</time></>}</div>;
+}
+
 export function TimelineItem({
   e,
   applyTarget,
@@ -931,6 +936,7 @@ export function TimelineItem({
   selected = false,
   onSelect,
   latestReasoning = false,
+  compactOverlordChat = false,
   blip = null,
 }: {
   e: Entry;
@@ -944,6 +950,7 @@ export function TimelineItem({
   onSelect?: () => void;
   /** The most recent thought in the loaded timeline opens by default; a user toggle still wins. */
   latestReasoning?: boolean;
+  compactOverlordChat?: boolean;
   /** Set when this is a transient error the agent recovered from: renders the "signal interrupted" blip. */
   blip?: { raw: string; line: string } | null;
 }) {
@@ -983,7 +990,7 @@ export function TimelineItem({
           )}
           {transfer && <span className="vs-context-transfer"><SourceChatChip {...transfer} /></span>}
           {sent.body}
-          <Stamp iso={e.timestamp} />
+          {compactOverlordChat ? <ChatBubbleMeta speaker="You" timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
           {sent.chips.length > 0 && (
             <div className="tl-file-chips">
               {sent.chips.map((c, i) =>
@@ -1015,7 +1022,7 @@ export function TimelineItem({
       return (
         <div className={`tl tl-assistant${selected ? " tl-selected" : ""}`} data-vs-msg={msgId} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, [...messageCtxItems(it.text ?? "", agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileActionItems(agentId, ev.target as Element)])}>
           {typeof it.text === "string" ? <MarkdownRenderer text={it.text} agentId={agentId} messageLegacyId={sendToLegacyId(agentId, e)} entries={entries} citing={e} hasMore={hasMore} /> : it.text}
-          <Stamp iso={e.timestamp} />
+          {compactOverlordChat ? <ChatBubbleMeta speaker="Overlord" timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
           {(selected || canApply) && <div className={canApply ? "tl-actions promise-actions" : "tl-actions"}>
             {canApply && <button type="button" className="promise-action" onClick={() => openApplyToPromise({
               ...applyTarget,
@@ -1036,7 +1043,7 @@ export function TimelineItem({
     case "reasoning": {
       const txt = reasoningText(it);
       const open = expandedState ?? latestReasoning;
-      const preview = txt.slice(0, 80);
+      const preview = compactOverlordChat ? "" : txt.slice(0, 80);
       return (
         <div
           data-testid="tl-reasoning-row"
@@ -1058,6 +1065,18 @@ export function TimelineItem({
       const failed = isFailedTool(it, d);
       const isSubAgent = isSubAgentTool(it, d);
       const errText = formatToolError(it.error);
+
+      if (compactOverlordChat) {
+        const subagentKey = d.subAgentId ?? d.agentId ?? it.callId ?? "";
+        return (
+          <details className="tl shell-v2-chat-tool" data-vs-msg={msgId} onToggle={ev => setExpanded(ev.currentTarget.open)}>
+            <summary>{it.name || "Tool"}{failed ? " · failed" : it.status ? ` · ${it.status}` : ""}</summary>
+            {expanded && (isSubAgent
+              ? <SubAgentBody agentId={agentId} subagentKey={subagentKey} d={d} />
+              : <ToolDetail it={it} d={d} />)}
+          </details>
+        );
+      }
 
       if (isSubAgent) {
         const subagentKey = d.subAgentId ?? d.agentId ?? it.callId ?? "";
@@ -1145,16 +1164,16 @@ export function TimelineItem({
       );
     }
 
-    case "todo":
-      return (
-        <div className="tl tl-todo">
-          {(Array.isArray(it.items) ? it.items : []).map((t: any, i: number) => (
-            <div key={i}>
-              {t.completed || t.status === "completed" ? "☑" : t.status === "in_progress" ? "◐" : "☐"} {formatToolError(t.text)}
-            </div>
-          ))}
+    case "todo": {
+      const tasks = (Array.isArray(it.items) ? it.items : []).map((t: any, i: number) => (
+        <div key={i}>
+          {t.completed || t.status === "completed" ? "☑" : t.status === "in_progress" ? "◐" : "☐"} {formatToolError(t.text)}
         </div>
-      );
+      ));
+      return compactOverlordChat
+        ? <details className="tl shell-v2-chat-tool"><summary>Plan / Tasks ({tasks.length})</summary>{tasks}</details>
+        : <div className="tl tl-todo">{tasks}</div>;
+    }
 
     case "error":
       if (blip) return <div className="tl tl-blip" data-testid="tl-blip" title={blip.raw}>{blip.line}</div>;
@@ -1434,6 +1453,7 @@ function ToolRunRow({
   onParkText,
   onRewound,
   latestReasoningEntry,
+  compactOverlordChat,
   blips,
   selectedEntryKey,
   onSelectEntryKey,
@@ -1449,6 +1469,7 @@ function ToolRunRow({
   onParkText?: (text: string) => void;
   onRewound?: (e: Entry) => void;
   latestReasoningEntry?: Entry;
+  compactOverlordChat?: boolean;
   blips: ReturnType<typeof recoveredBlips>;
   selectedEntryKey: string | null;
   onSelectEntryKey: (key: string) => void;
@@ -1516,6 +1537,7 @@ function ToolRunRow({
                   onParkText={onParkText}
                   onRewound={onRewound}
                   latestReasoning={entry === latestReasoningEntry}
+                  compactOverlordChat={compactOverlordChat}
                   blip={blips.get(entry) ?? null}
                   selected={selectedEntryKey === key}
                   onSelect={() => onSelectEntryKey(key)}
@@ -1572,6 +1594,7 @@ function backstageRuns(entries: Entry[]): Map<Entry, BackstageRun> {
 type TimelineProps = {
   agentId: string;
   backstageEnabled?: boolean;
+  compactOverlordChat?: boolean;
   entries: Entry[];
   error: string | null;
   onParkText?: (text: string) => void;
@@ -1610,6 +1633,7 @@ export function Timeline({
   queuedAhead,
   guestAsks,
   backstageEnabled = false,
+  compactOverlordChat = false,
 }: TimelineProps) {
   const timelineRef = useRef<HTMLDivElement>(null);
   const colRef = useRef<HTMLDivElement>(null);
@@ -1645,9 +1669,9 @@ export function Timeline({
   const base = cut ? truncateAfter(entries, cut) : entries;
   const filtered = useMemo(() => filterEntries(base, filter), [base, filter]);
   const backstage = useMemo(() => backstageEnabled ? backstageRuns(base) : null, [backstageEnabled, base]);
-  const shown = useMemo(() => groupToolRuns(filtered, collapseTools, undefined,
+  const shown = useMemo(() => groupToolRuns(filtered, compactOverlordChat || collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
-  ), [filtered, collapseTools, backstage]);
+  ), [filtered, collapseTools, backstage, compactOverlordChat]);
   const backstageRows = new Map<BackstageRun, { first: number; last: number }>();
   shown.forEach((row, index) => {
     const run = backstage?.get(row.kind === "run" ? row.entries[0] : row.entry);
@@ -1718,12 +1742,15 @@ export function Timeline({
     const el = timelineRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(stickToBottom);
-    const watch = () => { for (const c of Array.from(el.children)) ro.observe(c); };
+    const watch = () => {
+      if (compactOverlordChat) ro.observe(el);
+      for (const c of Array.from(el.children)) ro.observe(c);
+    };
     watch();
     const mo = new MutationObserver(() => { ro.disconnect(); watch(); stickToBottom(); });
     mo.observe(el, { childList: true });
     return () => { mo.disconnect(); ro.disconnect(); };
-  }, [agentId]);
+  }, [agentId, compactOverlordChat]);
 
   useEffect(() => {
     setFilter("all"); setBarOpen(false); setQuery(""); setHits([]); setHitIdx(-1); setPrompts([]); setPromptsOpen(false); setBarMsg("");
@@ -1895,7 +1922,8 @@ export function Timeline({
         hasMore={hasMore}
         onParkText={onParkText}
         onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
-        latestReasoningEntry={entries[latestReasoningIndex(entries)]}
+        latestReasoningEntry={compactOverlordChat ? undefined : entries[latestReasoningIndex(entries)]}
+        compactOverlordChat={compactOverlordChat}
         blips={blips}
         selectedEntryKey={selectedEntryKey}
         onSelectEntryKey={(key) => setSelectedEntryKey((k) => (k === key ? null : key))}
@@ -1919,7 +1947,8 @@ export function Timeline({
             hasMore={hasMore}
             onParkText={onParkText}
             onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
-            latestReasoning={e.entry === entries[latestReasoningIndex(entries)]}
+            latestReasoning={!compactOverlordChat && e.entry === entries[latestReasoningIndex(entries)]}
+            compactOverlordChat={compactOverlordChat}
             blip={blips.get(e.entry) ?? null}
             selected={selectedEntryKey === String(e.entry.seqStart ?? e.index)}
             onSelect={() => setSelectedEntryKey((k) => (k === String(e.entry.seqStart ?? e.index) ? null : String(e.entry.seqStart ?? e.index)))}
@@ -2005,7 +2034,7 @@ export function Timeline({
           )}
         </div>
       )}
-      {pinnedTodo && <PinnedTodo entry={pinnedTodo} />}
+      {pinnedTodo && !compactOverlordChat && <PinnedTodo entry={pinnedTodo} />}
       </div>}
       <div
         className="timeline"
@@ -2063,6 +2092,7 @@ export function Timeline({
             data-testid={`tl-pending-${p.state}`}
           >
             <TransferredChatText text={stripBootPreamble(p.text)} />
+            {compactOverlordChat && <ChatBubbleMeta speaker="You" />}
             {p.state === "failed" ? (
               <div className="muted" role="alert">
                 Not sent{p.error ? `: ${p.error}` : ""}{" "}

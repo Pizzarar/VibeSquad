@@ -7,7 +7,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("right-stack Overlord composer gives the draft a full row while keeping Queue visible", { skip, timeout: 120_000 }, async t => {
+test("right-stack Overlord composer keeps the draft, Send and overflow on one row", { skip, timeout: 120_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
@@ -17,24 +17,26 @@ test("right-stack Overlord composer gives the draft a full row while keeping Que
     });
     const stack = page.getByTestId("shell-v2-right-stack");
     const chat = stack.getByRole("region", { name: "Overlord chat" });
-    const draft = chat.getByPlaceholder(/^Message /);
-    const queue = chat.getByRole("button", { name: "Queue", exact: true });
+    const draft = chat.getByRole("textbox", { name: "Message Overlord" });
+    const send = chat.getByRole("button", { name: "Send", exact: true });
     const more = chat.getByRole("button", { name: "More composer controls" });
     await draft.waitFor();
+    assert.equal(await draft.getAttribute("placeholder"), "Steer Overlord");
 
     async function checkComposer(expectedWidth) {
-      await queue.scrollIntoViewIfNeeded();
+      await send.scrollIntoViewIfNeeded();
       const bounds = await stack.boundingBox();
       const textarea = await draft.boundingBox();
-      const button = await queue.boundingBox();
+      const button = await send.boundingBox();
       const menu = await more.boundingBox();
       assert.equal(Math.round(bounds.width), expectedWidth);
-      assert.ok(textarea.width >= 0.6 * bounds.width, `${expectedWidth}px stack: textarea is ${textarea.width}px wide`);
+      assert.ok(textarea.width >= 0.55 * bounds.width, `${expectedWidth}px stack: textarea is ${textarea.width}px wide`);
       assert.ok(button.x >= bounds.x && button.x + button.width <= bounds.x + bounds.width,
-        `${expectedWidth}px stack: Queue must fit inside the stack`);
-      assert.ok(button.y >= textarea.y + textarea.height, `${expectedWidth}px stack: controls must sit below the draft`);
+        `${expectedWidth}px stack: Send must fit inside the stack`);
+      assert.ok(textarea.height >= 38 && textarea.height <= 44);
+      assert.ok(Math.abs(button.y + button.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
       assert.ok(Math.abs(button.y + button.height / 2 - (menu.y + menu.height / 2)) <= 1,
-        `${expectedWidth}px stack: Queue and More must align`);
+        `${expectedWidth}px stack: Send and More must align`);
       const overflowing = await stack.evaluate(el => [el, ...el.querySelectorAll(".shell-v2-right-chat, .composer, .composer-row")]
         .filter(node => node.scrollWidth > node.clientWidth)
         .map(node => node.className));
@@ -43,7 +45,7 @@ test("right-stack Overlord composer gives the draft a full row while keeping Que
 
     // Exercise panel widths independently of the viewport breakpoints that switch cockpit layouts.
     const sizing = await page.addStyleTag({ content: "/* Panel width fixture */" });
-    for (const width of [460, 380, 320, 520, 700]) {
+    for (const width of [304, 320, 364]) {
       await sizing.evaluate((style, width) => {
         style.textContent = `html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
           grid-template-columns: 310px minmax(0, 1fr) ${width}px;
@@ -65,7 +67,7 @@ test("right-stack Overlord composer gives the draft a full row while keeping Que
     await more.click();
     await page.getByRole("menuitem", { name: /Attach file or image/ }).waitFor();
     await page.keyboard.press("Escape");
-    assert.ok(await queue.evaluate(button => button.getBoundingClientRect().bottom <= window.innerHeight));
+    assert.ok(await send.evaluate(button => button.getBoundingClientRect().bottom <= window.innerHeight));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 
     await page.setViewportSize({ width: 320, height: 844 });

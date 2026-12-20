@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AgentDrawer } from "./AgentDrawer";
+import { bustUrl } from "./boringBusts";
 import {
   buildAnswerBatch, classifyDecisionRow, dispatchAnswerBatch, hasDecisionOptions, isUnresolvedBareLean,
   leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
@@ -16,6 +17,7 @@ import { skyZonesFor } from "./skyZonesLogic";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import "./shellV2RightStack.css";
+import "./shellV2Chat.css";
 
 const pendingAnswers = new Set<string>();
 const overlordPrompts = [
@@ -151,12 +153,16 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
+  const [openPanel, setOpenPanel] = useState<"needs" | "bugs" | null>(null);
+  const needsId = useId();
+  const bugsId = useId();
   const stack = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
   const overlord = skyZonesFor(view).overlord.member?.agent;
+  const laneCount = view?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const bugs = quickBugsPinForSquad(view);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -186,41 +192,54 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
       {showPanels && <div className="shell-v2-right-panels">
         {canDecide && <section aria-label="Needs you">
           <header>
-            <h2>Needs you {decisions.length > 0 && <span className="shell-v2-right-count">{decisions.length}</span>}</h2>
+            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={openPanel === "needs"}
+              aria-controls={needsId} onClick={() => setOpenPanel(value => value === "needs" ? null : "needs")}>
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you {decisions.length > 0 && <span className="shell-v2-right-count">{decisions.length}</span>}
+            </button></h2>
             <a href="?view=decisions">All projects</a>
           </header>
-          {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
-          {decisions.length > 0 ? <>
-            <ul aria-label="Open decisions">
-              {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
-            </ul>
-            {moreDecisions > 0 && <p><a href="?view=decisions">{moreDecisions} more</a></p>}
-          </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
+          <div id={needsId} className="shell-v2-right-disclosure-body" hidden={openPanel !== "needs"}>
+            {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
+            {decisions.length > 0 ? <>
+              <ul aria-label="Open decisions">
+                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
+              </ul>
+              {moreDecisions > 0 && <p><a href="?view=decisions">{moreDecisions} more</a></p>}
+            </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
+          </div>
         </section>}
         <section aria-label="Bugs hits">
           <header>
-            <h2>Bugs hits</h2>
+            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={openPanel === "bugs"}
+              aria-controls={bugsId} onClick={() => setOpenPanel(value => value === "bugs" ? null : "bugs")}>
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits
+            </button></h2>
             {bugs && view && <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>}
           </header>
-          {projectId ? <BugsHitRows key={projectId} projectId={projectId} /> : <p role="status">Choose a project to see its preview hits.</p>}
+          <div id={bugsId} className="shell-v2-right-disclosure-body" hidden={openPanel !== "bugs"}>
+            {projectId ? <BugsHitRows key={projectId} projectId={projectId} /> : <p role="status">Choose a project to see its preview hits.</p>}
+          </div>
         </section>
-        <section aria-label="Overlord chat">
+        <section className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
-            <h2>Overlord</h2>
+            <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>
+            {overlord && <span className="shell-v2-right-chat-lanes">directing {laneCount} {laneCount === 1 ? "lane" : "lanes"}</span>}
             {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
               {chatClosed ? "Open chat" : "Hide chat"}
             </button>}
           </header>
           {overlord
-            ? !chatClosed && <>
-              {canDecide && <div className="shell-v2-right-prompts" role="group" aria-label="Overlord prompts">
-                {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
-                  onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
-              </div>}
-              <div className="shell-v2-right-chat">
-                <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)} chatOnly pinDecisions />
+            ? !chatClosed && <div className="shell-v2-right-chat">
+                <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
+                  chatOnly pinDecisions compactOverlordChat
+                  composerPrompts={canDecide && (
+                    <div className="shell-v2-right-prompts" role="group" aria-label="Overlord prompts">
+                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
+                        onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
+                    </div>
+                  )}
+                />
               </div>
-            </>
             : <p>{projectId ? "No Overlord is running for this project." : "Choose a project to chat with its Overlord."}</p>}
         </section>
       </div>}
