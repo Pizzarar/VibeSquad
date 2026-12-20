@@ -44,6 +44,12 @@ const SOUNDS: Record<SoundId, SoundSpec> = {
 const SOUND_KEYS: SoundId[] = ["boost", "coin", "engine"];
 const MIX_IDS: MixId[] = ["A", "B", "C"];
 const MIX_LUFS: Record<MixId, number> = { A: -13.8, B: -11.2, C: -15.1 };
+const MIN_RANGE_SPAN = 0.05;
+
+function snapToStep(t: number, max: number): number {
+  const snapped = Math.round(t / MIN_RANGE_SPAN) * MIN_RANGE_SPAN;
+  return Number(Math.max(0, Math.min(max, snapped)).toFixed(2));
+}
 
 const INITIAL_RANGES: Record<SoundId, SoundRange[]> = {
   boost: [{ a: 1.2, b: 1.8, t: "Cut metallic ring" }],
@@ -93,9 +99,22 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
   const noteInputRef = useRef<HTMLInputElement | null>(null);
   const dragStartRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
+  const playheadTimeRef = useRef(0);
 
   const spec = SOUNDS[selectedSound];
   const currentRanges = ranges[selectedSound];
+  const loopRange = loop ? currentRanges[0] : undefined;
+  const activeStart = loopRange ? loopRange.a : 0;
+  const activeEnd = loopRange ? loopRange.b : spec.len;
+  const playbackBoundsRef = useRef<{ start: number; end: number; loop: boolean }>({
+    start: activeStart,
+    end: activeEnd,
+    loop,
+  });
+
+  useEffect(() => {
+    playbackBoundsRef.current = { start: activeStart, end: activeEnd, loop };
+  }, [activeStart, activeEnd, loop]);
   const loud = MIX_LUFS[mix];
   const loudOutOfTarget = Math.abs(loud + 14) > 1.5;
   const meterPct = Math.max(0, Math.min(100, ((loud + 24) / 18) * 100));
@@ -131,6 +150,7 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
       rafRef.current = null;
     }
     dragStartRef.current = null;
+    playheadTimeRef.current = 0;
     setIsPlaying(false);
     setSelectedSound(id);
     setDraft(null);
@@ -147,32 +167,47 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
     setIsPlaying(false);
   };
 
-  const startPlayback = (useLoop: boolean) => {
+  const startPlayback = () => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
-    const loopRange = useLoop ? currentRanges[0] : undefined;
-    const startT = loopRange ? loopRange.a : 0;
-    const endT = loopRange ? loopRange.b : spec.len;
-    const spanMs = Math.max(120, (endT - startT) * 1000);
-    const t0 = performance.now();
+    const initialBounds = playbackBoundsRef.current;
+    let currentT = playheadTimeRef.current;
+    if (currentT < initialBounds.start || currentT >= initialBounds.end) {
+      currentT = initialBounds.start;
+    }
+    playheadTimeRef.current = currentT;
+    setPlayheadX(toX(currentT));
+    let lastNow = performance.now();
     setIsPlaying(true);
 
     const step = (now: number) => {
-      const elapsed = now - t0;
-      if (useLoop) {
-        const progress = (elapsed % spanMs) / spanMs;
-        setPlayheadX(toX(startT + progress * (endT - startT)));
+      const dt = Math.min(0.1, Math.max(0, (now - lastNow) / 1000));
+      lastNow = now;
+      const { start, end, loop: isLoop } = playbackBoundsRef.current;
+      const span = Math.max(MIN_RANGE_SPAN, end - start);
+      let nextT = playheadTimeRef.current + dt;
+
+      if (isLoop) {
+        if (nextT < start) {
+          nextT = start;
+        } else if (nextT >= end) {
+          nextT = start + ((nextT - start) % span);
+        }
+        playheadTimeRef.current = nextT;
+        setPlayheadX(toX(nextT));
         rafRef.current = requestAnimationFrame(step);
       } else {
-        const progress = Math.min(1, elapsed / spanMs);
-        setPlayheadX(toX(startT + progress * (endT - startT)));
-        if (progress < 1) {
-          rafRef.current = requestAnimationFrame(step);
-        } else {
+        if (nextT >= end) {
+          playheadTimeRef.current = end;
+          setPlayheadX(toX(end));
           rafRef.current = null;
           setIsPlaying(false);
+        } else {
+          playheadTimeRef.current = nextT;
+          setPlayheadX(toX(nextT));
+          rafRef.current = requestAnimationFrame(step);
         }
       }
     };
@@ -183,24 +218,27 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
     if (isPlaying) {
       stopPlayback();
     } else {
-      startPlayback(loop);
+      startPlayback();
     }
   };
 
   const handleToggleLoop = () => {
     const next = !loop;
+    const nextRange = next ? currentRanges[0] : undefined;
+    playbackBoundsRef.current = {
+      start: nextRange ? nextRange.a : 0,
+      end: nextRange ? nextRange.b : spec.len,
+      loop: next,
+    };
     setLoop(next);
     if (next) {
       setStatusMsg(
         currentRanges.length > 0
-          ? `Looping range 1 (${currentRanges[0].a.toFixed(1)}–${currentRanges[0].b.toFixed(1)} s).`
-          : `Looping full ${spec.name} (0.0–${spec.len.toFixed(1)} s).`
+          ? `Looping range 1 (${currentRanges[0].a.toFixed(2)}–${currentRanges[0].b.toFixed(2)} s).`
+          : `Looping full ${spec.name} (0.00–${spec.len.toFixed(2)} s).`
       );
     } else {
       setStatusMsg("Loop off.");
-    }
-    if (isPlaying) {
-      startPlayback(next);
     }
   };
 
@@ -227,11 +265,11 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     if (dragStartRef.current === null) return;
     const b = timeAtPointer(e.clientX);
-    const lo = Math.min(dragStartRef.current, b);
-    const hi = Math.max(dragStartRef.current, b);
+    const lo = snapToStep(Math.min(dragStartRef.current, b), spec.len);
+    const hi = snapToStep(Math.max(dragStartRef.current, b), spec.len);
     dragStartRef.current = null;
     setDragPreview(null);
-    if (hi - lo > spec.len * 0.03) {
+    if (Number((hi - lo).toFixed(2)) >= MIN_RANGE_SPAN) {
       setDraft({ a: lo, b: hi });
       setNoteText("");
       window.requestAnimationFrame(() => noteInputRef.current?.focus());
@@ -244,7 +282,7 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
   };
 
   const openKeyboardRangeDraft = () => {
-    const defaultEnd = Number(Math.min(spec.len, Math.max(0.2, spec.len * 0.25)).toFixed(1));
+    const defaultEnd = snapToStep(Math.min(spec.len, Math.max(0.2, spec.len * 0.25)), spec.len);
     setDraft({ a: 0, b: defaultEnd });
     setNoteText("");
     window.requestAnimationFrame(() => noteInputRef.current?.focus());
@@ -260,10 +298,10 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
   const handleSubmitNote = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft) return;
-    const lo = Math.max(0, Math.min(spec.len, Math.min(draft.a, draft.b)));
-    const hi = Math.max(0, Math.min(spec.len, Math.max(draft.a, draft.b)));
-    if (hi - lo < 0.05) {
-      setStatusMsg("Range must be at least 0.1 s.");
+    const lo = Number(Math.max(0, Math.min(spec.len, Math.min(draft.a, draft.b))).toFixed(2));
+    const hi = Number(Math.max(0, Math.min(spec.len, Math.max(draft.a, draft.b))).toFixed(2));
+    if (Number((hi - lo).toFixed(2)) < MIN_RANGE_SPAN) {
+      setStatusMsg(`Range must be at least ${MIN_RANGE_SPAN.toFixed(2)} s.`);
       return;
     }
     const label = noteText.trim() || "Fix this range";
@@ -398,8 +436,8 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
                       aria-label="Range start in seconds"
                       min={0}
                       max={spec.len}
-                      step={0.1}
-                      value={Number(draft.a.toFixed(1))}
+                      step={MIN_RANGE_SPAN}
+                      value={Number(draft.a.toFixed(2))}
                       onChange={(e) => {
                         const val = Number.parseFloat(e.target.value);
                         if (!Number.isNaN(val)) {
@@ -415,8 +453,8 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
                       aria-label="Range end in seconds"
                       min={0}
                       max={spec.len}
-                      step={0.1}
-                      value={Number(draft.b.toFixed(1))}
+                      step={MIN_RANGE_SPAN}
+                      value={Number(draft.b.toFixed(2))}
                       onChange={(e) => {
                         const val = Number.parseFloat(e.target.value);
                         if (!Number.isNaN(val)) {
@@ -452,7 +490,7 @@ export function SoundStationBody(_props: { project: string; screenId?: string; a
               {currentRanges.map((r, i) => (
                 <div key={`${r.a}-${r.b}-${i}`} className="so-rw so-sm" data-tag={`Range ${i + 1}: ${r.t}`}>
                   <span className="so-nb">{i + 1}</span>
-                  <b>{r.a.toFixed(1)}–{r.b.toFixed(1)} s</b>
+                  <b>{r.a.toFixed(2)}–{r.b.toFixed(2)} s</b>
                   <span className="so-ell so-tx2">{r.t}</span>
                 </div>
               ))}

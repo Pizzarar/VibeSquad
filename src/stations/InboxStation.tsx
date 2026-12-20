@@ -255,6 +255,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
   };
 
   const handleSendToLane = async (item: InboxItem) => {
+    if (item.sentToLane) return;
     const prevParkedHad = item.id in parkedMap;
     const prevParkedVal = parkedMap[item.id];
     const prevSentHad = item.id in sentMap;
@@ -513,6 +514,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
                 <button
                   type="button"
                   className="ib-btn sm go"
+                  disabled={!!selected.sentToLane}
                   onClick={() => void handleSendToLane(selected)}
                 >
                   {selected.sentToLane ? `Sent to ${selected.sentToLane}` : "Send to lane"}
