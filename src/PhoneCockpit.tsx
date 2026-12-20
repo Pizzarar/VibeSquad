@@ -438,6 +438,11 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
         <span className={`phone-health ${health.tone}`} data-testid="phone-health-dot" title={health.text} />
         <span className="phone-bar-spacer" />
         {bugSlot && <span className="phone-bug-slot" data-testid="phone-bug-slot">{bugSlot}</span>}
+        {onSettings && <button type="button" className="phone-more phone-settings-btn" data-testid="phone-settings-btn" onClick={() => {
+          setMenu(false);
+          setSquadMenu(false);
+          onSettings();
+        }}>Settings</button>}
         <button type="button" className="phone-more" data-testid="phone-more" aria-label="More" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
           ⋯
         </button>
@@ -548,17 +553,6 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className="btn ghost phone-settings-btn"
-            data-testid="phone-settings-btn"
-            onClick={() => {
-              setMenu(false);
-              onSettings?.();
-            }}
-          >
-            ⚙ Settings
-          </button>
           <RestartHost hostRestart={host?.restartRequest ?? null} />
           <div className="phone-pair-slot" data-testid="phone-pair-slot">{pairSlot}</div>
         </aside>

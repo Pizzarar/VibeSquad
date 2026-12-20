@@ -19,7 +19,7 @@ import {
   writeTeamsRegistryAsync,
 } from "../server/teams-file.mjs";
 import * as identity from "../server/identity.mjs";
-import { isTeamAsleep as isTeamAsleepTs, foldersOf as foldersOfTs } from "../src/teams.ts";
+import { DEFAULT_FOLDERS as DEFAULT_FOLDERS_TS, isTeamAsleep as isTeamAsleepTs, foldersOf as foldersOfTs } from "../src/teams.ts";
 import { createIdleLaneKick, kickText } from "../server/idle-lane-kick.mjs";
 import { createSchedulesStore } from "../server/schedules.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
@@ -72,7 +72,7 @@ async function withServer(rootDir, fn) {
 
 // ---- model ----------------------------------------------------------------------------------------------------------
 
-test("isTeamAsleep: unfoldered, active folder, asleep folder, unknown folder/team, default Backlog seed", () => {
+test("isTeamAsleep: unfoldered, active folder, asleep folder, unknown folder/team, default Sleep seed", () => {
   const folders = [{ name: "Active", asleep: false }, { name: "Parked", asleep: true }];
   const teams = [
     { id: "a" },
@@ -90,10 +90,11 @@ test("isTeamAsleep: unfoldered, active folder, asleep folder, unknown folder/tea
     assert.equal(fn("d", cfg), false, "unknown folder = awake");
     assert.equal(fn("zzz", cfg), false, "unknown team = awake");
     assert.equal(fn("", cfg), false);
-    assert.equal(fn("e", { teams }), true, "no folders key: the default Backlog is asleep");
+    assert.equal(fn("e", { teams }), false, "no folders key: Backlog is not seeded");
     assert.equal(fn("e", cfg), false, "explicit folders without Backlog: unknown = awake");
   }
-  assert.deepEqual(DEFAULT_FOLDERS, [{ name: "Backlog", asleep: true }, { name: "Sleep", asleep: true }]);
+  assert.deepEqual(DEFAULT_FOLDERS, [{ name: "Sleep", asleep: true }]);
+  assert.deepEqual(DEFAULT_FOLDERS_TS, DEFAULT_FOLDERS);
   const a = foldersOf({});
   a.push({ name: "x", asleep: false });
   assert.deepEqual(foldersOf({}), DEFAULT_FOLDERS, "fresh copy each call");
@@ -142,16 +143,16 @@ test(
   "teams-file round-trip: PUT keeps folders when omitted, writes them when given; readTeamsConfig sees a write at once",
   withEnv(async ({ repo, teamsFile }) => {
     writeJson(teamsFile, { teams: [{ id: "a", folder: "Backlog" }], extra: 1 });
-    assert.equal(readTeamsConfig(repo).folders[0].name, "Backlog", "no folders key: default");
-    assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), true);
-    let r = await writeTeamsRegistryAsync({ teams: [{ id: "a", folder: "Backlog" }], folders: [{ name: "Backlog", asleep: false }] }, repo);
+    assert.equal(readTeamsConfig(repo).folders[0].name, "Sleep", "no folders key: default");
+    assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), false);
+    let r = await writeTeamsRegistryAsync({ teams: [{ id: "a", folder: "Backlog" }], folders: [{ name: "Backlog", asleep: true }] }, repo);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body.folders, [{ name: "Backlog", asleep: false }, { name: "Sleep", asleep: true }]);
-    assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), false, "cache invalidated by the write");
+    assert.deepEqual(r.body.folders, [{ name: "Backlog", asleep: true }, { name: "Sleep", asleep: true }]);
+    assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), true, "cache invalidated by the write");
     r = await writeTeamsRegistryAsync({ teams: [{ id: "a", folder: "Backlog" }, { id: "b" }] }, repo);
     assert.equal(r.status, 200);
     const saved = readJson(teamsFile);
-    assert.deepEqual(saved.folders, [{ name: "Backlog", asleep: false }], "omitted folders are preserved");
+    assert.deepEqual(saved.folders, [{ name: "Backlog", asleep: true }], "omitted folders are preserved");
     assert.equal(saved.extra, 1);
     await assert.rejects(writeTeamsRegistryAsync({ teams: [], folders: [{ name: "x" }] }, repo), /boolean/);
   }),
@@ -187,7 +188,7 @@ test(
       assert.equal(r.status, 200);
       body = await r.json();
       assert.deepEqual(body.teams.map((t) => t.folder), ["Now", "Now"]);
-      assert.equal((await patch({ op: "renameFolder", name: "Now", newName: "Backlog" })).status, 409);
+      assert.equal((await patch({ op: "renameFolder", name: "Now", newName: "Sleep" })).status, 409);
       assert.equal((await patch({ op: "renameFolder", name: "Ghost", newName: "X" })).status, 404);
 
       r = await patch({ op: "setFolderAsleep", name: "Now", asleep: true });
@@ -261,7 +262,7 @@ test("schedules: a timer fire for an asleep Squad is skipped and its cadence adv
     const clock = { t: Date.UTC(2026, 0, 1) };
     const calls = [];
     const backend = { async createAgent(a) { calls.push(a); return { id: "rn-1" }; }, async sendAgentPrompt() {} };
-    let cfg = { teams: [{ id: "game", folder: "Backlog" }] };
+    let cfg = { teams: [{ id: "game", folder: "Sleep" }] };
     const store = createSchedulesStore({ home, backend, now: () => clock.t, resolveIdentity: async () => ({ team: "game", lane: "l" }), teamsConfig: () => cfg });
     const s = store.create({ prompt: "go", cadence: { type: "every", everyMs: MIN }, target: { type: "new-agent", config: { provider: "claude", cwd: "/x" } } });
     clock.t += MIN;
@@ -371,7 +372,7 @@ test("schedules: an asleep skip that lands past expiresAt finishes the schedule 
     const clock = { t: Date.UTC(2026, 0, 1) };
     const calls = [];
     const backend = { async createAgent(a) { calls.push(a); return { id: "rn-1" }; }, async sendAgentPrompt() {} };
-    const cfg = { teams: [{ id: "game", folder: "Backlog" }] };
+    const cfg = { teams: [{ id: "game", folder: "Sleep" }] };
     let lateBy = 0; // the clock moves while fire() resolves the target team (tick's own expiry sweep already ran)
     const resolveIdentity = async () => {
       clock.t += lateBy;

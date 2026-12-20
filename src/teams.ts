@@ -100,10 +100,10 @@ export type TeamConfig = TeamDef;
 
 /** B11a: a project folder. An asleep folder's Squads get no automated wakes (server/teams-file.mjs isTeamAsleep). */
 export type FolderDef = { name: string; asleep: boolean };
-/** The permanent Sleep folder and the legacy Backlog seed mirror server/teams-file.mjs. */
+/** The permanent Sleep folder and default seed mirror server/teams-file.mjs. */
 export const SLEEP_FOLDER_NAME = "Sleep";
 const SLEEP_FOLDER = Object.freeze({ name: SLEEP_FOLDER_NAME, asleep: true });
-export const DEFAULT_FOLDERS: readonly FolderDef[] = Object.freeze([Object.freeze({ name: "Backlog", asleep: true }), SLEEP_FOLDER]);
+export const DEFAULT_FOLDERS: readonly FolderDef[] = Object.freeze([SLEEP_FOLDER]);
 export function foldersOf(data: { folders?: unknown } | null | undefined): FolderDef[] {
   if (Array.isArray(data?.folders)) {
     const folders = (data.folders as FolderDef[]).map(f => f?.name === SLEEP_FOLDER_NAME ? { ...SLEEP_FOLDER } : f);
@@ -203,7 +203,7 @@ const notifyTeams = () => {
 };
 
 export const getTeams = (): TeamDef[] => TEAMS;
-/** B11b: the project folders from the last registry GET (seeded Backlog when the file has none). */
+/** B11b: the project folders from the last registry GET (seeded Sleep when the file has no folders field). */
 export const getFolders = (): FolderDef[] => foldersOf(registryFile as { folders?: unknown });
 export const getDiskTeams = diskTeams;
 

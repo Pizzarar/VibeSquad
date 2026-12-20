@@ -297,12 +297,13 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onProject, onNewProject, onSettings, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
   onProject: (id: string) => void;
   onNewProject?: () => void;
+  onSettings: () => void;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
@@ -394,6 +395,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     </ShellV2TransportBar>
     {owner && !cockpit && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
     {onCockpit && <button type="button" onClick={onCockpit}>Back to Cockpit</button>}
+    {!(cockpit && project) && <button type="button" className="shell-v2-link" onClick={onSettings}>Settings</button>}
     {!cockpit && classic}
   </header>;
   const navigate = cockpit && <details className="shell-v2-cockpit-menu" onKeyDown={event => {
@@ -426,7 +428,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station}
-        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} />}
+        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} />}
         status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
     </main>

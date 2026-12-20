@@ -50,13 +50,14 @@ function readCollapsed(): Record<string, boolean> {
   return {};
 }
 
-export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject }: {
+export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings }: {
   projects: RailProject[];
   decideCount: number;
   folders: FolderDef[];
   activeId: string | null;
   onProject: (id: string) => void;
   onNewProject?: () => void;
+  onSettings: () => void;
 }) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);
@@ -348,6 +349,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           <summary>Phone</summary>
           <p>Open a playable build in Try and choose Phone under Preview size.</p>
         </details>
+        <button type="button" onClick={onSettings}>Settings</button>
         <button type="button" title={`Switch to ${nextTheme} theme`}
           onClick={() => setPref("app.theme", nextTheme)}>
           {theme === "dark" ? "Light" : "Dark"}

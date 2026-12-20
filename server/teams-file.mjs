@@ -23,10 +23,10 @@ let teamsTmpSeq = 0;
 // ---- B11a: project folders + Active/Asleep (docs/lanes/boring-mode) ----
 // A folder is `{ name, asleep }` at the top level of teams.json; a team joins one with `team.folder = <name>`. A team in an
 // asleep folder gets no automated wakes (idle kicks, schedules, watch pings, tester-card delivery, token nudges, restart
-// drain asks). Nothing is killed on sleep and owner-typed messages always go through. Keep the legacy Backlog seed alongside permanent Sleep.
+// drain asks). Nothing is killed on sleep and owner-typed messages always go through.
 
 const SLEEP_FOLDER = Object.freeze({ name: "Sleep", asleep: true });
-export const DEFAULT_FOLDERS = Object.freeze([Object.freeze({ name: "Backlog", asleep: true }), SLEEP_FOLDER]);
+export const DEFAULT_FOLDERS = Object.freeze([SLEEP_FOLDER]);
 
 /** The folder list of a parsed teams.json (or `{ folders }`): its own when it has one, else a fresh copy of the default. */
 export function foldersOf(data) {
