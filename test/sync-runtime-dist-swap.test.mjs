@@ -373,3 +373,45 @@ test("idea-2975 P2 M1: incomplete staged build (index.html referencing missing a
   assert.equal(existsSync(join(runtime, "dist", "assets", "app-V1a2B3c4.js")), true);
   assert.equal(existsSync(join(runtime, "dist", "assets", "app-V2a2B3c4.js")), false);
 });
+
+test("idea-2975 P1 H4: identical target files skip backup+rename so unchanged runner files never have a missing-file gap", () => {
+  const dir = makeRepo();
+  put(dir, "runner/server.mjs", "export const r = 1;\n");
+  put(dir, "runner/runner.mjs", "export const w = 1;\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-qm", "add runner files");
+  const { runtime, env } = makeEnv();
+
+  assert.equal(syncRuntimeDir(dir, { env }).synced, true);
+  assert.equal(readFileSync(join(runtime, "runner", "server.mjs"), "utf8"), "export const r = 1;\n");
+
+  // Modify ONLY server/serve.mjs; runner/* files are byte-for-byte identical.
+  put(dir, "server/serve.mjs", "export const v = 2;\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-qm", "server-only edit");
+
+  const touched = [];
+  const rename = (src, dst) => {
+    const s = src.replace(/\\/g, "/");
+    const d = dst.replace(/\\/g, "/");
+    touched.push({ src: s, dst: d });
+    // Unchanged runner files must remain present and readable at every rename boundary
+    assert.equal(existsSync(join(runtime, "runner", "server.mjs")), true);
+    assert.equal(existsSync(join(runtime, "runner", "runner.mjs")), true);
+    renameSync(src, dst);
+  };
+
+  const res = syncRuntimeDir(dir, { env, ops: { rename } });
+  assert.equal(res.synced, true);
+  assert.equal(readFileSync(join(runtime, "server", "serve.mjs"), "utf8"), "export const v = 2;\n");
+  assert.equal(
+    touched.some((r) => r.src.includes("/runner/") || r.dst.includes("/runner/")),
+    false,
+    "identical runner files must skip backup+rename completely",
+  );
+  assert.equal(
+    touched.some((r) => r.dst.endsWith("/server/serve.mjs")),
+    true,
+    "changed server/serve.mjs must still be promoted",
+  );
+});

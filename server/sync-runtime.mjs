@@ -378,14 +378,28 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) stale.push(rel);
       }
     }
+    const filesIdentical = (a, b) => {
+      try {
+        const sa = lstatSync(a);
+        const sb = lstatSync(b);
+        if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false;
+        return readFileSync(a).equals(readFileSync(b));
+      } catch {
+        return false;
+      }
+    };
     const nonIndexFiles = files.filter((rel) => !isDistIndex(rel));
     const indexFiles = files.filter(isDistIndex);
     const done = [];
     let indexPublished = false;
     const placeFile = (rel) => {
+      const stagedPath = join(stage, rel);
       const dest = join(runtimeDir, rel);
       mkdirSync(dirname(dest), { recursive: true });
       const had = existsSync(dest);
+      // P1 H4: if the live target already has byte-for-byte identical content, skip the backup+rename
+      // dance so RR1 never sees a transient missing-file or hash change on unchanged runner files.
+      if (had && filesIdentical(stagedPath, dest)) return;
       // dist/* files (especially dist/index.html, placed strictly last) are replaced in a single rename
       // so live HTTP requests never hit a gap where the file is absent on disk.
       const atomicReplace = rel.startsWith("dist/");
@@ -396,7 +410,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       }
       const step = { rel, had, placed: false, atomicReplace };
       done.push(step);
-      rename(join(stage, rel), dest);
+      rename(stagedPath, dest);
       step.placed = true;
     };
     try {
