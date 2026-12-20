@@ -197,13 +197,13 @@ function listRegularFilesNoSymlinks(dir, base, out = []) {
 
 /**
  * Parse asset references under `./assets/` or `/assets/` (or `assets/`) from a built `dist/index.html`
- * (`src="..."` / `href="..."`), returning normalized `dist/assets/...` paths.
+ * (`src="..."`, `src='...'`, `src=...`, and `href=...`), returning normalized `dist/assets/...` paths.
  */
 export function extractDistIndexAssetRefs(html) {
   const refs = new Set();
   const text = String(html ?? "");
-  for (const m of text.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
-    const raw = (m[1] ?? m[2] ?? "").trim();
+  for (const m of text.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
     if (!raw) continue;
     const clean = raw.split(/[?#]/, 1)[0];
     const match = clean.match(/^(?:\.?\/)?(assets\/.+)$/);
@@ -397,6 +397,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     stagedDistAssets = files.filter(isDistAsset);
     const trackedKeys = new Set(tracked.map(pathKey));
     const staged = new Set(files.map(pathKey));
+    const stagedExact = new Set(files);
     for (const rel of tracked) if (!staged.has(pathKey(rel))) throw new Error(`staged copy is missing tracked ${rel}`);
     for (const rel of files) {
       if (trackedKeys.has(pathKey(rel))) continue;
@@ -408,7 +409,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       const missingAssets = [];
       for (const assetRel of extractDistIndexAssetRefs(stagedHtml)) {
         const parts = assetRel.split("/");
-        if (parts.some((p) => p === "" || p === "." || p === "..") || !staged.has(pathKey(assetRel))) {
+        if (parts.some((p) => p === "" || p === "." || p === "..") || !stagedExact.has(assetRel)) {
           missingAssets.push(assetRel);
         }
       }

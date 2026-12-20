@@ -429,6 +429,49 @@ test("idea-2975 P2 M1: incomplete staged build (index.html referencing missing a
   assert.equal(existsSync(join(runtime, "dist", "assets", "app-V2a2B3c4.js")), false);
 });
 
+test("idea-2975 P2 r2 M1: extractDistIndexAssetRefs supports unquoted src/href and staged check is case-sensitive", () => {
+  assert.deepEqual(
+    extractDistIndexAssetRefs(
+      '<link rel=stylesheet href=./assets/app-1234abcd.css><script type=module src=/assets/index-Ab12Cd34.js></script><link href=assets/font-9988aabb.woff2?v=2>',
+    ),
+    [
+      "dist/assets/app-1234abcd.css",
+      "dist/assets/font-9988aabb.woff2",
+      "dist/assets/index-Ab12Cd34.js",
+    ],
+  );
+
+  const dir = makeRepo();
+  const { runtime, env } = makeEnv();
+
+  // Seed valid v1
+  put(dir, "dist/assets/app-V1a2B3c4.js", "v1");
+  put(dir, "dist/index.html", '<script src="/assets/app-V1a2B3c4.js"></script>');
+  assert.equal(syncRuntimeDir(dir, { env }).synced, true);
+
+  // Case 1: unquoted src=/assets/... referencing a missing file is refused before live swap
+  rmSync(join(dir, "dist"), { recursive: true, force: true });
+  put(dir, "dist/assets/present-1234abcd.js", "ok");
+  put(dir, "dist/index.html", "<link href=./assets/missing-1234abcd.css><script src=/assets/present-1234abcd.js></script>");
+  const resUnquoted = syncRuntimeDir(dir, { env });
+  assert.equal(resUnquoted.synced, false);
+  assert.match(resUnquoted.error, /missing asset.*dist\/assets\/missing-1234abcd\.css/);
+
+  // Case 2: case-mismatched asset (`Index-Ab12Cd34.js` vs `index-Ab12Cd34.js`) does NOT satisfy staged check
+  rmSync(join(dir, "dist"), { recursive: true, force: true });
+  put(dir, "dist/assets/Index-Ab12Cd34.js", "wrong-case");
+  put(dir, "dist/index.html", "<script src=/assets/index-Ab12Cd34.js></script>");
+  let renameCalled = false;
+  const resCase = syncRuntimeDir(dir, {
+    env,
+    ops: { rename: (...a) => { renameCalled = true; return renameSync(...a); } },
+  });
+  assert.equal(resCase.synced, false);
+  assert.match(resCase.error, /missing asset.*dist\/assets\/index-Ab12Cd34\.js/);
+  assert.equal(renameCalled, false, "case-mismatched staged asset must fail before any live rename");
+  assert.equal(readFileSync(join(runtime, "dist", "index.html"), "utf8"), '<script src="/assets/app-V1a2B3c4.js"></script>');
+});
+
 test("idea-2975 P1 H4: identical target files skip backup+rename so unchanged runner files never have a missing-file gap", () => {
   const dir = makeRepo();
   put(dir, "runner/server.mjs", "export const r = 1;\n");
