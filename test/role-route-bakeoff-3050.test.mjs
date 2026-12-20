@@ -4,6 +4,7 @@
 // 3. Tier A Review Pre-check rule sync across docs/profiles/LEAD_PACK + non-blocking advisory in before("agent.create").
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -81,6 +82,76 @@ test("M1 regression: loadProfiles upgrades unmodified previous shipped Lead - Ge
 
   const persisted = JSON.parse(readFileSync(profilesPath, "utf8")).profiles;
   assert.equal(persisted[0].model, "gemini-4-hydrogen-medium", "upgraded model persisted");
+});
+
+test("M1 r2 regression: loadProfiles and spawn hook upgrade 4c986f62 Pre-check - Flash (gemini-helium-medium -> gemini-4-hydrogen-low) at normal and mechanical stakes", async (t) => {
+  const dir = mkdtempSync(join(TMP, "bakeoff-precheck-mig-"));
+  const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+  const prev = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const profilesPath = join(dir, "profiles.json");
+  const shippedPrecheck = DEFAULT_PACK_PROFILES.find((p) => p.name === "Pre-check - Flash");
+  const shippedScout = DEFAULT_PACK_PROFILES.find((p) => p.name === "Scout - Flash");
+  const prevShipped = { ...shippedPrecheck, model: "gemini-helium-medium", thinkingOptionId: "medium" };
+  const customNote = { ...shippedPrecheck, id: "custom-pc-note", name: "Pre-check - Flash", model: "gemini-helium-medium", thinkingOptionId: "medium", notes: "Custom pre-check note" };
+  const pinnedModel = { ...shippedPrecheck, id: "custom-pc-model", name: "Pre-check - Flash", model: "gemini-4-neon", thinkingOptionId: "medium" };
+  const pinnedEffort = { ...shippedPrecheck, id: "custom-pc-effort", name: "Pre-check - Flash", model: "gemini-helium-medium", thinkingOptionId: "high" };
+  writeFileSync(profilesPath, JSON.stringify({ profiles: [prevShipped, customNote, pinnedModel, pinnedEffort, shippedScout] }), "utf8");
+
+  const loaded = loadProfiles(profilesPath, { paseoProfiles: [], autoSeed: false }).profiles;
+  assert.deepEqual([loaded[0].model, loaded[0].thinkingOptionId], ["gemini-4-hydrogen-low", "low"], "4c986f62 Pre-check - Flash upgraded");
+  assert.deepEqual([loaded[1].model, loaded[1].thinkingOptionId], ["gemini-helium-medium", "medium"], "user-edited note preserved");
+  assert.deepEqual([loaded[2].model, loaded[2].thinkingOptionId], ["gemini-4-neon", "medium"], "deliberate model pin preserved");
+  assert.deepEqual([loaded[3].model, loaded[3].thinkingOptionId], ["gemini-helium-medium", "high"], "deliberate effort pin preserved");
+  assert.deepEqual([loaded[4].model, loaded[4].thinkingOptionId], ["gemini-helium-medium", "medium"], "Scout - Flash untouched");
+
+  const persisted = JSON.parse(readFileSync(profilesPath, "utf8")).profiles;
+  assert.deepEqual([persisted[0].model, persisted[0].thinkingOptionId], ["gemini-4-hydrogen-low", "low"], "upgraded Pre-check - Flash persisted");
+
+  // Re-seed profiles.json with 4c986f62 Pre-check - Flash and launch via before("agent.create") at normal and mechanical stakes.
+  const hookProfilesPath = join(dir, "hook-profiles.json");
+  const teamsFile = join(dir, "teams.json");
+  const pack4c98 = DEFAULT_PACK_PROFILES.map((p) =>
+    p.name === "Pre-check - Flash" ? { ...p, model: "gemini-helium-medium", thinkingOptionId: "medium" } : p,
+  );
+  writeFileSync(hookProfilesPath, JSON.stringify({ profiles: pack4c98 }), "utf8");
+  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }), "utf8");
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: dir,
+    VIBESQUAD_TEAMS_FILE: teamsFile,
+    VIBESQUAD_PROFILES_PATH: hookProfilesPath,
+    VIBESQUAD_CAPPED_PROVIDERS_PATH: join(dir, "capped.json"),
+  });
+
+  const before = new Map();
+  const server = { before: (n, fn) => (before.set(n, fn), () => before.delete(n)), on: () => () => {} };
+  let tNow = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => (tNow += 10), ttlMs: 1 }),
+    startWatcher: false,
+    cappedProviders: {},
+    setLabels: async () => {},
+    archiveAgent: async () => {},
+    applyAgentSettings: async () => {},
+    refuseAgent: async () => {},
+  })(server);
+  t.after(() => stop?.());
+
+  const runHook = routingFixture(before.get("agent.create"));
+  for (const stakes of ["normal", "mechanical"]) {
+    const out = await runHook({
+      request: {
+        config: { cwd: "/projects/VibeSquad/.worktrees/bakeoff-m1-r2", provider: "antigravity-cli" },
+        labels: { profile: "Pre-check - Flash", team: "vibesquad", lane: "vibesquad", role: "worker", stakes },
+      },
+    });
+    assert.equal(out.config.provider, "antigravity-cli", `Pre-check - Flash/${stakes} provider`);
+    assert.equal(out.config.model, "gemini-4-hydrogen-low", `Pre-check - Flash/${stakes} model`);
+    assert.equal(out.config.thinkingOptionId, "low", `Pre-check - Flash/${stakes} effort`);
+  }
 });
 
 test("M3 regression: Implement/Planner/Spec/Work Order/Senior Reasoning failover preserves worker role and prompt (never Buddy)", async (t) => {
@@ -294,6 +365,7 @@ test("Lever 3 / M4: Tier A Review advisory is scoped to a COMPLETED Pre-check in
     const fakePaseo = {
       agents: {
         ref: () => ({ refresh: async () => ({ agent }) }),
+        list: async () => ({ entries: [] }),
       },
     };
     for (const fn of listeners.get("agent.turn_ended") ?? []) {
@@ -384,4 +456,144 @@ test("Lever 3 / M4: Tier A Review advisory is scoped to a COMPLETED Pre-check in
     console.log = origLog;
     console.error = origErr;
   }
+});
+
+test("M2 r2 regression: running Pre-check sub-step and different commit SHA on same branch do NOT suppress advisory; idle completion on matching HEAD SHA DOES suppress", async (t) => {
+  const dir = mkdtempSync(join(TMP, "bakeoff-m2-r2-"));
+  const repoDir = join(dir, "VibeSquad");
+  mkdirSync(repoDir, { recursive: true });
+  const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+  const prev = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const git = (...args) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+  git("init", "-b", "master");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Test");
+  writeFileSync(join(repoDir, "base.txt"), "base\n", "utf8");
+  git("add", "base.txt");
+  git("commit", "-m", "base");
+  git("checkout", "-b", "feat-m2");
+  writeFileSync(join(repoDir, "a.txt"), "v1\n", "utf8");
+  git("add", "a.txt");
+  git("commit", "-m", "c1");
+
+  const teams = join(dir, "teams.json");
+  const profilesFile = join(dir, "profiles.json");
+  const agentsDir = join(dir, "runner", "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  const nowMs = Date.now();
+  writeFileSync(
+    join(agentsDir, "rn-w-m2.jsonl"),
+    [
+      JSON.stringify({ type: "created", ts: nowMs - 60_000, cwd: repoDir, meta: { cwd: repoDir, provider: "claude", model: "claude-sonnet-5-5", labels: { role: "worker", branch: "feat-m2" } } }),
+      JSON.stringify({ type: "turn_started", ts: nowMs - 60_000 }),
+      JSON.stringify({ type: "tool", phase: "call", ts: nowMs - 5_000, name: "Bash", input: { command: "git commit -m c1" } }),
+      JSON.stringify({ type: "tool", phase: "call", ts: nowMs + 5_000, name: "Bash", input: { command: "git commit -m c2" } }),
+      JSON.stringify({ type: "turn_ended", ts: nowMs + 60_000, outcome: { kind: "completed" } }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  writeFileSync(teams, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: [repoDir] }], paths: [repoDir] }] }));
+  writeFileSync(profilesFile, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }), "utf8");
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: dir,
+    VIBESQUAD_TEAMS_FILE: teams,
+    VIBESQUAD_PROFILES_PATH: profilesFile,
+    VIBESQUAD_CAPPED_PROVIDERS_PATH: join(dir, "capped.json"),
+  });
+
+  const before = new Map();
+  const listeners = new Map();
+  const server = {
+    before: (n, fn) => (before.set(n, fn), () => before.delete(n)),
+    on: (n, fn) => {
+      const list = listeners.get(n) ?? [];
+      list.push(fn);
+      listeners.set(n, list);
+      return () => {};
+    },
+  };
+  let tNow = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => (tNow += 10), ttlMs: 1 }),
+    startWatcher: false,
+    cappedProviders: {},
+    setLabels: async () => {},
+    archiveAgent: async () => {},
+    applyAgentSettings: async () => {},
+    refuseAgent: async () => {},
+  })(server);
+  t.after(() => stop?.());
+
+  const runHook = routingFixture(before.get("agent.create"));
+  const writerEntry = {
+    agent: {
+      id: "rn-w-m2",
+      cwd: repoDir,
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      status: "idle",
+      labels: { role: "worker", profile: "Implement - Sonnet", team: "vibesquad", lane: "vibesquad", branch: "feat-m2", "vs.family": "claude" },
+    },
+  };
+  const emitTurnEnded = async (agent, outcome = { kind: "completed" }) => {
+    const fakePaseo = {
+      agents: {
+        ref: () => ({ refresh: async () => ({ agent }) }),
+        list: async () => ({ entries: [writerEntry] }),
+      },
+    };
+    for (const fn of listeners.get("agent.turn_ended") ?? []) {
+      await fn({ agent, turnId: "t1", outcome }, { paseo: fakePaseo });
+    }
+  };
+
+  // 1. Sub-step turn_ended while Pre-check worker is still running -> MUST NOT suppress advisory.
+  await emitTurnEnded({
+    id: "rn-pc-running",
+    cwd: repoDir,
+    status: "running",
+    labels: { profile: "Pre-check", team: "vibesquad", lane: "vibesquad", role: "worker" },
+  });
+  const revAfterRunning = await runHook({
+    request: {
+      config: { cwd: repoDir, provider: "claude" },
+      labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant" },
+      env: { VS_WRITER_FAMILY: "glm" },
+    },
+  });
+  assert.equal(revAfterRunning.labels["vs.precheck-gate"], "advisory", "still-running Pre-check sub-step must not suppress advisory");
+
+  // 2. Idle completion of Pre-check on normal branch checkout at c1 -> resolves HEAD SHA and DOES suppress advisory on c1.
+  await emitTurnEnded({
+    id: "rn-pc-idle",
+    cwd: repoDir,
+    status: "idle",
+    labels: { profile: "Pre-check", team: "vibesquad", lane: "vibesquad", role: "worker" },
+  });
+  const revMatchingSha = await runHook({
+    request: {
+      config: { cwd: repoDir, provider: "claude" },
+      labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant" },
+      env: { VS_WRITER_FAMILY: "glm" },
+    },
+  });
+  assert.equal(revMatchingSha.labels["vs.precheck-gate"], undefined, "idle Pre-check on matching branch HEAD SHA suppresses advisory");
+
+  // 3. New commit c2 on the SAME branch in the SAME worktree -> different HEAD SHA MUST NOT suppress advisory.
+  writeFileSync(join(repoDir, "a.txt"), "v2\n", "utf8");
+  git("add", "a.txt");
+  git("commit", "-m", "c2");
+  const revDifferentSha = await runHook({
+    request: {
+      config: { cwd: repoDir, provider: "claude" },
+      labels: { profile: "Review - Gemini", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant" },
+      env: { VS_WRITER_FAMILY: "glm" },
+    },
+  });
+  assert.equal(revDifferentSha.labels["vs.precheck-gate"], "advisory", "different commit SHA on same branch in same worktree must not suppress advisory");
 });

@@ -707,17 +707,45 @@ function upgradeCheapDefaults(profiles) {
 
 // idea-3050: upgrade unmodified previous shipped Lead - Gemini (gemini-4-neon -> gemini-4-hydrogen-medium),
 // while preserving user-edited notes or deliberate model pins.
-function upgradeLeadGeminiDefault(profiles) {
+export function upgradeLeadGeminiDefault(profiles) {
+  const top = modelRowByKey("GEMINI_TOP_MODEL");
   const def = DEFAULT_PACK_PROFILES.find(
-    (p) => p.role === "lead" && p.provider === "antigravity-cli" && p.model === "gemini-4-hydrogen-medium",
+    (p) => p.role === "lead" && p.model === "gemini-4-hydrogen-medium",
   );
   if (!def) return false;
   let changed = false;
   for (const profile of profiles) {
     if (
-      profile.role !== "lead" ||
-      profile.provider !== "antigravity-cli" ||
-      profile.model !== "gemini-4-neon" ||
+      profile.role !== def.role ||
+      profile.provider !== def.provider ||
+      profile.model !== top.id ||
+      !matchesProfileIdentity(def, profile) ||
+      !isKnownDefaultNote(profile.notes)
+    ) {
+      continue;
+    }
+    profile.model = def.model;
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
+// idea-3050: upgrade unmodified previous shipped pre-check profile (gemini-helium-medium/medium -> gemini-4-hydrogen-low/low),
+// while preserving user-edited notes or deliberate model/effort pins.
+export function upgradePrecheckFlashDefault(profiles) {
+  const cheap = modelRowByKey("GEMINI_CHEAP_MODEL");
+  const def = DEFAULT_PACK_PROFILES.find(
+    (p) => p.role === "worker" && p.model === "gemini-4-hydrogen-low",
+  );
+  if (!def) return false;
+  let changed = false;
+  for (const profile of profiles) {
+    if (
+      profile.role !== def.role ||
+      profile.provider !== def.provider ||
+      profile.model !== cheap.routeId ||
+      (profile.thinkingOptionId && profile.thinkingOptionId !== "medium") ||
       !matchesProfileIdentity(def, profile) ||
       !isKnownDefaultNote(profile.notes)
     ) {
@@ -759,6 +787,7 @@ export function loadProfiles(profilesPath, options = {}) {
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
         if (upgradeLeadGeminiDefault(profiles)) dirty = true;
+        if (upgradePrecheckFlashDefault(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
         const normalizedPaseo = paseoInfo.agentProfiles.map(normalizeProfile).filter(Boolean);
         if (

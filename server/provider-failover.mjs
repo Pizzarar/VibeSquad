@@ -10,7 +10,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -174,7 +174,7 @@ const manualOnly = new Set(COORDINATOR_PROFILES.filter(p =>
 const IMPLEMENT_GEMINI_FALLBACK = {
   name: "Implement - Gemini",
   role: "worker",
-  provider: "antigravity-cli",
+  provider: modelRowByKey("GEMINI_TOP_MODEL").provider,
   model: GEMINI_TOP_MODEL,
   modeId: "accept-edits",
   thinkingOptionId: "medium",

@@ -55,7 +55,7 @@ import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
-import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole } from "../profiles.mjs";
+import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
@@ -745,7 +745,12 @@ export function loadStoredProfiles(): StoredProfile[] {
           : [];
     // Stored profiles may lack `role` (paseo config.json strips it): derive it from the name. A retired model (N1:
     // gemini-4-argon) reads as its replacement even before server/profiles.mjs loadProfiles() rewrites the file.
-    if (list.length > 0) return list.map((p: any) => (p && typeof p === "object" ? { ...p, role: deriveRole(p.name, p.role), model: migrateModelId(p.model) } : p)) as StoredProfile[];
+    if (list.length > 0) {
+      const normalized = list.map((p: any) => (p && typeof p === "object" ? { ...p, role: deriveRole(p.name, p.role), model: migrateModelId(p.model) } : p)) as StoredProfile[];
+      upgradeLeadGeminiDefault(normalized);
+      upgradePrecheckFlashDefault(normalized);
+      return normalized;
+    }
   }
   return [];
 }
@@ -2675,8 +2680,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       try {
         const dirs = await gitDirsFs(dirPath);
         if (!dirs) return { branch: "", tip: "" };
-        const head = await readHeadFs(dirs);
-        return { branch: String(head?.branch ?? "").trim(), tip: String(head?.sha ?? "").trim() };
+        const [head, resolved] = await Promise.all([readHeadFs(dirs), resolveRefsFs(dirs, ["HEAD"])]);
+        const tip = String(resolved?.get("HEAD") ?? head?.sha ?? "").trim().toLowerCase();
+        return { branch: String(head?.branch ?? "").trim(), tip };
       } catch {
         return { branch: "", tip: "" };
       }
@@ -2685,18 +2691,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (!dirPath) return;
       const now = Date.now();
       for (const [k, v] of completedPrechecks) if (now - v.at > PRECHECK_ADVISORY_WINDOW_MS) completedPrechecks.delete(k);
-      completedPrechecks.set(path.resolve(dirPath), { at: now, branch: String(branch ?? "").trim(), tip: String(tip ?? "").trim() });
+      completedPrechecks.set(path.resolve(dirPath), { at: now, branch: String(branch ?? "").trim(), tip: String(tip ?? "").trim().toLowerCase() });
     };
-    const hasCompletedPrecheck = (dirPath: string, branch = "", tip = ""): boolean => {
+    const hasCompletedPrecheck = (dirPath: string, _branch = "", tip = ""): boolean => {
       if (!dirPath) return false;
       const now = Date.now();
       const entry = completedPrechecks.get(path.resolve(dirPath));
       if (!entry || now - entry.at > PRECHECK_ADVISORY_WINDOW_MS) return false;
-      const wantTip = String(tip ?? "").trim();
-      if (entry.tip && wantTip) return entry.tip === wantTip;
-      const wantBranch = String(branch ?? "").trim();
-      if (entry.branch && wantBranch) return entry.branch === wantBranch;
-      return true;
+      const wantTip = String(tip ?? "").trim().toLowerCase();
+      return Boolean(entry.tip && wantTip && entry.tip.toLowerCase() === wantTip);
     };
     /**
      * P5c: the tier before(agent.create) routed a named spawn at: key (agent id or title::cwd) -> {tier, at}. Env/config-only
@@ -5293,12 +5296,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (isDigestAgent(labels)) return;
             const precheckProfile = String(labels.profile || (me as any)?.profile || agent?.profile || "").trim();
             const precheckRoleKey = routeRoleKeyOf(precheckProfile) || (/\brole=pre-check\b/.test(String(labels[ROUTE_LABEL] ?? "")) ? "pre-check" : "");
-            if (precheckRoleKey === "pre-check" && !labels.digestFor) {
+            const precheckIdle = !isWorkerBusy(agent) && !isWorkerBusy(me)
+              && !((me as any)?.pendingPermissions?.length > 0 || (agent as any)?.pendingPermissions?.length > 0)
+              && !(me as any)?.requiresAttention && !(agent as any)?.requiresAttention;
+            if (precheckRoleKey === "pre-check" && !labels.digestFor && precheckIdle) {
               const pcCwd = String(agent?.cwd || (me as any)?.cwd || "").trim();
               const gitRef = await readPrecheckGitRef(pcCwd);
-              const pcBranch = String(labels.branch || labels.unit || gitRef.branch || "").trim();
-              const pcTip = String(labels["vs.tip"] || gitRef.tip || "").trim();
-              recordCompletedPrecheck(pcCwd, pcBranch, pcTip);
+              const pcBranch = String(gitRef.branch || labels.branch || labels.unit || "").trim();
+              const pcTip = String(gitRef.tip || labels["vs.tip"] || "").trim();
+              if (pcTip) recordCompletedPrecheck(pcCwd, pcBranch, pcTip);
             }
             await relayFromFormerLead(paseo, agent, labels);
 

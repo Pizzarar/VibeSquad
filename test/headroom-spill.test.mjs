@@ -180,8 +180,8 @@ test("Acme shared meter ranks eligible models by peak-adjusted cost and excludes
   const tied = () => ({ input: 0, output: 0 });
   assert.deepEqual(roleRungs(pool, "mid", "implement", ladder.acme.mid, { lookup: tied })
     .map(c => c.model), ["builder", "general"]);
-  writeFileSync(file, JSON.stringify({ acme: { mid: { effort: "high" } } }));
-  assert.equal(implement({ ladder: loadTierLadder(file) }).effort, "high");
+  writeFileSync(file, JSON.stringify({ acme: { mid: { effort: "low" } } }));
+  assert.equal(implement({ ladder: loadTierLadder(file) }).effort, "low");
   writeFileSync(file, JSON.stringify({ acme: { mid: { model: "general" } } }));
   assert.equal(implement({ ladder: loadTierLadder(file) }).model, "general");
 });

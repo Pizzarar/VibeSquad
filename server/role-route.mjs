@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -66,7 +66,8 @@ export const ROLE_TABLE = deepFreeze({
 // including for retired models. The user-file-only trial shared the lead's settings.
 const packPins = DEFAULT_PACK_PROFILES.filter(p => Object.hasOwn(LEGACY_PROFILE_ROLES, p.name));
 const pin = p => ({ provider: p.provider, model: p.model, effort: p.thinkingOptionId, modeId: p.modeId });
-const implementGeminiPin = { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" };
+const GEMINI_PROVIDER = modelRowByKey("GEMINI_TOP_MODEL").provider;
+const implementGeminiPin = { provider: GEMINI_PROVIDER, model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" };
 export const LEGACY_HOP_PROFILES = deepFreeze({
   ...Object.fromEntries(packPins.map(p => [p.name, pin(p)])),
   "Implement - Gemini": implementGeminiPin,
@@ -385,7 +386,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     return choices.get(pool);
   }
   const legacyLeadTop = (p) => {
-    if (found?.key !== "lead" || p !== "antigravity-cli" || stakesTier(s) !== "top") return null;
+    if (found?.key !== "lead" || p !== GEMINI_PROVIDER || stakesTier(s) !== "top") return null;
     if (stakesLadder?.[p]?.[s]?.model && stakesLadder[p][s].model !== DEFAULT_STAKES_LADDER[p]?.[s]?.model) return null;
     return roleRungs(p, "top", "lead", rungs[p]?.top, {
       routingModes, explicit: false, writers, modality, now, lookup, stakes: s,

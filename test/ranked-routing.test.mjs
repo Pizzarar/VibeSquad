@@ -9,7 +9,7 @@ import * as shipped from "../server/provider-registry.mjs?shipped";
 const sol = "gpt-6.2-sol";
 const astra = "gpt-6.3-astra";
 const kimi = "opencode-go/kimi-k3.1-pro";
-const helium = "gemini-helium-medium";
+const hydrogenLow = "gemini-4-hydrogen-low";
 const gemini = "antigravity-cli";
 const fixture = registerHooks({
   load(url, context, nextLoad) {
@@ -47,7 +47,7 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
     if (role !== "implement") assert.notEqual(shipped.ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     assert.equal(ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     const label = roleProfileLabel(role);
-    const expected = role === "lead" ? astra : role === "pre-check" ? helium : sol;
+    const expected = role === "lead" ? astra : role === "pre-check" ? hydrogenLow : sol;
     assert.equal(resolveRoute({ role, now }).model, expected, role);
     assert.equal(roleSpawnProfile(label, { now }).profile.model, expected, label);
     assert.equal(roleSpawnConfig(label, { now }).spawnCfg.model, expected, label);
@@ -116,9 +116,9 @@ test("same-pool score beats cost, and a spill ranks eligible scores before margi
     const routingModes = { modelModes: { [sol]: mode, [kimi]: mode } };
     assert.equal(resolveRoute({ role, routingModes, caps: ["antigravity-cli", "agy-claude", "claude"] }).model, "opencode-go/minimax-m3");
   }
-  assert.equal(resolveRoute({ role: "pre-check", caps: ["codex"], modality: "image" }).model, helium);
+  assert.equal(resolveRoute({ role: "pre-check", caps: ["codex"], modality: "image" }).model, hydrogenLow);
   assert.equal(resolveRoute({ role: "pre-check", caps: ["codex", gemini], modality: "image" }).model, "opencode-go/glm-5.3-flash");
-  assert.equal(resolveRoute({ role: "pre-check", stakes: "mechanical" }).model, helium);
+  assert.equal(resolveRoute({ role: "pre-check", stakes: "mechanical" }).model, hydrogenLow);
   assert.equal(resolveRoute({ role: "pre-check", stakes: "mechanical", caps: [gemini] }).model, sol);
   assert.equal(resolveRoute({ role, explicit: { provider: "claude" } }).provider, "claude");
   const roles = { [role]: { ...ROLE_TABLE[role], providers: ["antigravity-cli", "codex"] } };

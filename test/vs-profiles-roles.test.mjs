@@ -133,16 +133,16 @@ test("vs profiles --roles displays the role and tier capability order with exact
   assert.equal(implement.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/medium");
   assert.equal(review.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/medium");
   assert.equal(preCheck.tier, "cheap");
-  assert.equal(preCheck.rungs["antigravity-cli"], "gemini-helium-medium/medium");
+  assert.equal(preCheck.rungs["antigravity-cli"], "gemini-4-hydrogen-low/low");
   assert.deepEqual(preCheck.capabilities["antigravity-cli"], {
-    rank: 1, scoreSource: modelRowOf("gemini-helium").scoreSource,
+    rank: 1, scoreSource: modelRowOf("gemini-4-hydrogen").scoreSource,
   });
   assert.deepEqual(preCheck.capabilities.codex, { rank: 3, scoreSource: modelRowOf("gpt-6.2-sol").scoreSource });
 
   const text = run(["--roles"]);
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /^Capability ranks preview the listed tier.*Review writer lineage\./m);
-  assert.match(text.stdout, /^Pre-check .*gemini-helium-medium\/medium \[rank=1 · scoreSource=docs\/lanes\/usage\/MODEL_RESEARCH_1218B\.md#L32\].*codex=gpt-6\.2-sol\/low \[rank=3 · scoreSource=.*#L86\] > claude=.*\[rank=4 · scoreSource=.*#L84\]$/m);
+  assert.match(text.stdout, /^Pre-check .*gemini-4-hydrogen-low\/low \[rank=1 · scoreSource=docs\/lanes\/usage\/MODEL_RESEARCH_1216\.md#L90\].*codex=gpt-6\.2-sol\/low \[rank=3 · scoreSource=.*#L86\] > claude=.*\[rank=4 · scoreSource=.*#L84\]$/m);
 });
 
 test("vs profiles capability sources handle ladder aliases and unknown models", (t) => {
