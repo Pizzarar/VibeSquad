@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { sourceCommandRefusal } from '../runner/source-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
+import { BROWSER_SHIM_DIR, isBrowserShimDir } from '../runner/browser-env.mjs';
 import { applyGitShim, findViolation, GIT_GLOBAL_VALUE_OPTS, GIT_SAFE_BUILTINS, GIT_SHIM_DIR, GIT_SHIM_MARKER, GIT_SHIM_NODE_ENV, GIT_WRITE_VERBS, gitArgvViolation, isGitShimDir, isSourceShimDir, SOURCE_SHIM_DIR, scratchRootsOf, splitAlias } from '../runner/git-guard.mjs';
 
 const posix = process.platform !== 'win32';
@@ -39,7 +40,7 @@ const WT_GITDIR = path.join(MAIN, '.git', 'worktrees', 'unit-x');
 const base = { ...process.env, HOME: root, TMPDIR: altTmp, TMP: altTmp, TEMP: altTmp, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
 for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CEILING_DIRECTORIES']) delete base[k];
 // The suite can inherit either role's shim, including a foreign runtime copy.
-const baseNoShim = base.PATH.split(':').filter(d => d && !isGitShimDir(d) && !isSourceShimDir(d)).join(':');
+const baseNoShim = base.PATH.split(':').filter(d => d && !isGitShimDir(d) && !isSourceShimDir(d) && !isBrowserShimDir(d)).join(':');
 const workerEnv = agentEnv('rn-shim-test', { team: 'sq', lane: 'bug', role: 'worker' }, base);
 const leadEnv = agentEnv('rn-shim-lead', { team: 'sq', lane: 'bug', role: 'lead' }, base);
 /** `git <args>` resolved through env.PATH, as a worker's shell would (spawn looks the command up on options.env.PATH). */
@@ -55,8 +56,10 @@ const refused = (r, where = MAIN) => {
 const passed = (r) => assert.equal(r.status, 0, `expected pass, got ${r.status}: ${r.stderr}`);
 
 test('agentEnv: workers get the git shim first on PATH (any provider); leads, Buddies and role-less agents do not', { skip: !posix }, () => {
-  assert.equal(workerEnv.PATH.split(':')[0], GIT_SHIM_DIR);
-  assert.equal(workerEnv.PATH.split(':').slice(1).join(':'), baseNoShim, 'the rest of PATH is unchanged, minus inherited shims');
+  const parts = workerEnv.PATH.split(':');
+  assert.equal(parts[0], GIT_SHIM_DIR);
+  const restParts = process.platform === 'linux' ? (assert.equal(parts[1], BROWSER_SHIM_DIR), parts.slice(2)) : parts.slice(1);
+  assert.equal(restParts.join(':'), baseNoShim, 'the rest of PATH is unchanged, minus inherited shims');
   assert.equal(workerEnv[GIT_SHIM_NODE_ENV], process.execPath, 'the check runs with the runner\'s own node');
   for (const meta of [{ role: 'lead' }, { role: 'brainstorm' }, {}, { labels: { role: 'lead' } }]) {
     const e = agentEnv('rn-x', meta, workerEnv); // even when the runner's own env already carried a shim

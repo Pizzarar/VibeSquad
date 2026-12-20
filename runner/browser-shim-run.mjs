@@ -1,0 +1,282 @@
+#!/usr/bin/env node
+// Snap-safe Chromium runner for worker CLI invocations (idea-3031): stages snap-blocked paths under hidden $HOME dirs
+// (e.g. ~/.vibesquad worktrees/scratch or ~/.cache) into ~/snap/chromium/common/vs-pw-XXXXXX, runs the real browser,
+// safely publishes requested --screenshot / --print-to-pdf files back on exit 0, and removes the stage dir.
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  createSnapStageDir,
+  findRealBrowser,
+  isSnapBrowser,
+  isSnapHiddenPath,
+  snapCommonDir,
+  snapSafeTmpdir,
+  stageSnapArgs,
+} from "./browser-env.mjs";
+
+/**
+ * Walk every path component of `destDir` under `home` (or filesystem root if outside `home`), refusing symlinks and
+ * non-directories. When `create` is true, creates missing directories safely one segment at a time.
+ */
+function walkVerifyDestDir(destDir, { home, create = false } = {}) {
+  const absDest = path.resolve(destDir);
+  let anchor = path.parse(absDest).root;
+  let rel = path.relative(anchor, absDest);
+  if (home) {
+    const absHome = path.resolve(home);
+    const relFromHome = path.relative(absHome, absDest);
+    if (relFromHome !== ".." && !relFromHome.startsWith(".." + path.sep) && !path.isAbsolute(relFromHome)) {
+      try {
+        anchor = fs.realpathSync(absHome);
+        rel = relFromHome;
+      } catch (err) {
+        return { ok: false, reason: `cannot resolve home directory (${err?.code || err?.message})` };
+      }
+    }
+  }
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = anchor;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let st = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err?.code === "ENOENT" && create) {
+        try {
+          fs.mkdirSync(cur);
+        } catch (mkErr) {
+          if (mkErr?.code !== "EEXIST") {
+            return { ok: false, reason: `cannot create destination parent (${mkErr?.code || mkErr?.message})` };
+          }
+        }
+        try {
+          st = fs.lstatSync(cur);
+        } catch (stErr) {
+          return { ok: false, reason: `cannot stat destination parent (${stErr?.code || stErr?.message})` };
+        }
+      } else {
+        return { ok: false, reason: `destination parent unavailable (${err?.code || err?.message})` };
+      }
+    }
+    if (st.isSymbolicLink()) return { ok: false, reason: "destination parent contains a symlink" };
+    if (!st.isDirectory()) return { ok: false, reason: "destination parent is not a directory" };
+  }
+  try {
+    const realDir = fs.realpathSync(cur);
+    const st = fs.lstatSync(realDir);
+    if (!st.isDirectory()) return { ok: false, reason: "destination parent is not a directory" };
+    return { ok: true, realDir, dev: st.dev, ino: st.ino };
+  } catch (err) {
+    return { ok: false, reason: `cannot resolve destination parent (${err?.code || err?.message})` };
+  }
+}
+
+/** Bind and verify the destination parent directory BEFORE launching Chromium. */
+function bindDestDir(dest, { home } = {}) {
+  const destName = path.basename(dest);
+  if (!destName || destName === "." || destName === "..") {
+    return { ok: false, reason: "invalid destination filename" };
+  }
+  const destDir = path.dirname(dest);
+  const res = walkVerifyDestDir(destDir, { home, create: true });
+  if (!res.ok) return res;
+  return { ok: true, destDir, destName, realDir: res.realDir, dev: res.dev, ino: res.ino };
+}
+
+/** Re-verify that the destination parent still has no symlink components and matches the pre-launch bound (realDir, dev, ino). */
+function verifyBoundDestDir(bound, { home } = {}) {
+  if (!bound?.ok) return bound?.reason || "destination parent was not bound";
+  const cur = walkVerifyDestDir(bound.destDir, { home, create: false });
+  if (!cur.ok) return cur.reason;
+  let directReal = null;
+  try {
+    directReal = fs.realpathSync(bound.destDir);
+  } catch (err) {
+    return `destination parent unavailable (${err?.code || err?.message})`;
+  }
+  if (directReal !== bound.realDir || cur.realDir !== bound.realDir || cur.dev !== bound.dev || cur.ino !== bound.ino) {
+    return "destination parent changed during execution";
+  }
+  return null;
+}
+
+/**
+ * Safely publish a staged output file back to `dest`:
+ * - Opens `staged` with O_NOFOLLOW | O_NONBLOCK and verifies it is a regular file (never follows symlinks or blocks on FIFOs).
+ * - Re-verifies the destination parent against the pre-launch bound `(realDir, dev, ino)` with no symlink components.
+ * - Refuses symlink or directory targets.
+ * - Writes via an exclusive temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the bound destination dir, re-verifies parent + target, then atomically renames.
+ */
+function publishStagedOutput(staged, dest, bound, { home } = {}) {
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const nonBlock = fs.constants.O_NONBLOCK ?? 0;
+  let srcFd = null;
+  let tmpFd = null;
+  let tmpPath = null;
+  try {
+    try {
+      srcFd = fs.openSync(staged, fs.constants.O_RDONLY | noFollow | nonBlock);
+    } catch (err) {
+      if (err?.code === "ENOENT") return { status: "missing" };
+      if (err?.code === "ELOOP") return { status: "refused", reason: "staged output is a symlink" };
+      return { status: "refused", reason: `cannot open staged output (${err?.code || err?.message})` };
+    }
+    const srcStat = fs.fstatSync(srcFd);
+    if (!srcStat.isFile()) {
+      return { status: "refused", reason: "staged output is not a regular file" };
+    }
+
+    const preParentErr = verifyBoundDestDir(bound, { home });
+    if (preParentErr) return { status: "refused", reason: preParentErr };
+
+    const realDestDir = bound.realDir;
+    const destName = bound.destName;
+    const anchoredDest = path.join(realDestDir, destName);
+
+    const checkTarget = () => {
+      try {
+        const st = fs.lstatSync(anchoredDest);
+        if (st.isSymbolicLink()) return "destination is a symlink";
+        if (st.isDirectory()) return "destination is a directory";
+      } catch (err) {
+        if (err?.code !== "ENOENT") return `cannot stat destination (${err?.code || err?.message})`;
+      }
+      return null;
+    };
+    const preErr = checkTarget();
+    if (preErr) return { status: "refused", reason: preErr };
+
+    const token = crypto.randomBytes(6).toString("hex");
+    tmpPath = path.join(realDestDir, `.${destName}.vs-tmp-${process.pid}-${token}`);
+    tmpFd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o644);
+    const buf = Buffer.allocUnsafe(65536);
+    for (;;) {
+      const n = fs.readSync(srcFd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      let off = 0;
+      while (off < n) off += fs.writeSync(tmpFd, buf, off, n - off);
+    }
+    fs.closeSync(tmpFd);
+    tmpFd = null;
+
+    const postParentErr = verifyBoundDestDir(bound, { home });
+    if (postParentErr) return { status: "refused", reason: postParentErr };
+
+    const postErr = checkTarget();
+    if (postErr) return { status: "refused", reason: postErr };
+
+    fs.renameSync(tmpPath, anchoredDest);
+    tmpPath = null;
+    return { status: "ok" };
+  } finally {
+    if (srcFd !== null) { try { fs.closeSync(srcFd); } catch {} }
+    if (tmpFd !== null) { try { fs.closeSync(tmpFd); } catch {} }
+    if (tmpPath !== null) { try { fs.unlinkSync(tmpPath); } catch {} }
+  }
+}
+
+const argv = process.argv.slice(2);
+const home = process.env.HOME || os.homedir();
+const cwd = process.cwd();
+const preferName = process.env.VS_BROWSER_SHIM_CMD || "";
+const runEnv = { ...process.env };
+delete runEnv.VS_BROWSER_SHIM_CMD;
+
+const real = findRealBrowser({ env: runEnv, preferName });
+if (!real) {
+  process.stderr.write("vs browser-shim: no real Chromium/Chrome executable found on PATH or standard install dirs\n");
+  process.exit(127);
+}
+
+const snap = process.platform === "linux" && isSnapBrowser(real);
+if (!snap) {
+  const res = spawnSync(real, argv, { stdio: "inherit", env: runEnv });
+  if (res.signal) { process.kill(process.pid, res.signal); }
+  process.exit(res.status ?? 1);
+}
+
+const curTmp = runEnv.TMPDIR || runEnv.TMP || runEnv.TEMP || os.tmpdir();
+const safeTmp = snapSafeTmpdir({ exe: real, tmpdir: curTmp, home, snap: true });
+const needsArgStaging = stageSnapArgs(argv, { stageDir: "/vs-probe", home, cwd }).rewritten;
+
+// Choose a snap-visible staging base independently of whether TMPDIR itself needs relocation.
+let stageBase = null;
+if (safeTmp && safeTmp !== "/tmp") {
+  stageBase = safeTmp;
+} else if (needsArgStaging) {
+  const common = snapCommonDir({ home });
+  if (common) {
+    stageBase = common;
+  } else if (
+    curTmp &&
+    !isSnapHiddenPath(curTmp, { home }) &&
+    path.relative("/tmp", curTmp).startsWith("..") &&
+    fs.existsSync(curTmp)
+  ) {
+    stageBase = curTmp;
+  }
+}
+
+let stageDir = null;
+let runArgs = argv;
+let outputs = [];
+
+if (stageBase) {
+  stageDir = createSnapStageDir(stageBase);
+  if (safeTmp && safeTmp !== "/tmp") runEnv.TMPDIR = stageDir;
+  if (needsArgStaging) {
+    const staged = stageSnapArgs(argv, { stageDir, home, cwd });
+    runArgs = staged.args;
+    outputs = staged.outputs.map((out) => ({ ...out, bound: bindDestDir(out.dest, { home }) }));
+  }
+} else if (safeTmp) {
+  runEnv.TMPDIR = safeTmp;
+}
+
+const preRefused = outputs.filter((out) => !out.bound?.ok);
+if (preRefused.length > 0) {
+  if (stageDir) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+  }
+  for (const r of preRefused) {
+    process.stderr.write(`vs browser-shim: refused to publish ${r.flag} output to ${r.dest}: ${r.bound?.reason || "invalid destination"}\n`);
+  }
+  process.exit(1);
+}
+
+let status = 1;
+let signal = null;
+const missingOutputs = [];
+const refusedOutputs = [];
+try {
+  const res = spawnSync(real, runArgs, { stdio: "inherit", env: runEnv });
+  status = res.status ?? 1;
+  signal = res.signal ?? null;
+  if (!signal && status === 0) {
+    for (const out of outputs) {
+      const pub = publishStagedOutput(out.staged, out.dest, out.bound, { home });
+      if (pub.status === "missing") missingOutputs.push(out);
+      else if (pub.status === "refused") refusedOutputs.push({ ...out, reason: pub.reason });
+    }
+  }
+} finally {
+  if (stageDir) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+  }
+}
+
+if (signal) process.kill(process.pid, signal);
+if (status === 0 && (missingOutputs.length > 0 || refusedOutputs.length > 0)) {
+  for (const m of missingOutputs) {
+    process.stderr.write(`vs browser-shim: ${m.flag} did not produce output file for ${m.dest}\n`);
+  }
+  for (const r of refusedOutputs) {
+    process.stderr.write(`vs browser-shim: refused to publish ${r.flag} output to ${r.dest}: ${r.reason}\n`);
+  }
+  process.exit(1);
+}
+process.exit(status);

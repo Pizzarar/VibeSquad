@@ -17,6 +17,7 @@ import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
+import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
@@ -121,7 +122,12 @@ export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentD
   // acp-mid-turn-drain-gate: drop an inherited $SHELL gate (SHELL=<shim>, VS_SHELL_GATE=1); the ACP adapter installs its own.
   applyShellGate(env, { gate: false });
   // idea-888: a worker gets the git shim first on PATH, whatever its provider (runner/git-guard.mjs applyGitShim).
-  return applyGitShim(env, { worker: isWorkerAgent(meta, env) });
+  const worker = isWorkerAgent(meta, env);
+  // idea-3031: Linux workers get the snap-safe Chromium shim on PATH + durable Playwright defaults (never shadows macOS or leads).
+  applyBrowserShim(env, { worker });
+  applyGitShim(env, { worker });
+  if (worker) Object.assign(env, workerBrowserEnv(env, { shimDir: BROWSER_SHIM_DIR }));
+  return env;
 }
 
 // ---- Per-agent identity (PLAN_X1_IDENTITY X1a) ---------------------------------------------------------------------
