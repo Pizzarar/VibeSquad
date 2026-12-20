@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { bustUrl, type BustRole } from "../boringBusts";
 import { useTheme } from "../useBotFace";
 import "./gallery.css";
@@ -146,16 +146,47 @@ function isValidRole(value: unknown): value is BustManifestRole {
   return typeof role.id === "string" && role.id.length > 0 && typeof role.label === "string" && role.label.length > 0;
 }
 
-export function GalleryStationBody(_props: { project: string; screenId?: string; artifactId?: string }) {
+const roleDefaultsStorageKey = (project: string) => `vs.gallery.roleDefaults.${project}`;
+
+function loadRoleDefaults(project: string): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(roleDefaultsStorageKey(project));
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, boolean> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (val === true) result[key] = true;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveRoleDefaults(project: string, defaults: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(roleDefaultsStorageKey(project), JSON.stringify(defaults));
+  } catch {
+    /* ignore storage quota / privacy mode errors */
+  }
+}
+
+export function GalleryStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
   const [manifest, setManifest] = useState<BustManifest>(FALLBACK_MANIFEST);
   const appTheme = useTheme();
   const [overrideTheme, setOverrideTheme] = useState<"dark" | "light" | null>(null);
   const theme = overrideTheme ?? appTheme;
 
-  const [defaults, setDefaults] = useState<Record<string, boolean>>({});
+  const [defaults, setDefaults] = useState<Record<string, boolean>>(() => loadRoleDefaults(project));
   const [proposed, setProposed] = useState<ProposedMascot[]>(INITIAL_PROPOSED);
   const [joined, setJoined] = useState<BustManifestRole[]>([]);
-  const [riffBatch, setRiffBatch] = useState(0);
+  const [previewNote, setPreviewNote] = useState("Local preview");
+  const riffBatchRef = useRef(0);
+
+  useEffect(() => {
+    setDefaults(loadRoleDefaults(project));
+  }, [project]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -176,8 +207,21 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
   const baseRoles = manifest.roles ?? FALLBACK_MANIFEST.roles ?? [];
   const roles = [...baseRoles, ...joined];
 
-  const toggleDefault = (id: string) => {
-    setDefaults((prev) => ({ ...prev, [id]: !prev[id] }));
+  const toggleDefault = (role: BustManifestRole) => {
+    const nextValue = !defaults[role.id];
+    const next = { ...defaults };
+    if (nextValue) {
+      next[role.id] = true;
+    } else {
+      delete next[role.id];
+    }
+    setDefaults(next);
+    saveRoleDefaults(project, next);
+    setPreviewNote(
+      nextValue
+        ? `Local preview: ${role.label} set as role default`
+        : `Local preview: cleared ${role.label} role default`,
+    );
   };
 
   const approveProposed = (mascot: ProposedMascot) => {
@@ -192,17 +236,20 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
         face: mascot.face,
       },
     ]);
+    setPreviewNote(`Local preview: approved ${mascot.name}`);
   };
 
-  const rejectProposed = (id: string) => {
-    setProposed((prev) => prev.filter((item) => item.id !== id));
+  const rejectProposed = (mascot: ProposedMascot) => {
+    setProposed((prev) => prev.filter((item) => item.id !== mascot.id));
+    setPreviewNote(`Local preview: dismissed ${mascot.name}`);
   };
 
   const riffMore = () => {
-    const nextBatch = riffBatch + 1;
-    setRiffBatch(nextBatch);
+    const batchIndex = riffBatchRef.current;
+    const nextBatch = batchIndex + 1;
+    riffBatchRef.current = nextBatch;
     const items: ProposedMascot[] = [0, 1, 2].map((offset) => {
-      const tpl = RIFF_POOL[(riffBatch * 3 + offset) % RIFF_POOL.length];
+      const tpl = RIFF_POOL[(batchIndex * 3 + offset) % RIFF_POOL.length];
       return {
         id: `riff-${nextBatch}-${offset}`,
         name: tpl.name,
@@ -212,6 +259,7 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
       };
     });
     setProposed((prev) => [...prev, ...items]);
+    setPreviewNote("Local preview: added 3 riffs");
   };
 
   return (
@@ -221,6 +269,9 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
           <strong>Mascot cast ({roles.length})</strong>
           <span className="sg-chip sg-chip-mint">{roles.length} in the cast</span>
           <span className="sg-chip sg-chip-wait">{proposed.length} proposed</span>
+          <span className="sg-xs sg-dim" role="status" aria-live="polite">
+            {previewNote}
+          </span>
         </div>
         <div className="sg-themes" role="group" aria-label="Gallery bust theme">
           {(["dark", "light"] as const).map((option) => (
@@ -289,9 +340,9 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
                     type="button"
                     className={`sg-btn ${isDefault ? "sg-btn-go" : ""}`}
                     aria-pressed={isDefault}
-                    onClick={() => toggleDefault(role.id)}
+                    onClick={() => toggleDefault(role)}
                   >
-                    {isDefault ? "Role default ✓" : "Set as role default"}
+                    {isDefault ? "Default (local)" : "Set as role default"}
                   </button>
                 </article>
               );
@@ -361,7 +412,7 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
                     type="button"
                     className="sg-btn"
                     aria-label={`Reject ${mascot.name}`}
-                    onClick={() => rejectProposed(mascot.id)}
+                    onClick={() => rejectProposed(mascot)}
                   >
                     ✕
                   </button>
