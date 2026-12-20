@@ -3118,6 +3118,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           assignedTeam: string;
           assignedLane: string;
         } | null = null;
+        let reviewOverrideScope: { team: string; lane: string } | null = null;
         if (reviewSpawn && (rawPin || keepCaller || reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV] ||
             reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
           const caller = await reviewCaller?.().catch(() => null);
@@ -3165,6 +3166,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             );
             if (grant.cause) throw reviewOverrideRefusal(grant.cause);
           }
+          if (isAgentCaller) reviewOverrideScope = { team: assignedTeam, lane: assignedLane };
         }
         const blockedPin = [routeOverride?.model, configuredCallerModel, rawCallerModel].find(isRegionGated);
         if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
@@ -4431,6 +4433,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           );
           if (mismatch) throw reviewOverrideRefusal("invalid-decision");
         }
+        // M2 (idea-2992): pass the hook's checked team/lane scope to the runner so spawnMetaForAgent
+        // refuses the spawn if the caller moved lanes/teams before dispatch.
+        if (reviewOverrideScope) {
+          nextReqLabels = {
+            ...(nextReqLabels ?? reqLabels),
+            "vs.override-team": reviewOverrideScope.team,
+            "vs.override-lane": reviewOverrideScope.lane,
+          };
+          changed = true;
+        }
         if (ROUTE_POOLS[pool]?.budgetRequired) {
           const warning = await checkPoolBudget(pool, undefined, finalModel);
           if (warning) {
@@ -4629,7 +4641,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }

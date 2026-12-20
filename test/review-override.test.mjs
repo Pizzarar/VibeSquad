@@ -829,3 +829,51 @@ test("idea-2992 R3 L1: hook ignores legacy lead label so override scope/audit ma
   assert.equal(posts[1].meta.lane, bkLane);
   assert.match(audit().at(-1).text, new RegExp(`lane=${bkLane}\\b`));
 });
+
+// Round 3 M2: hook passes its checked team/lane scope to the runner, and the runner refuses
+// POST /agents if the caller moved lanes/teams before dispatch.
+test("idea-2992 R3 M2: runner refuses spawn when caller moves lanes between hook check and dispatch", async t => {
+  const { spawnMetaForAgent } = await import("../runner/runner.mjs");
+  const bkLane = "bk-m2";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-m2", role: "lead", lane: bkLane, team };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; m2-test`, new Date(now - 60_000).toISOString());
+
+  await spawn({
+    provider, model, overrideReason: reason, overrideAuthRef: winRef,
+    labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 1);
+  const postedMeta = posts[0].meta;
+  // Hook must pass the checked team/lane scope to the runner.
+  assert.equal(postedMeta.labels["vs.override-team"], team);
+  assert.equal(postedMeta.labels["vs.override-lane"], bkLane);
+
+  // Runner accepts when caller is still on the same team/lane.
+  const sameScope = spawnMetaForAgent({ id: bkCaller.id, role: "lead", team, lane: bkLane, overlord: false }, postedMeta);
+  assert.equal(sameScope.team, team);
+  assert.equal(sameScope.lane, bkLane);
+
+  // Runner refuses (403) if caller moved to another lane before dispatch.
+  assert.throws(
+    () => spawnMetaForAgent({ id: bkCaller.id, role: "lead", team, lane, overlord: false }, postedMeta),
+    (err) => err?.status === 403 && /override scope mismatch/i.test(String(err?.message ?? "")),
+  );
+
+  // Runner refuses (403) if caller moved to another team before dispatch.
+  assert.throws(
+    () => spawnMetaForAgent({ id: bkCaller.id, role: "lead", team: "other-team", lane: bkLane, overlord: false }, postedMeta),
+    (err) => err?.status === 403 && /override scope mismatch/i.test(String(err?.message ?? "")),
+  );
+});

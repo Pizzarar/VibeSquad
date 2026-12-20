@@ -174,7 +174,7 @@ export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-bran
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -183,7 +183,7 @@ export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ON
  * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
  * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */
-export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane'];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
@@ -338,6 +338,16 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
   }
   out.role = role;
   out.labels.role = role;
+  // idea-2992 M2: refuse if the caller's runner-assigned team/lane differs from the scope checked by the spawn hook.
+  if (Object.hasOwn(labels, 'vs.override-team') || Object.hasOwn(labels, 'vs.override-lane')) {
+    const checkedTeam = String(labels['vs.override-team'] ?? '').trim();
+    const checkedLane = String(labels['vs.override-lane'] ?? '').trim();
+    const assignedTeam = String(caller.team ?? '').trim();
+    const assignedLane = String(lane ?? '').trim();
+    if (checkedTeam !== assignedTeam || checkedLane !== assignedLane) {
+      throw forbid(`review override scope mismatch: hook checked ${checkedTeam || '(none)'}/${checkedLane || '(none)'}, runner assigned ${assignedTeam || '(none)'}/${assignedLane || '(none)'}`);
+    }
+  }
   if (lane) { out.lane = lane; out.labels.lane = lane; } else { delete out.lane; delete out.labels.lane; }
   if (caller.team) { out.team = caller.team; out.labels.team = caller.team; } else { delete out.team; delete out.labels.team; }
   out.labels['vs.parent'] = caller.id;
