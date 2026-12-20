@@ -181,6 +181,9 @@ test("U5 e2e: Codex setup and registry provider choices", T, async (t) => {
         for (const [actual, expected] of colors) assert.equal(actual, expected, id);
       }
     });
+    await page.getByTestId("sidebar-settings-btn").click();
+    await page.getByTestId("settings-nav-about").click();
+    await page.getByRole("button", { name: "Setup Checklist", exact: true }).click();
     const modal = page.getByTestId("first-run-checklist-modal");
     const installPrompt = modal.getByText(/^Install .+ to continue\.$/);
     assert.equal(await page.getByTestId("first-run-continue-btn").isDisabled(), true);
@@ -200,6 +203,7 @@ test("U5 e2e: Codex setup and registry provider choices", T, async (t) => {
     assert.match(await page.getByTestId("checklist-row-codex").getByText(/Installed/).innerText(), /Installed/);
     assert.equal(await installPrompt.count(), 0);
     await page.getByTestId("first-run-continue-btn").click();
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.firstRunDone")), "1");
     await page.getByTestId("sidebar-settings-btn").click();
     await page.getByTestId("settings-nav-profiles").click();
     await t.test("disabled provider already in a role has a dimmed off tag and tooltip", async () => {

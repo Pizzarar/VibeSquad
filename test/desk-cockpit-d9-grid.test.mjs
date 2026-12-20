@@ -687,8 +687,9 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await page.setViewportSize({ width: 2560, height: 1369 });
     if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-no-preview.png"), animations: "disabled" });
 
+    let readOnly = false;
     await page.route("**/__vibesquad/health", route => route.fulfill({ json: {
-      ok: true, stale: { built: "80de7725", head: "ac123456", behind: 2 },
+      ok: true, localAccess: readOnly ? "read-only" : "owner", stale: { built: "80de7725", head: "ac123456", behind: 2 },
     } }));
     await page.route("**/__vibesquad/brainstorm-summary?*", route => route.fulfill({ json: { cwd: "/projects/VibeSquad" } }));
     await page.route("**/__vibesquad/git/status?*", route => {
@@ -725,15 +726,94 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await page.getByTestId("diagnostics-modal").waitFor({ state: "detached" });
     assert.equal(await stage.getByRole("button", { name: "Open diagnostics" }).evaluate(node => node === document.activeElement), true);
 
-    await page.route("**/__vibesquad/return?*", route => route.fulfill({ status: 503 }));
-    await stage.getByRole("button", { name: "Refresh", exact: true }).click();
+    readOnly = true;
+    await page.unroute("**/__vibesquad/return?*");
+    let finishCheck;
+    const pendingCheck = new Promise(resolve => { finishCheck = resolve; });
+    await page.route("**/__vibesquad/return?*", async route => {
+      await pendingCheck;
+      await route.fulfill({ status: 503 });
+    });
+    const measureReader = async (state, tryBody) => {
+      const layouts = [];
+      for (const [width, height] of [[1920, 1080], [2560, 1369], [3840, 2160]]) {
+        await page.setViewportSize({ width, height });
+        const layout = await grid.evaluate((node, tryBody) => {
+          const box = selector => node.querySelector(selector)?.getBoundingClientRect();
+          const panels = [
+            [box(".shell-v2-try"), box(tryBody)],
+            [box(".shell-v2-inspector"), box(".shell-v2-inspector-body")],
+            [box(".shell-v2-track"), box(".shell-v2-exploring")],
+          ];
+          const [[tryPanel], [inspector], [trackPanel]] = panels;
+          const center = box(".shell-v2-cockpit-center");
+          const lanes = box(".shell-v2-lanes");
+          const gap = parseFloat(getComputedStyle(node.querySelector(".shell-v2-cockpit-center")).rowGap);
+          const voidPx = Math.max(0, inspector.top - tryPanel.bottom - gap)
+            + Math.max(0, lanes.top - inspector.bottom - gap)
+            + Math.max(0, center.bottom - lanes.bottom)
+            + Math.max(0, center.bottom - trackPanel.bottom);
+          return {
+            voidPx,
+            gridHeight: node.getBoundingClientRect().height,
+            tryShare: tryPanel.height / center.height,
+            inspectorShare: inspector.height / center.height,
+            fill: panels.map(([panel, body]) => body ? body.height / panel.height : 0),
+          };
+        }, tryBody);
+        const percent = 100 * layout.voidPx / layout.gridHeight;
+        t.diagnostic(`${width}x${height} read-only ${state}: ${layout.voidPx.toFixed(1)}px void (${percent.toFixed(1)}%), body fill ${layout.fill.map(value => (100 * value).toFixed(0)).join("/")}%`);
+        if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-read-only-${state}-${width}.png`), animations: "disabled" });
+        layouts.push({ width, percent, ...layout });
+      }
+      for (const { width, percent, fill, tryShare, inspectorShare } of layouts) {
+        assert.ok(tryShare >= 0.50 && inspectorShare >= 0.32, `${width}px ${state}: Try and Inspector fill the center`);
+        assert.ok(fill.every(value => value >= 0.30), `${width}px ${state}: Try/Inspector/Promise body fill ${fill.join("/")}`);
+        assert.ok(percent < 12, `${width}px ${state}: ${percent.toFixed(1)}% unused grid height`);
+      }
+    };
+    await page.reload();
+    await track.getByText("Promise progress is shown to the owner.").waitFor();
+    await stage.getByText("Checking for a playable build…").waitFor();
+    try {
+      await measureReader("loading", ".shell-v2-try-skeleton");
+    } finally {
+      finishCheck();
+    }
     await stage.getByText("Could not check for a playable build.").waitFor();
-    assert.equal(await stage.getByRole("heading", { name: "Project checkout" }).count(), 0);
+    await measureReader("error", ".shell-v2-try-fallback");
+    await stage.getByText("Land the cockpit shell", { exact: false }).waitFor();
+    await stage.getByRole("heading", { name: "Recently landed" }).waitFor();
+    await exploringList.getByText("+8 more", { exact: true }).waitFor();
+    assert.equal(await exploringList.getByRole("button").count(), 0);
+    assert.ok(await exploringList.locator('[data-state="Running"], [data-state="Needs you"]').count() > 0);
+    assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
+    const feed = inspector.getByTestId("boring-ctx-feed");
+    await feed.waitFor();
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    assert.ok(await feed.evaluate(list => {
+      // Use rendered event rows to exercise overflow even when the demo lane has a short log.
+      const body = list.closest(".shell-v2-inspector-body");
+      const header = body.previousElementSibling;
+      const top = header.getBoundingClientRect().top;
+      const copies = Array.from({ length: 40 }, () => list.firstElementChild.cloneNode(true));
+      list.append(...copies);
+      body.scrollTop = body.scrollHeight;
+      const scrolledInside = body.scrollTop > 0 && header.getBoundingClientRect().top === top;
+      copies.forEach(row => row.remove());
+      return scrolledInside;
+    }));
     await page.unroute("**/__vibesquad/return?*");
     await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [{ projectId: project,
       playable: [{ kind: "version", versionId: "pv_d9fixture", status: "ready", label: "Wave 3 preview", href: baseUrl + "/d9-preview" }],
     }] } }));
     await stage.getByRole("button", { name: "Retry" }).click();
     await stage.frameLocator("iframe").getByText("Wave 3 · Try-first loop").waitFor();
+    assert.equal(await stage.getByRole("button", { name: "Send hit" }).count(), 0);
+    await page.unroute("**/__vibesquad/return?*");
+    await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } }));
+    await stage.getByRole("button", { name: "Refresh", exact: true }).click();
+    await stage.getByText("No registered web preview for this project.").waitFor();
+    await measureReader("no-preview", ".shell-v2-try-fallback");
   });
 });

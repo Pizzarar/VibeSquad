@@ -35,6 +35,8 @@ import {
   UNASSIGNED,
   assignAgentToLane,
   getTeams,
+  hasServerTeamsSnapshot,
+  isExampleTeams,
   leadLadderFor,
   matchesSearch,
   resolve,
@@ -1417,9 +1419,10 @@ function openTopNeedsYou() {
 const LICENSES_FALLBACK =
   "Agent orchestration originally built on Paseo by getpaseo — Apache-2.0, Copyright (c) 2025-present Mohamed Boudra. Full third-party license list unavailable offline.";
 
-/** Reports which non-loopback addresses the server listens on (empty unless --lan / VIBESQUAD_LAN=1 / Settings). */
-function useExposedIps(): string[] {
-  const storeIps = useExposedIpsStore();
+/** Reads the local server's access role and LAN addresses. */
+function useServerHealth() {
+  const exposedIps = useExposedIpsStore();
+  const [ownerConfirmed, setOwnerConfirmed] = useState(false);
   useEffect(() => {
     let alive = true;
     fetch("/__vibesquad/health")
@@ -1432,7 +1435,10 @@ function useExposedIps(): string[] {
           setServerConfigWarnings(h.configWarnings);
         }
         if (alive) setStaleBuild(h?.stale);
-        if (alive) setLocalAccess(h?.localAccess, h);
+        if (alive) {
+          setLocalAccess(h?.localAccess, h);
+          setOwnerConfirmed(h?.localAccess === "owner");
+        }
         // E6b: a scoped bug-tester device learns its role/allowedTeams/deviceName from /api/auth/status too.
         if (alive && (h?.localAccess === "bug-tester" || h?.role === "bug-tester") && !Array.isArray(h?.allowedTeams)) {
           return fetch("/api/auth/status")
@@ -1447,7 +1453,7 @@ function useExposedIps(): string[] {
       alive = false;
     };
   }, []);
-  return storeIps;
+  return { exposedIps, ownerConfirmed };
 }
 
 function AboutLicensesModal({ onClose, onChecklist }: { onClose: () => void; onChecklist: () => void }) {
@@ -1509,7 +1515,7 @@ function DeskPalette(props: Omit<ComponentProps<typeof CommandPaletteHost>, "car
 }
 
 export function App() {
-  const { conn, runnerConn, archivedAgents, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
+  const { conn, runnerConn, archivedAgents, archivedStatus, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
   const dot = statusDot({ runnerConn });
   const teamsVersion = useTeams();
   const { members, views } = derived();
@@ -1530,9 +1536,8 @@ export function App() {
   const uiScaleHud = useUiScaleHud();
   const chatScale = useChatScale();
   const [modal, setModal] = useState<"new-agent" | "add-buddy" | "settings" | "pair-device" | "about" | "help" | "diagnostics" | "first-run" | "new-squad" | null>(null);
-  const setFirstRunOpen = (open: boolean) => setModal(open ? "first-run" : null);
   const [firstRunStatus, setFirstRunStatus] = useState<FirstRunStatus | null>(null);
-  const exposedIps = useExposedIps();
+  const { exposedIps, ownerConfirmed } = useServerHealth();
   const [dismissedLanKey, setDismissedLanKey] = useState<string>(() => localStorage.getItem(DISMISSED_LAN_IPS_KEY) ?? "");
   useEffect(() => {
     if (exposedIps.length === 0 && dismissedLanKey !== "") {
@@ -1597,14 +1602,20 @@ export function App() {
   // Lead flag (leadFlagTokens) compact-first + fallback nudge: server/token-watch.mjs owns it (it must also message the lead). The browser used to pre-set
   // handoff-flagged here, which made the coordinator think the nudge had gone out.
 
+  const emptyWorkspace = hasServerTeamsSnapshot() && (getTeams().length === 0 || isExampleTeams()) && rosterLoaded
+    && agents.size === 0 && archivedStatus === "ready" && archivedAgents.size === 0;
   useEffect(() => {
-    if (DEMO || isRemote()) return;
-    void fetchFirstRunStatus().then((s) => {
-      if (!s) return;
-      setFirstRunStatus(s);
-      if (!s.ready || !localStorage.getItem(FIRST_RUN_DONE_KEY)) setModal((m) => m ?? "first-run");
+    if (DEMO || isRemote() || !ownerConfirmed || deviceRole !== "owner" || !emptyWorkspace || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
+    let current = true;
+    void fetchFirstRunStatus().then((status) => {
+      if (!current || !status || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
+      const roster = getPaseoState();
+      if ((getTeams().length > 0 && !isExampleTeams()) || roster.agents.size || roster.archivedAgents.size) return;
+      setFirstRunStatus(status);
+      setModal((open) => open ?? "first-run");
     });
-  }, []);
+    return () => { current = false; };
+  }, [deviceRole, emptyWorkspace, ownerConfirmed]);
 
   useEffect(() => {
     applyUiScaleToDom(uiScale);

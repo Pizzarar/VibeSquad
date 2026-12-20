@@ -50,7 +50,7 @@ type CockpitCenterProps = {
 
 const readViews = () => derived().views;
 
-function LaneInspector({ projectId, owner, status, lanes, selectedLaneId, onOpenLane }: CockpitCenterProps) {
+function LaneInspector({ projectId, status, lanes, selectedLaneId, onOpenLane }: CockpitCenterProps) {
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const projectKey = projectId.toLowerCase();
   const view = views.find(item => item.team.id.toLowerCase() === projectKey);
@@ -83,7 +83,7 @@ function LaneInspector({ projectId, owner, status, lanes, selectedLaneId, onOpen
     ?? candidates.find(item => item.hub)
     ?? candidates[0];
 
-  if (!detail) return <div className="shell-v2-inspector-guidance">
+  if (!detail) return <div className="shell-v2-inspector-body shell-v2-inspector-guidance">
     <h3>No lanes to inspect yet</h3>
     <p>Details appear here when this project has a lane or you select a Promise card.</p>
   </div>;
@@ -106,8 +106,7 @@ function LaneInspector({ projectId, owner, status, lanes, selectedLaneId, onOpen
     </div>
     <div className="shell-v2-inspector-activity">
       <h3>Lane activity</h3>
-      {owner ? <FeedTab key={lane.id} teamId={projectId} laneId={lane.id} />
-        : <p>Open the lane to see its activity.</p>}
+      <FeedTab key={lane.id} teamId={projectId} laneId={lane.id} />
     </div>
   </div>;
 }
@@ -199,14 +198,14 @@ function CockpitCenter(props: CockpitCenterProps) {
   const slot = work && cockpitTrack(status, projectId, []).slots.find(item => item.state !== "proposed" && item.work === work);
   return <div className="shell-v2-cockpit-center">
     <ShellV2TryPanel key={projectId} projectId={projectId} reportHits={owner}>
-      <div className="shell-v2-stage-actions">
+      {owner && <div className="shell-v2-stage-actions">
         {proposal && deferred !== proposal.key && <div className="shell-v2-stage-proposal">
           <strong>{proposal.title}</strong>
           <button type="button" onClick={() => setApproval(proposal)}>Approve</button>
           <button type="button" onClick={() => setDeferred(proposal.key)}>Not now</button>
         </div>}
-        {owner && <YourHits projectId={projectId} />}
-      </div>
+        <YourHits projectId={projectId} />
+      </div>}
     </ShellV2TryPanel>
     {approval && owner && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={onRefresh} />}
     <section className="shell-v2-inspector" aria-label="Inspector" data-testid="shell-v2-inspector">
@@ -232,7 +231,7 @@ function CockpitCenter(props: CockpitCenterProps) {
         <div className="shell-v2-inspector-activity">
           <h3>Lane activity</h3>
           {slot.now.map(row => <p key={row.agent}><strong>{row.agent}</strong> · {row.text}</p>)}
-          {owner && <FeedTab key={slot.work.lane} teamId={projectId} laneId={slot.work.lane} />}
+          <FeedTab key={slot.work.lane} teamId={projectId} laneId={slot.work.lane} />
         </div>
       </div> : <LaneInspector {...props} />}
     </section>

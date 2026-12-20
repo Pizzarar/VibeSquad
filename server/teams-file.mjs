@@ -176,17 +176,21 @@ export function homeTeamsFilePath() {
 }
 
 export function resolveTeamsFilePath(rootDir = REPO_ROOT) {
+  return resolveTeamsRegistry(rootDir).file;
+}
+
+export function resolveTeamsRegistry(rootDir = REPO_ROOT) {
   if (process.env.VIBESQUAD_TEAMS_FILE) {
     const p = path.resolve(process.env.VIBESQUAD_TEAMS_FILE);
-    if (fs.existsSync(p)) return p;
+    if (fs.existsSync(p)) return { file: p, example: false };
   }
   if (!process.env.VIBESQUAD_IGNORE_HOME_TEAMS && !isForbiddenRealHome(vibesquadHome())) {
     const homeTeams = homeTeamsFilePath();
-    if (fs.existsSync(homeTeams)) return homeTeams;
+    if (fs.existsSync(homeTeams)) return { file: homeTeams, example: false };
   }
   const local = path.join(rootDir, "teams.json");
-  if (fs.existsSync(local) && !isForbiddenRepoTeams(local)) return local;
-  return path.join(rootDir, "teams.example.json");
+  if (fs.existsSync(local) && !isForbiddenRepoTeams(local)) return { file: local, example: false };
+  return { file: path.join(rootDir, "teams.example.json"), example: true };
 }
 
 /** Where a save goes: the file being read, except the bundled example is never overwritten. */

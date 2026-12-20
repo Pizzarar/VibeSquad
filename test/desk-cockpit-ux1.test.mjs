@@ -9,14 +9,46 @@ const skip = browserSkipReason({ pw, exe });
 const teams = ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })];
 const live = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
 
+test("an existing project opens without a Setup Checklist in a fresh browser", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    let statusRequests = 0;
+    const { page } = await openPage({
+      url: baseUrl + "/?team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      routeHandlers: [
+        teams,
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        ["**/__vibesquad/runner/events", route => route.fulfill({
+          contentType: "text/event-stream", body: 'data: {"kind":"roster","agents":[]}\n\n',
+        })],
+        ["**/__vibesquad/first-run/status", route => {
+          statusRequests++;
+          return route.fulfill({ json: { ready: false, providers: [] } });
+        }],
+      ],
+    });
+    await page.waitForFunction(() => localStorage.getItem("vibesquad.teams")?.includes("ui-overlap-guard"));
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.firstRunDone")), null);
+    assert.equal(await page.getByTestId("first-run-checklist-modal").count(), 0);
+    assert.equal(statusRequests, 0);
+  });
+});
+
 test("the setup checklist tolerates missing and malformed Git results", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let git;
     const { page } = await openPage({
       url: baseUrl + "/",
-      initScript: live,
+      initScript: () => {
+        localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun" }));
+      },
       routeHandlers: [teams, ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git } })]],
     });
+    await page.getByTestId("sidebar-settings-btn").click({ timeout: 5000 });
+    await page.getByTestId("settings-nav-about").click();
+    await page.getByRole("button", { name: "Setup Checklist", exact: true }).click();
     const row = page.getByTestId("checklist-row-git");
     await row.getByText("Status unavailable").waitFor({ timeout: 5000 });
     git = { installed: "yes", version: { invalid: true } };

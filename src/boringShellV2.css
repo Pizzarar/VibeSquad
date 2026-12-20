@@ -399,17 +399,20 @@ html[data-vibe="boring"] .shell-v2-exploring p {
   border-radius: 4px;
   color: var(--text-2);
 }
-html[data-vibe="boring"] .shell-v2-track button.shell-v2-exploring-card {
+html[data-vibe="boring"] .shell-v2-track .shell-v2-exploring-card {
   display: grid;
   grid-template-columns: 8px minmax(0, 1fr) auto;
   gap: 7px;
   align-items: center;
+  box-sizing: border-box;
   width: 100%;
   padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
   text-align: start;
   background: var(--surface-2);
 }
-html[data-vibe="boring"] .shell-v2-track .shell-v2-exploring-card:is(:hover, [aria-pressed="true"]) {
+html[data-vibe="boring"] .shell-v2-track button.shell-v2-exploring-card:is(:hover, [aria-pressed="true"]) {
   background: var(--surface-3);
   border-color: var(--text-2);
 }
@@ -613,7 +616,7 @@ html[data-vibe="boring"] .shell-v2-selected-card {
 html[data-vibe="boring"] .shell-v2-selected-card h3 { margin: 8px 0; font-size: var(--t-body); }
 html[data-vibe="boring"] .shell-v2-inspector-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 html[data-vibe="boring"] .shell-v2-inspector-summary dl > :last-child { grid-column: 1 / -1; }
-html[data-vibe="boring"] .shell-v2-inspector-guidance { padding: 8px; }
+html[data-vibe="boring"] .shell-v2-inspector-guidance { display: block; }
 html[data-vibe="boring"] .shell-v2-inspector-guidance p { margin-block: 4px 0; color: var(--text-2); }
 @media (min-width: 1091px) {
   html[data-vibe="boring"] .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-stage)
@@ -650,6 +653,15 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
 }
 
 @media (min-width: 1091px) {
+  html[data-vibe="boring"] .shell-v2-cockpit-grid > .shell-v2-track[data-read-only] > .shell-v2-exploring {
+    flex: 1 0 auto;
+    align-content: start;
+    background: var(--surface-0);
+  }
+  .shell-v2-cockpit-center > .shell-v2-inspector > header { flex: none; }
+  .shell-v2-cockpit-center > .shell-v2-inspector > .shell-v2-inspector-body {
+    background: var(--surface-0);
+  }
   .shell-v2-cockpit-center > .shell-v2-try:has(> .shell-v2-try-fallback) {
     display: flex;
     flex: 1;
@@ -670,6 +682,7 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
   background: var(--surface-2);
   overflow-wrap: anywhere;
 }
+.shell-v2-try-skeleton > div,
 .shell-v2-try-fallback > section {
   display: grid;
   gap: 8px;
@@ -678,6 +691,13 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
   border-radius: 6px;
   background: var(--surface-1);
 }
+.shell-v2-try-skeleton span {
+  width: 65%;
+  height: 0.8em;
+  border-radius: 4px;
+  background: var(--surface-3);
+}
+.shell-v2-try-skeleton span:first-child { width: 30%; }
 .shell-v2-try-fallback :is(h3, p, dl, dd, ul) { margin: 0; }
 .shell-v2-try-fallback h3 { font-size: inherit; }
 .shell-v2-try-fallback dl { display: grid; gap: 6px; }

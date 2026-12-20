@@ -77,17 +77,23 @@ export function ShellV2TryPanel({ projectId, close, children, reportHits = true,
           {close && <button type="button" onClick={close}>Close Try</button>}
         </header>
       )}
-      {projectId && !build && !loading && !error && <TryFallback projectId={projectId} changes={changes}
-        onOpenDiagnostics={onOpenDiagnostics ?? (() => setDiagnostics(true))} />}
+      {projectId && !build && (loading ? (
+        <div className="shell-v2-try-fallback shell-v2-try-skeleton" aria-hidden="true">
+          <div><span /><span /></div>
+          <div><span /><span /></div>
+        </div>
+      ) : <TryFallback projectId={projectId} changes={changes} digestUnavailable={error}
+        onOpenDiagnostics={onOpenDiagnostics ?? (() => setDiagnostics(true))} />)}
       {children}
       {diagnostics && <DiagnosticsModal onClose={() => setDiagnostics(false)} />}
     </section>
   );
 }
 
-function TryFallback({ projectId, changes, onOpenDiagnostics }: {
+function TryFallback({ projectId, changes, digestUnavailable, onOpenDiagnostics }: {
   projectId: string;
   changes: ReturnProject["changes"];
+  digestUnavailable: boolean;
   onOpenDiagnostics: () => void;
 }) {
   useTeams();
@@ -137,7 +143,7 @@ function TryFallback({ projectId, changes, onOpenDiagnostics }: {
     <section>
       <h3>Recently landed</h3>
       {merges.length ? <ul>{merges.map((merge, index) => <li key={`${merge.at}:${index}`}>{merge.text}</li>)}</ul>
-        : <p>No recent merges in the project log.</p>}
+        : <p>{digestUnavailable ? "Recent merges unavailable." : "No recent merges in the project log."}</p>}
     </section>
     <div className="shell-v2-try-fallback-actions">
       <details>

@@ -75,6 +75,31 @@ test(
 );
 
 test(
+  "GET /api/teams identifies the bundled fallback and a real registry with the same teams",
+  withEnv(async ({ repo, vsHome }) => {
+    const bundled = JSON.parse(readFileSync(new URL("../teams.example.json", import.meta.url), "utf8"));
+    writeJson(join(repo, "teams.example.json"), bundled);
+    await withServer(repo, async (base) => {
+      const get = async () => {
+        const response = await fetch(`${base}/api/teams`);
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const fallback = await get();
+      assert.deepEqual(fallback.teams.map((team) => team.id), ["efi", "site", "vibesquad"]);
+      assert.equal(fallback.example, true);
+
+      for (const real of [join(repo, "teams.json"), join(vsHome, "teams.json")]) {
+        writeJson(real, { ...bundled, example: true });
+        const configured = await get();
+        assert.deepEqual(configured.teams, fallback.teams);
+        assert.equal(configured.example, false);
+      }
+    });
+  }),
+);
+
+test(
   "GET /api/teams returns the home file and PUT writes it back, keeping other top-level keys",
   withEnv(async ({ repo, vsHome }) => {
     writeJson(join(repo, "teams.json"), { teams: [{ id: "repo-only", name: "Repo", lanes: [], paths: [] }] });

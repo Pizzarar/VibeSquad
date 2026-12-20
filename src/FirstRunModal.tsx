@@ -281,7 +281,7 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
     <Modal
       title="Setup Checklist"
       wide
-      onClose={() => { localStorage.setItem(FIRST_RUN_DONE_KEY, "1"); localStorage.setItem(VIBE_PICKED_KEY, "1"); onClose(); }}
+      onClose={done}
       footer={
         <>
           <button className="btn ghost" data-testid="first-run-check-again-btn" onClick={() => void refresh()}>
