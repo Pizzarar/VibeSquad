@@ -98,6 +98,11 @@ test('idea-2832 census: all 8 read-only census commands pass in normal read-only
     'diff --context -- -a -b',
     'diff --unified -- -l a',
     'diff --unified -- --output=out a',
+    // Safe find -exec with literal args or globs after `--`
+    'find . -exec grep foo -- {} +',
+    'find . -exec grep -n foo {} +',
+    "find . -exec grep '*' {} +",
+    'find . -exec diff -u -- * {} \\;',
     // Combined census pipelines
     "git log --format='%an' | sort | uniq -c | sort -rn | head -10",
     "cat a.txt | tr 'A-Z' 'a-z' | cut -d, -f1 | sort -u | nl -ba",
@@ -221,6 +226,14 @@ test('idea-2832 census: write/exec options, positional outputs, globs, consumed 
     'uniq -f -- a b',
     'echo a | xargs grep -e --',
     'find src -exec grep -e -- --filter=sh {} +',
+    // r3 H1: find -exec / -execdir / -ok / -okdir must preserve glob token metadata for wrapped grep/diff
+    'find . -exec grep * {} +',
+    'find . -exec diff * {} \\;',
+    'find . -execdir grep * {} +',
+    'find . -ok grep * {} \\;',
+    'find . -okdir diff * {} \\;',
+    'find . -exec grep -e -- * {} +',
+    'find . -exec grep foo {} + -exec diff * {} \\;',
     // Guarded commands refused under xargs / find -exec
     'echo a.txt | xargs sort',
     'echo in out | xargs uniq',

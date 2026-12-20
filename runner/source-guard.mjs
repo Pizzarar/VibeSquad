@@ -290,11 +290,13 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
         const end = args.findIndex((a, j) => j > i && (a === ';' || a === '+'));
         const word = args[i + 1] ?? '';
         // 1219C-G grok r6 H1: only a read command may run on the matches (a `{}` in the command word is computed too).
-        const sub = args.slice(i + 2, end < 0 ? undefined : end).map(a => (a.includes('{}') ? DYNAMIC_TARGET : a));
-        const refused = wrappedReadRefusal(word, ['{}'], args.slice(i + 2, end < 0 ? undefined : end));
+        const subArgs = args.slice(i + 2, end < 0 ? undefined : end);
+        const subWords = words?.slice(i + 2, end < 0 ? undefined : end);
+        const sub = subArgs.map(a => (a.includes('{}') ? DYNAMIC_TARGET : a));
+        const refused = wrappedReadRefusal(word, ['{}'], subArgs, false, subWords);
         if (refused) return refused;
         const name = path.basename(word).toLowerCase().replace(/\.exe$/, '');
-        const why = sourceArgvRefusal(name, [...sub, DYNAMIC_TARGET], { cwd, env, check });
+        const why = sourceArgvRefusal(name, [...sub, DYNAMIC_TARGET], { cwd, env, check, words: subWords });
         if (why) return why;
       }
       return null;
@@ -775,7 +777,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       // 1219C-G grok r5 H2: xargs appends stdin words (`echo <shim> | xargs rm -f`). A read-only Review runs only the read
       // allowlist under xargs (above); other policies judge the literal operands only, as before.
       const argv = check.dynamic && appended ? [...args, DYNAMIC_TARGET] : args;
-      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check });
+      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check, words: ws.slice(1) });
       if (why) return why;
     }
     // idea-2900: past the write checks (their messages are more specific), a read-only Review runs only REVIEW_COMMANDS.
