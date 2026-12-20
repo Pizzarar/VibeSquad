@@ -327,7 +327,8 @@ const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh'];
  * `parallel` is not unwrapped: it is off REVIEW_COMMANDS, so a Review refuses it as unlisted (r11 L1).
  */
 export const WRAPPED_READ_COMMANDS = Object.freeze(['', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'ls', 'stat', 'diff', 'cmp',
-  'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'basename', 'dirname', 'realpath', 'readlink', 'echo', 'true', 'false']);
+  'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'basename', 'dirname', 'realpath', 'readlink', 'echo', 'true', 'false',
+  'cut', 'tr', 'nl', 'comm', 'paste', 'jq']);
 
 const GREPS = ['grep', 'egrep', 'fgrep'];
 
@@ -345,9 +346,52 @@ const GREP_REFUSED_LONG = ['open-files-in-pager', 'filter', 'pager', 'view', 'sa
 const DIFF_REFUSED_LONG = ['output', 'paginate'];
 // A short bundle holding -l before any of GNU diff's short options that take a value (-C -U -W -F -x -X -S -I -D: the rest is it).
 const DIFF_SHORT_L = /^-[^-CUWFxXSID]*l/;
+// idea-2832 census commands (sort, file, tree, uniq): guarded read-only options/operands.
+const SORT_REFUSED_LONG = ['output', 'compress-program'];
+const SORT_SHORT_O = /^-[^-ktTS]*o/;
+const FILE_REFUSED_LONG = ['compile'];
+const FILE_SHORT_C = /^-[^-mefFP]*C/;
+const TREE_REFUSED_LONG = ['output'];
+const TREE_SHORT_O = /^-[^-LPITH]*o/;
+// uniq: valued long options that consume the next arg when given without `=` (unique prefixes only, so `--c` stays ambiguous with `--count`).
+const UNIQ_VALUED_LONG = [
+  ['skip-fields', 6], // --skip-f...
+  ['skip-chars', 6],  // --skip-c...
+  ['check-chars', 2], // --ch...
+];
+
+function uniqRefused(args) {
+  if (args.includes(DYNAMIC_TARGET)) return true;
+  let positional = 0;
+  let afterDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (afterDash) {
+      positional++;
+    } else if (a === '--') {
+      afterDash = true;
+    } else if (a === '-' || !a.startsWith('-')) {
+      positional++;
+    } else if (a.startsWith('--')) {
+      if (!a.includes('=')) {
+        const name = a.slice(2);
+        if (UNIQ_VALUED_LONG.some(([full, min]) => name.length >= min && full.startsWith(name))) i++;
+      }
+    } else {
+      for (let j = 1; j < a.length; j++) {
+        if (a[j] === 'f' || a[j] === 's' || a[j] === 'w') {
+          if (j + 1 === a.length) i++;
+          break;
+        }
+      }
+    }
+    if (positional >= 2) return true;
+  }
+  return false;
+}
 
 /**
- * 1219C-G grok r10 H1: true when a WRAPPED_READ_COMMANDS command's options (the words before a literal `--`) hold one that
+ * 1219C-G grok r10 H1: true when a read-only Review command's options (the words before a literal `--`) hold one that
  * writes a file or runs a program, or an option computed at run time. The others on the list have none (audit:
  * docs/lanes/model-agnostic-ops/SPEC.md Grok row).
  */
@@ -358,6 +402,15 @@ function readOptionRefused(name, opts) {
   }
   if (name === 'diff') {
     return opts.some(a => longPrefixOf(a, DIFF_REFUSED_LONG) || DIFF_SHORT_L.test(a));
+  }
+  if (name === 'sort') {
+    return opts.some(a => longPrefixOf(a, SORT_REFUSED_LONG) || SORT_SHORT_O.test(a));
+  }
+  if (name === 'file') {
+    return opts.some(a => longPrefixOf(a, FILE_REFUSED_LONG) || FILE_SHORT_C.test(a));
+  }
+  if (name === 'tree') {
+    return opts.some(a => longPrefixOf(a, TREE_REFUSED_LONG) || TREE_SHORT_O.test(a));
   }
   return false;
 }
@@ -390,7 +443,8 @@ export const DYNAMIC_TARGET = '<vs-dynamic-word>';
  * npm/npx/tsc flags). git runs through the read-only git path. The test runners run repo code: the documented
  * interpreter residual (docs/lanes/model-agnostic-ops/SPEC.md).
  */
-export const REVIEW_COMMANDS = Object.freeze([...WRAPPED_READ_COMMANDS.filter(Boolean), 'cd', 'pushd', 'popd', 'pwd', 'printf', 'test', '[', '[[',
+export const REVIEW_COMMANDS = Object.freeze([...WRAPPED_READ_COMMANDS.filter(Boolean), 'sort', 'uniq', 'file', 'tree',
+  'cd', 'pushd', 'popd', 'pwd', 'printf', 'test', '[', '[[',
   'which', 'type', 'for', 'git', 'find', 'rg', 'node', 'npm', 'npx', 'tsc']);
 
 // NAME=value prefixes that load code into any command (LD_PRELOAD, BASH_ENV) or a runner's config (rg, npm, node).
@@ -516,6 +570,10 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check,
       return readOptionRefused(cmd, opts)
         ? `vs review read-only: ${cmd} may not take an option that runs a program or writes a file (grep -O / --open-files-in-pager, ugrep --filter/--pager/--view/--config; diff -l / --paginate / --output) or one computed at run time; put a literal \`--\` before a computed pattern.`
         : null;
+    case 'sort': case 'file': case 'tree':
+      return readOptionRefused(cmd, opts) ? refused : null;
+    case 'uniq':
+      return uniqRefused(args) ? refused : null;
     case 'test': case '[': case '[[':
       // bash evaluates an array subscript in `-v name` / `-R name`, and [[ ]] evaluates -eq/-lt/... operands as arithmetic:
       // `[[ 'a[$(cmd)]' -eq 0 ]]` and `test -v 'a[$(cmd)]'` run cmd (r10 audit, bash 5.3).

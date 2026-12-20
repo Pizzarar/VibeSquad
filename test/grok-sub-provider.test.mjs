@@ -1031,17 +1031,17 @@ test('reviewToolRefusal idea-2900 (1219C-G grok r9): a read-only Review shell ru
     'nohup git status', 'nohup cat a'];
   // Every other exec wrapper, writers, interpreters, shells and unknown commands are off the list too.
   const off = ['env FOO=1 cat a', 'env -i PATH="$PATH" git status', 'sudo cat a', 'nice cat a', 'nice -n 5 git log', 'timeout 5 git status',
-    'stdbuf -oL cat a', 'command cat a', 'exec cat a', 'builtin cd ..', 'sort -o x a', 'uniq a b', 'sed -n 1p a', 'awk 1 a', 'file a',
+    'stdbuf -oL cat a', 'command cat a', 'exec cat a', 'builtin cd ..', 'sort -o x a', 'uniq a b', 'sed -n 1p a', 'awk 1 a',
     `tee ${out}/x`, `dd if=a of=${out}/x`, 'my-tool a', './cat a', `${out}/cat a`, 'sh -c "cat a"', 'bash x.sh', 'eval cat a',
     'python3 x.py', 'node x.mjs', 'node -e "1"', 'node --test -e "1"', 'npm install', 'npm run build', 'npm exec x', 'npm --script-shell=./x test',
     'npm test --script-shell=./x', 'npx vitest', 'npx tsc', 'npx tsc --noEmit --build', 'npx tsc --noEmit --generateTrace t', 'npx -y tsc --noEmit',
     `mkdir ${out}/d`, `rm -f ${out}/x`, `cp a ${out}/x`, `ln -s a ${out}/x`, `chmod +x ${out}/x`, 'touch x', 'export X=1', 'unset X', 'source x', '. x',
     'rg --pre ./x pat', 'rg --pre=./x pat', 'rg --pre-glob "*" --pre ./x pat', 'rg -z pat', 'rg --hostname-bin=./x pat', 'printf -v PATH x',
     'LD_PRELOAD=./x.so cat a', 'BASH_ENV=./x cat a', 'RIPGREP_CONFIG_PATH=./c rg pat', 'npm_config_script_shell=./x npm test',
-    'x() { cat a; }; x', 'cat a | sort', 'git status && rm -f /dev/shm/x', 'echo $(sort a)', 'find . -name x | xargs nice wc -c',
+    'x() { cat a; }; x', 'git status && rm -f /dev/shm/x', 'find . -name x | xargs nice wc -c',
     'grep $UNSET_OPT pat f', 'rg $UNSET_OPT pat', 'find . $UNSET_OPT'];
   for (const command of [...r9, ...off]) assert.match(refuse(command) ?? '', /vs review read-only/, command);
-  for (const command of ['/usr/bin/time -o .git/HEAD true', `flock ${out}/l cat a`, 'nohup git status', 'env FOO=1 cat a', 'my-tool a', 'sort -o x a']) {
+  for (const command of ['/usr/bin/time -o .git/HEAD true', `flock ${out}/l cat a`, 'nohup git status', 'env FOO=1 cat a', 'my-tool a', 'sed -n 1p a']) {
     assert.match(refuse(command), /not on the read-only Review allowlist/, command);
   }
   assert.match(refuse('grep -O/bin/sh pat file'), /-O \/ --open-files-in-pager/);
