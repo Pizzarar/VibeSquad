@@ -1311,7 +1311,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
       <BoringDecisionDesk views={allViews} scope={decisionScope} key={decisionProject ?? ""}
         attention={<BoringInbox views={awakeViews} rows={shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention}
-          onOpen={openNeedsYou} now={now} showEveryRow showVignette={workspace} decisionCount={workspace ? decisionScope.visibleItems.length + decisionScope.waitingProposals : undefined} />}
+          onOpen={openNeedsYou} now={now} showEveryRow showVignette={workspace} logDecisions={decisionScope.visibleItems}
+          decisionCount={workspace ? decisionScope.visibleItems.length + decisionScope.waitingProposals : undefined} />}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />
     </div>
   );

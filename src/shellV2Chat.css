@@ -8,7 +8,7 @@
   font-size: var(--cockpit-chat-type, 13px);
 }
 
-.shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat) {
+.shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
   flex: 0 1 auto;
   min-height: 0;
   overflow: hidden;
@@ -82,7 +82,7 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline {
 }
 
 @media (min-width: 1091px) {
-  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat),
+  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])),
   .shell-v2-cockpit-grid .shell-v2-right-chat,
   html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer > .drawer-shell,
   html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat .timeline {
@@ -303,3 +303,33 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.she
   color: var(--muted);
   cursor: pointer;
 }
+
+.decision-sticky-stack {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: min-content;
+  min-width: 0;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.decision-sticky-toggle.btn {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  min-height: 32px;
+}
+
+.decision-sticky-body {
+  max-height: min(24dvh, 180px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.decision-sticky-body .decision-card {
+  overflow-wrap: anywhere;
+}
+
+.shell-v2-right-chat[hidden] { display: none; }

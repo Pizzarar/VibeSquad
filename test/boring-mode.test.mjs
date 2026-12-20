@@ -24,7 +24,7 @@ writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts"
 writeFileSync(join(dir, "condenseReason.mjs"), transformSync("condenseReason.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "condenseReason.ts"), "utf8"), { lang: "ts" }).code);
 stub("pinFocus.mjs", "export const openPinMember = (pin, id) => globalThis.__opened.push([pin.lane.id, id]);");
 stub("SkyZones.mjs", `export const FaceStage = () => React.createElement("i", { "data-stub": "face" });\nexport const useSkyBezel = () => ({ frameStyle: null });`);
-stub("skyZonesLogic.mjs", "export const angelCssScale = () => 4; export const cloudStripStyle = () => undefined; export const faceBg = () => null; export const SKY_CLOUDS_URL = () => '';");
+stub("skyZonesLogic.mjs", "export const angelCssScale = () => 4; export const cloudStripStyle = () => undefined; export const faceBg = () => null; export const SKY_CLOUDS_URL = () => ''; export const skyZonesFor = (view) => ({ overlord: { member: view.zones?.overlord?.member ?? null } });");
 stub("uiScale.mjs", "export const useUiScale = () => 1;");
 stub(
   "useBotFace.mjs",
@@ -112,6 +112,7 @@ writeFileSync(
   `export * from ${JSON.stringify(reactUrl)};
 export const useRef = (init) => { const h = globalThis.__hs; const k = h.i++; if (!h.slots[k]) h.slots[k] = { current: init }; return h.slots[k]; };
 export const useMemo = (fn) => fn();
+export const useCallback = (fn) => fn;
 export const useEffect = (fn, deps) => { const h = globalThis.__hs; const k = h.i++; const prev = h.slots[k]; const same = prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, j) => Object.is(d, prev.deps[j])); if (same) return; if (prev && typeof prev.cleanup === "function") prev.cleanup(); const cleanup = fn(); h.slots[k] = { deps, cleanup }; }; export const useLayoutEffect = useEffect; export const useState = (init) => { const h = globalThis.__hs; const k = h.i++; if (!(k in h.slots)) h.slots[k] = typeof init === "function" ? init() : init; return [h.slots[k], (v) => { h.slots[k] = typeof v === "function" ? v(h.slots[k]) : v; }]; };`,
 );
 // BoringApp now owns a 30s `now` tick (R3 L1); the useEffect stub really runs it, so unref it or node never exits.
@@ -128,9 +129,9 @@ for (const n of ["AgentDrawer", "BoringContextPanel", "UsageDashboard", "TeamFee
 stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; }`);
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
-stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
+stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner"; export const useLocalReadOnly = () => false;`);
 stub("BoringDecisionDesk.mjs", `export function DecisionDeskWorkspace() { return null; } export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
-stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
+stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; } export const useTimeline = () => ({ entries: [] });`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => { globalThis.__laneRemove = o?.onRemove; return ["lane", v.team.id, p.lane.id, Boolean(o?.onRemove), o?.displayName]; }; export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
 stub("PinRemove.mjs", `export function RemoveTeamDialog() { return null; }`);
@@ -897,6 +898,8 @@ globalThis.__resp = [];
 globalThis.__cleared = [];
 stub("paseoInbox.mjs", `export const bumpAgents = () => {}; export const clearAgentAttention = (id) => { globalThis.__cleared.push(["attention", id]); return Promise.resolve(); }; export const clearNeedsYou = (a) => { globalThis.__cleared.push(["needs-you", a.id]); return Promise.resolve(); }; export const snoozeNeedsYou = () => Promise.resolve();`);
 stub("PermissionCard.mjs", `export const respondToPermission = (...a) => { globalThis.__resp.push(a); return Promise.resolve(); };`);
+stub("contextChipLogic.mjs", "export const messageSource = () => null;");
+stub("DecisionCard.mjs", "const offers = []; export const useChatDecisions = () => offers;");
 writeFileSync(join(dir, "reasonClip.mjs"), tsx("reasonClip.ts"));
 writeFileSync(
   join(dir, "RealInbox.mjs"),

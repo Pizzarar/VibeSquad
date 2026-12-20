@@ -46,7 +46,7 @@ import { formatObjectRef } from "./objectRef";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } from "./PinIdeas";
 import { LooksDoneCard } from "./PinDone";
-import { DecisionCard } from "./DecisionCard";
+import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { decisionCardId, parseDecision } from "./decisionLogic";
@@ -536,6 +536,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
   useSyncExternalStore(subscribeDismissed, dismissedVersion);
   const timeline = useContext(ProposalTimelineContext);
   const teamId = !doc && agentId ? findPinForAgent(agentId)?.squad.id : undefined;
+  const { decisionStates } = useContext(ChatDecisionContext);
   const localSlots = teamId && agentId ? proposalSlots(tokens, agentId, citing) : [];
   const slots = timeline && citing ? timeline.slots : indexProposalSlots(localSlots);
   const ownsSlot = (id: string, index: number) => {
@@ -632,10 +633,11 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
           if (d) {
             const sourceRef = messageSourceRef(agentId, citing);
             const after = entries && citing ? entries.indexOf(citing) : -1;
-            const answered = d.kind === "answer" && after >= 0 &&
+            const id = decisionCardId(agentId, d, sourceRef);
+            const legacyAnswered = d.kind === "answer" && after >= 0 &&
               entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
                 (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
-            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id: decisionCardId(agentId, d, sourceRef), sourceRef }} variant="inline" answered={answered} applyCard={ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(id) ?? legacyAnswered} applyCard={ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
           }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {

@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { answerItem, attentionItems, clearItem, formatAge, isCountedAttention, itemSince, laterItem, type AttentionDeps, type AttentionItem } from "./attentionItems";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { answerItem, attentionItems, clearItem, formatAge, isCountedAttention, itemSince, laterItem, matchesChatDecision, type AttentionDeps, type AttentionItem } from "./attentionItems";
 import { clearUnreadLocal, dismissLocal, snoozeLocal } from "./attentionLocal";
 import type { FeedEntry } from "./demo";
 import { bumpAgents, clearAgentAttention, clearNeedsYou, snoozeNeedsYou } from "./paseo";
@@ -10,6 +10,12 @@ import { boringLaneLabel, boringLocationLane } from "./boringLocation";
 import type { Member, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { fetchLog } from "./TeamFeed";
+import { messageSource } from "./contextChipLogic";
+import { useChatDecisions, type ChatDecisionState } from "./DecisionCard";
+import type { DecisionItem } from "./BoringDecisionDesk";
+import { skyZonesFor } from "./skyZonesLogic";
+import { useTimeline } from "./Timeline";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { isReasonClipped, showReasonToggle } from "./reasonClip";
 
 // D2 2.2 (docs/PLAN_DESK_UX_REDESIGN.md): the Normal-mode top-of-sidebar attention strip across every project.
@@ -74,7 +80,7 @@ function NeedsReason({ text, toggle }: { text: string; toggle: boolean }) {
   );
 }
 
-export type NeedsYouRow = { item: AttentionItem; member: Member; view: TeamView; teamId: string; project: string; lane: string; age: string; since: number; who: string };
+export type NeedsYouRow = { item: AttentionItem; member: Member; view: TeamView; teamId: string; project: string; lane: string; age: string; since: number; who: string; chatDecisionId?: string };
 type DoneLog = { teamId: string; project: string; entries: FeedEntry[] };
 
 /** R6-3: "<Lane> · Lead 17" repeats the lane that line 1 already shows; keep only the role part. */
@@ -168,7 +174,21 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number }) {
+function InboxChatDecisions({ member, onChange }: {
+  member: Member;
+  onChange: (agentId: string, decisions: ChatDecisionState[]) => void;
+}) {
+  const { id, status, labels } = member.agent;
+  const restartedFrom = labels?.["vs.restarted-from"];
+  const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
+  const { entries } = useTimeline(id, status, true, predecessorId);
+  const offers = useChatDecisions(id, entries);
+  useEffect(() => onChange(id, offers), [id, offers, onChange]);
+  useEffect(() => () => onChange(id, []), [id, onChange]);
+  return null;
+}
+
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[] }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -183,9 +203,37 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
     });
     return () => { live = false; };
   }, [teamKey, injected]);
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const [offersByAgent, setOffersByAgent] = useState<Record<string, ChatDecisionState[]>>({});
+  const noteChatDecisions = useCallback((id: string, offers: ChatDecisionState[]) => {
+    setOffersByAgent(previous => {
+      if (offers.length) return { ...previous, [id]: offers };
+      if (!(id in previous)) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  const overlords = role === "owner" && !readOnly ? views.flatMap(view => {
+    const member = skyZonesFor(view).overlord.member;
+    return member ? [{ member, view }] : [];
+  }) : [];
+  const chatRows: NeedsYouRow[] = overlords.flatMap(({ member, view }) => {
+    const { agent } = member;
+    return (offersByAgent[agent.id] ?? []).filter(offer => !offer.answered &&
+      !logDecisions?.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(item, offer))).map(offer => {
+      const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
+      const since = Number.isFinite(ts) ? ts : null;
+      const item: AttentionItem = { id: agent.id, agent, who: "Overlord", kind: "label", reason: offer.summary };
+      return { item, member, view, teamId: view.team.id, project: view.team.name, lane: "Desk", age: formatAge(since, now),
+        since: since ?? Infinity, who: "Overlord", chatDecisionId: offer.id };
+    });
+  });
   const all = suppliedRows ?? needsYouRows(views, now);
   // Finished work is not a request: it lists under Done recently, so the count always equals the rows above it.
-  const rows = all.filter((r) => isCountedAttention(r.item));
+  const rows = [...all.filter(r => isCountedAttention(r.item)), ...chatRows].sort((a, b) =>
+    KIND_RANK[a.item.kind] - KIND_RANK[b.item.kind] || (a.since === b.since ? 0 : a.since - b.since));
   const count = rows.length + (decisionCount ?? 0);
   const finished = all.filter((r) => r.item.kind === "finished");
   const shown = showEveryRow || showAll ? rows : rows.slice(0, NEEDS_YOU_VISIBLE);
@@ -213,6 +261,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   };
   return (
     <section className="boring-needs-you" data-testid="boring-needs-you" aria-label="Needs you">
+      {overlords.map(({ member }) => <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatDecisions} />)}
       <div className="boring-section-label boring-needs-head">
         <span title={decisionCount === undefined ? "Permissions, errors and stalls. Decisions live in Decisions." : "Permissions, errors, stalls and decisions."}>Needs you</span>
         {count > 0 && <span className="badge boring-badge" data-testid="boring-needs-you-count">{count}</span>}
@@ -228,21 +277,21 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
             const dis = busy === item.id;
             const quick = item.kind === "permission" && item.quickPermission;
             return (
-              <li key={item.id} className={`boring-needs-item attn-${item.kind}`} data-testid="boring-needs-you-item" data-kind={item.kind}>
+              <li key={r.chatDecisionId ?? item.id} className={`boring-needs-item attn-${item.kind}`} data-testid="boring-needs-you-item" data-kind={item.kind}>
                 <div className="boring-needs-line">
-                  <button type="button" className="boring-needs-open" data-testid={`boring-needs-open-${item.id}`} title={`${r.who}: ${needsYouReason(item)}`} onClick={() => openNeedsYouRow(r, onOpen)}>
+                  <button type="button" className="boring-needs-open" data-testid={r.chatDecisionId ? "boring-needs-chat-decision" : `boring-needs-open-${item.id}`} title={`${r.who}: ${needsYouReason(item)}`} onClick={() => openNeedsYouRow(r, onOpen)}>
                     <span className={`boring-dot st-${item.kind === "error" ? "err" : item.kind === "stalled" ? "stalled" : "attn"}`} />
                     <span className="boring-needs-main">
-                      <span className="boring-needs-who">{roleOnlyWho(r.who, r.lane)}</span>
+                      <span className="boring-needs-who">{r.chatDecisionId ? needsYouReason(item) : roleOnlyWho(r.who, r.lane)}</span>
                       <span className="boring-needs-where boring-needs-where-inline" data-testid="boring-needs-where" title={`${r.lane} · ${r.project}`}><span className="boring-needs-lane">{sidebarMenu && r.lane === "Desk" ? null : r.lane}</span><span className="boring-needs-proj">{r.project}</span></span>
                     </span>
                     <span className="boring-conv-age">{r.age}</span>
                   </button>
-                  {menu(r)}
+                  {!r.chatDecisionId && menu(r)}
                 </div>
-                <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
+                {!r.chatDecisionId && <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
                   <NeedsReason text={needsYouReason(item)} toggle={!sidebarMenu} />
-                </div>
+                </div>}
                 {quick && (
                     <span className="boring-needs-actions">
                       <button type="button" className="boring-needs-btn ok" disabled={dis} data-testid="boring-needs-allow" onClick={() => run(item.id, () => answerItem(item, "allow", deps))}>Allow</button>
