@@ -246,7 +246,7 @@ const parseAttestedModel = (m, provider = '') => {
   if (bracket) return { base: bracket[1].trim(), effort: bracket[2].toLowerCase() };
   return { base: s, effort: null };
 };
-export const attestedModelMatches = (attested, actual, provider = '', { attestedEffort = null, actualEffort = null, session = false } = {}) => {
+export const attestedModelMatches = (attested, actual, provider = '', { attestedEffort = null, actualEffort = null, session = false, tierA = false } = {}) => {
   const canon = canonicalProviderOf(provider);
   const usesDash = providerUsesThinkingSuffixes(canon);
   const want = parseAttestedModel(attested, provider);
@@ -254,9 +254,12 @@ export const attestedModelMatches = (attested, actual, provider = '', { attested
   if (!want.base || want.base !== got.base) return false;
   const expectedEffort = normalizeEffort(attestedEffort) ?? want.effort ?? null;
   if (session) {
+    if (expectedEffort === null) {
+      // Cold-catalog / legacy model-only fallback (non-Tier-A only): accept any single effort suffix or bracket on the same base.
+      return tierA ? got.effort === null : true;
+    }
     if (usesDash) return got.effort === expectedEffort;
     if (got.effort !== null) return got.effort === expectedEffort;
-    if (!expectedEffort) return true;
     const eff = normalizeEffort(actualEffort);
     if (eff !== null) return eff === expectedEffort;
     // Native Claude CLI pins --effort via argv and system/init does not report an effort field.
@@ -269,7 +272,7 @@ export const attestedModelMatches = (attested, actual, provider = '', { attested
     if (!eff && got.effort !== expectedEffort) return false;
     return true;
   }
-  return got.effort === null;
+  return tierA ? got.effort === null : true;
 };
 
 export function identityOf(meta = {}) {
@@ -1077,7 +1080,8 @@ export class Runner {
         const launchEffort = Object.hasOwn(cur ?? {}, 'thinkingOptionId') ? cur.thinkingOptionId : (meta?.thinkingOptionId ?? null);
         const attested = attestedModelOf(cur) ?? attestedModelOf(meta);
         const attestedEffort = attestedEffortOf(cur) ?? attestedEffortOf(meta, meta);
-        if (attested && !attestedModelMatches(attested, launchModel, provider, { attestedEffort, actualEffort: launchEffort })) {
+        const tierA = isAttestedTierA(cur) || isAttestedTierA(meta);
+        if (attested && !attestedModelMatches(attested, launchModel, provider, { attestedEffort, actualEffort: launchEffort, tierA })) {
           const msg = `refused queued launch: model "${launchModel || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
           this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
           this.store.append(id, 'exit', { code: null, error: msg });
@@ -1234,7 +1238,8 @@ export class Runner {
         const attestedEffort = attestedEffortOf(meta, createdMeta);
         const reportedModel = String(data.model ?? '').trim();
         const reportedEffort = normalizeEffort(data.effort);
-        if (attested && (!reportedModel ? isAttestedTierA(meta) : !attestedModelMatches(attested, reportedModel, provider, { attestedEffort, actualEffort: reportedEffort, session: true }))) {
+        const tierA = isAttestedTierA(meta);
+        if (attested && (!reportedModel ? tierA : !attestedModelMatches(attested, reportedModel, provider, { attestedEffort, actualEffort: reportedEffort, session: true, tierA }))) {
           const missing = !reportedModel;
           const code = missing ? 'ATTESTED_MODEL_UNVERIFIED' : 'ATTESTED_MODEL_MISMATCH';
           const msg = missing
@@ -2410,7 +2415,8 @@ export class Runner {
     const createdMeta = this._specFold(id)?.created?.meta ?? spec.meta;
     const attestedEffort = attestedEffortOf(spec.meta, createdMeta);
     const launchEffort = spec.meta?.thinkingOptionId ?? null;
-    if (attested && !attestedModelMatches(attested, spec.model, spec.provider, { attestedEffort, actualEffort: launchEffort })) {
+    const tierA = isAttestedTierA(spec.meta);
+    if (attested && !attestedModelMatches(attested, spec.model, spec.provider, { attestedEffort, actualEffort: launchEffort, tierA })) {
       const msg = `refused ${spec.resume ? 'resumed' : 'unstarted'} launch: model "${spec.model || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
       this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
       this.store.append(id, 'exit', { code: null, error: msg });
@@ -2647,7 +2653,7 @@ export class Runner {
         const attestedEffort = attestedEffortOf(f?.meta, f?.created?.meta);
         const nextModel = clean.model !== undefined ? clean.model : (f.meta?.model ?? f.created?.model);
         const nextEffort = clean.thinkingOptionId !== undefined ? clean.thinkingOptionId : (f.meta?.thinkingOptionId ?? null);
-        if (!attestedModelMatches(attested, nextModel, f.created?.provider, { attestedEffort, actualEffort: nextEffort })) {
+        if (!attestedModelMatches(attested, nextModel, f.created?.provider, { attestedEffort, actualEffort: nextEffort, tierA: isAttestedTierA(f?.meta) })) {
           throw Object.assign(
             new Error(`cannot change model/effort via meta for attested Review agent (attested=${attested}${attestedEffort ? `, effort=${attestedEffort}` : ''}, requested=${nextModel}${nextEffort ? `, effort=${nextEffort}` : ''})`),
             { status: 403 },
@@ -2722,7 +2728,7 @@ export class Runner {
       if (attested) {
         const nextModel = model !== undefined ? model : (f.meta?.model ?? f.created?.model);
         const nextEffort = thinkingOptionId !== undefined ? thinkingOptionId : (f.meta?.thinkingOptionId ?? null);
-        if (!attestedModelMatches(attested, nextModel, provider, { attestedEffort, actualEffort: nextEffort })) {
+        if (!attestedModelMatches(attested, nextModel, provider, { attestedEffort, actualEffort: nextEffort, tierA: isAttestedTierA(f.meta) })) {
           throw Object.assign(
             new Error(`cannot change model/effort for attested Review agent (attested=${attested}${attestedEffort ? `, effort=${attestedEffort}` : ''}, requested=${nextModel}${nextEffort ? `, effort=${nextEffort}` : ''})`),
             { status: 403 },

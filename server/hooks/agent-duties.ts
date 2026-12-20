@@ -124,6 +124,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
+import { cachedModelLists } from "../model-advertisements.mjs";
 import {
   DEFAULT_REVIEW_FAMILY,
   HOSTED_POOLS,
@@ -136,8 +137,11 @@ import {
   isRegionGated,
   isCheapModelCap,
   poolOfRun,
+  providerUsesThinkingSuffixes,
   registryRow,
+  resolveModelRequest,
   resolveRegisteredModel,
+  splitThinkingSuffix,
   supportsRequestModality,
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
@@ -4621,7 +4625,35 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const attestedReview = admission.review && Boolean(finalModel);
         if (attestedReview) {
           const tierA = /^tierA/i.test(String(admission.stakes ?? "")) || Boolean(risk?.elevated);
-          const attestedEffort = String(next.thinkingOptionId ?? "").trim().toLowerCase();
+          const attestedFamily = normalizeProviderFamily(launch.provider);
+          const attestedRunner = ROUTE_POOLS[attestedFamily]?.runner ?? attestedFamily;
+          const inlineEffortOf = (modelId: string): string => {
+            const s = String(modelId ?? "").trim();
+            if (!s) return "";
+            if (providerUsesThinkingSuffixes(attestedRunner)) return splitThinkingSuffix(s).effort ?? "";
+            const bracket = /^(.+)\[([^[\]\s]+)\]$/.exec(s);
+            return bracket ? bracket[2].toLowerCase() : "";
+          };
+          let attestedEffort = String(next.thinkingOptionId ?? "").trim().toLowerCase();
+          if (!attestedEffort) attestedEffort = inlineEffortOf(finalModel);
+          if (!attestedEffort) {
+            const advertised = cachedModelLists()[attestedRunner]?.models;
+            if (advertised?.length) {
+              const resolved = resolveModelRequest(migrateProviderModelId(attestedRunner, finalModel), advertised, "", attestedRunner);
+              if (resolved) attestedEffort = inlineEffortOf(resolved);
+            }
+          }
+          if (attestedEffort) {
+            if (next.thinkingOptionId !== attestedEffort) {
+              next.thinkingOptionId = attestedEffort;
+              changed = true;
+            }
+          } else if (tierA) {
+            throw Object.assign(
+              new Error(`Tier A Review requires an explicit attested effort (could not determine default effort for ${finalModel})`),
+              { spawnRefused: true, code: "ATTESTED_EFFORT_REQUIRED" },
+            );
+          }
           nextReqLabels = {
             ...(nextReqLabels ?? reqLabels),
             "vs.attested-model": finalModel,

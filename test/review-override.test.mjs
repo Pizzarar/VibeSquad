@@ -1152,10 +1152,17 @@ test("idea-3024: attestedModelMatches enforces exact base + effort for thinking-
     assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon", prov, { attestedEffort: "high", session: true }), false, `${prov} bare model under routed high fails`);
     assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon[high]", prov, { attestedEffort: "high", session: true }), false, `${prov} bracket syntax fails`);
 
-    // Base-only report is valid only when routed effort is also unset.
+    // Non-Tier-A cold-catalog / legacy model-only fallback accepts a single effort suffix on the same base, never a different base or double suffix.
     assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon", prov, { attestedEffort: null, session: true }), true, `${prov} bare model with unset effort passes`);
-    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-low", prov, { attestedEffort: null, session: true }), false, `${prov} -low with unset effort fails`);
-    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-medium", prov, { attestedEffort: null, session: true }), false, `${prov} -medium with unset effort fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-medium", prov, { attestedEffort: null, session: true }), true, `${prov} non-Tier-A -medium with unset effort passes`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-low", prov, { attestedEffort: null, session: true }), true, `${prov} non-Tier-A -low with unset effort passes`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-carbon-medium", prov, { attestedEffort: null, session: true }), false, `${prov} different base with unset effort fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-high-low", prov, { attestedEffort: null, session: true }), false, `${prov} double suffix with unset effort fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-highx", prov, { attestedEffort: null, session: true }), false, `${prov} non-effort suffix with unset effort fails`);
+    // Tier A refuses unattested effort suffixes when attestedEffort is null.
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon", prov, { attestedEffort: null, session: true, tierA: true }), true, `${prov} Tier A bare model with unset effort passes`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-low", prov, { attestedEffort: null, session: true, tierA: true }), false, `${prov} Tier A -low with unset effort fails`);
+    assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-medium", prov, { attestedEffort: null, session: true, tierA: true }), false, `${prov} Tier A -medium with unset effort fails`);
   }
 
   // 2. agy-claude effort-bound rows (claude-opus-5-5-high on antigravity-cli).
@@ -1187,7 +1194,12 @@ test("idea-3024: attestedModelMatches enforces exact base + effort for thinking-
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[high]x", "codex", { attestedEffort: "high", session: true }), false);
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[   ]", "codex", { attestedEffort: "high", session: true }), false);
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: null, session: true }), true);
-  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[low]", "codex", { attestedEffort: null, session: true }), false);
+  // Non-Tier-A legacy model-only codex record accepts a single [effort] bracket on the same base, never a different base or double bracket.
+  assert.equal(attestedModelMatches("gpt-6.2-sol", "gpt-6.2-sol[medium]", "codex", { attestedEffort: null, session: true }), true);
+  assert.equal(attestedModelMatches("gpt-6.2-sol", "gpt-6.3-astra[medium]", "codex", { attestedEffort: null, session: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.2-sol", "gpt-6.2-sol[medium][low]", "codex", { attestedEffort: null, session: true }), false);
+  // Tier A refuses unattested bracket effort when attestedEffort is null.
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra[low]", "codex", { attestedEffort: null, session: true, tierA: true }), false);
 });
 
 test("idea-3024: runner session-start, queued launch, and setConfig enforce attested effort on agy and codex Reviews", async t => {
@@ -1507,4 +1519,204 @@ test("idea-3024 M1: legacy attested Review without vs.attested-effort locks to s
     () => Promise.resolve().then(() => runner.updateMeta(legacyModelOnly, { model: "claude-sonnet-5-5" })),
     (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
   );
+});
+
+test("idea-3024 r3 H1: auto-routed normal Neon Review, legacy model-only codex, cold catalog, and Tier A unset effort", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { modelProbeCache } = await import("../server/model-advertisements.mjs");
+  const { existsSync: fsExistsSync, mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-3024-r3-h1-"));
+
+  const bkLane = "bk-3024-r3-h1";
+  const teamsPath = join(home, "teams.json");
+  const origTeams = fsExistsSync(teamsPath) ? readFileSync(teamsPath, "utf8") : null;
+  const origProfiles = readFileSync(profilesPath, "utf8");
+  const origAgyCache = modelProbeCache.get("antigravity-cli");
+  const origCodexCache = modelProbeCache.get("codex");
+  t.after(() => {
+    if (origTeams === null) rmSync(teamsPath, { force: true });
+    else writeFileSync(teamsPath, origTeams);
+    writeFileSync(profilesPath, origProfiles);
+    if (origAgyCache === undefined) modelProbeCache.delete("antigravity-cli");
+    else modelProbeCache.set("antigravity-cli", origAgyCache);
+    if (origCodexCache === undefined) modelProbeCache.delete("codex");
+    else modelProbeCache.set("codex", origCodexCache);
+  });
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+  // Simulate legacy Review profiles with unset thinkingOptionId (matching gemini-4-neon's ["*", "mid", null] bestRoles,
+  // and gpt-6.3-astra which has no review ladder effort for the cold-catalog Tier A refusal check).
+  writeFileSync(profilesPath, JSON.stringify({
+    profiles: DEFAULT_PACK_PROFILES.map((p) => {
+      if (p.name === "Review - Gemini") return { ...p, thinkingOptionId: undefined };
+      if (p.name === "Review - Sonnet") return { ...p, provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: undefined };
+      return p;
+    }),
+  }));
+
+  const bkCaller = { id: "rn-bk-3024-r3", role: "lead", lane: bkLane, team };
+  const { spawn, create, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const neonWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=gemini-4-neon; 3024-r3-neon`, new Date(now - 60_000).toISOString());
+
+  // 1. Normal Neon Review with unset routed effort + warm catalog advertising gemini-4-neon-medium:
+  //    admission resolves effective default "medium", stamps vs.attested-effort AND sets launch thinkingOptionId="medium".
+  modelProbeCache.set("antigravity-cli", {
+    at: Date.now(),
+    value: {
+      at: Date.now(),
+      models: [
+        { id: "gemini-4-neon-low" },
+        { id: "gemini-4-neon-medium" },
+        { id: "gemini-4-neon-high" },
+      ],
+    },
+  });
+  await create({
+    config: { cwd },
+    labels: {
+      team, lane: bkLane, profile: "Review - Gemini", stakes: "normal",
+      "vs.override-reason": reason, "vs.override-auth-ref": neonWin,
+    },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].provider, "antigravity-cli");
+  assert.equal(posts[0].model, "gemini-4-neon");
+  assert.equal(posts[0].meta.thinkingOptionId, "medium");
+  assert.equal(posts[0].meta.labels["vs.attested-model"], "gemini-4-neon");
+  assert.equal(posts[0].meta.labels["vs.attested-effort"], "medium");
+  assert.equal(posts[0].meta.labels["vs.attested-tier-a"], "na");
+
+  // 2. Runner starts that auto-routed normal Neon Review when ACP reports gemini-4-neon-medium;
+  //    also starts a cold-catalog normal Neon Review (no attested effort) and a legacy model-only codex record reporting gpt-6.2-sol[medium];
+  //    and refuses a different base (gemini-4-carbon-medium).
+  const outcomes = new Map();
+  const reportedByAgent = new Map();
+  const makeAdapter = () => ({
+    canPark: false,
+    start({ id, model: m, emit, onExit }) {
+      const rec = { killed: false, promptRan: false };
+      outcomes.set(id, rec);
+      let readyResolve;
+      const ready = new Promise((r) => { readyResolve = r; });
+      setImmediate(() => {
+        emit("session", { sessionId: `sess-${id}`, model: reportedByAgent.get(id) ?? m });
+        readyResolve();
+      });
+      return {
+        pid: 9800 + outcomes.size,
+        send() {
+          ready.then(() => {
+            if (rec.killed) return;
+            rec.promptRan = true;
+            emit("status", { status: "running" });
+            emit("status", { status: "idle" });
+            onExit({ code: 0 });
+          });
+        },
+        cancel() {},
+        kill() { rec.killed = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  });
+  const runner = new Runner({
+    dir: rDir,
+    adapters: { "antigravity-cli": makeAdapter(), codex: makeAdapter() },
+    bgProbe: null,
+  });
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  const normalWarmId = runner.create({
+    provider: posts[0].provider, model: posts[0].model, cwd: rDir, prompt: "warm normal neon review",
+    meta: posts[0].meta,
+  });
+  reportedByAgent.set(normalWarmId, "gemini-4-neon-medium");
+
+  // Cold catalog normal Neon Review with unset routed effort: admission omits vs.attested-effort; runner accepts gemini-4-neon-medium, rejects gemini-4-carbon-medium.
+  modelProbeCache.delete("antigravity-cli");
+  await create({
+    config: { cwd },
+    labels: {
+      team, lane: bkLane, profile: "Review - Gemini", stakes: "normal",
+      "vs.override-reason": reason, "vs.override-auth-ref": neonWin,
+    },
+  });
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].meta.thinkingOptionId, undefined);
+  assert.equal(posts[1].meta.labels["vs.attested-model"], "gemini-4-neon");
+  assert.equal(posts[1].meta.labels["vs.attested-effort"], undefined);
+  assert.equal(posts[1].meta.labels["vs.attested-tier-a"], "na");
+
+  const normalColdOk = runner.create({
+    provider: posts[1].provider, model: posts[1].model, cwd: rDir, prompt: "cold normal neon review ok",
+    meta: posts[1].meta,
+  });
+  reportedByAgent.set(normalColdOk, "gemini-4-neon-medium");
+
+  const normalColdWrongBase = runner.create({
+    provider: posts[1].provider, model: posts[1].model, cwd: rDir, prompt: "cold normal neon wrong base",
+    meta: posts[1].meta,
+  });
+  reportedByAgent.set(normalColdWrongBase, "gemini-4-carbon-medium");
+
+  // Legacy model-only codex record reporting gpt-6.2-sol[medium]: accepted.
+  const legacyCodexId = runner.create({
+    provider: "codex", model: "gpt-6.2-sol", cwd: rDir, prompt: "legacy codex model-only",
+    meta: {
+      team, lane: bkLane, role: "worker", profile: "Review",
+      labels: { "vs.attested-model": "gpt-6.2-sol", "vs.attested-tier-a": "na" },
+    },
+  });
+  reportedByAgent.set(legacyCodexId, "gpt-6.2-sol[medium]");
+
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(outcomes.get(normalWarmId)?.promptRan, true, "warm normal Neon Review starts");
+  assert.equal(outcomes.get(normalWarmId)?.killed, false, "warm normal Neon Review not killed");
+  assert.equal(outcomes.get(normalColdOk)?.promptRan, true, "cold normal Neon Review starts");
+  assert.equal(outcomes.get(normalColdOk)?.killed, false, "cold normal Neon Review not killed");
+  assert.equal(outcomes.get(normalColdWrongBase)?.killed, true, "cold normal Neon Review with wrong base refused");
+  assert.equal(outcomes.get(normalColdWrongBase)?.promptRan, false, "cold normal Neon Review with wrong base did not run");
+  assert.equal(outcomes.get(legacyCodexId)?.promptRan, true, "legacy codex model-only [medium] accepted");
+  assert.equal(outcomes.get(legacyCodexId)?.killed, false, "legacy codex model-only [medium] not killed");
+
+  // 3. Tier A Review with unset effort: resolves explicit attested effort when catalog advertises default, or is refused on cold catalog.
+  const claudeImpl = { ...implementer, id: "rn-impl-claude", provider: "claude", model: "claude-sonnet-5-5" };
+  setPaseo(roster(hubAgent, claudeImpl));
+  const astraWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=gpt-6.3-astra; 3024-r3-tierA`, new Date(now - 58_000).toISOString());
+
+  modelProbeCache.set("codex", {
+    at: Date.now(),
+    value: {
+      at: Date.now(),
+      models: [{ id: "gpt-6.3-astra[medium]" }, { id: "gpt-6.3-astra[high]" }],
+    },
+  });
+  await spawn({
+    provider: "codex", model: "gpt-6.3-astra",
+    stakes: "tierA-security", stakesReason: "tierA unset effort with warm catalog",
+    overrideReason: reason, overrideAuthRef: astraWin, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 3);
+  assert.ok(posts[2].meta.labels["vs.attested-effort"], "Tier A with warm catalog gets explicit vs.attested-effort");
+  assert.equal(posts[2].meta.thinkingOptionId, posts[2].meta.labels["vs.attested-effort"]);
+  assert.equal(posts[2].meta.labels["vs.attested-tier-a"], "pass");
+
+  // Cold catalog + unset effort on Tier A Review still resolves an explicit attested effort (never leaves vs.attested-effort unset).
+  modelProbeCache.delete("codex");
+  await create({
+    config: { cwd },
+    labels: {
+      team, lane: bkLane, profile: "Review - Sonnet", stakes: "tierA-security",
+      "vs.stakes-reason": "tierA unset effort with cold catalog",
+      "vs.override-reason": reason, "vs.override-auth-ref": astraWin,
+    },
+  });
+  assert.equal(posts.length, 4);
+  assert.ok(posts[3].meta.labels["vs.attested-effort"], "Tier A with unset effort always gets explicit vs.attested-effort");
+  assert.equal(posts[3].meta.thinkingOptionId, posts[3].meta.labels["vs.attested-effort"]);
+  assert.equal(posts[3].meta.labels["vs.attested-tier-a"], "pass");
 });
