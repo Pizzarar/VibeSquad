@@ -285,3 +285,213 @@ test("wireframeApi: list, get (200/404), put (201/409 WireframeConflictError + I
     (e) => e instanceof Api.WireframeConflictError && e.current?.version === 3,
   );
 });
+
+test("H1: offline edit and queued edit persist sync state across remount and never get overwritten by GET", async () => {
+  const store = mem();
+  const v1Data = edited("Server V1");
+  let serverVer = 1;
+  let serverEtag = "w1-111111111111";
+  let serverData = v1Data;
+  let online = true;
+  const puts = [];
+
+  const api = {
+    getWireframe: async () => {
+      if (!online) throw new Error("offline");
+      return rec(serverData, serverVer, serverEtag);
+    },
+    putWireframe: async (_p, _s, d, o) => {
+      if (!online) throw new Error("offline");
+      puts.push({ d, o });
+      serverVer += 1;
+      serverEtag = `w${serverVer}-222222222222`;
+      serverData = d;
+      return rec(d, serverVer, serverEtag);
+    },
+  };
+
+  // Mount 1: syncs v1, goes offline, edits, and closes
+  const m1 = L.createScreenSync({
+    project: "p1", screenId: "settings", initialData: L.loadScreen("p1", "settings", store),
+    store, debounceMs: 50, api, onData: () => {}, onStatus: () => {},
+  });
+  await m1.start();
+  online = false;
+  m1.save(edited("Offline Draft"));
+  await m1.flush();
+  m1.dispose();
+
+  // Mount 2: reopens while online; server is still at v1 -> pushes Offline Draft (does NOT overwrite with Server V1!)
+  online = true;
+  const m2Applied = [];
+  const m2Statuses = [];
+  const m2 = L.createScreenSync({
+    project: "p1", screenId: "settings", initialData: L.loadScreen("p1", "settings", store),
+    store, debounceMs: 50, api,
+    onData: (d, t) => m2Applied.push({ d, t }),
+    onStatus: (s) => m2Statuses.push(s),
+  });
+  await m2.start();
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].d.boxes[0].title, "Offline Draft");
+  assert.equal(puts[0].o.expectedVersion, 1);
+  assert.equal(puts[0].o.expectedEtag, "w1-111111111111");
+  assert.equal(m2Applied.length, 0, "must not overwrite local draft with stale server v1");
+  assert.equal(m2Statuses.at(-1), "synced");
+
+  // Queued edit before screen switch (dispose before debounce fires) + server moved to v3 on another device -> conflict merge, never silent overwrite
+  m2.save(edited("Queued Before Switch"));
+  m2.dispose();
+  serverVer = 3;
+  serverEtag = "w3-333333333333";
+  serverData = edited("Other Device V3");
+
+  const m3Applied = [];
+  const m3Statuses = [];
+  const m3 = L.createScreenSync({
+    project: "p1", screenId: "settings", initialData: L.loadScreen("p1", "settings", store),
+    store, debounceMs: 50, api,
+    onData: (d, t) => m3Applied.push({ d, t }),
+    onStatus: (s) => m3Statuses.push(s),
+  });
+  await m3.start();
+  assert.equal(m3Applied.length, 1);
+  assert.equal(m3Applied[0].t, L.CONFLICT_TOAST);
+  assert.equal(m3Applied[0].d.boxes[0].title, "Queued Before Switch");
+  assert.equal(m3Applied[0].d.versions.at(-1).boxes[0].title, "Other Device V3");
+  assert.equal(m3Statuses.at(-1), "local-only");
+  m3.dispose();
+});
+
+test("H2: mergeConflict preserves both local and remote version histories without id collisions", () => {
+  const local = edited("Local Active");
+  const remote = edited("Remote Active");
+  const sharedBoxes = edited("Shared V1").boxes;
+  local.versions = [
+    { v: 1, label: "Shared", boxes: sharedBoxes, name: "Settings", cols: 24, rows: 16 },
+    { v: 2, label: "Local V2", boxes: edited("Local Snap").boxes, name: "Settings", cols: 24, rows: 16 },
+  ];
+  remote.versions = [
+    { v: 1, label: "Shared", boxes: sharedBoxes, name: "Settings", cols: 24, rows: 16 },
+    { v: 2, label: "Remote V2", boxes: edited("Remote Snap").boxes, name: "Settings", cols: 24, rows: 16 },
+    { v: 5, label: "Remote V5", boxes: edited("Remote Snap 5").boxes, name: "Settings", cols: 24, rows: 16 },
+  ];
+
+  const merged = L.mergeConflict(local, remote);
+  const ids = merged.versions.map((h) => h.v);
+  assert.equal(new Set(ids).size, ids.length, "version ids must be unique");
+  assert.equal(merged.versions.length, 5, "shared(1) + localV2 + remoteV2 + remoteV5 + remote active");
+  assert.ok(merged.versions.some((h) => h.label === "Local V2" && h.boxes[0].title === "Local Snap"));
+  assert.ok(merged.versions.some((h) => h.label === "Remote V2" && h.boxes[0].title === "Remote Snap"));
+  assert.ok(merged.versions.some((h) => h.label === "Remote V5" && h.boxes[0].title === "Remote Snap 5"));
+  assert.ok(merged.versions.some((h) => h.label === "From another device" && h.boxes[0].title === "Remote Active"));
+});
+
+test("M1: client rejects malformed GET/PUT/409 records and preserves local draft", async () => {
+  const badRecord = { screenId: "settings", version: 2, etag: "w2-bad", updatedAt: "2026-12-20T00:00:00.000Z", data: { name: "Bad", cols: 24, rows: 16, boxes: "oops" } };
+  const fakeFetch = (status, body) => async () => ({ status, ok: status >= 200 && status < 300, json: async () => body });
+
+  await assert.rejects(
+    () => Api.getWireframe("p1", "settings", fakeFetch(200, { ok: true, ...badRecord })),
+    (e) => e instanceof Api.WireframeApiError && e.code === "INVALID_RECORD",
+  );
+  await assert.rejects(
+    () => Api.putWireframe("p1", "settings", L.sampleData("settings"), {}, fakeFetch(200, { ok: true, ...badRecord })),
+    (e) => e instanceof Api.WireframeApiError && e.code === "INVALID_RECORD",
+  );
+  await assert.rejects(
+    () => Api.putWireframe("p1", "settings", L.sampleData("settings"), {}, fakeFetch(409, { ok: false, error: "CONFLICT", current: badRecord })),
+    (e) => e instanceof Api.WireframeConflictError && e.current === null,
+  );
+
+  // Sync controller receiving a malformed GET directly never caches or dispatches it and keeps local draft
+  const store = mem();
+  const local = edited("Keep Local Draft");
+  L.saveScreen("p1", "settings", local, store);
+  const applied = [];
+  const statuses = [];
+  const sync = L.createScreenSync({
+    project: "p1", screenId: "settings", initialData: local, store,
+    api: {
+      getWireframe: async () => badRecord,
+      putWireframe: async () => badRecord,
+    },
+    onData: (d, t) => applied.push({ d, t }),
+    onStatus: (s) => statuses.push(s),
+  });
+  await sync.start();
+  assert.equal(applied.length, 0);
+  assert.equal(L.loadScreen("p1", "settings", store).boxes[0].title, "Keep Local Draft");
+  assert.equal(statuses.at(-1), "local-only");
+  sync.dispose();
+});
+
+test("M5: chip is never Synced while an edit is queued or in flight, and failed local write is distinct from Saved here only", async () => {
+  assert.equal(L.syncChipText("unsaved"), "Not saved");
+  assert.notEqual(L.syncChipText("unsaved"), L.syncChipText("local-only"));
+
+  // 1) Queued edit and overlapping edit during in-flight PUT never show Synced until current edit is acked
+  const store = mem();
+  let resolvePut1;
+  let putCount = 0;
+  const statuses = [];
+  const sync = L.createScreenSync({
+    project: "p1", screenId: "settings", initialData: L.sampleData("settings"),
+    store, debounceMs: 50,
+    api: {
+      getWireframe: async () => rec(L.sampleData("settings"), 1),
+      putWireframe: async (_p, _s, d) => {
+        putCount += 1;
+        if (putCount === 1) {
+          await new Promise((r) => { resolvePut1 = r; });
+          return rec(d, 2);
+        }
+        return rec(d, 3);
+      },
+    },
+    onData: () => {},
+    onStatus: (s) => statuses.push(s),
+  });
+
+  await sync.start();
+  assert.equal(statuses.at(-1), "synced");
+
+  // Immediately after save (queued in debounce), status must NOT be synced
+  sync.save(edited("Edit A"));
+  assert.equal(statuses.at(-1), "syncing");
+
+  // Start PUT #1, then make Edit B while PUT #1 is in flight
+  const p1 = sync.flush();
+  sync.save(edited("Edit B"));
+  const beforeAckCount = statuses.length;
+  resolvePut1();
+  await p1;
+  // Edit A's resolution must NOT have emitted "synced" before Edit B finished; final status after Edit B is "synced"
+  const afterPut1 = statuses.slice(beforeAckCount);
+  assert.equal(afterPut1.filter((s) => s === "synced").length, 1);
+  assert.equal(afterPut1.at(-1), "synced");
+  assert.equal(putCount, 2);
+  sync.dispose();
+
+  // 2) Failed localStorage write + offline server reports "unsaved" ("Not saved"), not "local-only"
+  const throwingStore = {
+    getItem: () => null,
+    setItem: () => { throw new Error("QuotaExceededError"); },
+  };
+  const failStatuses = [];
+  const syncFail = L.createScreenSync({
+    project: "p1", screenId: "settings", initialData: L.sampleData("settings"),
+    store: throwingStore, debounceMs: 10,
+    api: {
+      getWireframe: async () => { throw new Error("offline"); },
+      putWireframe: async () => { throw new Error("offline"); },
+    },
+    onData: () => {},
+    onStatus: (s) => failStatuses.push(s),
+  });
+  await syncFail.start();
+  syncFail.save(edited("Cannot Save Anywhere"));
+  await syncFail.flush();
+  assert.equal(failStatuses.at(-1), "unsaved");
+  syncFail.dispose();
+});

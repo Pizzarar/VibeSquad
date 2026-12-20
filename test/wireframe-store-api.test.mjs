@@ -141,3 +141,109 @@ test("size caps: >256KiB ScreenData is 413; declared Content-Length >320KiB is 4
   });
   assert.equal(status, 413);
 });
+
+test("M3: stale If-Match is enforced even when body carries fresh expectedEtag or null", async () => {
+  const cur = await call(owner, "/settings?project=game");
+  assert.equal(cur.status, 200);
+  const freshEtag = cur.data.etag;
+
+  // Stale If-Match + fresh body.expectedEtag -> 400 contradictory preconditions (never succeeds!)
+  const contra = await call(owner, "/settings", {
+    method: "PUT",
+    body: { project: "game", data: sample({ name: "Sneaky" }), expectedEtag: freshEtag },
+    extraHeaders: { "if-match": '"w1-000000000000"' },
+  });
+  assert.equal(contra.status, 400);
+  assert.equal(contra.data.error, "INVALID_VERSION");
+
+  // Stale If-Match + body.expectedEtag: null -> 400 (null must NOT disable If-Match!)
+  const nullBypass = await call(owner, "/settings", {
+    method: "PUT",
+    body: { project: "game", data: sample({ name: "NullBypass" }), expectedEtag: null },
+    extraHeaders: { "if-match": '"w1-000000000000"' },
+  });
+  assert.equal(nullBypass.status, 400);
+  assert.equal(nullBypass.data.error, "INVALID_VERSION");
+
+  // Stale If-Match + matching stale body.expectedEtag -> 409 CONFLICT
+  const staleBoth = await call(owner, "/settings", {
+    method: "PUT",
+    body: { project: "game", data: sample({ name: "StaleBoth" }), expectedEtag: "w1-000000000000" },
+    extraHeaders: { "if-match": '"w1-000000000000"' },
+  });
+  assert.equal(staleBoth.status, 409);
+  assert.equal(staleBoth.data.error, "CONFLICT");
+
+  // Fresh If-Match + matching fresh body.expectedEtag -> 200 OK
+  const okBoth = await call(owner, "/settings", {
+    method: "PUT",
+    body: { project: "game", data: sample({ name: "Consistent" }), expectedEtag: freshEtag },
+    extraHeaders: { "if-match": `"${freshEtag}"` },
+  });
+  assert.equal(okBoth.status, 200);
+  assert.equal(okBoth.data.data.name, "Consistent");
+});
+
+test("L1: over-limit chunked PUT returns 413 and uses bounded discard on runaway streams", async () => {
+  const port = server.address().port;
+
+  // 1) Slightly over 320 KiB chunked PUT (no Content-Length) returns 413 JSON cleanly
+  const chunkedStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port,
+      method: "PUT",
+      path: "/__vibesquad/wireframes/chunked-over",
+      headers: { ...owner, "content-type": "application/json", "transfer-encoding": "chunked" },
+    }, (res) => {
+      let body = "";
+      res.on("data", (c) => { body += c; });
+      res.on("end", () => resolve({ status: res.statusCode, body }));
+    });
+    req.on("error", (e) => (e.code === "ECONNRESET" || e.code === "EPIPE" ? null : reject(e)));
+    const chunk = "a".repeat(64 * 1024);
+    req.write('{"project":"game","data":"');
+    for (let i = 0; i < 6; i++) req.write(chunk); // 384 KiB > 320 KiB
+    req.end('"}');
+  });
+  assert.equal(chunkedStatus.status, 413);
+
+  // 2) Runaway chunked stream (> 2 MiB) is cut off by bounded discard rather than drained forever
+  const runaway = await new Promise((resolve, reject) => {
+    let statusCode = null;
+    let resetOrClosed = false;
+    let written = 0;
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port,
+      method: "PUT",
+      path: "/__vibesquad/wireframes/chunked-runaway",
+      headers: { ...owner, "content-type": "application/json", "transfer-encoding": "chunked" },
+    }, (res) => {
+      statusCode = res.statusCode;
+      res.resume();
+    });
+    const finish = () => resolve({ statusCode, resetOrClosed, written });
+    req.on("error", (e) => {
+      if (["ECONNRESET", "EPIPE", "ERR_STREAM_DESTROYED"].includes(e.code)) {
+        resetOrClosed = true;
+        finish();
+      } else {
+        reject(e);
+      }
+    });
+    req.on("close", () => { resetOrClosed = true; finish(); });
+    const buf = Buffer.alloc(64 * 1024, 0x61);
+    const pump = () => {
+      if (resetOrClosed || req.destroyed) return;
+      if (written >= 4 * 1024 * 1024) { req.end(); return; }
+      written += buf.length;
+      if (req.write(buf)) setImmediate(pump);
+      else req.once("drain", pump);
+    };
+    pump();
+  });
+  assert.equal(runaway.statusCode, 413);
+  assert.equal(runaway.resetOrClosed, true);
+  assert.ok(runaway.written < 4 * 1024 * 1024, `expected bounded discard to cut off stream early, wrote ${runaway.written}`);
+});

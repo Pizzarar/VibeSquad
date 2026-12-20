@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { assertManagedScratchPath, createLocalScratch } from "../server/managed-scratch.mjs";
 import {
   MAX_WIREFRAME_BYTES,
+  MAX_WIREFRAME_RECORD_BYTES,
+  WIREFRAME_STORE_DIR,
   WireframeStoreError,
   getWireframe,
   isValidScreenId,
   listWireframes,
+  pendingWriteQueueSize,
   putWireframe,
   validateScreenData,
 } from "../server/wireframe-store.mjs";
@@ -50,8 +56,8 @@ test("put, get, list round-trip with atomic writes and version/etag increments",
   assert.equal(v1.screenId, "settings");
   assert.deepEqual(v1.data, sampleScreen());
 
-  // No leftover temp files in wireframes dir
-  const dir = path.join(opts.homeDir, "scratch", "proj1", "wireframes");
+  // No leftover temp files in reserved wireframes dir
+  const dir = path.join(opts.homeDir, "scratch", WIREFRAME_STORE_DIR, "proj1");
   assert.deepEqual(readdirSync(dir), ["settings.json"]);
 
   const fetched = getWireframe("proj1", "settings", opts);
@@ -89,9 +95,9 @@ test("symlink traversal inside store root is refused", async () => {
   const opts = makeHome("symlink");
   const outside = path.join(root, "outside");
   mkdirSync(outside, { recursive: true });
-  const projDir = path.join(opts.homeDir, "scratch", "proj1");
-  mkdirSync(projDir, { recursive: true });
-  symlinkSync(outside, path.join(projDir, "wireframes"));
+  const nsDir = path.join(opts.homeDir, "scratch", WIREFRAME_STORE_DIR);
+  mkdirSync(nsDir, { recursive: true });
+  symlinkSync(outside, path.join(nsDir, "proj1"));
 
   assert.throws(() => listWireframes("proj1", opts), (e) => e instanceof WireframeStoreError && e.code === "INVALID_STORE_PATH");
   assert.throws(() => getWireframe("proj1", "settings", opts), (e) => e instanceof WireframeStoreError && e.code === "INVALID_STORE_PATH");
@@ -173,9 +179,159 @@ test("optimistic concurrency: version/etag conflict and concurrent PUT serializa
 
 test("malformed JSON on disk does not crash listWireframes or getWireframe", () => {
   const opts = makeHome("corrupt");
-  const dir = path.join(opts.homeDir, "scratch", "proj1", "wireframes");
+  const dir = path.join(opts.homeDir, "scratch", WIREFRAME_STORE_DIR, "proj1");
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, "broken.json"), "{not-json");
   assert.equal(getWireframe("proj1", "broken", opts), null);
   assert.deepEqual(listWireframes("proj1", opts), []);
+});
+
+test("M1: malformed ScreenData inside valid JSON envelope on disk is rejected on read/list/409", async () => {
+  const opts = makeHome("m1-disk");
+  const dir = path.join(opts.homeDir, "scratch", WIREFRAME_STORE_DIR, "proj1");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "bad-data.json"), JSON.stringify({
+    v: 1,
+    screenId: "bad-data",
+    version: 3,
+    etag: "w3-deadbeefcafe",
+    updatedAt: "2026-12-20T00:00:00.000Z",
+    data: { name: "Broken", cols: 24, rows: 16, boxes: "not-an-array", versions: [], riffs: [], pinned: false, ver: null },
+  }));
+  assert.equal(getWireframe("proj1", "bad-data", opts), null);
+  assert.deepEqual(listWireframes("proj1", opts), []);
+  // A PUT with expectedVersion 1 treats the malformed file as absent (current: null), never returning malformed data in 409
+  await assert.rejects(
+    () => putWireframe("proj1", "bad-data", sampleScreen(), { expectedVersion: 1 }, opts),
+    (e) => e instanceof WireframeStoreError && e.code === "CONFLICT" && e.current === null,
+  );
+});
+
+test("M2: cross-process file lock serializes concurrent PUTs from two separate processes", async () => {
+  const opts = makeHome("m2-xproc");
+  await putWireframe("proj1", "settings", sampleScreen(), { expectedVersion: 0 }, opts);
+  const storeUrl = fileURLToPath(new URL("../server/wireframe-store.mjs", import.meta.url));
+  const script = `
+    import { putWireframe } from ${JSON.stringify(storeUrl)};
+    const name = process.argv[1];
+    const homeDir = process.argv[2];
+    const screen = {
+      name, cols: 24, rows: 16,
+      boxes: [{ id: "b1", title: name, kind: "nav", x: 0, y: 0, w: 4, h: 16, intent: "", steer: [] }],
+      versions: [], riffs: [], pinned: false, ver: null,
+    };
+    try {
+      const r = await putWireframe("proj1", "settings", screen, { expectedVersion: 1 }, { homeDir });
+      console.log(JSON.stringify({ ok: true, version: r.version }));
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, code: e.code }));
+    }
+  `;
+  const runChild = (label) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script, label, opts.homeDir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (c) => { out += c; });
+    child.stderr.on("data", (c) => { err += c; });
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`child exited ${code}: ${err}`));
+      resolve(JSON.parse(out.trim()));
+    });
+  });
+
+  const [r1, r2] = await Promise.all([runChild("ProcA"), runChild("ProcB")]);
+  const oks = [r1, r2].filter((r) => r.ok);
+  const conflicts = [r1, r2].filter((r) => !r.ok && r.code === "CONFLICT");
+  assert.equal(oks.length, 1, `expected 1 winner, got ${JSON.stringify([r1, r2])}`);
+  assert.equal(conflicts.length, 1, `expected 1 conflict, got ${JSON.stringify([r1, r2])}`);
+  assert.equal(getWireframe("proj1", "settings", opts).version, 2);
+});
+
+test("M3: null expectedEtag and contradictory ifMatch/expectedEtag are rejected", async () => {
+  const opts = makeHome("m3-precond");
+  const v1 = await putWireframe("proj1", "settings", sampleScreen(), { expectedVersion: 0 }, opts);
+
+  await assert.rejects(
+    () => putWireframe("proj1", "settings", sampleScreen({ pinned: true }), { expectedEtag: null }, opts),
+    (e) => e instanceof WireframeStoreError && e.code === "INVALID_VERSION",
+  );
+  await assert.rejects(
+    () => putWireframe("proj1", "settings", sampleScreen({ pinned: true }), { ifMatch: `"${v1.etag}"`, expectedEtag: null }, opts),
+    (e) => e instanceof WireframeStoreError && e.code === "INVALID_VERSION",
+  );
+  await assert.rejects(
+    () => putWireframe("proj1", "settings", sampleScreen({ pinned: true }), { ifMatch: '"w1-000000000000"', expectedEtag: v1.etag }, opts),
+    (e) => e instanceof WireframeStoreError && e.code === "INVALID_VERSION",
+  );
+  // Matching ifMatch and expectedEtag succeeds
+  const v2 = await putWireframe("proj1", "settings", sampleScreen({ pinned: true }), { ifMatch: `"${v1.etag}"`, expectedEtag: v1.etag }, opts);
+  assert.equal(v2.version, 2);
+});
+
+test("M4: reserved .wireframes namespace does not collide with managed scratch unit 'wireframes' and migrates legacy safely", async () => {
+  const opts = makeHome("m4-ns");
+  const scratchDir = path.join(opts.homeDir, "scratch");
+  const v1 = await putWireframe("proj1", "settings", sampleScreen(), { expectedVersion: 0 }, opts);
+  const storeDir = path.join(scratchDir, WIREFRAME_STORE_DIR, "proj1");
+  assert.equal(readdirSync(storeDir).includes("settings.json"), true);
+
+  // Reserved namespace is rejected by assertManagedScratchPath so sweep can never target it
+  assert.throws(() => assertManagedScratchPath(storeDir, scratchDir), (e) => e?.code === "EESCAPE");
+
+  // Creating a managed scratch unit literally named 'wireframes' uses <scratch>/proj1/wireframes without touching the store
+  const unit = createLocalScratch({ root: scratchDir, project: "proj1", unit: "wireframes", branch: "wireframes", repoRoot: opts.homeDir });
+  assert.equal(unit.path, path.join(scratchDir, "proj1", "wireframes"));
+  assert.equal(getWireframe("proj1", "settings", opts).etag, v1.etag);
+
+  // Legacy migration: un-registered <scratch>/<proj>/wireframes migrates safely
+  const legacyOpts = makeHome("m4-legacy");
+  const legacyDir = path.join(legacyOpts.homeDir, "scratch", "proj2", "wireframes");
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(path.join(legacyDir, "settings.json"), JSON.stringify({
+    v: 1, screenId: "settings", version: 2, etag: "w2-123456789abc", updatedAt: "2026-12-20T00:00:00.000Z", data: sampleScreen({ name: "Legacy" }),
+  }));
+  const migrated = getWireframe("proj2", "settings", legacyOpts);
+  assert.equal(migrated?.data.name, "Legacy");
+  assert.equal(migrated?.version, 2);
+  assert.equal(readdirSync(path.join(legacyOpts.homeDir, "scratch", WIREFRAME_STORE_DIR, "proj2")).includes("settings.json"), true);
+
+  // Legacy migration is SKIPPED if 'wireframes' is a registered managed scratch unit
+  const regOpts = makeHome("m4-reg");
+  const regScratch = path.join(regOpts.homeDir, "scratch");
+  createLocalScratch({ root: regScratch, project: "proj3", unit: "wireframes", branch: "wireframes", repoRoot: regOpts.homeDir });
+  writeFileSync(path.join(regScratch, "proj3", "wireframes", "settings.json"), JSON.stringify({
+    v: 1, screenId: "settings", version: 1, etag: "w1-123456789abc", updatedAt: "2026-12-20T00:00:00.000Z", data: sampleScreen({ name: "UnitFile" }),
+  }));
+  assert.equal(getWireframe("proj3", "settings", regOpts), null);
+});
+
+test("L2: regular-file check, read-size cap, listing bound, and write queue cleanup", async () => {
+  const opts = makeHome("l2-bounds");
+  const dir = path.join(opts.homeDir, "scratch", WIREFRAME_STORE_DIR, "proj1");
+  mkdirSync(dir, { recursive: true });
+
+  // Non-regular file (directory named dirscreen.json) is ignored
+  mkdirSync(path.join(dir, "dirscreen.json"));
+  assert.equal(getWireframe("proj1", "dirscreen", opts), null);
+
+  // Oversize file on disk (> MAX_WIREFRAME_RECORD_BYTES) is skipped before reading
+  writeFileSync(path.join(dir, "huge.json"), " ".repeat(MAX_WIREFRAME_RECORD_BYTES + 100));
+  assert.equal(getWireframe("proj1", "huge", opts), null);
+
+  // Listing bound
+  for (const id of ["s1", "s2", "s3", "s4", "s5"]) {
+    await putWireframe("proj1", id, sampleScreen({ name: id }), { expectedVersion: 0 }, opts);
+  }
+  const bounded = listWireframes("proj1", { ...opts, maxList: 3 });
+  assert.deepEqual(bounded.map((s) => s.screenId), ["s1", "s2", "s3"]);
+
+  // Write queue entries are released after settle (both success and error)
+  await assert.rejects(
+    () => putWireframe("proj1", "s1", sampleScreen(), { expectedVersion: 99 }, opts),
+    (e) => e instanceof WireframeStoreError && e.code === "CONFLICT",
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pendingWriteQueueSize(), 0);
 });

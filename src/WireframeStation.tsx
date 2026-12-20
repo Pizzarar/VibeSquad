@@ -105,7 +105,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
         </select>
         <span className="wf-kind">{d.cols === 12 ? "Phone frame" : "Desktop frame"} · {d.cols} × {d.rows}</span>
         {d.pinned ? <span className="wf-chip landed">Pinned · agents build to it</span> : null}
-        <span className={`wf-chip wf-sync ${syncState === "synced" ? "landed" : "local"}`} data-testid="wf-sync">{syncChipText(syncState)}</span>
+        <span className={`wf-chip wf-sync ${syncState === "synced" ? "landed" : syncState === "unsaved" ? "err" : "local"}`} data-testid="wf-sync">{syncChipText(syncState)}</span>
         <span className="wf-grow" />
         <button type="button" className={`wf-btn sm${showPk ? " warn" : ""}`} aria-pressed={showPk} onClick={() => setShowPk(!showPk)}>Empty space {100 - pct}%</button>
         <button type="button" className="wf-btn sm" disabled title="Mockup vs built diff: coming in a later unit" data-testid="wf-diff">Diff vs built</button>

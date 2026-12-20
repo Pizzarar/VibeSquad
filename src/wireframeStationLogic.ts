@@ -202,7 +202,9 @@ export function reduce(s: State, a: Action): State {
   if (a.type === "select") return s.sel === a.id ? s : { ...s, sel: a.id };
   if (a.type === "dismissToast") return s.toast ? { ...s, toast: null } : s;
   if (a.type === "hydrate") {
-    const data = clone(a.data);
+    const valid = parseScreenData(a.data);
+    if (!valid) return s;
+    const data = clone(valid);
     const sel = data.boxes.some((b) => b.id === s.sel) ? s.sel : (data.boxes[0]?.id ?? null);
     return {
       data,
@@ -317,16 +319,16 @@ function cleanRiffs(v: unknown, cols: number, rows: number): Riff[] | null {
 /** True when a keyboard event target sits inside the station root (so document-level box keys ignore foreign controls). */
 export const inStation = (root: { contains(n: unknown): boolean } | null | undefined, t: unknown): boolean => !!root && !!t && root.contains(t);
 
-/** Parse stored text. Anything not exactly the v1 shape returns null (caller falls back to the sample). Never throws. */
-export function parseStored(text: string | null): ScreenData | null {
-  try { return parseStoredUnsafe(text); } catch { return null; }
-}
 const knownSize = (c: number, r: number) => (c === 24 && r === 16) || (c === 12 && r === 20);
-function parseStoredUnsafe(text: string | null): ScreenData | null {
-  if (!text) return null;
-  let j: unknown; try { j = JSON.parse(text); } catch { return null; }
-  if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.data)) return null;
-  const d = j.data;
+const SCREEN_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
+
+/** Validate and normalize an arbitrary ScreenData object (from localStorage or server). Returns null on invalid shape. Never throws. */
+export function parseScreenData(input: unknown): ScreenData | null {
+  try { return parseScreenDataUnsafe(input); } catch { return null; }
+}
+
+function parseScreenDataUnsafe(d: unknown): ScreenData | null {
+  if (!isObj(d)) return null;
   if (typeof d.name !== "string" || !d.name.trim() || !Number.isInteger(d.cols) || !Number.isInteger(d.rows)) return null;
   const cols = d.cols as number, rows = d.rows as number;
   if (!knownSize(cols, rows)) return null;
@@ -363,6 +365,57 @@ function parseStoredUnsafe(text: string | null): ScreenData | null {
   return { name: d.name, cols, rows, boxes, versions, riffs, pinned: d.pinned, ver };
 }
 
+/** Validate a WireframeRecord received from the server (GET, PUT, or 409 current). Never throws. */
+export function parseWireframeRecord(input: unknown): WireframeRecord | null {
+  try {
+    if (!isObj(input)) return null;
+    if (typeof input.screenId !== "string" || !SCREEN_ID_RE.test(input.screenId)) return null;
+    if (!Number.isSafeInteger(input.version) || (input.version as number) < 1) return null;
+    if (typeof input.etag !== "string" || !input.etag) return null;
+    if (typeof input.updatedAt !== "string") return null;
+    const data = parseScreenData(input.data);
+    if (!data) return null;
+    return {
+      screenId: input.screenId,
+      version: input.version as number,
+      etag: input.etag,
+      updatedAt: input.updatedAt,
+      data,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type StoredSyncMeta = {
+  dirty: boolean;
+  serverVersion: number | null;
+  serverEtag: string | null;
+};
+
+function parseStoredSyncMeta(text: string | null): StoredSyncMeta | null {
+  if (!text) return null;
+  let j: unknown; try { j = JSON.parse(text); } catch { return null; }
+  if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.sync)) return null;
+  const s = j.sync;
+  const dirty = typeof s.dirty === "boolean" ? s.dirty : false;
+  const serverVersion = s.serverVersion === null
+    ? null
+    : Number.isSafeInteger(s.serverVersion) && (s.serverVersion as number) >= 0
+      ? (s.serverVersion as number)
+      : null;
+  const serverEtag = s.serverEtag === null ? null : typeof s.serverEtag === "string" && s.serverEtag ? s.serverEtag : null;
+  return { dirty, serverVersion, serverEtag };
+}
+
+/** Parse stored text. Anything not exactly the v1 shape returns null (caller falls back to the sample). Never throws. */
+export function parseStored(text: string | null): ScreenData | null {
+  if (!text) return null;
+  let j: unknown; try { j = JSON.parse(text); } catch { return null; }
+  if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.data)) return null;
+  return parseScreenData(j.data);
+}
+
 type Store = Pick<Storage, "getItem" | "setItem">;
 const defaultStore = (): Store | null => { try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; } };
 
@@ -371,22 +424,39 @@ export function loadScreen(project: string, screenId: string, store: Store | nul
   try { raw = store ? store.getItem(storageKey(project, screenId)) : null; } catch { raw = null; }
   return parseStored(raw) ?? sampleData(screenId);
 }
+export function loadScreenSyncMeta(project: string, screenId: string, store: Store | null = defaultStore()): StoredSyncMeta | null {
+  let raw: string | null = null;
+  try { raw = store ? store.getItem(storageKey(project, screenId)) : null; } catch { raw = null; }
+  if (!parseStored(raw)) return null;
+  return parseStoredSyncMeta(raw);
+}
 export function hasStoredScreen(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
   let raw: string | null = null;
   try { raw = store ? store.getItem(storageKey(project, screenId)) : null; } catch { raw = null; }
   return parseStored(raw) !== null;
 }
-export function saveScreen(project: string, screenId: string, data: ScreenData, store: Store | null = defaultStore()): boolean {
-  try { if (!store) return false; store.setItem(storageKey(project, screenId), JSON.stringify({ v: STORAGE_VERSION, data })); return true; } catch { return false; }
+export function saveScreen(
+  project: string,
+  screenId: string,
+  data: ScreenData,
+  store: Store | null = defaultStore(),
+  syncMeta?: StoredSyncMeta,
+): boolean {
+  try {
+    if (!store) return false;
+    const payload = syncMeta ? { v: STORAGE_VERSION, data, sync: syncMeta } : { v: STORAGE_VERSION, data };
+    store.setItem(storageKey(project, screenId), JSON.stringify(payload));
+    return true;
+  } catch { return false; }
 }
 
 // ---------- server sync layer (localStorage cache/fallback + debounced server PUT) ----------
 
 export type WireframeRecord = { screenId: string; version: number; etag: string; updatedAt: string; data: ScreenData };
-export type SyncState = "syncing" | "synced" | "local-only";
+export type SyncState = "syncing" | "synced" | "local-only" | "unsaved";
 export const CONFLICT_TOAST = "Updated on another device — kept yours and saved theirs in Versions.";
 export const syncChipText = (state: SyncState): string =>
-  state === "synced" ? "Synced" : state === "syncing" ? "Syncing…" : "Saved here only";
+  state === "synced" ? "Synced" : state === "syncing" ? "Syncing…" : state === "local-only" ? "Saved here only" : "Not saved";
 
 export type WireframeSyncApi = {
   getWireframe: (project: string, screenId: string) => Promise<WireframeRecord | null>;
@@ -398,11 +468,35 @@ export type WireframeSyncApi = {
   ) => Promise<WireframeRecord>;
 };
 
-/** Keep both copies on conflict: local edits stay active on canvas, remote layout is preserved as a Version snapshot. */
+const versionContentKey = (h: Version) => JSON.stringify({
+  label: h.label, name: h.name, cols: h.cols, rows: h.rows, boxes: h.boxes, riffs: h.riffs ?? [],
+});
+
+/** Keep both copies on conflict: local edits stay active on canvas, both version histories are unioned (no v id collisions), and remote active layout is preserved as a Version snapshot. */
 export function mergeConflict(localData: ScreenData, remoteData: ScreenData): ScreenData {
   const merged = clone(localData);
-  const nextV = Math.max(0, ...merged.versions.map((h) => h.v)) + 1;
-  if (nextV < Number.MAX_SAFE_INTEGER) {
+  const usedV = new Set(merged.versions.map((h) => h.v));
+  const seenContent = new Set(merged.versions.map(versionContentKey));
+  let maxV = Math.max(0, ...usedV);
+
+  for (const rv of remoteData.versions) {
+    const key = versionContentKey(rv);
+    if (seenContent.has(key)) continue;
+    let v: number;
+    if (!usedV.has(rv.v) && Number.isSafeInteger(rv.v) && rv.v >= 1 && rv.v < VERSION_ID_MAX) {
+      v = rv.v;
+    } else {
+      if (maxV + 1 >= VERSION_ID_MAX) break;
+      v = ++maxV;
+    }
+    if (v > maxV) maxV = v;
+    usedV.add(v);
+    seenContent.add(key);
+    merged.versions.push({ ...clone(rv), v });
+  }
+
+  const nextV = maxV + 1;
+  if (nextV < VERSION_ID_MAX) {
     merged.versions.push({
       v: nextV,
       label: "From another device",
@@ -440,37 +534,49 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
   const store = opts.store === undefined ? defaultStore() : opts.store;
   const debounceMs = opts.debounceMs ?? 600;
   const hadLocal = opts.hadLocalData ?? hasStoredScreen(project, screenId, store);
+  const storedMeta = loadScreenSyncMeta(project, screenId, store);
 
   let latestLocal: ScreenData = opts.initialData;
-  let localDirty = false;
+  let localDirty = storedMeta?.dirty ?? false;
   let hydrating = false;
   let inFlight = false;
   let pendingAfterFlight = false;
   let disposed = false;
-  let serverVersion: number | null = null;
-  let serverEtag: string | null = null;
+  let serverVersion: number | null = storedMeta?.serverVersion ?? null;
+  let serverEtag: string | null = storedMeta?.serverEtag ?? null;
+  let editSeq = 0;
+  let lastLocalSaved = true;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const setStatus = (s: SyncState) => { if (!disposed) onStatus(s); };
   const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
   const sameData = (a: ScreenData, b: ScreenData) => JSON.stringify(a) === JSON.stringify(b);
+  const persistLocal = (data: ScreenData, dirty: boolean): boolean => {
+    const ok = saveScreen(project, screenId, data, store, { dirty, serverVersion, serverEtag });
+    lastLocalSaved = ok;
+    return ok;
+  };
+  const offlineStatus = (): SyncState => (lastLocalSaved ? "local-only" : "unsaved");
 
-  const applyConflict = (remote: WireframeRecord | null) => {
+  const applyConflict = (rawRemote: unknown) => {
     clearTimer();
     pendingAfterFlight = false;
-    if (!remote) { setStatus("local-only"); return; }
+    const remote = rawRemote ? parseWireframeRecord(rawRemote) : null;
+    if (!remote) { setStatus(offlineStatus()); return; }
     serverVersion = remote.version;
     serverEtag = remote.etag;
     if (sameData(latestLocal, remote.data)) {
-      saveScreen(project, screenId, remote.data, store);
+      localDirty = false;
+      saveScreen(project, screenId, remote.data, store, { dirty: false, serverVersion, serverEtag });
       setStatus("synced");
       return;
     }
     const merged = mergeConflict(latestLocal, remote.data);
     latestLocal = merged;
-    saveScreen(project, screenId, merged, store);
+    localDirty = true;
+    const wrote = persistLocal(merged, true);
     if (!disposed) onData(merged, CONFLICT_TOAST);
-    setStatus("local-only");
+    setStatus(wrote ? "local-only" : "unsaved");
   };
 
   async function flush(): Promise<void> {
@@ -479,31 +585,51 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
     if (inFlight) { pendingAfterFlight = true; return; }
     inFlight = true;
     pendingAfterFlight = false;
+    const flushSeq = editSeq;
     const snapshot = latestLocal;
+    setStatus("syncing");
     try {
-      const saved = await api.putWireframe(project, screenId, snapshot, {
+      const rawSaved = await api.putWireframe(project, screenId, snapshot, {
         expectedVersion: serverVersion ?? 0,
         expectedEtag: serverEtag,
       });
       if (disposed) return;
+      inFlight = false;
+      const saved = parseWireframeRecord(rawSaved);
+      if (!saved) {
+        if (editSeq !== flushSeq || pendingAfterFlight) {
+          pendingAfterFlight = false;
+          await flush();
+          return;
+        }
+        setStatus(offlineStatus());
+        return;
+      }
       serverVersion = saved.version;
       serverEtag = saved.etag;
-      inFlight = false;
-      if (pendingAfterFlight) {
+      if (editSeq !== flushSeq || pendingAfterFlight) {
+        persistLocal(latestLocal, true);
         pendingAfterFlight = false;
         await flush();
         return;
       }
+      localDirty = false;
+      saveScreen(project, screenId, snapshot, store, { dirty: false, serverVersion, serverEtag });
       setStatus("synced");
     } catch (e: unknown) {
       inFlight = false;
       if (disposed) return;
-      const err = e as { code?: unknown; current?: WireframeRecord | null };
+      const err = e as { code?: unknown; current?: unknown };
       if (err?.code === "CONFLICT") {
         applyConflict(err.current ?? null);
         return;
       }
-      setStatus("local-only");
+      if (editSeq !== flushSeq || pendingAfterFlight) {
+        pendingAfterFlight = false;
+        await flush();
+        return;
+      }
+      setStatus(offlineStatus());
     }
   }
 
@@ -512,20 +638,33 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
     hydrating = true;
     setStatus("syncing");
     try {
-      const remote = await api.getWireframe(project, screenId);
+      const rawRemote = await api.getWireframe(project, screenId);
       if (disposed) return;
       hydrating = false;
-      if (remote) {
-        serverVersion = remote.version;
-        serverEtag = remote.etag;
+      if (rawRemote !== null) {
+        const remote = parseWireframeRecord(rawRemote);
+        if (!remote) {
+          setStatus(offlineStatus());
+          return;
+        }
         if (!localDirty) {
-          saveScreen(project, screenId, remote.data, store);
+          serverVersion = remote.version;
+          serverEtag = remote.etag;
+          saveScreen(project, screenId, remote.data, store, { dirty: false, serverVersion, serverEtag });
           const changed = !sameData(latestLocal, remote.data);
           latestLocal = remote.data;
           if (changed) onData(remote.data);
           setStatus("synced");
         } else {
-          applyConflict(remote);
+          const matchesLastAck = serverVersion !== null
+            && remote.version === serverVersion
+            && (serverEtag === null || remote.etag === serverEtag);
+          if (matchesLastAck) {
+            serverEtag = remote.etag;
+            await flush();
+          } else {
+            applyConflict(remote);
+          }
         }
         return;
       }
@@ -538,15 +677,17 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
       }
     } catch {
       hydrating = false;
-      if (!disposed) setStatus("local-only");
+      if (!disposed) setStatus(offlineStatus());
     }
   }
 
   function save(data: ScreenData): void {
     if (disposed) return;
+    editSeq++;
     latestLocal = data;
     localDirty = true;
-    saveScreen(project, screenId, data, store);
+    persistLocal(data, true);
+    setStatus("syncing");
     clearTimer();
     timer = setTimeout(() => { timer = null; void flush(); }, debounceMs);
   }

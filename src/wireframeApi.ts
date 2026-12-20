@@ -1,5 +1,5 @@
 // @Dra wireframe-store: thin client for /__vibesquad/wireframes (owner-only, same-origin). Mirrors src/mockApi.ts.
-import type { ScreenData, WireframeRecord } from "./wireframeStationLogic";
+import { parseWireframeRecord, type ScreenData, type WireframeRecord } from "./wireframeStationLogic";
 
 const BASE = "/__vibesquad/wireframes";
 
@@ -40,7 +40,8 @@ async function call<T>(url: string, init?: RequestInit, f: typeof fetch = fetch)
   let data: any = null;
   try { data = await res.json(); } catch { /* non-JSON error page */ }
   if (res.status === 409 && data?.error === "CONFLICT") {
-    throw new WireframeConflictError(data?.message || "Screen was updated elsewhere", data?.current ?? null);
+    const current = data?.current == null ? null : parseWireframeRecord(data.current);
+    throw new WireframeConflictError(data?.message || "Screen was updated elsewhere", current);
   }
   if (!res.ok || !data?.ok) {
     throw new WireframeApiError(res.status, data?.error || "REQUEST_FAILED", data?.message || data?.error || `Request failed (${res.status})`);
@@ -59,25 +60,21 @@ export async function getWireframe(project: string, screenId: string, f: typeof 
   if (!res.ok || !data?.ok) {
     throw new WireframeApiError(res.status, data?.error || "REQUEST_FAILED", data?.message || data?.error || `Request failed (${res.status})`);
   }
-  return {
-    screenId: data.screenId,
-    version: data.version,
-    etag: data.etag,
-    updatedAt: data.updatedAt,
-    data: data.data,
-  };
+  const rec = parseWireframeRecord(data);
+  if (!rec) throw new WireframeApiError(res.status, "INVALID_RECORD", "Server returned malformed wireframe record");
+  return rec;
 }
 
-export const putWireframe = (
+export async function putWireframe(
   project: string,
   screenId: string,
   data: ScreenData,
   opts?: { expectedVersion?: number; expectedEtag?: string | null },
   f?: typeof fetch,
-): Promise<WireframeRecord> => {
+): Promise<WireframeRecord> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (opts?.expectedEtag) headers["if-match"] = `"${opts.expectedEtag}"`;
-  return call<WireframeRecord>(
+  const raw = await call<unknown>(
     `${BASE}/${encodeURIComponent(screenId)}`,
     {
       method: "PUT",
@@ -91,4 +88,7 @@ export const putWireframe = (
     },
     f,
   );
-};
+  const rec = parseWireframeRecord(raw);
+  if (!rec) throw new WireframeApiError(200, "INVALID_RECORD", "Server returned malformed wireframe record");
+  return rec;
+}

@@ -2166,7 +2166,7 @@ async function handleWireframes(req, res, path, caller, rootDir, opts) {
   };
   try {
     const q = new URL(req.url, "http://x").searchParams;
-    const raw = read ? {} : await readBody(req, WIREFRAME_BODY_BYTES);
+    const raw = read ? {} : parseJsonWithBom((await readRawBody(req, WIREFRAME_BODY_BYTES, "payload too large")).toString("utf8") || "{}");
     const body = sanitizeBody(raw);
     const project = read ? q.get("project") : body.project;
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
@@ -2175,12 +2175,14 @@ async function handleWireframes(req, res, path, caller, rootDir, opts) {
     if (!m) return sendJson(res, read ? 404 : 405, { ok: false, error: read ? "not found" : "method not allowed" });
     const screenId = decodeURIComponent(m[1]);
     if (read) return send(await wireframeRoutes.getWireframeHandler(project, screenId, o));
-    const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : undefined;
-    const expectedEtag = body.expectedEtag !== undefined ? body.expectedEtag : ifMatch;
+    const rawIfMatch = req.headers["if-match"];
+    if (Array.isArray(rawIfMatch)) return sendJson(res, 400, { ok: false, error: "INVALID_VERSION", message: "Duplicate If-Match header" });
+    const ifMatch = typeof rawIfMatch === "string" ? rawIfMatch.trim() : undefined;
     return send(await wireframeRoutes.putWireframeHandler(project, screenId, {
       data: body.data,
       expectedVersion: body.expectedVersion,
-      expectedEtag,
+      expectedEtag: body.expectedEtag,
+      ifMatch,
     }, o));
   } catch (e) {
     return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: e?.status === 413 ? "payload too large" : "invalid request" });
