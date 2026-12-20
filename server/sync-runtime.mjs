@@ -237,15 +237,42 @@ function isRegularFileOrMissing(path) {
   }
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function hashRegularFileInside(abs, realAssetsDir) {
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const real = realpathSync(abs);
+    if (!isStrictlyInside(realAssetsDir, real)) return null;
+    return createHash("sha256").update(readFileSync(real)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 function readOwnedDistAssets(ledgerPath) {
   if (!isRegularFileOrMissing(ledgerPath)) return null;
   const raw = readJson(ledgerPath);
-  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.assets) ? raw.assets : [];
-  const owned = new Set();
-  for (const item of list) {
-    if (typeof item !== "string") continue;
-    const norm = item.replace(/\\/g, "/");
-    if (isDistAsset(norm)) owned.add(norm);
+  const owned = new Map();
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.assets) ? raw.assets : null;
+  if (list) {
+    // Backward-compatible legacy array format: entries without a recorded SHA-256 hash
+    // are stored as `null` and restricted to Vite-hashed assets during pruning.
+    for (const item of list) {
+      if (typeof item !== "string") continue;
+      const norm = item.replace(/\\/g, "/");
+      if (isDistAsset(norm)) owned.set(norm, null);
+    }
+    return owned;
+  }
+  if (raw?.assets && typeof raw.assets === "object" && !Array.isArray(raw.assets)) {
+    for (const [key, val] of Object.entries(raw.assets)) {
+      const norm = key.replace(/\\/g, "/");
+      if (!isDistAsset(norm)) continue;
+      if (val === null) owned.set(norm, null);
+      else if (typeof val === "string" && SHA256_HEX_RE.test(val)) owned.set(norm, val.toLowerCase());
+    }
   }
   return owned;
 }
@@ -283,10 +310,14 @@ function writeRuntimeJsonAtomic(filePath, data, realRuntime) {
   }
 }
 
-function writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime) {
+function writeOwnedDistAssets(ledgerPath, ownedMap, at, realRuntime) {
+  const assets = Object.create(null);
+  for (const key of [...ownedMap.keys()].sort()) {
+    assets[key] = ownedMap.get(key);
+  }
   return writeRuntimeJsonAtomic(
     ledgerPath,
-    { version: 1, updatedAt: at, assets: [...ownedSet].sort() },
+    { version: 2, updatedAt: at, assets },
     realRuntime,
   );
 }
@@ -294,12 +325,14 @@ function writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime) {
 /**
  * Bounded prune for old sync-owned build chunks under `dist/assets/` (idea-2975 P2).
  * Keeps old chunks for open tabs across recent builds while preventing unbounded growth:
- *  - Tracks sync-owned assets in `.vs-dist-owned-assets.json` beside `dist/`.
- *  - Pruning ONLY deletes files that are BOTH explicitly recorded in the owned-assets ledger AND
- *    match `isViteHashedAsset` (so manually placed files like `dist/assets/brand-20261220.svg` and
- *    unhashed files like `dist/assets/brand.svg` are NEVER deleted), AND not referenced by the
- *    active `dist/index.html`, AND not in `currentAssets` or the last `keepBuilds` distinct builds,
- *    AND older than `maxAgeMs`, AND passing realpath containment inside runtime `dist/assets/`.
+ *  - Tracks sync-owned assets and their SHA-256 hashes in `.vs-dist-owned-assets.json` beside `dist/`.
+ *  - Pruning ONLY deletes files that pass realpath containment inside runtime `dist/assets/` AND are
+ *    recorded in the owned-assets ledger with a matching SHA-256 of the current on-disk file (legacy
+ *    hashless array entries fall back to `isViteHashedAsset`), AND are not referenced by the active
+ *    `dist/index.html`, AND are not in `currentAssets` or the last `keepBuilds` distinct builds,
+ *    AND are older than `maxAgeMs`. Thus stale unchanged sync-owned assets (e.g. `dist/assets/brand.svg`)
+ *    are pruned cleanly, while locally replaced assets and manually placed files (e.g. `brand-20261220.svg`)
+ *    are NEVER deleted.
  * Never touches `dist/index.html` or anything outside `dist/assets/`.
  */
 export function pruneOldDistAssets(runtimeDir, currentAssets, {
@@ -325,17 +358,22 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     return [];
   }
 
-  const normalized = [...new Set(currentAssets.map((a) => String(a ?? "").replace(/\\/g, "/")).filter(isDistAsset))].sort();
+  const normalizeAssets = (list) =>
+    [...new Set(list.map((a) => String(a ?? "").replace(/\\/g, "/")).filter(isDistAsset))].sort();
+  const normalized = normalizeAssets(currentAssets);
   if (!normalized.length) return [];
 
   const at = new Date(now()).toISOString();
 
-  // Update sync-owned assets ledger: record every asset synced from this Vite build.
+  // Update sync-owned assets ledger: record every asset synced from this Vite build with its SHA-256 hash.
   const ledgerPath = join(runtimeDir, DIST_OWNED_ASSETS_FILE);
-  const ownedSet = readOwnedDistAssets(ledgerPath);
-  if (ownedSet === null) return [];
-  for (const rel of normalized) ownedSet.add(rel);
-  if (!writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime)) return [];
+  const owned = readOwnedDistAssets(ledgerPath);
+  if (owned === null) return [];
+  for (const rel of normalized) {
+    const hash = hashRegularFileInside(join(runtimeDir, rel), realAssetsDir);
+    if (hash) owned.set(rel, hash);
+  }
+  if (!writeOwnedDistAssets(ledgerPath, owned, at, realRuntime)) return [];
 
   const histPath = join(runtimeDir, DIST_ASSET_HISTORY_FILE);
   if (!isRegularFileOrMissing(histPath)) return [];
@@ -344,12 +382,19 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
     ? prev.filter((e) => e && Array.isArray(e.assets))
     : [];
   const limit = Math.max(1, Number.isFinite(keepBuilds) ? Math.floor(keepBuilds) : DIST_KEEP_BUILDS);
-  const sameAssets = (entry) =>
-    entry.assets.length === normalized.length &&
-    entry.assets.every((v, i) => v === normalized[i]);
-  const existing = history.find(sameAssets);
-  const deduped = history.filter((entry) => !sameAssets(entry));
-  deduped.unshift({ commit: commit ?? existing?.commit ?? null, at, assets: normalized });
+  const buildKey = (assets) => JSON.stringify(assets);
+  const incomingKey = buildKey(normalized);
+  const existing = history.find((entry) => buildKey(normalizeAssets(entry.assets)) === incomingKey);
+  const seenBuildKeys = new Set([incomingKey]);
+  const deduped = [{ commit: commit ?? existing?.commit ?? null, at, assets: normalized }];
+  for (const entry of history) {
+    const entryAssets = normalizeAssets(entry.assets);
+    if (!entryAssets.length) continue;
+    const key = buildKey(entryAssets);
+    if (seenBuildKeys.has(key)) continue;
+    seenBuildKeys.add(key);
+    deduped.push({ ...entry, assets: entryAssets });
+  }
   const trimmed = deduped.slice(0, limit);
   if (!writeRuntimeJsonAtomic(histPath, trimmed, realRuntime)) return [];
 
@@ -369,8 +414,9 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
   const cutoff = maxAgeMs > 0 ? now() - maxAgeMs : Infinity;
   const removed = [];
   for (const { rel, abs, mtimeMs } of listRegularFilesNoSymlinks(assetsDir, runtimeDir)) {
-    if (!ownedSet.has(rel) || !isViteHashedAsset(rel)) continue;
+    if (!owned.has(rel)) continue;
     if (keepKeys.has(pathKey(rel))) continue;
+    if (maxAgeMs > 0 && mtimeMs >= cutoff) continue;
     let realCandidate;
     try {
       realCandidate = realpathSync(abs);
@@ -378,15 +424,28 @@ export function pruneOldDistAssets(runtimeDir, currentAssets, {
       continue;
     }
     if (!isStrictlyInside(realAssetsDir, realCandidate)) continue;
-    if (maxAgeMs > 0 && mtimeMs >= cutoff) continue;
+    const expectedHash = owned.get(rel);
+    if (expectedHash === null) {
+      if (!isViteHashedAsset(rel)) continue;
+    } else {
+      let actualHash;
+      try {
+        const st = lstatSync(realCandidate);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        actualHash = createHash("sha256").update(readFileSync(realCandidate)).digest("hex");
+      } catch {
+        continue;
+      }
+      if (actualHash !== expectedHash) continue;
+    }
     try {
       rmSync(abs, { force: true });
       removed.push(rel);
-      ownedSet.delete(rel);
+      owned.delete(rel);
     } catch {}
   }
   if (removed.length) {
-    writeOwnedDistAssets(ledgerPath, ownedSet, at, realRuntime);
+    writeOwnedDistAssets(ledgerPath, owned, at, realRuntime);
   }
   return removed.sort();
 }

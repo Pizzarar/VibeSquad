@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +36,8 @@ const put = (dir, rel, text) => {
   mkdirSync(join(dir, rel, ".."), { recursive: true });
   writeFileSync(join(dir, rel), text);
 };
+
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 
 function makeRepo() {
   const dir = tmp();
@@ -289,10 +292,11 @@ test("idea-2975 P2 H3: bounded prune keeps chunks from last N distinct builds an
   writeFileSync(ownedOld, "old-owned");
   writeFileSync(unhashedOld, "old-unhashed");
   writeFileSync(manualBrand, "<svg>brand</svg>");
-  // Record ONLY the sync-owned chunks in the owned-assets ledger (manual files are never recorded)
+  // Record ONLY the sync-owned chunks in the owned-assets ledger with their SHA-256 hashes (manual files are never recorded)
   const ledgerPath = join(runtime, DIST_OWNED_ASSETS_FILE);
   const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
-  ledger.assets.push("dist/assets/chunk-Young1234.js", "dist/assets/chunk-DeadBeef1.js");
+  ledger.assets["dist/assets/chunk-Young1234.js"] = sha256("young");
+  ledger.assets["dist/assets/chunk-DeadBeef1.js"] = sha256("old-owned");
   writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), "utf8");
 
   const nowMs = baseTime + 20 * DAY;
@@ -350,8 +354,9 @@ test("idea-2975 P2 r2 H2: manually placed dist/assets/brand-20261220.svg is neve
   assert.equal(existsSync(join(runtime, "dist", "assets", "app-B4a2C3d4.js")), true);
   assert.equal(existsSync(manualSvg), true, "manually placed dist/assets/brand-20261220.svg must NEVER be deleted");
   const ledger = JSON.parse(readFileSync(join(runtime, DIST_OWNED_ASSETS_FILE), "utf8"));
-  assert.equal(ledger.assets.includes("dist/assets/brand-20261220.svg"), false);
-  assert.deepEqual(ledger.assets, ["dist/assets/app-B4a2C3d4.js"]);
+  assert.equal("dist/assets/brand-20261220.svg" in ledger.assets, false);
+  assert.deepEqual(Object.keys(ledger.assets), ["dist/assets/app-B4a2C3d4.js"]);
+  assert.equal(ledger.assets["dist/assets/app-B4a2C3d4.js"], sha256("v4"));
 });
 
 test("idea-2975 P2 H3: pruneOldDistAssets enforces realpath containment and refuses symlinks/junctions", () => {
@@ -589,34 +594,122 @@ test("idea-2975 P2 r4 H1: pruneOldDistAssets refuses symlinked .dist-asset-histo
   );
 });
 
-test("idea-2975 P2 r5 H1: unhashed dist/assets/brand.svg is never deleted even if previously synced into owned ledger", () => {
-  const dir = makeRepo();
-  const { runtime, env } = makeEnv();
+test("idea-2975 P2 r6 H1: content-hash-verified ledger prunes stale unchanged brand.svg, preserves locally replaced brand.svg and manual brand-20261220.svg", () => {
   const baseTime = Date.parse("2026-12-20T00:00:00Z");
 
-  // Build 1 includes an unhashed asset (brand.svg) alongside a Vite-hashed chunk.
-  put(dir, "dist/assets/brand.svg", "<svg>v1-synced</svg>");
-  put(dir, "dist/assets/app-H1a2B3c4.js", "v1");
-  put(dir, "dist/index.html", '<script src="/assets/app-H1a2B3c4.js"></script>');
-  assert.equal(syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime }).synced, true);
+  // Case 1: Stale UNCHANGED sync-owned dist/assets/brand.svg matches its recorded sha256 -> pruned cleanly.
+  {
+    const dir = makeRepo();
+    const { runtime, env } = makeEnv();
+    put(dir, "dist/assets/brand.svg", "<svg>v1-synced</svg>");
+    put(dir, "dist/assets/app-H1a2B3c4.js", "v1");
+    put(dir, "dist/index.html", '<script src="/assets/app-H1a2B3c4.js"></script>');
+    assert.equal(syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime }).synced, true);
 
-  // Confirm brand.svg was recorded in the owned ledger when synced.
-  const ledgerBefore = JSON.parse(readFileSync(join(runtime, DIST_OWNED_ASSETS_FILE), "utf8"));
-  assert.equal(ledgerBefore.assets.includes("dist/assets/brand.svg"), true);
+    const ledgerBefore = JSON.parse(readFileSync(join(runtime, DIST_OWNED_ASSETS_FILE), "utf8"));
+    assert.equal(ledgerBefore.assets["dist/assets/brand.svg"], sha256("<svg>v1-synced</svg>"));
 
-  // Replace brand.svg locally in the live runtime.
-  const liveBrand = join(runtime, "dist", "assets", "brand.svg");
-  writeFileSync(liveBrand, "<svg>local-replacement</svg>");
+    // Manually place brand-20261220.svg (not in ledger).
+    const manualBrand = join(runtime, "dist", "assets", "brand-20261220.svg");
+    writeFileSync(manualBrand, "<svg>manual-brand</svg>");
 
-  // Sync a newer build that no longer contains brand.svg (aggressive prune: keepBuilds=1, maxAgeMs=0).
-  rmSync(join(dir, "dist"), { recursive: true, force: true });
-  put(dir, "dist/assets/app-H2a2B3c4.js", "v2");
-  put(dir, "dist/index.html", '<script src="/assets/app-H2a2B3c4.js"></script>');
-  const res = syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime + 60_000 });
-  assert.equal(res.synced, true);
-  assert.deepEqual(res.prunedDistAssets, ["dist/assets/app-H1a2B3c4.js"]);
-  assert.equal(existsSync(liveBrand), true, "unhashed dist/assets/brand.svg must never be deleted");
-  assert.equal(readFileSync(liveBrand, "utf8"), "<svg>local-replacement</svg>");
+    // Sync a newer build without brand.svg (aggressive prune: keepBuilds=1, maxAgeMs=0).
+    rmSync(join(dir, "dist"), { recursive: true, force: true });
+    put(dir, "dist/assets/app-H2a2B3c4.js", "v2");
+    put(dir, "dist/index.html", '<script src="/assets/app-H2a2B3c4.js"></script>');
+    const res = syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime + 60_000 });
+    assert.equal(res.synced, true);
+    assert.deepEqual(res.prunedDistAssets, ["dist/assets/app-H1a2B3c4.js", "dist/assets/brand.svg"]);
+    assert.equal(existsSync(join(runtime, "dist", "assets", "brand.svg")), false, "stale unchanged sync-owned brand.svg must be pruned");
+    assert.equal(existsSync(manualBrand), true, "manually placed brand-20261220.svg must NEVER be pruned");
+  }
+
+  // Case 2: Locally replaced dist/assets/brand.svg has a different sha256 -> NEVER pruned.
+  {
+    const dir = makeRepo();
+    const { runtime, env } = makeEnv();
+    put(dir, "dist/assets/brand.svg", "<svg>v1-synced</svg>");
+    put(dir, "dist/assets/app-H1a2B3c4.js", "v1");
+    put(dir, "dist/index.html", '<script src="/assets/app-H1a2B3c4.js"></script>');
+    assert.equal(syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime }).synced, true);
+
+    const ledgerBefore = JSON.parse(readFileSync(join(runtime, DIST_OWNED_ASSETS_FILE), "utf8"));
+    assert.equal(ledgerBefore.assets["dist/assets/brand.svg"], sha256("<svg>v1-synced</svg>"));
+
+    // Replace brand.svg locally in the live runtime.
+    const liveBrand = join(runtime, "dist", "assets", "brand.svg");
+    writeFileSync(liveBrand, "<svg>local-replacement</svg>");
+
+    // Sync a newer build that no longer contains brand.svg (aggressive prune: keepBuilds=1, maxAgeMs=0).
+    rmSync(join(dir, "dist"), { recursive: true, force: true });
+    put(dir, "dist/assets/app-H2a2B3c4.js", "v2");
+    put(dir, "dist/index.html", '<script src="/assets/app-H2a2B3c4.js"></script>');
+    const res = syncRuntimeDir(dir, { env, distKeepBuilds: 1, distMaxAgeMs: 0, now: () => baseTime + 60_000 });
+    assert.equal(res.synced, true);
+    assert.deepEqual(res.prunedDistAssets, ["dist/assets/app-H1a2B3c4.js"]);
+    assert.equal(existsSync(liveBrand), true, "locally replaced dist/assets/brand.svg must NEVER be deleted");
+    assert.equal(readFileSync(liveBrand, "utf8"), "<svg>local-replacement</svg>");
+  }
+
+  // Case 3: Legacy v1 array ledger entries without hashes fall back to Vite-hashed-only pruning.
+  {
+    const rt = tmp();
+    mkdirSync(join(rt, "dist", "assets"), { recursive: true });
+    const legacyHashed = join(rt, "dist", "assets", "legacy-Ab12Cd34.js");
+    const legacyUnhashed = join(rt, "dist", "assets", "legacy-brand.svg");
+    const currentChunk = join(rt, "dist", "assets", "app-H9a2B3c4.js");
+    writeFileSync(legacyHashed, "old-hashed");
+    writeFileSync(legacyUnhashed, "<svg>legacy-unhashed</svg>");
+    writeFileSync(currentChunk, "current");
+    writeFileSync(
+      join(rt, DIST_OWNED_ASSETS_FILE),
+      JSON.stringify({ version: 1, assets: ["dist/assets/legacy-Ab12Cd34.js", "dist/assets/legacy-brand.svg"] }),
+    );
+    const pruned = pruneOldDistAssets(rt, ["dist/assets/app-H9a2B3c4.js"], { keepBuilds: 1, maxAgeMs: 0 });
+    assert.deepEqual(pruned, ["dist/assets/legacy-Ab12Cd34.js"]);
+    assert.equal(existsSync(legacyHashed), false, "legacy hashless Vite-hashed asset is pruned");
+    assert.equal(existsSync(legacyUnhashed), true, "legacy hashless unhashed asset is preserved");
+  }
+});
+
+test("idea-2975 P2 r6 M1: build history deduplicates entire retained history (seeded [B, C, B] + D with keepBuilds=4 yields [D, B, C])", () => {
+  const rt = tmp();
+  mkdirSync(join(rt, "dist", "assets"), { recursive: true });
+  const B = "dist/assets/app-Bb33Cc44.js";
+  const C = "dist/assets/app-Cc55Dd66.js";
+  const D = "dist/assets/app-Dd77Ee88.js";
+  writeFileSync(join(rt, B), "b");
+  writeFileSync(join(rt, C), "c");
+  writeFileSync(join(rt, D), "d");
+
+  // Seed .dist-asset-history.json with duplicate B: [B (newest), C, B (older)]
+  const histPath = join(rt, DIST_ASSET_HISTORY_FILE);
+  writeFileSync(
+    histPath,
+    JSON.stringify([
+      { commit: "b-new", at: "2026-12-20T00:03:00.000Z", assets: [B] },
+      { commit: "c-1", at: "2026-12-20T00:02:00.000Z", assets: [C] },
+      { commit: "b-old", at: "2026-12-20T00:01:00.000Z", assets: [B] },
+    ], null, 2),
+  );
+
+  const pruned = pruneOldDistAssets(rt, [D], {
+    commit: "d-1",
+    keepBuilds: 4,
+    maxAgeMs: 0,
+    now: () => Date.parse("2026-12-20T00:04:00.000Z"),
+  });
+  assert.deepEqual(pruned, []);
+
+  const hist = JSON.parse(readFileSync(histPath, "utf8"));
+  assert.deepEqual(
+    hist.map((e) => ({ commit: e.commit, assets: e.assets })),
+    [
+      { commit: "d-1", assets: [D] },
+      { commit: "b-new", assets: [B] },
+      { commit: "c-1", assets: [C] },
+    ],
+  );
 });
 
 test("idea-2975 P2 r5 M1: build history deduplicates across full retained history (A -> B -> C -> B retains [B, C, A])", () => {
