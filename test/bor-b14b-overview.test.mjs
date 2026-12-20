@@ -20,6 +20,7 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const reactUrl = import.meta.resolve("react");
 const stub = (name, body) => writeFileSync(join(dir, name), `import React from ${JSON.stringify(reactUrl)};\n${body}\n`);
 
+stub("DeskControllerFlip.mjs", "export const DeskControllerFlip = () => null;");
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);
 export const UNASSIGNED = { id: "_unassigned" };

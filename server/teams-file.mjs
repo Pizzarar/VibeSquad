@@ -334,7 +334,7 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
  * | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
- * | setLaneController {teamId, laneId, controller} | setProjectController {teamId, controller}
+ * | setLaneController {teamId, laneId, controller: classic | one-chat | null} | setProjectController {teamId, controller}
  * | revertAllControllers {teamId}; optional `revision` is checked like a PUT.
  * Returns `{ status, file, prevTeams, body }` (400 bad op or malformed revision, 404 unknown folder/team, 409 duplicate
  * name, stale revision, or REGISTRY_AMBIGUOUS when the registry on disk has case-colliding ids).
@@ -394,12 +394,14 @@ export function planTeamsPatch(op, cur) {
   };
   let r;
   if (op.op === "setLaneController") {
-    // Sets an explicit lane override. To make lanes follow the project default again, revertAllControllers clears them.
+    // null clears this lane’s override so it follows the project default.
     if (op.controller === undefined) return { status: 400, error: "controller is required" };
     const hit = resolveLane(reg, op.teamId, op.laneId);
     if (hit.kind !== "found") return { status: 404, error: "unknown team or lane" };
     const { team, lane } = hit;
-    const lanes = team.lanes.map(l => l === lane ? { ...l, controller: op.controller } : l);
+    const { controller: _previous, ...inheritedLane } = lane;
+    const nextLane = op.controller === null ? inheritedLane : { ...lane, controller: op.controller };
+    const lanes = team.lanes.map(l => l === lane ? nextLane : l);
     r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
   } else if (op.op === "setProjectController") {
     if (typeof op.teamId !== "string" || !op.teamId) return { status: 400, error: "teamId is required" };

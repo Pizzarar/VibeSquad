@@ -46,12 +46,12 @@ function setup(t) {
   return { opts, agents, idle, sent, patch, flip, file, team };
 }
 
-test("controller is a lane enum (team default since W2-2), revision checked and classic by default", async t => {
+test("lane controller accepts the enum or null to inherit, and checks the registry revision", async t => {
   const { opts, file, patch, flip, team } = setup(t);
   const revision = teamsRevision(file);
   assert.equal(laneControllerOf(scope.project, scope.lane, { teams: [team] }), "classic");
   assert.deepEqual(schedulerStatus({ ...opts, ...scope }), schedulerStatus({ ...opts, project: scope.project }));
-  for (const controller of ["", "ONE-CHAT", "preview", null, false, {}, [], undefined]) {
+  for (const controller of ["", "ONE-CHAT", "preview", false, {}, [], undefined]) {
     assert.equal((await patch(controller)).status, 400);
   }
   // W2-2: a team may carry a project default, but only the same enum.
@@ -63,6 +63,10 @@ test("controller is a lane enum (team default since W2-2), revision checked and 
   await flip("one-chat");
   assert.equal((await patch("classic", { revision })).status, 409);
   assert.equal(schedulerStatus({ ...opts, ...scope }).classicDeskReadOnly, true);
+  const inherited = await patch(null, { revision: teamsRevision(file) });
+  assert.equal(inherited.status, 200);
+  assert.equal(inherited.body.teams[0].lanes[0].controller, undefined);
+  assert.equal(laneControllerOf(scope.project, scope.lane, inherited.body), "classic");
 });
 
 test("only explicit lead, digest and kick roles pause, with no effect on classic or on ordinary holds", async t => {

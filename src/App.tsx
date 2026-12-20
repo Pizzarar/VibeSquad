@@ -2272,6 +2272,7 @@ export function App() {
         views={sidebarViews}
         view={view}
         onSquad={onTeam}
+        ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}
         runnerConn={runnerConn}
         onSuccessor={paneSuccessor}
         onHandoffCreated={selectAgent}
@@ -2401,6 +2402,7 @@ export function App() {
         views={sidebarViews}
         folders={getFolders()}
         ownerCanEdit={deviceRole === "owner" && !localReadOnly}
+        ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}
         ownerCanLeave={deviceRole === "owner" && !localReadOnly}
         view={view}
         onSelectSquad={onTeam}

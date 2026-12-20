@@ -721,6 +721,8 @@ Usage:
   vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]   owner: the Squad's project default
     controller in one registry write. Lanes without their own controller (and new lanes) follow it; a lane override still
     wins and is listed. Lanes that become classic re-prime like revert-all. Other Squads stay as they are.
+  vs controller set-lane <lane> <classic|one-chat|inherit> [--team <id>] [--revision <rev>] [--json]
+    Or use set-lane <mode> --lane <id>. Inherit clears the lane override.
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
   vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--publish-state in-flight|published|failed] [--json]
@@ -4584,11 +4586,21 @@ function resolveControllerTeamId(value) {
 }
 
 const CONTROLLER_USAGE = "usage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]\n" +
-  "       vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]";
+  "       vs controller set-project <classic|one-chat> [--team <id>] [--revision <rev>] [--json]\n" +
+  "       vs controller set-lane <lane> <classic|one-chat|inherit> [--team <id>] [--revision <rev>] [--json]";
 export async function commandController(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
-  const [action, value, extra] = flags._;
+  const [action, value, extra, ...rest] = flags._;
   const setProject = action === "set-project";
-  if (setProject ? (!["classic", "one-chat"].includes(value) || extra) : (action !== "revert-all" || value)) {
+  const setLane = action === "set-lane";
+  const laneArg = setLane && (flags.lane ?? value);
+  const laneId = typeof laneArg === "string" ? laneArg.trim().replace(/^@/, "") : "";
+  const mode = flags.lane === undefined ? extra : value;
+  if (setLane) {
+    if (!laneId || rest.length || (flags.lane !== undefined && extra !== undefined)
+      || !["classic", "one-chat", "one_chat", "inherit"].includes(mode)) {
+      throw new Error(CONTROLLER_USAGE);
+    }
+  } else if (setProject ? (!["classic", "one-chat"].includes(value) || extra) : (action !== "revert-all" || value)) {
     throw new Error(CONTROLLER_USAGE);
   }
   assertOwnerShell(`vs controller ${action}`, ctx.env);
@@ -4609,6 +4621,13 @@ export async function commandController(flags, ctx = createContext(), out = s =>
       throw new Error(`--revision needs a teams.json revision (40-char hex sha1 or "none"), got ${JSON.stringify(flags.revision)}`);
     }
     revision = { revision: rev.toLowerCase() };
+  }
+  if (setLane) {
+    const controller = mode === "inherit" ? null : mode === "one_chat" ? "one-chat" : mode;
+    const result = await patchToVsServer(ctx, "/api/teams", { op: "setLaneController", teamId, laneId, controller, ...revision });
+    if (flags.json) out(JSON.stringify({ teamId, laneId, controller, revision: result.revision }) + "\n");
+    else out(`${teamId}/${laneId}: ${controller ?? "inherits project default"}\n`);
+    return 0;
   }
   if (setProject) {
     const result = await patchToVsServer(ctx, "/api/teams", { op: "setProjectController", teamId, controller: value, ...revision });

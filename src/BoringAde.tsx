@@ -26,6 +26,7 @@ import { formatTimestamp, setPref } from "./prefs";
 import { runCheckin } from "./railCheckin";
 import { skyZonesFor } from "./skyZonesLogic";
 import { countsAsNeedsYou, isHiddenLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
+import { DeskControllerFlip } from "./DeskControllerFlip";
 import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
 import { filterAwakeViews, isViewAsleep, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { TeamFeed } from "./TeamFeed";
@@ -518,6 +519,7 @@ type Props = {
   /** B11b: project folders from GET /api/teams. */
   folders?: FolderDef[];
   ownerCanEdit?: boolean;
+  ownerCanFlip?: boolean;
   ownerCanLeave?: boolean;
   view: TeamView | undefined;
   onSelectSquad: (id: string) => void;
@@ -540,7 +542,7 @@ type Props = {
 };
 
 
-export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanFlip = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -1256,6 +1258,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
   const shellProject = mode === "home" || !selView ? null : { id: selView.team.id, name: selView.team.name || selView.team.id };
   const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
+  const controllerTeam = selView?.team.id !== UNASSIGNED.id ? selView?.team : undefined;
+  const controllerLane = controllerTeam?.lanes?.find(lane => lane.id === shellLaneId && !lane.dynamic);
+  const laneFlip = ownerCanFlip && controllerTeam && controllerLane
+    ? <DeskControllerFlip key={`${controllerTeam.id}/${controllerLane.id}`} team={controllerTeam} lane={controllerLane} />
+    : null;
   const shellLaneName = (projectId: string, laneId: string) => {
     if (laneId === "_desk") return "Desk";
     if (laneId === "_bugs") return "Bugs";
@@ -1359,7 +1366,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           ...pendingAttention.map(row => row.teamId),
         ]} onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined}
         laneLabel={shellLaneName}
-        projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
+        projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
+          ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
+          : laneFlip} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedCard} work={selectedWork} setSelected={setShellCardId}
         cockpit={cockpit ? {
           mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
@@ -1442,6 +1451,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
             </div>
           )}
           <div className="boring-topbar-actions">
+            {!shellV2 && laneFlip}
             <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
               <span className="boring-action-icon" aria-hidden="true">⌕</span><span className="boring-action-label">Search chats</span>
             </button>
@@ -1509,6 +1519,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                 <button type="button" className={`boring-switch-pill ${overviewTab === "feed" ? "on" : ""}`} data-testid="boring-tab-feed" onClick={() => setOverviewTab("feed")}>{`Standup Feed (${feedCount})`}</button>
               </div>
               <div className="boring-overview-actions">
+                {ownerCanFlip && view && view.team.id !== UNASSIGNED.id &&
+                  <DeskControllerFlip key={view.team.id} team={view.team} />}
                 {view && view.team.id !== UNASSIGNED.id && (
                   <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
                     ownerCanEdit={ownerCanEdit} onChange={next => saveTeamDirection(view.team.id, next)} team={view.team} />
