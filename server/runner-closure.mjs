@@ -51,14 +51,6 @@ export function defaultGitCatFileBatch(repoRoot, specs) {
   return out;
 }
 
-/**
- * Strip JS/TS comments while preserving string/template literals.
- * Used for regexes that expect string literals intact.
- */
-function stripComments(source) {
-  return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1/g, (m, quote) => (quote ? m : " "));
-}
-
 // Matches:
 //  1. Static `import ... from './rel'` and `import './rel'` (never crosses `;`)
 //  2. Re-exports `export { ... } from './rel'` / `export * [as ns] from './rel'`
@@ -66,17 +58,39 @@ const STATIC_IMPORT_RE = /(?:^|[\s;{}])(?:import\s+(?:type\s+)?(?:[^;'"`]*?\s+fr
 
 const IDENT_CHAR_RE = /[\w$]/;
 const NON_CALL_PREV_WORDS = new Set(["function", "const", "let", "var", "class", "async", "get", "set"]);
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const REGEX_PREV_KEYWORDS = new Set([
+  "return", "throw", "case", "delete", "void", "typeof", "yield", "await",
+  "in", "instanceof", "of", "new", "else", "do", "export", "default",
+]);
 
 /**
- * Scan JS/TS source outside comments and string literals to find all `import(...)` and `require(...)`
- * call expressions. Literal string arguments are resolved statically (relative ones collected);
- * any computed/dynamic argument is reported in `dynamicImports` so callers can fail closed.
+ * Lex JS/TS source (handling comments, strings, nested template literals, and regex literals)
+ * to find all `import(...)` and `require(...)` call expressions and produce a comment-stripped copy.
+ *
+ * Fail-closed guarantees:
+ *  - Any computed/dynamic `import(expr)` or `require(expr)` is recorded in `dynamicImports`.
+ *  - Any ambiguous `/` regex-vs-division context (e.g. after `}`, `++`, `--`) or unterminated
+ *    comment/string/template/regex fails closed via `dynamicImports`.
+ *  - Independent raw fallback: any `import(` or `require(` occurrence in the source that cannot
+ *    be proven to be a static string literal, non-call declaration/property, or inside an
+ *    unambiguous comment/string/template-text/regex range fails closed.
  */
-function scanDynamicCalls(source) {
+function scanModuleSource(source) {
   const s = String(source ?? "");
   const n = s.length;
   const relativeImports = [];
   const dynamicImports = [];
+  const ignoredRanges = []; // [start, end) of proven comments, strings, template-text, regexes
+  const safeCallStarts = new Set(); // offsets of proven-safe `import` / `require` identifiers
+  const strippedChunks = [];
+  let strippedCursor = 0;
+
+  const markCommentRange = (start, end) => {
+    ignoredRanges.push([start, end]);
+    strippedChunks.push(s.slice(strippedCursor, start), " ");
+    strippedCursor = end;
+  };
 
   const skipWsAndComments = (idx) => {
     let i = idx;
@@ -91,7 +105,8 @@ function scanDynamicCalls(source) {
       if (c === "/" && s[i + 1] === "*") {
         i += 2;
         while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i++;
-        i = Math.min(n, i + 2);
+        if (i >= n) return -1;
+        i += 2;
         continue;
       }
       break;
@@ -99,183 +114,333 @@ function scanDynamicCalls(source) {
     return i;
   };
 
-  /** Read a balanced parenthesized argument list starting right after `(`. Returns `{ arg, end }` or null. */
-  const readCallArg = (openIdx) => {
-    let i = openIdx + 1;
-    let depth = 1;
-    while (i < n && depth > 0) {
+  /** Classify whether `/` at the current position starts a regex literal, division, or is ambiguous. */
+  const slashKind = (prevTok, lastParenWasControl) => {
+    if (!prevTok || prevTok.type === "start") return "regex";
+    if (prevTok.type === "ident") {
+      return REGEX_PREV_KEYWORDS.has(prevTok.value) ? "regex" : "div";
+    }
+    if (prevTok.type === "number" || prevTok.type === "string" || prevTok.type === "template" || prevTok.type === "regex") {
+      return "div";
+    }
+    if (prevTok.type === "punct") {
+      const v = prevTok.value;
+      if (v === "]") return "div";
+      if (v === ")") return lastParenWasControl ? "regex" : "div";
+      if (v === "}" || v === "++" || v === "--") return "ambiguous";
+      return "regex";
+    }
+    return "ambiguous";
+  };
+
+  const readTemplateChunk = (startIdx) => {
+    let i = startIdx;
+    while (i < n) {
       const c = s[i];
-      if (c === "/" && s[i + 1] === "/") {
-        i += 2;
-        while (i < n && s[i] !== "\n") i++;
-        continue;
+      if (c === "\\") { i += 2; continue; }
+      if (c === "`") {
+        ignoredRanges.push([startIdx - 1, i + 1]);
+        return { kind: "end", next: i + 1 };
       }
-      if (c === "/" && s[i + 1] === "*") {
-        i += 2;
-        while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i++;
-        i = Math.min(n, i + 2);
-        continue;
+      if (c === "$" && s[i + 1] === "{") {
+        ignoredRanges.push([startIdx - 1, i + 2]);
+        return { kind: "expr", next: i + 2 };
       }
-      if (c === "'" || c === '"' || c === "`") {
-        const q = c;
-        i++;
-        while (i < n && s[i] !== q) {
-          if (s[i] === "\\") i += 2;
-          else i++;
-        }
-        i = Math.min(n, i + 1);
-        continue;
-      }
-      if (c === "(") depth++;
-      else if (c === ")") depth--;
       i++;
     }
-    if (depth !== 0) return null;
-    return { raw: s.slice(openIdx + 1, i - 1), end: i };
+    return { kind: "unterminated", next: n };
   };
 
-  /** Extract the first argument before any top-level comma (e.g. `import("./a.json", { with: ... })`). */
-  const firstArgText = (raw) => {
-    const cleaned = stripComments(raw).trim();
-    let depth = 0;
-    for (let i = 0; i < cleaned.length; i++) {
-      const c = cleaned[i];
-      if (c === "'" || c === '"' || c === "`") {
-        const q = c;
-        i++;
-        while (i < cleaned.length && cleaned[i] !== q) {
-          if (cleaned[i] === "\\") i += 2;
-          else i++;
-        }
-        continue;
-      }
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") depth--;
-      else if (c === "," && depth === 0) return cleaned.slice(0, i).trim();
-    }
-    return cleaned;
-  };
-
-  const prevNonWsChar = (idx) => {
-    let i = idx - 1;
-    while (i >= 0 && (s[i] === " " || s[i] === "\t" || s[i] === "\r" || s[i] === "\n")) i--;
-    return i >= 0 ? s[i] : "";
-  };
-
-  const prevWord = (idx) => {
-    let i = idx - 1;
-    while (i >= 0 && (s[i] === " " || s[i] === "\t" || s[i] === "\r" || s[i] === "\n")) i--;
-    const end = i + 1;
-    while (i >= 0 && IDENT_CHAR_RE.test(s[i])) i--;
-    return s.slice(i + 1, end);
-  };
-
-  // Stack of brace depths for `${...}` inside template literals so we scan expressions inside templates too.
   const templateBraceDepths = [];
+  const parenStack = []; // booleans: true if `(` followed `if`/`while`/`for`/`with`
   let braceDepth = 0;
+  let prevTok = { type: "start", value: "" };
+  let lastParenWasControl = false;
   let i = 0;
+
   while (i < n) {
     const c = s[i];
+    if (c === " " || c === "\t" || c === "\r" || c === "\n") { i++; continue; }
+
+    // Line comment
     if (c === "/" && s[i + 1] === "/") {
+      const start = i;
       i += 2;
       while (i < n && s[i] !== "\n") i++;
+      markCommentRange(start, i);
       continue;
     }
+
+    // Block comment
     if (c === "/" && s[i + 1] === "*") {
+      const start = i;
       i += 2;
       while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i++;
-      i = Math.min(n, i + 2);
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      const q = c;
-      i++;
-      while (i < n && s[i] !== q) {
-        if (s[i] === "\\") i += 2;
-        else i++;
+      if (i >= n) {
+        dynamicImports.push(`unterminated block comment at offset ${start}`);
+        break;
       }
-      i = Math.min(n, i + 1);
+      i += 2;
+      markCommentRange(start, i);
       continue;
     }
-    if (c === "`") {
-      i++;
-      while (i < n && s[i] !== "`") {
-        if (s[i] === "\\") { i += 2; continue; }
-        if (s[i] === "$" && s[i + 1] === "{") {
-          templateBraceDepths.push(braceDepth);
-          braceDepth++;
-          i += 2;
-          break;
-        }
+
+    // Slash: regex literal vs division vs ambiguous
+    if (c === "/") {
+      const kind = slashKind(prevTok, lastParenWasControl);
+      if (kind === "ambiguous") {
+        dynamicImports.push(`ambiguous '/' after '${prevTok.value}' at offset ${i}`);
         i++;
+        prevTok = { type: "punct", value: "/" };
+        continue;
       }
-      if (i < n && s[i] === "`") i++;
-      continue;
-    }
-    if (c === "{") { braceDepth++; i++; continue; }
-    if (c === "}") {
-      braceDepth = Math.max(0, braceDepth - 1);
-      if (templateBraceDepths.length && templateBraceDepths.at(-1) === braceDepth) {
-        templateBraceDepths.pop();
+      if (kind === "regex") {
+        const start = i;
         i++;
-        // Resume scanning the enclosing template literal
-        while (i < n && s[i] !== "`") {
-          if (s[i] === "\\") { i += 2; continue; }
-          if (s[i] === "$" && s[i + 1] === "{") {
-            templateBraceDepths.push(braceDepth);
-            braceDepth++;
+        let inClass = false;
+        let closed = false;
+        while (i < n) {
+          const ch = s[i];
+          if (ch === "\n" || ch === "\r") break;
+          if (ch === "\\") {
+            if (i + 1 >= n || s[i + 1] === "\n" || s[i + 1] === "\r") break;
             i += 2;
+            continue;
+          }
+          if (ch === "[" && !inClass) { inClass = true; i++; continue; }
+          if (ch === "]" && inClass) { inClass = false; i++; continue; }
+          if (ch === "/" && !inClass) {
+            i++;
+            while (i < n && /[a-zA-Z]/.test(s[i])) i++;
+            closed = true;
             break;
           }
           i++;
         }
-        if (i < n && s[i] === "`") i++;
+        if (!closed) {
+          dynamicImports.push(`unterminated regex literal at offset ${start}`);
+          break;
+        }
+        ignoredRanges.push([start, i]);
+        prevTok = { type: "regex", value: "" };
+        continue;
+      }
+      // Division operator (`/` or `/=`)
+      if (s[i + 1] === "=") {
+        i += 2;
+        prevTok = { type: "punct", value: "/=" };
+      } else {
+        i++;
+        prevTok = { type: "punct", value: "/" };
+      }
+      continue;
+    }
+
+    // Single or double-quoted string literal
+    if (c === "'" || c === '"') {
+      const start = i;
+      const q = c;
+      i++;
+      let closed = false;
+      while (i < n) {
+        if (s[i] === "\\") { i += 2; continue; }
+        if (s[i] === q) { i++; closed = true; break; }
+        if (s[i] === "\n" || s[i] === "\r") break;
+        i++;
+      }
+      if (!closed) {
+        dynamicImports.push(`unterminated string literal at offset ${start}`);
+        break;
+      }
+      ignoredRanges.push([start, i]);
+      prevTok = { type: "string", value: q };
+      continue;
+    }
+
+    // Template literal
+    if (c === "`") {
+      const start = i;
+      const res = readTemplateChunk(i + 1);
+      if (res.kind === "unterminated") {
+        dynamicImports.push(`unterminated template literal at offset ${start}`);
+        break;
+      }
+      i = res.next;
+      if (res.kind === "expr") {
+        templateBraceDepths.push(braceDepth);
+        braceDepth++;
+        prevTok = { type: "punct", value: "${" };
+      } else {
+        prevTok = { type: "template", value: "`" };
+      }
+      continue;
+    }
+
+    // Braces (with template `${...}` resumption)
+    if (c === "{") {
+      braceDepth++;
+      i++;
+      prevTok = { type: "punct", value: "{" };
+      continue;
+    }
+    if (c === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (templateBraceDepths.length && templateBraceDepths.at(-1) === braceDepth) {
+        templateBraceDepths.pop();
+        const start = i;
+        const res = readTemplateChunk(i + 1);
+        if (res.kind === "unterminated") {
+          dynamicImports.push(`unterminated template literal at offset ${start}`);
+          break;
+        }
+        i = res.next;
+        if (res.kind === "expr") {
+          templateBraceDepths.push(braceDepth);
+          braceDepth++;
+          prevTok = { type: "punct", value: "${" };
+        } else {
+          prevTok = { type: "template", value: "`" };
+        }
         continue;
       }
       i++;
+      prevTok = { type: "punct", value: "}" };
       continue;
     }
+
+    // Parentheses (track control-statement parens so `if (x) /re/` vs `(a + b) / c` is exact)
+    if (c === "(") {
+      const isControl = prevTok.type === "ident" && CONTROL_PAREN_KEYWORDS.has(prevTok.value);
+      parenStack.push(isControl);
+      i++;
+      prevTok = { type: "punct", value: "(" };
+      continue;
+    }
+    if (c === ")") {
+      lastParenWasControl = parenStack.length ? parenStack.pop() : false;
+      i++;
+      prevTok = { type: "punct", value: ")" };
+      continue;
+    }
+
+    // Numbers (so `123 / 2` is division)
+    if (c >= "0" && c <= "9") {
+      while (i < n && /[\w.]/.test(s[i])) i++;
+      prevTok = { type: "number", value: "" };
+      continue;
+    }
+
+    // Identifiers & keywords
     if (IDENT_CHAR_RE.test(c)) {
       const start = i;
       while (i < n && IDENT_CHAR_RE.test(s[i])) i++;
       const word = s.slice(start, i);
       if (word === "import" || word === "require") {
-        const prevCh = prevNonWsChar(start);
-        if (prevCh === ".") continue;
-        if (word === "require" && NON_CALL_PREV_WORDS.has(prevWord(start))) continue;
-        const after = skipWsAndComments(i);
-        if (s[after] === "(") {
-          const call = readCallArg(after);
-          if (!call) {
-            dynamicImports.push(`${word}(<unterminated>)`);
-            continue;
-          }
-          const arg = firstArgText(call.raw);
-          const lit = arg.match(/^(["'])((?:\\.|(?!\1)[^\\])*)\1$/);
-          if (lit) {
-            const spec = lit[2];
-            if (spec.startsWith("./") || spec.startsWith("../")) relativeImports.push(spec);
+        const isPropAccess = prevTok.type === "punct" && prevTok.value === ".";
+        const isNonCallDecl = word === "require" && prevTok.type === "ident" && NON_CALL_PREV_WORDS.has(prevTok.value);
+        if (isPropAccess || isNonCallDecl) {
+          safeCallStarts.add(start);
+        } else {
+          const after = skipWsAndComments(i);
+          if (after < 0) {
+            dynamicImports.push(`${word}(<unterminated comment>)`);
+          } else if (s[after] === "(") {
+            const argStart = skipWsAndComments(after + 1);
+            if (argStart < 0) {
+              dynamicImports.push(`${word}(<unterminated>)`);
+            } else if (s[argStart] === "'" || s[argStart] === '"') {
+              const q = s[argStart];
+              let j = argStart + 1;
+              let closed = false;
+              while (j < n) {
+                if (s[j] === "\\") { j += 2; continue; }
+                if (s[j] === q) { closed = true; break; }
+                if (s[j] === "\n" || s[j] === "\r") break;
+                j++;
+              }
+              if (!closed) {
+                dynamicImports.push(`${word}(<unterminated string>)`);
+              } else {
+                const afterLit = skipWsAndComments(j + 1);
+                if (afterLit >= 0 && (s[afterLit] === ")" || (word === "import" && s[afterLit] === ","))) {
+                  const spec = s.slice(argStart + 1, j);
+                  if (spec.startsWith("./") || spec.startsWith("../")) relativeImports.push(spec);
+                  safeCallStarts.add(start);
+                } else {
+                  dynamicImports.push(`${word}(${s.slice(argStart, Math.min(n, argStart + 40))})`);
+                }
+              }
+            } else {
+              dynamicImports.push(`${word}(${s.slice(argStart, Math.min(n, argStart + 40))})`);
+            }
           } else {
-            dynamicImports.push(`${word}(${arg.slice(0, 40)})`);
+            safeCallStarts.add(start);
           }
         }
       }
+      prevTok = { type: "ident", value: word };
       continue;
     }
+
+    // Multi-char punctuators relevant to regex disambiguation (`++`, `--`, `=>`, `?.`)
+    if ((c === "+" && s[i + 1] === "+") || (c === "-" && s[i + 1] === "-")) {
+      prevTok = { type: "punct", value: s.slice(i, i + 2) };
+      i += 2;
+      continue;
+    }
+    if (c === "=" && s[i + 1] === ">") {
+      prevTok = { type: "punct", value: "=>" };
+      i += 2;
+      continue;
+    }
+    if (c === "?" && s[i + 1] === "." && !(s[i + 2] >= "0" && s[i + 2] <= "9")) {
+      prevTok = { type: "punct", value: "." };
+      i += 2;
+      continue;
+    }
+
+    prevTok = { type: "punct", value: c };
     i++;
   }
-  return { relativeImports, dynamicImports };
+
+  strippedChunks.push(s.slice(strippedCursor));
+  const commentStripped = strippedChunks.join("");
+
+  // Independent fail-closed fallback: any raw `import(` or `require(` occurrence that is neither
+  // inside a proven comment/string/template-text/regex range nor in `safeCallStarts` fails closed.
+  if (!dynamicImports.length) {
+    const isInsideIgnored = (pos) => {
+      let lo = 0;
+      let hi = ignoredRanges.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const [a, b] = ignoredRanges[mid];
+        if (pos < a) hi = mid - 1;
+        else if (pos >= b) lo = mid + 1;
+        else return true;
+      }
+      return false;
+    };
+    const RAW_CALL_RE = /(?:^|[^\w$])(import|require)(?=\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\n]*\n\s*)*\()/g;
+    for (const m of s.matchAll(RAW_CALL_RE)) {
+      const word = m[1];
+      const pos = m.index + m[0].length - word.length;
+      if (safeCallStarts.has(pos) || isInsideIgnored(pos)) continue;
+      dynamicImports.push(`unverified ${word}( at offset ${pos}`);
+      break;
+    }
+  }
+
+  return { relativeImports, dynamicImports, commentStripped };
 }
 
 /** Analyze a JS/TS module for static/literal relative imports and any computed/dynamic import/require calls. */
 export function analyzeModuleImports(source) {
-  const cleaned = stripComments(String(source ?? ""));
-  const rel = new Set();
-  for (const m of cleaned.matchAll(STATIC_IMPORT_RE)) {
+  const { relativeImports, dynamicImports, commentStripped } = scanModuleSource(source);
+  const rel = new Set(relativeImports);
+  for (const m of commentStripped.matchAll(STATIC_IMPORT_RE)) {
     if (m[1]) rel.add(m[1]);
   }
-  const { relativeImports, dynamicImports } = scanDynamicCalls(source);
-  for (const spec of relativeImports) rel.add(spec);
   return { relativeImports: [...rel], dynamicImports };
 }
 

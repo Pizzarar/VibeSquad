@@ -256,6 +256,37 @@ test("idea-2975 P2 H1: runnerRestartNeeded fails closed on manifest/lockfile, co
   }
 });
 
+test("idea-2975 P2 r2 H1: regex literal containing quotes (/'/, /\"/, /`/) never desyncs scanner before computed import(expr)", () => {
+  for (const [label, regexSrc] of [
+    ["single-quote regex", "const re = /'/g;"],
+    ["double-quote regex", 'const re = /"/g;'],
+    ["backtick regex", "const re = /`/g;"],
+    ["char-class quote regex", "const re = /['\"`\\/]/g;"],
+    ["control-paren regex", "if (true) /'/.test('a');"],
+  ]) {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, `regex + dynamic import (${label})`, {
+      "runner/runner.mjs": `${regexSrc}\nexport async function load(expr) { return await import(expr); }\nexport const run = 1;\n`,
+    });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true, `${label}: must require runner restart`);
+    assert.equal(r.failClosed, true, `${label}: must fail closed on computed import(expr)`);
+    assert.match(r.reason, /computed\/dynamic import/);
+  }
+
+  // Ambiguous `/` context (e.g. after `}`) must also fail closed rather than silently swallowing quotes
+  {
+    const { dir, base } = makeRunnerRepo();
+    const tip = commit(dir, "ambiguous slash after block", {
+      "runner/runner.mjs": "export function f(x) { if (x) { return 1; } /'/.test('a'); return 0; }\nexport const run = 1;\n",
+    });
+    const r = runnerRestartNeeded(base, tip, { repoRoot: dir });
+    assert.equal(r.needed, true);
+    assert.equal(r.failClosed, true);
+    assert.match(r.reason, /ambiguous '\/'/);
+  }
+});
+
 test("idea-2975 P2: sync-runtime downgrades inferred unnecessary runner-restart, NEVER discards explicit Live-Needs: runner-restart, and keeps when closure changed or baseline missing", () => {
   const { dir, base } = makeRunnerRepo();
   put(dir, "dist/index.html", "ui");
