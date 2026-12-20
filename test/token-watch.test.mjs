@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
-import { createWork } from "../server/studio-scheduler.mjs";
+import { createWork, isWorkWakeBlocked } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
 import { SOFT_FLAG_NUDGE, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, resetLeadHandoffState } from "../server/lead-handoff.mjs";
@@ -892,4 +892,70 @@ test("idea-2911 r3: a steer_dropped whose log line lands late is re-read; a drop
   await new Promise((res) => setTimeout(res, 150));
   assert.equal(r.sent.length, 1, "no duplicate nudge: the late line names another steer");
   assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+});
+
+// idea-3040: Mod33 (Claude lead in a one-chat pilot lane) reached 317k with 0 compactions and no 300k hard cap because
+// token-watch passed role:"lead" to isWorkWakeBlocked, which treats one-chat leads as paused/asleep.
+test("idea-3040: one-chat pilot Claude lead still compacts at 150k and hard-caps at 300k, while asleep Squad still skips", async (t) => {
+  const rootDir = mkTmp();
+  const teamsJson = JSON.stringify({
+    teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L", controller: "one-chat" }] }],
+  });
+  writeFileSync(join(rootDir, "teams.json"), teamsJson);
+  // Sanity: classic lead wakes are still blocked for one-chat in studio-scheduler (non-vacuous check).
+  assert.equal(isWorkWakeBlocked({ project: "t", lane: "l", role: "lead" }, { rootDir, homeDir: rootDir }), true);
+
+  const r = makeRunner();
+  const compacted = [];
+  const compactor = {
+    run: async (a, opts) => {
+      compacted.push({ id: a.id, cap: opts.cap });
+      return { outcome: "ok", after: 12_000 };
+    },
+  };
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: rootDir, compactor });
+  t.after(() => w.stop());
+
+  // 1) Idle Claude lead in one-chat lane crossing 150k: must compact, not skip as asleep.
+  const mod33 = {
+    id: "rn-mod33",
+    title: "★ Mod33",
+    provider: "claude",
+    status: "idle",
+    cwd: "/x",
+    labels: { role: "lead", team: "t", lane: "l", ord: "33" },
+    lastUsage: { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 10, inputTokens: LEAD_FLAG_DEFAULT + 10 },
+  };
+  r.agents.set(mod33.id, mod33);
+  const res150 = await w.evaluate(mod33);
+  assert.equal(res150.asleep, undefined);
+  assert.equal(res150.result?.stage, "compact");
+  assert.equal(res150.result?.triggered, true);
+  assert.deepEqual(compacted, [{ id: "rn-mod33", cap: LEAD_FLAG_DEFAULT }]);
+
+  // 2) Running Claude lead in one-chat lane at 317k (past 300k hard cap): must fire hard-300 forced handoff.
+  const mod33Over = {
+    ...mod33,
+    status: "running",
+    lastUsage: { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 17_000, inputTokens: LEAD_HARD_CAP_DEFAULT + 17_000 },
+  };
+  r.agents.set(mod33Over.id, mod33Over);
+  const res317 = await w.evaluate(mod33Over);
+  assert.equal(res317.asleep, undefined);
+  assert.equal(res317.result?.stage, "hard-300");
+  assert.equal(res317.result?.triggered, true);
+  assert.equal(r.created.length, 1);
+  assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
+
+  // 3) An actually asleep Squad still skips the one-chat lead.
+  const asleepRoot = mkTmp();
+  writeFileSync(join(asleepRoot, "teams.json"), JSON.stringify({
+    folders: [{ name: "ZZZ", asleep: true }],
+    teams: [{ id: "t", name: "T", folder: "ZZZ", lanes: [{ id: "l", name: "L", controller: "one-chat" }] }],
+  }));
+  const wAsleep = startTokenWatcher({ runner: makeRunner(), rootDir: asleepRoot, baseHome: asleepRoot, compactor });
+  t.after(() => wAsleep.stop());
+  const resAsleep = await wAsleep.evaluate(mod33Over);
+  assert.equal(resAsleep.role, "skip");
+  assert.equal(resAsleep.asleep, true);
 });
