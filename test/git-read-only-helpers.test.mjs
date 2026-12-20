@@ -8,7 +8,7 @@
 // fires here only through `grep -O` (git starts no pager when stdout is a pipe), which is its control.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -303,7 +303,12 @@ test('1219C-G grok r4 H1/M1: replacing or hard-linking the generated shim is ref
   // The generated shim outside every checkout, as under the live ~/.vibesquad/runtime/runner (no .git).
   const root = join(o.home, 'runtime-ro');
   const roEnv = applyReadOnlyGitShim({ ...o.workerEnv }, { root });
-  const shim = join(roEnv.PATH.split(':')[0], 'git');
+  const shimDir = roEnv.PATH.split(':')[0];
+  assert.deepEqual(readdirSync(shimDir).sort(), ['env', 'git', 'printenv']);
+  for (const name of ['env', 'git', 'printenv']) {
+    assert.equal(statSync(join(shimDir, name)).mode & 0o777, 0o555, `${name} shim is 0555`);
+  }
+  const shim = join(shimDir, 'git');
   const text = readFileSync(shim, 'utf8');
   const sh = (command) => spawnSync('sh', ['-c', command], { cwd: o.wt, env: roEnv, encoding: 'utf8', timeout: 30000 });
   assert.equal(sh('command -v git').stdout.trim(), shim);

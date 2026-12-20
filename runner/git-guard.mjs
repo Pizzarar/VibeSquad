@@ -41,6 +41,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
+import { ENV_SHIM_MARKER } from './env-redact.mjs';
 
 const OPS = ['&&', '||', ';;', ';', '|&', '|', '&', '\n', '(', ')'];
 // Leading reserved words of compound commands: `if x; then git ...; fi`, `for ...; do git ...; done`, `{ git ...; }`.
@@ -1248,6 +1249,11 @@ export function gitGuardDecision(input, { env = process.env } = {}) {
 const agentRole = (meta, env) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase();
 export const isWorkerAgent = (meta, env) => agentRole(meta, env) === 'worker';
 export const isLeadAgent = (meta, env) => ['lead', 'brainstorm'].includes(agentRole(meta, env));
+/** Review and UX Review profile names ('Review', 'Reviewer', 'ux review', 'UX-Review', 'UX Reviewer', and prefixed legacy names like 'Review - Gemini', 'UX Reviewer - Opus'). Pure string check (no heavy server/* imports, idea-2994). */
+export function isReviewProfile(profile) {
+  const norm = String(profile ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '-');
+  return /^(?:ux-?)?review(?:er)?(?:$|-.+)/.test(norm);
+}
 // agentEnv always sets VS_AGENT_ID, including for agents without a role.
 export const usesSourceGuard = (meta, env) => !isWorkerAgent(meta, env) && Boolean(agentRole(meta, env) || env?.VS_AGENT_ID);
 export const SOURCE_SHIM_DIR = fileURLToPath(new URL('./source-shim', import.meta.url));
@@ -1297,6 +1303,19 @@ export function isSourceShimDir(dir) {
   return exists(path.join(dir, 'source-write'));
 }
 
+/** Is PATH entry `dir` a VibeSquad env-redact shim dir (`<root>/<sha>/env-redact-shim`)? */
+export function isEnvRedactShimDir(dir) {
+  if (!dir || path.basename(path.resolve(dir)) !== 'env-redact-shim') return false;
+  let fd;
+  try {
+    fd = openSync(path.join(dir, 'env'), fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+    if (!fstatSync(fd).isFile()) return false;
+    const buf = Buffer.alloc(512);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return buf.toString('utf8', 0, n).includes(ENV_SHIM_MARKER);
+  } catch { return false; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ } }
+}
+
 /**
  * Install the worker git shim or the lead/Buddy source shim first on PATH, in place on `env` (runner.mjs agentEnv's copy). Every role first loses EVERY
  * inherited git-shim entry, whichever copy it is (isGitShimDir; idea-1167): a runner or a test suite started from a worker's
@@ -1306,7 +1325,7 @@ export function isSourceShimDir(dir) {
  */
 export function applyGitShim(env, { worker = false, platform = process.platform, execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
   if (platform === 'win32' || !env) return env;
-  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d) && !isSourceShimDir(d));
+  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d) && !isSourceShimDir(d) && !isEnvRedactShimDir(d));
   delete env[GIT_SHIM_NODE_ENV];
   delete env.VS_SOURCE_NODE;
   if (worker) {
@@ -1333,13 +1352,37 @@ export function applyGitShim(env, { worker = false, platform = process.platform,
 // read git config skip it (docs/lanes/model-agnostic-ops/SPEC.md Grok row residuals).
 /** Root of the generated read-only shim dirs (gitignored): one `<hash>/git-shim` per (node, main shim) pair. */
 export const READ_ONLY_SHIM_ROOT = path.join(path.dirname(GIT_SHIM_DIR), '.read-only-git');
+/** Root of the generated Review env-redaction shim dirs (gitignored): one `<hash>/env-redact-shim` per (node, script) pair. */
+export const ENV_REDACT_SHIM_ROOT = path.join(path.dirname(GIT_SHIM_DIR), '.env-redact-shim');
+
+function validateShimArgs({ execPath, shimDir }, label) {
+  if (!path.isAbsolute(execPath ?? '') || !/^node(\.exe)?$/i.test(path.basename(execPath))) {
+    throw new Error(`${label}: the runner must run on a node binary (got ${execPath})`);
+  }
+  if (!path.isAbsolute(shimDir)) throw new Error(`${label}: shimDir must be absolute (got ${shimDir})`);
+}
+
+function writeReadOnlyShims(dir, shims) {
+  for (const [name, body] of Object.entries(shims)) {
+    const file = path.join(dir, name);
+    let same = false;
+    try { same = readFileSync(file, 'utf8') === body; } catch { /* missing: write it */ }
+    if (!same) {
+      mkdirSync(dir, { recursive: true });
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, body, { mode: 0o555 });
+      renameSync(tmp, file);
+    }
+    // 1219C-G grok r4 H1: no write bit, so a plain `> "$(command -v git)"` fails even before layer 1 (which refuses
+    // writes, links and chmod on it: source-guard.mjs readOnlyProtectedPaths). Bytes are re-checked on every adapter start.
+    chmodSync(file, 0o555);
+    accessSync(file, fsConstants.X_OK);
+  }
+}
 
 /** The read-only `git` file text: GIT_SHIM_MARKER first (applyGitShim strips it like any shim copy), fixed flag and node. */
 export function readOnlyGitShimText({ execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
-  if (!path.isAbsolute(execPath ?? '') || !/^node(\.exe)?$/i.test(path.basename(execPath))) {
-    throw new Error(`read-only git shim: the runner must run on a node binary (got ${execPath})`);
-  }
-  if (!path.isAbsolute(shimDir)) throw new Error(`read-only git shim: shimDir must be absolute (got ${shimDir})`);
+  validateShimArgs({ execPath, shimDir }, 'read-only git shim');
   return '#!/bin/sh\n' +
     `# ${GIT_SHIM_MARKER}, read-only (idea-2839, 1219C-G grok r3). Generated by runner/git-guard.mjs readOnlyGitShimDir: do not edit.\n` +
     '# The read-only flag and the check\'s node are fixed here, not read from the env: clearing or changing VS_GIT_READ_ONLY or\n' +
@@ -1351,26 +1394,47 @@ export function readOnlyGitShimText({ execPath = process.execPath, shimDir = GIT
 
 /**
  * Write (once per content; rewritten when its bytes differ) and return the read-only shim dir: `<root>/<sha>/git-shim`
- * holding readOnlyGitShimText as a read-only (0555) executable `git`. The dir is named git-shim so the main shim's real-git lookup and applyGitShim's strip both skip it.
+ * holding readOnlyGitShimText as a read-only (0555) executable `git` alongside `env` and `printenv` redaction shims
+ * (runner/env-redact.mjs). The dir is named git-shim so the main shim's real-git lookup and applyGitShim's strip both skip it.
  * Throws when it cannot write: the adapter then refuses to start the read-only worker (fail closed).
  */
 export function readOnlyGitShimDir({ execPath = process.execPath, shimDir = GIT_SHIM_DIR, root = READ_ONLY_SHIM_ROOT } = {}) {
   const text = readOnlyGitShimText({ execPath, shimDir });
-  const dir = path.join(root, createHash('sha256').update(text).digest('hex').slice(0, 16), 'git-shim');
-  const file = path.join(dir, 'git');
-  let same = false;
-  try { same = readFileSync(file, 'utf8') === text; } catch { /* missing: write it */ }
-  if (!same) {
-    mkdirSync(dir, { recursive: true });
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, text, { mode: 0o555 });
-    renameSync(tmp, file);
-  }
-  // 1219C-G grok r4 H1: no write bit, so a plain `> "$(command -v git)"` fails even before layer 1 (which refuses
-  // writes, links and chmod on it: source-guard.mjs readOnlyProtectedPaths). Bytes are re-checked on every adapter start.
-  chmodSync(file, 0o555);
-  accessSync(file, fsConstants.X_OK);
+  // idea-2832: `env` / `printenv` beside it print secret values redacted (runner/env-redact.mjs; R0 gate: secrets).
+  const shims = { git: text, env: envShimText('env', { execPath, shimDir }), printenv: envShimText('printenv', { execPath, shimDir }) };
+  const dir = path.join(root, createHash('sha256').update(Object.values(shims).join('\0')).digest('hex').slice(0, 16), 'git-shim');
+  writeReadOnlyShims(dir, shims);
   return dir;
+}
+
+/** idea-2832: the Review `env` / `printenv` shim text: ENV_SHIM_MARKER, fixed node and runner/env-redact.mjs script. */
+export function envShimText(name, { execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
+  validateShimArgs({ execPath, shimDir }, 'env-redact shim');
+  const script = path.join(path.dirname(shimDir), 'env-redact.mjs');
+  return '#!/bin/sh\n' +
+    `# ${ENV_SHIM_MARKER} (idea-2832). Generated by runner/git-guard.mjs envRedactShimDir: do not edit.\n` +
+    `exec ${shQuote(execPath)} ${shQuote(script)} ${name} "$@"\n`;
+}
+
+/**
+ * Write (once per content; rewritten when its bytes differ) and return the Review env-redaction shim dir:
+ * `<root>/<sha>/env-redact-shim` holding ONLY 0555 `env` and `printenv` shims (no `git`, no `VS_GIT_READ_ONLY`).
+ * Throws when it cannot write (fail closed).
+ */
+export function envRedactShimDir({ execPath = process.execPath, shimDir = GIT_SHIM_DIR, root = ENV_REDACT_SHIM_ROOT } = {}) {
+  const shims = { env: envShimText('env', { execPath, shimDir }), printenv: envShimText('printenv', { execPath, shimDir }) };
+  const dir = path.join(root, createHash('sha256').update(Object.values(shims).join('\0')).digest('hex').slice(0, 16), 'env-redact-shim');
+  writeReadOnlyShims(dir, shims);
+  return dir;
+}
+
+/** Put the env-redaction shim dir first on `env.PATH` (in place), stripping any inherited copy. Does NOT set VS_GIT_READ_ONLY. win32: no-op. Returns `env`. */
+export function applyEnvRedactShim(env, { platform = process.platform, ...opts } = {}) {
+  if (platform === 'win32' || !env) return env;
+  const dir = envRedactShimDir(opts);
+  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== dir && !isEnvRedactShimDir(d));
+  env.PATH = [dir, ...rest].join(':');
+  return env;
 }
 
 /** Put the read-only shim first on `env.PATH` (in place) and set the flag for layer-1 checks. win32: no-op. Returns `env`. */
