@@ -13,12 +13,12 @@ import { SEAT_OWNER_READ, isSeatTranscript } from "../runner/seat-transcript.mjs
 import { roleRungs } from "./headroom-spill.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
 import { readRoutingModes } from "./provider-failover.mjs";
-import { DEFAULT_TIER_LADDER, PROVIDERS, ROLE_PROVIDER_CHAINS } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS } from "./provider-registry.mjs";
 import { ROLE_TABLE } from "./role-route.mjs";
 import { runnerProviderOf } from "./spawn-route.mjs";
 
 export const SEAT_TIMEOUT_MS = 5 * 60 * 1000;
-export const SEAT_PROVIDER = "claude";
+export const SEAT_PROVIDER = PROVIDER_IDS.find((id) => PROVIDERS[id]?.textOnlySeat === true) ?? null;
 export const SEAT_MODE = "dontAsk";
 export const SEAT_LABELS = Object.freeze({ role: "worker", profile: "Implement", mockSeat: "1", [TEXT_ONLY_LABEL]: "none" });
 export class SeatError extends Error {

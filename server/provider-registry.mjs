@@ -413,6 +413,7 @@ export const MODEL_FAMILIES = deepFreeze({
  * process overrides orphan detection for CLI aliases and runtime wrappers. usageTable describes a CLI quota poll.
  * credentialStore describes vendor credential paths and integration IDs independently of model routing.
  * nativePermissionConfig opts into native permission modes and CLI effort validation.
+ * textOnlySeat marks a runner whose adapter supports text-only (vs.tools=none) mock seats.
  * quotaMatchers names the upstream error classifiers that may cap this route.
  * capPool names a runner's dedicated quota pool, including before it reports a model.
  * implementExperiment declares arm configs and the raw cap aliases / prefixes shared by those arms.
@@ -449,6 +450,7 @@ const providerEntries = {
     cli: "claude",
     adapter: "claude",
     nativePermissionConfig: true,
+    textOnlySeat: true,
     quotaMatchers: ["claude-plan-limit"],
     implementExperiment: {
       arms: { sonnet: { profile: "Implement - Sonnet" } },
