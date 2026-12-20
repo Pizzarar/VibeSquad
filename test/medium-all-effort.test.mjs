@@ -87,6 +87,16 @@ test("launch: Neon with every variant advertised launches the variant of the rou
   // No effort keeps the old medium-first pick; an effort the catalog lacks is unavailable, never another effort (r2 H1).
   assert.equal(pickModel("gemini-4-neon", adv), "gemini-4-neon-medium");
   assert.equal(pickModel("gemini-4-neon", ids("gemini-4-neon", ["low", "medium"]), "high"), null);
+  // idea-3024 M2: when both bare and -<effort> are advertised on a thinkingSuffixes provider, prefer -<effort>.
+  const bareAndHigh = [{ modelId: "gemini-4-neon" }, { modelId: "gemini-4-neon-high" }, { modelId: "gemini-4-neon-medium" }];
+  assert.equal(resolveModelRequest("gemini-4-neon", bareAndHigh, "high"), "gemini-4-neon-high");
+  assert.equal(resolveModelRequest("gemini-4-neon", bareAndHigh, "high", "antigravity-cli"), "gemini-4-neon-high");
+  // Without an effort, the bare exact id still wins; non-thinkingSuffixes providers still prefer bare exact id.
+  assert.equal(resolveModelRequest("gemini-4-neon", bareAndHigh), "gemini-4-neon");
+  assert.equal(
+    resolveModelRequest("opencode-go/custom", [{ modelId: "opencode-go/custom" }, { modelId: "opencode-go/custom-high" }], "high", "opencode"),
+    "opencode-go/custom",
+  );
 });
 
 test("launch: the effort swap never leaves the advertised catalog or rewrites fallback / route ids", () => {

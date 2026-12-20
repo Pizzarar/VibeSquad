@@ -16,7 +16,7 @@ import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
-import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
+import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
 import { physical, REVIEW_COMMANDS, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -722,17 +722,43 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // astra-a0: codex-acp (@agentclientprotocol/codex-acp 2.14.1, dist/index.js REASONING_EFFORT_CONFIG_ID) advertises effort as a select configOption
         // { id: 'reasoning_effort', category: 'thought_level' } whose values are the model's own levels; the spawn's thinkingOptionId is set through it
         // (session/set_config_option), after the model so the list is the chosen model's. A level the model does not offer is named, never silently swapped.
-        const effort = meta.thinkingOptionId;
+        // idea-3024 H1: for an attested Tier A Review (or when vs.attested-effort is set), fail closed like strictMode — throw if reasoning_effort is absent,
+        // the level is not offered, set_config_option fails, or the effective currentValue is not confirmed before any prompt.
+        const attestedEffort = String(meta?.labels?.['vs.attested-effort'] ?? '').trim().toLowerCase();
+        const strictEffort = Boolean(attestedEffort) || String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
+        const effort = meta.thinkingOptionId || attestedEffort || undefined;
         const eopt = effortOption(configOptions);
-        if (effort && (viaConfig || eopt) && current === modelFamily(current)) {
+        const canonicalProvider = PROVIDER_ALIASES[provider] ?? provider;
+        const modelCarriesEffort = Boolean(current) && (
+          current !== modelFamily(current) ||
+          (providerUsesThinkingSuffixes(canonicalProvider) && splitThinkingSuffix(current).effort !== null)
+        );
+        let confirmedEffort;
+        if (effort && (viaConfig || eopt || strictEffort) && !modelCarriesEffort) {
           const levels = optionValues(eopt);
-          if (!eopt) emit('stderr', { line: `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option` });
-          else if (levels.length && !levels.includes(effort)) emit('stderr', { line: `reasoning effort "${effort}" not offered for ${current ?? 'this model'} (${levels.join(', ')}); using ${eopt.currentValue ?? 'its default'}` });
-          else if (effort !== eopt.currentValue) {
+          if (!eopt) {
+            const msg = `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option`;
+            if (strictEffort) throw new Error(msg);
+            emit('stderr', { line: msg });
+          } else if (levels.length && !levels.includes(effort)) {
+            const msg = `reasoning effort "${effort}" not offered for ${current ?? 'this model'} (${levels.join(', ')}); using ${eopt.currentValue ?? 'its default'}`;
+            if (strictEffort) throw new Error(msg);
+            emit('stderr', { line: msg });
+          } else if (effort !== eopt.currentValue) {
             try {
               const response = await request('session/set_config_option', { sessionId, configId: eopt.id, value: effort });
               if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
-            } catch (e) { emit('stderr', { line: `set reasoning effort ${effort} failed: ${e.message}` }); }
+              const effective = effortOption(configOptions)?.currentValue;
+              if (strictEffort && effective !== effort) {
+                throw new Error(`${name} did not confirm required reasoning effort "${effort}" (got "${effective ?? 'none'}")`);
+              }
+              if (effective === effort) confirmedEffort = effective;
+            } catch (e) {
+              if (strictEffort) throw e;
+              emit('stderr', { line: `set reasoning effort ${effort} failed: ${e.message}` });
+            }
+          } else {
+            confirmedEffort = eopt.currentValue;
           }
         }
         // The profile mode is this provider's own ACP mode (meta.acpMode); apply it only if the agent advertises it.
@@ -770,7 +796,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;
         sessionReady = true;
-        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), mode, modes: readOnly ? [mode] : modes, models: offeredIds });
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds });
       })();
       let failed = null;
       ready.catch((e) => {

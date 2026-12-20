@@ -2,7 +2,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
-import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
+import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, canonicalClaudeEffort, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
 import { SEAT_LABEL, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
 import { createAcpAdapter, stripProviderEnv, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { providerLimitKind } from './provider-limit.mjs';
@@ -22,7 +22,7 @@ import { buildCacheEnv } from '../server/build-caches.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
-import { customProviders, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
+import { customProviders, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, splitThinkingSuffix } from '../server/provider-registry.mjs';
 import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
@@ -182,7 +182,7 @@ export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-bran
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-tier-a'];
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -191,7 +191,7 @@ export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ON
  * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
  * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */
-export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-tier-a'];
+export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a'];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
@@ -211,23 +211,88 @@ export function sanitizeSource(v) {
   return t || 'unknown';
 }
 
-// idea-2992 H1: server-attested model carried on Review spawn records (hook-only protected label).
+// idea-2992 H1 / idea-3024: server-attested model + effort carried on Review spawn records (hook-only protected labels).
 const attestedModelOf = (meta) => {
   const m = String(meta?.labels?.['vs.attested-model'] ?? '').trim();
   return m || null;
 };
-const isAttestedTierA = (meta) => String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
-const normalizeAttestedModel = (m, provider = '') => {
-  let s = String(m ?? '').trim();
-  if (!s) return '';
-  const p = String(provider ?? '').trim();
-  if (p && s.startsWith(`${p}/`)) s = s.slice(p.length + 1);
-  return s.replace(/\[[^[\]]+\]$/, '').trim();
+// idea-3024 M1: when vs.attested-effort is absent on a legacy attested Review, lock the effort to
+// the record's spawn-time thinkingOptionId (from the created event) if present. If neither is set,
+// keep the idea-2992 model-only behavior (no effort lock).
+const attestedEffortOf = (meta, createdMeta = null) => {
+  const e = String(meta?.labels?.['vs.attested-effort'] ?? '').trim().toLowerCase();
+  if (e) return e;
+  const spawnEffort = String(createdMeta?.thinkingOptionId ?? '').trim().toLowerCase();
+  return spawnEffort || null;
 };
-const attestedModelMatches = (attested, actual, provider = '') => {
-  const want = normalizeAttestedModel(attested, provider);
-  const got = normalizeAttestedModel(actual, provider);
-  return Boolean(want) && want === got;
+const isAttestedTierA = (meta) => String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
+const normalizeEffort = (e) => String(e ?? '').trim().toLowerCase() || null;
+const canonicalProviderOf = (provider = '') => {
+  const p = String(provider ?? '').trim();
+  if (!p) return '';
+  return PROVIDER_ALIASES[p] ?? providerOfRouteName(p) ?? p;
+};
+const usesNativeCliEffort = (provider = '') => {
+  const canon = canonicalProviderOf(provider);
+  return Object.hasOwn(PROVIDERS, canon) && Boolean(PROVIDERS[canon]?.nativePermissionConfig);
+};
+const parseAttestedModel = (m, provider = '') => {
+  let s = String(m ?? '').trim();
+  if (!s) return { base: '', effort: null };
+  const p = String(provider ?? '').trim();
+  const canon = canonicalProviderOf(p);
+  if (p && s.startsWith(`${p}/`)) s = s.slice(p.length + 1).trim();
+  else if (canon && canon !== p && s.startsWith(`${canon}/`)) s = s.slice(canon.length + 1).trim();
+  if (providerUsesThinkingSuffixes(canon)) {
+    return splitThinkingSuffix(s);
+  }
+  const bracket = /^(.+)\[([^[\]\s]+)\]$/.exec(s);
+  if (bracket) return { base: bracket[1].trim(), effort: bracket[2].toLowerCase() };
+  return { base: s, effort: null };
+};
+export const attestedModelMatches = (attested, actual, provider = '', { attestedEffort = null, actualEffort = null, session = false, tierA = false } = {}) => {
+  const canon = canonicalProviderOf(provider);
+  const usesNativeEffort = usesNativeCliEffort(provider);
+  const usesDash = providerUsesThinkingSuffixes(canon);
+  const want = parseAttestedModel(attested, provider);
+  const got = parseAttestedModel(actual, provider);
+  if (!want.base || want.base !== got.base) return false;
+  const expectedEffort = normalizeEffort(attestedEffort) ?? want.effort ?? null;
+  // idea-3024 r3 H2: native Claude CLI only passes --effort for a canonical CLAUDE_EFFORTS value;
+  // refuse any attested Claude Review whose effort the adapter would not pass through.
+  if (usesNativeEffort && expectedEffort !== null) {
+    const expectedClaude = canonicalClaudeEffort(expectedEffort);
+    if (!expectedClaude) return false;
+    if (session) {
+      if (got.effort !== null) return got.effort === expectedClaude;
+      const eff = normalizeEffort(actualEffort);
+      return eff === null ? true : canonicalClaudeEffort(eff) === expectedClaude;
+    }
+    const eff = canonicalClaudeEffort(actualEffort);
+    if (eff !== expectedClaude) return false;
+    if (got.effort && got.effort !== expectedClaude) return false;
+    return true;
+  }
+  if (session) {
+    if (expectedEffort === null) {
+      // Cold-catalog / legacy model-only fallback (non-Tier-A only): accept any single effort suffix or bracket on the same base.
+      return tierA ? got.effort === null : true;
+    }
+    if (usesDash) return got.effort === expectedEffort;
+    if (got.effort !== null) return got.effort === expectedEffort;
+    const eff = normalizeEffort(actualEffort);
+    if (eff !== null) return eff === expectedEffort;
+    // Native Claude CLI pins --effort via argv and system/init does not report an effort field.
+    return usesNativeEffort;
+  }
+  const eff = normalizeEffort(actualEffort);
+  if (expectedEffort) {
+    if (eff && eff !== expectedEffort) return false;
+    if (got.effort && got.effort !== expectedEffort && !(got.effort === want.effort && eff === expectedEffort)) return false;
+    if (!eff && got.effort !== expectedEffort) return false;
+    return true;
+  }
+  return tierA ? got.effort === null : true;
 };
 
 export function identityOf(meta = {}) {
@@ -1019,11 +1084,16 @@ export class Runner {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
     requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
+    const cleanMeta = pickMeta(meta);
+    if (usesNativeCliEffort(provider) && cleanMeta.thinkingOptionId !== undefined && cleanMeta.thinkingOptionId !== null) {
+      const canonEffort = canonicalClaudeEffort(cleanMeta.thinkingOptionId);
+      if (canonEffort) cleanMeta.thinkingOptionId = canonEffort;
+    }
     this._registerWorktreeRun(() => {
-      validateCreate({ model, cwd, meta });
+      validateCreate({ model, cwd, meta: cleanMeta });
       cwd = path.resolve(cwd);
       this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
-      this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: pickMeta(meta), ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+      this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
     });
     if (prompt) this.store.append(id, 'input', { text: prompt });
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
@@ -1032,9 +1102,12 @@ export class Runner {
       run: () => {
         const cur = this._fold(id)?.meta ?? meta; // a config change while this create sat queued must apply
         const launchModel = cur.model ?? model;
+        const launchEffort = Object.hasOwn(cur ?? {}, 'thinkingOptionId') ? cur.thinkingOptionId : (meta?.thinkingOptionId ?? null);
         const attested = attestedModelOf(cur) ?? attestedModelOf(meta);
-        if (attested && !attestedModelMatches(attested, launchModel, provider)) {
-          const msg = `refused queued launch: model "${launchModel || '(none)'}" does not match server-attested model "${attested}"`;
+        const attestedEffort = attestedEffortOf(cur) ?? attestedEffortOf(meta, meta);
+        const tierA = isAttestedTierA(cur) || isAttestedTierA(meta);
+        if (attested && !attestedModelMatches(attested, launchModel, provider, { attestedEffort, actualEffort: launchEffort, tierA })) {
+          const msg = `refused queued launch: model "${launchModel || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
           this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
           this.store.append(id, 'exit', { code: null, error: msg });
           this._pump();
@@ -1186,13 +1259,17 @@ export class Runner {
         entry.sessionId = data.sessionId;
         entry.setupText = undefined;
         const attested = attestedModelOf(meta);
+        const createdMeta = this._specFold(id)?.created?.meta ?? meta;
+        const attestedEffort = attestedEffortOf(meta, createdMeta);
         const reportedModel = String(data.model ?? '').trim();
-        if (attested && (!reportedModel ? isAttestedTierA(meta) : !attestedModelMatches(attested, reportedModel, provider))) {
+        const reportedEffort = normalizeEffort(data.effort);
+        const tierA = isAttestedTierA(meta);
+        if (attested && (!reportedModel ? tierA : !attestedModelMatches(attested, reportedModel, provider, { attestedEffort, actualEffort: reportedEffort, session: true, tierA }))) {
           const missing = !reportedModel;
           const code = missing ? 'ATTESTED_MODEL_UNVERIFIED' : 'ATTESTED_MODEL_MISMATCH';
           const msg = missing
             ? `refused session start: adapter omitted session model for attested Tier A Review (attested="${attested}")`
-            : `refused session start: adapter selected model "${reportedModel}" does not match server-attested model "${attested}"`;
+            : `refused session start: adapter selected model "${reportedModel}"${reportedEffort ? ` (effort="${reportedEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
           entry.cancelled = true;
           this.store.append(id, 'error', { message: msg, code });
           if (entry.handle) { try { entry.handle.kill(); } catch { /* best effort */ } }
@@ -2358,14 +2435,17 @@ export class Runner {
   _resume(id, fallbackSpec = null, { promptless = false, yieldHolds = true, owner = false } = {}) {
     const spec = this._parkedSpec(id) ?? this._lostSpec(id) ?? this._unstartedPlan(id)?.spec ?? fallbackSpec; // fresh from the log: picks up a config change made while the job waited
     if (!spec) return null;
-    if (!spec.resume) {
-      const attested = attestedModelOf(spec.meta);
-      if (attested && !attestedModelMatches(attested, spec.model, spec.provider)) {
-        const msg = `refused unstarted launch: model "${spec.model || '(none)'}" does not match server-attested model "${attested}"`;
-        this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
-        this.store.append(id, 'exit', { code: null, error: msg });
-        return null;
-      }
+    // idea-3024 H2: enforce attested (model, effort) on both resumed and unstarted launches.
+    const attested = attestedModelOf(spec.meta);
+    const createdMeta = this._specFold(id)?.created?.meta ?? spec.meta;
+    const attestedEffort = attestedEffortOf(spec.meta, createdMeta);
+    const launchEffort = spec.meta?.thinkingOptionId ?? null;
+    const tierA = isAttestedTierA(spec.meta);
+    if (attested && !attestedModelMatches(attested, spec.model, spec.provider, { attestedEffort, actualEffort: launchEffort, tierA })) {
+      const msg = `refused ${spec.resume ? 'resumed' : 'unstarted'} launch: model "${spec.model || '(none)'}"${launchEffort ? ` (effort="${launchEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
+      this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
+      this.store.append(id, 'exit', { code: null, error: msg });
+      return null;
     }
     this._requireCwd(spec.cwd); // idea-1198: before _makeRoom and the 'starting' status
     if (!this._makeRoom(id, { yieldHolds, owner })) throw new Error('no live process slot free');
@@ -2589,8 +2669,31 @@ export class Runner {
   // Meta changes (rename, labels) are events too, so the log stays the single source of truth.
   updateMeta(id, patch = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
-    const apply = () => this.store.append(id, 'meta', { patch: pickMeta(patch) });
-    return patch.model ? this._withBudget(id, patch.model, apply) : apply();
+    const clean = pickMeta(patch);
+    // idea-3024 H2: canonicalize native Claude effort once before validating/persisting, and refuse (403)
+    // a meta write that changes thinkingOptionId or model incompatibly on an attested record.
+    if (clean.model !== undefined || clean.thinkingOptionId !== undefined) {
+      const f = this._fold(id);
+      const provider = f?.created?.provider;
+      if (clean.thinkingOptionId !== undefined && clean.thinkingOptionId !== null && usesNativeCliEffort(provider)) {
+        const canonEffort = canonicalClaudeEffort(clean.thinkingOptionId);
+        if (canonEffort) clean.thinkingOptionId = canonEffort;
+      }
+      const attested = attestedModelOf(f?.meta);
+      if (attested) {
+        const attestedEffort = attestedEffortOf(f?.meta, f?.created?.meta);
+        const nextModel = clean.model !== undefined ? clean.model : (f.meta?.model ?? f.created?.model);
+        const nextEffort = clean.thinkingOptionId !== undefined ? clean.thinkingOptionId : (f.meta?.thinkingOptionId ?? null);
+        if (!attestedModelMatches(attested, nextModel, provider, { attestedEffort, actualEffort: nextEffort, tierA: isAttestedTierA(f?.meta) })) {
+          throw Object.assign(
+            new Error(`cannot change model/effort via meta for attested Review agent (attested=${attested}${attestedEffort ? `, effort=${attestedEffort}` : ''}, requested=${nextModel}${nextEffort ? `, effort=${nextEffort}` : ''})`),
+            { status: 403 },
+          );
+        }
+      }
+    }
+    const apply = () => this.store.append(id, 'meta', { patch: clean });
+    return clean.model ? this._withBudget(id, clean.model, apply) : apply();
   }
 
   /**
@@ -2649,14 +2752,19 @@ export class Runner {
     const f = this._fold(id);
     const provider = f.created.provider;
     const e = this.live.get(id);
-    // idea-2992: block incompatible model changes for a Review agent with a server-attested model at any time.
-    if (model !== undefined) {
+    // idea-2992 / idea-3024: block incompatible model or effort changes for a Review agent with a server-attested model/effort at any time.
+    if (model !== undefined || thinkingOptionId !== undefined) {
       const attested = attestedModelOf(f.meta);
-      if (attested && !attestedModelMatches(attested, model, provider)) {
-        throw Object.assign(
-          new Error(`cannot change model for attested Review agent (attested=${attested}, requested=${model})`),
-          { status: 403 },
-        );
+      const attestedEffort = attestedEffortOf(f.meta, f.created?.meta);
+      if (attested) {
+        const nextModel = model !== undefined ? model : (f.meta?.model ?? f.created?.model);
+        const nextEffort = thinkingOptionId !== undefined ? thinkingOptionId : (f.meta?.thinkingOptionId ?? null);
+        if (!attestedModelMatches(attested, nextModel, provider, { attestedEffort, actualEffort: nextEffort, tierA: isAttestedTierA(f.meta) })) {
+          throw Object.assign(
+            new Error(`cannot change model/effort for attested Review agent (attested=${attested}${attestedEffort ? `, effort=${attestedEffort}` : ''}, requested=${nextModel}${nextEffort ? `, effort=${nextEffort}` : ''})`),
+            { status: 403 },
+          );
+        }
       }
     }
     const handle = e?.handle;
@@ -3326,7 +3434,7 @@ function isRetiredLeadMeta(meta) {
 const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;
 
 // Validate Claude CLI values and defer ACP effort validation to the session's advertised options.
-export { CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS };
+export { CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, canonicalClaudeEffort };
 export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, validateEffort) {
   const patch = {};
   const nativeConfig = PROVIDERS[provider]?.nativePermissionConfig;
@@ -3344,8 +3452,11 @@ export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, 
   }
   if (thinkingOptionId !== undefined) {
     if (nativeConfig) {
-      if (thinkingOptionId !== null && !CLAUDE_EFFORTS.includes(thinkingOptionId)) throw new Error(`${provider}: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
-      patch.thinkingOptionId = thinkingOptionId;
+      if (thinkingOptionId !== null) {
+        const canon = canonicalClaudeEffort(thinkingOptionId);
+        if (!canon) throw new Error(`${provider}: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
+        patch.thinkingOptionId = canon;
+      } else patch.thinkingOptionId = null;
     } else if (thinkingOptionId === null) patch.thinkingOptionId = null;
     else {
       if (!validateEffort) throw new Error(`${provider}: thinking level is not supported without a live session advertising effort`);

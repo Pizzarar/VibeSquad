@@ -1226,13 +1226,13 @@ export function resolveModelRequest(want, available = [], effort = '', provider 
     const sibling = `${want.slice(0, -suffix[0].length)}-${effort}`;
     return ids.includes(sibling) ? sibling : null;
   }
-  if (ids.includes(want)) return want;
   const row = rowsById.get(want);
   const effectiveProvider = provider
     ? (PROVIDERS[provider] ? provider : normalizeProviderFamily(provider))
     : (row?.provider ?? registryRow(want)?.provider ?? "");
   const dashEffort = Boolean(effort) && providerUsesThinkingSuffixes(effectiveProvider);
   if (dashEffort && ids.includes(`${want}-${effort}`)) return `${want}-${effort}`;
+  if (ids.includes(want)) return want;
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
