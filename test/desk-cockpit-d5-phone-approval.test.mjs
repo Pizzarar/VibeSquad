@@ -61,7 +61,8 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     await tabs.waitFor();
     assert.equal(await cockpit.getAttribute("data-android"), "true");
     assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 36));
-    assert.equal(await tabs.getByRole("tab").count(), 4);
+    const tabLabels = (await tabs.getByRole("tab").allTextContents()).map(label => label.replace(/\s*\d+$/, ""));
+    assert.deepEqual(tabLabels, ["Chat", "Try", "Direction", "Decide", "Projects"]);
     assert.equal(await tabs.evaluate(el => el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth), true);
     await pick("Try");
     await page.getByRole("link", { name: "Test preview" }).waitFor();
