@@ -135,7 +135,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const context = promiseTrack(feed.status, project?.id ?? null, stages);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
-  const liveLanes = owner ? views.flatMap(({ team, lanes }) => {
+  const liveLanes = views.flatMap(({ team, lanes }) => {
     if (project && project.id.toLowerCase() !== team.id.toLowerCase()) return [];
     return lanes.flatMap(({ lane, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
@@ -144,8 +144,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       const state = members.some(countsAsNeedsYou) ? "Needs you" as const : running ? "Running" as const : null;
       return state ? [{ projectId: team.id, laneId: lane.id, state }] : [];
     });
-  }) : [];
-  const exploring = owner ? exploringLanes(feed.status, project?.id ?? null, stages, liveLanes) : [];
+  });
+  const exploring = exploringLanes(feed.status, project?.id ?? null, stages, liveLanes);
   const scope = project?.name ?? "all projects";
   const empty = track.slots.length === 0;
   const loadError = owner && feed.error && !feed.status;
@@ -154,7 +154,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const titleId = useId();
   const exploringTitle = useId();
   return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
-    data-empty={(empty && !exploring.length) || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
+    data-read-only={!owner || undefined} data-empty={(empty && !exploring.length) || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
     <div className="shell-v2-track-heading">
       <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}>Promise track</h2>
@@ -218,7 +218,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         </Fragment>;
       })}
     </ol>}
-    {(exploring.length > 0 || (owner && empty && feed.status)) && <section className="shell-v2-exploring" aria-labelledby={exploringTitle}>
+    {(exploring.length > 0 || (empty && (owner ? feed.status : project))) && <section className="shell-v2-exploring" aria-labelledby={exploringTitle}>
       <h3 id={exploringTitle}>Exploring</h3>
       {exploring.length ? <ul>
         {exploring.slice(0, EXPLORING_VISIBLE).map(({ projectId, laneId, stage, state }) => {
@@ -226,15 +226,19 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           const name = laneLabel(projectId, laneId);
           const code = `@${laneId}`;
           const location = project ? code : `${code} · ${projectLabel?.(projectId) ?? projectId}`;
+          const title = `${name} · ${location} · ${explorationStages[stage]} · ${state}`;
+          const card = <>
+            <span className="shell-v2-exploring-glyph" aria-hidden={state === "Exploring"}
+              aria-label={state === "Exploring" ? undefined : state} role="img" />
+            <span className="shell-v2-exploring-label"><b>{name}</b><small>{location}</small></span>
+            <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>
+          </>;
           return <li key={key}>
-            <button type="button" className="shell-v2-exploring-card" data-state={state}
-              aria-pressed={selected === key} title={`${name} · ${location} · ${explorationStages[stage]} · ${state}`}
+            {owner ? <button type="button" className="shell-v2-exploring-card" data-state={state}
+              aria-pressed={selected === key} title={title}
               onClick={() => { setProposalKey(null); setSelected(selected === key ? null : key); }}>
-              <span className="shell-v2-exploring-glyph" aria-hidden={state === "Exploring"}
-                aria-label={state === "Exploring" ? undefined : state} role="img" />
-              <span className="shell-v2-exploring-label"><b>{name}</b><small>{location}</small></span>
-              <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>
-            </button>
+              {card}
+            </button> : <div className="shell-v2-exploring-card" data-state={state} title={title}>{card}</div>}
           </li>;
         })}
         {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">+{exploring.length - EXPLORING_VISIBLE} more</li>}
