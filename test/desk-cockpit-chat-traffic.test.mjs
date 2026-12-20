@@ -23,6 +23,16 @@ const teams = [{ id: "vibesquad", name: "Project", lanes: [
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 
+test("timeline preserves server ping provenance on owner-priority inputs", () => {
+  const [ping, owner] = toTimeline([
+    { seq: 1, type: "input", owner: true, serverPing: true, text: "Same text" },
+    { seq: 2, type: "input", owner: true, text: "Same text" },
+  ]);
+  assert.equal(ping.item.serverPing, true);
+  assert.equal(ping.item.owner, true);
+  assert.equal(owner.item.serverPing, undefined);
+});
+
 test("compact Overlord chat folds inputs by sender and structured runtime markers", {
   skip: browserSkipReason({ pw, exe }), timeout: 120_000,
 }, async t => {
@@ -37,7 +47,8 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     { type: "turn_done" },
     { type: "input", text: "Resume interrupted work", resume: true },
     { type: "input", text: "Background work completed", owner: true, origin: "bg-wake" },
-    { type: "input", text: "Legacy owner follow-up", senderId: "" },
+    { type: "input", text: "Watch w-abcdef12 complete", owner: true, serverPing: true },
+    { type: "input", text: "Watch w-abcdef12 complete", owner: true },
   ].map((event, seq) => ({ ...event, seq, ts: 1700000000000 + seq }));
 
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
@@ -72,12 +83,13 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     });
     await page.goto(baseUrl + "/?team=vibesquad&focus=needs-you");
     const chat = page.getByRole("region", { name: "Overlord chat" });
-    const fold = chat.getByRole("button", { name: "Agent traffic (4)", exact: true });
+    const fold = chat.getByRole("button", { name: "Agent traffic (5)", exact: true });
     const matchingBubbles = chat.locator(".tl-user").filter({ hasText: identicalText });
     await matchingBubbles.first().waitFor();
     assert.equal(await matchingBubbles.count(), 1);
     assert.ok(await chat.getByText("I’ll review the changes.").isVisible());
-    assert.ok(await chat.getByText("Legacy owner follow-up").isVisible());
+    const watchBubbles = chat.locator(".tl-user").filter({ hasText: "Watch w-abcdef12 complete" });
+    assert.equal(await watchBubbles.count(), 1);
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     assert.ok((await fold.boundingBox()).height >= 24);
 
@@ -91,10 +103,14 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     assert.ok(await chat.getByText("rn-feature-buddy", { exact: false }).isVisible());
     assert.ok(await chat.getByText("Resume interrupted work").isVisible());
     assert.ok(await chat.getByText("Background work completed").isVisible());
+    assert.equal(await watchBubbles.count(), 2);
+    assert.ok(await watchBubbles.filter({ hasText: "server" }).isVisible());
     await page.screenshot({ path: join(shots, "overlord-expanded.png") });
     await fold.press("Space");
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     assert.equal(await matchingBubbles.count(), 1);
+
+    assert.equal(await watchBubbles.count(), 1);
 
     await page.addStyleTag({ content: ".shell-v2-right-stack { padding-inline: 24px; padding-block-end: 20px; }" });
     assert.ok((await fold.boundingBox()).height >= 24);

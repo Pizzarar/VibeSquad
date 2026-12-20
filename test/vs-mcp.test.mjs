@@ -786,15 +786,18 @@ test('X1b: spawn-lead / handoff_lead / restart_buddy / watch / report / send / c
 test('X1b: send with an empty id and no owner proof passes no opts; with the local token it is the owner turn; an agent sends senderId', async () => {
   const seen = [];
   const b = tokenBackend([LEAD_REC], { sendAgentPrompt: async (id, text, opts) => { seen.push(opts); } });
-  await callTool(tokenCtx({ id: '', token: '', backend: b }).ctx, 'send', { id: 'rn-lead1', text: 'hi' });
+  await callTool(tokenCtx({ id: '', token: '', backend: b }).ctx, 'send', { id: 'rn-lead1', text: 'hi', serverPing: true });
   assert.equal(seen[0], undefined, 'no proof: not the owner');
   const env = isolatedEnv();
   mkdirSync(env.VIBESQUAD_HOME, { recursive: true });
   writeFileSync(path.join(env.VIBESQUAD_HOME, 'local-token'), 'a'.repeat(64) + '\n');
   await callTool(tokenCtx({ id: '', token: '', backend: b, env: { VIBESQUAD_HOME: env.VIBESQUAD_HOME } }).ctx, 'send', { id: 'rn-lead1', text: 'hi' });
   assert.deepEqual(seen[1], { owner: true });
-  await callTool(tokenCtx({ id: 'rn-lead1', token: RIGHT, backend: b, env: { VIBESQUAD_HOME: env.VIBESQUAD_HOME } }).ctx, 'send', { id: 'rn-lead1', text: 'hi' });
+  await callTool(tokenCtx({ id: 'rn-lead1', token: RIGHT, backend: b, env: { VIBESQUAD_HOME: env.VIBESQUAD_HOME } }).ctx, 'send', { id: 'rn-lead1', text: 'hi', serverPing: true });
   assert.deepEqual(seen[2], { senderId: 'rn-lead1' }, 'an agent with a token never sends owner');
+  const owner = tokenCtx({ id: '', token: '', backend: b, env: { VIBESQUAD_HOME: env.VIBESQUAD_HOME } }).ctx;
+  await runAgentVerb('send', parseArgs(['rn-lead1', 'restart done', '--server-ping']), owner);
+  assert.deepEqual(seen[3], { owner: true, serverPing: true });
 });
 
 test('X1b: report goes through POST /vs-log with agent headers only; a worker decision is 403, a worker done is logged with refs [self]', async () => {

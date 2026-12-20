@@ -412,6 +412,7 @@ export function parseArgs(argv) {
     "urgent",
     "window",
     "background",
+    "serverPing",
     "full",
     "force",
     "print",
@@ -2655,7 +2656,7 @@ export async function runAgentVerb(verb, flags, ctx) {
   } else if (verb === "stop") {
     args = { id, ...(flags.background ? { background: true } : {}) };
   } else if (verb === "send") {
-    args = { id, text: flags._.slice(1).join(" ") };
+    args = { id, text: flags._.slice(1).join(" "), ...(flags.serverPing === true ? { serverPing: true } : {}) };
   } else if (verb === "ls") {
     args = {};
   } else if (verb === "status") {
