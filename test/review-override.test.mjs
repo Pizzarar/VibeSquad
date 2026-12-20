@@ -877,3 +877,128 @@ test("idea-2992 R3 M2: runner refuses spawn when caller moves lanes between hook
     (err) => err?.status === 403 && /override scope mismatch/i.test(String(err?.message ?? "")),
   );
 });
+
+// Round 3 H1: hook carries server-attested model + Tier A floor result on the spawn record;
+// runner blocks pre-launch config model changes, refuses mismatched model at queued first launch,
+// and kills/refuses if an adapter reports a mismatched model on session start.
+test("idea-2992 R3 H1: runner enforces server-attested model at config, queued launch, and session start", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const bkLane = "bk-h1";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-h1", role: "lead", lane: bkLane, team };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; h1-test`, new Date(now - 60_000).toISOString());
+
+  // 1. Hook stamps vs.attested-model and vs.attested-tier-a on the spawn record.
+  await spawn({
+    provider, model, stakes: "tierA-security", stakesReason: "h1 attestation test",
+    overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].meta.labels["vs.attested-model"], model);
+  assert.equal(posts[0].meta.labels["vs.attested-tier-a"], "pass");
+
+  // 2. Queued Review agent: pre-launch setConfig({ model: different }) is refused (403);
+  //    if meta.model was mutated anyway, queued first launch refuses without starting the adapter.
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-h1-runner-"));
+  t.after(() => rmDir(rDir, { recursive: true, force: true }));
+  const started = [];
+  let releaseBlocker;
+  const blockerDone = new Promise((r) => { releaseBlocker = r; });
+  const adapter = {
+    canPark: false,
+    start({ id, model: m, emit, onExit }) {
+      started.push({ id, model: m });
+      let killed = false;
+      return {
+        pid: 9000 + started.length,
+        send() {
+          emit("status", { status: "running" });
+          if (started.length === 1) {
+            blockerDone.then(() => {
+              if (!killed) { emit("status", { status: "idle" }); onExit({ code: 0 }); }
+            });
+          } else {
+            emit("session", { sessionId: `sess-${id}`, model: m });
+            emit("status", { status: "idle" });
+            onExit({ code: 0 });
+          }
+        },
+        cancel() {},
+        kill() { killed = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  };
+  const runner = new Runner({
+    dir: rDir,
+    adapters: { claude: adapter },
+    turnCaps: { claude: 1 },
+    bgProbe: null,
+  });
+  t.after(() => runner.shutdown());
+
+  // Occupy the single claude slot so the Review spawn queues.
+  runner.create({ provider: "claude", model, cwd: rDir, prompt: "hold slot", meta: { team, lane: bkLane, role: "worker", labels: {} } });
+  const revId = runner.create({
+    provider: "claude", model, cwd: rDir, prompt: "review",
+    meta: { team, lane: bkLane, role: "worker", profile: "Review", labels: { "vs.attested-model": model, "vs.attested-tier-a": "pass" } },
+  });
+  assert.equal(started.length, 1);
+
+  // Pre-launch config model change to a different model must be refused (403).
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.setConfig(revId, { model: "claude-haiku-5-5" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+
+  // Simulate a mutated model in meta before queued launch (e.g. out-of-band / replay), then free the slot.
+  runner.store.append(revId, "meta", { patch: { model: "claude-haiku-5-5" } });
+  releaseBlocker();
+  await new Promise((r) => setTimeout(r, 80));
+  // Adapter must NOT have started for the mismatched Review agent; log must record ATTESTED_MODEL_MISMATCH + exit.
+  assert.equal(started.length, 1);
+  const revEvents = runner.timeline(revId);
+  assert.ok(revEvents.some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+  assert.ok(revEvents.some((e) => e.type === "exit"));
+
+  // 3. Adapter session-start mismatch: adapter reports a different model in its `session` event -> runner kills it.
+  let mismatchKilled = false;
+  const mismatchAdapter = {
+    canPark: false,
+    start({ id, emit, onExit }) {
+      setImmediate(() => {
+        emit("session", { sessionId: `sess-${id}`, model: "claude-haiku-5-5" });
+      });
+      return {
+        pid: 9999,
+        send() {},
+        cancel() {},
+        kill() { mismatchKilled = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  };
+  const rDir2 = mkTmp(join(osTmp(), "vs-h1-runner2-"));
+  t.after(() => rmDir(rDir2, { recursive: true, force: true }));
+  const runner2 = new Runner({ dir: rDir2, adapters: { codex: mismatchAdapter }, bgProbe: null });
+  t.after(() => runner2.shutdown());
+  const acpRevId = runner2.create({
+    provider: "codex", model: "gpt-6.2-sol", cwd: rDir2, prompt: "review",
+    meta: { team, lane: bkLane, role: "worker", profile: "Review", labels: { "vs.attested-model": "gpt-6.2-sol", "vs.attested-tier-a": "pass" } },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(mismatchKilled, true);
+  const acpEvents = runner2.timeline(acpRevId);
+  assert.ok(acpEvents.some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+});

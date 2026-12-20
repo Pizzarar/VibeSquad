@@ -4607,6 +4607,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           next.model = finalModel;
           changed = true;
         }
+        // H1 (idea-2992): carry the server-attested model and Tier A floor result on the spawn record
+        // so the runner can block pre-launch model changes, verify at queued first launch, and check
+        // adapter-reported selected models at session start.
+        const attestedReview = admission.review && Boolean(finalModel);
+        if (attestedReview) {
+          const tierA = /^tierA/i.test(String(admission.stakes ?? "")) || Boolean(risk?.elevated);
+          nextReqLabels = {
+            ...(nextReqLabels ?? reqLabels),
+            "vs.attested-model": finalModel,
+            "vs.attested-tier-a": tierA ? "pass" : "na",
+          };
+          changed = true;
+        }
 
         // Direct hook callers (e.g. scheduler dispatch) can already bind a
         // verdict range. Never overwrite it or mark it as Usage-only, since
@@ -4641,7 +4654,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || attestedReview || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
