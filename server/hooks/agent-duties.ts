@@ -4637,7 +4637,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let attestedEffort = String(next.thinkingOptionId ?? "").trim().toLowerCase();
           if (!attestedEffort) attestedEffort = inlineEffortOf(finalModel);
           if (!attestedEffort) {
-            const advertised = cachedModelLists()[attestedRunner]?.models;
+            const advertised = (cachedModelLists() as Record<string, { models?: Array<{ id?: string; modelId?: string }> }>)[attestedRunner]?.models;
             if (advertised?.length) {
               const resolved = resolveModelRequest(migrateProviderModelId(attestedRunner, finalModel), advertised, "", attestedRunner);
               if (resolved) attestedEffort = inlineEffortOf(resolved);
