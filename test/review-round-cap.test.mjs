@@ -403,3 +403,109 @@ test("L1: branch comparison is case-sensitive (unit-Case FAILs do NOT block unit
   await spawnReview();
   assert.equal(posts.length, 1);
 });
+
+test("r3 M1: task-only unit label does NOT shadow actual Git branch at cwd", async t => {
+  const repoDir = join(home, "r3-m1-repo");
+  mkdirSync(repoDir, { recursive: true });
+  const git = (cwd, args) => execFileSync("git", args, {
+    cwd,
+    env: { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@t" },
+    stdio: "pipe",
+  });
+  git(repoDir, ["init", "-b", "bug-3041-test"]);
+  writeFileSync(join(repoDir, "a.txt"), "init\n");
+  git(repoDir, ["add", "a.txt"]);
+  git(repoDir, ["commit", "-m", "init"]);
+
+  const { posts, spawnReview, setPaseo, writer } = rig(t, "bug-3041-test", lead, { cwd: repoDir, omitBranchLabel: true });
+  // One team-log FAIL (without verdict.branch) and one timeline FAIL, both carrying only task unit="idea-3041"
+  appendFileSync(logFile, JSON.stringify({
+    ts: nextIso(),
+    type: "done",
+    agent: "rn-r3-m1-log",
+    lane,
+    text: "FAIL 1/0/0 aaaaaaa",
+    refs: ["rn-r3-m1-log"],
+    verdict: { reviewer: "rn-r3-m1-log", profile: "Review - Gemini", line: "FAIL 1/0/0 aaaaaaa", writer_family: "claude", findings: [] },
+  }) + "\n");
+  const agents = [
+    hubAgent,
+    writer,
+    { id: "rn-r3-m1-log", cwd: repoDir, status: "idle", labels: { role: "worker", profile: "Review", team, lane, unit: "idea-3041" } },
+    { id: "rn-r3-m1-live", cwd: repoDir, status: "idle", labels: { role: "worker", profile: "Review", team, lane, unit: "idea-3041" } },
+  ];
+  const timelines = {
+    "rn-r3-m1-live": "FAIL 0/1/0 bbbbbbb",
+  };
+  setPaseo(makeRoster(agents, timelines));
+
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  assert.equal(posts.length, 0);
+});
+
+test("r3 M2: legacy docs: FAIL verdicts in team log do NOT trigger REVIEW_ROUND_CAP", async t => {
+  const branch = "unit-cap-docs-excluded";
+  const { posts, spawnReview, setPaseo, writer } = rig(t, branch);
+  setPaseo(makeRoster([hubAgent, writer]));
+
+  logVerdict({ reviewer: "rn-docs-1", branch, line: "FAIL 1/0/0 docs:docs/lanes/bug-chaser/SPEC.md" });
+  logVerdict({ reviewer: "rn-docs-2", branch, line: "FAIL 0/2/0 docs:README.md" });
+
+  await spawnReview();
+  assert.equal(posts.length, 1);
+});
+
+test("r3 M3: older PASS in team log does not suppress newer completed FAIL in timeline; same FAIL in both still counts once", async t => {
+  const branch = "unit-cap-pass-then-fail";
+  const { posts, spawnReview, setPaseo, writer, cwd } = rig(t, branch);
+
+  // First confirm a single reviewer with the same FAIL in both team-log and timeline counts as 1 (allowed)
+  logVerdict({ reviewer: "rn-dup", branch, line: "FAIL 1/0/0 aaaaaaa" });
+  setPaseo(makeRoster(
+    [hubAgent, writer, { id: "rn-dup", cwd, status: "idle", labels: { role: "worker", profile: "Review", team, lane, branch } }],
+    { "rn-dup": "FAIL 1/0/0 aaaaaaa" },
+  ));
+  await spawnReview();
+  assert.equal(posts.length, 1);
+
+  // Now reset and test: R1 has older PASS in team-log + newer completed FAIL in timeline, R2 has 1 FAIL -> total 2 -> blocked
+  resetLog();
+  logVerdict({ reviewer: "rn-r1", branch, line: "PASS 0/0/0 aaaaaaa" });
+  logVerdict({ reviewer: "rn-r2", branch, line: "FAIL 0/1/0 bbbbbbb" });
+  setPaseo(makeRoster(
+    [
+      hubAgent,
+      writer,
+      { id: "rn-r1", cwd, status: "idle", labels: { role: "worker", profile: "Review", team, lane, branch } },
+      { id: "rn-r2", cwd, status: "idle", labels: { role: "worker", profile: "Review", team, lane, branch } },
+    ],
+    {
+      "rn-r1": "FAIL 1/0/0 ccccccc",
+      "rn-r2": "FAIL 0/1/0 bbbbbbb",
+    },
+  ));
+
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  assert.equal(posts.length, 1);
+});
+
+test("r3 M4: roster lookup error fails open with 0 team-log FAILs, but still enforces cap via team log", async t => {
+  const branch = "unit-cap-roster-error";
+  const { posts, spawnReview, setPaseo } = rig(t, branch);
+  setPaseo({
+    agents: {
+      list: async () => { throw new Error("roster unavailable"); },
+      ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }),
+    },
+  });
+
+  // 0 team-log FAILs -> succeeds despite roster error
+  await spawnReview();
+  assert.equal(posts.length, 1);
+
+  // 2 team-log FAILs -> still refused via team-log check
+  logVerdict({ reviewer: "rn-log-1", branch, line: "FAIL 1/0/0 aaaaaaa" });
+  logVerdict({ reviewer: "rn-log-2", branch, line: "FAIL 0/1/0 bbbbbbb" });
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  assert.equal(posts.length, 1);
+});

@@ -153,7 +153,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isReviewerAgent, reportsFailure, reviewTurnText, reviewVerdict, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, reportsFailure, reviewTurnText, reviewVerdict, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1458,19 +1458,21 @@ async function countBranchReviewFails(
   const agentById = new Map<string, any>();
   for (const a of agents) if (a?.id) agentById.set(String(a.id), a);
   const failed = new Set<string>();
-  const seenLog = new Set<string>();
   const cwdBranches = new Map<string, string>();
   const branchOfAgent = async (a: any): Promise<string> => {
-    const labeled = normReviewBranch(a?.labels?.["vs.review-branch"] || a?.labels?.branch || a?.labels?.unit);
+    const labeled = normReviewBranch(a?.labels?.["vs.review-branch"] || a?.labels?.branch);
     if (labeled) return labeled;
     const cwd = String(a?.cwd ?? "").trim();
-    if (!cwd) return "";
-    if (!cwdBranches.has(cwd)) {
-      const dirs = await gitDirsFs(cwd).catch(() => null);
-      const head = dirs ? await readHeadFs(dirs).catch(() => null) : null;
-      cwdBranches.set(cwd, normReviewBranch(head?.branch));
+    if (cwd) {
+      if (!cwdBranches.has(cwd)) {
+        const dirs = await gitDirsFs(cwd).catch(() => null);
+        const head = dirs ? await readHeadFs(dirs).catch(() => null) : null;
+        cwdBranches.set(cwd, normReviewBranch(head?.branch));
+      }
+      const cwdBranch = cwdBranches.get(cwd);
+      if (cwdBranch) return cwdBranch;
     }
-    return cwdBranches.get(cwd) ?? "";
+    return normReviewBranch(a?.labels?.unit);
   };
 
   if (fs.existsSync(logPath(team))) {
@@ -1481,8 +1483,7 @@ async function countBranchReviewFails(
         let row: any;
         try { row = JSON.parse(line); } catch { continue; }
         const v = entryVerdict(row);
-        if (!v || v.hash.startsWith("plan:")) continue;
-        seenLog.add(v.reviewer);
+        if (!v || v.hash.startsWith("plan:") || isDocsTarget(v.hash)) continue;
         if (v.verdict !== "FAIL") continue;
         const ag = agentById.get(v.reviewer);
         if (ag ? (!isReviewerAgent(ag) || isBusy(ag)) : (row.verdict?.profile && !isReviewerAgent({ profile: row.verdict.profile }))) continue;
@@ -1496,7 +1497,7 @@ async function countBranchReviewFails(
   if (paseo?.agents?.ref) {
     for (const a of agents) {
       const id = String(a?.id ?? "").trim();
-      if (!id || seenLog.has(id) || failed.has(id) || !isReviewerAgent(a) || isBusy(a)) continue;
+      if (!id || failed.has(id) || !isReviewerAgent(a) || isBusy(a)) continue;
       if (a.labels?.team && teamIdOf(a.labels.team, teams) !== team) continue;
       if (await branchOfAgent(a) !== want) continue;
       const text = await readReviewTurn(paseo, id, true).catch(() => "");
@@ -4219,7 +4220,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (roundBranch) {
             const roundScope = reviewOverrideScope ?? teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || "", lane: reqLabels.lane || env?.VS_LANE || "" }, cwd);
             const roundTeam = roundScope?.team || UNASSIGNED_TEAM_ID;
-            const failCount = await countBranchReviewFails(paseoApi, roundTeam, roundBranch, await loadAgents(), isWorkerBusy, lastReviewTurn, currentTeams());
+            let roundAgents: any[] = [];
+            try { roundAgents = await loadAgents(); } catch { /* fail open: still check team log */ }
+            const failCount = await countBranchReviewFails(paseoApi, roundTeam, roundBranch, roundAgents, isWorkerBusy, lastReviewTurn, currentTeams());
             if (failCount >= REVIEW_ROUND_CAP) {
               const ref = String(reqLabels[OVERRIDE_AUTH_REF] || reqLabels.overrideRef || reqLabels.overrideDecision || env?.VS_OVERRIDE_AUTH_REF || env?.VS_OVERRIDE_REF || "").trim();
               const caller = ref ? await reviewCaller?.().catch(() => null) : null;
