@@ -28,6 +28,10 @@ const MAIN_VALUES: KnobValues = { boost: 1.3, grip: 0.78, coin: 6, lap: 43 };
 const INITIAL_VALUES: KnobValues = { boost: 1.35, grip: 0.66, coin: 6, lap: 43 };
 const LAP_BAND: [number, number] = [40, 45];
 
+const COIN_BAND: [number, number] = [7.5, 10];
+const COIN_PLOT_TOP = 18;
+const COIN_PLOT_BOTTOM = 120;
+
 function lapMean(k: KnobValues): number {
   return 44.5 - (k.boost - 1.2) * 10 + (0.78 - k.grip) * 12;
 }
@@ -36,12 +40,17 @@ function coinsPerMin(k: KnobValues): number {
   return (k.coin * 60) / lapMean(k) * (0.6 + k.boost * 0.3);
 }
 
-function incomePoints(k: KnobValues): [number, number][] {
+function coinValueToY(val: number, yMax: number): number {
+  const raw = COIN_PLOT_BOTTOM - (val / yMax) * (COIN_PLOT_BOTTOM - COIN_PLOT_TOP);
+  return Math.max(COIN_PLOT_TOP, Math.min(COIN_PLOT_BOTTOM, raw));
+}
+
+function incomePoints(k: KnobValues, yMax: number): [number, number][] {
   const rate = coinsPerMin(k);
   return Array.from({ length: 11 }, (_, i) => {
     const t = i / 2;
     const v = rate * Math.min(1, 0.45 + t * 0.22);
-    return [30 + i * 36, 120 - v * 9];
+    return [30 + i * 36, coinValueToY(v, yMax)];
   });
 }
 
@@ -71,6 +80,14 @@ export function DialsStationBody(_props: { project: string; screenId?: string; a
   const outOfBandKnobs = KNOBS.filter((n) => knobs[n.id] < n.bandMin || knobs[n.id] > n.bandMax);
   const meanOutOfBand = mean < LAP_BAND[0] || mean > LAP_BAND[1];
   const currentCpm = coinsPerMin(knobs);
+  const mainCpm = coinsPerMin(MAIN_VALUES);
+  const coinYMax = Math.max(12, COIN_BAND[1] * 1.3, currentCpm * 1.15, mainCpm * 1.15);
+  const coinAriaLabel = cmp
+    ? `Coin income per minute over 5 minutes: branch ${currentCpm.toFixed(1)}/min vs main ${mainCpm.toFixed(1)}/min (target band ${COIN_BAND[0]}–${COIN_BAND[1]}/min)`
+    : `Coin income per minute over 5 minutes: branch ${currentCpm.toFixed(1)}/min (target band ${COIN_BAND[0]}–${COIN_BAND[1]}/min)`;
+  const lapAriaLabel = `Lap time spread: mean ${mean.toFixed(1)} s, target ${LAP_BAND[0]}–${LAP_BAND[1]} s, bins ${bins
+    .map(([x, h]) => `${x.toFixed(0)}s ${Math.round(h * 100)}%`)
+    .join(", ")}`;
 
   const handleKnobChange = (id: KnobId, raw: string) => {
     const next = Number(Number(raw).toFixed(2));
@@ -84,15 +101,13 @@ export function DialsStationBody(_props: { project: string; screenId?: string; a
   };
 
   const handleToggleLock = (id: KnobId) => {
-    setLocked((prev) => {
-      const nextLocked = !prev[id];
-      setStatus(nextLocked ? "Band locked. Any branch that leaves it gets flagged." : "Band unlocked.");
-      return { ...prev, [id]: nextLocked };
-    });
+    const nextLocked = !locked[id];
+    setLocked((prev) => ({ ...prev, [id]: nextLocked }));
+    setStatus(nextLocked ? "Band locked. Any branch that leaves it gets flagged." : "Band unlocked.");
   };
 
   const handleSendToLane = () => {
-    setStatus(`Sent to @tally: boost ${knobs.boost}, grip ${knobs.grip}, coins ${knobs.coin}`);
+    setStatus(`Staged locally for @tally (preview only): boost ${knobs.boost}, grip ${knobs.grip}, coins ${knobs.coin}`);
   };
 
   return (
@@ -155,6 +170,7 @@ export function DialsStationBody(_props: { project: string; screenId?: string; a
                 <button
                   type="button"
                   className="dl-btn dl-btn-sm dl-lock-btn"
+                  aria-label={`${isLocked ? "Unlock" : "Lock"} ${n.label}`}
                   aria-pressed={isLocked}
                   title={isLocked ? "Band locked" : "Lock band"}
                   onClick={() => handleToggleLock(n.id)}
@@ -208,15 +224,21 @@ export function DialsStationBody(_props: { project: string; screenId?: string; a
                 className="dl-chart"
                 viewBox="0 0 420 140"
                 role="img"
-                aria-label="Coin income per minute over 5 minutes"
+                aria-label={coinAriaLabel}
               >
-                <rect className="bnd" x="30" y={120 - 10 * 9} width="370" height={2.5 * 9} />
+                <rect
+                  className="bnd"
+                  x="30"
+                  y={coinValueToY(COIN_BAND[1], coinYMax)}
+                  width="370"
+                  height={Math.max(0, coinValueToY(COIN_BAND[0], coinYMax) - coinValueToY(COIN_BAND[1], coinYMax))}
+                />
                 <line className="ax" x1="30" y1="120" x2="400" y2="120" />
                 <text x="30" y="136">0 min</text>
                 <text x="370" y="136">5 min</text>
-                {cmp && <path className="l0" d={svgPolyline(incomePoints(MAIN_VALUES))} />}
-                <path className="l1" d={svgPolyline(incomePoints(knobs))} />
-                <text x={404 - 60} y={Math.max(12, 120 - currentCpm * 9 - 6)}>
+                {cmp && <path className="l0" d={svgPolyline(incomePoints(MAIN_VALUES, coinYMax))} />}
+                <path className="l1" d={svgPolyline(incomePoints(knobs, coinYMax))} />
+                <text x={404 - 60} y={Math.max(14, Math.min(COIN_PLOT_BOTTOM - 4, coinValueToY(currentCpm, coinYMax) - 6))}>
                   {currentCpm.toFixed(1)}/min
                 </text>
               </svg>
@@ -230,7 +252,7 @@ export function DialsStationBody(_props: { project: string; screenId?: string; a
               <span className="dl-dim dl-xs">target 40–45 s · mean {mean.toFixed(1)} s</span>
             </div>
             <div className="dl-bb">
-              <svg className="dl-chart" viewBox="0 0 420 140" role="img" aria-label="Lap time spread">
+              <svg className="dl-chart" viewBox="0 0 420 140" role="img" aria-label={lapAriaLabel}>
                 <line className="ax" x1="20" y1="120" x2="410" y2="120" />
                 {bins.map((b, i) => {
                   const out = b[0] < LAP_BAND[0] || b[0] > LAP_BAND[1];
