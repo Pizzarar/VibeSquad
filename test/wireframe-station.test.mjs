@@ -14,7 +14,7 @@ mkdirSync(tmpRoot, { recursive: true });
 const dir = mkdtempSync(path.join(tmpRoot, "wf-station-"));
 const src = (n) => fileURLToPath(new URL(`../src/${n}`, import.meta.url));
 const reactUrl = JSON.stringify(import.meta.resolve("react"));
-const NAMES = ["wireframeGrid", "wireframeSamples", "wireframeStationLogic", "WireframeCanvas", "WireframeStation", "stations/wireframe", "mockStationLogic", "stations/wireframeMockTab"];
+const NAMES = ["wireframeGrid", "wireframeSamples", "wireframeStationLogic", "wireframeDiff", "WireframeCanvas", "WireframeStation", "stations/wireframe", "mockStationLogic", "stations/wireframeMockTab"];
 const compile = (rel) => {
   const ext = ["WireframeCanvas", "WireframeStation"].includes(rel) ? "tsx" : "ts";
   let code = transformSync(`${rel}.${ext}`, readFileSync(src(`${rel}.${ext}`), "utf8"), { lang: ext, jsx: { runtime: "classic" } }).code;
@@ -26,7 +26,7 @@ const compile = (rel) => {
 NAMES.forEach(compile);
 writeFileSync(path.join(dir, "WireframeBody.mjs"), 'export { default } from "./WireframeStation.mjs";\n');
 const imp = (n) => import(pathToFileURL(path.join(dir, `${n}.mjs`)).href);
-const L = await imp("wireframeStationLogic"), G = await imp("wireframeGrid"), S = await imp("wireframeSamples"), Body = (await imp("WireframeStation")).default, Desc = await imp("wireframe");
+const L = await imp("wireframeStationLogic"), G = await imp("wireframeGrid"), S = await imp("wireframeSamples"), Station = await imp("WireframeStation"), Body = Station.default, Desc = await imp("wireframe");
 const Canvas = (await imp("WireframeCanvas")).default;
 rmSync(dir, { recursive: true, force: true });
 
@@ -212,7 +212,7 @@ test("descriptor + tab ids round trip", () => {
 
 // ---- render (server-render, as the repo's other component tests do; no DOM library is installed) ----
 const html = (p) => renderToStaticMarkup(React.createElement(Body, { project: "t", ...p }));
-test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, inspector, disabled diff", () => {
+test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, inspector, live diff + Blueprint buttons", () => {
   const h = html({ screenId: "settings" });
   assert.match(h, /data-testid="wireframe-station"/); assert.match(h, /Desktop frame · 24 × 16/);
   assert.equal((h.match(/class="wf-stamp"/g) || []).length, 12);
@@ -221,7 +221,8 @@ test("Body renders the mock's parts for Settings: 12 stamps, 7 boxes, tags, insp
   assert.match(h, /Delete Provider limits/); assert.match(h, /class="wf-rh"/);
   assert.match(h, /<em>Hero focus<\/em>/);
   assert.match(h, /Selected box/); assert.equal((h.match(/class="wf-pre/g) || []).length, 8);
-  assert.match(h, /data-testid="wf-diff"[^>]*disabled|disabled=""[^>]*data-testid="wf-diff"/);
+  assert.match(h, /<button[^>]*aria-pressed="false"[^>]*data-testid="wf-diff"/); assert.doesNotMatch(h, /data-testid="wf-diff"[^>]*disabled/);
+  assert.match(h, /data-testid="wf-blueprint"/); assert.doesNotMatch(h, /data-testid="wf-diff-note"/);
   assert.match(h, /Empty space \d+%/); assert.match(h, /Riffs from the chat land here/);
   assert.doesNotMatch(h, /wf-pkt/); assert.doesNotMatch(h, /data-testid="wf-brief"/);
   for (const k of G.GRID_KINDS) assert.match(h, new RegExp(`<option value="${k}"`));
@@ -388,4 +389,55 @@ test("wireframe station uses D-6's shared StationDescriptor type and is register
   assert.match(builtins, /import \{ wireframeStation \} from "\.\/wireframe";/);
   assert.match(builtins, /\.forEach\(registerStation\)/); assert.match(builtins.split("forEach")[0], /\bwireframeStation\b/);
   const d = Desc.wireframeStation; assert.equal(d.id, "wireframe"); assert.equal(d.n, 5);
+});
+
+test("@Dra U3 fixes: Canvas with a populated diffs map shows .dif and wf-diff-note", () => {
+  const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4), box("b", 8, 8, 6, 4)], selId: null, readOnly: false, overlaps: new Set(), pockets: [], diffs: new Map([["a", "Build shows a list, not a form"]]), onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
+  const h = renderToStaticMarkup(React.createElement(Canvas, props));
+  assert.equal((h.match(/class="wf-box[^"]*\bdif\b/g) || []).length, 1);
+  assert.match(h, /data-testid="wf-diff-note"[^>]*>≠<span class="wf-dt"> Build shows a list, not a form<\/span>/);
+  const none = renderToStaticMarkup(React.createElement(Canvas, { ...props, diffs: undefined }));
+  assert.doesNotMatch(none, /wf-diff-note| dif/);
+});
+
+test("@Dra U3 ux fixes: badge title carries every note; compact chip keeps text in .wf-dt; CSS rules", () => {
+  const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4)], selId: null, readOnly: false, overlaps: new Set(), pockets: [], diffs: new Map([["a", "A is wider (+1 more)"]]), diffNotes: new Map([["a", ["A is wider", "A sits 1 row down"]]]), onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
+  const h = renderToStaticMarkup(React.createElement(Canvas, props));
+  assert.match(h, /data-testid="wf-diff-note" title="A is wider; A sits 1 row down"/);
+  assert.match(h, /<span class="wf-dt">/);
+  const fb = renderToStaticMarkup(React.createElement(Canvas, { ...props, diffNotes: undefined }));
+  assert.match(fb, /title="A is wider \(\+1 more\)"/);
+  const css = readFileSync(new URL("../src/wireframeStation.css", import.meta.url), "utf8");
+  assert.match(css, /\.wf-diff \.wf-dt \{ display: none; \}/);
+  assert.match(css, /\.wf-box\.dif\s*\{\s*outline:\s*2px dashed var\(--wf-coral\);\s*outline-offset:\s*-4px/);
+  assert.match(css, /\.wf-btn\.danger\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--wf-coral-bg\)/);
+  assert.match(css, /@container wfst \(max-width: 480px\)[\s\S]*min-height: 44px/);
+  assert.match(css, /@media \(pointer: coarse\)[^}]*min-height: 44px/);
+  assert.doesNotMatch(css, /\.wf-dban\s*\{[^}]*position:\s*absolute/);
+});
+
+test("@Dra U3 round3: banner in flow with a cap, badge in header flow, focus ring on .dif, compact pocket buttons, pane-host detection", () => {
+  const css = readFileSync(new URL("../src/wireframeStation.css", import.meta.url), "utf8");
+  const rule = (sel) => css.split("\n").find((l) => l.startsWith(sel + " {")) ?? "";
+  assert.match(rule(".wf-dban"), /flex: none/); assert.match(rule(".wf-dban"), /max-height: 72px/);
+  assert.doesNotMatch(rule(".wf-dban"), /absolute|transform/);
+  assert.match(rule(".wf-dbt"), /overflow-y: auto/);
+  assert.doesNotMatch(rule(".wf-diff"), /absolute/);
+  assert.ok(css.indexOf(".wf-box.dif:focus-visible") > css.indexOf(".wf-box.dif {"), "focus ring rule after .dif");
+  assert.match(css, /\.wf-box\.dif:focus-visible \{ outline: 2px solid/);
+  assert.ok(css.lastIndexOf(".wf-pkt .wf-btn { min-height: 0; }") > css.lastIndexOf("min-height: 44px"), "pocket compact rule wins by order");
+  // the badge renders inside .wf-bh, before the size label
+  const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4)], selId: null, readOnly: false, overlaps: new Set(), pockets: [], diffs: new Map([["a", "x"]]), onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
+  const h = renderToStaticMarkup(React.createElement(Canvas, props));
+  assert.match(h, /class="wf-bh">.*data-testid="wf-diff-note".*wf-sz">6×4/);
+  // pane host detection: tab strip present = host; none (standalone ?wireframe) = toast path
+  assert.equal(Station.paneHostMounted({ querySelector: (q) => (q.includes("pane-tabs") ? {} : null) }), true);
+  assert.equal(Station.paneHostMounted({ querySelector: () => null }), false);
+  assert.equal(Station.paneHostMounted(null), false);
+  const ssrDiffOff = renderToStaticMarkup(React.createElement(Body, { project: "p", screenId: "settings" }));
+  assert.doesNotMatch(ssrDiffOff, /wf-dban/);
+  const st = readFileSync(new URL("../src/WireframeStation.tsx", import.meta.url), "utf8");
+  assert.match(st, /const diffNote = !yours \|\| diff\.dismissed \? null/); // live count, hidden in riff view
+  assert.doesNotMatch(st, /note: diffToast/); // no snapshot at toggle time
+  assert.match(st, /key=\{`\$\{i\}:\$\{n\}`\}/);
 });
