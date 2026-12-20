@@ -12,7 +12,7 @@ import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import {
-  applyPlain, cockpitTrack, holdTargets, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  applyPlain, cockpitTrack, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
@@ -344,6 +344,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   const revert = owner && project && <RevertToClassic key={project.id} project={project} />;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
+  const exploring = parseExploringLaneKey(selected);
+  const selectedLaneId = exploring && exploring.projectId === project?.id.toLowerCase() ? exploring.laneId : null;
   const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />;
@@ -389,7 +391,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right}
         rail={<ShellV2ProjectRail projects={railProjects} activeId={project?.id ?? null} onProject={onProject} />}
-        status={feed.status} work={work} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
+        status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
     </main> : <>{track}{right}</>}
     {cockpit && <details className="shell-v2-cockpit-menu" onKeyDown={event => {

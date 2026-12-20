@@ -11,16 +11,36 @@ const skip = browserSkipReason({ pw, exe });
 test("Inspector shows lane activity when the project has only exploring lanes", { skip, timeout: 35_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "inspector-test";
-    let lanes = [{ id: "first-look", name: "First look" }, { id: "second-look", name: "Second look" }];
+    const exploringLanes = [
+      { id: "first-look", name: "First look" },
+      { id: "second-look", name: "Second look", state: "done" },
+      ...Array.from({ length: 14 }, (_, index) => ({ id: `explore-${index}`, name: `Explore ${index}` })),
+    ];
+    // The shot keeps the demo Overlord composer and counts its live lanes among the sixteen cards.
+    const shotLaneIds = ["ui-bois", "riffbot", "vibesquad", "bug-chaser", ...exploringLanes.slice(0, 12).map(lane => lane.id)];
+    let lanes = exploringLanes;
+    let showSecond = true;
     const { page } = await openPage({
+      defaultTimeout: 5000,
       url: baseUrl + "/?demo=1&riff=1&team=" + project + "&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: { ...TEAMS_REGISTRY, teams: [
-          ...TEAMS_REGISTRY.teams, { id: project, name: "Inspector test", color: "#b07cf5", lanes },
+          ...TEAMS_REGISTRY.teams.map(team => ({ ...team, lanes: [...team.lanes, ...exploringLanes] })),
+          { id: project, name: "Inspector test", color: "#b07cf5", lanes },
         ] } })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { stages: {
+          vibesquad: Object.fromEntries(shotLaneIds.map(id => [id, { stage: "exploring" }])),
+          [project]: Object.fromEntries(lanes.filter(({ id }) => showSecond || id !== "second-look")
+            .map(({ id }) => [id, { stage: "exploring" }])),
+        } } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/inbox?*", route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: {
+          stale: { built: "80de7725", head: "ac123456", behind: 2 },
+        } })],
         ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
       ],
     });
@@ -33,13 +53,57 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
     assert.equal(await inspector.locator("dt", { hasText: "In flight" }).locator("+ dd").innerText(), "0");
     await inspector.getByRole("button", { name: "Open lane" }).waitFor();
     assert.equal(await inspector.getByTestId("shell-v2-selected-card").count(), 0);
-    const shots = process.env.VS_TEST_D9_SHOTS;
-    if (shots) await inspector.screenshot({ path: join(shots, "cockpit-1920-exploring-inspector.png"), animations: "disabled" });
+    const grid = page.getByTestId("shell-v2-cockpit-grid");
+    const exploring = grid.getByRole("region", { name: "Exploring" });
+    const second = exploring.getByRole("button", { name: /Second look/ });
+    await exploring.getByText("+8 more", { exact: true }).waitFor();
+    await second.click();
+    await inspector.getByRole("heading", { name: "Second look" }).waitFor({ timeout: 5000 });
+    assert.equal(await second.getAttribute("aria-pressed"), "true");
+    assert.equal(await inspector.getByTestId("shell-v2-inspector-lane").getAttribute("data-lane-id"), "second-look");
+    await second.click();
+    await inspector.getByRole("heading", { name: "First look" }).waitFor();
+    assert.equal(await second.getAttribute("aria-pressed"), "false");
+
+    await second.click();
+    showSecond = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await second.waitFor({ state: "detached" });
+    await inspector.getByRole("heading", { name: "First look" }).waitFor();
+    showSecond = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await second.waitFor();
+    assert.equal(await second.getAttribute("aria-pressed"), "false");
 
     lanes = [];
     await page.reload();
     await inspector.getByRole("heading", { name: "No lanes to inspect yet" }).waitFor();
     await inspector.getByText(/Details appear here/).waitFor();
+
+    await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
+    await grid.getByText(/No (scheduled|authorized) work in VibeSquad/).waitFor();
+    await exploring.getByText("+8 more", { exact: true }).waitFor();
+    const dynamicLane = exploring.getByRole("button", { name: /@ui-bois/ });
+    await dynamicLane.click();
+    await inspector.locator('[data-lane-id="ui-bois"]').waitFor();
+    await dynamicLane.click();
+    await inspector.getByRole("heading", { name: "Lane activity" }).waitFor();
+    const stage = grid.getByText("No registered web preview for this project.");
+    await stage.waitFor();
+    await grid.getByText("No recent merges in the project log.").waitFor();
+    assert.equal(await grid.locator("iframe").count(), 0);
+    const notice = page.getByTestId("stale-build-banner");
+    const composer = grid.getByRole("textbox", { name: "Message Overlord" });
+    const shots = process.env.VS_TEST_D9_SHOTS;
+    for (const [width, height] of [[1600, 900], [1920, 1080], [2560, 1369]]) {
+      await page.setViewportSize({ width, height });
+      const toastBox = await notice.boundingBox();
+      const composerBox = await composer.boundingBox();
+      assert.ok(toastBox && composerBox && toastBox.y + toastBox.height <= composerBox.y,
+        `${width}px: build notice clears the composer`);
+      assert.ok(await stage.isVisible() && await inspector.getByRole("heading", { name: "Lane activity" }).isVisible());
+      if (shots) await page.screenshot({ path: join(shots, `cockpit-empty-${width}.png`), animations: "disabled" });
+    }
   });
 });
 

@@ -25,7 +25,7 @@ import { isHubPin, isLive, liveBuddyId, perfectionPin, pinsForSquad, quickBugsCh
 import { formatTimestamp, setPref } from "./prefs";
 import { runCheckin } from "./railCheckin";
 import { skyZonesFor } from "./skyZonesLogic";
-import { saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
+import { countsAsNeedsYou, isHiddenLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
 import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
 import { filterAwakeViews, isViewAsleep, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { TeamFeed } from "./TeamFeed";
@@ -43,7 +43,7 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
-import { spendSummary } from "./shellV2Logic";
+import { exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
@@ -1260,13 +1260,34 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   };
   const cockpit = shellV2 && !!shellProject && !opening && mode === "project" && !projectOverview && overviewTab === "overview"
     && shellProject.id !== UNASSIGNED.id;
-  const autoWork = cockpit && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
+  const exploration = parseExploringLaneKey(shellCardId);
+  const isExploration = exploration !== null;
+  const explorationView = exploration && (!shellProject || shellProject.id.toLowerCase() === exploration.projectId)
+    ? allViews.find(({ team }) => team.id.toLowerCase() === exploration.projectId) : undefined;
+  const explorationLaneView = explorationView?.lanes.find(({ lane }) => lane.id.toLowerCase() === exploration?.laneId);
+  const registeredExplorationLane = explorationView?.team.lanes.find(lane => lane.id.toLowerCase() === exploration?.laneId);
+  const explorationLane = registeredExplorationLane ?? explorationLaneView?.lane;
+  const explorationMembers = explorationLaneView?.members ?? [];
+  const explorationLiveState = explorationMembers.some(countsAsNeedsYou) ? "Needs you"
+    : explorationMembers.some(({ kind, agent }) => kind !== "old-lead" && agent.status === "running" && !agent.archivedAt)
+      ? "Running" : null;
+  const validExploration = !!(exploration && explorationView && explorationLane && explorationLane.state !== "removed"
+    && !isHiddenLane(explorationView.team, explorationLane)
+    && (!laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
+      .some(lane => lane.laneId.toLowerCase() === exploration.laneId)));
+  const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
     work.project.toLowerCase() === shellProject.id.toLowerCase() && (work.state === "blocked" || work.state === "active")) : null;
-  const selectedWork = schedulerFeed.status?.work.find(work => work.workId === shellCardId
+  const selectedWork = exploration ? null : schedulerFeed.status?.work.find(work => work.workId === shellCardId
     && (!shellProject || work.project.toLowerCase() === shellProject.id.toLowerCase())) ?? autoWork ?? null;
+  const selectedCard = validExploration ? shellCardId ?? null : selectedWork?.workId ?? null;
   useEffect(() => {
-    if (cockpit && selectedWork && shellCardId !== selectedWork.workId) setShellCardId(selectedWork.workId);
-  }, [cockpit, selectedWork, shellCardId]);
+    if (isExploration && !validExploration) {
+      setShellCardId(current => current === shellCardId ? null : current);
+    } else if (cockpit && selectedWork && shellCardId !== selectedWork.workId) {
+      setShellCardId(current => current === shellCardId ? selectedWork.workId : current);
+    }
+  }, [cockpit, isExploration, validExploration, selectedWork, shellCardId]);
   const shellProjectLabel = (projectId: string) =>
     allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase())?.team.name || projectId;
   const openShellLane = (projectId: string, laneId: string) => {
@@ -1334,7 +1355,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         ]} onProject={openProjectOverview}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
-        selected={selectedWork?.workId ?? null} work={selectedWork} setSelected={setShellCardId}
+        selected={selectedCard} work={selectedWork} setSelected={setShellCardId}
         cockpit={cockpit ? {
           mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
           exposure,

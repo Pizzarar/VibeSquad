@@ -57,10 +57,17 @@ function LaneInspector({ projectId, owner, status, lanes, selectedLaneId, onOpen
   const activeLanes = new Set(status?.work
     .filter(item => item.project.toLowerCase() === projectKey && item.state === "active")
     .map(item => item.lane.toLowerCase()));
-  const candidates = lanes.flatMap(lane => {
+  const selectedLane = view?.lanes.find(({ lane }) => lane.id.toLowerCase() === selectedLaneId)?.lane;
+  const inspectorLanes = selectedLane && !lanes.some(lane => lane.id.toLowerCase() === selectedLaneId)
+    ? [...lanes, { id: selectedLane.id, name: selectedLane.name || selectedLane.id }] : lanes;
+  const candidates = inspectorLanes.flatMap(lane => {
     const key = lane.id.toLowerCase();
     const definition = team?.lanes.find(item => item.id.toLowerCase() === key);
-    if (team && definition && (isHiddenLane(team, definition) || pinStateOf(definition) !== "pinned")) return [];
+    if (team && definition) {
+      const pinState = pinStateOf(definition);
+      if (isHiddenLane(team, definition) || pinState === "removed"
+        || (pinState === "done" && key !== selectedLaneId)) return [];
+    }
     const laneView = view?.lanes.find(item => item.lane.id.toLowerCase() === key);
     const members = laneView?.members.filter(({ agent }) => !agent.archivedAt) ?? [];
     return [{
