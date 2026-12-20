@@ -57,7 +57,13 @@ stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; 
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
 stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
-writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);\nexport const UNASSIGNED = { id: "_unassigned" };\nexport const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
+writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);
+export const UNASSIGNED = { id: "_unassigned" };
+export const countsAsNeedsYou = (member) =>
+  Boolean(member.attention) && member.attention.tone !== "finished" && member.kind !== "old-lead"
+  && !member.agent.archivedAt && member.agent.status !== "closed";
+export const isHiddenLane = (_team, lane) => lane.hidden === true;
+export const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(join(ROOT, "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 stub("pins.mjs", `export const isHubPin = (p) => Boolean(p.lane.hub); export const pinsForSquad = (v) => ({ pinned: v.pins ?? [], done: [] }); export const isLive = (m) => Boolean(m) && !m.agent.archivedAt && m.agent.status !== "closed"; export const liveBuddyId = (p) => (isLive(p.brainstorm) ? p.brainstorm.agent.id : null); export const quickBugsChipState = (v) => v.bugs ?? { pin: null, leadRunning: false, needsYou: 0 }; export const perfectionPin = () => null;`);
 stub("skyZonesLogic.mjs", "export const skyZonesFor = (v) => v.zones;");
@@ -77,6 +83,7 @@ writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
   BoringDecisionDesk,
+  DecisionDeskWorkspace,
   NewWaiver, ReviewWaivers, PhoneOwnerActions, grantStatus, waiverScope,
   useDecisionScope,
   refreshDecisions,
@@ -147,7 +154,10 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
-stub("shellV2Logic.mjs", `export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
+stub("shellV2Logic.mjs", `
+export const exploringLanes = () => [];
+export const parseExploringLaneKey = () => null;
+export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
 stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
@@ -345,18 +355,23 @@ test("D4 BoringAde wiring: Home is the default and Decision Desk opens from the 
   const baseProps = { views: [v], view: v, onSelectSquad: () => {}, onOpenPin: () => {}, onSpinUpPin: () => {}, onSpinUpOverlord: () => {}, onAddBuddy: () => {}, onNewSquad: () => {}, onSettings: () => {}, onSuccessor: () => {} };
   hs.i = 0;
   const t = BoringApp(baseProps);
-  assert.equal(byId(t, "boring-decisions-view"), null, "bare URL leaves Decision Desk closed");
+  const decisionView = (tree) => {
+    const workspace = walk(tree, (node) => node.type === DecisionDeskWorkspace)[0];
+    assert.ok(workspace, "BoringApp mounts the Decision Desk workspace");
+    return byId(DecisionDeskWorkspace(workspace.props), "boring-decisions-view");
+  };
+  assert.equal(decisionView(t), null, "bare URL leaves Decision Desk closed");
   const decide = byId(t, "boring-decisions-nav");
   assert.ok(decide, "station Decide count is present");
   decide.props.onClick();
   hs.i = 0;
-  assert.ok(byId(BoringApp(baseProps), "boring-decisions-view"));
+  assert.ok(decisionView(BoringApp(baseProps)));
   globalThis.location = { search: "?view=decisions" };
   hs.slots = [];
   hs.i = 0;
   BoringApp(baseProps);
   hs.i = 0;
-  assert.ok(byId(BoringApp(baseProps), "boring-decisions-view"));
+  assert.ok(decisionView(BoringApp(baseProps)));
   assert.equal(byId(t, "boring-project-view"), null);
   assert.deepEqual(boringLandingFromUrl([v], "?view=decisions"), { mode: "decisions", teamId: null });
   assert.deepEqual(boringBreadcrumb({ project: "VibeSquad", mode: "decisions", laneLabel: null, agentLabel: null }), [{ key: "project", label: "Decision Desk" }]);

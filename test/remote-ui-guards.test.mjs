@@ -26,7 +26,7 @@ describe("R2-4 remote UI & module-load guards", () => {
 
   test("remote settings expose routing modes and unpair while local CLI settings stay host-only", () => {
     const app = read("src/App.tsx");
-    assert.match(app, /if \(DEMO \|\| isRemote\(\)\) return;\s*void fetchFirstRunStatus\(\)/);
+    assert.match(app, /useEffect\(\(\) => \{\s*if \(DEMO \|\| isRemote\(\) \|\| !ownerConfirmed \|\| deviceRole !== "owner" \|\| !emptyWorkspace \|\| localStorage\.getItem\(FIRST_RUN_DONE_KEY\)\) return;\s*let current = true;\s*void fetchFirstRunStatus\(\)/);
     assert.match(app, /exposedIps\.length > 0 && !isRemote\(\)/);
     assert.match(app, /updaterStatus\.updateAvailable && \(!isRemote\(\) \|\| isAndroidUserAgent\(\)\)/);
     assert.match(app, /data-testid="sidebar-unpair-btn"/);

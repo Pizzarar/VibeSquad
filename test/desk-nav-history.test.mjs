@@ -60,7 +60,13 @@ writeFileSync(join(dir, "ctxMenuLogic.mjs"), transformSync("ctxMenuLogic.ts", re
 writeFileSync(join(dir, "projectOrder.mjs"), transformSync("projectOrder.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "projectOrder.ts"), "utf8"), { lang: "ts" }).code);
 writeFileSync(join(dir, "crunchMode.mjs"), transformSync("crunchMode.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "crunchMode.ts"), "utf8"), { lang: "ts" }).code);
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
-writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);\nexport const UNASSIGNED = { id: "_unassigned" };\nexport const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
+writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);
+export const UNASSIGNED = { id: "_unassigned" };
+export const countsAsNeedsYou = (member) =>
+  Boolean(member.attention) && member.attention.tone !== "finished" && member.kind !== "old-lead"
+  && !member.agent.archivedAt && member.agent.status !== "closed";
+export const isHiddenLane = (_team, lane) => lane.hidden === true;
+export const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 writeFileSync(join(dir, "condenseReason.mjs"), transformSync("condenseReason.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "condenseReason.ts"), "utf8"), { lang: "ts" }).code);
 stub("panes.mjs", `export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = (...a) => { globalThis.__calls.push(["toggleSplit", ...a]); if (globalThis.__panes) globalThis.__panes = { ...globalThis.__panes, split: !globalThis.__panes.split }; }; export const collapseSplit = (...a) => { globalThis.__calls.push(["collapseSplit", ...a]); const p = globalThis.__panes; if (p) { const r = a[0] === "active" && p.activePane === "right"; const keep = (r ? p.rightActiveId : p.leftActiveId) ?? (r ? p.leftActiveId : p.rightActiveId); globalThis.__panes = { ...p, split: false, activePane: "left", leftActiveId: keep, rightActiveId: null }; } }; export const getPanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false }; export const setActivePane = ${rec("setActivePane")}; export const clearRightPane = ${rec("clearRightPane")}; export const closeTab = ${rec("closeTab")}; export const usePanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false };`);
@@ -95,7 +101,10 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
-stub("shellV2Logic.mjs", `export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
+stub("shellV2Logic.mjs", `
+export const exploringLanes = () => [];
+export const parseExploringLaneKey = () => null;
+export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
 stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
