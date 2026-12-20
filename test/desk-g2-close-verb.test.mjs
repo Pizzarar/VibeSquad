@@ -305,3 +305,41 @@ test("idea-2947: vs log decision --override-caller/--override-lane writes the ty
   }
   assert.equal(teamLog().length, before, "a refused emit writes nothing");
 });
+
+// idea-2992: `vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]`.
+test("idea-2992: vs log decision --override-lanes/--override-until/--override-model writes the standing window record and prints its ref", async () => {
+  const { parseReviewOverrideAuth } = await import("../server/route-override.mjs");
+  const r = await vs(["log", "decision", "bake-off", "--override-lanes", "bk-*", "--override-until", "+4h", "--override-model", "gpt-6.2-sol"], { who: ids.lead });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = r.json();
+  const parsed = parseReviewOverrideAuth(entry.text);
+  assert.ok(parsed && "lanes" in parsed, entry.text);
+  assert.equal(parsed.lanes, "bk-*");
+  assert.equal(parsed.model, "gpt-6.2-sol");
+  assert.equal(parsed.note, "bake-off");
+  assert.ok(r.stderr.includes(`override-auth-ref: ${entry.ts}`), r.stderr);
+  assert.ok(r.stderr.includes(`until ${parsed.until}`), r.stderr);
+
+  const bare = await vs(["log", "decision", "--override-lanes", "bk-*", "--override-until", "+30m"], { who: ids.lead });
+  assert.equal(bare.status, 0, bare.stderr);
+  const bareParsed = parseReviewOverrideAuth(bare.json().text);
+  assert.equal(bareParsed.lanes, "bk-*");
+  assert.equal(bareParsed.model, "");
+  assert.equal(bareParsed.note, "");
+
+  const before = teamLog().length;
+  for (const args of [
+    ["log", "decision", "--override-lanes", "*", "--override-until", "+4h"],
+    ["log", "decision", "--override-lanes", "bk-a-t1", "--override-until", "+4h"],
+    ["log", "decision", "--override-lanes", "bk-*", "--override-until", "+13h"],
+    ["log", "decision", "--override-lanes", "bk-*"],
+    ["log", "decision", "--override-until", "+4h"],
+    ["log", "decision", "--override-caller", ids.worker, "--override-lane", "art", "--override-lanes", "bk-*", "--override-until", "+4h"],
+    ["log", "done", "x", "--override-lanes", "bk-*", "--override-until", "+4h"],
+  ]) {
+    const bad = await vs(args, { who: ids.lead });
+    assert.notEqual(bad.status, 0, args.join(" "));
+    assert.match(bad.stderr, /invalid lanes glob|exceeds 12h cap|override-lanes|cannot mix|decision entries only/, bad.stderr);
+  }
+  assert.equal(teamLog().length, before, "a refused standing emit writes nothing");
+});

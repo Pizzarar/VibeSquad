@@ -177,9 +177,11 @@ export function reviewOverrideAuthMatches(text, caller, lane) {
 
 /**
  * Match either a caller-bound 15-min record or a standing lane-scoped window record (max 12h cap).
- * Returns "caller", "window", or "" (refused).
+ * @param {string} text
+ * @param {{ caller?: string, lane?: string, model?: string, issuedAt?: number, now?: number }} [opts]
+ * @returns {"" | "caller" | "window"}
  */
-export function matchReviewOverrideAuth(text, { caller, lane, model = "", issuedAt, now = Date.now() } = {}) {
+export function matchReviewOverrideAuth(text, { caller = "", lane = "", model = "", issuedAt = NaN, now = Date.now() } = {}) {
   const rec = parseReviewOverrideAuth(text);
   if (!rec || !lane || !Number.isFinite(issuedAt) || issuedAt > now) return "";
   if ("caller" in rec) {
