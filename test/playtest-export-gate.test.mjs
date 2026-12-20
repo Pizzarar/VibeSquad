@@ -79,8 +79,11 @@ const boots = (out, pck) => { const b = run(['--main-pack', pck, '--quit-after',
 const withTmp = (fn) => {
   const out = mkdtempSync(join(tmpdir(), 'vsx-'));
   const tmpProj = join(out, 'godot');
-  cpSync(proj, tmpProj, { recursive: true, filter: (src) => basename(src) !== '.godot' });
-  try { run(['--path', tmpProj, '--import']); fn(out, tmpProj); } finally { rmSync(out, { recursive: true, force: true }); }
+  try {
+    cpSync(proj, tmpProj, { recursive: true, filter: (src) => basename(src) !== '.godot' });
+    run(['--path', tmpProj, '--import']);
+    fn(out, tmpProj);
+  } finally { rmSync(out, { recursive: true, force: true }); }
 };
 
 test('Release (text) has no vs_playtest paths and boots; Playtest keeps the addon', { skip }, () => withTmp((out, tmpProj) => {
