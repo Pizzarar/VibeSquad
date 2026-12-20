@@ -860,7 +860,7 @@ function handleTeams(req, res, rootDir, opts = {}) {
   });
 }
 
-// B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder),
+// B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder | groupProjects),
 // a controller op (setLaneController | setProjectController {teamId, controller}: One Chat W2-2 project default, lane
 // overrides win | revertAllControllers {teamId}: One Chat W2-1/W2-2, every lane effectively classic in one write),
 // applied to the current registry under the teams.json lock. A faulted registry (case-colliding ids) refuses every op
@@ -2031,7 +2031,7 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   const body = { ok: false, error: String(e?.message ?? e) };
-  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE"].includes(e?.code)) body.code = e.code;
+  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP"].includes(e?.code)) body.code = e.code;
   if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
 }
@@ -3999,7 +3999,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleDesktopUpdateJson(req, res, rootDir);
     }
     if (!path.startsWith("/__vibesquad/")) return next?.();
-    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, testerTeams: null, ...(opts.backend ? { backend: opts.backend } : {}) });
+    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, rootDir, testerTeams: null, ...(opts.backend ? { backend: opts.backend } : {}) });
     if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return handleSchedulesApi(req, res, { readBody, sendJson });
     // idea-343: gh-repos / gh-clone (git-api NO_CWD_ACTIONS) need the owner, by the same gate as every git route and as runner
     // spawn above: GET gh-repos is a gated read (isGatedRead -> isGitPath), POST gh-clone a write, so a local-token owner,
@@ -4247,7 +4247,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (path === "/api/teams" || path === "/__vibesquad/teams") return handleTesterTeams(req, res, ctx);
     if (path.startsWith("/__vibesquad/runner/")) {
-      return handleRunnerApi(req, res, { readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson, caller, backend, testerTeams: () => testerTeamsOf(caller, rootDir) });
+      return handleRunnerApi(req, res, { readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson, caller, backend, rootDir, testerTeams: () => testerTeamsOf(caller, rootDir) });
     }
     if (path === "/__vibesquad/tester/report") return handleTesterReport(req, res, ctx);
     if (path === "/__vibesquad/tester/thread") return handleTesterThread(req, res, ctx);

@@ -3,6 +3,7 @@
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { callerOf } from "./auth.mjs";
+import { assertTeamCanStart } from "./teams-file.mjs";
 import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -62,7 +63,7 @@ export async function runnerStatus() {
  * An agent caller is forwarded to the runner as that agent ({ id, token }), so the runner's scope rules decide (team, parent,
  * role, protected meta); `owner: true` on input is only ever set for the owner. The body can never name the caller.
  */
-export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null }) {
+export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir }) {
   // E6a: a bug-tester device never reaches the owner/agent code below (deny-by-default, its own scoped handler).
   if (caller?.kind === "tester") return handleTesterRunnerApi(req, res, { readBody, sendJson, backend, caller, testerTeams });
   const agent = caller?.kind === "agent" ? { id: caller.id, token: caller.token } : null;
@@ -167,8 +168,16 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
         else if (action === "archive") await backend.archiveAgent(id, as);
         else if (action === "unarchive") await backend.unarchiveAgent(id, as);
         else if (action === "resume") {
+          if (agent) {
+            const { agent: target } = await backend.fetchAgent(id);
+            if (!target) return sendJson(res, 404, { error: "no such agent" });
+            const targetTeam = target.labels?.team;
+            if (caller.team) assertTeamCanStart(caller.team, rootDir);
+            if (targetTeam && targetTeam !== caller.team) assertTeamCanStart(targetTeam, rootDir);
+          }
           // Reopens a lost/parked agent in place (same id and history); status stays "closed" when it is not resumable.
-          return sendJson(res, 200, { ok: true, agent: await backend.refreshAgent(id, as) });
+          const resumeAs = agent ? { caller: { ...as.caller, viaServer: true } } : as;
+          return sendJson(res, 200, { ok: true, agent: await backend.refreshAgent(id, resumeAs) });
         }
         else if (action === "meta") await backend.updateAgent(id, body, as);
         else if (action === "config") {

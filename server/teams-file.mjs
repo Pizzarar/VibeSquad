@@ -23,14 +23,17 @@ let teamsTmpSeq = 0;
 // ---- B11a: project folders + Active/Asleep (docs/lanes/boring-mode) ----
 // A folder is `{ name, asleep }` at the top level of teams.json; a team joins one with `team.folder = <name>`. A team in an
 // asleep folder gets no automated wakes (idle kicks, schedules, watch pings, tester-card delivery, token nudges, restart
-// drain asks). Nothing is killed on sleep and owner-typed messages always go through. No `folders` key = one asleep Backlog.
+// drain asks). Nothing is killed on sleep and owner-typed messages always go through. Keep the legacy Backlog seed alongside permanent Sleep.
 
-export const DEFAULT_FOLDERS = Object.freeze([Object.freeze({ name: "Backlog", asleep: true })]);
+const SLEEP_FOLDER = Object.freeze({ name: "Sleep", asleep: true });
+export const DEFAULT_FOLDERS = Object.freeze([Object.freeze({ name: "Backlog", asleep: true }), SLEEP_FOLDER]);
 
 /** The folder list of a parsed teams.json (or `{ folders }`): its own when it has one, else a fresh copy of the default. */
 export function foldersOf(data) {
-  if (Array.isArray(data?.folders)) return data.folders;
-  return DEFAULT_FOLDERS.map((f) => ({ ...f }));
+  if (!Array.isArray(data?.folders)) return DEFAULT_FOLDERS.map((f) => ({ ...f }));
+  const folders = data.folders.map(f => f?.name === SLEEP_FOLDER.name ? { ...SLEEP_FOLDER } : f);
+  if (!folders.some(f => f?.name === SLEEP_FOLDER.name)) folders.push({ ...SLEEP_FOLDER });
+  return folders;
 }
 
 const lc = (v) => String(v ?? "").trim().toLowerCase();
@@ -117,6 +120,14 @@ export function isTeamAsleep(teamOrId, cfg = {}) {
   return Boolean(folder?.asleep);
 }
 
+/** Share the B11a rule with new-agent admission, which also covers Classic roles. */
+export function assertTeamCanStart(team, rootDir) {
+  const cfg = readTeamsConfig(rootDir);
+  if (!isTeamAsleep(team, cfg)) return;
+  throw Object.assign(new Error(`TEAM_ASLEEP: ${team} is in a sleeping folder. Move the project out of Sleep or wake its custom folder to start work.`),
+    { code: "TEAM_ASLEEP", status: 409, spawnRefused: true });
+}
+
 /** Lowercased ids of every asleep team in `cfg` (`{ teams, folders }`). */
 export function asleepTeamIds(cfg = {}) {
   const out = new Set();
@@ -150,7 +161,7 @@ export function readTeamsConfig(rootDir = REPO_ROOT) {
 /** Throws on a folders array the registry can't safely hold: `{ name, asleep }`, names trimmed, non-empty and unique. */
 export function validateFoldersBody(folders) {
   if (!Array.isArray(folders)) throw new Error("folders must be an array");
-  if (folders.length > MAX_FOLDERS) throw new Error("too many folders");
+  if (folders.filter(f => f?.name !== SLEEP_FOLDER.name).length > MAX_FOLDERS) throw new Error("too many folders");
   const seen = new Set();
   for (const f of folders) {
     if (!f || typeof f !== "object" || Array.isArray(f)) throw new Error("each folder must be an object");
@@ -333,7 +344,7 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
 /**
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
- * | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
+ * | setTeamFolder {teamId, folder|null} | groupProjects {name, teamId, targetId} | setDirection {teamId, direction}
  * | setLaneController {teamId, laneId, controller: classic | one-chat | null} | setProjectController {teamId, controller}
  * | revertAllControllers {teamId}; optional `revision` is checked like a PUT.
  * Returns `{ status, file, prevTeams, body }` (400 bad op or malformed revision, 404 unknown folder/team, 409 duplicate
@@ -468,7 +479,23 @@ export function applyFolderOp(op, teams, folders) {
   const bad = (status, error) => ({ status, error });
   // Called directly (not via planTeamsPatch) on an ambiguous id: refuse like the registry boundary, never guess a row.
   const ambiguous = (hit) => ({ ...registryFault(teams), error: `teamId ${op.teamId} matches several Squads by case (${hit.ids.join(", ")})` });
+  if (name === SLEEP_FOLDER.name && ["renameFolder", "deleteFolder", "setFolderAsleep"].includes(op.op)) {
+    return bad(400, "Sleep is permanent. Move projects out of Sleep to wake them.");
+  }
   switch (op.op) {
+    case "groupProjects": {
+      if (!name) return bad(400, "name is required");
+      if (has(name)) return bad(409, `folder ${name} already exists`);
+      const first = resolveTeam(teams, op.teamId);
+      const second = resolveTeam(teams, op.targetId);
+      if (first.kind === "ambiguous" || second.kind === "ambiguous") return registryFault(teams);
+      if (first.kind !== "found" || second.kind !== "found") return bad(404, "Both projects must exist");
+      if (first.team === second.team) return bad(400, "Choose two different projects");
+      return {
+        teams: teams.map(t => t === first.team || t === second.team ? { ...t, folder: name } : t),
+        folders: [...folders, { name, asleep: false }],
+      };
+    }
     case "createFolder": {
       if (!name) return bad(400, "name is required");
       if (op.asleep !== undefined && typeof op.asleep !== "boolean") return bad(400, "asleep must be a boolean");

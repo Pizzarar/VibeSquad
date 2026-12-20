@@ -27,6 +27,7 @@ import { addWatch, createWatchEngine } from "../server/watch-sets.mjs";
 import { dropAsleepLeads, stepRequest } from "../server/restart-request.mjs";
 import { _deliverTesterCardForTest, createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { readInboxCards, writeInboxCards } from "../server/inbox.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { LEGACY_USER_TYPE } from "../server/user-settings.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
@@ -92,11 +93,11 @@ test("isTeamAsleep: unfoldered, active folder, asleep folder, unknown folder/tea
     assert.equal(fn("e", { teams }), true, "no folders key: the default Backlog is asleep");
     assert.equal(fn("e", cfg), false, "explicit folders without Backlog: unknown = awake");
   }
-  assert.deepEqual(DEFAULT_FOLDERS, [{ name: "Backlog", asleep: true }]);
+  assert.deepEqual(DEFAULT_FOLDERS, [{ name: "Backlog", asleep: true }, { name: "Sleep", asleep: true }]);
   const a = foldersOf({});
   a.push({ name: "x", asleep: false });
-  assert.deepEqual(foldersOf({}), [{ name: "Backlog", asleep: true }], "fresh copy each call");
-  assert.deepEqual(foldersOfTs(null), [{ name: "Backlog", asleep: true }]);
+  assert.deepEqual(foldersOf({}), DEFAULT_FOLDERS, "fresh copy each call");
+  assert.deepEqual(foldersOfTs(null), DEFAULT_FOLDERS);
   assert.deepEqual([...asleepTeamIds(cfg)], ["c"]);
 });
 
@@ -145,7 +146,7 @@ test(
     assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), true);
     let r = await writeTeamsRegistryAsync({ teams: [{ id: "a", folder: "Backlog" }], folders: [{ name: "Backlog", asleep: false }] }, repo);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body.folders, [{ name: "Backlog", asleep: false }]);
+    assert.deepEqual(r.body.folders, [{ name: "Backlog", asleep: false }, { name: "Sleep", asleep: true }]);
     assert.equal(isTeamAsleep("a", readTeamsConfig(repo)), false, "cache invalidated by the write");
     r = await writeTeamsRegistryAsync({ teams: [{ id: "a", folder: "Backlog" }, { id: "b" }] }, repo);
     assert.equal(r.status, 200);
@@ -167,12 +168,12 @@ test(
         fetch(`${base}/api/teams`, { method: "PATCH", headers, body: JSON.stringify(body) });
       const get = await fetch(`${base}/api/teams`, { headers: ownerHeaders() });
       const g = await get.json();
-      assert.deepEqual(g.folders, [{ name: "Backlog", asleep: true }], "GET carries the default folders");
+      assert.deepEqual(g.folders, DEFAULT_FOLDERS, "GET carries the default folders");
 
       let r = await patch({ op: "createFolder", name: "Active" });
       assert.equal(r.status, 200);
       let body = await r.json();
-      assert.deepEqual(body.folders, [{ name: "Backlog", asleep: true }, { name: "Active", asleep: false }]);
+      assert.deepEqual(body.folders, [...DEFAULT_FOLDERS, { name: "Active", asleep: false }]);
       assert.equal((await patch({ op: "createFolder", name: "Active" })).status, 409, "duplicate");
       assert.equal((await patch({ op: "createFolder", name: "" })).status, 400);
 
@@ -202,7 +203,7 @@ test(
       body = await r.json();
       assert.equal(r.status, 200);
       assert.equal("folder" in body.teams[0], false, "teams in a deleted folder are unfoldered");
-      assert.deepEqual(body.folders, [{ name: "Backlog", asleep: true }]);
+      assert.deepEqual(body.folders, DEFAULT_FOLDERS);
 
       assert.equal((await patch({ op: "createFolder", name: "Z", revision: "0".repeat(40) })).status, 409, "stale revision");
 
@@ -457,7 +458,8 @@ function withDutiesEnv(fn) {
 function dutiesHarness(sb, agents, sleep) {
   const sent = [];
   const on = new Map();
-  const server = { before: () => () => {}, on: (name, fn) => (on.set(name, fn), () => on.delete(name)) };
+  const before = new Map();
+  const server = { before: (name, fn) => (before.set(name, fn), () => before.delete(name)), on: (name, fn) => (on.set(name, fn), () => on.delete(name)) };
   const stop = createPlugin({
     startWatcher: false,
     briefRoot: sb.dir,
@@ -491,7 +493,7 @@ function dutiesHarness(sb, agents, sleep) {
     stop.scanLogs(false);
   };
   const turnEnded = (agent, kind = "completed") => on.get("agent.turn_ended")({ agent, turnId: `t-${++n}`, outcome: { kind } }, { paseo });
-  return { stop, sent, on, paseo, watch: stop.watchSets, writeLog, turnEnded };
+  return { stop, sent, on, before, paseo, watch: stop.watchSets, writeLog, turnEnded };
 }
 
 test(
@@ -596,3 +598,113 @@ test(
     }
   }),
 );
+
+test("Sleep refuses agent.create and admits the same request after moving out", withDutiesEnv(async sb => {
+  const h = dutiesHarness(sb, new Map(), { asleep: false });
+  try {
+    const create = h.before.get("agent.create");
+    const request = () => ({ config: { title: "Sleep fixture", cwd: DUTIES_CWD, provider: "claude" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "utility" } });
+    const admit = async () => {
+      let cleanup;
+      await create({ request: request(), onDispatch: settle => { cleanup = settle; } });
+      await cleanup?.();
+    };
+    await admit();
+    const parked = await patchTeamsRegistryAsync({ op: "setTeamFolder", teamId: "vibesquad", folder: "Sleep" }, sb.dir);
+    assert.equal(parked.status, 200);
+    await assert.rejects(() => create({ request: request() }), { code: "TEAM_ASLEEP", status: 409 });
+    assert.equal((await patchTeamsRegistryAsync({ op: "setTeamFolder", teamId: "vibesquad", folder: null }, sb.dir)).status, 200);
+    await admit();
+  } finally {
+    h.stop();
+  }
+}));
+
+test("spawn admission refuses an authenticated sleeping agent targeting an awake Squad", withDutiesEnv(async sb => {
+  const teamsFile = join(sb.home, "teams.json");
+  const registry = readJson(teamsFile);
+  registry.teams.push({ id: "garden", name: "Garden", folder: "Sleep" });
+  writeJson(teamsFile, registry);
+
+  const h = dutiesHarness(sb, new Map(), { asleep: false });
+  try {
+    const create = h.before.get("agent.create");
+    const admit = async (caller) => {
+      let cleanup;
+      try {
+        await create({
+          request: {
+            config: { title: "Sleep fixture", cwd: DUTIES_CWD, provider: "claude" },
+            labels: { team: "vibesquad", lane: "vibesquad", role: "utility" },
+          },
+          reviewCaller: async () => caller,
+          onDispatch: settle => { cleanup = settle; },
+        });
+      } finally {
+        await cleanup?.();
+      }
+    };
+    await admit({ kind: "owner" });
+    const sleepingCaller = { kind: "agent", id: "rn-fixture", role: "lead", team: "garden", lane: "garden" };
+    await assert.rejects(() => admit(sleepingCaller), { code: "TEAM_ASLEEP", status: 409 });
+  } finally {
+    h.stop();
+  }
+}));
+
+test("runner resume observes Sleep for agents and permits explicit owner resumes", withEnv(async ({ repo, teamsFile }) => {
+  writeJson(teamsFile, { teams: [{ id: "garden", folder: "Sleep" }, { id: "vibesquad" }] });
+  const id = "rn-worker";
+  const activeCaller = { kind: "agent", id: "rn-lead", team: "vibesquad", token: "fixture" };
+  const sleepingCaller = { ...activeCaller, team: "garden" };
+  const resumes = [];
+  const resume = (caller, team) => {
+    const target = { id, labels: { team } };
+    const backend = {
+      fetchAgent: async targetId => {
+        assert.equal(targetId, id);
+        return { agent: target };
+      },
+      refreshAgent: async (targetId, as) => {
+        resumes.push({ targetId, as });
+        return target;
+      },
+    };
+    return handleRunnerApi({ method: "POST", url: `/__vibesquad/runner/agents/${id}/resume` }, {}, {
+      caller, backend, rootDir: repo, readBody: async () => ({}),
+      sendJson: (_res, status, body) => ({ status, body }),
+    });
+  };
+
+  for (const [caller, team] of [[sleepingCaller, "garden"], [activeCaller, "garden"], [sleepingCaller, "vibesquad"]]) {
+    const refused = await resume(caller, team);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "TEAM_ASLEEP");
+  }
+  assert.deepEqual(resumes, []);
+  assert.equal((await resume(activeCaller, "vibesquad")).status, 200);
+  assert.equal((await resume({ kind: "owner" }, "garden")).status, 200);
+  assert.deepEqual(resumes, [
+    { targetId: id, as: { caller: { id: activeCaller.id, token: activeCaller.token, viaServer: true } } },
+    { targetId: id, as: {} },
+  ]);
+}));
+
+test("Sleep stays asleep and grouping is atomic under the registry revision", withEnv(async ({ repo, teamsFile }) => {
+  writeJson(teamsFile, { teams: [{ id: "a" }, { id: "b" }], folders: [{ name: "Sleep", asleep: false }] });
+  assert.deepEqual(readTeamsConfig(repo).folders, [{ name: "Sleep", asleep: true }]);
+  for (const edit of [
+    { op: "deleteFolder" }, { op: "renameFolder", newName: "Elsewhere" }, { op: "setFolderAsleep", asleep: false },
+  ]) {
+    assert.equal((await patchTeamsRegistryAsync({ ...edit, name: "Sleep" }, repo)).status, 400);
+  }
+  const first = await patchTeamsRegistryAsync({ op: "setTeamFolder", teamId: "a", folder: "Sleep" }, repo);
+  const group = { op: "groupProjects", name: "Games", teamId: "a", targetId: "b", revision: first.body.revision };
+  assert.equal((await patchTeamsRegistryAsync({ ...group, targetId: "missing" }, repo)).status, 404);
+  assert.equal(readTeamsConfig(repo).teams[0].folder, "Sleep");
+  const result = await patchTeamsRegistryAsync(group, repo);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body.teams.map(team => team.folder), ["Games", "Games"]);
+  assert.equal((await patchTeamsRegistryAsync(group, repo)).status, 409);
+}));

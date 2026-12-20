@@ -368,6 +368,10 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         return json(res, 202, { ok: true, ...pos, ...(senderId ? { senderId } : {}) });
       }
       if (parts[2] === 'resume' && req.method === 'POST') {
+        // Agent resumes must pass the VS server's Sleep checks and still run with agent scope here.
+        if (isAgent && !(token && tokenMatches(req.headers.authorization, token))) {
+          return forbid(res, `${caller.id}: resume via the VS server (POST /__vibesquad/runner/agents/:id/resume)`);
+        }
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         if (!scoped(res, caller, 'resume', id)) return;
         if (!await runner.resume(id)) return json(res, 409, { error: 'agent cannot be resumed' });

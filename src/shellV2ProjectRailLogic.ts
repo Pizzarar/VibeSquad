@@ -6,6 +6,7 @@ export type RailProject = {
   id: string;
   name: string;
   color: string;
+  folder?: string;
   needsYou: number;
   state: "asleep" | "on hold" | "building" | "idle";
 };
@@ -22,11 +23,11 @@ export function projectRailItems(
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   return views.map(view => {
-    const { id, name, color, direction } = view.team;
+    const { id, name, color, direction, folder } = view.team;
     const key = id.toLowerCase();
     const held = scheduler?.projects[key]?.held ?? Boolean(direction?.hold);
     const state = isViewAsleep(view, folders) ? "asleep" : held ? "on hold" : view.running ? "building" : "idle";
-    return { id, name: name || id, color, needsYou: counts.get(key) ?? 0, state };
+    return { id, name: name || id, color, folder, needsYou: counts.get(key) ?? 0, state };
   });
 }
 

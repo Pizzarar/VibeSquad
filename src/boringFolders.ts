@@ -28,6 +28,7 @@ export function partitionViews(views: TeamView[], folders: FolderDef[], stat: (v
 }
 
 export type FolderOp =
+  | { op: "groupProjects"; name: string; teamId: string; targetId: string }
   | { op: "createFolder"; name: string; asleep?: boolean }
   | { op: "renameFolder"; name: string; newName: string }
   | { op: "deleteFolder"; name: string }

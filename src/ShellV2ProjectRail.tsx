@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
+import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
 import { useOpenDecisions } from "./BoringDecisionDesk";
 import { setPref } from "./prefs";
 import { useProposalCounts } from "./proposalCounts";
@@ -38,8 +40,24 @@ function RailDecide() {
   );
 }
 
-export function ShellV2ProjectRail({ projects, activeId, onProject, onNewProject }: {
+const COLLAPSED_KEY = "vs.rail.collapsedFolders";
+const TOP_LEVEL = "";
+type FolderDialog =
+  | { kind: "move"; project: RailProject }
+  | { kind: "create"; pair?: [RailProject, RailProject] }
+  | { kind: "manage"; folder: FolderDef };
+
+function readCollapsed(): Record<string, boolean> {
+  try {
+    const value = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "{}");
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {}
+  return {};
+}
+
+export function ShellV2ProjectRail({ projects, folders, activeId, onProject, onNewProject }: {
   projects: RailProject[];
+  folders: FolderDef[];
   activeId: string | null;
   onProject: (id: string) => void;
   onNewProject?: () => void;
@@ -53,7 +71,29 @@ export function ShellV2ProjectRail({ projects, activeId, onProject, onNewProject
   const nextTheme = theme === "dark" ? "light" : "dark";
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
-  const hasProjects = projects.length > 0;
+  const canEdit = role === "owner" && !readOnly;
+  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [dialog, setDialog] = useState<FolderDialog | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const saving = useRef(false);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const dragId = useRef<string | null>(null);
+  const isCollapsed = (name: string) => Object.hasOwn(collapsed, name) ? collapsed[name] === true : name === SLEEP_FOLDER_NAME;
+  const rememberCollapsed = (next: Record<string, boolean>) => {
+    setCollapsed(next);
+    try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next)); } catch {}
+  };
+  const openDialog = (next: FolderDialog) => {
+    if (!canEdit || saving.current) return;
+    setError("");
+    setDialog(next);
+  };
+  useEffect(() => {
+    if (canEdit && dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
+  }, [canEdit, dialog]);
+  const hasProjects = projects.length > 0 || folders.length > 0;
   useEffect(() => {
     if (!list.current || !end.current) return;
     const observer = new IntersectionObserver(([entry]) => setMoreBelow(!entry.isIntersecting), {
@@ -74,53 +114,230 @@ export function ShellV2ProjectRail({ projects, activeId, onProject, onNewProject
   }, [hasProjects]);
   if (!hasProjects) return null;
   const active = projects.find(project => project.id === activeId);
-  const tabId = projects.find(project => project.id === focusedId)?.id ?? active?.id ?? projects[0].id;
+  const groups = folders.map(folder => ({ folder, members: projects.filter(project => project.folder === folder.name) }));
+  const topLevel = projects.filter(project => !folders.some(folder => folder.name === project.folder));
+  const visible = [...topLevel, ...groups.flatMap(({ folder, members }) => isCollapsed(folder.name) ? [] : members)];
+  const tabId = visible.find(project => project.id === focusedId)?.id
+    ?? visible.find(project => project.id === activeId)?.id ?? visible[0]?.id;
+
+  const save = async (op: FolderOp, after?: () => void) => {
+    if (!canEdit || saving.current) return;
+    saving.current = true;
+    setPending(true);
+    setError("");
+    try {
+      // Bind the update to the registry the rail rendered. On failure reload before the owner retries.
+      const { revision } = snapshotTeams();
+      if (revision === "unknown") {
+        await refreshTeams();
+        setError("Project settings were refreshed. Try again.");
+        return;
+      }
+      const result = await patchTeamsFolder(op, revision);
+      if (!result.ok) {
+        await refreshTeams();
+        setError(result.error || "Could not update project folders.");
+        return;
+      }
+      after?.();
+      dialogRef.current?.close();
+    } finally {
+      saving.current = false;
+      setPending(false);
+    }
+  };
+
+  const move = (project: RailProject, folder: string | null) => {
+    if ((project.folder ?? null) === folder) {
+      dialogRef.current?.close();
+      return;
+    }
+    void save({ op: "setTeamFolder", teamId: project.id, folder }, () => setLastFolder(project.id, project.folder ?? null));
+  };
+
+  const stopDrag = () => {
+    dragId.current = null;
+    setDragging(null);
+  };
+  const dropTarget = (receive: (project: RailProject) => void, targetId?: string) => ({
+    onDragOver: (event: DragEvent) => {
+      if (!canEdit || !dragId.current || dragId.current === targetId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = "move";
+    },
+    onDrop: (event: DragEvent) => {
+      if (!canEdit || !dragId.current || dragId.current === targetId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const project = projects.find(item => item.id === dragId.current);
+      stopDrag();
+      if (project) receive(project);
+    },
+  });
+
+  const submitFolder = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!dialog) return;
+    const values = new FormData(event.currentTarget);
+    if (dialog.kind === "move") {
+      move(dialog.project, String(values.get("folder") ?? "") || null);
+      return;
+    }
+    const name = String(values.get("name") ?? "").trim();
+    if (!name) return;
+    if (dialog.kind === "create") {
+      const [project, target] = dialog.pair ?? [];
+      void save(project && target ? { op: "groupProjects", name, teamId: project.id, targetId: target.id }
+        : { op: "createFolder", name });
+      return;
+    }
+    const from = dialog.folder.name;
+    if (name === from) {
+      dialogRef.current?.close();
+      return;
+    }
+    void save({ op: "renameFolder", name: from, newName: name }, () => {
+      migrateLastFolder(from, name);
+      const next = { ...collapsed, [name]: isCollapsed(from) };
+      delete next[from];
+      rememberCollapsed(next);
+    });
+  };
+
+  const renderProject = (project: RailProject) => {
+    const { id, name, needsYou, state } = project;
+    const color = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(project.color) ? project.color : "#b9a2ff";
+    const mark = marks.get(id.toLowerCase());
+    const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
+    const status = state[0].toUpperCase() + state.slice(1);
+    const title = `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
+    const label = `${name}, ${needsYou} need you, ${state}`;
+    const targetFolder = folders.find(folder => folder.name === project.folder);
+    return (
+      <div className="shell-v2-rail-project" key={id}>
+        <button type="button" aria-current={id === active?.id ? "true" : undefined}
+          aria-label={label} title={title} tabIndex={id === tabId ? 0 : -1} data-state={state} data-rail-project={id}
+          draggable={canEdit && !pending}
+          onDragStart={event => {
+            if (!canEdit || saving.current) { event.preventDefault(); return; }
+            event.dataTransfer.setData("text/plain", id);
+            event.dataTransfer.effectAllowed = "move";
+            dragId.current = id;
+            setDragging(id);
+          }}
+          onDragEnd={stopDrag}
+          {...dropTarget(source => targetFolder ? move(source, targetFolder.name) :
+            openDialog({ kind: "create", pair: [source, project] }), id)}
+          onContextMenu={event => {
+            if (!canEdit) return;
+            event.preventDefault();
+            openDialog({ kind: "move", project });
+          }}
+          onFocus={() => setFocusedId(id)} onClick={() => onProject(id)}
+          onKeyDown={event => {
+            if (canEdit && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+              event.preventDefault();
+              openDialog({ kind: "move", project });
+              return;
+            }
+            const next = nextRailIndex(event.key, visible.indexOf(project), visible.length);
+            if (next === null) return;
+            event.preventDefault();
+            list.current?.querySelectorAll<HTMLButtonElement>("[data-rail-project]")[next]?.focus();
+          }}>
+          <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
+            <span className="shell-v2-rail-icon">
+              {mark ? <RailMark rows={mark} color={color} size={26} /> :
+                <span className="shell-v2-rail-initial" style={{ backgroundColor: color, color: inkFor(color) }}>
+                  {initials(name)}
+                </span>}
+            </span>
+            <span className="shell-v2-rail-dot" />
+            {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
+          </span>
+          <span className="shell-v2-rail-name">{shortName}</span>
+          <span className="shell-v2-rail-state">{state}</span>
+        </button>
+        {canEdit && <button type="button" className="shell-v2-rail-action" aria-label={`Move ${name} to folder…`}
+          title="Move to folder…" onClick={() => openDialog({ kind: "move", project })}>⋯</button>}
+      </div>
+    );
+  };
+
   return (
     <nav className="shell-v2-project-rail" aria-label="Projects"
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(null); }}>
       <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="#b9a2ff" size={32} /></span>
       <div className="shell-v2-rail-scroll" data-more-below={moreBelow || undefined}>
         <div className="shell-v2-rail-projects" ref={list}>
-          {projects.map((project, index) => {
-            const { id, name, needsYou, state } = project;
-            const color = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(project.color) ? project.color : "#b9a2ff";
-            const mark = marks.get(id.toLowerCase());
-            const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
-            const status = state[0].toUpperCase() + state.slice(1);
-            const title = `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
-            const label = `${name}, ${needsYou} need you, ${state}`;
+          {topLevel.map(renderProject)}
+          {groups.map(({ folder, members }) => {
+            const closed = isCollapsed(folder.name);
+            const count = members.length;
+            const attention = !folder.asleep && members.some(project => project.needsYou || project.state === "on hold");
+            const label = `${folder.name} folder, ${count} ${count === 1 ? "project" : "projects"}${folder.asleep ? ". Projects cannot wake automatically or start work" : ""}`;
             return (
-              <button key={id} type="button" aria-current={id === active?.id ? "true" : undefined}
-                aria-label={label} title={title} tabIndex={id === tabId ? 0 : -1} data-state={state}
-                onFocus={() => setFocusedId(id)} onClick={() => onProject(id)}
-                onKeyDown={event => {
-                  const next = nextRailIndex(event.key, index, projects.length);
-                  if (next === null) return;
-                  event.preventDefault();
-                  event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
-                }}>
-                <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
-                  <span className="shell-v2-rail-icon">
-                    {mark ? <RailMark rows={mark} color={color} size={26} /> :
-                      <span className="shell-v2-rail-initial" style={{ backgroundColor: color, color: inkFor(color) }}>
-                        {initials(name)}
-                      </span>}
+              <div key={folder.name} className="shell-v2-rail-folder" data-asleep={folder.asleep || undefined}
+                data-open={!closed || undefined} data-drop={Boolean(canEdit && dragging) || undefined}
+                {...dropTarget(project => move(project, folder.name))}>
+                <button type="button" className="shell-v2-rail-folder-toggle" title={label} aria-label={label}
+                  aria-expanded={!closed} data-active-child={closed && members.some(project => project.id === activeId) || undefined}
+                  onClick={() => rememberCollapsed({ ...collapsed, [folder.name]: !closed })}>
+                  <span className="shell-v2-rail-folder-tile" aria-hidden="true">
+                    {folder.asleep ? "☾" : closed && count > 0
+                      ? <span className="shell-v2-rail-mini-grid">{members.slice(0, 4).map(project => <span key={project.id}>{initials(project.name)}</span>)}</span>
+                      : closed ? "▸" : "▾"}
+                    {attention && <span className="shell-v2-rail-folder-dot" />}
                   </span>
-                  <span className="shell-v2-rail-dot" />
-                  {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
-                </span>
-                <span className="shell-v2-rail-name">{shortName}</span>
-                <span className="shell-v2-rail-state">{state}</span>
-              </button>
+                  <span className="shell-v2-rail-name">{folder.name} · {count}</span>
+                </button>
+                {canEdit && folder.name !== SLEEP_FOLDER_NAME && <button type="button" className="shell-v2-rail-action"
+                  aria-label={`Manage ${folder.name} folder`} onClick={() => openDialog({ kind: "manage", folder })}>⋯</button>}
+                {!closed && <div className="shell-v2-rail-members">{members.map(renderProject)}</div>}
+              </div>
             );
           })}
           <span className="shell-v2-rail-end" ref={end} aria-hidden="true" />
         </div>
+        {canEdit && dragging && <div className="shell-v2-rail-drop" {...dropTarget(project => move(project, null))}>Top level</div>}
       </div>
+      {canEdit && !dialog && error && <div role="alert" className="shell-v2-rail-error">{error}</div>}
+      {canEdit && dialog && <dialog ref={dialogRef} className="shell-v2-rail-dialog"
+        aria-labelledby="shell-v2-rail-dialog-title" onCancel={event => { if (saving.current) event.preventDefault(); }}
+        onClose={() => { setDialog(null); setError(""); }}>
+        <form onSubmit={submitFolder}>
+          <h2 id="shell-v2-rail-dialog-title">{dialog.kind === "move" ? "Move to folder…" : dialog.kind === "manage" ? "Manage folder" : "New folder"}</h2>
+          {dialog.kind === "move" ? <label>{dialog.project.name}
+            <select name="folder" defaultValue={folders.some(folder => folder.name === dialog.project.folder) ? dialog.project.folder : TOP_LEVEL} autoFocus>
+              <option value={TOP_LEVEL}>Top level</option>
+              {folders.map(folder => <option key={folder.name} value={folder.name}>{folder.name}</option>)}
+            </select>
+          </label> : <label>Folder name
+            <input name="name" defaultValue={dialog.kind === "manage" ? dialog.folder.name : ""} maxLength={64} required autoFocus />
+          </label>}
+          {error && <p role="alert">{error}</p>}
+          <div className="shell-v2-rail-dialog-actions">
+            <button type="button" disabled={pending} onClick={() => dialogRef.current?.close()}>Cancel</button>
+            {dialog.kind === "manage" && <button type="button" disabled={pending} onClick={() => {
+              const { name } = dialog.folder;
+              if (window.confirm(`Delete ${name}? Its projects will move to the top level.`))
+                void save({ op: "deleteFolder", name }, () => {
+                  migrateLastFolder(name);
+                  const next = { ...collapsed };
+                  delete next[name];
+                  rememberCollapsed(next);
+                });
+            }}>Delete folder</button>}
+            <button type="submit" disabled={pending}>{dialog.kind === "move" ? "Move" : dialog.kind === "manage" ? "Rename" : "Create"}</button>
+          </div>
+        </form>
+      </dialog>}
       <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
         {onNewProject && <button type="button" title="New project" aria-label="New project"
           data-testid="shell-v2-new-project-btn" onClick={onNewProject}>+ New</button>}
-        {role === "owner" && !readOnly && <RailDecide />}
+        {canEdit && <button type="button" onClick={() => openDialog({ kind: "create" })}>+ New folder</button>}
+        {canEdit && <RailDecide />}
         <details ref={phoneHint}
           onBlur={event => {
             if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;

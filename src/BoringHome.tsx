@@ -6,7 +6,7 @@ import {
   rememberUndatedResults, saveTryHistory, type HomeTryRow,
 } from "./homePortfolio";
 import { fetchReturnDigest, type ReturnDigest } from "./returnDigest";
-import { refreshTeams, saveTeams, UNASSIGNED, type FolderDef, type TeamDef, type TeamView } from "./teams";
+import { refreshTeams, saveTeams, SLEEP_FOLDER_NAME, UNASSIGNED, type FolderDef, type TeamDef, type TeamView } from "./teams";
 import { getLastFolder, migrateLastFolder, partitionViews, patchTeamsFolder, setLastFolder } from "./boringFolders";
 import { openContextMenu, teamCtxItems } from "./CommandPalette";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
@@ -409,7 +409,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         onClick={() => setShowAllProjects(value => !value)}>{showAllProjects ? "▾ Show fewer" : `▸ +${hiddenProjects} more projects`}</button>}
       {folderGroups.map(({ folder, views: projects, needsYou, err }) => (
         <section key={folder.name} aria-label={folder.name} className="home-folder">
-          <div className="home-folder-controls">
+          {folder.name !== SLEEP_FOLDER_NAME && <div className="home-folder-controls">
             <button type="button" className="home-action" disabled={pending} aria-label={`${folder.name} folder actions`} aria-haspopup="menu"
               onClick={event => openContextMenu(event, [
                 { label: "Rename folder…", run: () => renameFolder(folder) },
@@ -418,7 +418,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
             <button type="button" className="home-action home-folder-action" disabled={pending}
               aria-label={`${folder.asleep ? "Wake" : "Sleep"} folder ${folder.name}`} onClick={() => void update(() =>
                 changeFolder({ op: "setFolderAsleep", name: folder.name, asleep: !folder.asleep }))}>{folder.asleep ? "Wake folder" : "Sleep folder"}</button>
-          </div>
+          </div>}
           <details open={openFolders[folder.name] ?? !folder.asleep} onToggle={event => {
             const expanded = event.currentTarget.open;
             setOpenFolders(current => {

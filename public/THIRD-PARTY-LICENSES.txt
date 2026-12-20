@@ -79,6 +79,8 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 
 - Implemented E4 mechanical worker prefix arm — Thanks to the harness-efficiency conference slate by Carbon (Gemini app pass)
 
+- Implemented collapsible project rail folders — Thanks to **Discord** by `Discord Inc.`
+
 ==============================================================================
 Paseo (the project VibeSquad's agent orchestration was originally built on) - Apache-2.0
 Copyright (c) 2025-present Mohamed Boudra

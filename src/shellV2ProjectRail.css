@@ -195,3 +195,114 @@ html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-badge { inset-i
   background: var(--rail-hover);
   color: var(--rail-text);
 }
+
+.shell-v2-rail-project,
+.shell-v2-rail-folder {
+  position: relative;
+  flex: none;
+  width: min(70px, 100%);
+}
+
+.shell-v2-rail-folder {
+  border: 1px solid var(--rail-line);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--rail-hover) 65%, var(--rail-canvas));
+}
+
+.shell-v2-rail-folder[data-drop]:hover,
+.shell-v2-rail-drop:hover {
+  outline: 2px solid var(--rail-mint);
+  outline-offset: -2px;
+}
+
+.shell-v2-rail-folder[data-asleep] .shell-v2-rail-folder-tile { color: var(--rail-muted); }
+.shell-v2-rail-folder-toggle[data-active-child] { box-shadow: inset 3px 0 var(--rail-mint); }
+.shell-v2-rail-folder-tile {
+  display: grid;
+  place-items: center;
+  position: relative;
+  width: 36px;
+  height: 33px;
+  border-radius: 8px;
+  background: var(--rail-selected);
+  color: var(--rail-text);
+  font-size: 23px;
+}
+
+.shell-v2-rail-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 12px);
+  gap: 2px;
+  font-size: 8px;
+  line-height: 12px;
+  text-align: center;
+}
+
+.shell-v2-rail-mini-grid span { border-radius: 3px; background: var(--rail-canvas); }
+.shell-v2-rail-folder-dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  inset: auto -2px -2px auto;
+  border-radius: 50%;
+  background: var(--rail-amber);
+}
+
+.shell-v2-rail-members { padding: 0 3px 3px 7px; }
+.shell-v2-rail-members .shell-v2-rail-project { width: 100%; }
+.shell-v2-rail-project button[data-state="asleep"] .shell-v2-rail-icon { opacity: .65; }
+html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-action {
+  position: absolute;
+  inset: 1px 1px auto auto;
+  width: 24px;
+  min-height: 24px;
+  padding: 1px;
+  justify-content: center;
+  line-height: 1;
+  background: var(--rail-canvas);
+  color: var(--rail-label);
+  opacity: 0;
+}
+
+html[data-vibe="boring"] .shell-v2-rail-projects :is(.shell-v2-rail-project, .shell-v2-rail-folder):hover > button.shell-v2-rail-action,
+html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-action:focus-visible { opacity: 1; }
+@media (hover: none) {
+  html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-action { opacity: 1; }
+}
+
+.shell-v2-rail-drop,
+.shell-v2-rail-error {
+  flex: none;
+  max-width: 100%;
+  padding: 4px;
+  border: 1px dashed var(--rail-line);
+  border-radius: 5px;
+  color: var(--rail-label);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.shell-v2-rail-drop { position: absolute; inset: auto 4px 0; z-index: 2; background: var(--rail-canvas); }
+.shell-v2-rail-dialog {
+  width: min(360px, calc(100% - max(16px, env(safe-area-inset-left)) - max(16px, env(safe-area-inset-right))));
+  max-height: calc(100dvh - max(16px, env(safe-area-inset-top)) - max(16px, env(safe-area-inset-bottom)));
+  padding: 16px;
+  border: 1px solid var(--rail-line);
+  border-radius: 9px;
+  background: var(--rail-canvas);
+  color: var(--rail-text);
+}
+
+.shell-v2-rail-dialog::backdrop { background: #0e0f1da6; }
+.shell-v2-rail-dialog h2 { margin: 0 0 14px; font-size: 16px; }
+.shell-v2-rail-dialog label { display: grid; gap: 5px; }
+.shell-v2-rail-dialog :is(input, select, button) {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--rail-line);
+  border-radius: 5px;
+  background: var(--rail-hover);
+  color: var(--rail-text);
+  font: inherit;
+}
+.shell-v2-rail-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; margin-top: 14px; }

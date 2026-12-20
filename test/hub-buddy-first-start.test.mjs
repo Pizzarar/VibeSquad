@@ -373,3 +373,22 @@ test("tool: leads keep their triggers and restarts (no hub-buddy trigger for a l
     assert.equal(restarted.oldBuddyId, "rn-buddy-b");
   } finally { t.cleanup(); }
 });
+
+test("route: an agent cannot reopen a Buddy in Sleep, while the same lane starts after moving out", async () => {
+  const t = setup();
+  const parked = TEAMS.map(team => team.id === "site" ? { ...team, folder: "Sleep" } : team);
+  const teamsFile = join(t.dir, "teams.json");
+  try {
+    t.agents.get("rn-buddy-b").status = "closed";
+    writeFileSync(teamsFile, JSON.stringify({ teams: parked }));
+    await assert.rejects(t.route(startBody("rn-hub-buddy", "other")), { code: "TEAM_ASLEEP" });
+    assert.deepEqual(t.calls.refresh, []);
+    assert.deepEqual(t.calls.createAgent, []);
+    writeFileSync(teamsFile, JSON.stringify({ teams: TEAMS }));
+    const result = await t.route(startBody("rn-hub-buddy", "fresh"));
+    assert.equal(result.ok, true);
+    assert.equal(t.calls.createAgent.length, 1);
+  } finally {
+    t.cleanup();
+  }
+});

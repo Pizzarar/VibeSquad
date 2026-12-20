@@ -50,6 +50,17 @@ test("R11 fixes (source): Ctrl+J skips asleep projects, honest Wake label, a11y,
   assert.match(home, /migrateOpenFolder\(folder\.name\)/);
 });
 
+test("Home shows folder actions only for editable folders and keeps Sleep expandable", () => {
+  const home = read("BoringHome.tsx");
+  assert.match(home, /folder\.name !== SLEEP_FOLDER_NAME && <div className="home-folder-controls">[\s\S]*Rename folder…[\s\S]*Delete folder[\s\S]*Wake folder[\s\S]*<\/div>\}\s*<details/);
+});
+
+test("Rail closes unchanged renames and migrates the collapse preference", () => {
+  const rail = read("ShellV2ProjectRail.tsx");
+  assert.match(rail, /if \(name === from\) \{\s*dialogRef\.current\?\.close\(\);\s*return;/);
+  assert.match(rail, /migrateLastFolder\(from, name\);[\s\S]*delete next\[from\];\s*rememberCollapsed\(next\)/);
+});
+
 test("R11-6/R11-2 (source): light error badge stays red and asleep group uses Home badges", () => {
   const css = read("boring.css");
   const home = read("BoringHome.tsx");
