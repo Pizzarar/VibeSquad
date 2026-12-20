@@ -164,7 +164,7 @@ test("idea-2975 P2: fresh-load race simulation — at every single rename bounda
   assert.match(readFileSync(join(runtime, "dist", "index.html"), "utf8"), /chunk-a2\.js/);
 });
 
-test("idea-2975 P2: rollback after dist/index.html swap restores old index.html cleanly", () => {
+test("idea-2975 P2 H2: index.html is published strictly after stale moves; rollback on stale-move failure never exposes new HTML or 404s", () => {
   const dir = makeRepo();
   const { runtime, env } = makeEnv();
 
@@ -172,14 +172,21 @@ test("idea-2975 P2: rollback after dist/index.html swap restores old index.html 
   put(dir, "dist/index.html", '<script src="/assets/app-v1.js"></script>');
   assert.equal(syncRuntimeDir(dir, { env }).synced, true);
 
-  // Plant a stale mirrored file whose removal will fail AFTER dist/index.html is swapped.
+  // Plant a stale mirrored file whose removal will fail during sync.
   put(runtime, "server/stale-boom.mjs", "stale");
   rmSync(join(dir, "dist"), { recursive: true, force: true });
   put(dir, "dist/assets/app-v2.js", "v2");
   put(dir, "dist/index.html", '<script src="/assets/app-v2.js"></script>');
 
+  const seenHtmlSnapshots = [];
+  let indexTouched = false;
   const rename = (src, dst) => {
-    if (src.replace(/\\/g, "/").endsWith("/server/stale-boom.mjs")) {
+    const s = src.replace(/\\/g, "/");
+    const d = dst.replace(/\\/g, "/");
+    if (s.endsWith("/dist/index.html") || d.endsWith("/dist/index.html")) indexTouched = true;
+    // Simulate a client fetching index.html mid-sync at every rename boundary
+    seenHtmlSnapshots.push(readFileSync(join(runtime, "dist", "index.html"), "utf8"));
+    if (s.endsWith("/server/stale-boom.mjs")) {
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
     renameSync(src, dst);
@@ -188,6 +195,29 @@ test("idea-2975 P2: rollback after dist/index.html swap restores old index.html 
   const res = syncRuntimeDir(dir, { env, ops: { rename } });
   assert.equal(res.synced, false);
   assert.match(res.error, /EBUSY/);
+  assert.equal(indexTouched, false, "dist/index.html must not be swapped before stale runtime moves succeed");
+  assert.equal(readFileSync(join(runtime, "dist", "index.html"), "utf8"), '<script src="/assets/app-v1.js"></script>');
+
+  // Every client that received HTML at ANY point during the failed sync must still find all its chunks (0 404s) AFTER rollback.
+  assert.ok(seenHtmlSnapshots.length > 0);
+  for (const html of [...seenHtmlSnapshots, readFileSync(join(runtime, "dist", "index.html"), "utf8")]) {
+    assert.equal(html, '<script src="/assets/app-v1.js"></script>', "new HTML must never be served before stale moves succeed");
+    for (const ref of referencedAssets(html)) {
+      assert.equal(existsSync(join(runtime, "dist", ref)), true, `client asset ${ref} must exist after rollback (no 404)`);
+    }
+  }
+
+  // Also verify that if the final dist/index.html rename itself fails, old index.html stays live and all its assets exist.
+  rmSync(join(runtime, "server", "stale-boom.mjs"), { force: true });
+  const failIndex = (src, dst) => {
+    if (dst.replace(/\\/g, "/").endsWith("/dist/index.html")) {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    }
+    renameSync(src, dst);
+  };
+  const res2 = syncRuntimeDir(dir, { env, ops: { rename: failIndex } });
+  assert.equal(res2.synced, false);
+  assert.match(res2.error, /EPERM/);
   assert.equal(readFileSync(join(runtime, "dist", "index.html"), "utf8"), '<script src="/assets/app-v1.js"></script>');
   assert.equal(existsSync(join(runtime, "dist", "assets", "app-v1.js")), true);
 });

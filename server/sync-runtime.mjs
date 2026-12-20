@@ -299,38 +299,48 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) stale.push(rel);
       }
     }
+    const nonIndexFiles = files.filter((rel) => !isDistIndex(rel));
+    const indexFiles = files.filter(isDistIndex);
     const done = [];
-    try {
-      for (const rel of files) {
-        const dest = join(runtimeDir, rel);
-        mkdirSync(dirname(dest), { recursive: true });
-        const had = existsSync(dest);
-        // dist/* files (especially dist/index.html, placed last) are replaced in a single rename
-        // so live HTTP requests never hit a gap where the file is absent on disk.
-        const atomicReplace = rel.startsWith("dist/");
-        if (had) {
-          mkdirSync(dirname(join(backup, rel)), { recursive: true });
-          if (atomicReplace) copyFileSync(dest, join(backup, rel));
-          else rename(dest, join(backup, rel));
-        }
-        const step = { rel, had, placed: false, atomicReplace };
-        done.push(step);
-        rename(join(stage, rel), dest);
-        step.placed = true;
+    let indexPublished = false;
+    const placeFile = (rel) => {
+      const dest = join(runtimeDir, rel);
+      mkdirSync(dirname(dest), { recursive: true });
+      const had = existsSync(dest);
+      // dist/* files (especially dist/index.html, placed strictly last) are replaced in a single rename
+      // so live HTTP requests never hit a gap where the file is absent on disk.
+      const atomicReplace = rel.startsWith("dist/");
+      if (had) {
+        mkdirSync(dirname(join(backup, rel)), { recursive: true });
+        if (atomicReplace) copyFileSync(dest, join(backup, rel));
+        else rename(dest, join(backup, rel));
       }
+      const step = { rel, had, placed: false, atomicReplace };
+      done.push(step);
+      rename(join(stage, rel), dest);
+      step.placed = true;
+    };
+    try {
+      for (const rel of nonIndexFiles) placeFile(rel);
       for (const rel of stale.sort()) {
         mkdirSync(dirname(join(backup, rel)), { recursive: true });
         rename(join(runtimeDir, rel), join(backup, rel));
         done.push({ rel, had: true, placed: false, atomicReplace: false });
       }
       pruned = stale;
+      // Absolute final publication step: swap dist/index.html only after every new chunk and stale move succeeded.
+      for (const rel of indexFiles) {
+        placeFile(rel);
+        indexPublished = true;
+      }
     } catch (err) {
       for (const { rel, had, placed, atomicReplace } of done.reverse()) {
         try {
           if (atomicReplace && had) {
             if (placed) renameSync(join(backup, rel), join(runtimeDir, rel));
           } else {
-            if (placed) rmSync(join(runtimeDir, rel), { force: true });
+            // Never delete newly placed dist/assets chunks if a new index.html was already published.
+            if (placed && !(indexPublished && isDistAsset(rel))) rmSync(join(runtimeDir, rel), { force: true });
             if (had) renameSync(join(backup, rel), join(runtimeDir, rel));
           }
         } catch {}
