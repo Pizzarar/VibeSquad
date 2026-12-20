@@ -308,6 +308,26 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.equal((await stack.boundingBox()).width, 364);
       const selectedPanel = await inspector.boundingBox();
       assert.ok(selectedPanel.y + selectedPanel.height <= bounds.y);
+      const center = grid.locator(".shell-v2-cockpit-center");
+      const centerBox = await center.boundingBox();
+      const tryBox = await stage.boundingBox();
+      const previewBox = await stage.locator("iframe").boundingBox();
+      const tryShare = 100 * tryBox.height / centerBox.height;
+      const inspectorShare = 100 * selectedPanel.height / centerBox.height;
+      t.diagnostic(`${width}x${height} center: Try ${tryShare.toFixed(1)}%, Inspector ${inspectorShare.toFixed(1)}%, iframe ${Math.round(previewBox.height)}px`);
+      assert.ok(tryShare >= 56 && tryShare <= 61, `${width}px: Try takes ${tryShare.toFixed(1)}% of the center`);
+      assert.ok(inspectorShare >= 37 && inspectorShare <= 39, `${width}px: Inspector takes ${inspectorShare.toFixed(1)}% of the center`);
+      assert.ok(previewBox.height >= tryBox.height * 0.68, `${width}px: the preview fills the available Try space`);
+      assert.ok(await center.evaluate(node => node.scrollHeight <= node.clientHeight + 1));
+      if (width === 1600) {
+        const scrollTop = await selected.evaluate(body => {
+          body.scrollTop = body.scrollHeight;
+          const position = body.scrollTop;
+          body.scrollTop = 0;
+          return position;
+        });
+        assert.ok(scrollTop > 0, "the overflowing card body scrolls inside the Inspector");
+      }
       const frame = await grid.boundingBox();
       assert.ok(Math.abs(frame.y + frame.height - bounds.y - bounds.height - 6) <= 1);
       if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-${width}.png`), animations: "disabled" });
