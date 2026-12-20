@@ -6645,10 +6645,13 @@ ${detail}` : text, refs: [d.setId] };
         const sleepTeam = teamOf(liveLead.labels, liveLead.cwd)?.team;
         if (sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane, effectiveAgentRole(liveLead))) {
           const held = pendingWake.get(leadId) ?? [];
-          const owner = held.filter(isOwnerWake);
-          if (owner.length !== held.length) {
-            log(`wake for ${leadId}: dropped ${held.length - owner.length} queued event(s); Squad ${sleepTeam} asleep`);
-            if (owner.length) pendingWake.set(leadId, owner);
+          // idea-3046: one-chat pilot leads pause classic log wakes (role="lead"), not watch pings they explicitly armed;
+          // project sleep/hold/park and lane work holds (no role) still hold watch pings without markAttempted.
+          const laneBlocked = teamAsleep(sleepTeam, liveLead.labels?.lane);
+          const keep = held.filter((e) => isOwnerWake(e) || (!laneBlocked && watchKeyOf.has(e)));
+          if (keep.length !== held.length) {
+            log(`wake for ${leadId}: dropped ${held.length - keep.length} queued event(s); Squad ${sleepTeam} asleep`);
+            if (keep.length) pendingWake.set(leadId, keep);
             else {
               pendingWake.delete(leadId);
               return;

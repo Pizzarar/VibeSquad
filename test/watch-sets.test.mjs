@@ -3869,3 +3869,96 @@ test("idea-2860 review2: with two completed turns, the archive's last reply wins
   assert.match(all, /FAIL 0\/1\/0\/0/);
   assert.doesNotMatch(all, /PASS 0\/0\/0 turn1/);
 });
+
+// ---- idea-3046: watch pings wake one-chat pilot leads while classic log wakes stay paused and Squad sleep still holds ----
+
+test(
+  "idea-3046: watch ping wakes idle lead in a one-chat lane (classic log wakes stay paused; Squad sleep still holds)",
+  withPluginEnv(async (sb) => {
+    const teamsFile = join(sb.home, "teams.json");
+    const writeTeams = (folder) =>
+      writeFileSync(
+        teamsFile,
+        JSON.stringify({
+          folders: [{ name: "Sleep", asleep: true }],
+          teams: [
+            {
+              id: "vibesquad",
+              name: "VibeSquad",
+              ...(folder ? { folder } : {}),
+              lanes: [{ id: "model-agnostic-ops", name: "Mod", controller: "one-chat", paths: ["VibeSquad"] }],
+              paths: ["VibeSquad"],
+            },
+          ],
+        }),
+        "utf8",
+      );
+    writeTeams(undefined);
+
+    const clock = { t: Date.now() };
+    const lead = mk("mod-lead", "lead", "model-agnostic-ops");
+    const w1 = { ...mk("w-1", "worker", "model-agnostic-ops"), status: "closed", archivedAt: new Date(clock.t + 1000).toISOString() };
+    const w2 = { ...mk("w-2", "worker", "model-agnostic-ops"), status: "closed", archivedAt: new Date(clock.t + 1000).toISOString() };
+    const agents = new Map([["mod-lead", lead], ["w-1", w1], ["w-2", w2]]);
+    const h = await pluginHarness(sb, agents, {
+      watchSets: { now: () => clock.t },
+      timelineFor: (id) =>
+        id === "w-1"
+          ? [{ item: { type: "assistant_message", text: "FAIL 1/0/0 deadbeef" }, turnEnd: true }]
+          : id === "w-2"
+            ? [{ item: { type: "assistant_message", text: "PASS 0/0/0 cafebabe" }, turnEnd: true }]
+            : [],
+    });
+    try {
+      // 1) Armed watch in a one-chat lane: workers finish & archive -> ping must wake the one-chat lead.
+      const { id: watchId } = addWatch(
+        { owner: "mod-lead", team: "vibesquad", lane: "model-agnostic-ops", items: [{ kind: "agent", ref: "w-1" }, { kind: "agent", ref: "w-2" }] },
+        { home: sb.home, now: clock.t },
+      );
+      clock.t += 2000;
+      await h.watch.tick();
+      await wait(120);
+      assert.equal(h.sent.length, 1, `expected watch ping to wake one-chat lead, got: ${JSON.stringify(h.sent)}`);
+      assert.equal(h.sent[0].to, "mod-lead");
+      assert.match(h.sent[0].text, new RegExp(`Watch ${watchId} complete`));
+      const fired = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchId);
+      assert.ok(fired?.pings?.[0]?.attemptedAt, "attemptedAt must be persisted");
+      assert.ok(fired?.pings?.[0]?.deliveredAt, "deliveredAt must be persisted");
+
+      // 2) Classic non-owner log wake in the same one-chat lane remains paused.
+      mkdirSync(join(sb.home, "teams", "vibesquad"), { recursive: true });
+      appendFileSync(
+        join(sb.home, "teams", "vibesquad", "log.jsonl"),
+        JSON.stringify({ ts: new Date(clock.t + 1000).toISOString(), agent: "w-unwatched", lane: "model-agnostic-ops", type: "done", text: "PASS: unwatched", refs: [] }) + "\n",
+      );
+      h.scanLogs(false);
+      await wait(120);
+      assert.equal(h.sent.length, 1, "classic log wake must stay paused in one-chat lane");
+
+      // 3) When the Squad is genuinely asleep (Sleep folder), a new watch ping is held without attemptedAt until wake.
+      writeTeams("Sleep");
+      const w3 = { ...mk("w-3", "worker", "model-agnostic-ops"), status: "closed", archivedAt: new Date(clock.t + 3000).toISOString() };
+      agents.set("w-3", w3);
+      const { id: asleepWatchId } = addWatch(
+        { owner: "mod-lead", team: "vibesquad", lane: "model-agnostic-ops", items: [{ kind: "agent", ref: "w-3" }] },
+        { home: sb.home, now: clock.t + 2000 },
+      );
+      clock.t += 5000;
+      await h.watch.tick();
+      await wait(120);
+      assert.equal(h.sent.length, 1, "asleep Squad must still hold watch ping");
+      const held = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === asleepWatchId);
+      assert.ok(!held?.pings?.[0]?.attemptedAt, "asleep Squad ping must stay unattempted");
+
+      // Wake the Squad -> held ping delivers once.
+      writeTeams(undefined);
+      clock.t += 5000;
+      await h.watch.tick();
+      await wait(120);
+      assert.equal(h.sent.length, 2, `woken Squad must deliver held watch ping, got: ${JSON.stringify(h.sent)}`);
+      assert.match(h.sent[1].text, new RegExp(`Watch ${asleepWatchId}`));
+    } finally {
+      h.stop();
+    }
+  }),
+);
