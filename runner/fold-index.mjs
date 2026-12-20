@@ -45,7 +45,7 @@ const TRANSIENT = ['EPERM', 'EACCES', 'EBUSY']; // win32: the file is mid-rename
 
 /** Empty fold state. `offset` is the end of the last complete line folded. */
 export function newFold() {
-  return { created: null, lastSeq: undefined, lastTs: undefined, status: 'unknown', usage: null, perms: new Map(), tools: new Map(), meta: null, archivedAt: null, exit: null, offset: 0, ...newSpecFold() };
+  return { created: null, lastSeq: undefined, lastTs: undefined, status: 'unknown', turns: 0, usage: null, perms: new Map(), tools: new Map(), meta: null, archivedAt: null, exit: null, offset: 0, ...newSpecFold() };
 }
 
 // The resume paths' part of the fold (idea-307): what Runner._parkedSpec / _lostSpec / _unstartedPlan / _cutTurn used to
@@ -123,6 +123,7 @@ export function foldEvent(st, e) {
   }
   // K2b: `compacted` marks the ACP adapter's post-compact ESTIMATE (no real reading until the next turn); the crossing re-arm ignores it.
   else if (e.type === 'usage') st.usage = { contextTokens: e.contextTokens, contextMax: e.contextMax, inputTokens: e.inputTokens, outputTokens: e.outputTokens, costUsd: e.costUsd, ...(e.compacted ? { compacted: true } : {}) };
+  else if (e.type === 'turn_done') st.turns = (st.turns ?? 0) + 1;
   else if (e.type === 'permission') { if (e.phase === 'request') st.perms.set(e.id, { id: e.id, toolName: e.toolName }); else st.perms.delete(e.id); }
   else if (e.type === 'meta') Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   else if (e.type === 'session') {
@@ -137,7 +138,7 @@ export function foldEvent(st, e) {
 /** The fold state as plain JSON (Maps as [key, value] entries, in insertion order). Bookkeeping (stamp, stat, rec) is not state. */
 export function saveFold(st) {
   return {
-    created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, usage: st.usage,
+    created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, turns: st.turns ?? 0, usage: st.usage,
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
     archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
     seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending,
@@ -158,6 +159,8 @@ export function loadFold(o) {
   st.lastActivityTs = o.lastActivityTs;
   st.status = o.status;
   if (o.ahead !== undefined) st.ahead = o.ahead;
+  if (!Number.isSafeInteger(o.turns) || o.turns < 0) throw new Error('bad fold turns');
+  st.turns = o.turns;
   st.usage = o.usage ?? null;
   st.perms = new Map(o.perms);
   st.tools = new Map(o.tools);

@@ -2,6 +2,8 @@ export const LEAD_FLAG_DEFAULT: number;
 export const LEAD_COMPACT_LIFE_CAP: number;
 export const LEAD_AUTO_HANDOFF_DEFAULT: number;
 export const LEAD_HARD_CAP_DEFAULT: number;
+export const LEAD_TURN_HANDOFF_DEFAULT: number;
+export const TURN_ROTATION_LABEL: string;
 export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
 export const SOFT_FLAG_NUDGE: string;
@@ -14,13 +16,14 @@ export function loadTeamsConfig(rootDir?: string): any;
 export function loadLeadThresholds(
   teamIdOrDef?: string | Record<string, any> | null,
   rootDir?: string,
-): { flagTokens: number; autoHandoffTokens: number; hardCapTokens: number };
+): { flagTokens: number; autoHandoffTokens: number; hardCapTokens: number; turnHandoff: number };
 export function resolveTeamAndLane(
   lead: any,
   rootDir?: string,
 ): { teamId: string; teamName: string; laneId: string; laneName: string; teamDef: any };
 export function parseLeadOrd(lead: any): number;
 export function leadUsedTokens(lead: any, overrideTokens?: number): number;
+export function leadTurns(lead: any, overrideTurns?: number): number;
 export function isStalePredecessor(
   lead: any,
   opts?: { now?: number; staleMs?: number },
@@ -97,6 +100,7 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
     flagged150: Set<string>;
     writePrompted250: Set<string>;
     autoHandedOff250: Set<string>;
+    turnRotated: Set<string>;
     forced300: Set<string>;
     selfHandedOff: Set<string>;
     pendingTakeover: Map<string, any>;

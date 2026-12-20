@@ -6,6 +6,8 @@
 export const LEAD_FLAG_DEFAULT = 150_000;
 export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
 export const LEAD_HARD_CAP_DEFAULT = 300_000;
+// idea-3051: rotate leads around ~80 completed turns (even with low working tokens after compaction) so they never hit the 100-218 turn cost cliff.
+export const LEAD_TURN_HANDOFF_DEFAULT = 80;
 
 /** 150000 -> "150k" (whole thousands; 1500 -> "1.5k"). */
 export function kTokens(n) {

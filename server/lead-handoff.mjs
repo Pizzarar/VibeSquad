@@ -56,9 +56,11 @@ import { LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "./exp-lead-boot.mj
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
-import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "./lead-thresholds.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT } from "./lead-thresholds.mjs";
 // idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs; flag 150k = the installed registry).
-export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT };
+export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT };
+// idea-3051: stamp of a lead rotated at the turn-count threshold (default 80, env VS_LEAD_TURN_HANDOFF).
+export const TURN_ROTATION_LABEL = "handoff-turn-rotation";
 // idea-2880 (owner Dec 19): compact-first is back on for leads (f5aa5b03 had set 0 = never compact). Same life cap as Buddies.
 export const LEAD_COMPACT_LIFE_CAP = COMPACT_LIFE_CAP;
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
@@ -217,11 +219,19 @@ export function loadTeamsConfig(rootDir = REPO_ROOT) {
   return res.data ?? { teams: [] };
 }
 
+function parseNonNegativeInt(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
 export function loadLeadThresholds(teamIdOrDef, rootDir = REPO_ROOT) {
   const cfg = loadTeamsConfig(rootDir);
   const topFlag = Number(cfg.leadFlagTokens ?? cfg.leadHandoffTokens) || LEAD_FLAG_DEFAULT;
   const topAuto = Number(cfg.leadAutoHandoffTokens) || LEAD_AUTO_HANDOFF_DEFAULT;
   const topHard = Number(cfg.leadHardCapTokens) || LEAD_HARD_CAP_DEFAULT;
+  const topTurns = parseNonNegativeInt(cfg.leadTurnHandoff) ?? LEAD_TURN_HANDOFF_DEFAULT;
+  const envTurns = parseNonNegativeInt(process.env.VS_LEAD_TURN_HANDOFF);
 
   let teamObj = null;
   if (teamIdOrDef && typeof teamIdOrDef === "object") {
@@ -240,6 +250,7 @@ export function loadLeadThresholds(teamIdOrDef, rootDir = REPO_ROOT) {
     flagTokens: Number(teamObj?.leadFlagTokens) || topFlag,
     autoHandoffTokens: Number(teamObj?.leadAutoHandoffTokens) || topAuto,
     hardCapTokens: Number(teamObj?.leadHardCapTokens) || topHard,
+    turnHandoff: envTurns !== null ? envTurns : (parseNonNegativeInt(teamObj?.leadTurnHandoff) ?? topTurns),
   };
 }
 
@@ -371,6 +382,14 @@ export function leadUsedTokens(lead, overrideTokens) {
   if (Number.isFinite(cw) && cw > 0) return cw;
   const inp = Number(lead?.lastUsage?.inputTokens ?? lead?.usage?.inputTokens ?? 0);
   return Number.isFinite(inp) && inp > 0 ? inp : 0;
+}
+
+export function leadTurns(lead, overrideTurns) {
+  if (typeof overrideTurns === "number" && Number.isFinite(overrideTurns) && overrideTurns >= 0) return Math.floor(overrideTurns);
+  const mock = Number(lead?.labels?.["vs.mock-turns"]);
+  if (Number.isFinite(mock) && mock >= 0) return Math.floor(mock);
+  const t = Number(lead?.turns);
+  return Number.isFinite(t) && t >= 0 ? Math.floor(t) : 0;
 }
 
 /**
@@ -1057,6 +1076,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const flagged150 = new Set();
   const writePrompted250 = new Set();
   const autoHandedOff250 = new Set();
+  const turnRotated = new Set();
   const forced300 = new Set();
   const selfHandedOff = new Set();
   const compactCrossing = deps.compactCrossing ?? createCrossingTracker({ lifeCap: LEAD_COMPACT_LIFE_CAP });
@@ -2149,7 +2169,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // The hard cap is a safety net on the RAW meter: the subtraction applies to the soft stages (compact, flag, 250k) only.
     const used = leadWorkingTokens(lead, options.usedTokens);
     let rawUsed = leadUsedTokens(lead, options.usedTokens);
+    const turns = leadTurns(lead, options.turns);
     const { flagTokens, autoHandoffTokens, hardCapTokens } = thresholds;
+    const turnHandoff = parseNonNegativeInt(thresholds.turnHandoff) ?? (parseNonNegativeInt(process.env.VS_LEAD_TURN_HANDOFF) ?? LEAD_TURN_HANDOFF_DEFAULT);
+    const turnRotationDue = turnHandoff > 0 && turns >= turnHandoff;
 
     // A compaction in flight (token-watch's evaluation holds it): no nudge / packet / handoff on top of it. The hard cap excepted.
     if (compactInFlight.has(lead.id) && rawUsed < hardCapTokens) {
@@ -2168,9 +2191,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const slotKey = `${deps.sharedSlots ? `${rootDir}:` : ""}${teamId}:${laneId}:ord${parseLeadOrd(lead)}`;
     // A function (idea-2910 r2): the capped path below can clear an orphaned handoff-capped stamp before the compaction gate reads it.
     const handoffUnderway = () =>
-      selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) || writePrompted250.has(lead.id) ||
+      selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || turnRotated.has(lead.id) || forced300.has(lead.id) || writePrompted250.has(lead.id) ||
       inFlightBySlot.has(slotKey) || completedBySlot.has(slotKey) ||
-      labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1" ||
+      labels["handoff-auto-250"] === "1" || labels[TURN_ROTATION_LABEL] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1" ||
       cappedHandedOff.has(lead.id) || labels[CAPPED_HANDOFF_LABEL] === "1";
     // After an ok compaction / on re-arm the soft flag is stale: clear it (and its nudge stamp, so the next crossing can
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
@@ -2285,7 +2308,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
-    if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
+    // idea-3051: a lead already at the turn-rotation cap skips compaction and rotates directly below.
+    if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !turnRotationDue && !handoffUnderway() && !isDeadForCompact(lead)) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens]);
       if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
@@ -2420,6 +2444,85 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "auto-250", triggered: true, usedTokens: used, ...spawned };
     }
 
+    // idea-3051: >= turnHandoff (default 80) completed turns -> clean lead rotation alongside token triggers.
+    // Respects in-flight / already-handed-off guards and never interrupts a running turn.
+    if (turnRotationDue) {
+      const turnHandoffDone =
+        turnRotated.has(lead.id) || labels[TURN_ROTATION_LABEL] === "1" ||
+        selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) ||
+        cappedHandedOff.has(lead.id) || labels[CAPPED_HANDOFF_LABEL] === "1" ||
+        labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" ||
+        inFlightBySlot.has(slotKey) || completedBySlot.has(slotKey);
+      if (turnHandoffDone) {
+        return { stage: "turn-rotation", triggered: false, usedTokens: used, turns };
+      }
+      const stalePred = isStalePredecessor(lead);
+      const isRunning = lead.status === "running";
+      const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
+      // B7 L1: a one-chat pilot lane hands off from chips (no prose packet), but still waits for idle so it never interrupts mid-turn.
+      const pilotLane = !!pilotLaneScope(lead, rootDir);
+      const hasPacket = pilotLane || existsSync(packetPath);
+
+      if (!stalePred && pilotLane && isRunning) {
+        return {
+          stage: "turn-rotation",
+          triggered: false,
+          waitingForIdle: true,
+          usedTokens: used,
+          turns,
+        };
+      }
+
+      if (!stalePred && !pilotLane && (isRunning || !hasPacket)) {
+        if (writePrompted250.has(lead.id) || labels["handoff-write-prompted"] === "1") {
+          return {
+            stage: "turn-rotation-prompt",
+            triggered: false,
+            waitingForIdleOrPacket: true,
+            usedTokens: used,
+            turns,
+          };
+        }
+        writePrompted250.add(lead.id);
+        let claimed = false;
+        await rollbackOnThrow(writePrompted250, lead.id, async () => {
+          claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-write-prompted": "1" }, { pin: stampPin(labels, "handoff-write-prompted"), what: "turn-rotation prompt stamp" });
+          if (claimed) await sendMessage(lead.id, WRITE_HANDOFF_PROMPT);
+        });
+        if (!claimed) {
+          writePrompted250.delete(lead.id);
+          return { stage: "changed", triggered: false, usedTokens: used, turns };
+        }
+        return {
+          stage: "turn-rotation-prompt",
+          triggered: true,
+          waitingForIdleOrPacket: true,
+          usedTokens: used,
+          turns,
+        };
+      }
+
+      turnRotated.add(lead.id);
+      let claimed = false;
+      await rollbackOnThrow(turnRotated, lead.id, async () => {
+        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1" }, { pin: stampPin(labels, TURN_ROTATION_LABEL), what: "turn-rotation stamp" });
+      });
+      if (!claimed) {
+        turnRotated.delete(lead.id);
+        return { stage: "changed", triggered: false, usedTokens: used, turns };
+      }
+      const spawned = await spawnSuccessor({
+        oldLead: {
+          ...lead,
+          labels: { ...labels, "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1" },
+        },
+        trigger: "turn-rotation",
+        retireImmediately: false,
+        forceSynthesize: false,
+      });
+      return { stage: "turn-rotation", triggered: true, usedTokens: used, turns, ...spawned };
+    }
+
     // Stage 1: >= flagTokens (LEAD_FLAG_DEFAULT unless configured), after this crossing's compaction fell through; once per lead. The result retains the legacy stage ID.
     // idea-2821: the flag is a nudge to the lead only (SOFT_FLAG_NUDGE). It never sets needs-you: the owner has nothing to decide,
     // the 250k auto-handoff follows on its own.
@@ -2466,6 +2569,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       flagged150,
       writePrompted250,
       autoHandedOff250,
+      turnRotated,
       forced300,
       selfHandedOff,
       pendingTakeover,

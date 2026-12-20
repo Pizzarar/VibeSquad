@@ -227,6 +227,7 @@ export function toAgent(rec) {
     requiresAttention: (rec.pendingPermissions ?? []).length > 0,
     pendingPermissions: (rec.pendingPermissions ?? []).map((p) => ({ id: p.id, toolName: p.toolName ?? null })),
     ...usageFields(rec.usage),
+    ...(Number.isInteger(rec.turns) && rec.turns >= 0 ? { turns: rec.turns } : {}),
     createdAt: iso(rec.createdAt),
     updatedAt: iso(rec.updatedAt ?? rec.createdAt),
     lastActivityAt: iso(rec.updatedAt ?? rec.createdAt),
@@ -328,6 +329,7 @@ export function newFoldState() {
     offered: null,
     sessionId: null,
     tools: new Map(), // R4-1: open tool calls, same reducer as the runner's own fold
+    turns: 0,
     bgHeld: false, // idea-631: idle, but the runner holds its park on a background shell (park-held) until a new status/park/exit
   };
 }
@@ -358,6 +360,7 @@ export function feedFoldLine(st, line) {
   else if (e.type === "archive") st.archivedAt = e.ts;
   else if (e.type === "unarchive") st.archivedAt = null;
   else if (e.type === "usage") { const u = {}; for (const k of USAGE_KEYS) if (k in e) u[k] = e[k]; st.usage = u; }
+  else if (e.type === "turn_done") st.turns = (st.turns ?? 0) + 1;
   else if (e.type === "permission") { if (e.phase === "request") st.perms.set(e.id, { id: e.id, toolName: e.toolName }); else st.perms.delete(e.id); }
 }
 
@@ -388,7 +391,7 @@ export function finishFold(id, st, home, env, liveness) {
     id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
-    usage: st.usage, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,
+    usage: st.usage, turns: st.turns ?? 0, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,
     ...(status === "queued" && !st.exited && st.queued ? { queued: st.queued } : {}),
   });
 }
