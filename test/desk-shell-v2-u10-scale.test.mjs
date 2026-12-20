@@ -130,3 +130,41 @@ test("ten warm 100-unit derivation and SSR passes fit a generous 2s budget", (t)
   t.diagnostic(`10 passes: ${elapsed.toFixed(1)} ms`);
   assert.ok(elapsed < 2000, `100-unit shell exceeded the 2000 ms budget (${elapsed.toFixed(1)} ms)`);
 });
+
+const errorAttention = { tone: "error", reason: "Insufficient Balance" };
+const previousError = { lastError: errorAttention.reason, attentionTimestamp: "2026-12-17T00:00:00Z" };
+
+for (const [label, status, fields, attention, active] of [
+  ["archived timestamp", "error", { archivedAt: "2026-12-18T00:00:00Z" }, errorAttention, false],
+  ["archived flag", "idle", { archived: true }, errorAttention, false],
+  ["idle with an older error", "idle", previousError, errorAttention, false],
+  ["idle with an inactive prior error", "idle", previousError, null, false],
+  ["error cleared from attention", "error", previousError, null, false],
+  ["live error status", "error", previousError, errorAttention, true],
+  ["current idle error attention", "idle", { attentionTimestamp: new Date(now).toISOString() }, errorAttention, true],
+]) {
+  test(`Home lane, Bugs, Desk and project badges agree for ${label}`, () => {
+    const team = { id: "project", name: "Project", paths: [], quickLanes: { bugs: "bugs" }, lanes: [
+      { id: "feature", name: "Feature" },
+      { id: "bugs", name: "Bugs", kind: "bug" },
+      { id: "project", name: "RiffBot", hub: true },
+    ] };
+    const lanes = team.lanes.map(lane => {
+      const agent = { id: lane.id, status, updatedAt: new Date(now).toISOString(), labels: {}, ...fields };
+      const member = { agent, kind: lane.hub ? "lead" : "worker", laneId: lane.id, attention };
+      return { lane, members: [member], lead: lane.hub ? member : null };
+    });
+    const view = { team, lanes, members: lanes.flatMap(lane => lane.members), running: 0 };
+    const result = shell([view], []);
+    const [model] = result.models;
+    assert.equal(model.core.bugs.pin?.lane.id, "bugs");
+    assert.equal(model.conversations[0].err, active);
+    assert.equal(model.core.bugs.err, active);
+    assert.equal(model.core.overlord.err, active);
+    assert.equal(model.deskErr, active);
+    assert.equal(model.projectErr, active);
+    assert.equal(result.pending.length, active ? 3 : 0);
+    assert.equal(matches(result.home, /data-status="error">Error</g), active ? 3 : 0);
+    assert.equal(matches(result.home, /data-status="error" aria-label="3 need you in Project"/g), active ? 1 : 0);
+  });
+}

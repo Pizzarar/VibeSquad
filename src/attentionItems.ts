@@ -36,11 +36,18 @@ export type AttentionDeps = {
 const whoOf = (a: PaseoAgent) => a.title ?? a.id.slice(0, 8);
 
 export function kindOfAttention(m: Pick<Member, "agent" | "attention">): ItemKind | null {
-  const att = m.attention;
+  const { agent, attention: att } = m;
+  if (agent.archivedAt || agent.archived || agent.status === "closed") return null;
   if (!att) return null;
   if (att.tone === "permission") return "permission";
   if (att.tone === "needs-you") return isMarkedUnread(m.agent.id) && att.reason === "marked unread" ? "unread" : "label";
-  return att.tone === "error" ? "error" : "finished";
+  if (att.tone !== "error") return "finished";
+  // An idle agent may retain error attention from before its latest turn or update.
+  if (agent.status === "idle") {
+    const errorAt = Date.parse(agent.attentionTimestamp ?? "");
+    if (Date.parse(agent.updatedAt ?? "") > errorAt || Date.parse(agent.lastUserMessageAt ?? "") > errorAt) return null;
+  }
+  return "error";
 }
 
 const ORDER: Record<ItemKind, number> = { permission: 0, label: 1, unread: 2, error: 3, stalled: 4, finished: 5 };
@@ -95,7 +102,7 @@ export function attentionItems(members: Member[], now?: number): AttentionItem[]
   const out: AttentionItem[] = [];
   for (const m of members) {
     // Retired leads and archived/closed agents never need you (same rule as the badge counts).
-    if (m.kind === "old-lead" || m.agent.archivedAt || m.agent.status === "closed") continue;
+    if (m.kind === "old-lead" || m.agent.archivedAt || m.agent.archived || m.agent.status === "closed") continue;
     let kind = kindOfAttention(m);
     let reason = m.attention?.reason ?? "";
     if (STALLED_IN_NEEDS_YOU && !kind && now !== undefined && !m.attention && !isLocallyHidden(m.agent.id, stalledSignature(m.agent), now)) {

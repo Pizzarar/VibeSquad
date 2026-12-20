@@ -329,13 +329,11 @@ export function openWorkersTab() {
   if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("vs:open-context-tab", { detail: { tab: "Workers" } }));
 }
 
-const workerNeedsYou = (m: { attention?: { tone?: string } | null } | null | undefined) => Boolean(m?.attention && m.attention.tone !== "finished");
-
-type MemberLike = { agent: { status?: string }; attention?: { tone?: string } | null } | null | undefined;
-const memberErr = (m: MemberLike) => Boolean(m) && boringStateGlyph(m!.agent.status, m!.attention?.tone) === "err";
-/** Sidebar worker row classes: selected, plus a red tint when it errored or amber when it needs you. */
-const workerRowCls = (on: boolean, w: MemberLike) => ["boring-worker-row", on && "on", memberErr(w) ? "needs-err" : workerNeedsYou(w) && "needs-attn"].filter(Boolean).join(" ");
-const pinErr = (p: Pick<Pin, "brainstorm" | "lead" | "workers"> | null | undefined) => Boolean(p) && [p!.brainstorm, p!.lead, ...(p!.workers ?? [])].some(memberErr);
+/** Sidebar worker row classes: selected, plus a red tint for active errors or amber for other attention. */
+const workerRowCls = (on: boolean, worker: Member) => {
+  const [item] = attentionItems([worker]);
+  return ["boring-worker-row", on && "on", item?.kind === "error" ? "needs-err" : item && isCountedAttention(item) && "needs-attn"].filter(Boolean).join(" ");
+};
 
 export function boringSidebarModel(view: TeamView | undefined, now = Date.now(), asleep = false) {
   const zones = skyZonesFor(view);
@@ -343,17 +341,24 @@ export function boringSidebarModel(view: TeamView | undefined, now = Date.now(),
   const pending = asleep ? [] : countedItems(attentionItems(view?.members ?? [], now));
   const laneByAgent = new Map(view?.members.map(member => [member.agent.id, member.laneId]));
   const laneCounts = new Map<string | null | undefined, number>();
+  const errorAgents = new Set<string>();
+  const errorLanes = new Set<string | null | undefined>();
   for (const item of pending) {
     const lane = laneByAgent.get(item.id);
     laneCounts.set(lane, (laneCounts.get(lane) ?? 0) + 1);
+    if (item.kind === "error") {
+      errorAgents.add(item.id);
+      errorLanes.add(lane);
+    }
   }
   const pinNeeds = (pin: Pin | null | undefined) => pin ? laneCounts.get(pin.lane.id) ?? 0 : 0;
+  const pinErr = (pin: Pin | null | undefined) => !!pin && errorLanes.has(pin.lane.id);
   const zoneRow = (label: string, short: string, z: typeof zones.overlord) => ({
     label,
     short,
     agentId: z.agentId,
     status: z.member?.agent.status ?? "none",
-    err: memberErr(z.member),
+    err: z.agentId !== null && errorAgents.has(z.agentId),
     needsYou: pending.some(item => item.id === z.agentId) ? 1 : 0,
     age: formatTimestamp(z.member?.agent.updatedAt, "relative", now),
     updatedAt: z.member?.agent.updatedAt ?? null,
@@ -399,16 +404,16 @@ export function boringSidebarModel(view: TeamView | undefined, now = Date.now(),
       leadStatus: pin.lead?.agent.status ?? "none",
       needsYou: pinNeeds(pin),
       err: pinErr(pin),
-      workerNeedsYou: (pin.workers ?? []).filter(workerNeedsYou).length,
+      workerNeedsYou: countedItems(attentionItems(pin.workers ?? [])).length,
       running: pin.running,
       age: boringConversationAge(pin, now),
     }));
   const totalNeedsYou = pending.length;
-  const deskErr = pinErr(zones.hub) || deskPins.some(pinErr) || memberErr(zones.overlord.member) || memberErr(zones.riffbot.member);
-  const projectErr = pending.some(item => item.kind === "error");
+  const deskErr = pinErr(zones.hub) || deskPins.some(pinErr) || core.overlord.err || core.riffbot.err;
+  const projectErr = errorAgents.size > 0;
   // R8-6: Overlord and RiffBot render their own badges on always-visible rows, so the Desk header counts only the remaining Desk workers (header + rows == hubNeedsYou).
   const deskWorkersNeedsYou = deskWorkers.filter(worker => isInNeedsYou(worker, now)).length;
-  const deskWorkersErr = deskWorkers.some(memberErr);
+  const deskWorkersErr = deskWorkers.some(worker => errorAgents.has(worker.agent.id));
   return { core, conversations, hubNeedsYou, totalNeedsYou, deskErr, projectErr, deskWorkersNeedsYou, deskWorkersErr };
 }
 
@@ -1596,7 +1601,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                       <article key={laneId} className={`boring-project-lane${lane.needsYou ? " attn" : ""}`} data-testid={`boring-lane-row-${laneId}`}>
                         <div className="boring-project-lane-head" onContextMenu={openLaneMenu}>
                           <button type="button" className="boring-lane-cell" onClick={open}>
-                            <span className={`boring-dot ${glyphCls(lane.running ? "running" : lane.brainstormStatus, lane.err ? "error" : lane.needsYou ? "needs-you" : null)}`} />
+                            <span className={`boring-dot ${glyphCls(lane.running ? "running" : "idle", lane.err ? "error" : lane.needsYou ? "needs-you" : null)}`} />
                             <span className="boring-lane-name" title={lane.topicLabel}>{lane.name}</span>
                             {lane.code && <code className="boring-lane-code">{lane.code}</code>}
                             {crunchMark(view, laneId, `ov-${laneId}`, pin.lane, true)}

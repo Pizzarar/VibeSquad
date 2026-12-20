@@ -1508,7 +1508,7 @@ test("B8a: Overlord and RiffBot rows are always rendered inside the Trinity card
     for (const id of ["boring-project-core-overlord", "boring-project-core-riffbot", "boring-project-core-bugs"]) assert.ok(walk(card, (n) => n.props?.["data-testid"] === id).length > 0, id);
   }
   // B13c: the Desk tile carries the error state as a ring class + "error" caption (no dot glyph).
-  const errTile = byId(render(props(hubView([], { overlord: zone(mem("ov", "error")) }))), "boring-project-core-overlord");
+  const errTile = byId(render(props(hubView([], { overlord: zone(mem("ov", "error", ago(2), { tone: "error" })) }))), "boring-project-core-overlord");
   assert.match(errTile.props.className, /boring-mate err/);
   assert.match(JSON.stringify(errTile.props.children), /"error"/);
 });

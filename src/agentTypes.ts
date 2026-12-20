@@ -98,6 +98,7 @@ export type PaseoAgent = {
   attentionReason?: "finished" | "error" | "permission" | null;
   attentionTimestamp?: string | null;
   archivedAt?: string | null;
+  archived?: boolean;
   providerUnavailable?: boolean;
   internal?: boolean;
 };
