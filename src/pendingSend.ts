@@ -65,8 +65,8 @@ const TAIL_WINDOW = 60;
 export type Match = { id: string; agentId: string; seq: number | null };
 
 /**
- * Pass 1 matches exact text, including failed sends with a late echo. Pass 2 gives a delivered
- * pending send the oldest unclaimed user_message past its baseline (e.g. text rewritten by a hook).
+ * Pass 1 matches exact text for pending sends first, then for failed sends with a late echo.
+ * Pass 2 gives a delivered pending send the oldest unclaimed user_message past its baseline (e.g. text rewritten by a hook).
  * Pass 2 works in send order until an earlier pending send for the agent goes unmatched.
  */
 export function reconcile(pending: PendingSend[], entries: Ent[]): Match[] {
@@ -77,7 +77,11 @@ export function reconcile(pending: PendingSend[], entries: Ent[]): Match[] {
     used.add(i);
     hits.set(p.id, { id: p.id, agentId: p.agentId, seq: entries[i].seqStart ?? null });
   };
-  for (const p of pending) {
+  const exactMatchOrder = [
+    ...pending.filter((p) => p.state === "pending"),
+    ...pending.filter((p) => p.state === "failed"),
+  ];
+  for (const p of exactMatchOrder) {
     const want = p.text.trim();
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];

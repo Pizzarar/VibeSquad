@@ -20,6 +20,29 @@ test("a late timeline echo removes a failed optimistic bubble", () => {
   assert.deepEqual(getPending(), []);
 });
 
+test("a live send claims an identical echo before an older failed send", () => {
+  resetPending();
+  const agent = "identical-echo";
+  noteAgentSeq(agent, 10);
+  const failedId = addPending(agent, "same text", 10_000);
+  failPending(failedId, "Failed to fetch");
+  const pendingId = addPending(agent, "same text", 11_000);
+  const echo = { item: { type: "user_message", text: "same text" }, seqStart: 11 };
+
+  const matches = reconcile(getPending(), [echo]);
+  assert.deepEqual(matches.map((match) => match.id), [pendingId]);
+  dropMatched(matches);
+  assert.deepEqual(getPending().map(({ id, state }) => ({ id, state })), [
+    { id: failedId, state: "failed" },
+  ]);
+  assert.deepEqual(reconcile(getPending(), [echo]), []);
+
+  const lateMatches = reconcile(getPending(), [echo, { ...echo, seqStart: 12 }]);
+  assert.deepEqual(lateMatches.map((match) => match.id), [failedId]);
+  dropMatched(lateMatches);
+  assert.deepEqual(getPending(), []);
+});
+
 const src = new URL("../src/", import.meta.url);
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
