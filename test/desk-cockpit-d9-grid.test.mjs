@@ -40,6 +40,13 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
     await page.reload();
     await inspector.getByRole("heading", { name: "No lanes to inspect yet" }).waitFor();
     await inspector.getByText(/Details appear here/).waitFor();
+    const grid = page.getByTestId("shell-v2-cockpit-grid");
+    const track = grid.getByTestId("shell-v2-track");
+    await track.locator(":scope[data-empty]").waitFor();
+    const [trackBox, centerBox] = await Promise.all([
+      track.boundingBox(), grid.locator(".shell-v2-cockpit-center").boundingBox(),
+    ]);
+    assert.ok(Math.abs(trackBox.height - centerBox.height) <= 1, "A track with no lanes still fills its column");
   });
 });
 
@@ -347,7 +354,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         }));
       assert.ok(centers.length >= 3 && centers.every(rect => rect.width >= 24 && rect.height >= 24));
       assert.ok(centers.every(rect => Math.abs(rect.y - centers[0].y) <= 1));
-      assert.equal((await stack.boundingBox()).width, 364);
+      assert.ok(Math.abs((await stack.boundingBox()).width - (width * 0.55 - 390)) <= 1);
       const selectedPanel = await inspector.boundingBox();
       assert.ok(selectedPanel.y + selectedPanel.height <= bounds.y);
       const center = grid.locator(".shell-v2-cockpit-center");
@@ -456,6 +463,14 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
 
     await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } }));
     await page.route("**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } }));
+    const exploring = ["riffbot", "vibesquad", "ui-bois", "art-direction", "runner-pilot", "wiki", "bug-chaser",
+      ...Array.from({ length: 9 }, (_, index) => `idle-${index}`)];
+    await page.route("**/__vibesquad/proposals/stages", route => route.fulfill({ json: {
+      stages: { [project]: Object.fromEntries(exploring.map(lane => [lane, { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false }])) },
+    } }));
+    await page.route("**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } }));
+    await page.route("**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } }));
+    await page.route("**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } }));
     await page.setViewportSize({ width: 2560, height: 1369 });
     await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1");
     await stage.getByText("No registered web preview for this project.").waitFor();
@@ -464,6 +479,79 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await stage.locator("iframe").count(), 0);
     await stage.getByText("No recent merges in the project log.").waitFor({ timeout: 4000 });
     assert.ok((await stage.boundingBox()).height > 500);
+    const track = grid.getByTestId("shell-v2-track");
+    await track.getByTestId("shell-v2-track-empty").getByText(/No (authorized|scheduled) work/).waitFor();
+    assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
+    const exploringList = track.getByRole("region", { name: "Exploring" });
+    await exploringList.getByText("+8 more", { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await exploringList.getByRole("button").count(), 8);
+    const history = [
+      ["user", "Can you summarize what is ready to try and what is still waiting on a decision?"],
+      ["assistant", "The cockpit layout is ready for a look. The build lane is working through the tablet smoke check and will share a preview when it lands. The activity panel still has one open question about how to show lanes with no recent updates."],
+      ["user", "Keep the layout work moving. I want to see the same screen with the real project before we schedule anything."],
+      ["assistant", "I’ll keep the current lanes in exploration. The next screenshot should show the Promise track, Try and Inspector with no registered preview or scheduled work, while leaving plenty of room to read this thread."],
+    ];
+    await page.addStyleTag({ content: ".timeline:has([data-d9-history]) > :not([data-d9-history]) { display: none; }" });
+    const emptyLayouts = [];
+    for (const [width, height] of [[1600, 900], [1920, 1080], [2560, 1369], [3840, 2160]]) {
+      await page.setViewportSize({ width, height });
+      const layout = await grid.evaluate((node, history) => {
+        // Exercise the same rendered timeline geometry as the short/long thread checks above.
+        const timeline = node.querySelector(".shell-v2-right-chat .timeline");
+        const rows = Array.from({ length: 12 }, () => history.map(([role, message]) => {
+          const row = document.createElement("div");
+          row.className = `tl tl-${role}`;
+          row.setAttribute("data-d9-history", "");
+          row.textContent = message;
+          return row;
+        })).flat();
+        timeline.querySelectorAll("[data-d9-history]").forEach(row => row.remove());
+        timeline.append(...rows);
+        timeline.scrollTop = timeline.scrollHeight;
+        const box = selector => node.querySelector(selector).getBoundingClientRect();
+        const center = box(".shell-v2-cockpit-center");
+        const tryPanel = box(".shell-v2-try");
+        const inspector = box(".shell-v2-inspector");
+        const lanes = box(".shell-v2-lanes");
+        const track = box(".shell-v2-track");
+        const chat = box(".shell-v2-right-chat-panel");
+        const dock = document.querySelector(".shell-v2-station-footer")?.getBoundingClientRect();
+        return {
+          chatWidth: chat.width,
+          centerWidth: center.width,
+          tryShare: tryPanel.height / center.height,
+          inspectorShare: inspector.height / center.height,
+          font: parseFloat(getComputedStyle(rows.at(-1)).fontSize),
+          chatScroll: timeline.scrollHeight - timeline.clientHeight,
+          voidPx: Math.max(0, inspector.top - tryPanel.bottom - 6, lanes.top - inspector.bottom - 6,
+            center.bottom - track.bottom, dock ? dock.top - node.getBoundingClientRect().bottom : 0),
+        };
+      }, history);
+      t.diagnostic(`${width}x${height} empty: ${Math.round(layout.chatWidth)}px chat (${(100 * layout.chatWidth / width).toFixed(1)}%), ${Math.round(layout.centerWidth)}px center, ${layout.font}px type, ${layout.voidPx.toFixed(1)}px void`);
+      if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-empty-${width}.png`), animations: "disabled" });
+      emptyLayouts.push({ width, ...layout });
+    }
+    for (const [index, layout] of emptyLayouts.entries()) {
+      assert.ok(layout.chatWidth / layout.width >= 0.29, `${layout.width}px: chat width is ${layout.chatWidth}px`);
+      assert.ok(layout.voidPx <= 1, `${layout.width}px: ${layout.voidPx}px of unused space between panels`);
+      assert.ok(layout.tryShare >= 0.5 && layout.inspectorShare >= 0.32, `${layout.width}px: Try and Inspector fill the center`);
+      assert.ok(layout.chatScroll > 0, `${layout.width}px: long chat history scrolls inside its timeline`);
+      if (index > 0) assert.ok(layout.font > emptyLayouts[index - 1].font, `${layout.width}px: chat type scales up`);
+    }
+    const ultraWide = emptyLayouts.at(-1);
+    assert.ok(ultraWide.chatWidth / ultraWide.centerWidth >= 0.9, "At 3840px chat is approximately as wide as Try");
+    await log.locator("[data-d9-history]").evaluateAll(rows => rows.forEach(row => row.remove()));
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const safeArea = await page.context().newCDPSession(page);
+    await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: { left: 17, right: 23, bottom: 31 } });
+    assert.deepEqual(await grid.evaluate(node => {
+      const style = getComputedStyle(node);
+      return [style.paddingLeft, style.paddingRight, style.paddingBottom];
+    }), ["17px", "23px", "31px"]);
+    assert.equal(await footer.evaluate(node => getComputedStyle(node).paddingBottom), "31px");
+    await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+    await safeArea.detach();
+    await page.setViewportSize({ width: 2560, height: 1369 });
     if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-2560-no-preview.png"), animations: "disabled" });
 
     await page.route("**/__vibesquad/health", route => route.fulfill({ json: {

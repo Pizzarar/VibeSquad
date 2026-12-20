@@ -31,9 +31,6 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2
 .shell-v2-cockpit-grid .shell-v2-right-panels { padding-block: 0; }
 html[data-vibe="boring"] .boring-app[data-cockpit] > .shell-v2-frame [data-weird-slot]:empty,
 html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { display: none; }
-@media (min-width: 1600px) {
-  .shell-v2-cockpit-grid { grid-template-columns: 66px 304px minmax(0, 1fr) 364px; }
-}
 .shell-v2-cockpit-center {
   display: flex;
   flex-direction: column;
@@ -50,6 +47,18 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   background: var(--surface-1);
 }
 @media (min-width: 1091px) {
+  .shell-v2-cockpit-grid { grid-template-rows: minmax(0, 1fr); }
+  html[data-vibe="boring"] .shell-v2-cockpit-grid > .shell-v2-track[data-empty] { align-self: stretch; }
+
+  .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-fallback):not(:has(> .shell-v2-station-panel)) {
+    display: grid;
+    grid-template-rows: minmax(0, 3fr) minmax(0, 2fr) auto;
+  }
+  .shell-v2-cockpit-center:has(> .shell-v2-try > .shell-v2-try-fallback) > .shell-v2-inspector {
+    min-height: 0;
+    overflow: auto;
+  }
+
   .shell-v2-cockpit-center > .shell-v2-try:has(> .shell-v2-try-stage) {
     display: flex;
     flex: 1;
