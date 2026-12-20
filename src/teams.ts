@@ -184,6 +184,8 @@ let teamsSettled = (() => {
 })();
 // Remote (APK) pages settle on the connect-time refresh like local ones; no build skips the gate.
 export const teamsSettledNow = (): boolean => teamsSettled || typeof window === "undefined";
+let teamsReadFromServer = false;
+export const hasServerTeamsSnapshot = (): boolean => teamsReadFromServer;
 let teamsVersion = 0;
 const teamListeners = new Set<() => void>();
 const notifyTeams = () => {
@@ -348,12 +350,14 @@ export async function refreshTeams(): Promise<boolean> {
     if (seq !== saveSeq) return unsettled();
     const foldersChanged = JSON.stringify(foldersOf(registryFile as { folders?: unknown })) !== JSON.stringify(foldersOf(data));
     registryFile = data;
+    const firstServerRead = !teamsReadFromServer;
+    teamsReadFromServer = true;
     if (typeof data.revision === "string") teamsRevision = data.revision;
     if (JSON.stringify(data.teams) === JSON.stringify(TEAMS)) {
       cacheTeams(TEAMS);
-      settle();
-      // B11b: a folder-only change (rename, Active/Asleep) still has to repaint the sidebar.
-      if (foldersChanged) notifyTeams();
+      if (!teamsSettled) settle();
+      // A cache hit can still confirm the registry or change only its folders.
+      else if (firstServerRead || foldersChanged) notifyTeams();
       return foldersChanged;
     }
     TEAMS = data.teams;

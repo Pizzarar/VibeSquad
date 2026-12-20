@@ -35,6 +35,7 @@ import {
   UNASSIGNED,
   assignAgentToLane,
   getTeams,
+  hasServerTeamsSnapshot,
   leadLadderFor,
   matchesSearch,
   resolve,
@@ -1509,7 +1510,7 @@ function DeskPalette(props: Omit<ComponentProps<typeof CommandPaletteHost>, "car
 }
 
 export function App() {
-  const { conn, runnerConn, archivedAgents, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
+  const { conn, runnerConn, archivedAgents, archivedStatus, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
   const dot = statusDot({ runnerConn });
   const teamsVersion = useTeams();
   const { members, views } = derived();
@@ -1530,7 +1531,6 @@ export function App() {
   const uiScaleHud = useUiScaleHud();
   const chatScale = useChatScale();
   const [modal, setModal] = useState<"new-agent" | "add-buddy" | "settings" | "pair-device" | "about" | "help" | "diagnostics" | "first-run" | "new-squad" | null>(null);
-  const setFirstRunOpen = (open: boolean) => setModal(open ? "first-run" : null);
   const [firstRunStatus, setFirstRunStatus] = useState<FirstRunStatus | null>(null);
   const exposedIps = useExposedIps();
   const [dismissedLanKey, setDismissedLanKey] = useState<string>(() => localStorage.getItem(DISMISSED_LAN_IPS_KEY) ?? "");
@@ -1597,14 +1597,20 @@ export function App() {
   // Lead flag (leadFlagTokens) compact-first + fallback nudge: server/token-watch.mjs owns it (it must also message the lead). The browser used to pre-set
   // handoff-flagged here, which made the coordinator think the nudge had gone out.
 
+  const emptyWorkspace = hasServerTeamsSnapshot() && getTeams().length === 0 && rosterLoaded
+    && agents.size === 0 && archivedStatus === "ready" && archivedAgents.size === 0;
   useEffect(() => {
-    if (DEMO || isRemote()) return;
-    void fetchFirstRunStatus().then((s) => {
-      if (!s) return;
-      setFirstRunStatus(s);
-      if (!s.ready || !localStorage.getItem(FIRST_RUN_DONE_KEY)) setModal((m) => m ?? "first-run");
+    if (DEMO || isRemote() || deviceRole !== "owner" || !emptyWorkspace || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
+    let current = true;
+    void fetchFirstRunStatus().then((status) => {
+      if (!current || !status || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
+      const roster = getPaseoState();
+      if (getTeams().length || roster.agents.size || roster.archivedAgents.size) return;
+      setFirstRunStatus(status);
+      setModal((open) => open ?? "first-run");
     });
-  }, []);
+    return () => { current = false; };
+  }, [deviceRole, emptyWorkspace]);
 
   useEffect(() => {
     applyUiScaleToDom(uiScale);

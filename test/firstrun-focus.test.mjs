@@ -30,7 +30,7 @@ const activeText = (page) => page.evaluate(() => document.activeElement?.textCon
 
 /** App boot needs plausible shapes (test first-run/status is gated below; `{}` there crashes the checklist). */
 const MOCK_JSON = new Map(Object.entries({
-  "runner/agents": [], "runner/status": {}, "profiles": { providers: [] }, "roles": { roles: {} },
+  "runner/agents": { agents: [] }, "runner/status": { enabled: true }, "profiles": { providers: [] }, "roles": { roles: {} },
   "decisions": [], "inbox": [], "providers/quota-alerts": [], "settings": {}, "health": {}, "log": [],
 }));
 
@@ -77,6 +77,11 @@ test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restor
     }
     return r.fulfill({ contentType: "application/json", body: "{}" });
   });
+  await context.route("**/api/teams", route => route.fulfill({ json: { teams: [] } }));
+  await context.route("**/__vibesquad/runner/events", route => route.fulfill({
+    contentType: "text/event-stream",
+    body: 'data: {"kind":"roster","agents":[]}\n\n',
+  }));
   // Gate first-run/status: the app opens the Setup Checklist when it lands, so we get a real opener
   // (a focused sidebar control) to check the restore-against against.
   let release;
@@ -129,6 +134,7 @@ test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restor
       await page.keyboard.press("Escape");
       await modal.waitFor({ state: "detached" });
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "sidebar-settings-btn");
+      assert.equal(await page.evaluate(() => localStorage.getItem("vs.firstRunDone")), "1");
     });
   } finally {
     await withStepTimeout("context.close", () => context.close(), 5_000).catch(() => {});
