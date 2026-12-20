@@ -3013,9 +3013,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const config: any = request.config ?? {};
         const env = (request as any).env as Record<string, string> | undefined;
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
-        const callerLane = String(rawReqLabels?.lane || "").trim(); // idea-2992 L1: match runner-backend/runner (ignore stripped legacy `lead` label)
+        let callerLane = String(rawReqLabels?.lane || rawReqLabels?.lead || "").trim(); // legacy `lead` label = lane; before identity resolution rewrites it from cwd
         const reqLabels: Labels = { ...(rawReqLabels ?? {}) };
-        if ("lead" in reqLabels) delete reqLabels.lead;
         // @Dra M3b fix5 L1: a mock seat (server/mock-seat.mjs) arrives pinned to the Claude text-only Implement rung. Its
         // `profile: Implement` label must not re-route it (an explicit-profile override swapped its model, and on alternation
         // its provider to one with no text-only mode, so the seat failed). It is no lane member and holds no dispatch slot:
@@ -3071,7 +3070,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // VibeSquad's own spawn paths also pass env VS_PROFILE. Label-only spawns are
         // corrected in agent.created instead.
         const profileHint = config.profile || reqLabels.profile || env?.VS_PROFILE;
-        const routeLane = String(rawReqLabels?.lane !== undefined ? rawReqLabels.lane : (env?.VS_LANE ?? "")).trim();
+        let routeLane = callerLane || env?.VS_LANE || "";
         let profileMatch = matchStoredProfile(profileHint, provider, title, explicitRole || titleRole || "worker", undefined, routeLane);
         let matchedProfile = profileMatch?.profile ?? null;
 
@@ -3123,8 +3122,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
           const caller = await reviewCaller?.().catch(() => null);
           const isAgentCaller = caller?.kind === "agent";
-          const { lead: _droppedLegacyLead, ...scopeLabels } = reqLabels;
-          const requestedScope = teamOf({ ...scopeLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: routeLane }, cwd);
+          // idea-2992 L1: ignore stripped legacy `lead` label on the override-auth lane/audit path
+          // so scope, audit, and downstream identity resolution match runner-backend/runner (labels.lane ?? env.VS_LANE).
+          const overrideLane = String(rawReqLabels?.lane !== undefined ? rawReqLabels.lane : (env?.VS_LANE ?? "")).trim();
+          if ("lead" in reqLabels) delete reqLabels.lead;
+          callerLane = overrideLane;
+          routeLane = overrideLane;
+          const requestedScope = teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: overrideLane }, cwd);
           // H1 (idea-2992): runner/runner.mjs spawnMetaForAgent assigns a non-overlord agent's child to caller.team/caller.lane
           // regardless of labels.lane / env.VS_LANE. Bind both the grant check (standing + caller-bound) and audit to the
           // runner-assigned team/lane.
@@ -3132,7 +3136,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ? (caller.team ? teamIdOf(caller.team, currentTeams()) : UNASSIGNED_TEAM_ID)
             : (requestedScope?.team || UNASSIGNED_TEAM_ID);
           const assignedLane = isAgentCaller
-            ? (caller.overlord ? (routeLane || caller.lane || "") : (caller.lane || ""))
+            ? (caller.overlord ? (overrideLane || caller.lane || "") : (caller.lane || ""))
             : (requestedScope?.lane || "");
           const auditLabels: Labels = isAgentCaller
             ? { team: assignedTeam, ...(assignedLane ? { lane: assignedLane } : {}) }
