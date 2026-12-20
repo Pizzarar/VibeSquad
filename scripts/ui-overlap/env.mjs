@@ -120,10 +120,10 @@ export function snapRunDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE
   return dir;
 }
 
-/** Point TMPDIR at a snap-visible dir when the browser we will launch needs it (every launch path resolves Playwright through here). */
-function applySnapSafeTmpdir() {
+/** Point TMPDIR at a snap-visible dir when the browser we will launch needs it. */
+function applySnapSafeTmpdir(exe = findBrowser()) {
   try {
-    const dir = snapSafeTmpdir({ exe: findBrowser() });
+    const dir = snapSafeTmpdir({ exe });
     if (dir) process.env.TMPDIR = dir === "/tmp" ? dir : snapRunDir(dir);
   } catch {}
 }
@@ -527,6 +527,7 @@ export async function withBrowserSession({
       server = served?.server ?? null;
       baseUrl = served?.baseUrl ?? "";
     }
+    applySnapSafeTmpdir(exe);
     preLaunchKids = activeChildHandles();
     const launchPromise = Promise.resolve().then(() =>
       chromium.launch({ executablePath: exe, headless, args, timeout: launchTimeoutMs }),

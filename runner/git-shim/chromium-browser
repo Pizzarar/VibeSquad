@@ -1,0 +1,97 @@
+#!/bin/sh
+# vibesquad-browser-shim
+# Snap-safe worker Chromium shim (idea-3031). In Playwright CDP pipe mode (--remote-debugging-pipe), rewrites any
+# snap-blocked hidden $HOME --user-data-dir/TMPDIR into ~/snap/chromium/common and execs the real browser directly so
+# pipe fds (3/4) and process ownership are preserved. In CLI mode (--screenshot, --print-to-pdf, etc.), delegates to
+# runner/browser-shim-run.mjs to stage outputs and copy them back into ~/.vibesquad.
+self_dir=${0%/*}
+pipe_mode=
+for a in "$@"; do
+  case $a in
+    --remote-debugging-pipe) pipe_mode=1; break ;;
+  esac
+done
+
+if [ -z "$pipe_mode" ]; then
+  NODE_OPTIONS= exec "${VS_GIT_GUARD_NODE:-node}" "$self_dir/../browser-shim-run.mjs" "$@"
+fi
+
+# Find real browser executable, skipping any vibesquad-browser-shim.
+real=
+oldifs=$IFS
+IFS=:
+set -f
+for d in $PATH /usr/bin /snap/bin /usr/local/bin /opt/google/chrome /opt/microsoft/msedge; do
+  [ -n "$d" ] || continue
+  for n in chromium-browser chromium google-chrome google-chrome-stable microsoft-edge; do
+    cand="$d/$n"
+    if [ -x "$cand" ] && [ ! -d "$cand" ] && ! [ "$cand" -ef "$0" ] && ! head -c 512 "$cand" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+      real=$cand
+      break 2
+    fi
+  done
+done
+set +f
+IFS=$oldifs
+
+if [ -z "$real" ]; then
+  echo "vs browser-shim: no real Chromium/Chrome executable found" >&2
+  exit 127
+fi
+
+is_snap=
+case $real in
+  /snap/*) is_snap=1 ;;
+  *) head -c 4096 "$real" 2>/dev/null | grep -q '/snap/bin/' && is_snap=1 ;;
+esac
+
+if [ -z "$is_snap" ]; then
+  exec "$real" "$@"
+fi
+
+home=${HOME%/}
+common="$home/snap/chromium/common"
+stage=
+if [ -n "$home" ] && [ -d "$common" ] && [ "${#common}" -le 49 ]; then
+  stage=$(mktemp -d "$common/vs-pw-XXXXXX" 2>/dev/null || true)
+fi
+
+if [ -n "$stage" ]; then
+  case ${TMPDIR:-/tmp} in
+    "$home"/.*|"$home"/*/.*|/tmp|/tmp/*) export TMPDIR="$stage" ;;
+  esac
+  # Rewrite any --user-data-dir under a hidden $HOME dir without word-splitting "$@".
+  n=$#
+  i=0
+  prev_udd=
+  while [ "$i" -lt "$n" ]; do
+    arg=$1
+    shift
+    i=$((i + 1))
+    if [ -n "$prev_udd" ]; then
+      prev_udd=
+      case $arg in
+        "$home"/.*|"$home"/*/.*) arg="$stage/profile" ;;
+      esac
+    else
+      case $arg in
+        --user-data-dir=*)
+          val=${arg#--user-data-dir=}
+          case $val in
+            "$home"/.*|"$home"/*/.*) arg="--user-data-dir=$stage/profile" ;;
+          esac
+          ;;
+        --user-data-dir)
+          prev_udd=1
+          ;;
+      esac
+    fi
+    set -- "$@" "$arg"
+  done
+else
+  case ${TMPDIR:-} in
+    "$home"/.*|"$home"/*/.*) export TMPDIR=/tmp ;;
+  esac
+fi
+
+exec "$real" "$@"
