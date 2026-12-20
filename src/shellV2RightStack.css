@@ -61,6 +61,7 @@ html[data-vibe="boring"] .shell-v2-right-stack {
 }
 .shell-v2-right-disclosure-body {
   max-height: min(24dvh, 180px);
+  padding-bottom: 8px;
   overflow: auto;
 }
 .shell-v2-right-disclosure {
@@ -181,4 +182,8 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 
 .shell-v2-right-chat-panel {
   --cockpit-chat-type: clamp(15px, calc(11px + 0.24vw), 21px);
+}
+
+@media (min-width: 1025px) {
+  .shell-v2-right-disclosure-body { max-height: min(30dvh, 240px); }
 }

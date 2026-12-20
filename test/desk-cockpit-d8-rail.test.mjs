@@ -92,7 +92,9 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await missingColor.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(185, 162, 255)");
 
     const utilities = rail.getByRole("group", { name: "Cockpit utilities" });
-    const decide = utilities.getByRole("link", { name: "Decide (2)", exact: true });
+    const mainBadge = rail.locator('[data-rail-project="vibesquad"] .shell-v2-rail-badge');
+    const mainCount = Number(await mainBadge.innerText());
+    const decide = utilities.getByRole("link", { name: `Decide (${mainCount + 2})`, exact: true });
     assert.equal(await decide.getAttribute("href"), "?view=decisions");
     assert.equal(await decide.locator(".shell-v2-rail-badge").textContent(),
       await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").textContent());
@@ -227,8 +229,8 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     items.length = 0;
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.reload();
-    const emptyDecide = utilities.getByRole("link", { name: "Decide (0)", exact: true });
-    await emptyDecide.waitFor();
-    assert.equal(await emptyDecide.locator(".shell-v2-rail-badge").count(), 0);
+    const attentionOnly = utilities.getByRole("link", { name: `Decide (${mainCount})`, exact: true });
+    await attentionOnly.waitFor();
+    assert.equal(await attentionOnly.locator(".shell-v2-rail-badge").innerText(), String(mainCount));
   });
 });

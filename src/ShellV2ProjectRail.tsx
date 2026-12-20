@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
-import { useOpenDecisions } from "./BoringDecisionDesk";
 import { setPref } from "./prefs";
-import { useProposalCounts } from "./proposalCounts";
 import { useTheme } from "./useBotFace";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
@@ -29,10 +27,7 @@ function RailMark({ rows, color, size }: { rows: readonly string[]; color: strin
   );
 }
 
-function RailDecide() {
-  const items = useOpenDecisions();
-  const proposals = useProposalCounts();
-  const count = Object.values(proposals).reduce((total, pending) => total + pending, items.length);
+function RailDecide({ count }: { count: number }) {
   return (
     <a href="?view=decisions" aria-label={`Decide (${count})`}>
       Decide{count > 0 && <span className="shell-v2-rail-badge" aria-hidden="true">{count}</span>}
@@ -55,8 +50,9 @@ function readCollapsed(): Record<string, boolean> {
   return {};
 }
 
-export function ShellV2ProjectRail({ projects, folders, activeId, onProject, onNewProject }: {
+export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject }: {
   projects: RailProject[];
+  decideCount: number;
   folders: FolderDef[];
   activeId: string | null;
   onProject: (id: string) => void;
@@ -337,7 +333,7 @@ export function ShellV2ProjectRail({ projects, folders, activeId, onProject, onN
         {onNewProject && <button type="button" title="New project" aria-label="New project"
           data-testid="shell-v2-new-project-btn" onClick={onNewProject}>+ New</button>}
         {canEdit && <button type="button" onClick={() => openDialog({ kind: "create" })}>+ New folder</button>}
-        {canEdit && <RailDecide />}
+        {canEdit && <RailDecide count={decideCount} />}
         <details ref={phoneHint}
           onBlur={event => {
             if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;

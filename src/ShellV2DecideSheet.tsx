@@ -1,8 +1,6 @@
-import { withoutChatDecisionMirrors } from "./attentionItems";
-import type { ChatDecisionState } from "./DecisionCard";
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { BoringDecisionDesk, useOpenDecisions } from "./BoringDecisionDesk";
+import { BoringDecisionDesk, type DecisionItem } from "./BoringDecisionDesk";
 import { buildDecisionPills, filterDecisionItems, visibleSquadIds, type DecisionFilterOverrides } from "./decisionFilter";
 import { APPLY_DELAY_MS } from "./proposalApplyLogic";
 import { useProposalCounts } from "./proposalCounts";
@@ -50,11 +48,9 @@ export function ShellV2DecideSheet({ count, children }: { count: number; childre
 }
 
 /** Use the Decision Desk’s existing approval cards, decision delivery and Undo controls in the cockpit. */
-export function ShellV2Decide({ projectId, chatOffers }: { projectId: string | null; chatOffers: readonly ChatDecisionState[] }) {
+export function ShellV2Decide({ items, count }: { items: DecisionItem[]; count: number }) {
   const allViews = derived().views;
   const views = useMemo(() => allViews.filter(view => view.team.id !== UNASSIGNED.id), [allViews]);
-  const open = useOpenDecisions();
-  const items = useMemo(() => withoutChatDecisionMirrors(open, projectId, chatOffers), [open, projectId, chatOffers]);
   const proposals = useProposalCounts();
   const [overrides, updateOverrides] = useState<DecisionFilterOverrides>({});
   const pills = useMemo(() => buildDecisionPills(views, [], items, overrides, proposals), [views, items, overrides, proposals]);
@@ -62,7 +58,6 @@ export function ShellV2Decide({ projectId, chatOffers }: { projectId: string | n
   const visibleItems = useMemo(() => filterDecisionItems(items, visibleIds), [items, visibleIds]);
   const waitingProposals = [...visibleIds].reduce((total, id) => total + (proposals[id] ?? 0), 0);
   const totalProposals = Object.values(proposals).reduce((total, count) => total + count, 0);
-  const count = items.length + totalProposals;
 
   return <ShellV2DecideSheet count={count}>
     <BoringDecisionDesk views={views} inWorkspace now={Date.now()} undoMs={APPLY_DELAY_MS}

@@ -324,6 +324,7 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.she
 
 .decision-sticky-body {
   max-height: min(24dvh, 180px);
+  padding-bottom: 8px;
   overflow-y: auto;
   overscroll-behavior-y: contain;
 }
@@ -333,3 +334,7 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.she
 }
 
 .shell-v2-right-chat[hidden] { display: none; }
+
+@media (min-width: 1025px) {
+  .decision-sticky-body { max-height: min(30dvh, 240px); }
+}

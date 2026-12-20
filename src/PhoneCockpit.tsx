@@ -1,9 +1,9 @@
-import { ShellV2DirectionQueue, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { ShellV2DirectionQueue, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { PhoneOwnerActions, useOwnerActionItems, useOpenDecisions, useDecisionRefresh } from "./BoringDecisionDesk";
+import { PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
@@ -217,7 +217,6 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
   const [hasWaivers, setHasWaivers] = useState(false);
   const ownerActions = useOwnerActionItems().length + proposalCount;
-  const cockpitDecideCount = useOpenDecisions().length + proposalCount;
   // A failed proposal feed keeps Decide reachable so its error and Retry are never hidden (R3 M).
   const feedError = useProposalStatus() === "error";
   const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
@@ -225,7 +224,8 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const [vibe] = usePref("app.vibe");
   const shellV2 = vibe === "boring" && readShell() === "v2";
   const [utilityTab, setUtilityTab] = useState<"Try" | "Direction" | "Projects" | null>(null)
-  const direction = useDirectionQueue(view, shellV2);
+  const attention = useCockpitAttention(views, shellV2);
+  const direction = useDirectionQueue(view, attention);
   const [attentionAgentId, setAttentionAgentId] = useState<string>();
   const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
@@ -422,7 +422,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   return (
     <div className="phone-cockpit" ref={cockpitRef} data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
       <PhoneUsageView />
-      {direction.observer}
+      {attention.observers}
       <header className="phone-bar" ref={barRef}>
         <button
           type="button"
@@ -652,7 +652,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
           } : null}>
             <div key="decide" style={{ display: activeTab === "Decide" ? "flex" : "none", flexDirection: "column" }}>
-              <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={shellV2} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
+              <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={shellV2} decisions={shellV2 ? attention.items : undefined} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
             </div>
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
             {!shellV2 && shown !== "decide" && body}
@@ -666,13 +666,13 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
                 </section>
           )}
           {shellV2 && activeTab === "Try" && <ShellV2PhoneTry key={view?.team.id} project={view?.team.id} />}
-          {shellV2 && activeTab === "Projects" && <ShellV2PhoneProjects views={orderViews(views)} current={view?.team.id}
+          {shellV2 && activeTab === "Projects" && <ShellV2PhoneProjects views={orderViews(views)} current={view?.team.id} counts={attention.counts}
             onOpen={id => { onSquad(id); pick("overlord"); }} />}
         </div>
       </div>
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={cockpitDecideCount} directionCount={direction.count} />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={attention.total} directionCount={direction.count} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}

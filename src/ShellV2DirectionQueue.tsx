@@ -1,52 +1,82 @@
 import { useCallback, useMemo, useState } from "react";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
-import { BoringDecisionDesk, useDecisionScope } from "./BoringDecisionDesk";
+import { BoringDecisionDesk, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
+import { useProposalCounts } from "./proposalCounts";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 
 const noFolders: FolderDef[] = [];
 
-export function useDirectionQueue(view: TeamView | undefined, enabled = true) {
+/** Counter and queue data shared by the desktop and phone cockpit. */
+export function useCockpitAttention(views: TeamView[], enabled: boolean) {
   const owner = useDeviceRole() === "owner";
   const readOnly = useLocalReadOnly();
-  const canDecide = enabled && owner && !readOnly && !!view;
-  const project = view?.team.id ?? "";
-  const views = useMemo(() => view ? [view] : [], [view]);
-  const scope = useDecisionScope(views, noFolders, project || null);
-  const member = canDecide ? skyZonesFor(view).overlord.member : undefined;
-  const agent = member?.agent;
-  const [snapshot, setSnapshot] = useState<{ id: string; offers: ChatDecisionState[] }>();
+  const canDecide = enabled && owner && !readOnly;
+  const open = useOpenDecisions();
+  const proposals = useProposalCounts();
+  const [snapshots, setSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
   const noteOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
-    setSnapshot({ id, offers });
+    setSnapshots(previous => {
+      if (offers.length) return { ...previous, [id]: offers };
+      if (!(id in previous)) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
   }, []);
-  const observer = member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
-  const offers = snapshot && snapshot.id === agent?.id ? snapshot.offers : [];
-  const visibleItems = withoutChatDecisionMirrors(scope.visibleItems, project, offers);
-  const askers = new Set(scope.visibleItems.map(item => item.asker?.id ?? item.askerId));
-  if (agent && offers.some(offer => !offer.answered)) askers.add(agent.id);
-  const now = Date.now();
-  const rows = canDecide ? needsYouRows(views, now).filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id)) : [];
-  const decisionCount = visibleItems.length + scope.waitingProposals;
-  const count = canDecide
-    ? decisionCount + offers.filter(offer => !offer.answered).length + rows.filter(({ item }) => isCountedAttention(item)).length
-    : 0;
 
-  return { observer, canDecide, views, scope: { ...scope, visibleItems, totalProposals: scope.waitingProposals }, offers, rows, decisionCount, count, now };
+  const now = Date.now();
+  const projects = new Map<string, { offers: ChatDecisionState[]; rows: NeedsYouRow[] }>();
+  const counts = new Map<string, number>();
+  let items = open;
+  const observers = canDecide ? views.map(view => {
+    const project = view.team.id.toLowerCase();
+    const member = skyZonesFor(view).overlord.member;
+    const offers = (member && snapshots[member.agent.id]) || [];
+    const visibleItems = withoutChatDecisionMirrors(open.filter(item => item.squad.toLowerCase() === project), project, offers);
+    if (offers.length) items = withoutChatDecisionMirrors(items, project, offers);
+    const askers = new Set(visibleItems.map(item => item.asker?.id ?? item.askerId));
+    const unanswered = offers.filter(offer => !offer.answered);
+    if (member && unanswered.length) askers.add(member.agent.id);
+    const rows = needsYouRows([view], now).filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
+    const count = visibleItems.length + unanswered.length + (proposals[project] ?? 0) +
+      rows.filter(({ item }) => isCountedAttention(item)).length;
+    projects.set(project, { offers, rows });
+    counts.set(project, count);
+    return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
+  }) : [];
+  // The portfolio still includes open records for projects absent from the registry.
+  const otherItems = items.filter(item => !projects.has(item.squad.toLowerCase())).length;
+  const otherProposals = Object.entries(proposals).reduce((sum, [id, count]) => sum + (projects.has(id) ? 0 : count), 0);
+  const total = [...counts.values()].reduce((sum, count) => sum + count, otherItems + otherProposals);
+  return { canDecide, counts, items, now, observers, projects, total };
+}
+
+export function useDirectionQueue(view: TeamView | undefined, attention: ReturnType<typeof useCockpitAttention>) {
+  const project = view?.team.id.toLowerCase();
+  const views = useMemo(() => view ? [view] : [], [view]);
+  const scope = useDecisionScope(views, noFolders, view?.team.id ?? null);
+  const data = project ? attention.projects.get(project) : undefined;
+  const visibleItems = attention.items.filter(item => item.squad.toLowerCase() === project);
+  return {
+    canDecide: attention.canDecide && !!view, views, scope: { ...scope, visibleItems, totalProposals: scope.waitingProposals },
+    offers: data?.offers ?? [], rows: data?.rows ?? [], count: project ? attention.counts.get(project) ?? 0 : 0, now: attention.now,
+  };
 }
 
 export function ShellV2DirectionQueue({ queue, onOpen }: {
   queue: ReturnType<typeof useDirectionQueue>;
   onOpen: (row: NeedsYouRow) => void;
 }) {
-  const { canDecide, views, scope, offers, rows, decisionCount, now } = queue;
+  const { canDecide, views, scope, offers, rows, now } = queue;
   if (!views.length) return <p className="shell-v2-station-empty">Choose a project to open the Direction queue.</p>;
   if (!canDecide) return <p className="shell-v2-station-empty">The Direction queue is available to the owner with editing enabled.</p>;
 
   return <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded
-    attention={<BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow decisionCount={decisionCount}
+    attention={<BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow
       chat={{ offers, render: (offer, agentId) => <DecisionCard agentId={agentId} variant="queue" offer={offer} /> }} />}
   />;
 }

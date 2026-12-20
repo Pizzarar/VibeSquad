@@ -1,4 +1,4 @@
-import { useDirectionQueue } from "./ShellV2DirectionQueue";
+import { useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header and the Promise track beside the workspace.
@@ -297,11 +297,10 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, needsProjectIds, openAttention, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onProject, onNewProject, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
-  needsProjectIds: string[];
   onProject: (id: string) => void;
   onNewProject?: () => void;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
@@ -341,7 +340,9 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   });
   const targets = targetsFor(feed.status);
   const projectHeld = targets.all.held;
-  const railProjects = cockpit ? projectRailItems(projectViews, projectFolders, needsProjectIds, feed.status) : [];
+  const attention = useCockpitAttention(projectViews, owner);
+  const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
+  const railProjects = cockpit ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
@@ -351,7 +352,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   const exploring = parseExploringLaneKey(selected);
   const selectedLaneId = exploring && exploring.projectId === project?.id.toLowerCase() ? exploring.laneId : null;
-  const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), owner);
   const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />;
@@ -378,7 +378,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-    {owner && <ShellV2Decide projectId={project?.id ?? null} chatOffers={direction.offers} />}
+    {owner && <ShellV2Decide items={attention.items} count={attention.total} />}
     {!cockpit && controllerFlip}
     {!cockpit && revert}
     {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
@@ -414,16 +414,16 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   );
 
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} openAttention={openAttention} renderCockpit={(tabs, station) => <>
-    {direction.observer}
+    {attention.observers}
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station}
-        rail={<ShellV2ProjectRail projects={railProjects} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} />}
+        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} />}
         status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
     </main>
   </>} />;
 
-  return <>{direction.observer}{frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} openAttention={openAttention} />)}{track}{right}{navigate}</>;
+  return <>{attention.observers}{frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} openAttention={openAttention} />)}{track}{right}{navigate}</>;
 }
