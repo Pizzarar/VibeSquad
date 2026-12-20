@@ -191,7 +191,8 @@ export type Action =
   | { type: "import"; name: string; cols: number; rows: number; boxes: Box[] }
   | { type: "pin" }
   | { type: "undo" }
-  | { type: "dismissToast" };
+  | { type: "dismissToast" }
+  | { type: "hydrate"; data: ScreenData; toast?: string };
 
 export const freshId = (boxes: readonly Box[]): string => { const used = new Set(boxes.map((b) => b.id)); let n = boxes.length + 1; while (used.has(`u${n}`)) n++; return `u${n}`; };
 
@@ -200,6 +201,18 @@ export const VERSION_ID_MAX = Number.MAX_SAFE_INTEGER - 1000;
 export function reduce(s: State, a: Action): State {
   if (a.type === "select") return s.sel === a.id ? s : { ...s, sel: a.id };
   if (a.type === "dismissToast") return s.toast ? { ...s, toast: null } : s;
+  if (a.type === "hydrate") {
+    const valid = parseScreenData(a.data);
+    if (!valid) return s;
+    const data = clone(valid);
+    const sel = data.boxes.some((b) => b.id === s.sel) ? s.sel : (data.boxes[0]?.id ?? null);
+    return {
+      data,
+      sel,
+      past: a.toast ? [...s.past, s.data].slice(-HIST_MAX) : [],
+      toast: a.toast ? { n: (s.toast?.n ?? 0) + 1, msg: a.toast } : s.toast,
+    };
+  }
   if (a.type === "undo") {
     if (!s.past.length) return s;
     const data = s.past[s.past.length - 1];
@@ -306,16 +319,16 @@ function cleanRiffs(v: unknown, cols: number, rows: number): Riff[] | null {
 /** True when a keyboard event target sits inside the station root (so document-level box keys ignore foreign controls). */
 export const inStation = (root: { contains(n: unknown): boolean } | null | undefined, t: unknown): boolean => !!root && !!t && root.contains(t);
 
-/** Parse stored text. Anything not exactly the v1 shape returns null (caller falls back to the sample). Never throws. */
-export function parseStored(text: string | null): ScreenData | null {
-  try { return parseStoredUnsafe(text); } catch { return null; }
-}
 const knownSize = (c: number, r: number) => (c === 24 && r === 16) || (c === 12 && r === 20);
-function parseStoredUnsafe(text: string | null): ScreenData | null {
-  if (!text) return null;
-  let j: unknown; try { j = JSON.parse(text); } catch { return null; }
-  if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.data)) return null;
-  const d = j.data;
+const SCREEN_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
+
+/** Validate and normalize an arbitrary ScreenData object (from localStorage or server). Returns null on invalid shape. Never throws. */
+export function parseScreenData(input: unknown): ScreenData | null {
+  try { return parseScreenDataUnsafe(input); } catch { return null; }
+}
+
+function parseScreenDataUnsafe(d: unknown): ScreenData | null {
+  if (!isObj(d)) return null;
   if (typeof d.name !== "string" || !d.name.trim() || !Number.isInteger(d.cols) || !Number.isInteger(d.rows)) return null;
   const cols = d.cols as number, rows = d.rows as number;
   if (!knownSize(cols, rows)) return null;
@@ -352,6 +365,57 @@ function parseStoredUnsafe(text: string | null): ScreenData | null {
   return { name: d.name, cols, rows, boxes, versions, riffs, pinned: d.pinned, ver };
 }
 
+/** Validate a WireframeRecord received from the server (GET, PUT, or 409 current). Never throws. */
+export function parseWireframeRecord(input: unknown): WireframeRecord | null {
+  try {
+    if (!isObj(input)) return null;
+    if (typeof input.screenId !== "string" || !SCREEN_ID_RE.test(input.screenId)) return null;
+    if (!Number.isSafeInteger(input.version) || (input.version as number) < 1) return null;
+    if (typeof input.etag !== "string" || !input.etag) return null;
+    if (typeof input.updatedAt !== "string") return null;
+    const data = parseScreenData(input.data);
+    if (!data) return null;
+    return {
+      screenId: input.screenId,
+      version: input.version as number,
+      etag: input.etag,
+      updatedAt: input.updatedAt,
+      data,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type StoredSyncMeta = {
+  dirty: boolean;
+  serverVersion: number | null;
+  serverEtag: string | null;
+};
+
+function parseStoredSyncMeta(text: string | null): StoredSyncMeta | null {
+  if (!text) return null;
+  let j: unknown; try { j = JSON.parse(text); } catch { return null; }
+  if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.sync)) return null;
+  const s = j.sync;
+  const dirty = typeof s.dirty === "boolean" ? s.dirty : false;
+  const serverVersion = s.serverVersion === null
+    ? null
+    : Number.isSafeInteger(s.serverVersion) && (s.serverVersion as number) >= 0
+      ? (s.serverVersion as number)
+      : null;
+  const serverEtag = s.serverEtag === null ? null : typeof s.serverEtag === "string" && s.serverEtag ? s.serverEtag : null;
+  return { dirty, serverVersion, serverEtag };
+}
+
+/** Parse stored text. Anything not exactly the v1 shape returns null (caller falls back to the sample). Never throws. */
+export function parseStored(text: string | null): ScreenData | null {
+  if (!text) return null;
+  let j: unknown; try { j = JSON.parse(text); } catch { return null; }
+  if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.data)) return null;
+  return parseScreenData(j.data);
+}
+
 type Store = Pick<Storage, "getItem" | "setItem">;
 const defaultStore = (): Store | null => { try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; } };
 
@@ -360,8 +424,321 @@ export function loadScreen(project: string, screenId: string, store: Store | nul
   try { raw = store ? store.getItem(storageKey(project, screenId)) : null; } catch { raw = null; }
   return parseStored(raw) ?? sampleData(screenId);
 }
-export function saveScreen(project: string, screenId: string, data: ScreenData, store: Store | null = defaultStore()): boolean {
-  try { if (!store) return false; store.setItem(storageKey(project, screenId), JSON.stringify({ v: STORAGE_VERSION, data })); return true; } catch { return false; }
+export function loadScreenSyncMeta(project: string, screenId: string, store: Store | null = defaultStore()): StoredSyncMeta | null {
+  let raw: string | null = null;
+  try { raw = store ? store.getItem(storageKey(project, screenId)) : null; } catch { raw = null; }
+  if (!parseStored(raw)) return null;
+  return parseStoredSyncMeta(raw);
+}
+export function hasStoredScreen(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
+  let raw: string | null = null;
+  try { raw = store ? store.getItem(storageKey(project, screenId)) : null; } catch { raw = null; }
+  return parseStored(raw) !== null;
+}
+export function saveScreen(
+  project: string,
+  screenId: string,
+  data: ScreenData,
+  store: Store | null = defaultStore(),
+  syncMeta?: StoredSyncMeta,
+): boolean {
+  try {
+    if (!store) return false;
+    const payload = syncMeta ? { v: STORAGE_VERSION, data, sync: syncMeta } : { v: STORAGE_VERSION, data };
+    store.setItem(storageKey(project, screenId), JSON.stringify(payload));
+    return true;
+  } catch { return false; }
+}
+
+// ---------- server sync layer (localStorage cache/fallback + debounced server PUT) ----------
+
+export type WireframeRecord = { screenId: string; version: number; etag: string; updatedAt: string; data: ScreenData };
+export type SyncState = "syncing" | "synced" | "local-only" | "unsaved";
+export const CONFLICT_TOAST = "Updated on another device — kept yours and saved theirs in Versions.";
+export const syncChipText = (state: SyncState): string =>
+  state === "synced" ? "Synced" : state === "syncing" ? "Syncing…" : state === "local-only" ? "Saved here only" : "Not saved";
+
+export type PutWireframePrecondition =
+  | { expectedVersion: number; expectedEtag?: string | null }
+  | { expectedVersion?: number; expectedEtag: string };
+
+export type WireframeSyncApi = {
+  getWireframe: (project: string, screenId: string) => Promise<WireframeRecord | null>;
+  putWireframe: (
+    project: string,
+    screenId: string,
+    data: ScreenData,
+    opts: PutWireframePrecondition,
+  ) => Promise<WireframeRecord>;
+};
+
+const versionContentKey = (h: Version) => JSON.stringify({
+  label: h.label, name: h.name, cols: h.cols, rows: h.rows, boxes: h.boxes, riffs: h.riffs ?? [],
+});
+
+/** Keep both copies on conflict: local edits stay active on canvas, both version histories are unioned (no v id collisions), and remote active layout is preserved as a Version snapshot. */
+export function mergeConflict(localData: ScreenData, remoteData: ScreenData): ScreenData {
+  const merged = clone(localData);
+  const usedV = new Set(merged.versions.map((h) => h.v));
+  const seenContent = new Set(merged.versions.map(versionContentKey));
+  let maxV = Math.max(0, ...usedV);
+
+  for (const rv of remoteData.versions) {
+    const key = versionContentKey(rv);
+    if (seenContent.has(key)) continue;
+    let v: number;
+    if (!usedV.has(rv.v) && Number.isSafeInteger(rv.v) && rv.v >= 1 && rv.v < VERSION_ID_MAX) {
+      v = rv.v;
+    } else {
+      if (maxV + 1 >= VERSION_ID_MAX) break;
+      v = ++maxV;
+    }
+    if (v > maxV) maxV = v;
+    usedV.add(v);
+    seenContent.add(key);
+    merged.versions.push({ ...clone(rv), v });
+  }
+
+  const nextV = maxV + 1;
+  if (nextV < VERSION_ID_MAX) {
+    merged.versions.push({
+      v: nextV,
+      label: "From another device",
+      boxes: clone(remoteData.boxes),
+      name: remoteData.name,
+      cols: remoteData.cols,
+      rows: remoteData.rows,
+      ...(remoteData.riffs.length ? { riffs: clone(remoteData.riffs) } : null),
+    });
+  }
+  return merged;
+}
+
+export type ScreenSyncOptions = {
+  project: string;
+  screenId: string;
+  initialData: ScreenData;
+  hadLocalData?: boolean;
+  api: WireframeSyncApi;
+  store?: Store | null;
+  debounceMs?: number;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  maxRetries?: number;
+  onData: (data: ScreenData, toast?: string) => void;
+  onStatus: (status: SyncState) => void;
+};
+
+export type ScreenSyncController = {
+  start: () => Promise<void>;
+  save: (data: ScreenData) => void;
+  flush: () => Promise<void>;
+  dispose: () => void;
+};
+
+export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController {
+  const { project, screenId, api, onData, onStatus } = opts;
+  const store = opts.store === undefined ? defaultStore() : opts.store;
+  const debounceMs = opts.debounceMs ?? 600;
+  const retryBaseMs = opts.retryBaseMs ?? 1000;
+  const retryMaxMs = opts.retryMaxMs ?? 30_000;
+  const maxRetries = opts.maxRetries ?? 5;
+  const hadLocal = opts.hadLocalData ?? hasStoredScreen(project, screenId, store);
+  const storedMeta = loadScreenSyncMeta(project, screenId, store);
+
+  let latestLocal: ScreenData = opts.initialData;
+  // H1: Pre-sync drafts (hadLocal && !storedMeta) carry no sync metadata; treat as dirty with unknown serverVersion
+  // so start() routes them through applyConflict (identical -> synced, else merge keeping remote as a Version).
+  let localDirty = storedMeta ? storedMeta.dirty : hadLocal;
+  let hydrating = false;
+  let inFlight = false;
+  let pendingAfterFlight = false;
+  let disposed = false;
+  let serverVersion: number | null = storedMeta?.serverVersion ?? null;
+  let serverEtag: string | null = storedMeta?.serverEtag ?? null;
+  let editSeq = 0;
+  let lastLocalSaved = true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
+
+  const setStatus = (s: SyncState) => { if (!disposed) onStatus(s); };
+  const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+  const clearRetryTimer = () => { if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; } };
+  const sameData = (a: ScreenData, b: ScreenData) => JSON.stringify(a) === JSON.stringify(b);
+  const isTransientFlushError = (e: unknown): boolean => {
+    const status = (e as { status?: unknown })?.status;
+    if (typeof status !== "number") return true;
+    return status >= 500 || status === 408 || status === 429;
+  };
+  const scheduleRetry = () => {
+    if (disposed || retryAttempt >= maxRetries) return;
+    clearRetryTimer();
+    const delay = Math.min(retryMaxMs, retryBaseMs * (2 ** retryAttempt));
+    retryAttempt++;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed && localDirty) void flush();
+    }, delay);
+  };
+  const persistLocal = (data: ScreenData, dirty: boolean): boolean => {
+    const ok = saveScreen(project, screenId, data, store, { dirty, serverVersion, serverEtag });
+    lastLocalSaved = ok;
+    return ok;
+  };
+  const offlineStatus = (): SyncState => (lastLocalSaved ? "local-only" : "unsaved");
+
+  const applyConflict = (rawRemote: unknown) => {
+    clearTimer();
+    clearRetryTimer();
+    pendingAfterFlight = false;
+    const remote = rawRemote ? parseWireframeRecord(rawRemote) : null;
+    if (!remote) { setStatus(offlineStatus()); return; }
+    serverVersion = remote.version;
+    serverEtag = remote.etag;
+    if (sameData(latestLocal, remote.data)) {
+      localDirty = false;
+      retryAttempt = 0;
+      saveScreen(project, screenId, remote.data, store, { dirty: false, serverVersion, serverEtag });
+      setStatus("synced");
+      return;
+    }
+    const merged = mergeConflict(latestLocal, remote.data);
+    latestLocal = merged;
+    localDirty = true;
+    const wrote = persistLocal(merged, true);
+    if (!disposed) onData(merged, CONFLICT_TOAST);
+    setStatus(wrote ? "local-only" : "unsaved");
+    scheduleRetry();
+  };
+
+  async function flush(): Promise<void> {
+    clearTimer();
+    clearRetryTimer();
+    if (disposed || hydrating) return;
+    if (inFlight) { pendingAfterFlight = true; return; }
+    inFlight = true;
+    pendingAfterFlight = false;
+    const flushSeq = editSeq;
+    const snapshot = latestLocal;
+    setStatus("syncing");
+    try {
+      const rawSaved = await api.putWireframe(project, screenId, snapshot, {
+        expectedVersion: serverVersion ?? 0,
+        expectedEtag: serverEtag,
+      });
+      if (disposed) return;
+      inFlight = false;
+      const saved = parseWireframeRecord(rawSaved);
+      if (!saved) {
+        if (editSeq !== flushSeq || pendingAfterFlight) {
+          pendingAfterFlight = false;
+          await flush();
+          return;
+        }
+        setStatus(offlineStatus());
+        return;
+      }
+      serverVersion = saved.version;
+      serverEtag = saved.etag;
+      if (editSeq !== flushSeq || pendingAfterFlight) {
+        persistLocal(latestLocal, true);
+        pendingAfterFlight = false;
+        await flush();
+        return;
+      }
+      localDirty = false;
+      retryAttempt = 0;
+      saveScreen(project, screenId, snapshot, store, { dirty: false, serverVersion, serverEtag });
+      setStatus("synced");
+    } catch (e: unknown) {
+      inFlight = false;
+      if (disposed) return;
+      const err = e as { code?: unknown; current?: unknown };
+      if (err?.code === "CONFLICT") {
+        applyConflict(err.current ?? null);
+        return;
+      }
+      if (editSeq !== flushSeq || pendingAfterFlight) {
+        pendingAfterFlight = false;
+        await flush();
+        return;
+      }
+      setStatus(offlineStatus());
+      if (isTransientFlushError(e)) scheduleRetry();
+    }
+  }
+
+  async function start(): Promise<void> {
+    if (disposed) return;
+    retryAttempt = 0;
+    clearRetryTimer();
+    hydrating = true;
+    setStatus("syncing");
+    try {
+      const rawRemote = await api.getWireframe(project, screenId);
+      if (disposed) return;
+      hydrating = false;
+      if (rawRemote !== null) {
+        const remote = parseWireframeRecord(rawRemote);
+        if (!remote) {
+          setStatus(offlineStatus());
+          return;
+        }
+        if (!localDirty) {
+          serverVersion = remote.version;
+          serverEtag = remote.etag;
+          saveScreen(project, screenId, remote.data, store, { dirty: false, serverVersion, serverEtag });
+          const changed = !sameData(latestLocal, remote.data);
+          latestLocal = remote.data;
+          if (changed) onData(remote.data);
+          setStatus("synced");
+        } else {
+          const matchesLastAck = serverVersion !== null
+            && remote.version === serverVersion
+            && (serverEtag === null || remote.etag === serverEtag);
+          if (matchesLastAck) {
+            serverEtag = remote.etag;
+            await flush();
+          } else {
+            applyConflict(remote);
+          }
+        }
+        return;
+      }
+      serverVersion = 0;
+      serverEtag = null;
+      if (hadLocal || localDirty) {
+        await flush();
+      } else {
+        setStatus("synced");
+      }
+    } catch {
+      hydrating = false;
+      if (!disposed) setStatus(offlineStatus());
+    }
+  }
+
+  function save(data: ScreenData): void {
+    if (disposed) return;
+    editSeq++;
+    retryAttempt = 0;
+    clearRetryTimer();
+    latestLocal = data;
+    localDirty = true;
+    persistLocal(data, true);
+    setStatus("syncing");
+    clearTimer();
+    timer = setTimeout(() => { timer = null; void flush(); }, debounceMs);
+  }
+
+  function dispose(): void {
+    disposed = true;
+    clearTimer();
+    clearRetryTimer();
+  }
+
+  return { start, save, flush, dispose };
 }
 
 

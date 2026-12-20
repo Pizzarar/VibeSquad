@@ -44,6 +44,7 @@ import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as mockRoutes from "./mock-artifacts-routes.mjs";
+import * as wireframeRoutes from "./wireframe-store-routes.mjs";
 import { createSeatDispatch } from "./mock-seat.mjs";
 import { vsHome } from "./schedules.mjs";
 import { readLeaveDigest } from "./leave-digest.mjs";
@@ -653,6 +654,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/mock-artifacts" || String(path).startsWith("/__vibesquad/mock-artifacts/")) return true; // @Dra M3b fix L1: owner-only mock HTML
+  if (path === "/__vibesquad/wireframes" || String(path).startsWith("/__vibesquad/wireframes/")) return true; // @Dra wireframe-store: owner-only wireframe grids
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
   if (path.startsWith("/__vibesquad/owner-actions/")) return true;
@@ -2144,6 +2146,44 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     if (m[2] === "pin" && !read) return send(await mockRoutes.pinMockHandler(project, id, { version: body.version, spec: body.spec }, o));
     if (!m[2] && read) return send(await mockRoutes.getMockHandler(project, id, q.get("version") ?? undefined, o));
     return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  } catch (e) {
+    return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: e?.status === 413 ? "payload too large" : "invalid request" });
+  }
+}
+
+// @Dra wireframe-store: owner-only wireframe grid routes over server/wireframe-store-routes.mjs.
+const WIREFRAMES_PATH = "/__vibesquad/wireframes";
+const WIREFRAME_BODY_BYTES = 320 * 1024;
+async function handleWireframes(req, res, path, caller, rootDir, opts) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "wireframes require the owner" });
+  const route = path.slice(WIREFRAMES_PATH.length);
+  const m = /^\/([^/]+)$/.exec(route);
+  const read = req.method === "GET";
+  if (!read && req.method !== "PUT") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  const send = r => {
+    if (r.headers?.etag) res.setHeader("etag", r.headers.etag);
+    return sendJson(res, r.status, r.status < 400 ? { ok: true, ...r.body } : { ok: false, ...r.body });
+  };
+  try {
+    const q = new URL(req.url, "http://x").searchParams;
+    const raw = read ? {} : parseJsonWithBom((await readRawBody(req, WIREFRAME_BODY_BYTES, "payload too large")).toString("utf8") || "{}");
+    const body = sanitizeBody(raw);
+    const project = read ? q.get("project") : body.project;
+    if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
+    const o = { homeDir: opts.homeDir };
+    if (!route && read) return send(await wireframeRoutes.listWireframesHandler(project, o));
+    if (!m) return sendJson(res, read ? 404 : 405, { ok: false, error: read ? "not found" : "method not allowed" });
+    const screenId = decodeURIComponent(m[1]);
+    if (read) return send(await wireframeRoutes.getWireframeHandler(project, screenId, o));
+    const rawIfMatch = req.headers["if-match"];
+    if (Array.isArray(rawIfMatch)) return sendJson(res, 400, { ok: false, error: "INVALID_VERSION", message: "Duplicate If-Match header" });
+    const ifMatch = typeof rawIfMatch === "string" ? rawIfMatch.trim() : undefined;
+    return send(await wireframeRoutes.putWireframeHandler(project, screenId, {
+      data: body.data,
+      expectedVersion: body.expectedVersion,
+      expectedEtag: body.expectedEtag,
+      ifMatch,
+    }, o));
   } catch (e) {
     return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: e?.status === 413 ? "payload too large" : "invalid request" });
   }
@@ -3783,7 +3823,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES
       : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES
-      : path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/") ? MOCK_BODY_BYTES : MAX_BODY_BYTES; // @Dra M3b fix L2
+      : path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/") ? MOCK_BODY_BYTES
+      : path === WIREFRAMES_PATH || path.startsWith(WIREFRAMES_PATH + "/") ? WIREFRAME_BODY_BYTES : MAX_BODY_BYTES; // @Dra M3b fix L2
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) {
       sendJson(res, 413, { error: "payload too large" });
       return refuseBody(req, bodyLimit); // bounded: never read a declared-oversize body to its end
@@ -3812,6 +3853,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     if (path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/")) {
       return handleMockArtifacts(req, res, path, caller, rootDir, { homeDir: opts.homeDir, mockDispatch: opts.mockDispatch });
+    }
+    if (path === WIREFRAMES_PATH || path.startsWith(WIREFRAMES_PATH + "/")) {
+      return handleWireframes(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);

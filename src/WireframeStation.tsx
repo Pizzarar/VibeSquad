@@ -4,9 +4,10 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import WireframeCanvas from "./WireframeCanvas";
 import "./wireframeStation.css";
 import {
-  ARCH, STEER, archOf, exportBrief, exportJSON, freshId, initState, loadScreen, boxesLabel, overlapIds, parseImport, pockets, reduce, sampleIds, saveScreen, screenLabel, specErrors as specErrorsOf, usedPct,
-  type Box, type Rect,
+  ARCH, STEER, archOf, createScreenSync, exportBrief, exportJSON, freshId, initState, loadScreen, boxesLabel, overlapIds, parseImport, pockets, reduce, sampleIds, screenLabel, specErrors as specErrorsOf, syncChipText, usedPct,
+  type Box, type Rect, type SyncState,
 } from "./wireframeStationLogic";
+import { getWireframe, putWireframe } from "./wireframeApi";
 import type { GridKind } from "./wireframeGrid";
 import { builtLayoutFor, builtOnlyNotes, diffLayouts, diffToast, type Mismatch } from "./wireframeDiff";
 
@@ -28,6 +29,8 @@ function Mini({ cols, rows, boxes, h }: { cols: number; rows: number; boxes: rea
 function Editor({ project, screenId, artifactId, onScreen }: { project: string; screenId: string; artifactId?: string; onScreen: (id: string) => void }) {
   const [st, dispatch] = useReducer(reduce, undefined, () => initState(loadScreen(project, screenId)));
   const first = useRef(st.data);
+  const [syncState, setSyncState] = useState<SyncState>("syncing");
+  const syncRef = useRef<ReturnType<typeof createScreenSync> | null>(null), skipSave = useRef(false);
   const [view, setView] = useState<string>("yours"); // "yours" or a riff id
   const [showPk, setShowPk] = useState(false);
   const [showBrief, setShowBrief] = useState(false);
@@ -40,7 +43,17 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const d = st.data;
   const rootRef = useRef<HTMLDivElement>(null), titleFocus = useRef(false);
 
-  useEffect(() => { if (d !== first.current) saveScreen(project, screenId, d); }, [d, project, screenId]);
+  useEffect(() => {
+    const sync = createScreenSync({
+      project, screenId, initialData: first.current, api: { getWireframe, putWireframe },
+      onData: (data, toast) => { skipSave.current = true; dispatch({ type: "hydrate", data, toast }); },
+      onStatus: setSyncState,
+    });
+    syncRef.current = sync;
+    void sync.start();
+    return () => { sync.dispose(); syncRef.current = null; };
+  }, [project, screenId]);
+  useEffect(() => { if (skipSave.current) { skipSave.current = false; return; } if (d !== first.current) syncRef.current?.save(d); }, [d]);
   useEffect(() => { if (!st.toast) return; const t = setTimeout(() => dispatch({ type: "dismissToast" }), 8000); return () => clearTimeout(t); }, [st.toast]);
 
   const riff = view === "yours" ? null : d.riffs.find((r) => r.id === view) ?? null;
@@ -116,6 +129,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
         </select>
         <span className="wf-kind">{d.cols === 12 ? "Phone frame" : "Desktop frame"} · {d.cols} × {d.rows}</span>
         {d.pinned ? <span className="wf-chip landed">Pinned · agents build to it</span> : null}
+        <span className={`wf-chip wf-sync ${syncState === "synced" ? "landed" : syncState === "unsaved" ? "err" : "local"}`} data-testid="wf-sync">{syncChipText(syncState)}</span>
         <span className="wf-grow" />
         <button type="button" className={`wf-btn sm${showPk ? " warn" : ""}`} aria-pressed={showPk} onClick={() => setShowPk(!showPk)}>Empty space {100 - pct}%</button>
         <button type="button" className={`wf-btn sm${diff.on ? " danger" : ""}`} aria-pressed={diff.on} onClick={toggleDiff} data-testid="wf-diff">Diff vs built</button>
