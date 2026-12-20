@@ -11,7 +11,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
+// idea-2994: scratch-paths, not team-worktrees (which re-exports it): team-worktrees drags runner-backend, deps-sync etc.
+// (~80 ms) into every source-shim call through dir-guard.mjs.
+import { resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 
 export const resolveManagedCacheRoot = (env = process.env) => join(dirname(resolveManagedWorktreeRoot(env)), "cache");
 
