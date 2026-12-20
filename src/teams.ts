@@ -185,6 +185,8 @@ let teamsSettled = (() => {
 // Remote (APK) pages settle on the connect-time refresh like local ones; no build skips the gate.
 export const teamsSettledNow = (): boolean => teamsSettled || typeof window === "undefined";
 let teamsReadFromServer = false;
+let exampleTeams = false;
+export const isExampleTeams = (): boolean => exampleTeams;
 export const hasServerTeamsSnapshot = (): boolean => teamsReadFromServer;
 let teamsVersion = 0;
 const teamListeners = new Set<() => void>();
@@ -285,7 +287,10 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
           if (typeof data?.revision === "string") teamsRevision = data.revision;
           registryFile = { ...registryFile, teams };
           // The server accepted this registry, so TEAMS is authoritative now.
-          if (!teamsSettled) { teamsSettled = true; notifyTeams(); }
+          const notify = !teamsSettled || exampleTeams;
+          teamsSettled = true;
+          exampleTeams = false;
+          if (notify) notifyTeams();
           return { disk: true };
         }
         if (r.status !== 409) break;
@@ -350,15 +355,17 @@ export async function refreshTeams(): Promise<boolean> {
     if (seq !== saveSeq) return unsettled();
     const foldersChanged = JSON.stringify(foldersOf(registryFile as { folders?: unknown })) !== JSON.stringify(foldersOf(data));
     registryFile = data;
+    const exampleChanged = exampleTeams !== (data.example === true);
+    exampleTeams = data.example === true;
     const firstServerRead = !teamsReadFromServer;
     teamsReadFromServer = true;
     if (typeof data.revision === "string") teamsRevision = data.revision;
     if (JSON.stringify(data.teams) === JSON.stringify(TEAMS)) {
       cacheTeams(TEAMS);
       if (!teamsSettled) settle();
-      // A cache hit can still confirm the registry or change only its folders.
-      else if (firstServerRead || foldersChanged) notifyTeams();
-      return foldersChanged;
+      // A cache hit can still confirm the registry or change its metadata.
+      else if (firstServerRead || foldersChanged || exampleChanged) notifyTeams();
+      return foldersChanged || exampleChanged;
     }
     TEAMS = data.teams;
     cacheTeams(TEAMS);

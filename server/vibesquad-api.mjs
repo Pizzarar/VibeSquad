@@ -37,7 +37,7 @@ import { redactHostPathTokens, redactHostPaths } from "./redact-host-paths.mjs";
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { inspectFirstRunStatus } from "./first-run.mjs";
 import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
-import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
+import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsRegistry, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
 import * as evidence from "./evidence.mjs";
@@ -798,11 +798,11 @@ export { teamsRevision, validateTeamsBody, writeTeamsRegistry };
 // GET adds `revision`; a write that sends one must still match the file, or it gets 409 with the current registry.
 function handleTeams(req, res, rootDir, opts = {}) {
   if (req.method === "GET") {
-    const file = resolveTeamsFilePath(rootDir);
+    const { file, example } = resolveTeamsRegistry(rootDir);
     const r = readJsonFileWithBom(file, { label: "teams.json", fallback: null, recordWarning: true });
     if (r.ok && r.data) {
       // hostId rides on the envelope only (never inside the lane/agent records; Overlord decision, E4a).
-      return sendJson(res, 200, { ...r.data, folders: foldersOf(r.data), revision: teamsRevision(file), hostId: getHostId() });
+      return sendJson(res, 200, { ...r.data, folders: foldersOf(r.data), revision: teamsRevision(file), hostId: getHostId(), example });
     }
     // idea-242 L1: the read/parse detail (Node's fs message names the path) goes to the server log only.
     console.warn(`[vibesquad] GET teams: ${file}: ${r.detail || r.error || "no registry data"}`);

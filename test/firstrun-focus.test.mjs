@@ -5,12 +5,13 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, withStepTimeout, closeBrowser, closeServer, LOCK_WAIT_MS, VITE_BUILD_MS, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 const T = { timeout: 120_000 };
+const { teams: exampleTeams } = JSON.parse(readFileSync(new URL("../teams.example.json", import.meta.url), "utf8"));
 
 // All set up: Continue is enabled, so the only dialog focusables are ✕, Check again and Continue.
 const READY = {
@@ -31,7 +32,7 @@ const activeText = (page) => page.evaluate(() => document.activeElement?.textCon
 /** App boot needs plausible shapes (test first-run/status is gated below; `{}` there crashes the checklist). */
 const MOCK_JSON = new Map(Object.entries({
   "runner/agents": { agents: [] }, "runner/status": { enabled: true }, "profiles": { providers: [] }, "roles": { roles: {} },
-  "decisions": [], "inbox": [], "providers/quota-alerts": [], "settings": {}, "health": {}, "log": [],
+  "decisions": [], "inbox": [], "providers/quota-alerts": [], "settings": {}, "health": { localAccess: "owner" }, "log": [],
 }));
 
 before(async () => {
@@ -60,9 +61,8 @@ after(async () => {
   await closeServer(server);
 });
 
-test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restored on close", T, async (t) => {
-  if (unavailable) return t.skip(unavailable);
-  const context = await withStepTimeout("browser.newContext", () => browser.newContext({ viewport: { width: 1920, height: 1080 } }), 15_000);
+async function setupContext(registry, viewport = { width: 1920, height: 1080 }) {
+  const context = await withStepTimeout("browser.newContext", () => browser.newContext({ viewport }), 15_000);
   context.setDefaultTimeout(30_000);
   await context.addInitScript(() => {
     localStorage.setItem("vs.vibeMigratedNormal", "1");
@@ -77,11 +77,17 @@ test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restor
     }
     return r.fulfill({ contentType: "application/json", body: "{}" });
   });
-  await context.route("**/api/teams", route => route.fulfill({ json: { teams: [] } }));
+  await context.route("**/api/teams", route => route.fulfill({ json: registry }));
   await context.route("**/__vibesquad/runner/events", route => route.fulfill({
     contentType: "text/event-stream",
     body: 'data: {"kind":"roster","agents":[]}\n\n',
   }));
+  return context;
+}
+
+test("idea-2466: the bundled registry opens FirstRunModal, traps focus and restores the opener", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await setupContext({ teams: exampleTeams, example: true });
   // Gate first-run/status: the app opens the Setup Checklist when it lands, so we get a real opener
   // (a focused sidebar control) to check the restore-against against.
   let release;
@@ -99,7 +105,7 @@ test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restor
     release();
 
     const modal = page.getByTestId("first-run-checklist-modal");
-    await modal.waitFor();
+    await modal.waitFor({ timeout: 5_000 });
 
     await t.test("focus moves into the dialog on open", async () => {
       assert.equal(await inDialog(page), true, "activeElement is inside the dialog");
@@ -138,5 +144,82 @@ test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restor
     });
   } finally {
     await withStepTimeout("context.close", () => context.close(), 5_000).catch(() => {});
+  }
+});
+
+for (const [label, marker] of [["absent", {}], ["false", { example: false }]]) {
+  test(`a configured registry with example ${label} leaves the Setup Checklist closed`, T, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const context = await setupContext({ teams: exampleTeams, ...marker });
+    let statusRequests = 0;
+    await context.route("**/__vibesquad/first-run/status", (route) => {
+      statusRequests++;
+      return route.fulfill({ json: READY });
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(baseUrl, { waitUntil: "networkidle" });
+      assert.equal(statusRequests, 0);
+      assert.equal(await page.getByTestId("first-run-checklist-modal").count(), 0);
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test("the Setup Checklist fits a 320px cold focus load with safe-area insets", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await setupContext({ teams: exampleTeams, example: true }, { width: 320, height: 700 });
+  await context.route("**/__vibesquad/first-run/status", (route) => route.fulfill({ json: READY }));
+  try {
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    const insets = { top: 24, bottom: 20 };
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+    await page.goto(`${baseUrl}/?focus=1`, { waitUntil: "domcontentloaded" });
+    const modal = page.getByTestId("first-run-checklist-modal");
+    await modal.waitFor({ timeout: 5_000 });
+    const bounds = await page.locator(".modal-back .modal").boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 320, "checklist fits the viewport");
+    assert.ok(bounds.y >= insets.top && bounds.y + bounds.height <= 700 - insets.bottom, "checklist clears the top and bottom insets");
+    await page.getByTestId("first-run-continue-btn").click();
+    await modal.waitFor({ state: "detached" });
+  } finally {
+    await context.close();
+  }
+});
+
+test("a pending health response cannot auto-open the Setup Checklist for a read-only tab", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await setupContext({ teams: exampleTeams, example: true });
+  let releaseHealth;
+  const healthGate = new Promise((resolve) => (releaseHealth = resolve));
+  await context.route("**/__vibesquad/health", async (route) => {
+    await healthGate;
+    await route.fulfill({ json: { localAccess: "read-only" } });
+  });
+  let statusRequests = 0;
+  await context.route("**/__vibesquad/first-run/status", (route) => {
+    statusRequests++;
+    return route.fulfill({ json: READY });
+  });
+  try {
+    const page = await context.newPage();
+    const startup = Promise.all([
+      page.waitForRequest("**/__vibesquad/health"),
+      page.waitForResponse("**/api/teams"),
+      page.waitForResponse("**/__vibesquad/runner/agents?archived=1"),
+      page.waitForResponse("**/__vibesquad/runner/events"),
+    ]);
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await startup;
+    await assert.rejects(page.waitForRequest("**/__vibesquad/first-run/status", { timeout: 500 }), { name: "TimeoutError" });
+    releaseHealth();
+    await page.waitForLoadState("networkidle");
+    assert.equal(statusRequests, 0);
+    assert.equal(await page.getByTestId("first-run-checklist-modal").count(), 0);
+  } finally {
+    releaseHealth();
+    await context.close();
   }
 });
