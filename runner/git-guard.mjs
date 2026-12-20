@@ -134,6 +134,7 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
     if (!word) return;
     const { unq, ...w } = word;
     if (strict && BRACE.test(unq)) w.dynamic = true;
+    if (/[*?[]/.test(unq)) w.glob = true;
     out.push({ type: 'word', ...w });
     word = null;
   };
