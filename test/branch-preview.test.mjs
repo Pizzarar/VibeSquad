@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { checkRef, listPreviews, startPreview, stopPreview } from "../server/branch-preview.mjs";
+import { checkRef, freePort, isOurPreview, listPreviews, startPreview, stopPreview } from "../server/branch-preview.mjs";
 import { getVersion, listVersions } from "../server/playable-versions.mjs";
 
 const tmp = process.env.VS_TEST_TMPDIR || join(process.env.HOME, ".cache", "vs-test-tmp", "ts2");
@@ -21,8 +21,17 @@ function fixture(t) {
   git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one");
   git(repo, "branch", "feat/x");
   const live = join(base, "runtime"); mkdirSync(live); writeFileSync(join(live, "build-stamp.json"), "{}");
-  t.after(() => rmSync(base, { recursive: true, force: true }));
-  return { base, repo, root, home, live, opts: { homeDir: home } };
+  const cleanups = [];
+  t.after(async () => {
+    for (const fn of cleanups.reverse()) { try { await fn(); } catch {} }
+    for (const p of listPreviews("demo", { home })) {
+      try { await stopPreview({ project: "demo", ref: p.ref, repoRoot: repo, root, home }); } catch {
+        if (isOurPreview(p)) { try { process.kill(p.pid, "SIGTERM"); } catch {} }
+      }
+    }
+    rmSync(base, { recursive: true, force: true });
+  });
+  return { base, repo, root, home, live, opts: { homeDir: home }, cleanup: (fn) => cleanups.push(fn) };
 }
 
 test("preview serves on its own port, registers the sha, leaves live dirs alone, stop frees port + scratch", async (t) => {
@@ -30,7 +39,7 @@ test("preview serves on its own port, registers the sha, leaves live dirs alone,
   const before = readdirSync(f.live).join();
   const sha = git(f.repo, "rev-parse", "feat/x");
   const p = await startPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts });
-  t.after(() => stopPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home }));
+  f.cleanup(() => stopPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home }));
   assert.equal(p.sha, sha);
   assert.notEqual(p.port, 4180);
   assert.match(p.url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
@@ -91,7 +100,7 @@ test("pin does not advance without refresh; refresh advances and badge numbers a
   const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
   const pinned = git(f.repo, "rev-parse", "feat/x");
   const p = await startPreview(o);
-  t.after(() => stopPreview(o));
+  f.cleanup(() => stopPreview(o));
   assert.equal(p.pinnedSha, pinned);
   assert.equal(p.behind, 0);
   assert.ok(existsSync(join(p.scratch, ".vs-keep")));
@@ -152,4 +161,106 @@ test("unsafe repro refused", async (t) => {
   }
   assert.deepEqual(checkRepro(["node", "test/a.mjs", "--flag"]), ["node", "test/a.mjs", "--flag"]);
   assert.equal(listHits("demo", { home: f.home }).length, 0);
+});
+
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const waitUntil = async (fn, ms = 3000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await fn()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return Boolean(await fn());
+};
+
+test("idea-2991: branch-preview-serve exits promptly and releases port when piped stdin closes", async (t) => {
+  const f = fixture(t);
+  const dist = join(f.base, "dist");
+  mkdirSync(dist, { recursive: true });
+  writeFileSync(join(dist, "index.html"), "<h1>stdin-watch</h1>");
+  const port = await freePort();
+  const serveScript = new URL("../server/branch-preview-serve.mjs", import.meta.url).pathname;
+  const child = spawn(process.execPath, [serveScript, dist, String(port)], { stdio: ["pipe", "pipe", "ignore"] });
+  f.cleanup(() => {
+    if (child.exitCode === null && child.signalCode === null) { try { child.kill("SIGKILL"); } catch {} }
+  });
+  await new Promise((ok, no) => {
+    let buf = "";
+    const timer = setTimeout(() => no(new Error("preview server did not report ready")), 5000);
+    child.stdout.on("data", (d) => { buf += d; if (/preview .* on \d+/.test(buf)) { clearTimeout(timer); ok(); } });
+    child.once("exit", (code) => { clearTimeout(timer); no(new Error(`exited early (${code})`)); });
+  });
+  assert.equal(await listening(port), true);
+  const exited = new Promise((ok) => child.once("exit", (code, sig) => ok({ code, sig })));
+  child.stdin.end();
+  const res = await Promise.race([exited, new Promise((_, no) => setTimeout(() => no(new Error("server did not exit on stdin close")), 3000))]);
+  assert.equal(res.code, 0);
+  assert.equal(await waitUntil(async () => !(await listening(port))), true, "port must be released");
+});
+
+test("idea-2991: preview server exits promptly and releases port when parent test process is SIGKILLed", async (t) => {
+  const f = fixture(t);
+  const bpUrl = new URL("../server/branch-preview.mjs", import.meta.url).href;
+  const script = `
+    import { mkdirSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { startPreview } from ${JSON.stringify(bpUrl)};
+    process.stdin.resume();
+    process.stdin.once("end", () => process.exit(0));
+    process.stdin.once("close", () => process.exit(0));
+    setTimeout(() => process.exit(0), 30_000).unref();
+    const fakeBuild = async (cwd) => { mkdirSync(join(cwd, "dist"), { recursive: true }); writeFileSync(join(cwd, "dist", "index.html"), "<h1>kill</h1>"); };
+    const p = await startPreview({ project: "demo", ref: "feat/x", repoRoot: ${JSON.stringify(f.repo)}, root: ${JSON.stringify(f.root)}, home: ${JSON.stringify(f.home)}, build: fakeBuild, registerOpts: { homeDir: ${JSON.stringify(f.home)} } });
+    process.stdout.write(JSON.stringify({ pid: p.pid, port: p.port, cfg: p.cfg }) + "\\n");
+  `;
+  const parent = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, NODE_TEST_CONTEXT: "child-v8" },
+  });
+  parent.stdin.on("error", () => {});
+  let preview = null;
+  f.cleanup(async () => {
+    if (parent.exitCode === null && parent.signalCode === null) {
+      try { parent.kill("SIGKILL"); } catch {}
+    }
+    if (preview) {
+      try { await stopPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home }); } catch {}
+      if (isOurPreview(preview)) { try { process.kill(preview.pid, "SIGKILL"); } catch {} }
+    }
+  });
+  preview = await new Promise((ok, no) => {
+    let out = "", err = "";
+    const timer = setTimeout(() => no(new Error(`parent timed out: ${err}`)), 10_000);
+    parent.stderr.on("data", (d) => { err += d; });
+    parent.stdout.on("data", (d) => {
+      out += d;
+      const line = out.split("\n").find((l) => l.startsWith("{"));
+      if (line) { clearTimeout(timer); ok(JSON.parse(line)); }
+    });
+    parent.once("exit", (code) => { clearTimeout(timer); no(new Error(`parent exited early (${code}): ${err}`)); });
+  });
+  const previewPort = preview.port;
+  assert.equal(pidAlive(preview.pid), true);
+  assert.equal(await listening(previewPort), true);
+  // Abruptly kill the parent test process (t.after never runs)
+  parent.kill("SIGKILL");
+  const previewGone = await waitUntil(() => !pidAlive(preview.pid), 3000);
+  if (previewGone) preview = null;
+  assert.equal(previewGone, true, "preview server must exit when parent dies");
+  assert.equal(await waitUntil(async () => !(await listening(previewPort)), 3000), true, "port must be released after parent dies");
+});
+
+test("idea-2991: fixture teardown stops preview server before deleting state dir", async (t) => {
+  let leaked = null;
+  await t.test("inner subtest relying on fixture cleanup", async (sub) => {
+    const f = fixture(sub);
+    const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
+    const p = await startPreview(o);
+    f.cleanup(() => stopPreview(o));
+    leaked = { pid: p.pid, port: p.port };
+    assert.equal(await listening(p.port), true);
+  });
+  assert.ok(leaked);
+  assert.equal(await waitUntil(() => !pidAlive(leaked.pid), 3000), true, "preview server must be stopped when subtest finishes");
+  assert.equal(await waitUntil(async () => !(await listening(leaked.port)), 3000), true, "port must be released when subtest finishes");
 });

@@ -1,7 +1,7 @@
 // TS2 (docs/PLAN_ONE_CHAT_TRY_SHIP.md): static server for ONE built branch dist, spawned detached by branch-preview.mjs.
 // Usage: node branch-preview-serve.mjs <distDir> <port>. Binds 127.0.0.1 only; never reads ~/.vibesquad.
 import { createServer } from "node:http";
-import { createReadStream, readFileSync, realpathSync, statSync } from "node:fs";
+import { createReadStream, fstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
@@ -39,11 +39,51 @@ export function createPreviewServer(distDir, cfg = null) {
   });
 }
 
+function isPipedStdin() {
+  try {
+    const st = fstatSync(0);
+    return st.isFIFO() || st.isSocket();
+  } catch {
+    return false;
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
   const [dist, port, cfgPath] = process.argv.slice(2);
   let cfg = null;
   try { cfg = cfgPath ? JSON.parse(readFileSync(cfgPath, "utf8")) : null; } catch { /* serve without the badge */ }
   const srv = createPreviewServer(dist, cfg);
+  let closing = false;
+  let parentTimer = null;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    if (parentTimer) { clearInterval(parentTimer); parentTimer = null; }
+    try { process.stdin.destroy(); } catch {}
+    srv.close(() => process.exit(0));
+    srv.closeAllConnections?.();
+    setTimeout(() => process.exit(0), 1000).unref();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  if (isPipedStdin()) {
+    process.stdin.resume();
+    process.stdin.once("end", shutdown);
+    process.stdin.once("close", shutdown);
+    process.stdin.once("error", shutdown);
+  }
+  const parentPid = Number(process.env.VS_PREVIEW_PARENT_PID);
+  if (Number.isInteger(parentPid) && parentPid > 1) {
+    const directParent = process.platform !== "win32" && process.ppid === parentPid;
+    const pollMs = Math.max(50, Number(process.env.VS_PREVIEW_PARENT_POLL_MS) || 250);
+    const checkParent = () => {
+      if (directParent && process.ppid !== parentPid) return shutdown();
+      try { process.kill(parentPid, 0); } catch (e) { if (e?.code === "ESRCH") shutdown(); }
+    };
+    parentTimer = setInterval(checkParent, pollMs);
+    parentTimer.unref();
+    checkParent();
+  }
   srv.once("error", (e) => { console.error(`preview server failed: ${e.message}`); process.exit(1); });
   srv.listen(Number(port), "127.0.0.1", () => console.log(`preview ${dist} on ${port}`));
 }

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { listPreviews, previewSlug, previewStatus, startPreview, stopPreview } from "../server/branch-preview.mjs";
+import { isOurPreview, listPreviews, previewSlug, previewStatus, startPreview, stopPreview } from "../server/branch-preview.mjs";
 import { HitError, addHit, checkRepro, listHits, verifyHit, verifyOpenHits } from "../server/preview-hits.mjs";
 import { SCRATCH_KEEP_MARKER } from "../server/managed-scratch.mjs";
 
@@ -21,8 +21,17 @@ function fixture(t) {
   writeFileSync(join(repo, "check.mjs"), "import {existsSync} from 'node:fs'; process.exit(existsSync('fixed.txt') ? 0 : 1);\n");
   commit(repo, "a.txt", "1", "one");
   git(repo, "checkout", "-q", "-b", "feat/x");
-  t.after(() => rmSync(base, { recursive: true, force: true }));
-  return { repo, root, home, opts: { homeDir: home }, base };
+  const cleanups = [];
+  t.after(async () => {
+    for (const fn of cleanups.reverse()) { try { await fn(); } catch {} }
+    for (const p of listPreviews("demo", { home })) {
+      try { await stopPreview({ project: "demo", ref: p.ref, repoRoot: repo, root, home }); } catch {
+        if (isOurPreview(p)) { try { process.kill(p.pid, "SIGTERM"); } catch {} }
+      }
+    }
+    rmSync(base, { recursive: true, force: true });
+  });
+  return { repo, root, home, opts: { homeDir: home }, base, cleanup: (fn) => cleanups.push(fn) };
 }
 const start = (f, extra = {}) => startPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts, ...extra });
 const stop = (f) => stopPreview({ project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home });
@@ -31,7 +40,7 @@ test("pin does not advance without refresh; refresh advances; badge numbers are 
   const f = fixture(t);
   const pin = git(f.repo, "rev-parse", "HEAD");
   const p = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   assert.equal(p.pinnedSha, pin);
   commit(f.repo, "b.txt", "2", "two"); commit(f.repo, "c.txt", "3", "three");
   const tip = git(f.repo, "rev-parse", "HEAD");
@@ -57,7 +66,7 @@ test("hit is tagged with the preview sha; passing repro on HEAD auto-closes, fai
   const f = fixture(t);
   const pin = git(f.repo, "rev-parse", "HEAD");
   const p = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   const h1 = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "needs fix", repro: ["node", "check.mjs"], home: f.home });
   const h2 = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "never fixed", repro: ["node", "nope.mjs"], home: f.home });
   assert.equal(h1.sha, pin);
@@ -79,7 +88,7 @@ test("hit is tagged with the preview sha; passing repro on HEAD auto-closes, fai
 test("timeout keeps the hit open", async (t) => {
   const f = fixture(t);
   const p = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   const h = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "slow", repro: ["node", "check.mjs"], home: f.home });
   const v = await verifyHit({ project: "demo", repoRoot: f.repo, root: f.root, home: f.home, id: h.id, run: async () => ({ code: null, timedOut: true }) });
   assert.equal(v.status, "open");
@@ -99,7 +108,7 @@ test("unsafe repro is refused", async (t) => {
 test("repro timeout kills the whole process group (real child + grandchild, not injected)", async (t) => {
   const f = fixture(t);
   const p = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   const marker = join(f.base, "grandchild.pid");
   writeFileSync(join(f.repo, "slow.mjs"), `import {spawn} from 'node:child_process'; import {writeFileSync} from 'node:fs';
 const g = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio:'ignore'}); writeFileSync(${JSON.stringify(marker)}, String(g.pid)); setInterval(()=>{},1000);`);
@@ -116,7 +125,7 @@ const g = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio:'ig
 test("repro env is scrubbed (no tokens, HOME/TMPDIR inside scratch)", async (t) => {
   const f = fixture(t);
   const p = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   const out = join(f.base, "env.json");
   writeFileSync(join(f.repo, "env.mjs"), `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(out)}, JSON.stringify({e: process.env, cwd: process.cwd()}));`);
   git(f.repo, "add", "-A"); git(f.repo, "commit", "-q", "-m", "env");
@@ -132,7 +141,7 @@ test("repro env is scrubbed (no tokens, HOME/TMPDIR inside scratch)", async (t) 
 test("node script that symlinks outside the worktree is refused", async (t) => {
   const f = fixture(t);
   const p = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   writeFileSync(join(f.base, "outside.mjs"), "process.exit(0)");
   symlinkSync(join(f.base, "outside.mjs"), join(f.repo, "link.mjs"));
   git(f.repo, "add", "-A"); git(f.repo, "commit", "-q", "-m", "link");
@@ -156,7 +165,7 @@ test("pin persists across stop; ordinary start serves the SAME sha; only refresh
   assert.equal(previewStatus({ project: "demo", ref: "feat/x", home: f.home, repoRoot: f.repo }).pinnedSha, pin);
   assert.equal(previewStatus({ project: "demo", ref: "feat/x", home: f.home, repoRoot: f.repo }).running, false);
   const again = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   assert.equal(again.pinnedSha, pin);
   assert.equal(again.versionId, p.versionId);
   assert.equal(git(again.scratch, "rev-parse", "HEAD"), pin);
@@ -176,7 +185,7 @@ test("failed refresh leaves no record pointing at removed scratch; old pin kept"
   assert.equal(st.running, false);
   assert.equal(git(f.repo, "worktree", "list").split("\n").length, 1);
   const ok = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   assert.equal(ok.pinnedSha, pin);
 });
 
@@ -190,14 +199,17 @@ test("stop refuses to signal a pid that is not our preview server", async (t) =>
   const p = await start(f);
   const { spawn } = await import("node:child_process");
   const other = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
-  t.after(() => { try { other.kill("SIGKILL"); } catch {} stop(f); });
   const file = join(f.home, "branch-previews", "demo", previewSlug("feat/x") + ".json");
   const rec = JSON.parse(readFileSync(file, "utf8"));
-  const real = rec.pid;
+  f.cleanup(async () => {
+    if (other.exitCode === null && other.signalCode === null) { try { other.kill("SIGKILL"); } catch {} }
+    await stop(f);
+    if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
+  });
   writeFileSync(file, JSON.stringify({ ...rec, pid: other.pid }));
   await stop(f);
   assert.doesNotThrow(() => process.kill(other.pid, 0), "unrelated pid must survive stop");
-  try { process.kill(real, "SIGTERM"); } catch {}
+  if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
 });
 
 test("static server: symlink in dist pointing outside is refused; dist file is served", async (t) => {
@@ -219,7 +231,7 @@ test("resolved count: fix before the pin does not count; after counts; after ref
   // fix commit BEFORE the pin
   const before = commit(f.repo, "fixed.txt", "ok", "early fix");
   const p = await start(f);
-  t.after(() => stop(f));
+  f.cleanup(() => stop(f));
   const early = await addHit({ project: "demo", ref: "feat/x", sha: p.pinnedSha, text: "early", repro: ["node", "check.mjs"], home: f.home });
   await verifyHit({ project: "demo", repoRoot: f.repo, root: f.root, home: f.home, id: early.id }); // resolves at current tip == pin
   assert.equal(previewStatus({ project: "demo", ref: "feat/x", home: f.home }).resolved, 0);
