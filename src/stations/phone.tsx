@@ -1,8 +1,30 @@
-import { useState, type MouseEvent } from "react";
+import { useState, type KeyboardEvent, type MouseEvent } from "react";
 import "./phone.css";
 import type { StationDescriptor } from "./types";
 
-type DeviceKind = "emu" | "mine";
+type DeviceId = "emu" | "mine";
+
+interface Pin {
+  x: number;
+  y: number;
+  n: number;
+}
+
+interface DeviceState {
+  installedBranch: string;
+  restarts: number;
+  pins: Pin[];
+  recording: boolean;
+}
+
+const createInitialDeviceStates = (): Record<DeviceId, DeviceState> => ({
+  emu: { installedBranch: "main", restarts: 0, pins: [], recording: false },
+  mine: { installedBranch: "main", restarts: 0, pins: [], recording: false },
+});
+
+const PIN_MIN_PCT = 8;
+const PIN_MAX_PCT = 92;
+const clampPinPct = (value: number) => Math.max(PIN_MIN_PCT, Math.min(PIN_MAX_PCT, value));
 
 const BRANCHES = ["main", "feat/drift-tune", "feat/lap-hud"] as const;
 
@@ -67,53 +89,106 @@ function GameBackdrop() {
 }
 
 export function PhoneStationBody(_props: { project: string; screenId?: string; artifactId?: string }) {
-  const [device, setDevice] = useState<DeviceKind>("emu");
+  const [device, setDevice] = useState<DeviceId>("emu");
   const [branch, setBranch] = useState<string>("feat/drift-tune");
-  const [installed, setInstalled] = useState<string>("main");
+  const [deviceStates, setDeviceStates] = useState<Record<DeviceId, DeviceState>>(createInitialDeviceStates);
   const [rot, setRot] = useState<boolean>(false);
-  const [rec, setRec] = useState<boolean>(false);
   const [logs, setLogs] = useState<boolean>(false);
-  const [restarts, setRestarts] = useState<number>(0);
   const [pinMode, setPinMode] = useState<boolean>(false);
-  const [pins, setPins] = useState<{ x: number; y: number; n: number }[]>([]);
+  const [pinCursor, setPinCursor] = useState<{ x: number; y: number }>({ x: 50, y: 50 });
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
+  const current = deviceStates[device];
   const w = rot ? 380 : 196;
   const ht = rot ? 196 : 380;
 
-  const selectDevice = (next: DeviceKind) => {
+  const updateDeviceState = (target: DeviceId, updater: (prev: DeviceState) => DeviceState) => {
+    setDeviceStates((prev) => ({
+      ...prev,
+      [target]: updater(prev[target]),
+    }));
+  };
+
+  const selectDevice = (next: DeviceId) => {
     if (next === device) return;
     setDevice(next);
+    setPinMode(false);
     setStatusNote(next === "emu" ? "Streaming the emulator." : "Connected to your phone over wireless adb.");
   };
 
   const handleInstall = () => {
-    setInstalled(branch);
+    updateDeviceState(device, (s) => ({ ...s, installedBranch: branch }));
     setStatusNote(`Installed ${branch} on the ${device === "emu" ? "emulator" : "phone"}.`);
   };
 
   const handleRestart = () => {
-    setRestarts((n) => n + 1);
+    updateDeviceState(device, (s) => ({ ...s, restarts: s.restarts + 1 }));
     setStatusNote("App restarted.");
   };
 
   const handleRecord = () => {
-    setRec((prev) => {
-      const next = !prev;
-      setStatusNote(next ? "Recording a clip." : "Clip saved: 0:14, attached to Bugs.");
-      return next;
-    });
+    const nextRecording = !current.recording;
+    updateDeviceState(device, (s) => ({ ...s, recording: nextRecording }));
+    setStatusNote(nextRecording ? "Recording a clip." : "Clip saved: 0:14, attached to Bugs.");
+  };
+
+  const placePin = (x: number, y: number) => {
+    const nextN = current.pins.length + 1;
+    updateDeviceState(device, (s) => ({
+      ...s,
+      pins: [...s.pins, { x, y, n: s.pins.length + 1 }],
+    }));
+    setPinMode(false);
+    setStatusNote(`Hit #${nextN} pinned on stream.`);
   };
 
   const handleStreamClick = (e: MouseEvent<HTMLDivElement>) => {
     if (!pinMode) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.max(8, Math.min(92, ((e.clientX - rect.left) / rect.width) * 100));
-    const y = Math.max(8, Math.min(92, ((e.clientY - rect.top) / rect.height) * 100));
-    const nextN = pins.length + 1;
-    setPins((prev) => [...prev, { x, y, n: nextN }]);
-    setPinMode(false);
-    setStatusNote(`Hit #${nextN} pinned on stream.`);
+    const x = clampPinPct(((e.clientX - rect.left) / rect.width) * 100);
+    const y = clampPinPct(((e.clientY - rect.top) / rect.height) * 100);
+    placePin(x, y);
+  };
+
+  const handleStreamKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!pinMode) return;
+    const step = e.shiftKey ? 10 : 5;
+    switch (e.key) {
+      case "ArrowLeft":
+        e.preventDefault();
+        setPinCursor((c) => ({ ...c, x: clampPinPct(c.x - step) }));
+        break;
+      case "ArrowRight":
+        e.preventDefault();
+        setPinCursor((c) => ({ ...c, x: clampPinPct(c.x + step) }));
+        break;
+      case "ArrowUp":
+        e.preventDefault();
+        setPinCursor((c) => ({ ...c, y: clampPinPct(c.y - step) }));
+        break;
+      case "ArrowDown":
+        e.preventDefault();
+        setPinCursor((c) => ({ ...c, y: clampPinPct(c.y + step) }));
+        break;
+      case "Enter":
+      case " ":
+        e.preventDefault();
+        placePin(pinCursor.x, pinCursor.y);
+        break;
+      case "Escape":
+        e.preventDefault();
+        setPinMode(false);
+        break;
+    }
+  };
+
+  const togglePinMode = () => {
+    setPinMode((prev) => {
+      if (!prev) {
+        setPinCursor({ x: 50, y: 50 });
+      }
+      return !prev;
+    });
   };
 
   return (
@@ -151,7 +226,7 @@ export function PhoneStationBody(_props: { project: string; screenId?: string; a
           ))}
         </select>
 
-        {rec && (
+        {current.recording && (
           <div className="st-phone-bar-right">
             <span className="st-phone-chip" role="status">
               <span className="st-phone-rec" />
@@ -163,7 +238,7 @@ export function PhoneStationBody(_props: { project: string; screenId?: string; a
 
       {pinMode && (
         <div className="st-phone-pinbar">
-          <span>Click anywhere on the phone stream to pin a hit</span>
+          <span>Click anywhere on the phone stream to pin a hit (or use Arrow keys + Enter)</span>
           <button type="button" className="st-phone-btn" onClick={() => setPinMode(false)}>
             Cancel
           </button>
@@ -177,15 +252,29 @@ export function PhoneStationBody(_props: { project: string; screenId?: string; a
               className={`phonef${pinMode ? " pin-active" : ""}`}
               style={{ width: `${w}px`, height: `${ht}px` }}
               data-tag="Phone stream"
+              tabIndex={0}
+              aria-label={
+                pinMode
+                  ? `Phone stream in pin mode, cursor at ${Math.round(pinCursor.x)}% by ${Math.round(pinCursor.y)}%. Use arrow keys to move, Enter or Space to place pin.`
+                  : `Phone stream for ${device === "emu" ? "Emulator" : "My phone"}, installed branch ${current.installedBranch}`
+              }
               onClick={handleStreamClick}
+              onKeyDown={handleStreamKeyDown}
             >
               <GameBackdrop />
               <span className="st-phone-hud st-phone-hud-tl">Lap 2 · 00:42</span>
               <span className="st-phone-sprite">
                 <SlimeSprite color="#7be06a" size={40} />
               </span>
-              <span className="st-phone-hud st-phone-hud-br">{installed}</span>
-              {pins.map((p) => (
+              <span className="st-phone-hud st-phone-hud-br">{current.installedBranch}</span>
+              {pinMode && (
+                <span
+                  className="st-phone-pin-cursor"
+                  style={{ left: `${pinCursor.x}%`, top: `${pinCursor.y}%` }}
+                  aria-hidden="true"
+                />
+              )}
+              {current.pins.map((p) => (
                 <span
                   key={p.n}
                   className="st-phone-pin"
@@ -217,16 +306,16 @@ export function PhoneStationBody(_props: { project: string; screenId?: string; a
                 </button>
                 <button
                   type="button"
-                  className={`st-phone-btn${rec ? " danger" : ""}`}
+                  className={`st-phone-btn${current.recording ? " danger" : ""}`}
                   onClick={handleRecord}
                 >
-                  {rec ? "Stop clip" : "Record clip"}
+                  {current.recording ? "Stop clip" : "Record clip"}
                 </button>
                 <button
                   type="button"
                   className="st-phone-btn danger"
                   aria-pressed={pinMode}
-                  onClick={() => setPinMode((p) => !p)}
+                  onClick={togglePinMode}
                 >
                   Pin a hit on the stream
                 </button>
@@ -235,7 +324,7 @@ export function PhoneStationBody(_props: { project: string; screenId?: string; a
               <div className="st-phone-facts">
                 <div className="st-phone-tile">
                   <i>Installed</i>
-                  <b>{installed}</b>
+                  <b>{current.installedBranch}</b>
                 </div>
                 <div className="st-phone-tile">
                   <i>FPS</i>
@@ -243,7 +332,7 @@ export function PhoneStationBody(_props: { project: string; screenId?: string; a
                 </div>
                 <div className="st-phone-tile">
                   <i>Restarts</i>
-                  <b>{restarts}</b>
+                  <b>{current.restarts}</b>
                 </div>
                 <div className="st-phone-tile">
                   <i>Latency</i>
