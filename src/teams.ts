@@ -1,6 +1,7 @@
 import type { AutonomyMode } from "../server/studio-autonomy-policy.mjs";
 import type { PaseoAgent } from "./agentTypes";
 import { useSyncExternalStore } from "react";
+import { kindOfAttention } from "./attentionItems.ts";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { getUserName, needsYouBadge } from "./userName.ts";
@@ -1136,8 +1137,10 @@ export function checkBuddyOverlap(
 export const shownLanesOf = (team: Pick<TeamDef, "lanes">): LaneDef[] => (team.lanes ?? []).filter((l) => l.state !== "removed");
 
 /** Counts toward a needs-you badge: open attention on a live (not archived, not closed) agent that is not a retired lead. */
-export const countsAsNeedsYou = (m: Member): boolean =>
-  Boolean(m.attention) && m.attention!.tone !== "finished" && m.kind !== "old-lead" && !m.agent.archivedAt && m.agent.status !== "closed";
+export const countsAsNeedsYou = (m: Member): boolean => {
+  const kind = kindOfAttention(m);
+  return kind !== null && kind !== "finished" && m.kind !== "old-lead";
+};
 
 export function buildTeamViews(members: Member[]): TeamView[] {
   const all = [...TEAMS, UNASSIGNED];
