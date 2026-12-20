@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { setPref } from "./prefs";
+import { useTheme } from "./useBotFace";
 import { TeamEmblem } from "./pixel";
 import { nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
 import "./shellV2ProjectRail.css";
@@ -28,39 +30,50 @@ export function ShellV2ProjectRail({ projects, activeId, onProject }: {
   onProject: (id: string) => void;
 }) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  const theme = useTheme();
+  const nextTheme = theme === "dark" ? "light" : "dark";
   if (!projects.length) return null;
   const active = projects.find(project => project.id === activeId);
   const tabId = projects.find(project => project.id === focusedId)?.id ?? active?.id ?? projects[0].id;
   return (
     <nav className="shell-v2-project-rail" aria-label="Projects"
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(null); }}>
-      <span className="shell-v2-rail-logo" aria-hidden="true"><RailMark rows={logo} color="#b9a2ff" size={32} /></span>
-      {projects.map((project, index) => {
-        const { id, name, color, needsYou, state } = project;
-        const mark = marks.get(id.toLowerCase());
-        const label = `${name}, ${needsYou} need you, ${state}`;
-        return (
-          <button key={id} type="button" aria-current={id === active?.id ? "true" : undefined}
-            aria-label={label} title={label} tabIndex={id === tabId ? 0 : -1} data-state={state}
-            onFocus={() => setFocusedId(id)} onClick={() => onProject(id)}
-            onKeyDown={event => {
-              const next = nextRailIndex(event.key, index, projects.length);
-              if (next === null) return;
-              event.preventDefault();
-              event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
-            }}>
-            <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
-              <span className="shell-v2-rail-icon">
-                {mark ? <RailMark rows={mark} color={color} size={26} /> : <TeamEmblem name={name} color={color} size={26} />}
+      <div className="shell-v2-rail-projects">
+        <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="#b9a2ff" size={32} /></span>
+        {projects.map((project, index) => {
+          const { id, name, color, needsYou, state } = project;
+          const mark = marks.get(id.toLowerCase());
+          const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
+          const status = state[0].toUpperCase() + state.slice(1);
+          const title = `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
+          const label = `${name}, ${needsYou} need you, ${state}`;
+          return (
+            <button key={id} type="button" aria-current={id === active?.id ? "true" : undefined}
+              aria-label={label} title={title} tabIndex={id === tabId ? 0 : -1} data-state={state}
+              onFocus={() => setFocusedId(id)} onClick={() => onProject(id)}
+              onKeyDown={event => {
+                const next = nextRailIndex(event.key, index, projects.length);
+                if (next === null) return;
+                event.preventDefault();
+                event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
+              }}>
+              <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
+                <span className="shell-v2-rail-icon">
+                  {mark ? <RailMark rows={mark} color={color} size={26} /> : <TeamEmblem name={name} color={color} size={26} />}
+                </span>
+                <span className="shell-v2-rail-dot" />
+                {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
               </span>
-              <span className="shell-v2-rail-dot" />
-              {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
-            </span>
-            <span className="shell-v2-rail-name">{name}</span>
-            <span className="shell-v2-rail-state">{state}</span>
-          </button>
-        );
-      })}
+              <span className="shell-v2-rail-name">{shortName}</span>
+              <span className="shell-v2-rail-state">{state}</span>
+            </button>
+          );
+        })}
+      </div>
+      <button type="button" className="shell-v2-rail-theme" title={`Switch to ${nextTheme} theme`}
+        onClick={() => setPref("app.theme", nextTheme)}>
+        {theme === "dark" ? "Light" : "Dark"}
+      </button>
     </nav>
   );
 }

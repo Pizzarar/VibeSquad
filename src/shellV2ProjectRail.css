@@ -1,12 +1,48 @@
 html[data-vibe="boring"] .shell-v2-project-rail {
+  --rail-hover: #1e2239;
+  --rail-selected: #2a2f4e;
+  --rail-line: #2e3454;
+  --rail-text: #eceafa;
+  --rail-label: #b6bad8;
+  --rail-muted: #8f95ba;
+  --rail-mint: #5fe3c0;
+  --rail-amber: #f5d76e;
+  --rail-canvas: #0e0f1d;
+  --rail-on-amber: #0e0f1d;
   display: flex;
+  flex: 1;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   min-height: 0;
+  padding-bottom: 8px;
+  font: 13px/1.35 Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
+  --rail-hover: #fff;
+  --rail-selected: #e3dff4;
+  --rail-line: #bdb8d6;
+  --rail-text: #17152b;
+  --rail-label: #3d3a5c;
+  --rail-muted: #57547c;
+  --rail-mint: #0a7a63;
+  --rail-amber: #8a5a00;
+  --rail-canvas: #e4e1f1;
+  --rail-on-amber: #fff;
+}
+.shell-v2-rail-projects {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 0;
+  container-type: inline-size;
   overflow: auto;
   scrollbar-width: thin;
-  padding-block: 8px;
+  padding-block: 8px 3px;
 }
 .shell-v2-rail-logo {
   display: grid;
@@ -16,7 +52,7 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   height: 40px;
   margin-bottom: 4px;
 }
-.shell-v2-project-rail button {
+html[data-vibe="boring"] .shell-v2-rail-projects button {
   display: flex;
   flex: none;
   flex-direction: column;
@@ -28,43 +64,46 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   border: 1px solid transparent;
   border-radius: 6px;
   background: none;
-  color: var(--text-2);
-  line-height: 1.3;
+  color: var(--rail-label);
+  font: inherit;
   font-size: 11px;
   font-weight: 600;
 }
-.shell-v2-project-rail button:hover { background: var(--surface-2); }
-.shell-v2-project-rail button[aria-current="true"] {
-  background: var(--surface-3);
-  border-color: var(--border);
-  color: var(--text-1);
-  box-shadow: inset 3px 0 0 var(--st-run);
+html[data-vibe="boring"] .shell-v2-rail-projects button:hover { background: var(--rail-hover); }
+html[data-vibe="boring"] .shell-v2-rail-projects button[aria-current="true"] {
+  background: var(--rail-selected);
+  border-color: var(--rail-line);
+  color: var(--rail-text);
+  box-shadow: inset 3px 0 0 var(--rail-mint);
 }
-.shell-v2-project-rail button:focus-visible { outline-offset: -2px; }
+html[data-vibe="boring"] .shell-v2-project-rail button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
 .shell-v2-rail-icon-wrap { position: relative; display: block; margin-bottom: 2px; }
-.shell-v2-rail-icon {
+html[data-vibe="boring"] .shell-v2-rail-icon {
   display: grid;
   place-items: center;
   width: 36px;
   height: 36px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--rail-line);
   border-radius: 7px;
   background: #12101f;
 }
 .shell-v2-project-rail button[data-state="asleep"] .shell-v2-rail-icon { filter: saturate(.25); }
-.shell-v2-rail-dot {
+html[data-vibe="boring"] .shell-v2-rail-dot {
   position: absolute;
   bottom: -3px;
   right: -3px;
   width: 11px;
   height: 11px;
-  border: 2px solid var(--surface-0);
+  border: 2px solid var(--rail-canvas);
   border-radius: 50%;
-  background: var(--muted);
+  background: var(--rail-muted);
 }
-.shell-v2-project-rail button[data-state="building"] .shell-v2-rail-dot { background: var(--st-run); }
-.shell-v2-project-rail button[data-state="on hold"] .shell-v2-rail-dot { background: var(--st-attn); }
-.shell-v2-rail-badge {
+.shell-v2-project-rail button[data-state="building"] .shell-v2-rail-dot { background: var(--rail-mint); }
+.shell-v2-project-rail button[data-state="on hold"] .shell-v2-rail-dot { background: var(--rail-amber); }
+html[data-vibe="boring"] .shell-v2-rail-badge {
   position: absolute;
   top: -7px;
   right: -8px;
@@ -74,15 +113,39 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   height: 17px;
   padding-inline: 4px;
   border-radius: 9px;
-  background: var(--st-attn);
-  color: var(--surface-0);
+  background: var(--rail-amber);
+  color: var(--rail-on-amber);
   font-weight: 750;
 }
 .shell-v2-rail-name {
   max-width: 100%;
   overflow: hidden;
-  padding-inline: 2px;
+  text-align: center;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.shell-v2-rail-state { color: var(--muted); font-weight: 500; }
+/* The current cockpit grid gives the rail less than the mock's 78px. */
+@container (width < 70px) {
+  .shell-v2-rail-name { font-size: 10px; letter-spacing: -.25px; }
+}
+.shell-v2-rail-state { color: var(--rail-muted); font-weight: 500; }
+html[data-vibe="boring"] .shell-v2-rail-theme {
+  flex: none;
+  width: 64px;
+  max-width: 100%;
+  height: 28px;
+  margin-top: auto;
+  padding: 0;
+  border: 1px solid var(--rail-line);
+  border-radius: 4px;
+  background: var(--rail-hover);
+  color: var(--rail-label);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: center;
+  font-weight: 600;
+}
+html[data-vibe="boring"] .shell-v2-rail-theme:hover {
+  background: var(--rail-selected);
+  color: var(--rail-text);
+}
