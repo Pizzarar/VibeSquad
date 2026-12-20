@@ -114,7 +114,11 @@ html[data-vibe="boring"] .boring-app[data-shell="v2"] {
 html[data-vibe="boring"] .boring-app[data-shell="v2"] > .boring-main { grid-area: 3 / 2; }
 html[data-vibe="boring"] .shell-v2-frame { grid-column: 1 / -1; }
 html[data-vibe="boring"] .shell-v2-track {
+  --track-landed: var(--st-run);
+  --track-building: var(--st-done);
+  --track-review: var(--focus);
   grid-area: 3 / 1;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -126,7 +130,8 @@ html[data-vibe="boring"] .shell-v2-track {
   border-radius: 5px;
   box-shadow: inset 1px 1px var(--surface-3), inset -1px -1px var(--surface-sunken);
   color: var(--text-1);
-  font-size: var(--t-small);
+  font-size: var(--t-ui);
+  line-height: 1.35;
 }
 html[data-vibe="boring"] .shell-v2-track-heading,
 html[data-vibe="boring"] .shell-v2-spend-head {
@@ -145,7 +150,13 @@ html[data-vibe="boring"] .shell-v2-track-heading {
   border-bottom: 1px solid var(--border);
   background: linear-gradient(var(--surface-2), transparent);
 }
-html[data-vibe="boring"] .shell-v2-track-heading .shell-v2-slot-stamp { position: static; margin-inline-start: auto; }
+html[data-vibe="boring"] .shell-v2-track-grip {
+  width: 6px;
+  height: 12px;
+  flex: none;
+  background: radial-gradient(circle, var(--text-3) 1px, transparent 1.3px) 0 0 / 3px 4px;
+}
+html[data-vibe="boring"] .shell-v2-track-heading > :last-child { margin-inline-start: auto; color: var(--text-3); }
 html[data-vibe="boring"] .shell-v2-track h2,
 html[data-vibe="boring"] :is(.shell-v2-track, .shell-v2-approval) h3 {
   margin: 0;
@@ -163,15 +174,21 @@ html[data-vibe="boring"] .shell-v2-tiles {
 html[data-vibe="boring"] .shell-v2-tile {
   display: grid;
   min-width: 0;
-  overflow-wrap: anywhere;
-  padding: 3px 6px;
+  align-content: start;
+  padding: 3px clamp(3px, calc(5cqi - 8px), 7px) 4px;
   background: var(--surface-sunken);
   border: 1px solid var(--border);
   border-radius: 4px;
-  color: var(--text-2);
+  color: var(--text-3);
+}
+html[data-vibe="boring"] .shell-v2-tile > span { font-size: var(--t-caption); }
+html[data-vibe="boring"] .shell-v2-tile > :is(span, b) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 html[data-vibe="boring"] .shell-v2-tile b { font-size: var(--t-body); color: var(--text-1); font-variant-numeric: tabular-nums; }
-html[data-vibe="boring"] .shell-v2-tile[data-metric="Built"] b { color: var(--st-done); }
+html[data-vibe="boring"] .shell-v2-tile[data-metric="Built"] b { color: var(--track-landed); }
 html[data-vibe="boring"] .shell-v2-tile[data-metric="Scope"] b { color: var(--st-attn); }
 html[data-vibe="boring"] .shell-v2-slots {
   flex: 1 1 0;
@@ -186,18 +203,32 @@ html[data-vibe="boring"] .shell-v2-slots {
   padding: 1px 8px 8px;
   list-style: none;
 }
-html[data-vibe="boring"] .shell-v2-slot {
+html[data-vibe="boring"] .shell-v2-slot { min-width: 0; }
+html[data-vibe="boring"] .shell-v2-track-row {
+  position: relative;
   flex: none;
   min-width: 0;
   border: 1px solid var(--border);
-  border-inline-start: 3px solid var(--slot-accent, var(--border-strong));
   border-radius: 4px;
+  --slot-accent: var(--text-3);
 }
-html[data-vibe="boring"] .shell-v2-slot[data-state="landed"] { --slot-accent: var(--st-done); }
-html[data-vibe="boring"] .shell-v2-slot[data-state="active"] { --slot-accent: var(--st-run); background: var(--surface-2); }
-html[data-vibe="boring"] .shell-v2-slot[data-state="blocked"] { --slot-accent: var(--st-err); }
-html[data-vibe="boring"] .shell-v2-slot[data-state="proposed"] { --slot-accent: var(--st-attn); border-style: dashed; }
-html[data-vibe="boring"] .shell-v2-slot[data-open] { background: var(--surface-3); border-style: solid; border-color: var(--border-strong); border-inline-start-color: var(--slot-accent, var(--border-strong)); }
+html[data-vibe="boring"] .shell-v2-track-row::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 3px;
+  border-radius: 3px 0 0 3px;
+  background: var(--slot-accent);
+  pointer-events: none;
+}
+html[data-vibe="boring"] .shell-v2-track-row[data-state="landed"] { --slot-accent: var(--track-landed); }
+html[data-vibe="boring"] .shell-v2-track-row[data-state="active"] { --slot-accent: var(--track-building); background: var(--surface-2); }
+html[data-vibe="boring"] .shell-v2-track-row[data-review] { --slot-accent: var(--track-review); }
+html[data-vibe="boring"] .shell-v2-track-row[data-state="blocked"] { --slot-accent: var(--st-err); background: var(--surface-2); }
+html[data-vibe="boring"] .shell-v2-track-row[data-state="proposed"] { --slot-accent: var(--st-attn); border: 1px dashed var(--text-3); }
+html[data-vibe="boring"] .shell-v2-track-row:is(:hover, [data-open]) { background: var(--surface-3); }
+html[data-vibe="boring"] .shell-v2-track-row[data-open] { border: 1px solid var(--text-2); padding-block: 7px 8px; }
 html[data-vibe="boring"] .shell-v2-track button,
 html[data-vibe="boring"] .shell-v2-approval .shell-v2-spend-head button {
   padding: 3px 8px;
@@ -211,45 +242,96 @@ html[data-vibe="boring"] .shell-v2-approval .shell-v2-spend-head button {
 html[data-vibe="boring"] .shell-v2-track button.shell-v2-slot-toggle {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   width: 100%;
-  min-height: 30px;
+  min-height: 28px;
+  padding: 0 8px 0 10px;
   border: 0;
   background: transparent;
   text-align: start;
 }
 html[data-vibe="boring"] .shell-v2-track button:hover { background: var(--surface-3); }
 html[data-vibe="boring"] .shell-v2-track button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-html[data-vibe="boring"] .shell-v2-slot-number { color: var(--text-2); font-variant-numeric: tabular-nums; }
+html[data-vibe="boring"] .shell-v2-slot-number {
+  color: var(--text-3);
+  flex: 0 0 13px;
+  text-align: end;
+  font-size: var(--t-caption);
+  font-variant-numeric: tabular-nums;
+}
 html[data-vibe="boring"] .shell-v2-slot-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
-html[data-vibe="boring"] .shell-v2-slot[data-open] .shell-v2-slot-title { white-space: normal; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .shell-v2-track-row:is([data-state="landed"], [data-state="queued"], [data-state="later"], [data-state="proposed"]) .shell-v2-slot-title {
+  color: var(--text-2);
+  font-weight: 500;
+}
+html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-title { color: var(--text-1); font-weight: 650; }
+html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-toggle { min-height: 20px; }
+html[data-vibe="boring"] .shell-v2-slot-meta { color: var(--text-3); white-space: nowrap; }
 html[data-vibe="boring"] .shell-v2-slot-chip {
-  padding: 1px 4px;
-  border: 1px solid var(--slot-accent, var(--border-strong));
-  border-radius: 5px;
+  max-width: 55%;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--slot-accent) 16%, var(--surface-sunken));
+  color: var(--slot-accent);
+  font-size: 11.5px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
   text-align: center;
 }
-html[data-vibe="boring"] .shell-v2-slot-segments { display: flex; flex: 0 0 56px; gap: 3px; height: 9px; }
-html[data-vibe="boring"] .shell-v2-slot-segments[data-expanded] { flex: none; height: 17px; }
+html[data-vibe="boring"] .shell-v2-slot-segments { display: flex; flex: 0 0 62px; gap: 2px; height: 10px; }
+html[data-vibe="boring"] .shell-v2-slot-segments[data-expanded] { flex: none; height: 18px; margin-block-start: 4px; }
 html[data-vibe="boring"] .shell-v2-slot-segments > span {
   flex: 1;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--text-3);
   border-radius: 2px;
 }
-html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="done"] { background: var(--st-done); }
-html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="review"] { background: var(--st-attn); }
-html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="run"] {
-  border-color: var(--st-run);
-  background: repeating-linear-gradient(135deg, var(--st-run) 0 3px, transparent 3px 6px);
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="done"] { background: var(--track-landed); border-color: var(--track-landed); }
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="review"] {
+  background: var(--track-review);
+  border-color: var(--track-review);
+  transform: translateY(-2px);
 }
-html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="blocked"] { border-style: dashed; border-color: var(--st-err); }
-html[data-vibe="boring"] .shell-v2-slot-detail { display: grid; gap: 5px; padding: 2px 8px 7px; color: var(--text-2); overflow-wrap: anywhere; }
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="run"] {
+  border-color: var(--track-building);
+  background: repeating-linear-gradient(135deg, var(--track-building) 0 4px, var(--st-done-bg) 4px 8px);
+}
+html[data-vibe="boring"] .shell-v2-slot-segments [data-tone="blocked"] { background: var(--st-err); border-color: var(--st-err); }
+html[data-vibe="boring"] .shell-v2-slot-detail {
+  display: grid;
+  gap: 6px;
+  padding: 6px 8px 0 10px;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+}
 html[data-vibe="boring"] .shell-v2-slot-detail p,
 html[data-vibe="boring"] .shell-v2-track-spend p { margin: 0; }
 html[data-vibe="boring"] .shell-v2-track button.shell-v2-approve { justify-self: end; border-color: var(--st-done); }
-html[data-vibe="boring"] .shell-v2-agent-now { display: flex; flex-wrap: wrap; gap: 2px 6px; }
-html[data-vibe="boring"] .shell-v2-kickoff { display: flex; align-items: center; gap: 5px; color: var(--st-attn); }
-html[data-vibe="boring"] .shell-v2-kickoff::before { content: ""; flex: 1; border-top: 1px dashed currentColor; }
+html[data-vibe="boring"] .shell-v2-agent-now { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; min-height: 18px; }
+html[data-vibe="boring"] .shell-v2-agent-now b { color: var(--text-1); font-weight: 600; }
+html[data-vibe="boring"] .shell-v2-track-agent-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-sunken);
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 700;
+}
+html[data-vibe="boring"] .shell-v2-kickoff {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: 14px;
+  gap: 8px;
+  color: var(--st-attn);
+  font-size: var(--t-caption);
+}
+html[data-vibe="boring"] .shell-v2-kickoff::before { content: ""; flex: 1 0 8px; border-top: 2px dashed currentColor; }
 html[data-vibe="boring"] .shell-v2-track-spend {
   display: grid;
   flex: none;
@@ -260,16 +342,39 @@ html[data-vibe="boring"] .shell-v2-track-spend {
 }
 html[data-vibe="boring"] .shell-v2-track-spend .shell-v2-tiles {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  padding: 4px 0 8px;
+  padding: 2px 0 8px;
+}
+html[data-vibe="boring"] .shell-v2-track-spend .shell-v2-spend-head { margin-block-end: 4px; }
+html[data-vibe="boring"] .shell-v2-track-agents {
+  display: grid;
+  gap: 2px;
+  max-height: 25dvh;
+  overflow: auto;
 }
 html[data-vibe="boring"] .shell-v2-agent-spend {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
-  gap: 6px;
+  grid-template-columns: 18px minmax(0, 58px) minmax(16px, 1fr) minmax(40px, auto);
+  gap: 7px;
+  min-height: 20px;
+  font-size: var(--t-small);
 }
-html[data-vibe="boring"] .shell-v2-agent-spend > :first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-html[data-vibe="boring"] .shell-v2-agent-spend meter { width: 100%; height: 8px; }
+html[data-vibe="boring"] .shell-v2-agent-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html[data-vibe="boring"] .shell-v2-agent-cost { text-align: end; color: var(--text-1); }
+html[data-vibe="boring"] .shell-v2-agent-spend meter {
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--surface-sunken);
+}
+html[data-vibe="boring"] .shell-v2-agent-spend meter::-webkit-meter-bar {
+  height: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+}
+html[data-vibe="boring"] .shell-v2-agent-spend meter::-webkit-meter-optimum-value { background: var(--text-3); }
+html[data-vibe="boring"] .shell-v2-agent-spend meter::-moz-meter-bar { background: var(--text-3); }
 html[data-vibe="boring"] .shell-v2-track-empty,
 html[data-vibe="boring"] .shell-v2-track-notice { padding: 6px 8px; color: var(--text-2); }
 html[data-vibe="boring"] .shell-v2-track-notice { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

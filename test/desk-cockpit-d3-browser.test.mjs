@@ -9,14 +9,35 @@ const skip = browserSkipReason({ pw, exe });
 
 test("right stack shares Decision Desk state after a failed send and a successful retry", { skip, timeout: 120_000 }, async t => {
   const decision = { id: "d3", squad: "vibesquad", lane: "desk", ask: "Which review goes first?", kind: "yesno",
-    lean: "B", alts: ["A: Review audio", "B: Review layout"], ts: Date.now() };
+    decides: "Sets the next review in the queue.", lean: "B", alts: ["A: Review audio", "B: Review layout"], ts: Date.now() };
+  const alert = { id: "disk", squad: "vibesquad", lane: "vibesquad", askerId: "vibesquad-server", ask: "Disk low on C", ts: Date.now() };
+  const additional = Array.from({ length: 6 }, (_, index) => ({
+    ...decision, id: `d3-${index}`, ask: `Review request ${index + 1}`,
+  }));
+  const fourOptions = {
+    ...decision, id: "four-options", ask: "Choose a review scope", lean: "Review audio and transitions",
+    alts: ["Review audio and transitions", "Review layout and typography", "Review navigation and shortcuts"],
+  };
+  const duplicateLean = {
+    ...decision, id: "same-lean", ask: "Review layout only?", lean: "Review layout", alts: [" Review layout "],
+  };
+  const blankLean = {
+    ...decision, id: "blank-lean", ask: "Review with no suggestion?", lean: " ", alts: [" ", "Review layout"],
+  };
+  let inboxAvailable = false;
+  let showQueue = false;
   let delivered = false;
   const answers = [];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
-        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: delivered ? [] : [decision] } })],
+        ["**/__vibesquad/inbox?teamId=vibesquad", route => inboxAvailable
+          ? route.fulfill({ json: { ok: true, cards: [] } })
+          : route.fulfill({ status: 503 })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: {
+          items: showQueue ? [alert, fourOptions, duplicateLean, blankLean, ...additional] : delivered ? [alert] : [alert, decision],
+        } })],
         ["**/__vibesquad/decisions/answer", async route => {
           answers.push(route.request().postDataJSON().answers);
           delivered = answers.length > 1;
@@ -32,9 +53,19 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     const stack = page.getByTestId("shell-v2-right-stack");
     const needs = stack.getByRole("region", { name: "Needs you" });
     const option = needs.getByRole("button", { name: "B: Review layout" });
+    await option.waitFor();
+    assert.match(await needs.getByRole("listitem").first().innerText(), /Sets the next review in the queue/);
+    assert.equal(await needs.getByText(alert.ask).count(), 0);
+    const hits = stack.getByRole("region", { name: "Bugs hits" });
+    const hitsError = hits.getByRole("alert").filter({ hasText: "Could not load preview hits." });
+    await hitsError.waitFor();
+    inboxAvailable = true;
+    await hitsError.getByRole("button", { name: "Retry" }).click();
+    await hits.getByRole("status").filter({ hasText: "No hits yet." }).waitFor();
+    assert.equal(await hitsError.count(), 0);
     await option.click();
     await needs.getByRole("alert").filter({ hasText: "Recipient offline" }).waitFor();
-    assert.match(await needs.getByRole("heading").innerText(), /Needs you 1/);
+    assert.match(await needs.getByRole("heading", { level: 2 }).innerText(), /Needs you 1/);
     await option.click();
     await needs.getByText("No open decisions.").waitFor();
     assert.deepEqual(answers, [[{ id: "d3", choice: "alt:1" }], [{ id: "d3", choice: "alt:1" }]]);
@@ -55,5 +86,34 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await stack.count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    showQueue = true;
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.reload();
+    await stack.waitFor();
+    if (await toggle.isVisible()) await toggle.click();
+    await needs.getByRole("link", { name: "4 more" }).waitFor();
+    assert.equal(await needs.getByRole("listitem").count(), 5);
+    assert.match(await needs.getByRole("heading", { level: 2 }).innerText(), /Needs you 9/);
+    assert.equal(await needs.getByText(alert.ask).count(), 0);
+    await stack.evaluate(element => Object.assign(element.style, { width: "304px", boxSizing: "border-box" }));
+    const choices = needs.getByRole("group", { name: fourOptions.ask });
+    const buttons = await choices.getByRole("button").evaluateAll(elements => elements.map(element => {
+      const { width, height, top } = element.getBoundingClientRect();
+      return { width, height, top, padding: getComputedStyle(element).paddingInlineStart };
+    }));
+    assert.equal(buttons.length, 4);
+    for (const button of buttons) {
+      assert.ok(button.width >= 60 && button.height >= 24, JSON.stringify(button));
+      assert.equal(button.padding, "5px");
+    }
+    assert.ok(buttons.some(button => button.top > buttons[0].top), "options should wrap");
+    assert.ok(await stack.evaluate(element => element.scrollWidth <= element.clientWidth));
+    assert.ok(await choices.evaluate(element => element.scrollWidth <= element.clientWidth));
+
+    const single = needs.getByRole("group", { name: duplicateLean.ask });
+    assert.equal(await single.getByRole("button").count(), 2);
+    await single.getByRole("button", { name: "Not that" }).waitFor({ timeout: 3000 });
+    assert.equal(await needs.getByRole("group", { name: blankLean.ask }).locator(".suggested").count(), 0);
   });
 });

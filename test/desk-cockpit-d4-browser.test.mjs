@@ -15,13 +15,14 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     const nextSubmission = () => new Promise(resolve => { onSubmission = resolve; });
     let buildAvailable = true;
     const cards = [];
+    let failHits = true;
     const routeHandlers = [
       ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
       ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [{ projectId: "vibesquad",
         playable: buildAvailable ? [{ kind: "version", versionId: "pv_d4test", label: "D-4 build", status: "ready",
           href: baseUrl + "/d4-test-preview" }] : [],
       }] } })],
-      ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards } })],
+      ["**/__vibesquad/inbox?teamId=vibesquad", route => failHits ? route.fulfill({ status: 503 }) : route.fulfill({ json: { ok: true, cards } })],
       ["**/d4-test-preview", route => route.fulfill({ contentType: "text/html", body: "<button>Real frame control</button>" })],
       ["**/__vibesquad/tester/report", async route => {
         submissions.push(route.request().postDataJSON());
@@ -39,7 +40,10 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     const { page } = await openPage({ routeHandlers, url, initScript, contextOptions: { viewport: { width: 1920, height: 1080 } } });
     const openTry = page.locator(".shell-v2-header").getByRole("button", { name: "Try", exact: true });
     const hits = page.getByRole("region", { name: "Bugs hits" });
-    await hits.getByText("No preview hits available.").waitFor();
+    await hits.getByRole("alert").getByText("Could not load preview hits.").waitFor();
+    failHits = false;
+    await hits.getByRole("button", { name: "Retry" }).click();
+    await hits.getByRole("status").getByText("No hits yet.", { exact: false }).waitFor();
     await openTry.click();
     const monitor = page.getByTestId("shell-v2-try-monitor");
     const preview = monitor.frameLocator("iframe");

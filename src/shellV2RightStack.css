@@ -19,7 +19,7 @@ html[data-vibe="boring"] .shell-v2-right-stack {
 }
 .shell-v2-right-panels {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   padding-block: 8px;
 }
 .shell-v2-right-panels > section {
@@ -63,23 +63,42 @@ html[data-vibe="boring"] .shell-v2-right-stack {
 .shell-v2-right-decision + .shell-v2-right-decision {
   border-top: 1px solid var(--border);
 }
-.shell-v2-right-decision summary {
-  cursor: pointer;
+.shell-v2-right-decision h3 {
+  margin: 0;
+  font-size: inherit;
+}
+.shell-v2-right-reason {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 0.9em;
 }
 .shell-v2-right-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: stretch;
   gap: 4px;
   margin-top: 6px;
 }
-.shell-v2-right-actions .boring-decision-choice {
+html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
+  flex: 1 1 80px;
+  min-height: 24px;
   min-width: 0;
-  max-width: 100%;
+  padding-inline: 5px;
   white-space: normal;
   overflow-wrap: anywhere;
 }
 .shell-v2-right-error {
   color: var(--st-err);
+}
+.shell-v2-right-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.shell-v2-right-prompts button {
+  min-height: 28px;
 }
 .shell-v2-right-chat {
   display: flex;
@@ -129,6 +148,25 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row {
   }
   .shell-v2-right-toggle {
     display: none;
+  }
+}
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-grid .shell-v2-right-toggle {
+    display: none;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels {
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section:has(> .shell-v2-right-chat) {
+    display: flex;
+    flex: 1 0 auto;
+    flex-direction: column;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-chat {
+    flex: 1 0 320px;
+    height: auto;
   }
 }
 

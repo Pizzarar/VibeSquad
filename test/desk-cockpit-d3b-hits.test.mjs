@@ -10,7 +10,9 @@ const card = n => ({
 });
 
 test("Bugs inbox shows five newest build reports for the selected project", async () => {
-  const cards = [card(1), card(4), card(2), card(6), card(3), card(5),
+  const cards = [card(1), card(4), card(2), { ...card(6), status: "parked" },
+    card(3), { ...card(5), status: "handed-off" },
+    { ...card(7), status: "archived" }, { ...card(8), status: "rejected" },
     { ...card(7), teamId: "Other" }, { ...card(8), intent: "note" },
     { ...card(8), telemetry: {} }, { ...card(8), source: "user" }, null];
   const result = await fetchBugsHits("studio", new AbortController().signal, async path => {

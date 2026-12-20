@@ -48,7 +48,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         }] } })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [{
           id: "d9-decision", squad: project, lane: "desk", kind: "yesno", ask: "Ship wave 3 after the phone smoke check?",
-          alts: ["Yes, ship", "No, wait"], lean: "Yes, ship", ts: Date.now(),
+          decides: "Sets when wave 3 ships.", alts: ["Yes, ship", "No, wait"], lean: "Yes, ship", ts: Date.now(),
         }] } })],
       ],
     });
@@ -67,6 +67,11 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.ok(textarea.width >= .75 * bounds.width, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
       assert.ok(queue.x >= bounds.x && queue.x + queue.width <= bounds.x + bounds.width);
       assert.ok(await stack.evaluate(node => node.scrollWidth <= node.clientWidth));
+      assert.ok(await stack.evaluate(node => {
+        const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
+        return panels.length === 3 && panels.every((panel, index) => !index || panel.top >= panels[index - 1].bottom);
+      }));
+      assert.equal(await toggle.isVisible(), false);
       t.diagnostic(`${viewportWidth}px viewport: ${Math.round(textarea.width)}px draft / ${Math.round(bounds.width)}px right column`);
     }
     const stage = grid.getByTestId("shell-v2-try-monitor");
@@ -84,24 +89,90 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
     await stage.getByRole("button", { name: "Approve", exact: true }).waitFor();
     await stage.getByText("Your hits (1)").waitFor();
+    const needs = stack.getByRole("region", { name: "Needs you" });
+    assert.equal(await needs.getByRole("button", { name: "Yes, ship", exact: true }).count(), 1);
     await checkComposer(1920);
-    const shots = process.env.VS_TEST_D9_SHOTS;
-    if (shots) {
+    const footer = page.locator(".shell-v2-station-footer");
+    const desktopStrip = footer.getByTestId("shell-v2-station-strip");
+    assert.equal(await desktopStrip.getByRole("button").count(), 15);
+    assert.ok((await footer.boundingBox()).y >= (await grid.boundingBox()).y + (await grid.boundingBox()).height);
+
+    const chat = stack.getByRole("region", { name: "Overlord chat" });
+    const draft = chat.getByPlaceholder(/^Message /);
+    await draft.fill("Keep this draft.");
+    await chat.getByRole("button", { name: "Focus on hits", exact: true }).click();
+    assert.equal(await draft.inputValue(), "Keep this draft.\nFocus on the preview hits.");
+    await draft.clear();
+    const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
+    const gridShots = process.env.VS_TEST_D9_SHOTS;
+    const header = page.locator(".shell-v2-header");
+    if (shots || gridShots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
       if (await dismissLan.isVisible()) await dismissLan.click();
-      await page.screenshot({ path: join(shots, "cockpit-1920.png"), animations: "disabled" });
+      if (gridShots) await page.screenshot({ path: join(gridShots, "cockpit-1920.png"), animations: "disabled" });
     }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    if (shots) await page.screenshot({ path: join(shots, "cockpit-1280.png"), animations: "disabled" });
+    const stations = page.locator("details.shell-v2-cockpit-stations");
+    const stationsToggle = stations.locator("summary");
+    await stationsToggle.click();
+    const rightArrow = stations.getByRole("button", { name: "Scroll stations right" });
+    const strip = stations.getByTestId("shell-v2-station-strip");
+    const [stripBounds, arrowBounds] = await Promise.all([strip.boundingBox(), rightArrow.boundingBox()]);
+    assert.ok(stripBounds.x + stripBounds.width <= arrowBounds.x + 1);
+    await rightArrow.click();
+    assert.ok(await strip.evaluate(node => node.scrollLeft > 0));
+    const leftArrow = stations.getByRole("button", { name: "Scroll stations left" });
+    const leftBounds = await leftArrow.boundingBox();
+    assert.ok(leftBounds.x + leftBounds.width <= stripBounds.x + 1);
+    if (shots) await page.screenshot({ path: join(shots, "stations-1280.png"), animations: "disabled" });
+    await stations.getByRole("button", { name: "Try", exact: true }).focus();
+    await page.keyboard.press("Escape");
+    assert.equal(await stations.evaluate(node => node.open), false);
+    assert.equal(await stationsToggle.evaluate(node => document.activeElement === node), true);
+    for (const width of [1920, 1440, 1280]) {
+      await page.setViewportSize({ width, height: 1080 });
+      if (shots) {
+        await page.getByTestId("shell-v2-frame").screenshot({
+          path: join(shots, `cockpit-header-${width}.png`), animations: "disabled",
+        });
+      }
+      await header.getByText("Metrics", { exact: true }).waitFor({ state: width <= 1440 ? "visible" : "hidden" });
+      const geometry = await page.getByTestId("shell-v2-frame").evaluate(frame =>
+        [...frame.querySelectorAll(".shell-v2-header button, .shell-v2-header summary, .shell-v2-cockpit-stations summary")]
+          .filter(control => control.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }) && !control.closest("details:not([open]) :not(summary)"))
+          .map(control => {
+            const { x, y, width, height, right } = control.getBoundingClientRect();
+            const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+            return { label: control.textContent, centerY: y + height / 2, width, height,
+              reachable: x >= 0 && right <= innerWidth && control.contains(hit) };
+          }));
+      for (const { label, width: targetWidth, height, reachable } of geometry) {
+        assert.ok(targetWidth >= 24 && height >= 24 && reachable, `${width}px: ${label} target ${targetWidth}×${height}, reachable=${reachable}`);
+      }
+      assert.ok(Math.max(...geometry.map(item => item.centerY)) - Math.min(...geometry.map(item => item.centerY)) <= 2,
+        `${width}px: the header controls must share a row`);
+    }
+    const metrics = header.getByText("Metrics", { exact: true });
+    await metrics.click();
+    await header.getByText("Spend $1.90 / $25", { exact: true }).filter({ visible: true }).waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await metrics.evaluate(summary => document.activeElement === summary), true);
+    await page.setViewportSize({ width: 1920, height: 1080 });
     await stage.getByText("Your hits (1)").click();
     await stage.getByText("Undo timer jumps").waitFor();
     await stage.getByRole("button", { name: "Not now" }).click();
     assert.equal(await stage.getByRole("button", { name: "Approve", exact: true }).count(), 0);
     await grid.getByRole("button", { name: /^Undo toast ·/ }).click();
     await inspector.getByText("Select a card on the Promise track.").waitFor();
-    for (const [width, height] of [[1280, 800], [700, 844]]) {
+    for (const [width, height] of [[1440, 900], [1280, 800], [700, 844]]) {
       await page.setViewportSize({ width, height });
       await page.addStyleTag({ content: ".shell-v2-cockpit-grid { padding-inline: 12px; }" });
       await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
-      if (width === 1280) await checkComposer(width);
+      if (width > 1090) {
+        await checkComposer(width);
+        if (shots) await page.screenshot({ path: join(shots, `cockpit-${width}.png`), animations: "disabled" });
+      }
       assert.ok(await grid.evaluate(node => node.scrollWidth <= node.clientWidth));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }

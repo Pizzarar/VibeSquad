@@ -83,12 +83,16 @@ test("station strip offers scroll controls at 1280 and 700px", { timeout: 60_000
 test("phone Decide matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let digestFails = true;
+    let useDemoDecisions = true;
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1&squad=vibesquad",
       initScript: live,
       routeHandlers: [
         teams,
-        ["**/__vibesquad/decisions", route => route.fulfill({ status: 503 })],
+        ["**/__vibesquad/decisions", route => useDemoDecisions
+          ? route.fulfill({ status: 503 })
+          : route.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
         ["**/__vibesquad/return?*", route => digestFails
           ? route.fulfill({ status: 503 })
           : route.fulfill({ json: { projects: [] } })],
@@ -103,11 +107,69 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
     const phone = page.getByTestId("phone-cockpit");
     const decide = phone.getByRole("tab", { name: /Decide/ });
     assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), count);
+    await decide.click();
+    const panel = phone.getByRole("tabpanel", { name: /Decide/ });
+    for (const [kind, ask] of [
+      ["yesno", "Make Decision Desk the default Normal landing page?"],
+      ["answer", "Which default timeout (ms) should idle worker health checks use?"],
+      ["offscreen", "Sign and publish v1.14.2 beta to the desktop updater"],
+    ]) {
+      await panel.locator(`[data-row-type="${kind}"]`).getByText(ask, { exact: true }).waitFor();
+    }
+    assert.equal(await panel.locator("[data-row-type]").count(), Number(count));
     await phone.getByRole("tab", { name: "Try", exact: true }).click();
     await phone.getByText("Playable results are unavailable.", { exact: false }).waitFor();
     digestFails = false;
     await phone.getByRole("button", { name: "Retry", exact: true }).click();
     await phone.getByText("No playable results yet.").waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    useDemoDecisions = false;
+    const loaded = page.waitForResponse(response => response.url().endsWith("/__vibesquad/decisions"));
+    await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&squad=vibesquad");
+    await loaded;
+    await decide.click();
+    await panel.getByText("No open decisions.", { exact: true }).waitFor();
+    assert.equal(await decide.locator(".shell-v2-decide-count").count(), 0);
+  });
+});
+
+test("phone Decide badge counts action decisions, other decisions, and pending proposals", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const project = "vibesquad";
+    const decisions = [
+      { id: "ny-00000000000000000901", kind: "action", ask: "Review the scratch sweep",
+        action: { verb: "sweep-apply", args: { project: "VibeSquad" } } },
+      { id: "ny-00000000000000000902", kind: "yesno", ask: "Keep the preview open?" },
+    ].map(item => ({ ...item, squad: project, lane: "desk", source: "log", structured: true, ts: Date.now() }));
+    const pending = { laneId: "desk", authorizationState: "none", proposal: {
+      id: "prop-ux1a0001", title: "Preview build", status: "open", revision: 1,
+      promise: { kind: "deliver", direction: "Deploy to Preview", spendingLimit: { maxUsd: 12 } },
+    } };
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&focus=1",
+      initScript: live,
+      contextOptions: { viewport: { width: 320, height: 780 }, isMobile: true, hasTouch: true },
+      routeHandlers: [
+        teams,
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: decisions } })],
+        ["**/__vibesquad/proposals/find?*", route => {
+          const query = new URL(route.request().url()).searchParams;
+          const items = query.get("teamId") === project ? [pending] : [];
+          return route.fulfill({ json: { ok: true, ...(query.has("pending") ? { items } : pending) } });
+        }],
+      ],
+    });
+    const phone = page.getByTestId("phone-cockpit");
+    const decide = phone.getByRole("tab", { name: /Decide/ });
+    await decide.click();
+    const panel = phone.getByRole("tabpanel", { name: /Decide/ });
+    await panel.locator('[data-row-type="action"]').getByText(decisions[0].ask, { exact: true }).waitFor();
+    await panel.locator('[data-row-type="yesno"]').getByText(decisions[1].ask, { exact: true }).waitFor();
+    const proposals = panel.getByTestId("boring-proposals-waiting-row");
+    await proposals.getByText(pending.proposal.title, { exact: true }).waitFor();
+    const rendered = await panel.locator("[data-row-type]").or(proposals).count();
+    assert.equal(rendered, 3);
+    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(rendered));
   });
 });

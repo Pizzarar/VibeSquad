@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AgentDrawer } from "./AgentDrawer";
 import {
   buildAnswerBatch, classifyDecisionRow, dispatchAnswerBatch, hasDecisionOptions, isUnresolvedBareLean,
@@ -6,26 +6,42 @@ import {
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
+import { getDraft, setDraft } from "./drafts";
 import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
-import { rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
+import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
 import { skyZonesFor } from "./skyZonesLogic";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import "./shellV2RightStack.css";
 
 const pendingAnswers = new Set<string>();
+const overlordPrompts = [
+  ["Status", "Give me a status update."],
+  ["Cut scope", "What scope could we cut?"],
+  ["What's blocked?", "What's blocked?"],
+  ["Focus on hits", "Focus on the preview hits."],
+] as const;
+
+function addOverlordPrompt(agentId: string, prompt: string) {
+  const key = `${agentId}:draft`;
+  const draft = getDraft(key);
+  setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
+}
 
 function DecisionRow({ item }: { item: DecisionItem }) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
-  const leanAlt = resolveLeanAlt(item);
   const hasChoices = hasDecisionOptions(item);
   const alts = hasChoices ? item.alts ?? [] : [];
-  const lean = hasChoices && leanAlt < 0 && !isUnresolvedBareLean(item) ? item.lean?.trim() : undefined;
+  const letteredLean = resolveLeanAlt(item);
+  const trimmedLean = item.lean?.trim();
+  const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : alts.findIndex(alt => alt.trim() === trimmedLean);
+  const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? trimmedLean : undefined;
+  const lean = leanAlt < 0 ? explicitLean : undefined;
 
   async function choose(choice: StagedChoice, label: string) {
     const proposal = applyProposalIn(label);
@@ -51,10 +67,8 @@ function DecisionRow({ item }: { item: DecisionItem }) {
 
   return (
     <li className="shell-v2-right-decision" aria-busy={sending}>
-      <details>
-        <summary>{item.ask}</summary>
-        <p>{item.decides || item.lane || item.squadName || item.squad}</p>
-      </details>
+      <h3>{item.ask}</h3>
+      <p className="shell-v2-right-reason">{item.decides || item.lane || item.squadName || item.squad}</p>
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
         {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending}
           onClick={() => void choose(leanStage(item), lean)}>{lean}</button>}
@@ -62,9 +76,9 @@ function DecisionRow({ item }: { item: DecisionItem }) {
           <button key={index} type="button" className={index === leanAlt ? "boring-decision-choice is-lean suggested" : "boring-decision-choice"}
             disabled={sending} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
         ))}
-        {lean && classifyDecisionRow(item) === "yesno" && (
+        {explicitLean && classifyDecisionRow(item) === "yesno" && (
           <button type="button" className="boring-decision-choice is-not" disabled={sending}
-            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel(item)}</button>
+            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts })}</button>
         )}
         {!lean && alts.length === 0 && <a href="?view=decisions">Open Decision Desk</a>}
       </div>
@@ -78,6 +92,12 @@ function DecisionRow({ item }: { item: DecisionItem }) {
 function BugsHitRows({ projectId }: { projectId: string }) {
   const [data, setData] = useState<BugsHits | null>(null);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  function retry() {
+    setFailed(false);
+    setAttempt(value => value + 1);
+  }
 
   useEffect(() => {
     let controller: AbortController;
@@ -99,13 +119,15 @@ function BugsHitRows({ projectId }: { projectId: string }) {
       unsubscribe();
       controller.abort();
     };
-  }, [projectId]);
+  }, [projectId, attempt]);
 
-  if (!data?.hits.length) {
-    return <p>{failed ? "Could not load preview hits." : data ? "No preview hits available." : "Loading preview hits…"}</p>;
-  }
   return <>
-    <ul aria-label="Recent preview hits">
+    {failed && <p role="alert">{data ? "Could not refresh preview hits." : "Could not load preview hits."}{" "}
+      <button type="button" onClick={retry}>Retry</button>
+    </p>}
+    {!data && !failed && <p role="status">Loading preview hits…</p>}
+    {data && data.hits.length === 0 && <p role="status">No hits yet. Tag a spot in Try to send feedback to Bugs.</p>}
+    {!!data?.hits.length && <ul aria-label="Recent preview hits">
       {data.hits.map(hit => (
         <li className="shell-v2-right-hit" key={hit.id}>
           <div className="shell-v2-right-hit-title" title={hit.title}>{hit.title}</div>
@@ -115,21 +137,12 @@ function BugsHitRows({ projectId }: { projectId: string }) {
           </div>
         </li>
       ))}
-    </ul>
-    {data.more > 0 && <p>{data.more} more</p>}
-    {failed && <p>Could not refresh preview hits.</p>}
+    </ul>}
+    {!!data?.more && <p>{data.more} more</p>}
   </>;
 }
 
 const readViews = () => derived().views;
-const wideStack = "(min-width: 1600px)";
-const readWideStack = () => window.matchMedia(wideStack).matches;
-function subscribeWideStack(listener: () => void) {
-  const media = window.matchMedia(wideStack);
-  media.addEventListener("change", listener);
-  return () => media.removeEventListener("change", listener);
-}
-
 export function ShellV2RightStack({ projectId, onOpenLane }: {
   projectId: string | null;
   onOpenLane: (projectId: string, laneId: string) => void;
@@ -139,7 +152,8 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
-  const wide = useSyncExternalStore(subscribeWideStack, readWideStack, () => false);
+  const stack = useRef<HTMLElement>(null);
+  const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
@@ -149,6 +163,16 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   const readOnly = useLocalReadOnly();
   const canDecide = role === "owner" && !readOnly;
   const decisions = rightStackDecisions(items, projectId);
+  const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
+
+  useLayoutEffect(() => {
+    const cockpit = stack.current?.parentElement?.classList.contains("shell-v2-cockpit-grid");
+    const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1600px)");
+    const update = () => setWide(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -157,7 +181,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   }, []);
 
   return (
-    <aside className="shell-v2-right-stack" aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+    <aside ref={stack} className="shell-v2-right-stack" aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}>Needs you, Bugs and Overlord</button>
       {showPanels && <div className="shell-v2-right-panels">
@@ -167,16 +191,19 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
             <a href="?view=decisions">All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
-          {decisions.length > 0 ? <ul aria-label="Open decisions">
-            {decisions.map(item => <DecisionRow key={item.id} item={item} />)}
-          </ul> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
+          {decisions.length > 0 ? <>
+            <ul aria-label="Open decisions">
+              {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
+            </ul>
+            {moreDecisions > 0 && <p><a href="?view=decisions">{moreDecisions} more</a></p>}
+          </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
         </section>}
         <section aria-label="Bugs hits">
           <header>
             <h2>Bugs hits</h2>
             {bugs && view && <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>}
           </header>
-          {projectId ? <BugsHitRows key={projectId} projectId={projectId} /> : <p>No preview hits available.</p>}
+          {projectId ? <BugsHitRows key={projectId} projectId={projectId} /> : <p role="status">Choose a project to see its preview hits.</p>}
         </section>
         <section aria-label="Overlord chat">
           <header>
@@ -186,9 +213,15 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
             </button>}
           </header>
           {overlord
-            ? !chatClosed && <div className="shell-v2-right-chat">
-              <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)} chatOnly pinDecisions />
-            </div>
+            ? !chatClosed && <>
+              {canDecide && <div className="shell-v2-right-prompts" role="group" aria-label="Overlord prompts">
+                {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
+                  onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
+              </div>}
+              <div className="shell-v2-right-chat">
+                <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)} chatOnly pinDecisions />
+              </div>
+            </>
             : <p>{projectId ? "No Overlord is running for this project." : "Choose a project to chat with its Overlord."}</p>}
         </section>
       </div>}

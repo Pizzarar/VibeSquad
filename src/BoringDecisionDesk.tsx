@@ -1280,18 +1280,19 @@ export function useOwnerActionItems(): DecisionItem[] {
 }
 
 /**
- * Phone Decide surface (idea-2800): the same OwnerActionCard (same owner-only, preview-hash-bound owner-actions routes)
- * the desktop Decision Desk hosts, in a single scrolling column. The phone shell mounts no Decision Desk, so without this
- * a typed action card had no Review / Approve at <=600px.
+ * Phone Decide surface with the shared OwnerActionCard approval flow.
+ * The cockpit also shows the other open decisions counted by its tab badge.
  */
-export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false }: {
+export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false, showAllDecisions = false }: {
   onWaiverAvailability?: (available: boolean) => void;
   slideConfirm?: boolean;
+  showAllDecisions?: boolean;
   views?: TeamView[]; teamIds?: readonly string[]; nameOf?: (teamId: string) => string } = {}) {
   useDecisionRefresh();
   const proposalTotal = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
   const visibleIds = useMemo(() => new Set(teamIds.map((t) => t.toLowerCase())), [teamIds.join("|")]);  // eslint-disable-line react-hooks/exhaustive-deps
-  const items = useOwnerActionItems();
+  const openDecisions = useOpenDecisions();
+  const items = showAllDecisions ? openDecisions : openDecisions.filter((item) => classifyDecisionRow(item) === "action");
   const [lastGrant, setLastGrant] = useState<WaiverResult | null>(null);
   const [notes, setNotes] = useState<{ id: number; text: string; warn?: string }[]>([]);
   const note = (text: string, warn?: string) => setNotes((rows) => [...rows, { id: rows.length ? rows[rows.length - 1].id + 1 : 1, text, warn }]);
@@ -1308,14 +1309,15 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
         </div>
       ))}
       {teamIds.length > 0 && <BoringProposalsWaiting teamIds={teamIds} visibleIds={visibleIds} nameOf={nameOf} />}
-      {items.length === 0 && notes.length === 0 && proposalTotal === 0 && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">No owner actions waiting.</div>}
-      {items.map((item) => (
-        <article key={item.id} className="boring-decision-card" id={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-row-type="action">
+      {items.length === 0 && notes.length === 0 && proposalTotal === 0 && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">{showAllDecisions ? "No open decisions." : "No owner actions waiting."}</div>}
+      {items.map((item) => {
+        const rowType = classifyDecisionRow(item);
+        return <article key={item.id} className="boring-decision-card" id={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-row-type={rowType}>
           <div className="boring-decision-card-meta">
             <span className="boring-decision-age">{item.squadName ?? item.squad}{item.lane ? ` · ${item.lane.replace(/^@/, "")}` : ""}</span>
           </div>
           <div className="boring-decision-ask">{item.ask}</div>
-          <OwnerActionCard views={views} slideConfirm={slideConfirm}
+          {rowType === "action" ? <OwnerActionCard views={views} slideConfirm={slideConfirm}
             item={item}
             onSweep={(r) => {
               const failed = r.outcomes.filter((o) => o.action !== "removed" && o.action !== "kept").length;
@@ -1333,9 +1335,12 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
               setLastGrant(r);
               after();
             }}
-          />
-        </article>
-      ))}
+          /> : <>
+            <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
+            {item.decides && <div className="boring-decision-decides">{item.decides}</div>}
+          </>}
+        </article>;
+      })}
       {!DEMO && <ReviewWaivers views={views} result={lastGrant} onWaiversChanged={after}
         revokeOnly hasPending={items.length > 0 || proposalTotal > 0} onAvailability={onWaiverAvailability} />}
     </div>

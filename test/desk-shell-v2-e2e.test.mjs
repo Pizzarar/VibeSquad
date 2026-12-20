@@ -104,7 +104,19 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-promise-slot").first().waitFor();
         assert.equal(await page.locator('[data-metric="Cards"] b').innerText(), "2/5");
         assert.equal(await id("shell-v2-promise-slot").count(), 5);
-        await frame.locator(".shell-v2-transport-spend").getByText("Spend $313 / $600", { exact: true }).waitFor();
+        if (viewport.width === 1440) {
+          const tiles = id("shell-v2-track").locator(".shell-v2-tile");
+          const heights = await tiles.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+          assert.equal(heights.length, 7);
+          assert.ok(heights.every(height => height <= 46), `Track tiles should fit two lines at 1440px: ${heights}`);
+        }
+        async function checkSpend(label) {
+          const metrics = frame.getByText("Metrics", { exact: true });
+          if (viewport.width <= 1440) await metrics.click();
+          await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
+          if (viewport.width <= 1440) await metrics.click();
+        }
+        await checkSpend("Spend $313 / $600");
         assert.equal(await id("boring-station-bar").count(), 0);
         // The frame and the bar fit the window: nothing scrolls sideways or is clipped.
         const fits = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame button:not(.shell-v2-station-strip button), .station-spend, .shell-v2-frame [data-weird-slot]")]
@@ -157,7 +169,7 @@ for (const theme of ["dark", "light"]) {
         assert.match(await id("shell-v2-track-empty").innerText(), /^No scheduled work in VibeSquad yet · \+1 exploring$/);
         const emptyHeight = (await box(id("shell-v2-track")))[1];
         assert.ok(emptyHeight <= 96, `Empty Promise track is ${emptyHeight}px tall`);
-        await frame.locator(".shell-v2-transport-spend").getByText("Spend —", { exact: true }).waitFor();
+        await checkSpend("Spend —");
         await shot("v2-empty");
 
         // Back to Classic in one tap. The flips themselves sent nothing: every write above is a hold or a lift.

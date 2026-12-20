@@ -15,6 +15,7 @@ type InboxReport = {
   id?: string;
   teamId?: string;
   source?: string;
+  status?: string;
   intent?: string;
   text?: string;
   title?: string;
@@ -39,6 +40,7 @@ export async function fetchBugsHits(projectId: string, signal: AbortSignal, requ
   for (const card of result.cards) {
     // Intake stamps these sources when it parks the report on the project's Bugs lane.
     if (card?.teamId?.toLowerCase() !== project || card.intent !== "apply"
+      || card.status === "archived" || card.status === "rejected"
       || (card.source !== "owner-playtest" && card.source !== "alpha-tester")
       || !card.id || !card.createdAt || !Number.isFinite(Date.parse(card.createdAt))) continue;
     const buildTag = card.telemetry?.buildId || card.telemetry?.versionId || card.telemetry?.buildHash;
