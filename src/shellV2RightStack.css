@@ -74,6 +74,10 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   font: inherit;
   cursor: pointer;
 }
+html[data-vibe="boring"] .shell-v2-right-stack :is(a, .shell-v2-right-disclosure):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 .shell-v2-right-chevron::before {
   content: "▸";
   margin-inline-end: 5px;

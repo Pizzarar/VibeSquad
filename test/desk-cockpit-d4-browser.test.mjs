@@ -40,11 +40,13 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     const { page } = await openPage({ routeHandlers, url, initScript, contextOptions: { viewport: { width: 1920, height: 1080 } } });
     const openTry = page.locator(".shell-v2-header").getByRole("button", { name: "Try", exact: true });
     const hits = page.getByRole("region", { name: "Bugs hits" });
-    await hits.getByRole("button", { name: "Bugs hits", exact: true }).click();
+    const hitsToggle = hits.getByRole("button", { name: "Bugs hits", exact: true });
     await hits.getByRole("alert").getByText("Could not load preview hits.").waitFor();
+    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "true");
     failHits = false;
     await hits.getByRole("button", { name: "Retry" }).click();
-    await hits.getByRole("status").getByText("No hits yet.", { exact: false }).waitFor();
+    await hits.getByText("No hits yet.", { exact: false }).waitFor({ state: "attached" });
+    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "false");
     await openTry.click();
     const monitor = page.getByTestId("shell-v2-try-monitor");
     const preview = monitor.frameLocator("iframe");

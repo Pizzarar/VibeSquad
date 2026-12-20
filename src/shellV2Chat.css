@@ -9,7 +9,7 @@
 }
 
 .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat) {
-  flex: 1;
+  flex: 0 1 auto;
   min-height: 0;
   overflow: hidden;
 }
@@ -48,7 +48,7 @@
 
 .shell-v2-right-chat {
   display: flex;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -56,23 +56,29 @@
 
 @media (max-width: 1090px) {
   .shell-v2-right-chat {
-    flex-basis: 300px;
+    max-height: 300px;
   }
 }
 
 @media (min-width: 1091px) and (max-width: 1599px) {
   .boring-app > .shell-v2-right-stack .shell-v2-right-chat {
-    flex-basis: 300px;
+    max-height: 300px;
   }
 }
 
 html[data-vibe="boring"] .shell-v2-right-chat > .drawer {
   flex: 1;
+  height: auto;
   width: 100%;
   min-width: 0;
   min-height: 0;
   border: 0;
   box-shadow: none;
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat > .drawer > .drawer-shell,
+html[data-vibe="boring"] .shell-v2-right-chat .timeline {
+  flex: 0 1 auto;
 }
 
 html[data-vibe="boring"] .shell-v2-right-chat .timeline {
@@ -82,11 +88,6 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline {
   font-size: 13px;
   line-height: 1.45;
   overscroll-behavior-y: contain;
-}
-
-.shell-v2-right-chat .timeline::before {
-  content: "";
-  margin-block-start: auto;
 }
 
 html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.tl-user, .tl-assistant) {

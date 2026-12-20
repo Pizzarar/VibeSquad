@@ -91,14 +91,15 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.ok(send.x >= bounds.x && send.x + send.width <= bounds.x + bounds.width);
       assert.ok(Math.abs(send.y + send.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
       const messages = await chat.locator(".timeline").boundingBox();
-      const messageShare = viewportWidth >= 1600 ? .65 : .55;
-      assert.ok(messages.height >= messageShare * bounds.height,
-        `${viewportWidth}px viewport: messages occupy ${messages.height}px of ${bounds.height}px`);
-      assert.ok(Math.abs(bounds.y + bounds.height - (send.y + send.height)) <= 12);
+      const chatBounds = await chat.boundingBox();
+      assert.ok(messages.height >= 180, `${viewportWidth}px viewport: ${messages.height}px available for chat messages`);
+      assert.ok(send.y + send.height <= chatBounds.y + chatBounds.height);
+      assert.ok(chatBounds.y + chatBounds.height <= bounds.y + bounds.height);
       assert.ok(await stack.evaluate(node => node.scrollWidth <= node.clientWidth));
       assert.ok(await stack.evaluate(node => {
         const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
-        return panels.length === 3 && panels.every((panel, index) => !index || panel.top >= panels[index - 1].bottom);
+        return panels.length === 3 && panels.every((panel, index) => !index || panel.top >= panels[index - 1].bottom)
+          && panels[2].height > Math.max(panels[0].height, panels[1].height);
       }));
       assert.equal(await toggle.isVisible(), false);
       t.diagnostic(`${viewportWidth}px viewport: ${Math.round(textarea.width)}px draft / ${Math.round(bounds.width)}px right column`);
@@ -121,13 +122,17 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     const needs = stack.getByRole("region", { name: "Needs you" });
     const needsToggle = needs.getByRole("button", { name: /^Needs you/ });
     const yes = needs.getByRole("button", { name: "Yes, ship", exact: true });
-    assert.equal(await needsToggle.getAttribute("aria-expanded"), "false");
-    assert.equal(await yes.count(), 0);
+    await yes.waitFor();
+    assert.equal(await needsToggle.getAttribute("aria-expanded"), "true");
+    const hits = stack.getByRole("region", { name: "Bugs hits" });
+    const hitsToggle = hits.getByRole("button", { name: "Bugs hits", exact: true });
+    await hits.getByText("Undo timer jumps").waitFor();
+    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "true");
+    await needsToggle.click();
+    await yes.waitFor({ state: "hidden" });
+    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "true");
     await needsToggle.click();
     await yes.waitFor();
-    await needsToggle.click();
-    assert.equal(await stack.getByRole("region", { name: "Bugs hits" })
-      .getByRole("button", { name: "Bugs hits", exact: true }).getAttribute("aria-expanded"), "false");
     await checkComposer(1920);
     const log = stack.getByRole("region", { name: "Overlord chat" }).locator(".timeline");
     const tools = log.locator(".shell-v2-chat-tool > summary, .tl-tool[aria-expanded]");
@@ -155,11 +160,42 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     for (const [width, height] of [[2560, 1369], [1920, 1080], [1600, 900]]) {
       await page.setViewportSize({ width, height });
       await checkComposer(width);
+      const voidShare = await log.evaluate(node => {
+        const viewport = node.getBoundingClientRect();
+        const rows = Array.from(node.children)
+          .filter(row => row.textContent.trim() && !row.matches(".tl-jump-bottom"))
+          .map(row => row.getBoundingClientRect());
+        const start = Math.max(viewport.top, Math.min(...rows.map(row => row.top)));
+        const end = Math.min(viewport.bottom, Math.max(...rows.map(row => row.bottom)));
+        return 1 - Math.max(0, end - start) / viewport.height;
+      });
+      t.diagnostic(`${width}x${height}: ${(100 * voidShare).toFixed(1)}% blank space above and below chat rows`);
+      assert.ok(voidShare <= .15, `chat void share at ${width}x${height}: ${voidShare}`);
+      if (width === 1600) {
+        assert.ok(await desktopStrip.evaluate(strip => {
+          const squad = strip.querySelector("#station-tab-squad")?.getBoundingClientRect();
+          return squad && squad.right <= strip.getBoundingClientRect().right;
+        }), "Squad fits in the desktop station strip at 1600px");
+      }
       if (chatShots) {
         await stack.screenshot({ path: join(chatShots, `chat-${width}x${height}.png`), animations: "disabled" });
       }
     }
     await page.setViewportSize({ width: 1920, height: 1080 });
+    const emptyHeight = await log.evaluate(node => {
+      // The demo always has chat history. Measure the same layout with the empty notice.
+      const rows = Array.from(node.childNodes);
+      const notice = document.createElement("div");
+      notice.className = "tl tl-note muted";
+      notice.textContent = "No messages in this session yet. Send a message below to start.";
+      node.replaceChildren(notice, document.createElement("div"));
+      try {
+        return node.getBoundingClientRect().height;
+      } finally {
+        node.replaceChildren(...rows);
+      }
+    });
+    assert.ok(emptyHeight > 0 && emptyHeight <= 100, `empty timeline height: ${emptyHeight}px`);
     const shots = process.env.VS_TEST_TRANSPORT_SHOTS;
     const gridShots = process.env.VS_TEST_D9_SHOTS;
     const lanes = grid.getByRole("navigation", { name: "Project lanes" });

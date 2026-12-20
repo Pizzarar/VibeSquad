@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
 import {
@@ -91,7 +91,9 @@ function DecisionRow({ item }: { item: DecisionItem }) {
   );
 }
 
-function BugsHitRows({ projectId }: { projectId: string }) {
+function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; openBugs: ReactNode }) {
+  const bugsId = useId();
+  const [open, setOpen] = useState<boolean>();
   const [data, setData] = useState<BugsHits | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -102,12 +104,14 @@ function BugsHitRows({ projectId }: { projectId: string }) {
   }
 
   useEffect(() => {
+    if (!projectId) return;
+    const id = projectId;
     let controller: AbortController;
     function refresh() {
       controller?.abort();
       controller = new AbortController();
       const { signal } = controller;
-      void fetchBugsHits(projectId, signal).then(result => {
+      void fetchBugsHits(id, signal).then(result => {
         if (signal.aborted) return;
         setData(result);
         setFailed(false);
@@ -115,7 +119,7 @@ function BugsHitRows({ projectId }: { projectId: string }) {
         if (!signal.aborted) setFailed(true);
       });
     }
-    const unsubscribe = subscribeBugsHits(projectId, refresh);
+    const unsubscribe = subscribeBugsHits(id, refresh);
     refresh();
     return () => {
       unsubscribe();
@@ -123,25 +127,40 @@ function BugsHitRows({ projectId }: { projectId: string }) {
     };
   }, [projectId, attempt]);
 
-  return <>
-    {failed && <p role="alert">{data ? "Could not refresh preview hits." : "Could not load preview hits."}{" "}
-      <button type="button" onClick={retry}>Retry</button>
-    </p>}
-    {!data && !failed && <p role="status">Loading preview hits…</p>}
-    {data && data.hits.length === 0 && <p role="status">No hits yet. Tag a spot in Try to send feedback to Bugs.</p>}
-    {!!data?.hits.length && <ul aria-label="Recent preview hits">
-      {data.hits.map(hit => (
-        <li className="shell-v2-right-hit" key={hit.id}>
-          <div className="shell-v2-right-hit-title" title={hit.title}>{hit.title}</div>
-          <div className="shell-v2-right-hit-meta">
-            <time dateTime={hit.createdAt} title={etDateTime(hit.createdAt)}>{etClock(hit.createdAt)}</time>
-            <span title={hit.buildTag}>{hit.buildTag}</span>
-          </div>
-        </li>
-      ))}
-    </ul>}
-    {!!data?.more && <p>{data.more} more</p>}
-  </>;
+  const showHits = open ?? (failed || !!data?.hits.length);
+
+  return (
+    <section aria-label="Bugs hits">
+      <header>
+        <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showHits}
+          aria-controls={bugsId} onClick={() => setOpen(!showHits)}>
+          <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits
+        </button></h2>
+        {openBugs}
+      </header>
+      <div id={bugsId} className="shell-v2-right-disclosure-body" hidden={!showHits}>
+        {!projectId ? <p role="status">Choose a project to see its preview hits.</p> : <>
+          {failed && <p role="alert">{data ? "Could not refresh preview hits." : "Could not load preview hits."}{" "}
+            <button type="button" onClick={retry}>Retry</button>
+          </p>}
+          {!data && !failed && <p role="status">Loading preview hits…</p>}
+          {data && data.hits.length === 0 && <p role="status">No hits yet. Tag a spot in Try to send feedback to Bugs.</p>}
+          {!!data?.hits.length && <ul aria-label="Recent preview hits">
+            {data.hits.map(hit => (
+              <li className="shell-v2-right-hit" key={hit.id}>
+                <div className="shell-v2-right-hit-title" title={hit.title}>{hit.title}</div>
+                <div className="shell-v2-right-hit-meta">
+                  <time dateTime={hit.createdAt} title={etDateTime(hit.createdAt)}>{etClock(hit.createdAt)}</time>
+                  <span title={hit.buildTag}>{hit.buildTag}</span>
+                </div>
+              </li>
+            ))}
+          </ul>}
+          {!!data?.more && <p>{data.more} more</p>}
+        </>}
+      </div>
+    </section>
+  );
 }
 
 const readViews = () => derived().views;
@@ -154,9 +173,8 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
-  const [openPanel, setOpenPanel] = useState<"needs" | "bugs" | null>(null);
+  const [needsOpen, setNeedsOpen] = useState<boolean>();
   const needsId = useId();
-  const bugsId = useId();
   const stack = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
@@ -170,6 +188,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
   const readOnly = useLocalReadOnly();
   const canDecide = role === "owner" && !readOnly;
   const decisions = rightStackDecisions(items, projectId);
+  const showNeeds = needsOpen ?? decisions.length > 0;
   const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
 
   useLayoutEffect(() => {
@@ -194,14 +213,14 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
       {showPanels && <div className="shell-v2-right-panels">
         {canDecide && <section aria-label="Needs you">
           <header>
-            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={openPanel === "needs"}
-              aria-controls={needsId} onClick={() => setOpenPanel(value => value === "needs" ? null : "needs")}>
+            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
+              aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
               <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you {decisions.length > 0 && <span className="shell-v2-right-count">{decisions.length}</span>}
             </button></h2>
             <a href="?view=decisions">All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
-          <div id={needsId} className="shell-v2-right-disclosure-body" hidden={openPanel !== "needs"}>
+          <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
             {decisions.length > 0 ? <>
               <ul aria-label="Open decisions">
                 {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
@@ -210,18 +229,9 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
         </section>}
-        <section aria-label="Bugs hits">
-          <header>
-            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={openPanel === "bugs"}
-              aria-controls={bugsId} onClick={() => setOpenPanel(value => value === "bugs" ? null : "bugs")}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits
-            </button></h2>
-            {bugs && view && <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>}
-          </header>
-          <div id={bugsId} className="shell-v2-right-disclosure-body" hidden={openPanel !== "bugs"}>
-            {projectId ? <BugsHitRows key={projectId} projectId={projectId} /> : <p role="status">Choose a project to see its preview hits.</p>}
-          </div>
-        </section>
+        <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
+          <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
+        )} />
         <section className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
             <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>

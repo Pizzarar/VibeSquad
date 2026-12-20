@@ -265,7 +265,7 @@ html[data-vibe="boring"] .shell-v2-track-row:is([data-state="landed"], [data-sta
   font-weight: 500;
 }
 html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-title { color: var(--text-1); font-weight: 650; }
-html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-toggle { min-height: 20px; }
+html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-toggle { min-height: 24px; }
 html[data-vibe="boring"] .shell-v2-slot-meta { color: var(--text-3); white-space: nowrap; }
 html[data-vibe="boring"] .shell-v2-slot-chip {
   max-width: 55%;
