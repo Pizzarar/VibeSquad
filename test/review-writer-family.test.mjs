@@ -930,15 +930,20 @@ test(
 );
 
 test(
-  "M3: legacy Review - Sonnet: Claude-written + claude free -> refused (names the writer's family); claude hard-capped -> fails over to Gemini; Gemini-written -> Sonnet runs",
-  withEnv(async () => {
+  "M3: legacy Review - Sonnet: Claude-written + claude free -> a model pin is refused, the bare old name takes the unpinned Review route off Claude (idea-2951); claude hard-capped -> fails over to Gemini; Gemini-written -> Sonnet runs, Review - Gemini falls back off Gemini",
+  withEnv(async ({ vsHome }) => {
     const h = harness();
     try {
       await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      // A caller-set model is an explicit pin: it keeps the wait (idea-1414).
       await assert.rejects(
         () => h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review - Sonnet") }),
         (e) => REFUSED(e) && /pinned provider "Review - Sonnet" is the writer's own family/.test(e.message),
       );
+      // idea-2951: the old name alone (provider only, no caller model) takes the unpinned Review route off Claude.
+      const out = await h.spawn({ provider: "claude" }, { labels: LABELS("Review - Sonnet") });
+      assert.notEqual(reviewFamilyOf(out.config.provider, out.config.model), "claude", `${out.config.provider}/${out.config.model}`);
+      assert.ok(metricLines(vsHome).some((t) => t.startsWith("review-writer: legacy-review-fallback: Review - Sonnet -> ")), metricLines(vsHome).join("\n"));
     } finally {
       h.stop?.();
     }
@@ -956,10 +961,9 @@ test(
       await h3.attachPaseo([implRun("antigravity-cli", "gemini-4-neon")]);
       const out = await h3.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review - Sonnet") });
       assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude");
-      await assert.rejects(
-        () => h3.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini") }),
-        (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=gemini/.test(e.message),
-      );
+      // idea-2951: Review - Gemini on a Gemini-written scope no longer waits; it takes the Review route off Gemini.
+      const fb = await h3.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini") });
+      assert.notEqual(reviewFamilyOf(fb.config.provider, fb.config.model), "gemini", `${fb.config.provider}/${fb.config.model}`);
     } finally {
       h3.stop?.();
     }

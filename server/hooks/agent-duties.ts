@@ -118,12 +118,12 @@ import {
   resolveWriterFamilies,
   REVIEW_RANGE_LABEL_KEYS,
   REVIEWABLE_ROLES,
-  eligibleReviewersForWriter,
   reviewerRefusal,
   reviewFamilyOf,
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
+import { REVIEW_ADMISSION_LABEL, writerReviewAdmission } from "../review-eligibility.mjs";
 import {
   DEFAULT_REVIEW_FAMILY,
   HOSTED_POOLS,
@@ -3626,20 +3626,38 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // with a `Review` spawn. A Claude old review name (the Sonnet one) stays a pin: its own line, or refused naming the free
           // lines, as a pinned role spawn is.
           let legacyCross: any = null; // `typeof roleRoute` is narrowed to null here (the !roleRoute guard), which typed it never
+          let legacyFallback = false;
+          const roleReview = (): any => roleSpawnProfile("Review", {
+            writerFamilies: reviewWriter.families,
+            crossLines: crossLinesArg(),
+            writersUnresolved: reviewWriter.unresolved === true,
+            stakes: stakesRaw,
+            kind: kindRaw,
+            ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
+            slots, modality: config.modality ?? reqLabels.modality,
+            roles: liveRoles(loadStoredProfiles()),
+          });
           // B3: the same for any writer family other than the landed one (the role's cross-line route on that family).
           if ((onWriter || legacyReviewHardCapped) && reviewWriter.families.some((f) => f !== landed)) {
-            const hit: any = roleSpawnProfile("Review", {
-              writerFamilies: reviewWriter.families,
-              crossLines: crossLinesArg(),
-              writersUnresolved: reviewWriter.unresolved === true,
-              stakes: stakesRaw,
-              kind: kindRaw,
-              ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
-              slots, modality: config.modality ?? reqLabels.modality,
-              roles: liveRoles(loadStoredProfiles()),
-            });
+            const hit = roleReview();
             const lineFam = String(hit?.route?.crossLine?.family ?? "");
             if (hit && !hit.reviewWaits && lineFam && lineFam !== landed && crossOk(lineFam, String(hit.route.model ?? ""))) legacyCross = hit;
+          }
+          // idea-2951: an ordinary Review under an explicitly named old profile that would park takes the
+          // unpinned `Review` role route (an independent family, else its cross-line / self-review line).
+          // Deliberate provider pins, a caller-set model (an explicit pin; a profile-derived fill is not one),
+          // title/cwd fuzzy matches (the caller's own provider pick stands, as
+          // above) and Tier A stakes keep the wait below (hard gate: Tier A security review independence).
+          if (!legacyCross && wasExplicit && (onWriter || legacyReviewHardCapped || legacyReviewReserved) && !legacyReviewPinned && !rawCallerModel &&
+              !risk?.elevated && normalizeStakes(stakesRaw) !== "tierA-security" && normalizeStakes(stakesRaw) !== "tierA-invariant") {
+            const hit = roleReview();
+            const lineFam = String(hit?.route?.crossLine?.family ?? "");
+            const hitFam = reviewFamilyOf(hit?.route?.provider, hit?.route?.model);
+            if (hit?.profile && !hit.reviewWaits && !hit.refusal && !hit.route?.capped &&
+                (lineFam ? crossOk(lineFam, String(hit.route.model ?? "")) : Boolean(hitFam) && !reviewWriter.families.includes(hitFam))) {
+              legacyCross = hit;
+              legacyFallback = true;
+            }
           }
           if (legacyCross) {
             roleRoute = legacyCross;
@@ -3650,7 +3668,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             failoverSpawns.set(`${title}::${cwd}`, { profile: label, at });
             if (reqAgentId) failoverSpawns.set(reqAgentId, { profile: label, at });
             const lc = legacyCross.route.crossLine;
-            log(`${MODEL_FAMILIES[lc.family]?.legacyCrossReview ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
+            if (legacyFallback) {
+              const msg = `legacy-review-fallback: ${requestedProfileName || matchedProfile.name} -> ${label} model=${legacyCross.route.model}${lc ? ` cross-line family=${lc.family} mode=${lc.mode}` : ""} (old name would wait)`;
+              log(msg);
+              logProfileMetric(reqLabels, cwd, `review-writer: ${msg}`, reqAgentId ? [reqAgentId] : []);
+            } else {
+              log(`${MODEL_FAMILIES[lc.family]?.legacyCrossReview ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
+            }
           } else if (onWriter || legacyReviewHardCapped || legacyReviewReserved) {
             const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
             const ownOver = isProviderOverQuota(spawnFamily(matchedProfile.provider, matchedProfile.model), usageList, QUOTA_FAILOVER_THRESHOLD, {
@@ -4573,12 +4597,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let reliesOnWaiver = false;
         const writerRoles = { roles: liveRoles(loadStoredProfiles()) };
         if (REVIEWABLE_ROLES.has(key) || isWriterRole(writerTarget, writerRoles)) {
-          const coverage = eligibleReviewersForWriter(finalFam, {
+          const coverage = writerReviewAdmission(finalFam, {
             allowSameFamily: Boolean(writerWaiver),
             ...writerRoles, stakes: admission.stakes, caps: {}, usageList,
           });
           if (coverage.reason) refuseSpawnRoute(reviewerRefusal(finalFam, coverage.reason));
-          reliesOnWaiver = "waived" in coverage && coverage.waived;
+          reliesOnWaiver = Boolean(coverage.waived);
+          if (coverage.selfReview) {
+            // idea-2951: ordinary work starts without an independent reviewer. Its Review takes the
+            // cross-line / binding self-review path, which queues the cross-family spot-check.
+            nextReqLabels = { ...(nextReqLabels ?? reqLabels), [REVIEW_ADMISSION_LABEL]: "self-review" };
+            next.labels = { ...(next.labels ?? config.labels), [REVIEW_ADMISSION_LABEL]: "self-review" };
+            changed = true;
+            logProfileMetric(reqLabels, cwd, `review-admission: admitted writer=${finalFam} stakes=${admission.stakes} ` +
+              `reason=${coverage.independentReason} mode=self-review spot-check=after-merge`, reqAgentId ? [reqAgentId] : []);
+          }
         }
         if (studioWork || (role === "worker" && studioPromise)) {
           const brief = buildWorkerBrief(studioWork, {

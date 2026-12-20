@@ -129,6 +129,21 @@ Prompt lines: see "Open" (the shrink to a one-line pointer waits on B1, which ow
 
 `vs profiles --roles` shows capability ranks for the displayed role and tier at normal stakes. With `--json`, each role's `capabilities[pool]` gives `{ rank, scoreSource }` for the model in `rungs[pool]`. Ranks are one-based positions in the R1 ordering of the displayed rungs. An unscored role/rung has `null` for both fields. Custom provider orders or unknown ladder models have no numeric rank, and scored rungs still cite their source. Actual spawns also account for live modes, quota, Review writer lineage, and other request constraints.
 
+## Review routing and writer admission (idea-2951)
+
+Owner rule (12-19): ordinary work with no independent reviewer starts and gets a marked self-review plus a cross-family spot-check. It is not refused. Tier A still refuses. The only hard gate here is **Tier A security review independence** (R0 hard gate 5).
+
+| Case | Behavior | Where |
+| --- | --- | --- |
+| Writer admission, stakes below Tier A, no independent Review route, writer family can self-review (`selfReviewCapable`) | Starts. Labelled `vs.review-admission=self-review`. Metric `review-admission: admitted writer=<f> stakes=<s> reason=no-independent-reviewer mode=self-review spot-check=after-merge`. Its Review takes the cross-line or binding self-review path (`crossLineVerdict`, mode=cross\|self), which queues the spot-check after merge | `writerReviewAdmission` (`server/review-eligibility.mjs`), final admission in `server/hooks/agent-duties.ts` |
+| Role route order for that writer | Independent reroute first (e.g. Haiku -> DeepSeek Flash when Gemini is capped), then an owner waiver, then self-review last (`route.reviewAdmission`) | `roleSpawnProfile` (`server/spawn-route.mjs`) |
+| Tier A (`tierA-invariant`, `tierA-security`), unknown writer family, family with no review lines of its own (e.g. grok) | Refused: `NO_ELIGIBLE_REVIEWER: cannot start writer <f> (no-independent-reviewer)` | same |
+| Mechanical Review, unpinned, no live cheap Review rung (Gemini Helium capped, grok-sub/codex have no cheap rung) | Walks the Review role tier (mid) once, reason `review-step-up`, `stepUpFrom`. Eligibility (`candidates`) counts the same routes, so grok-sub (fresh meter) and codex count as reviewers at mechanical stakes. The UI badge mirrors it (`landingPick`, `src/roleSpawn.ts`) | `resolveRoute` (`server/role-route.mjs`) |
+| Old Review name (`Review - Sonnet`, `Review - Gemini`), explicitly named with no caller-set model (a `vs.profile-derived=model` fill is not a pin), that would wait at ordinary stakes | Takes the unpinned `Review` role route. Metric `review-writer: legacy-review-fallback: <old> -> Review model=<m>` | `server/hooks/agent-duties.ts` legacy Review block |
+| Old Review name via title/cwd fuzzy match, a caller-set model (explicit pin, e.g. `Review - Gemini` + `gemini-4-neon` on a Neon-written branch), provider pin (`vs.provider-pin`), explicit Review pin on a capped provider, Tier A | Unchanged: waits or refuses (`REVIEW_WAITS_WRITER_FAMILY`, `PINNED_REVIEW_CAPPED`). The caller's own provider pick stands | same |
+
+Tests: `test/mod-2951-admission.test.mjs`; goldens in `test/helpers/route-golden.mjs` `todayHook`. Out of scope: the main-checkout writer admission and `server/review-writer.mjs` (@bug idea-2950).
+
 ## Global role provider chains (idea-2695)
 
 The owner or Overlord can replace the whole provider list for one role or several roles in one request. Use role keys from `vs profiles --roles --json`. For example, to prefer Claude for both coordinators, run

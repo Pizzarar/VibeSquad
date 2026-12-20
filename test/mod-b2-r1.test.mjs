@@ -98,14 +98,16 @@ test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all
   assert.equal(all.status, 400, all.text);
   assert.match(all.json.error, /every provider/);
   assert.equal(readFileSync(PROFILES, "utf8"), before, "untouched by refused writes");
-  const ok = await as("owner", "POST", { disabled: ["Claude"] });
+  // idea-2951: a mechanical Review steps up to the mid tier, so Claude alone off leaves Gemini
+  // covered. Claude and Codex off leave no independent Tier A reviewer for Gemini.
+  const ok = await as("owner", "POST", { disabled: ["Claude", "Codex"] });
   assert.equal(ok.status, 200, ok.text);
-  assert.deepEqual(ok.json.disabled, ["claude"]);
+  assert.deepEqual(ok.json.disabled, ["claude", "codex"]);
   const doc = JSON.parse(readFileSync(PROFILES, "utf8"));
-  assert.deepEqual(doc.providers, { other: 1, disabled: ["claude"], modes: { claude: "off" } });
+  assert.deepEqual(doc.providers, { other: 1, disabled: ["claude", "codex"], modes: { claude: "off", codex: "off" } });
   assert.equal(doc.keep, "me");
   assert.equal(doc.profiles.length, 1);
-  assert.deepEqual((await as("read-only", "GET")).json.disabled, ["claude"]);
+  assert.deepEqual((await as("read-only", "GET")).json.disabled, ["claude", "codex"]);
   assert.equal((await as("tester", "GET")).status, 403);
   assert.equal((await as("worker", "GET")).status, 200);
   const hub = await as("hub", "PUT", { disabled: [], providers: { custom: [{ id: "ignored" }] }, who: "owner" });
@@ -113,12 +115,15 @@ test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all
   assert.deepEqual(JSON.parse(readFileSync(PROFILES, "utf8")).providers, { other: 1 });
   assert.equal((await as("owner", "PUT", { disabled: [] })).status, 200);
   const log = readFileSync(join(HOME, "logs", "sq--sq.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-  assert.deepEqual(ok.json.reviewCoverageWarnings, [{ writerFamily: "gemini", stakes: "mechanical", reason: "no-independent-reviewer" }]);
+  assert.deepEqual(ok.json.reviewCoverageWarnings, ["tierA-security", "tierA-invariant"].map(stakes => ({ writerFamily: "gemini", stakes, reason: "no-independent-reviewer" })));
   assert.deepEqual(hub.json.reviewCoverageWarnings, []);
-  assert.deepEqual(log.map(e => [e.agent, e.text]), [
-    ["owner", 'providers.disabled {"who":"owner","before":[],"after":["claude"]}'],
-    ["owner", 'reviewCoverageWarnings reviewer-ineligible=gemini ' + JSON.stringify({ who: "owner", before: [], after: ok.json.reviewCoverageWarnings })],
-    ["hub", 'providers.disabled {"who":"hub","before":["claude"],"after":[]}'],
+  const warningText = 'reviewCoverageWarnings reviewer-ineligible=gemini ' + JSON.stringify({ who: "owner", before: [], after: ok.json.reviewCoverageWarnings });
+  // The log store truncates long metric text; the warning line must be a prefix of the full text.
+  assert.ok(warningText.startsWith(log[1]?.text) && log[1].text.length > 60, log[1]?.text);
+  assert.deepEqual(log.map(e => [e.agent, e === log[1] ? warningText : e.text]), [
+    ["owner", 'providers.disabled {"who":"owner","before":[],"after":["claude","codex"]}'],
+    ["owner", warningText],
+    ["hub", 'providers.disabled {"who":"hub","before":["claude","codex"],"after":[]}'],
   ]);
 });
 
@@ -240,12 +245,16 @@ test("provider modes shares disabled-read and owner/Overlord-write permissions, 
   assert.equal((await modesAs("hub", "POST", modelTarget(top.id, "off"))).status, 200);
 
   const entries = readFileSync(logPath, "utf8").slice(oldLog.length).trim().split("\n").map(JSON.parse);
-  assert.ok(reviewCoverageWarnings.some(w => w.stakes === "mechanical" && w.reason === "no-independent-reviewer"));
+  // idea-2951: with direct Claude manual-only, a mechanical Review steps up to a mid-tier route,
+  // so no mechanical coverage gap is reported (the L3 test covers the warning metric line).
+  assert.ok(!reviewCoverageWarnings.some(w => w.stakes === "mechanical"), JSON.stringify(reviewCoverageWarnings));
   const warnings = entries.filter(e => e.text.startsWith("reviewCoverageWarnings "));
   const uncovered = [...new Set(reviewCoverageWarnings.map(w => w.writerFamily))];
   const tokens = uncovered.map(family => `reviewer-ineligible=${family}`);
-  assert.ok(warnings.some(e => e.type === "metric" && e.agent === "hub" &&
-    e.text === ["reviewCoverageWarnings", ...tokens, JSON.stringify({ who: "hub", before: [], after: reviewCoverageWarnings })].join(" ")));
+  if (reviewCoverageWarnings.length) {
+    assert.ok(warnings.some(e => e.type === "metric" && e.agent === "hub" &&
+      e.text === ["reviewCoverageWarnings", ...tokens, JSON.stringify({ who: "hub", before: [], after: reviewCoverageWarnings })].join(" ")));
+  } else assert.deepEqual(warnings, []);
   const log = entries.filter(e => !warnings.includes(e));
   assert.deepEqual(log.map(entry => [entry.type, entry.agent]), [["metric", "owner"], ["metric", "hub"]]);
   assert.ok(log.every(entry => entry.text.startsWith("providers.modes ")));

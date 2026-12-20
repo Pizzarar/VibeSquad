@@ -465,14 +465,16 @@ test(
     assert.equal(r.model, "claude-haiku-5-5");
     assert.ok(!r.walk.includes(AGY_CLAUDE_FAMILY));
 
-    // The same caps leave Haiku without an independent mechanical reviewer.
+    // idea-2951: the same caps leave Haiku without a cheap independent mechanical reviewer.
+    // A mechanical Review steps up to a mid-tier route (Codex / Grok), so the writer starts with an independent reviewer.
     const h = harness({
       cappedProviders: { [A]: { capped: true }, "opencode-go": { capped: true } },
       usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW }),
     });
     try {
-      await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "mechanical" }) }),
-        { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "claude" });
+      const out = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "mechanical" }) });
+      assert.deepEqual([out.config.provider, out.config.model], [C, "claude-haiku-5-5"]);
+      assert.equal(out.labels["vs.review-admission"], undefined, "independent step-up reviewer, not a self-review admission");
     } finally {
       h.stop?.();
     }

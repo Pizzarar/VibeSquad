@@ -114,7 +114,10 @@ export function todayHook(name, caps, stakes) {
     return { ...CODEX_COORDINATOR };
   }
   if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
-  if (!tierA && (caps.includes(A) || caps.includes(C)) && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");
+  // idea-2951: a cheap Gemini writer keeps its rung with Claude capped (its mechanical Review steps up to a mid-tier
+  // route). With Gemini capped the writer moves to DeepSeek Flash (spawn-route takes an independent reroute before the
+  // self-review admission); with Claude capped too that writer is admitted instead of refused (NO_ELIGIBLE_REVIEWER).
+  if (!tierA && caps.includes(A) && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");
   const [rungs, order] = tierA ? [A2_TOP, [A, "codex", AGY, C]] : [A2_CHEAP, [A, C]];
   return { ...rungs[order.find((f) => !caps.includes(f)) ?? order[0]] };
 }

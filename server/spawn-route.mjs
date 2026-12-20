@@ -56,6 +56,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, reviewModelRequiresTierA, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
+import { writerReviewAdmission } from "./review-eligibility.mjs";
 import { formatReviewWaits, REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, reviewFamilyOf, splitReviewWaits } from "./review-writer.mjs";
 import { reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 
@@ -476,16 +477,19 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   if (REVIEWABLE_ROLES.has(found.key)) {
     const excluded = [];
     let waiverFallback = null;
+    let selfReviewFallback = null;
     for (;;) {
       const family = reviewFamilyOf(route.provider, route.model);
       // Re-evaluate quota for Review when raw usage is available. The writer snapshot uses the writer's hard line.
-      const coverage = eligibleReviewersForWriter(family, {
+      const coverage = writerReviewAdmission(family, {
         roles, stakes, profilesPath, ladder: rungs, now, routingModes: base.routingModes, allowSameFamily,
         caps: usageList ? {} : caps, usageList,
       });
       // Keep the first waiver-backed route in reserve while looking for
       // independent coverage across every permitted writer family.
       if ("waived" in coverage && coverage.waived) waiverFallback ??= route;
+      // idea-2951: below Tier A a self-reviewable writer is admitted, after independent coverage and waivers.
+      else if ("selfReview" in coverage && coverage.selfReview) selfReviewFallback ??= { ...route, reviewAdmission: "self-review" };
       else if (!coverage.reason) break;
       // Exclude lineages, not whole pools. Another model sharing the
       // writer's quota can still leave an independent Review available.
@@ -493,10 +497,10 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       excluded.push(family);
       const retry = canRetry ? resolveRoute({ ...base, writers: excluded }, routeOptions) : null;
       if (!retry?.provider || retry.capped) {
-        if (!waiverFallback) {
-          return { profile: null, route, explicitCapped, override: applied, refusal: reviewerRefusal(family, coverage.reason) };
+        if (!waiverFallback && !selfReviewFallback) {
+          return { profile: null, route, explicitCapped, override: applied, refusal: reviewerRefusal(family, coverage.reason || "no-independent-reviewer") };
         }
-        route = waiverFallback;
+        route = waiverFallback ?? selfReviewFallback;
         break;
       }
       route = {

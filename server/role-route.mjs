@@ -249,7 +249,7 @@ export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
   );
 }
 
-const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable", "inactive-or-role-tier", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
+const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable", "inactive-or-role-tier", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "review-step-up", "stakes"];
 
 /**
  * @param {object}  input
@@ -279,7 +279,22 @@ const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable"
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, kind, explicit, callerModel, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool, advertisedModels = cachedModelLists() } = {}, opts = {}) {
+export function resolveRoute(input = {}, opts = {}) {
+  const route = resolveRouteAt(input, opts);
+  // idea-2951: a mechanical Review walks the cheap tier first. When no cheap Review
+  // route survives (no rung, or every one capped), the same unpinned walk runs one
+  // tier up so a capped cheap reviewer never parks ordinary work. Pins, legacy names
+  // and Tier A stakes never reach this.
+  const ex = input.explicit && typeof input.explicit === "object" ? input.explicit : {};
+  if (!route || !REVIEW_ROLES.has(route.role) || route.legacy || route.tier !== "cheap" || stakesTier(route.stakes) !== "cheap" ||
+      nonEmpty(ex.provider) || nonEmpty(ex.model) || (route.provider && !route.capped)) return route;
+  const up = resolveRouteAt(input, { ...opts, reviewStepUp: true });
+  if (!up?.provider || up.capped) return route;
+  const reasons = REASON_ORDER.filter(r => r === "review-step-up" || r === "stakes" || up.reasons.includes(r));
+  return { ...up, reason: reasons[0], reasons, stepUpFrom: { tier: route.tier, exclusions: route.spill?.exclusions ?? {} } };
+}
+
+function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, explicit, callerModel, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool, advertisedModels = cachedModelLists() } = {}, opts = {}) {
   routingModes ??= readRoutingModes({ ...opts, profilesPath: profilesPath ?? opts.profilesPath });
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
@@ -307,7 +322,8 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     hop: null, walk: [], skipped: [], disabledOverride: false,
   });
 
-  const forced = stakesTier(s);
+  // idea-2951: the step-up pass walks the Review role's own tier (top -> mid below).
+  const forced = opts.reviewStepUp ? null : stakesTier(s);
   const tierRaw = forced ?? roleDef?.tier ?? "mid";
   let tier = TIERS.includes(tierRaw) ? tierRaw : "mid";
   if (REVIEW_ROLES.has(found?.key) && !forced && tier === "top") tier = "mid";

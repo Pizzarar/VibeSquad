@@ -11,6 +11,9 @@ import { ROLE_TABLE } from "./role-route.mjs";
 
 export { REVIEWABLE_ROLES };
 
+/** idea-2951: label on a writer admitted without an independent reviewer (value "self-review"). */
+export const REVIEW_ADMISSION_LABEL = "vs.review-admission";
+
 function snapshot(opts) {
   const roles = opts.roles ?? loadRoles(opts.profilesPath).roles;
   const ladder = opts.ladder ?? loadTierLadder();
@@ -22,10 +25,20 @@ function snapshot(opts) {
 }
 
 function candidates(role, stakes, state, writers = []) {
-  const { roles, ladder, routingModes, caps, usage, now } = state;
-  const def = roles[role] ?? ROLE_TABLE[role];
+  const def = state.roles[role] ?? ROLE_TABLE[role];
   const review = role === "review";
-  const tier = stakesTier(stakes) ?? (review && def.tier === "top" ? "mid" : def.tier ?? "mid");
+  const roleTier = review && def.tier === "top" ? "mid" : def.tier ?? "mid";
+  const tier = stakesTier(stakes) ?? roleTier;
+  const found = candidatesAt(role, def, tier, stakes, state, writers);
+  // idea-2951: resolveRoute steps a mechanical Review up to the role tier when no
+  // cheap Review route survives. Count the same routes here (grok-sub has no cheap rung).
+  return review && !found.length && tier === "cheap" && roleTier !== "cheap"
+    ? candidatesAt(role, def, roleTier, stakes, state, writers) : found;
+}
+
+function candidatesAt(role, def, tier, stakes, state, writers) {
+  const { ladder, routingModes, caps, usage, now } = state;
+  const review = role === "review";
   const chain = def.providers ?? [];
   const pools = new Set(review ? reviewRuleFor(writers, { chain, ladder, routeOf: routeProviderFamily }).order : chain);
   const results = [];
@@ -61,6 +74,22 @@ export function eligibleReviewersForWriter(writerFamily, opts = {}) {
     if (eligible.length) return { eligible, reason: "", waived: true };
   }
   return result;
+}
+
+/**
+ * idea-2951 writer admission. Tier A keeps the independent-reviewer refusal (R0 hard gate: Tier A security
+ * review independence). Below Tier A a
+ * family that can review its own work (selfReviewCapable) starts anyway: its Review takes the
+ * existing cross-line / binding self-review path (crossLineVerdict, mode=cross|self), which
+ * queues the cross-family spot-check after merge. Unknown families and families with no
+ * review lines still refuse. `selfReview: true` marks the admission for the caller's log/label.
+ * @returns {{eligible: {family: string, pool: string, model: string}[], reason: string, waived?: boolean, selfReview?: boolean, independentReason?: string}}
+ */
+export function writerReviewAdmission(writerFamily, opts = {}) {
+  const coverage = eligibleReviewersForWriter(writerFamily, opts);
+  if (coverage.reason !== "no-independent-reviewer" || stakesTier(normalizeStakes(opts.stakes)) === "top" ||
+      !selfReviewCapable(canonicalFamily(writerFamily))) return coverage;
+  return { eligible: [], reason: "", selfReview: true, independentReason: coverage.reason };
 }
 
 /** Writer families with independent Review capacity, including families selected by a model pin. */
