@@ -39,14 +39,83 @@ test("Inspector shows lane activity when the project has only exploring lanes", 
     lanes = [];
     await page.reload();
     await inspector.getByRole("heading", { name: "No lanes to inspect yet" }).waitFor();
-    await inspector.getByText(/Details appear here/).waitFor();
-    const grid = page.getByTestId("shell-v2-cockpit-grid");
-    const track = grid.getByTestId("shell-v2-track");
-    await track.locator(":scope[data-empty]").waitFor();
+    const emptyGrid = page.getByTestId("shell-v2-cockpit-grid");
+    const emptyTrack = emptyGrid.getByTestId("shell-v2-track");
+    await emptyTrack.locator(":scope[data-empty]").waitFor();
     const [trackBox, centerBox] = await Promise.all([
-      track.boundingBox(), grid.locator(".shell-v2-cockpit-center").boundingBox(),
+      emptyTrack.boundingBox(), emptyGrid.locator(".shell-v2-cockpit-center").boundingBox(),
     ]);
     assert.ok(Math.abs(trackBox.height - centerBox.height) <= 1, "A track with no lanes still fills its column");
+    await inspector.getByText(/Details appear here/).waitFor();
+  });
+});
+
+test("Overlord chat splitter clamps, persists and resets its width", { skip, timeout: 35_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+    });
+    const splitter = page.getByRole("separator", { name: "Overlord chat width" });
+    const stack = page.getByTestId("shell-v2-right-stack");
+    await splitter.waitFor({ timeout: 5000 });
+    const value = async (name = "now") => Number(await splitter.getAttribute(`aria-value${name}`));
+    const defaultWidth = await value();
+    assert.equal(Math.round((await stack.boundingBox()).width), defaultWidth);
+    const handle = await splitter.boundingBox();
+    const x = handle.x + handle.width / 2;
+    const y = handle.y + handle.height / 2;
+
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x - 96, y, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await value(), defaultWidth + 96);
+    assert.equal(Math.round((await stack.boundingBox()).width), defaultWidth + 96);
+    await page.reload();
+    await splitter.waitFor();
+    assert.equal(await value(), defaultWidth + 96);
+
+    await splitter.press("ArrowRight");
+    const narrower = await value();
+    assert.ok(narrower < defaultWidth + 96);
+    await splitter.press("ArrowLeft");
+    assert.equal(await value(), defaultWidth + 96);
+
+    await splitter.press("End");
+    const wideMaximum = await value("max");
+    assert.equal(await value(), wideMaximum);
+    await splitter.press("ArrowLeft");
+    assert.equal(await value(), wideMaximum);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForFunction(() => {
+      const splitter = document.querySelector('[aria-label="Overlord chat width"]');
+      return Number(splitter?.getAttribute("aria-valuemax")) < 700
+        && splitter?.getAttribute("aria-valuenow") === splitter?.getAttribute("aria-valuemax");
+    });
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.waitForFunction(width =>
+      Number(document.querySelector('[aria-label="Overlord chat width"]')?.getAttribute("aria-valuenow")) === width,
+    wideMaximum);
+
+    await splitter.press("Home");
+    const minimum = await value("min");
+    assert.equal(await value(), minimum);
+    await splitter.press("ArrowRight");
+    assert.equal(await value(), minimum);
+    assert.ok((await stack.getByRole("textbox", { name: "Message Overlord" }).boundingBox()).width >= 98);
+    await splitter.dblclick();
+    assert.equal(await value(), defaultWidth);
+    await page.reload();
+    await splitter.waitFor();
+    assert.equal(await value(), defaultWidth);
+
+    await splitter.press("ArrowLeft");
+    await splitter.press("Enter");
+    assert.equal(await value(), defaultWidth);
+    await page.setViewportSize({ width: 700, height: 844 });
+    assert.equal(await splitter.isVisible(), false);
   });
 });
 
@@ -157,7 +226,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     assert.equal(await selected.getAttribute("data-work-id"), "undo");
     const columns = await grid.locator(":scope > *").evaluateAll(nodes =>
       nodes.map(node => [node.className, node.getBoundingClientRect().left, node.getBoundingClientRect().right]));
-    assert.deepEqual(columns.map(([name]) => name), ["shell-v2-rail-slot", "shell-v2-track", "shell-v2-cockpit-center", "shell-v2-right-stack"]);
+    assert.deepEqual(columns.map(([name]) => name), ["shell-v2-rail-slot", "shell-v2-track", "shell-v2-cockpit-center", "shell-v2-chat-splitter", "shell-v2-right-stack"]);
     for (let i = 1; i < columns.length; i++) assert.ok(columns[i - 1][2] <= columns[i][1]);
     assert.equal(await page.locator(".boring-station-bar:visible").count(), 0);
     assert.equal(await stage.locator("xpath=ancestor::dialog").count(), 0);
@@ -354,7 +423,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         }));
       assert.ok(centers.length >= 3 && centers.every(rect => rect.width >= 24 && rect.height >= 24));
       assert.ok(centers.every(rect => Math.abs(rect.y - centers[0].y) <= 1));
-      assert.ok(Math.abs((await stack.boundingBox()).width - (width * 0.55 - 390)) <= 1);
+      assert.ok(Math.abs((await stack.boundingBox()).width - Math.round(width * 0.34 - 120)) <= 1);
       const selectedPanel = await inspector.boundingBox();
       assert.ok(selectedPanel.y + selectedPanel.height <= bounds.y);
       const center = grid.locator(".shell-v2-cockpit-center");
@@ -528,18 +597,18 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
         };
       }, history);
       t.diagnostic(`${width}x${height} empty: ${Math.round(layout.chatWidth)}px chat (${(100 * layout.chatWidth / width).toFixed(1)}%), ${Math.round(layout.centerWidth)}px center, ${layout.font}px type, ${layout.voidPx.toFixed(1)}px void`);
-      if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-empty-${width}.png`), animations: "disabled" });
+      if (gridShots) await page.screenshot({ path: join(gridShots, `cockpit-layout-empty-${width}.png`), animations: "disabled" });
       emptyLayouts.push({ width, ...layout });
     }
     for (const [index, layout] of emptyLayouts.entries()) {
-      assert.ok(layout.chatWidth / layout.width >= 0.29, `${layout.width}px: chat width is ${layout.chatWidth}px`);
+      assert.ok(layout.chatWidth / layout.width >= 0.25 && layout.chatWidth / layout.width <= 0.35,
+        `${layout.width}px: chat width is ${layout.chatWidth}px`);
+      assert.ok(layout.font >= 15, `${layout.width}px: chat type is at least 15px`);
       assert.ok(layout.voidPx <= 1, `${layout.width}px: ${layout.voidPx}px of unused space between panels`);
       assert.ok(layout.tryShare >= 0.5 && layout.inspectorShare >= 0.32, `${layout.width}px: Try and Inspector fill the center`);
       assert.ok(layout.chatScroll > 0, `${layout.width}px: long chat history scrolls inside its timeline`);
       if (index > 0) assert.ok(layout.font > emptyLayouts[index - 1].font, `${layout.width}px: chat type scales up`);
     }
-    const ultraWide = emptyLayouts.at(-1);
-    assert.ok(ultraWide.chatWidth / ultraWide.centerWidth >= 0.9, "At 3840px chat is approximately as wide as Try");
     await log.locator("[data-d9-history]").evaluateAll(rows => rows.forEach(row => row.remove()));
     await page.setViewportSize({ width: 1920, height: 1080 });
     const safeArea = await page.context().newCDPSession(page);

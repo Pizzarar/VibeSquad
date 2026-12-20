@@ -179,8 +179,6 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   font-size: 0.85em;
 }
 
-@media (min-width: 1600px) {
-  .shell-v2-cockpit-grid .shell-v2-right-chat-panel {
-    --cockpit-chat-type: clamp(14px, calc(10px + 0.25vw), 21px);
-  }
+.shell-v2-right-chat-panel {
+  --cockpit-chat-type: clamp(15px, calc(11px + 0.24vw), 21px);
 }

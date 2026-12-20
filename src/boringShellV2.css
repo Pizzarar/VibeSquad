@@ -708,6 +708,6 @@ html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data
 
 @media (min-width: 1600px) {
   html[data-vibe="boring"] .shell-v2-cockpit-grid {
-    grid-template-columns: 66px 304px minmax(0, 1fr) clamp(490px, calc(55vw - 390px), 45vw);
+    grid-template-columns: 66px 304px minmax(0, 1fr) 12px var(--cockpit-chat-width, 260px);
   }
 }

@@ -10,7 +10,7 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-header {
 .shell-v2-cockpit-grid {
   flex: 1;
   display: grid;
-  grid-template-columns: 66px clamp(218px, 16vw, 304px) minmax(0, 1fr) clamp(260px, 19vw, 364px);
+  grid-template-columns: 66px clamp(218px, 16vw, 304px) minmax(0, 1fr) 12px var(--cockpit-chat-width, 260px);
   gap: 6px;
   min-height: 0;
   padding: 6px max(6px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
@@ -46,7 +46,32 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   border-radius: 5px;
   background: var(--surface-1);
 }
+.shell-v2-chat-splitter {
+  display: none;
+}
+
 @media (min-width: 1091px) {
+  .shell-v2-chat-splitter {
+    display: grid;
+    place-items: stretch center;
+    margin-inline: -6px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .shell-v2-chat-splitter::after {
+    content: "";
+    width: 2px;
+    border-radius: 2px;
+    background: var(--border);
+  }
+  .shell-v2-chat-splitter:is(:hover, :focus-visible, [data-dragging])::after {
+    background: var(--focus);
+  }
+  .shell-v2-chat-splitter:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -3px;
+  }
+
   .shell-v2-cockpit-grid { grid-template-rows: minmax(0, 1fr); }
   html[data-vibe="boring"] .shell-v2-cockpit-grid > .shell-v2-track[data-empty] { align-self: stretch; }
 

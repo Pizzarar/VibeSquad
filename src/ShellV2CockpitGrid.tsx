@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { FeedTab } from "./BoringContextPanel";
+import { ShellV2ChatSplitter } from "./ShellV2ChatSplitter";
 import { ApprovalDialog } from "./ShellV2PromiseTrack";
 import { ShellV2TryPanel } from "./ShellV2TryMonitor";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
@@ -179,6 +180,7 @@ export function ShellV2CockpitGrid({ rail, track, right, ...center }: CockpitCen
     <div className="shell-v2-rail-slot">{rail}</div>
     {track}
     <CockpitCenter key={center.projectId} {...center} />
+    <ShellV2ChatSplitter />
     {right}
   </div>;
 }
