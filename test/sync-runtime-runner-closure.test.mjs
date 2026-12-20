@@ -267,9 +267,9 @@ test("idea-2975 P2: sync-runtime downgrades inferred unnecessary runner-restart,
   });
   writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tipExplicit, dirty: false }));
 
-  const { runtime, env } = makeInstall(base);
+  const { env: envExplicit } = makeInstall(base);
   const linesExplicit = [];
-  const resExplicit = runSync({ repoRoot: dir, env, log: (l) => linesExplicit.push(l), build: () => assert.fail("no build needed") });
+  const resExplicit = runSync({ repoRoot: dir, env: envExplicit, log: (l) => linesExplicit.push(l), build: () => assert.fail("no build needed") });
   assert.equal(resExplicit.synced, true);
   assert.ok(resExplicit.live.needs["runner-restart"]?.length, "explicit Live-Needs: runner-restart trailer must NEVER be discarded");
   assert.equal(resExplicit.live.runnerRestartTrimmed, undefined);
@@ -281,6 +281,7 @@ test("idea-2975 P2: sync-runtime downgrades inferred unnecessary runner-restart,
   });
   writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: tipInferred, dirty: false }));
 
+  const { runtime, env } = makeInstall(tipExplicit);
   const lines1 = [];
   const res1 = runSync({ repoRoot: dir, env, log: (l) => lines1.push(l), build: () => assert.fail("no build needed") });
   assert.equal(res1.synced, true);

@@ -475,3 +475,62 @@ test("L: an unknown flag exits non-zero before touching anything", () => {
   assert.equal(r.status, 2);
   assert.match(r.stderr, /unknown flag --dryrun/);
 });
+
+test("idea-2975 P1 H3: build-only restart record clears neither debt, server-only clears only server-restart, full clears both", () => {
+  const dir = repo();
+  const base = git(dir, "rev-parse", "HEAD");
+  put(dir, "dist/index.html", "ui");
+  merge(dir, "unit-both", "Merge unit-both\n\nLive-Needs: server-restart, runner-restart", { "server/serve.mjs": "s2", "runner/runner.mjs": "r2" });
+  const { runtime, home, env } = install(base);
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: git(dir, "rev-parse", "HEAD"), dirty: false }));
+  let now = Date.parse("2026-12-20T10:00:00Z");
+
+  // Initial sync creates both server-restart and runner-restart debt.
+  const r0 = runSync({ repoRoot: dir, env, now: () => now, log: () => {}, build: () => assert.fail() });
+  assert.equal(r0.pending["server-restart"]?.length, 1);
+  assert.equal(r0.pending["runner-restart"]?.length, 1);
+
+  // 1. A `build-only` restart record must NOT clear server-restart OR runner-restart debt.
+  now += 60_000;
+  writeFileSync(join(home, "restart-2026-12-20T10-01-00-000Z.json"), JSON.stringify({
+    startedAt: "2026-12-20T10:01:00.000Z", dryRun: false, ok: true, mode: "build-only", serverRestarted: false, runnerRestarted: false,
+  }));
+  merge(dir, "unit-doc1", "Merge unit-doc1\n\nLive-Needs: none", { "docs/d1.md": "1" });
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: git(dir, "rev-parse", "HEAD"), dirty: false }));
+  now += 60_000;
+  const out1 = quiet();
+  const r1 = runSync({ repoRoot: dir, env, now: () => now, log: out1.log, build: () => assert.fail() });
+  assert.equal(r1.pending["server-restart"]?.length, 1, "build-only must not clear server-restart debt");
+  assert.equal(r1.pending["runner-restart"]?.length, 1, "build-only must not clear runner-restart debt");
+  assert.match(out1.text(), /server-restart \(pending since/);
+  assert.match(out1.text(), /runner-restart \(pending since/);
+
+  // 2. A `server-only` restart record clears server-restart debt, but must NOT clear runner-restart debt.
+  now += 60_000;
+  writeFileSync(join(home, "restart-2026-12-20T10-03-00-000Z.json"), JSON.stringify({
+    startedAt: "2026-12-20T10:03:00.000Z", dryRun: false, ok: true, mode: "server-only", serverRestarted: true, runnerRestarted: false,
+  }));
+  merge(dir, "unit-doc2", "Merge unit-doc2\n\nLive-Needs: none", { "docs/d2.md": "2" });
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: git(dir, "rev-parse", "HEAD"), dirty: false }));
+  now += 60_000;
+  const out2 = quiet();
+  const r2 = runSync({ repoRoot: dir, env, now: () => now, log: out2.log, build: () => assert.fail() });
+  assert.equal(r2.pending["server-restart"], undefined, "server-only must clear server-restart debt");
+  assert.equal(r2.pending["runner-restart"]?.length, 1, "server-only must NOT clear runner-restart debt");
+  assert.doesNotMatch(out2.text(), /server-restart/);
+  assert.match(out2.text(), /runner-restart \(pending since/);
+
+  // 3. A `full` (or `runner-only`) restart record clears the remaining runner-restart debt.
+  now += 60_000;
+  writeFileSync(join(home, "restart-2026-12-20T10-05-00-000Z.json"), JSON.stringify({
+    startedAt: "2026-12-20T10:05:00.000Z", dryRun: false, ok: true, mode: "full", serverRestarted: true, runnerRestarted: true,
+  }));
+  merge(dir, "unit-doc3", "Merge unit-doc3\n\nLive-Needs: none", { "docs/d3.md": "3" });
+  writeFileSync(join(dir, "dist", DIST_STAMP), JSON.stringify({ commit: git(dir, "rev-parse", "HEAD"), dirty: false }));
+  now += 60_000;
+  const out3 = quiet();
+  const r3 = runSync({ repoRoot: dir, env, now: () => now, log: out3.log, build: () => assert.fail() });
+  assert.deepEqual(r3.pending, {});
+  assert.match(out3.text(), /live-needs [0-9a-f]{7}\.\.[0-9a-f]{7}: none/);
+  assert.deepEqual(JSON.parse(readFileSync(join(runtime, "live-needs.json"), "utf8")).pending, {});
+});

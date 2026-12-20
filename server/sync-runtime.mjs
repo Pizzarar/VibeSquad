@@ -733,8 +733,24 @@ export function viteBuild(repoRoot, { exec = execFileSync, exists = existsSync }
   }
 }
 
-/** Start time of the newest successful (non-dry) `vs restart`, from ~/.vibesquad/restart-<ts>.json; 0 when none. */
-function lastRestartOkAt(vsHome) {
+function restartRecordCovers(r, target) {
+  if (!r || r.ok !== true || r.dryRun) return false;
+  if (target === "server") {
+    if (typeof r.serverRestarted === "boolean") return r.serverRestarted;
+    return r.mode !== "build-only" && r.mode !== "runner-only";
+  }
+  if (target === "runner") {
+    if (typeof r.runnerRestarted === "boolean") return r.runnerRestarted;
+    return r.mode !== "build-only" && r.mode !== "server-only";
+  }
+  return false;
+}
+
+/**
+ * Start time of the newest successful (non-dry) `vs restart` record that actually restarted `target`
+ * (`"server"` or `"runner"`), from `~/.vibesquad/restart-<ts>.json`; 0 when none.
+ */
+function lastRestartOkAt(vsHome, target = "server") {
   let best = 0;
   let names = [];
   try { names = readdirSync(vsHome); } catch {}
@@ -742,7 +758,7 @@ function lastRestartOkAt(vsHome) {
     if (!/^restart-.*\.json$/.test(name)) continue;
     const r = readJson(join(vsHome, name));
     const at = Date.parse(r?.startedAt ?? "");
-    if (r?.ok === true && !r.dryRun && at > best) best = at;
+    if (restartRecordCovers(r, target) && at > best) best = at;
   }
   return best;
 }
@@ -795,15 +811,29 @@ function coveredByServerStart(repoRoot, startCommit, entryCommit, git) {
   try { git(repoRoot, "merge-base", "--is-ancestor", entryCommit, startCommit); return true; } catch { return false; }
 }
 
-/** Server-restart debt: earlier entries not yet covered by a successful restart or a server start that loaded them, plus this range's. */
+/**
+ * Pending restart debt (server-restart and runner-restart): earlier entries not yet covered by a successful
+ * restart record of a mode that actually restarted that target (or, for server-restart, a server start that
+ * loaded them), plus this range's new needs.
+ */
 function restartDebt(repoRoot, runtimeDir, env, live, at, { git = defaultGit } = {}) {
   const vsHome = vsHomeFor(env);
-  const clearedAt = lastRestartOkAt(vsHome); // a successful vs restart at/after the entry covers it (time-based)
-  const startCommit = lastServerStartCommit(vsHome); // a server start covers it only when it loaded that commit or later
-  const owed = (readJson(join(runtimeDir, LIVE_NEEDS_FILE))?.pending?.["server-restart"] ?? [])
-    .filter((e) => Date.parse(e.at) > clearedAt && !coveredByServerStart(repoRoot, startCommit, e.commit, git));
-  for (const commit of live.needs["server-restart"] ?? []) owed.push({ commit, at });
-  return owed.length ? { "server-restart": owed } : {};
+  const serverClearedAt = lastRestartOkAt(vsHome, "server");
+  const runnerClearedAt = lastRestartOkAt(vsHome, "runner");
+  const startCommit = lastServerStartCommit(vsHome); // a server start covers server-restart only when it loaded that commit or later
+  const prevPending = readJson(join(runtimeDir, LIVE_NEEDS_FILE))?.pending ?? {};
+  const serverOwed = (prevPending["server-restart"] ?? [])
+    .filter((e) => Date.parse(e.at) > serverClearedAt && !coveredByServerStart(repoRoot, startCommit, e.commit, git));
+  for (const commit of live.needs["server-restart"] ?? []) serverOwed.push({ commit, at });
+
+  const runnerOwed = (prevPending["runner-restart"] ?? [])
+    .filter((e) => Date.parse(e.at) > runnerClearedAt);
+  for (const commit of live.needs["runner-restart"] ?? []) runnerOwed.push({ commit, at });
+
+  const pending = {};
+  if (serverOwed.length) pending["server-restart"] = serverOwed;
+  if (runnerOwed.length) pending["runner-restart"] = runnerOwed;
+  return pending;
 }
 
 const ACTION = {
@@ -1120,9 +1150,10 @@ function report({ log, range, live, built, dist, pending, dryRun = false }) {
   const needs = new Set(Object.keys(live.needs));
   if (built || (dryRun && dist.stale)) needs.add("build").add("frontend-reload");
   if (pending["server-restart"]?.length) needs.add("server-restart");
+  if (pending["runner-restart"]?.length) needs.add("runner-restart");
   const parts = [...needs].sort().map((n) => {
     if (n === "build") return dryRun && dist.stale ? `build (would build: ${dist.reason})` : built ? "build (applied)" : `build (${dist.reason})`;
-    if (n === "server-restart" && pending[n]?.length) return `server-restart (pending since ${pending[n][0].commit}: ${ACTION[n]})`;
+    if ((n === "server-restart" || n === "runner-restart") && pending[n]?.length) return `${n} (pending since ${pending[n][0].commit}: ${ACTION[n]})`;
     return `${n} (${ACTION[n]})`;
   });
   log(`[sync-runtime] live-needs ${range}: ${parts.length ? parts.join(", ") : "none"}`);
