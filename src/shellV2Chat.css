@@ -14,6 +14,13 @@
   overflow: hidden;
 }
 
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat) {
+    /* Keep spare height between panels so short threads stay next to the composer. */
+    margin-block-start: auto;
+  }
+}
+
 .shell-v2-right-panels > .shell-v2-right-chat-panel > header {
   justify-content: start;
   flex-wrap: nowrap;
