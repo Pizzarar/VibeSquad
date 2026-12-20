@@ -573,7 +573,7 @@ export function toTimeline(events) {
   const toolIdx = new Map();
   let turnOwner;
   const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
-  const whoOf = (e) => (e.owner === true ? "owner" : e.senderId || e.origin || "owner");
+  const whoOf = (e) => (e.serverPing === true ? "server" : e.resume === true ? "resume" : e.owner === true ? "owner" : e.senderId || e.origin || "owner");
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
@@ -585,8 +585,8 @@ export function toTimeline(events) {
       else if (turnOwner !== "owner") turnOwner = whoOf(e);
     } else if (e.type === "inputs-consumed") {
       const done = queued.filter((q) => !Number.isSafeInteger(e.upTo) || q.seq <= e.upTo);
-      for (const q of done) { queued.splice(queued.indexOf(q), 1); if (turnOwner !== "owner") turnOwner = q.who; }
-    } else if (e.type === "exit" || (e.type === "status" && e.status === "lost")) queued.length = 0; // a runner/process boundary drops what was queued
+      for (const q of done) { queued.splice(queued.indexOf(q), 1); if (e.how !== "dropped" && turnOwner !== "owner") turnOwner = q.who; }
+    } else if (e.type === "exit") queued.length = 0; // a process exit drops what was queued; status: lost still re-delivers or drops via inputs-consumed
     const own = rowOwner ?? turnOwner;
     const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(own ? { turnOwner: own } : {}) };
     const last = entries[entries.length - 1];
@@ -1586,7 +1586,7 @@ export class RunnerBackend {
   async sendAgentPrompt(id, text, opts = {}) {
     const as = "caller" in opts ? { caller: opts.caller } : {};
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
-    if (opts.senderId) {
+    if (opts.senderId && !opts.skipRedirect) {
       const host = await this.hookHost();
       const res = host
         ? await host.before("send_agent_prompt", { agentId: id, senderAgentId: opts.senderId, prompt: text }).catch((err) => {
@@ -1600,6 +1600,7 @@ export class RunnerBackend {
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
     if (opts.owner) body.owner = true;
+    if (opts.senderId) body.senderId = opts.senderId;
     if (opts.serverPing === true) body.serverPing = true;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {

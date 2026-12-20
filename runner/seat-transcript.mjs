@@ -60,7 +60,7 @@ export function isSeatTranscript(rec) {
 // Structural keys a scrubbed raw event keeps (primitives only): enough for the fold (status, turn ends, consumed inputs,
 // exit code) and for a reader to see that something happened. Anything else (text, images, tool input, stderr lines,
 // error strings) is dropped; a content string is replaced with SEAT_REDACTED so a timeline still shows a row.
-const KEEP_KEYS = ['seq', 'ts', 'type', 'status', 'phase', 'code', 'signal', 'upTo', 'how', 'owner', 'ownTurn', 'senderId', 'origin', 'id', 'kind', 'sessionId', 'turnId', 'isError'];
+const KEEP_KEYS = ['seq', 'ts', 'type', 'status', 'phase', 'code', 'signal', 'upTo', 'how', 'owner', 'ownTurn', 'senderId', 'origin', 'serverPing', 'resume', 'id', 'kind', 'sessionId', 'turnId', 'isError'];
 const CONTENT_KEYS = ['text', 'line', 'error', 'message'];
 // Events that never carry transcript content and that the fold needs whole (meta/config patches, archive markers).
 const PASS_TYPES = new Set(['meta', 'archive', 'unarchive']);
