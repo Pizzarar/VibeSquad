@@ -12,6 +12,7 @@ import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, reso
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
 import { registerVersion } from "./playable-versions.mjs";
+import { underTestRunner } from "./test-guard.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
@@ -99,7 +100,7 @@ export function previewStatus({ project, ref, repoRoot, home }) {
  * build env (no VIBESQUAD_ vars or tokens, HOME/TMPDIR inside the scratch) and because sync-runtime is never run.
  * Opts: build (test seam, default vite build), registerOpts (playable store opts), root (scratch root), home.
  */
-export async function startPreview({ project, ref, repoRoot, refresh = false, root = resolveManagedScratchRoot(), home, build = defaultBuild, registerOpts, createdBy = null } = {}) {
+export async function startPreview({ project, ref, repoRoot, refresh = false, root = resolveManagedScratchRoot(), home, build = defaultBuild, registerOpts, createdBy = null, watchParent = underTestRunner() } = {}) {
   checkRef(ref);
   const tip = tipOf(repoRoot, ref);
   const prior = readPreview(project, ref, { home });
@@ -114,6 +115,7 @@ export async function startPreview({ project, ref, repoRoot, refresh = false, ro
   assertManagedScratchPath(sc.path, root);
   const cfg = serveCfgFile(project, ref, home);
   let child = null;
+  const detached = !watchParent;
   try {
     if (existsSync(join(sc.path, ".git"))) git(sc.path, "checkout", "--detach", "--force", sha);
     else git(repoRoot, "worktree", "add", "--detach", "--force", sc.path, sha);
@@ -126,9 +128,19 @@ export async function startPreview({ project, ref, repoRoot, refresh = false, ro
     const port = await freePort();
     mkdirSync(stateDir(project, home), { recursive: true });
     writeFileSync(cfg, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, home: home ?? null }));
-    child = spawn(process.execPath, [SERVE, dist, String(port), cfg], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    const spawnEnv = { ...process.env };
+    if (watchParent) spawnEnv.VS_PREVIEW_PARENT_PID = String(process.pid);
+    else delete spawnEnv.VS_PREVIEW_PARENT_PID;
+    child = spawn(process.execPath, [SERVE, dist, String(port), cfg], {
+      detached,
+      stdio: [watchParent ? "pipe" : "ignore", "pipe", "ignore"],
+      env: spawnEnv,
+    });
+    child.stdin?.on("error", () => {});
     await waitReady(child);
     child.stdout.destroy();
+    if (typeof child.stdin?.unref === "function") child.stdin.unref();
+    else child.stdin?._handle?.unref?.();
     child.unref();
     const url = `http://127.0.0.1:${port}/`;
     const pinned = readJson(pinFile(project, ref, home));
@@ -141,7 +153,10 @@ export async function startPreview({ project, ref, repoRoot, refresh = false, ro
     writeFileSync(stateFile(project, ref, home), JSON.stringify(rec, null, 2));
     return { ...rec, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
   } catch (e) {
-    if (child?.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} } }
+    if (child?.pid) {
+      if (detached) { try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} } }
+      else { try { child.kill("SIGKILL"); } catch {} }
+    }
     rmSync(stateFile(project, ref, home), { force: true });
     rmSync(cfg, { force: true });
     cleanupScratch(repoRoot, sc.path);
