@@ -136,16 +136,22 @@ test("idea-3048: toTimeline stamps non-owner turnOwner for serverPing (with or w
   add("output", { text: "answer to owner jump-in" });
   add("turn_done");
 
-  // 5. runner restart (status: lost) with queued ownTurn serverPing + resume continue
+  // 5. runner restart (status: lost) cutting an owner turn + queued ownTurn serverPing:
+  //    continuation inherits "owner" (idea-2837), queued watch ping stays "server".
   add("input", { text: "busy owner", owner: true });
   add("input", { text: "queued watch ping", serverPing: true, ownTurn: true });
   const queuedSeq = ev.length - 1;
   add("status", { status: "lost", resume: true });
   add("input", { text: "Continue.", resume: true });
-  add("output", { text: "continued" });
+  add("output", { text: "continued owner answer" });
   add("turn_done");
   add("inputs-consumed", { upTo: queuedSeq });
   add("output", { text: "queued watch reply" });
+  add("turn_done");
+
+  // 6. standalone resume: true with no prior lostOwner falls back to "resume"
+  add("input", { text: "Continue standalone.", resume: true });
+  add("output", { text: "standalone reply" });
   add("turn_done");
 
   const rows = toTimeline(ev);
@@ -166,10 +172,69 @@ test("idea-3048: toTimeline stamps non-owner turnOwner for serverPing (with or w
   assert.equal(byText("owner jump-in").turnOwner, "owner");
   assert.equal(byText("answer to owner jump-in").turnOwner, "owner");
 
-  // runner restart: resume continue is "resume", owed serverPing after lost stays "server"
-  assert.equal(byText("Continue.").turnOwner, "resume");
-  assert.equal(byText("continued").turnOwner, "resume");
+  // runner restart cutting an owner turn: continuation stays "owner", owed serverPing after lost stays "server"
+  assert.equal(byText("Continue.").turnOwner, "owner");
+  assert.equal(byText("continued owner answer").turnOwner, "owner");
   assert.equal(byText("queued watch reply").turnOwner, "server");
+
+  // standalone resume with no prior cut turn falls back to "resume"
+  assert.equal(byText("Continue standalone.").turnOwner, "resume");
+  assert.equal(byText("standalone reply").turnOwner, "resume");
+});
+
+test("idea-3048: runner restart cutting a non-owner (serverPing / agent) turn keeps continuation non-owner; paged window preserves lostOwner", async () => {
+  const ev = [];
+  const add = (type, d = {}) => ev.push({ seq: ev.length, ts: 1700000000000 + ev.length, type, ...d });
+
+  // Interrupted serverPing turn -> continuation stays "server" (collapsed into backstage)
+  add("input", { text: "Watch w-2 complete", serverPing: true });
+  add("status", { status: "lost", resume: true });
+  add("input", { text: "Continue.", resume: true });
+  add("output", { text: "continued watch reply" });
+  add("turn_done");
+
+  // Interrupted agent-to-agent turn -> continuation stays senderId (collapsed into backstage)
+  add("input", { text: "Worker handoff", senderId: "rn-worker42" });
+  add("status", { status: "lost", resume: true });
+  add("input", { text: "Continue.", resume: true });
+  add("output", { text: "continued worker reply" });
+  add("turn_done");
+
+  const rows = toTimeline(ev);
+  const byText = (t) => rows.find((r) => r.item.text === t);
+  assert.equal(byText("continued watch reply").turnOwner, "server");
+  assert.equal(byText("continued worker reply").turnOwner, "rn-worker42");
+  const continues = rows.filter((r) => r.item.type === "user_message" && r.item.text === "Continue.");
+  assert.deepEqual(continues.map((r) => r.turnOwner), ["server", "rn-worker42"]);
+
+  // Paged-window read where the first tail window starts inside an owner turn right before status: "lost":
+  // status: "lost" must NOT be treated as a clean ownership-reset boundary.
+  const pagedEv = [];
+  const padd = (type, d = {}) => pagedEv.push({ seq: pagedEv.length, ts: 1700000000000 + pagedEv.length, type, ...d });
+  padd("input", { text: "earlier", senderId: "rn-worker42" });
+  padd("output", { text: "earlier ack" });
+  padd("turn_done");
+  padd("input", { text: "long owner turn", owner: true });
+  for (let i = 0; i < 420; i++) padd("tool", { phase: "call", id: `c${i}`, name: "x" });
+  padd("status", { status: "lost", resume: true });
+  padd("input", { text: "Continue.", resume: true });
+  padd("output", { text: "paged owner continuation" });
+  padd("turn_done");
+
+  const b = Object.create(RunnerBackend.prototype);
+  b.rc = {
+    request: async (_m, p) => {
+      const q = new URLSearchParams(p.split("?")[1] ?? "");
+      const tail = Number(q.get("tail") ?? 0);
+      const after = tail > 0 ? Math.max(0, pagedEv.length - tail) : Number(q.get("after") ?? 0);
+      return { events: pagedEv.slice(after), from: after, total: pagedEv.length };
+    },
+  };
+  const page = await b.fetchAgentTimeline("a", { direction: "tail", limit: 20 });
+  const cont = page.entries.find((e) => e.item.text === "Continue.");
+  const reply = page.entries.find((e) => e.item.text === "paged owner continuation");
+  assert.equal(cont?.turnOwner, "owner");
+  assert.equal(reply?.turnOwner, "owner");
 });
 
 test("idea-3048: all 4 non-owner senders stamp non-owner turnOwner on antigravity-cli and survive server + runner restarts", async () => {
