@@ -67,7 +67,8 @@ test('godot candidate order: numeric versions, stable over pre-release, dev < al
   assert.equal(tplDir('godot-4.8.1'), '4.8.1.stable');
 });
 
-function exportPack(out, preset, p = proj) {
+function exportPack(out, preset, p) {
+  assert.notEqual(resolve(p), proj, 'exportPack must run on an isolated temp copy, not the repo checkout');
   const pck = join(out, `${preset}.pck`);
   const r = run(['--path', p, '--export-pack', preset, pck]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -75,8 +76,10 @@ function exportPack(out, preset, p = proj) {
   return { pck, log: r.stdout + r.stderr, paths: Number(/vs_playtest=(\d+)/.exec(l.stdout)?.[1]), listing: l.stdout };
 }
 const boots = (out, pck) => { const b = run(['--main-pack', pck, '--quit-after', '5'], out); assert.doesNotMatch(b.stdout + b.stderr, /ERROR/); };
-// Import and export in a temp copy so Godot never writes .uid files or edits project.godot in the repo checkout.
+const vsStoryDir = join(proj, 'addons', 'vs_story');
+// Import and export in a temp copy so Godot never writes .uid files or edits project.godot in the repo checkout (idea-2973, idea-2979).
 const withTmp = (fn) => {
+  const beforeVsStory = readdirSync(vsStoryDir).sort();
   const out = mkdtempSync(join(tmpdir(), 'vsx-'));
   const tmpProj = join(out, 'godot');
   try {
@@ -84,6 +87,9 @@ const withTmp = (fn) => {
     run(['--path', tmpProj, '--import']);
     fn(out, tmpProj);
   } finally { rmSync(out, { recursive: true, force: true }); }
+  const afterVsStory = readdirSync(vsStoryDir).sort();
+  assert.deepEqual(afterVsStory, beforeVsStory, 'repo godot/addons/vs_story/ must not gain untracked files');
+  assert.deepEqual(afterVsStory.filter((f) => f.endsWith('.gd.uid')), [], 'repo godot/addons/vs_story/ must stay free of .gd.uid files');
 };
 
 test('Release (text) has no vs_playtest paths and boots; Playtest keeps the addon', { skip }, () => withTmp((out, tmpProj) => {
