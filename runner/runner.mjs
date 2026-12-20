@@ -232,6 +232,10 @@ const canonicalProviderOf = (provider = '') => {
   if (!p) return '';
   return PROVIDER_ALIASES[p] ?? providerOfRouteName(p) ?? p;
 };
+const usesNativeCliEffort = (provider = '') => {
+  const canon = canonicalProviderOf(provider);
+  return Object.hasOwn(PROVIDERS, canon) && Boolean(PROVIDERS[canon]?.nativePermissionConfig);
+};
 const parseAttestedModel = (m, provider = '') => {
   let s = String(m ?? '').trim();
   if (!s) return { base: '', effort: null };
@@ -248,6 +252,7 @@ const parseAttestedModel = (m, provider = '') => {
 };
 export const attestedModelMatches = (attested, actual, provider = '', { attestedEffort = null, actualEffort = null, session = false, tierA = false } = {}) => {
   const canon = canonicalProviderOf(provider);
+  const usesNativeEffort = usesNativeCliEffort(provider);
   const usesDash = providerUsesThinkingSuffixes(canon);
   const want = parseAttestedModel(attested, provider);
   const got = parseAttestedModel(actual, provider);
@@ -255,7 +260,7 @@ export const attestedModelMatches = (attested, actual, provider = '', { attested
   const expectedEffort = normalizeEffort(attestedEffort) ?? want.effort ?? null;
   // idea-3024 r3 H2: native Claude CLI only passes --effort for a canonical CLAUDE_EFFORTS value;
   // refuse any attested Claude Review whose effort the adapter would not pass through.
-  if (canon === 'claude' && expectedEffort !== null) {
+  if (usesNativeEffort && expectedEffort !== null) {
     const expectedClaude = canonicalClaudeEffort(expectedEffort);
     if (!expectedClaude) return false;
     if (session) {
@@ -278,7 +283,7 @@ export const attestedModelMatches = (attested, actual, provider = '', { attested
     const eff = normalizeEffort(actualEffort);
     if (eff !== null) return eff === expectedEffort;
     // Native Claude CLI pins --effort via argv and system/init does not report an effort field.
-    return canon === 'claude';
+    return usesNativeEffort;
   }
   const eff = normalizeEffort(actualEffort);
   if (expectedEffort) {
@@ -1080,7 +1085,7 @@ export class Runner {
     requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
     const cleanMeta = pickMeta(meta);
-    if (canonicalProviderOf(provider) === 'claude' && cleanMeta.thinkingOptionId !== undefined && cleanMeta.thinkingOptionId !== null) {
+    if (usesNativeCliEffort(provider) && cleanMeta.thinkingOptionId !== undefined && cleanMeta.thinkingOptionId !== null) {
       const canonEffort = canonicalClaudeEffort(cleanMeta.thinkingOptionId);
       if (canonEffort) cleanMeta.thinkingOptionId = canonEffort;
     }
@@ -2670,7 +2675,7 @@ export class Runner {
     if (clean.model !== undefined || clean.thinkingOptionId !== undefined) {
       const f = this._fold(id);
       const provider = f?.created?.provider;
-      if (clean.thinkingOptionId !== undefined && clean.thinkingOptionId !== null && canonicalProviderOf(provider) === 'claude') {
+      if (clean.thinkingOptionId !== undefined && clean.thinkingOptionId !== null && usesNativeCliEffort(provider)) {
         const canonEffort = canonicalClaudeEffort(clean.thinkingOptionId);
         if (canonEffort) clean.thinkingOptionId = canonEffort;
       }
