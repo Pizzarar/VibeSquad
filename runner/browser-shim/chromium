@@ -1,0 +1,3 @@
+#!/bin/sh
+# vibesquad-browser-shim
+VS_BROWSER_SHIM_CMD="${VS_BROWSER_SHIM_CMD:-${0##*/}}" exec "${0%/*}/chromium-browser" "$@"

@@ -1,16 +1,42 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Linux browser names, looked up on PATH and in the standard install dirs (forge audit R8).
 const LINUX_BROWSER_NAMES = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge"];
 const LINUX_BROWSER_DIRS = ["/usr/bin", "/snap/bin", "/usr/local/bin", "/opt/google/chrome", "/opt/microsoft/msedge"];
 
+export const BROWSER_SHIM_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "browser-shim");
 export const BROWSER_SHIM_MARKER = "# vibesquad-browser-shim";
 export const SNAP_RUN_PREFIX = "vs-pw-";
+export const SNAP_CDP_PREFIX = "vs-c-";
+export const SNAP_OWNER_PID_FILE = ".vs-owner-pid";
 export const SNAP_RUN_MAX_AGE_MS = 3 * 3_600_000;
 
-function browserCandidates({ platform = process.platform, env = process.env } = {}) {
+const browserShimExecOk = new Set();
+const BROWSER_SHIM_COMMANDS = ["chromium-browser", "chromium"];
+
+function ensureShimExecutable(file) {
+  if (browserShimExecOk.has(file)) return;
+  try { fs.accessSync(file, fs.constants.X_OK); browserShimExecOk.add(file); return; } catch {}
+  try { fs.chmodSync(file, 0o755); browserShimExecOk.add(file); } catch {}
+}
+
+/** True when `p` resolves to an existing executable regular file (never a directory, FIFO, socket, or non-exec file). */
+export function isExecutableFile(p, platform = process.platform) {
+  if (!p) return false;
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function browserCandidates({ platform = process.platform, env = process.env, preferName = "" } = {}) {
   const override = env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   if (platform === "win32") {
     const l = env.LOCALAPPDATA;
@@ -26,23 +52,29 @@ function browserCandidates({ platform = process.platform, env = process.env } = 
   }
   const pathDirs = (env.PATH || "").split(":").filter(Boolean);
   const dirs = [...pathDirs, ...LINUX_BROWSER_DIRS.filter((d) => !pathDirs.includes(d))];
-  const names = platform === "darwin" ? ["Google Chrome", "chromium", "microsoft-edge"] : LINUX_BROWSER_NAMES;
+  const baseNames = platform === "darwin" ? ["Google Chrome", "chromium", "microsoft-edge"] : LINUX_BROWSER_NAMES;
   const found = [];
-  for (const d of dirs) for (const n of names) found.push(`${d}/${n}`);
+  if (preferName && !preferName.includes("/") && !preferName.includes("\\")) {
+    for (const d of dirs) found.push(`${d}/${preferName}`);
+  }
+  const restNames = preferName ? baseNames.filter((n) => n !== preferName) : baseNames;
+  for (const d of dirs) for (const n of restNames) found.push(`${d}/${n}`);
   if (platform === "darwin") found.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
   return [override, ...found].filter(Boolean);
 }
 
 /** First existing browser executable. Windows candidates are unchanged; off win32 the Linux list is tried instead. */
 export function findBrowser({ platform = process.platform, env = process.env, exists } = {}) {
-  const has = exists ?? ((p) => { try { return fs.existsSync(p); } catch { return false; } });
+  const has = exists ?? ((p) => isExecutableFile(p, platform));
   return browserCandidates({ platform, env }).find(has) ?? null;
 }
 
-/** True when `exe` is a snap Chromium: it lives under /snap, or it is the /usr/bin wrapper script that execs /snap/bin/chromium. */
+/** Non-blocking header read: O_NONBLOCK + regular-file check ensures a FIFO on PATH can never block the runner. */
 function readFileHead(p, n = 4096) {
-  const fd = fs.openSync(p, "r");
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(p, flags);
   try {
+    if (!fs.fstatSync(fd).isFile()) return "";
     const buf = Buffer.alloc(n);
     const got = fs.readSync(fd, buf, 0, n, 0);
     return buf.subarray(0, got).toString("latin1");
@@ -54,10 +86,32 @@ export function isBrowserShim(exe, { readHead = readFileHead } = {}) {
   try { return readHead(exe, 512).includes(BROWSER_SHIM_MARKER); } catch { return false; }
 }
 
+export function isBrowserShimDir(dir) {
+  if (!dir || path.basename(path.resolve(dir)) !== "browser-shim") return false;
+  return isBrowserShim(path.join(dir, "chromium-browser"));
+}
+
+/**
+ * Strip any inherited browser-shim dir from PATH, and on Linux workers prepend `shimDir` so worker Chromium invocations
+ * use the snap-safe shim. Off Linux (macOS, Windows) or for non-workers (leads/Buddies), Chromium is never shadowed.
+ */
+export function applyBrowserShim(env, { worker = false, platform = process.platform, shimDir = BROWSER_SHIM_DIR } = {}) {
+  if (platform === "win32" || !env) return env;
+  const resolvedShim = path.resolve(shimDir);
+  const rest = String(env.PATH ?? "").split(":").filter((d) => d && path.resolve(d) !== resolvedShim && !isBrowserShimDir(d));
+  if (worker && platform === "linux") {
+    for (const cmd of BROWSER_SHIM_COMMANDS) ensureShimExecutable(path.join(shimDir, cmd));
+    env.PATH = [shimDir, ...rest].join(":");
+  } else if (env.PATH !== undefined) {
+    env.PATH = rest.join(":");
+  }
+  return env;
+}
+
 /** First existing non-shim browser executable (used by the worker browser shim and workerBrowserEnv to avoid recursion). */
-export function findRealBrowser({ platform = process.platform, env = process.env, exists, readHead = readFileHead } = {}) {
-  const has = exists ?? ((p) => { try { return fs.existsSync(p); } catch { return false; } });
-  return browserCandidates({ platform, env }).find((p) => has(p) && !isBrowserShim(p, { readHead })) ?? null;
+export function findRealBrowser({ platform = process.platform, env = process.env, preferName = "", exists, readHead = readFileHead } = {}) {
+  const has = exists ?? ((p) => isExecutableFile(p, platform));
+  return browserCandidates({ platform, env, preferName }).find((p) => has(p) && !isBrowserShim(p, { readHead })) ?? null;
 }
 
 export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
@@ -70,6 +124,13 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
 // the host see identically, so Playwright can delete what the browser wrote there (idea-1834/1840).
 // Chromium binds a unix socket under TMPDIR (107 bytes max): <common>/vs-pw-XXXXXX/org.chromium.Chromium.XXXXXX/SingletonSocket.
 const SNAP_COMMON_MAX_LEN = 107 - 13 - 45;
+
+/** Existing snap common directory within the unix socket path length budget, or null. */
+export function snapCommonDir({ home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
+  if (platform !== "linux" || !home) return null;
+  const common = path.join(home, "snap", "chromium", "common");
+  return common.length <= SNAP_COMMON_MAX_LEN && exists(common) ? common : null;
+}
 
 /** True on Linux when `targetPath` lives under a hidden directory inside `home` (e.g. ~/.vibesquad, ~/.cache), which snap AppArmor blocks. */
 export function isSnapHiddenPath(targetPath, { home = os.homedir(), cwd = process.cwd(), platform = process.platform } = {}) {
@@ -95,24 +156,46 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const hidden = isSnapHiddenPath(tmpdir, { home, platform });
   const privateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
   if (!hidden && !privateTmp) return null; // a visible dir: snap and host agree on it
-  const common = path.join(home, "snap", "chromium", "common");
-  if (common.length <= SNAP_COMMON_MAX_LEN && exists(common)) return common;
+  const common = snapCommonDir({ home, platform, exists });
+  if (common) return common;
   return hidden ? "/tmp" : null;
 }
 
+function defaultPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+}
+
+/** True when `dir` carries a `.vs-owner-pid` marker whose process is still alive. */
+export function isStageDirOwnerAlive(dir, { pidAlive = defaultPidAlive } = {}) {
+  try {
+    const raw = fs.readFileSync(path.join(dir, SNAP_OWNER_PID_FILE), "utf8").trim();
+    const pid = Number.parseInt(raw, 10);
+    return Number.isInteger(pid) && pid > 0 && pidAlive(pid);
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Sweep stale `vs-pw-*` stage dirs under `base` and create a fresh one for this run.
+ * Sweep stale `vs-pw-*` stage dirs under `base` (skipping any whose owner PID is still alive, and never touching
+ * CDP `vs-c-*` dirs) and create a fresh one owned by `ownerPid` for this run.
  */
-export function createSnapStageDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS } = {}) {
+export function createSnapStageDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, ownerPid = process.pid, pidAlive = defaultPidAlive } = {}) {
   const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 }); } catch {} };
   try {
     for (const e of fs.readdirSync(base, { withFileTypes: true })) {
       if (!e.isDirectory() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
       const p = path.join(base, e.name);
+      if (isStageDirOwnerAlive(p, { pidAlive })) continue;
       try { if (now - fs.statSync(p).mtimeMs > maxAgeMs) rm(p); } catch {}
     }
   } catch {}
-  return fs.mkdtempSync(path.join(base, SNAP_RUN_PREFIX));
+  const dir = fs.mkdtempSync(path.join(base, SNAP_RUN_PREFIX));
+  if (Number.isInteger(ownerPid) && ownerPid > 0) {
+    try { fs.writeFileSync(path.join(dir, SNAP_OWNER_PID_FILE), `${ownerPid}\n`, { mode: 0o600 }); } catch {}
+  }
+  return dir;
 }
 
 /**
@@ -166,17 +249,19 @@ export function stageSnapArgs(argv, { stageDir, home = os.homedir(), cwd = proce
  * Env defaults for workers so Playwright scripts resolve the durable playwright-core install and the host/snap-safe browser
  * instead of falling back to Playwright's broken cached Chromium (idea-3031). Never overwrites caller-supplied values.
  */
-export function workerBrowserEnv(env = {}, { home = env.HOME || os.homedir(), platform = process.platform, shimDir, exists = fs.existsSync, readHead = readFileHead } = {}) {
+export function workerBrowserEnv(env = {}, { home = env.HOME || os.homedir(), platform = process.platform, shimDir = BROWSER_SHIM_DIR, exists, readHead = readFileHead } = {}) {
   const out = {};
+  const hasFile = exists ?? fs.existsSync;
+  const hasExec = exists ?? ((p) => isExecutableFile(p, platform));
   if (!env.PLAYWRIGHT_DIR && home) {
     const durable = path.join(home, ".vibesquad", "tools", "playwright", "node_modules");
-    if (exists(path.join(durable, "playwright-core", "package.json"))) out.PLAYWRIGHT_DIR = durable;
+    if (hasFile(path.join(durable, "playwright-core", "package.json"))) out.PLAYWRIGHT_DIR = durable;
   }
   if (!env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
     const real = findRealBrowser({ platform, env, exists, readHead });
     if (real) {
       const shim = platform === "linux" && shimDir ? path.join(shimDir, "chromium-browser") : null;
-      out.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = shim && isSnapBrowser(real, { readHead }) && exists(shim) ? shim : real;
+      out.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = shim && isSnapBrowser(real, { readHead }) && hasExec(shim) ? shim : real;
     }
   }
   return out;

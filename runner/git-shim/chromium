@@ -1,3 +1,0 @@
-#!/bin/sh
-# vibesquad-browser-shim
-exec "${0%/*}/chromium-browser" "$@"

@@ -16,8 +16,8 @@ import { acquireWorktreeRunLock, pidAlive as defaultPidAlive, WORKTREE_CLEANUP_B
 import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
-import { applyGitShim, GIT_SHIM_DIR, isWorkerAgent } from './git-guard.mjs';
-import { workerBrowserEnv } from './browser-env.mjs';
+import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
+import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
@@ -123,9 +123,10 @@ export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentD
   applyShellGate(env, { gate: false });
   // idea-888: a worker gets the git shim first on PATH, whatever its provider (runner/git-guard.mjs applyGitShim).
   const worker = isWorkerAgent(meta, env);
+  // idea-3031: Linux workers get the snap-safe Chromium shim on PATH + durable Playwright defaults (never shadows macOS or leads).
+  applyBrowserShim(env, { worker });
   applyGitShim(env, { worker });
-  // idea-3031: workers get durable Playwright + snap-safe Chromium defaults so UI self-screenshots avoid broken cached binaries.
-  if (worker) Object.assign(env, workerBrowserEnv(env, { shimDir: GIT_SHIM_DIR }));
+  if (worker) Object.assign(env, workerBrowserEnv(env, { shimDir: BROWSER_SHIM_DIR }));
   return env;
 }
 

@@ -6,15 +6,29 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  applyBrowserShim,
+  BROWSER_SHIM_DIR,
   BROWSER_SHIM_MARKER,
+  createSnapStageDir,
+  findBrowser,
   findRealBrowser,
   isBrowserShim,
+  isExecutableFile,
+  isSnapBrowser,
   isSnapHiddenPath,
+  SNAP_CDP_PREFIX,
+  SNAP_OWNER_PID_FILE,
+  SNAP_RUN_PREFIX,
   stageSnapArgs,
   workerBrowserEnv,
 } from "../runner/browser-env.mjs";
-import { GIT_SHIM_DIR } from "../runner/git-guard.mjs";
+import { applyGitShim, GIT_SHIM_DIR } from "../runner/git-guard.mjs";
 import { agentEnv } from "../runner/runner.mjs";
+import {
+  closeBrowser,
+  resolvePlaywright,
+  withDefaultBrowserExecutable,
+} from "../scripts/ui-overlap/env.mjs";
 
 const tmpDirs = [];
 test.after(() => {
@@ -100,12 +114,49 @@ test("findRealBrowser skips vibesquad-browser-shim and finds the underlying brow
   assert.equal(found, real);
 });
 
+test("M4: browser probing never blocks on a FIFO and skips non-executable files and directories", { skip: process.platform !== "linux" }, () => {
+  const dir = mkTmp("vs-m4-");
+  const badBin = path.join(dir, "bad-bin");
+  const goodBin = path.join(dir, "good-bin");
+  fs.mkdirSync(badBin, { recursive: true });
+  fs.mkdirSync(goodBin, { recursive: true });
+
+  const fifoPath = path.join(badBin, "chromium");
+  const mk = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+  assert.equal(mk.status, 0, mk.stderr);
+  fs.chmodSync(fifoPath, 0o755);
+
+  const nonExec = path.join(badBin, "chromium-browser");
+  fs.writeFileSync(nonExec, "#!/bin/sh\necho nope\n", { mode: 0o644 });
+
+  const dirCand = path.join(badBin, "google-chrome");
+  fs.mkdirSync(dirCand);
+
+  const realChrome = path.join(goodBin, "google-chrome");
+  fs.writeFileSync(realChrome, "\x7fELF", { mode: 0o755 });
+
+  assert.equal(isExecutableFile(fifoPath, "linux"), false);
+  assert.equal(isExecutableFile(nonExec, "linux"), false);
+  assert.equal(isExecutableFile(dirCand, "linux"), false);
+  assert.equal(isExecutableFile(realChrome, "linux"), true);
+
+  // Direct header probes on the FIFO must return false immediately without blocking.
+  assert.equal(isBrowserShim(fifoPath), false);
+  assert.equal(isSnapBrowser(fifoPath), false);
+
+  const env = { PATH: `${badBin}:${goodBin}` };
+  assert.equal(findBrowser({ platform: "linux", env }), realChrome);
+  assert.equal(findRealBrowser({ platform: "linux", env }), realChrome);
+  const wbe = workerBrowserEnv({ HOME: dir, PATH: env.PATH }, { home: dir, platform: "linux", shimDir: BROWSER_SHIM_DIR });
+  assert.equal(wbe.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, realChrome);
+});
+
 test("workerBrowserEnv sets durable PLAYWRIGHT_DIR and snap-safe shim without overwriting caller values", () => {
   const home = mkTmp("vs-wbe-");
   const durable = path.join(home, ".vibesquad", "tools", "playwright", "node_modules");
   fs.mkdirSync(path.join(durable, "playwright-core"), { recursive: true });
   fs.writeFileSync(path.join(durable, "playwright-core", "package.json"), "{}");
-  const shimDir = path.join(home, "git-shim");
+  const shimDir = path.join(home, "browser-shim");
   fs.mkdirSync(shimDir, { recursive: true });
   const shimExe = path.join(shimDir, "chromium-browser");
   fs.writeFileSync(shimExe, `#!/bin/sh\n${BROWSER_SHIM_MARKER}\n`, { mode: 0o755 });
@@ -134,16 +185,18 @@ test("workerBrowserEnv sets durable PLAYWRIGHT_DIR and snap-safe shim without ov
   assert.deepEqual(custom, {});
 });
 
-test("browser shim CLI mode stages --screenshot under ~/.vibesquad, copies back, and cleans up", { skip: process.platform !== "linux" }, () => {
+test("M1 & M2: browser shim CLI mode safely publishes outputs on exit 0, refuses symlinks/failures, and stages even when TMPDIR is visible", { skip: process.platform !== "linux" }, () => {
   // Keep fake home short so <home>/snap/chromium/common stays within SNAP_COMMON_MAX_LEN (49 bytes).
   const fakeHome = fs.mkdtempSync("/tmp/vsh-");
   tmpDirs.push(fakeHome);
   const common = path.join(fakeHome, "snap", "chromium", "common");
   const realBin = path.join(fakeHome, "bin");
   const workDir = path.join(fakeHome, ".vibesquad", "worktrees", "u1");
+  const visibleTmp = path.join(fakeHome, "visible-tmp");
   fs.mkdirSync(common, { recursive: true });
   fs.mkdirSync(realBin, { recursive: true });
   fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(visibleTmp, { recursive: true });
 
   // Fake snap browser: asserts TMPDIR & --screenshot & --user-data-dir are NOT under hidden $HOME, then writes the PNG.
   const fakeSnap = path.join(realBin, "chromium-browser");
@@ -160,19 +213,24 @@ done
 case "$TMPDIR:$shot:$udd" in
   *"/.vibesquad/"*|*"/.cache/"*) echo "APPARMOR_BLOCKED:$TMPDIR:$shot:$udd" >&2; exit 13 ;;
 esac
-if [ -n "$shot" ] && [ -z "$FAIL_EMPTY_SHOT" ]; then
+if [ -n "$PRINT_TMPDIR" ]; then
+  printf 'SEEN_TMPDIR=%s\\n' "$TMPDIR"
+fi
+if [ -n "$SYMLINK_STAGED_TO" ] && [ -n "$shot" ]; then
+  ln -s "$SYMLINK_STAGED_TO" "$shot"
+elif [ -n "$shot" ] && [ -z "$FAIL_EMPTY_SHOT" ]; then
   printf 'PNGDATA' > "$shot"
 fi
-exit 0
+exit "\${FAKE_EXIT:-0}"
 `, { mode: 0o755 });
 
-  const shimExe = path.join(GIT_SHIM_DIR, "chromium-browser");
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
   const destShot = path.join(workDir, "shots", "ui.png");
   const baseEnv = {
     ...process.env,
     HOME: fakeHome,
     TMPDIR: path.join(fakeHome, ".cache", "vibesquad-tmp"),
-    PATH: `${GIT_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+    PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
     VS_GIT_GUARD_NODE: process.execPath,
   };
   delete baseEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
@@ -186,6 +244,7 @@ exit 0
   assert.equal(ok.status, 0, `stderr=${ok.stderr}`);
   assert.equal(fs.readFileSync(destShot, "utf8"), "PNGDATA");
   assert.deepEqual(fs.readdirSync(common), [], "stage dir cleaned up after exit");
+  assert.deepEqual(fs.readdirSync(path.dirname(destShot)), ["ui.png"], "no leftover temp files in destination dir");
 
   // Silent exit-0 without producing the staged screenshot must fail loudly (exit 1).
   const missingDest = path.join(workDir, "shots", "missing.png");
@@ -197,9 +256,64 @@ exit 0
   assert.equal(fail.status, 1);
   assert.match(fail.stderr, /did not produce output file/);
   assert.equal(fs.existsSync(missingDest), false);
+
+  // M1: Non-zero exit must NOT publish/overwrite the destination even if Chromium wrote to the staged path.
+  const failDest = path.join(workDir, "shots", "on-fail.png");
+  fs.writeFileSync(failDest, "ORIGINAL");
+  const nonZero = spawnSync(shimExe, [
+    "--headless",
+    `--screenshot=${failDest}`,
+    "about:blank",
+  ], { cwd: workDir, env: { ...baseEnv, FAKE_EXIT: "2" }, encoding: "utf8" });
+  assert.equal(nonZero.status, 2);
+  assert.equal(fs.readFileSync(failDest, "utf8"), "ORIGINAL", "failed exit must not overwrite destination");
+
+  // M1: Staged source that is a symlink must be refused (O_NOFOLLOW).
+  const secretFile = path.join(fakeHome, "secret.txt");
+  fs.writeFileSync(secretFile, "TOP_SECRET");
+  const symSrcDest = path.join(workDir, "shots", "from-sym.png");
+  const symSrc = spawnSync(shimExe, [
+    "--headless",
+    `--screenshot=${symSrcDest}`,
+    "about:blank",
+  ], { cwd: workDir, env: { ...baseEnv, SYMLINK_STAGED_TO: secretFile }, encoding: "utf8" });
+  assert.equal(symSrc.status, 1);
+  assert.match(symSrc.stderr, /refused to publish.*symlink/);
+  assert.equal(fs.existsSync(symSrcDest), false);
+
+  // M1: Destination that is a symlink must be refused and its target outside the output dir must stay untouched.
+  const outsideFile = path.join(fakeHome, "outside.txt");
+  fs.writeFileSync(outsideFile, "KEEP_ME");
+  const symDstPath = path.join(workDir, "shots", "dst-link.png");
+  fs.symlinkSync(outsideFile, symDstPath);
+  const symDst = spawnSync(shimExe, [
+    "--headless",
+    `--screenshot=${symDstPath}`,
+    "about:blank",
+  ], { cwd: workDir, env: baseEnv, encoding: "utf8" });
+  assert.equal(symDst.status, 1);
+  assert.match(symDst.stderr, /refused to publish.*destination is a symlink/);
+  assert.equal(fs.readFileSync(outsideFile, "utf8"), "KEEP_ME");
+
+  // M2: When TMPDIR is already snap-visible, hidden --screenshot paths must STILL be staged and published back,
+  // while leaving the caller's snap-visible TMPDIR intact.
+  const visDest = path.join(workDir, "shots", "visible-tmp.png");
+  const m2 = spawnSync(shimExe, [
+    "--headless",
+    `--screenshot=${visDest}`,
+    "about:blank",
+  ], {
+    cwd: workDir,
+    env: { ...baseEnv, TMPDIR: visibleTmp, PRINT_TMPDIR: "1" },
+    encoding: "utf8",
+  });
+  assert.equal(m2.status, 0, `stderr=${m2.stderr}`);
+  assert.equal(fs.readFileSync(visDest, "utf8"), "PNGDATA");
+  assert.match(m2.stdout, new RegExp(`SEEN_TMPDIR=${visibleTmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.deepEqual(fs.readdirSync(common), [], "M2 stage dir cleaned up after exit");
 });
 
-test("browser shim CDP pipe mode rewrites hidden --user-data-dir and TMPDIR and preserves spaces", { skip: process.platform !== "linux" }, () => {
+test("M5: browser shim CDP pipe mode uses separate vs-c- prefix + live owner PID so CLI sweeper never removes an active profile", { skip: process.platform !== "linux" }, () => {
   const fakeHome = fs.mkdtempSync("/tmp/vsp-");
   tmpDirs.push(fakeHome);
   const common = path.join(fakeHome, "snap", "chromium", "common");
@@ -211,17 +325,30 @@ test("browser shim CDP pipe mode rewrites hidden --user-data-dir and TMPDIR and 
   fs.writeFileSync(fakeSnap, `#!/bin/sh
 # marker for isSnapBrowser: /snap/bin/chromium
 printf 'TMPDIR=%s\\n' "$TMPDIR"
+printf 'PID=%s\\n' "$$"
+if [ -f "$TMPDIR/.vs-owner-pid" ]; then
+  printf 'OWNER_PID=%s\\n' "$(cat "$TMPDIR/.vs-owner-pid")"
+fi
 for a in "$@"; do
   printf 'ARG=%s\\n' "$a"
 done
 `, { mode: 0o755 });
 
-  const shimExe = path.join(GIT_SHIM_DIR, "chromium-browser");
+  // Pre-seed a dead CDP dir and a live CDP dir (owned by this test process).
+  const deadCdp = path.join(common, `${SNAP_CDP_PREFIX}dead01`);
+  fs.mkdirSync(deadCdp);
+  fs.writeFileSync(path.join(deadCdp, SNAP_OWNER_PID_FILE), "99999999\n");
+
+  const liveCdp = path.join(common, `${SNAP_CDP_PREFIX}live01`);
+  fs.mkdirSync(liveCdp);
+  fs.writeFileSync(path.join(liveCdp, SNAP_OWNER_PID_FILE), `${process.pid}\n`);
+
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
   const env = {
     ...process.env,
     HOME: fakeHome,
     TMPDIR: path.join(fakeHome, ".cache", "vibesquad-tmp"),
-    PATH: `${GIT_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+    PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
   };
   delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
 
@@ -233,20 +360,135 @@ done
   assert.equal(res.status, 0, res.stderr);
   const lines = res.stdout.trim().split("\n");
   const tmpLine = lines.find((l) => l.startsWith("TMPDIR="));
+  const pidLine = lines.find((l) => l.startsWith("PID="));
+  const ownerLine = lines.find((l) => l.startsWith("OWNER_PID="));
   const uddLine = lines.find((l) => l.startsWith("ARG=--user-data-dir="));
-  assert.ok(tmpLine.startsWith(`TMPDIR=${common}/vs-pw-`), tmpLine);
-  assert.ok(uddLine.startsWith(`ARG=--user-data-dir=${common}/vs-pw-`), uddLine);
+  assert.ok(tmpLine.startsWith(`TMPDIR=${common}/${SNAP_CDP_PREFIX}`), tmpLine);
+  assert.ok(uddLine.startsWith(`ARG=--user-data-dir=${common}/${SNAP_CDP_PREFIX}`), uddLine);
+  assert.equal(ownerLine.slice("OWNER_PID=".length), pidLine.slice("PID=".length), "exec preserves owner PID");
   assert.ok(lines.includes("ARG=--window-name=hello world"), "argument with spaces preserved");
+  assert.equal(fs.existsSync(deadCdp), false, "dead CDP dir swept on next CDP launch");
+  assert.equal(fs.existsSync(liveCdp), true, "live CDP dir preserved on next CDP launch");
+
+  // CLI sweeper (createSnapStageDir) with far-future `now` must NEVER delete live CDP or live CLI dirs,
+  // but MUST sweep an expired dead-PID CLI dir.
+  const liveCli = path.join(common, `${SNAP_RUN_PREFIX}live01`);
+  fs.mkdirSync(liveCli);
+  fs.writeFileSync(path.join(liveCli, SNAP_OWNER_PID_FILE), `${process.pid}\n`);
+
+  const deadCli = path.join(common, `${SNAP_RUN_PREFIX}dead01`);
+  fs.mkdirSync(deadCli);
+  fs.writeFileSync(path.join(deadCli, SNAP_OWNER_PID_FILE), "99999999\n");
+
+  const freshCli = createSnapStageDir(common, { now: Date.now() + 10 * 3_600_000 });
+  assert.equal(fs.existsSync(liveCdp), true, "CLI sweeper never touches vs-c-* CDP profile");
+  assert.equal(fs.existsSync(liveCli), true, "CLI sweeper skips vs-pw-* dir with live owner PID");
+  assert.equal(fs.existsSync(deadCli), false, "CLI sweeper removes expired dead-PID vs-pw-* dir");
+  assert.equal(fs.readFileSync(path.join(freshCli, SNAP_OWNER_PID_FILE), "utf8").trim(), String(process.pid));
 });
 
-test("agentEnv provides worker browser defaults without affecting leads", { skip: process.platform !== "linux" }, () => {
+test("L1: browser shim only shadows on Linux workers and prefers invoked command name over alternate alias", { skip: process.platform !== "linux" }, () => {
+  // Never in GIT_SHIM_DIR; macOS workers never get BROWSER_SHIM_DIR on PATH.
+  assert.equal(fs.existsSync(path.join(GIT_SHIM_DIR, "chromium")), false);
+  assert.equal(fs.existsSync(path.join(GIT_SHIM_DIR, "chromium-browser")), false);
+
+  const macWorker = applyBrowserShim({ PATH: `${BROWSER_SHIM_DIR}:/usr/bin` }, { worker: true, platform: "darwin" });
+  assert.equal(macWorker.PATH, "/usr/bin", "macOS worker must not shadow Chromium");
+  const macGit = applyGitShim({ PATH: "/usr/bin" }, { worker: true, platform: "darwin" });
+  assert.equal(macGit.PATH, `${GIT_SHIM_DIR}:/usr/bin`);
+
+  const linuxWorker = applyBrowserShim({ PATH: "/usr/bin" }, { worker: true, platform: "linux" });
+  assert.equal(linuxWorker.PATH, `${BROWSER_SHIM_DIR}:/usr/bin`);
+  const linuxLead = applyBrowserShim({ PATH: `${BROWSER_SHIM_DIR}:/usr/bin` }, { worker: false, platform: "linux" });
+  assert.equal(linuxLead.PATH, "/usr/bin", "leads strip inherited browser-shim");
+
+  // Both `chromium` and `chromium-browser` installed: each shim alias must launch its matching real binary.
+  const fakeHome = mkTmp("vs-l1-");
+  const binDir = path.join(fakeHome, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "chromium"), "#!/bin/sh\necho REAL=chromium\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(binDir, "chromium-browser"), "#!/bin/sh\necho REAL=chromium-browser\n", { mode: 0o755 });
+
+  const env = {
+    ...process.env,
+    HOME: fakeHome,
+    PATH: `${BROWSER_SHIM_DIR}:${binDir}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+
+  // CLI mode
+  const cliC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--version"], { env, encoding: "utf8" });
+  assert.equal(cliC.status, 0, cliC.stderr);
+  assert.equal(cliC.stdout.trim(), "REAL=chromium");
+
+  const cliCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env, encoding: "utf8" });
+  assert.equal(cliCb.status, 0, cliCb.stderr);
+  assert.equal(cliCb.stdout.trim(), "REAL=chromium-browser");
+
+  // CDP pipe mode
+  const cdpC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--remote-debugging-pipe"], { env, encoding: "utf8" });
+  assert.equal(cdpC.status, 0, cdpC.stderr);
+  assert.equal(cdpC.stdout.trim(), "REAL=chromium");
+
+  const cdpCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--remote-debugging-pipe"], { env, encoding: "utf8" });
+  assert.equal(cdpCb.status, 0, cdpCb.stderr);
+  assert.equal(cdpCb.stdout.trim(), "REAL=chromium-browser");
+});
+
+test("M3: withDefaultBrowserExecutable wires resolved executable into plain chromium.launch() and executablePath()", async () => {
+  const calls = [];
+  const fakeMod = {
+    chromium: {
+      executablePath: () => "/home/u/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome",
+      launch: async (opts) => { calls.push(["launch", opts]); return { ok: true }; },
+      launchPersistentContext: async (dir, opts) => { calls.push(["persistent", dir, opts]); return { ok: true }; },
+      launchServer: async (opts) => { calls.push(["server", opts]); return { ok: true }; },
+    },
+  };
+  const wrapped = withDefaultBrowserExecutable(fakeMod, { exe: "/snap/safe/chromium-browser", applyTmpdir: () => {} });
+  assert.equal(wrapped.chromium.executablePath(), "/snap/safe/chromium-browser");
+  await wrapped.chromium.launch();
+  await wrapped.chromium.launch({ headless: true });
+  await wrapped.chromium.launch({ executablePath: "/explicit/chrome" });
+  await wrapped.chromium.launch({ channel: "msedge" });
+  await wrapped.chromium.launchPersistentContext("/tmp/prof");
+  await wrapped.chromium.launchServer();
+
+  assert.deepEqual(calls, [
+    ["launch", { executablePath: "/snap/safe/chromium-browser" }],
+    ["launch", { headless: true, executablePath: "/snap/safe/chromium-browser" }],
+    ["launch", { executablePath: "/explicit/chrome" }],
+    ["launch", { channel: "msedge" }],
+    ["persistent", "/tmp/prof", { executablePath: "/snap/safe/chromium-browser" }],
+    ["server", { executablePath: "/snap/safe/chromium-browser" }],
+  ]);
+});
+
+test("M3: resolvePlaywright plain chromium.launch() uses host/snap-safe browser instead of ~/.cache/ms-playwright", async () => {
+  const pw = resolvePlaywright({ npx: false });
+  const exe = findBrowser();
+  if (!pw || !exe) return; // skip when host lacks Playwright or browser
+  assert.equal(pw.chromium.executablePath(), exe);
+  assert.ok(!pw.chromium.executablePath().includes("ms-playwright"), `unexpected cached path: ${pw.chromium.executablePath()}`);
+  const browser = await pw.chromium.launch({ headless: true, args: ["--no-sandbox"], timeout: 30_000 });
+  try {
+    assert.ok(browser.isConnected());
+  } finally {
+    await closeBrowser(browser);
+  }
+});
+
+test("agentEnv provides worker browser defaults and Linux browser-shim without affecting leads", { skip: process.platform !== "linux" }, () => {
   const fakeHome = mkTmp("vs-ae-");
   const realBin = path.join(fakeHome, "bin");
   fs.mkdirSync(realBin, { recursive: true });
   fs.writeFileSync(path.join(realBin, "chromium-browser"), "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
   const base = { HOME: fakeHome, PATH: realBin };
   const w = agentEnv("rn-w1", { role: "worker" }, base);
-  assert.equal(w.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, path.join(GIT_SHIM_DIR, "chromium-browser"));
-  const l = agentEnv("rn-l1", { role: "lead" }, base);
+  assert.equal(w.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, path.join(BROWSER_SHIM_DIR, "chromium-browser"));
+  assert.ok(w.PATH.split(":").includes(BROWSER_SHIM_DIR), "Linux worker PATH includes browser-shim");
+  const l = agentEnv("rn-l1", { role: "lead" }, { ...base, PATH: `${BROWSER_SHIM_DIR}:${realBin}` });
   assert.equal(l.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, undefined);
+  assert.ok(!l.PATH.split(":").includes(BROWSER_SHIM_DIR), "lead PATH strips browser-shim");
 });

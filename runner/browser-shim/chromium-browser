@@ -1,0 +1,133 @@
+#!/bin/sh
+# vibesquad-browser-shim
+# Snap-safe worker Chromium shim (idea-3031). In Playwright CDP pipe mode (--remote-debugging-pipe), rewrites any
+# snap-blocked hidden $HOME --user-data-dir/TMPDIR into ~/snap/chromium/common/vs-c-XXXXXX (separate prefix + live
+# owner PID marker so CLI sweepers never remove an active CDP profile) and execs the real browser directly so pipe
+# fds (3/4) and process ownership are preserved. In CLI mode (--screenshot, --print-to-pdf, etc.), delegates to
+# runner/browser-shim-run.mjs to stage outputs and publish them safely back on exit 0.
+self_dir=${0%/*}
+invoked=${VS_BROWSER_SHIM_CMD:-${0##*/}}
+unset VS_BROWSER_SHIM_CMD
+
+# Off Linux, pass through directly to the real browser matching the invoked command name.
+os_name=$(uname -s 2>/dev/null || echo "")
+
+pipe_mode=
+for a in "$@"; do
+  case $a in
+    --remote-debugging-pipe) pipe_mode=1; break ;;
+  esac
+done
+
+if [ "$os_name" = "Linux" ] && [ -z "$pipe_mode" ]; then
+  VS_BROWSER_SHIM_CMD="$invoked" NODE_OPTIONS= exec "${VS_GIT_GUARD_NODE:-node}" "$self_dir/../browser-shim-run.mjs" "$@"
+fi
+
+# Find real browser executable, preferring the invoked command name across all dirs before falling back to aliases.
+# Uses [ -f ] && [ -x ] so FIFOs/directories/non-executable files never block or mask the real browser.
+real=
+case $invoked in
+  chromium) search_names="chromium chromium-browser google-chrome google-chrome-stable microsoft-edge" ;;
+  chromium-browser) search_names="chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
+  *) search_names="$invoked chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
+esac
+
+oldifs=$IFS
+set -f
+for n in $search_names; do
+  IFS=:
+  for d in $PATH /usr/bin /snap/bin /usr/local/bin /opt/google/chrome /opt/microsoft/msedge; do
+    [ -n "$d" ] || continue
+    cand="$d/$n"
+    if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$0" ] && ! head -c 512 "$cand" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+      real=$cand
+      break 2
+    fi
+  done
+  IFS=$oldifs
+done
+set +f
+IFS=$oldifs
+
+if [ -z "$real" ]; then
+  echo "vs browser-shim: no real Chromium/Chrome executable found" >&2
+  exit 127
+fi
+
+if [ "$os_name" != "Linux" ]; then
+  exec "$real" "$@"
+fi
+
+is_snap=
+case $real in
+  /snap/*) is_snap=1 ;;
+  *) head -c 4096 "$real" 2>/dev/null | grep -q '/snap/bin/' && is_snap=1 ;;
+esac
+
+if [ -z "$is_snap" ]; then
+  exec "$real" "$@"
+fi
+
+home=${HOME%/}
+common="$home/snap/chromium/common"
+stage=
+if [ -n "$home" ] && [ -d "$common" ] && [ "${#common}" -le 49 ]; then
+  # Sweep dead CDP stage dirs (separate vs-c- prefix; only remove dirs with a dead .vs-owner-pid).
+  for d in "$common"/vs-c-*; do
+    [ -d "$d" ] || continue
+    pid_file="$d/.vs-owner-pid"
+    [ -f "$pid_file" ] || continue
+    owner_pid=$(cat "$pid_file" 2>/dev/null || true)
+    case $owner_pid in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if ! kill -0 "$owner_pid" 2>/dev/null; then
+      rm -rf "$d" 2>/dev/null || true
+    fi
+  done
+  stage=$(mktemp -d "$common/vs-c-XXXXXX" 2>/dev/null || true)
+  if [ -n "$stage" ]; then
+    # exec preserves $$, so this PID stays alive for the full lifetime of the Chromium process.
+    printf '%s\n' "$$" > "$stage/.vs-owner-pid" 2>/dev/null || true
+  fi
+fi
+
+if [ -n "$stage" ]; then
+  case ${TMPDIR:-/tmp} in
+    "$home"/.*|"$home"/*/.*|/tmp|/tmp/*) export TMPDIR="$stage" ;;
+  esac
+  # Rewrite any --user-data-dir under a hidden $HOME dir without word-splitting "$@".
+  n=$#
+  i=0
+  prev_udd=
+  while [ "$i" -lt "$n" ]; do
+    arg=$1
+    shift
+    i=$((i + 1))
+    if [ -n "$prev_udd" ]; then
+      prev_udd=
+      case $arg in
+        "$home"/.*|"$home"/*/.*) arg="$stage/profile" ;;
+      esac
+    else
+      case $arg in
+        --user-data-dir=*)
+          val=${arg#--user-data-dir=}
+          case $val in
+            "$home"/.*|"$home"/*/.*) arg="--user-data-dir=$stage/profile" ;;
+          esac
+          ;;
+        --user-data-dir)
+          prev_udd=1
+          ;;
+      esac
+    fi
+    set -- "$@" "$arg"
+  done
+else
+  case ${TMPDIR:-} in
+    "$home"/.*|"$home"/*/.*) export TMPDIR=/tmp ;;
+  esac
+fi
+
+exec "$real" "$@"

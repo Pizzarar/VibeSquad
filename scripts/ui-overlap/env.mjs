@@ -6,10 +6,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { findBrowser, snapSafeTmpdir } from "../../runner/browser-env.mjs";
+import {
+  findBrowser,
+  isStageDirOwnerAlive,
+  SNAP_OWNER_PID_FILE,
+  SNAP_RUN_MAX_AGE_MS,
+  SNAP_RUN_PREFIX,
+  snapSafeTmpdir,
+} from "../../runner/browser-env.mjs";
 import { killTree } from "../orphan-guard.mjs";
 
-export { findBrowser, isSnapBrowser, snapSafeTmpdir } from "../../runner/browser-env.mjs";
+export { findBrowser, isSnapBrowser, SNAP_RUN_MAX_AGE_MS, snapSafeTmpdir } from "../../runner/browser-env.mjs";
 
 const require2 = createRequire(import.meta.url);
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -101,21 +108,22 @@ export function playwrightCandidates({
   return out;
 }
 
-const SNAP_RUN_PREFIX = "vs-pw-";
-export const SNAP_RUN_MAX_AGE_MS = 3 * 3_600_000;
-
 /**
  * A per-process temp dir under `base`, removed when the process exits (pass, fail or process.exit). A SIGKILLed run leaves its
- * dir behind, so dirs older than maxAgeMs are swept first.
+ * dir behind, so dirs older than maxAgeMs (and without a live owner PID) are swept first.
  */
-export function snapRunDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, onExit = (fn) => process.on("exit", fn) } = {}) {
+export function snapRunDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, onExit = (fn) => process.on("exit", fn), ownerPid = process.pid } = {}) {
   const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 }); } catch {} };
   for (const e of fs.readdirSync(base, { withFileTypes: true })) {
     if (!e.isDirectory() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
     const p = path.join(base, e.name);
+    if (isStageDirOwnerAlive(p)) continue;
     try { if (now - fs.statSync(p).mtimeMs > maxAgeMs) rm(p); } catch {}
   }
   const dir = fs.mkdtempSync(path.join(base, SNAP_RUN_PREFIX));
+  if (Number.isInteger(ownerPid) && ownerPid > 0) {
+    try { fs.writeFileSync(path.join(dir, SNAP_OWNER_PID_FILE), `${ownerPid}\n`, { mode: 0o600 }); } catch {}
+  }
   onExit(() => rm(dir));
   return dir;
 }
@@ -128,6 +136,39 @@ function applySnapSafeTmpdir(exe = findBrowser()) {
   } catch {}
 }
 
+/**
+ * Wrap a loaded Playwright module so plain `chromium.launch()` / `launchPersistentContext()` / `launchServer()` and
+ * `chromium.executablePath()` default to the resolved host/snap-safe `exe` instead of Playwright's cached binary under
+ * `~/.cache/ms-playwright` (idea-3031). Explicit `executablePath` or `channel` options are always respected.
+ */
+export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir } = {}) {
+  if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
+  const injectExe = (options) => {
+    const opts = options ?? {};
+    const resolvedExe = opts.executablePath ?? (opts.channel ? undefined : exe);
+    if (resolvedExe && applyTmpdir) applyTmpdir(resolvedExe);
+    if (resolvedExe && opts.executablePath === undefined) return { ...opts, executablePath: resolvedExe };
+    return options;
+  };
+  const wrappedChromium = new Proxy(mod.chromium, {
+    get(target, prop) {
+      if (prop === "executablePath") return () => exe;
+      if (prop === "launch") return (options) => target.launch(injectExe(options));
+      if (prop === "launchPersistentContext") return (userDataDir, options) => target.launchPersistentContext(userDataDir, injectExe(options));
+      if (prop === "launchServer") return (options) => target.launchServer(injectExe(options));
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  return new Proxy(mod, {
+    get(target, prop) {
+      if (prop === "chromium") return wrappedChromium;
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
 /** { mod, from } for the first candidate that loads, or null. `load` is injectable for tests (and skips the TMPDIR hook). */
 export function resolvePlaywrightInfo({ load, ...opts } = {}) {
   const real = !load;
@@ -135,7 +176,11 @@ export function resolvePlaywrightInfo({ load, ...opts } = {}) {
   for (const c of playwrightCandidates(opts)) {
     let mod;
     try { mod = load(c); } catch { continue; }
-    if (real) applySnapSafeTmpdir();
+    if (real) {
+      const exe = findBrowser({ env: opts.env });
+      applySnapSafeTmpdir(exe);
+      mod = withDefaultBrowserExecutable(mod, { exe });
+    }
     return { mod, from: c };
   }
   return null;

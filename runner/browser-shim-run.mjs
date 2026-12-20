@@ -1,43 +1,149 @@
 #!/usr/bin/env node
 // Snap-safe Chromium runner for worker CLI invocations (idea-3031): stages snap-blocked paths under hidden $HOME dirs
 // (e.g. ~/.vibesquad worktrees/scratch or ~/.cache) into ~/snap/chromium/common/vs-pw-XXXXXX, runs the real browser,
-// copies requested --screenshot / --print-to-pdf files back, and removes the stage dir.
+// safely publishes requested --screenshot / --print-to-pdf files back on exit 0, and removes the stage dir.
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createSnapStageDir, findRealBrowser, isSnapBrowser, snapSafeTmpdir, stageSnapArgs } from "./browser-env.mjs";
+import {
+  createSnapStageDir,
+  findRealBrowser,
+  isSnapBrowser,
+  isSnapHiddenPath,
+  snapCommonDir,
+  snapSafeTmpdir,
+  stageSnapArgs,
+} from "./browser-env.mjs";
+
+/**
+ * Safely publish a staged output file back to `dest`:
+ * - Opens `staged` with O_NOFOLLOW | O_NONBLOCK and verifies it is a regular file (never follows symlinks or blocks on FIFOs).
+ * - Anchors destination to `realpathSync(dirname(dest))` and refuses symlink or directory targets.
+ * - Writes via an exclusive temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the anchored destination dir, then atomically renames.
+ */
+function publishStagedOutput(staged, dest) {
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const nonBlock = fs.constants.O_NONBLOCK ?? 0;
+  let srcFd = null;
+  let tmpFd = null;
+  let tmpPath = null;
+  try {
+    try {
+      srcFd = fs.openSync(staged, fs.constants.O_RDONLY | noFollow | nonBlock);
+    } catch (err) {
+      if (err?.code === "ENOENT") return { status: "missing" };
+      if (err?.code === "ELOOP") return { status: "refused", reason: "staged output is a symlink" };
+      return { status: "refused", reason: `cannot open staged output (${err?.code || err?.message})` };
+    }
+    const srcStat = fs.fstatSync(srcFd);
+    if (!srcStat.isFile()) {
+      return { status: "refused", reason: "staged output is not a regular file" };
+    }
+
+    const destDir = path.dirname(dest);
+    const destName = path.basename(dest);
+    if (!destName || destName === "." || destName === "..") {
+      return { status: "refused", reason: "invalid destination filename" };
+    }
+    fs.mkdirSync(destDir, { recursive: true });
+    const realDestDir = fs.realpathSync(destDir);
+    const anchoredDest = path.join(realDestDir, destName);
+
+    const checkTarget = () => {
+      try {
+        const st = fs.lstatSync(anchoredDest);
+        if (st.isSymbolicLink()) return "destination is a symlink";
+        if (st.isDirectory()) return "destination is a directory";
+      } catch (err) {
+        if (err?.code !== "ENOENT") return `cannot stat destination (${err?.code || err?.message})`;
+      }
+      return null;
+    };
+    const preErr = checkTarget();
+    if (preErr) return { status: "refused", reason: preErr };
+
+    const token = crypto.randomBytes(6).toString("hex");
+    tmpPath = path.join(realDestDir, `.${destName}.vs-tmp-${process.pid}-${token}`);
+    tmpFd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o644);
+    const buf = Buffer.allocUnsafe(65536);
+    for (;;) {
+      const n = fs.readSync(srcFd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      let off = 0;
+      while (off < n) off += fs.writeSync(tmpFd, buf, off, n - off);
+    }
+    fs.closeSync(tmpFd);
+    tmpFd = null;
+
+    const postErr = checkTarget();
+    if (postErr) return { status: "refused", reason: postErr };
+
+    fs.renameSync(tmpPath, anchoredDest);
+    tmpPath = null;
+    return { status: "ok" };
+  } finally {
+    if (srcFd !== null) { try { fs.closeSync(srcFd); } catch {} }
+    if (tmpFd !== null) { try { fs.closeSync(tmpFd); } catch {} }
+    if (tmpPath !== null) { try { fs.unlinkSync(tmpPath); } catch {} }
+  }
+}
 
 const argv = process.argv.slice(2);
 const home = process.env.HOME || os.homedir();
-const real = findRealBrowser({ env: process.env });
+const cwd = process.cwd();
+const preferName = process.env.VS_BROWSER_SHIM_CMD || "";
+const runEnv = { ...process.env };
+delete runEnv.VS_BROWSER_SHIM_CMD;
+
+const real = findRealBrowser({ env: runEnv, preferName });
 if (!real) {
   process.stderr.write("vs browser-shim: no real Chromium/Chrome executable found on PATH or standard install dirs\n");
   process.exit(127);
 }
 
-const snap = isSnapBrowser(real);
+const snap = process.platform === "linux" && isSnapBrowser(real);
 if (!snap) {
-  const res = spawnSync(real, argv, { stdio: "inherit", env: process.env });
+  const res = spawnSync(real, argv, { stdio: "inherit", env: runEnv });
   if (res.signal) { process.kill(process.pid, res.signal); }
   process.exit(res.status ?? 1);
 }
 
-const curTmp = process.env.TMPDIR || process.env.TMP || process.env.TEMP || os.tmpdir();
+const curTmp = runEnv.TMPDIR || runEnv.TMP || runEnv.TEMP || os.tmpdir();
 const safeTmp = snapSafeTmpdir({ exe: real, tmpdir: curTmp, home, snap: true });
-const sharedBase = safeTmp && safeTmp !== "/tmp" ? safeTmp : null;
+const needsArgStaging = stageSnapArgs(argv, { stageDir: "/vs-probe", home, cwd }).rewritten;
+
+// Choose a snap-visible staging base independently of whether TMPDIR itself needs relocation.
+let stageBase = null;
+if (safeTmp && safeTmp !== "/tmp") {
+  stageBase = safeTmp;
+} else if (needsArgStaging) {
+  const common = snapCommonDir({ home });
+  if (common) {
+    stageBase = common;
+  } else if (
+    curTmp &&
+    !isSnapHiddenPath(curTmp, { home }) &&
+    path.relative("/tmp", curTmp).startsWith("..") &&
+    fs.existsSync(curTmp)
+  ) {
+    stageBase = curTmp;
+  }
+}
 
 let stageDir = null;
 let runArgs = argv;
 let outputs = [];
-const runEnv = { ...process.env };
 
-if (sharedBase) {
-  stageDir = createSnapStageDir(sharedBase);
-  runEnv.TMPDIR = stageDir;
-  const staged = stageSnapArgs(argv, { stageDir, home, cwd: process.cwd() });
-  runArgs = staged.args;
-  outputs = staged.outputs;
+if (stageBase) {
+  stageDir = createSnapStageDir(stageBase);
+  if (safeTmp && safeTmp !== "/tmp") runEnv.TMPDIR = stageDir;
+  if (needsArgStaging) {
+    const staged = stageSnapArgs(argv, { stageDir, home, cwd });
+    runArgs = staged.args;
+    outputs = staged.outputs;
+  }
 } else if (safeTmp) {
   runEnv.TMPDIR = safeTmp;
 }
@@ -45,16 +151,16 @@ if (sharedBase) {
 let status = 1;
 let signal = null;
 const missingOutputs = [];
+const refusedOutputs = [];
 try {
   const res = spawnSync(real, runArgs, { stdio: "inherit", env: runEnv });
   status = res.status ?? 1;
   signal = res.signal ?? null;
-  for (const out of outputs) {
-    if (fs.existsSync(out.staged)) {
-      fs.mkdirSync(path.dirname(out.dest), { recursive: true });
-      fs.copyFileSync(out.staged, out.dest);
-    } else {
-      missingOutputs.push(out);
+  if (!signal && status === 0) {
+    for (const out of outputs) {
+      const pub = publishStagedOutput(out.staged, out.dest);
+      if (pub.status === "missing") missingOutputs.push(out);
+      else if (pub.status === "refused") refusedOutputs.push({ ...out, reason: pub.reason });
     }
   }
 } finally {
@@ -64,9 +170,12 @@ try {
 }
 
 if (signal) process.kill(process.pid, signal);
-if (status === 0 && missingOutputs.length > 0) {
+if (status === 0 && (missingOutputs.length > 0 || refusedOutputs.length > 0)) {
   for (const m of missingOutputs) {
     process.stderr.write(`vs browser-shim: ${m.flag} did not produce output file for ${m.dest}\n`);
+  }
+  for (const r of refusedOutputs) {
+    process.stderr.write(`vs browser-shim: refused to publish ${r.flag} output to ${r.dest}: ${r.reason}\n`);
   }
   process.exit(1);
 }
