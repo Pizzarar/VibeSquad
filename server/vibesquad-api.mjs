@@ -11,7 +11,7 @@ import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTE
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { fileRiffHit, sanitizeBucket, sanitizeBuildId } from "./riff-hit.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
-import { tailLines } from "./log-tail.mjs";
+import { linesFromEnd, tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
 import { sharedRunnerBackend, isRunnerId, listRunnerAgents, readRunnerCwd, readRunnerCwdSync } from "./backend/index.mjs";
 import { readDiscovery, runnerHome } from "./backend/runner-client.mjs";
@@ -951,10 +951,25 @@ async function handleSettings(req, res) {
 async function handleLog(req, res, opts = {}) {
   try {
     if (req.method === "GET") {
-      const team = new URL(req.url, "http://x").searchParams.get("team") ?? "";
+      const query = new URL(req.url, "http://x").searchParams;
+      const team = query.get("team") ?? "";
+      const lane = query.get("lane")?.toLowerCase();
       if (!TEAM_ID.test(team)) return sendJson(res, 400, { error: "bad team" });
+      if (lane !== undefined && !TEAM_ID.test(lane)) return sendJson(res, 400, { error: "bad lane" });
       const file = join(teamDir(team), "log.jsonl");
       if (!existsSync(file)) return sendJson(res, 200, []);
+      if (lane !== undefined) {
+        const matches = [];
+        // Count matches, since other lanes may write hundreds of entries between two updates.
+        for await (const line of linesFromEnd(file)) {
+          let entry;
+          try { entry = JSON.parse(line); } catch { continue; }
+          if (typeof entry?.lane !== "string" || entry.lane.toLowerCase() !== lane) continue;
+          matches.push(entry);
+          if (matches.length === 40) break;
+        }
+        return sendJson(res, 200, matches.reverse());
+      }
       // Tail from EOF, async (unit-loop-stall): the UI polls this, and reading the whole multi-MB log stalled the loop.
       const lines = await tailLines(file, 100);
       const out = [];

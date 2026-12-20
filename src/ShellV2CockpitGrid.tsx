@@ -106,7 +106,7 @@ function LaneInspector({ projectId, status, lanes, selectedLaneId, onOpenLane }:
     </div>
     <div className="shell-v2-inspector-activity">
       <h3>Lane activity</h3>
-      <FeedTab key={lane.id} teamId={projectId} laneId={lane.id} />
+      <FeedTab key={lane.id} teamId={projectId} laneId={lane.id} scrollLabel="Lane activity" />
     </div>
   </div>;
 }
@@ -231,7 +231,7 @@ function CockpitCenter(props: CockpitCenterProps) {
         <div className="shell-v2-inspector-activity">
           <h3>Lane activity</h3>
           {slot.now.map(row => <p key={row.agent}><strong>{row.agent}</strong> · {row.text}</p>)}
-          <FeedTab key={slot.work.lane} teamId={projectId} laneId={slot.work.lane} />
+          <FeedTab key={slot.work.lane} teamId={projectId} laneId={slot.work.lane} scrollLabel="Lane activity" />
         </div>
       </div> : <LaneInspector {...props} />}
     </section>

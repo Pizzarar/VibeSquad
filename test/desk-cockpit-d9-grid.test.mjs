@@ -503,9 +503,10 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.ok(await center.evaluate(node => node.scrollHeight <= node.clientHeight + 1));
       if (width === 1600) {
         const scrollTop = await selected.evaluate(body => {
-          body.scrollTop = body.scrollHeight;
-          const position = body.scrollTop;
-          body.scrollTop = 0;
+          const details = body.firstElementChild;
+          details.scrollTop = details.scrollHeight;
+          const position = details.scrollTop;
+          details.scrollTop = 0;
           return position;
         });
         assert.ok(scrollTop > 0, "the overflowing card body scrolls inside the Inspector");
@@ -628,6 +629,11 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     const emptyLayouts = [];
     for (const [width, height] of [[1600, 900], [1920, 1080], [2560, 1369], [3840, 2160]]) {
       await page.setViewportSize({ width, height });
+      await page.waitForFunction(() => {
+        const cockpit = document.querySelector(".shell-v2-cockpit-grid");
+        const splitter = cockpit?.querySelector(".shell-v2-chat-splitter");
+        return splitter && Number(splitter.getAttribute("aria-valuenow")) === Math.round(cockpit.clientWidth * 0.34 - 120);
+      });
       const layout = await grid.evaluate((node, history) => {
         // Exercise the same rendered timeline geometry as the short/long thread checks above.
         const timeline = node.querySelector(".shell-v2-right-chat .timeline");
@@ -798,8 +804,8 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       const top = header.getBoundingClientRect().top;
       const copies = Array.from({ length: 40 }, () => list.firstElementChild.cloneNode(true));
       list.append(...copies);
-      body.scrollTop = body.scrollHeight;
-      const scrolledInside = body.scrollTop > 0 && header.getBoundingClientRect().top === top;
+      list.scrollTop = list.scrollHeight;
+      const scrolledInside = list.scrollTop > 0 && header.getBoundingClientRect().top === top;
       copies.forEach(row => row.remove());
       return scrolledInside;
     }));

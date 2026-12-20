@@ -131,25 +131,27 @@ function PlanTab({ entries }: { entries: Entry[] }) {
   );
 }
 
-export function FeedTab({ teamId, laneId }: { teamId: string; laneId: string }) {
+export function FeedTab({ teamId, laneId, scrollLabel }: { teamId: string; laneId: string; scrollLabel?: string }) {
   const [entries, setEntries] = useState<FeedEntry[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
     let dead = false;
+    const query = new URLSearchParams({ team: teamId, lane: laneId });
     const load = () => {
-      const p = DEMO ? Promise.resolve(demoLog()) : fetch(`/__vibesquad/log?team=${encodeURIComponent(teamId)}`).then((r) => (r.ok ? (r.json() as Promise<FeedEntry[]>) : Promise.reject(new Error(`log fetch failed (${r.status})`))));
+      const p = DEMO ? Promise.resolve(demoLog()) : fetch(`/__vibesquad/log?${query}`).then((r) => (r.ok ? (r.json() as Promise<FeedEntry[]>) : Promise.reject(new Error(`log fetch failed (${r.status})`))));
       p.then((e) => { if (!dead) { setEntries(e); setError(""); } }).catch((e) => !dead && setError(String(e)));
     };
     load();
     if (DEMO) return () => { dead = true; };
     const t = setInterval(() => document.hidden || load(), 10_000);
     return () => { dead = true; clearInterval(t); };
-  }, [teamId]);
+  }, [teamId, laneId]);
   const rows = entries.filter((e) => !e.lane || e.lane.toLowerCase() === laneId.toLowerCase()).sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, 40);
   if (error) return <div className="boring-ctx-empty" role="alert">{error}</div>;
   if (rows.length === 0) return <div className="boring-ctx-empty" data-testid="boring-ctx-feed-empty">No log events for this lane yet.</div>;
   return (
-    <div className="boring-ctx-list" data-testid="boring-ctx-feed">
+    <div className="boring-ctx-list" data-testid="boring-ctx-feed"
+      role={scrollLabel ? "region" : undefined} aria-label={scrollLabel} tabIndex={scrollLabel ? 0 : undefined}>
       {rows.map((e, i) => (
         <div key={`${e.ts}-${i}`} className={`boring-ctx-feed-row t-${e.type}`}>
           <div className="boring-ctx-feed-head"><span className="boring-ctx-feed-type">{e.type}</span><span className="muted">{e.agent} · <Ago iso={e.ts} /></span></div>
