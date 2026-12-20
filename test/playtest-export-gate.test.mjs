@@ -4,9 +4,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 const proj = resolve(import.meta.dirname, '..', 'godot');
 // Godot resolution follows the conventions the project already uses (GODOT_BIN: EFI run_godot.sh; GODOT_PATH:
@@ -67,42 +67,48 @@ test('godot candidate order: numeric versions, stable over pre-release, dev < al
   assert.equal(tplDir('godot-4.8.1'), '4.8.1.stable');
 });
 
-function exportPack(out, preset) {
+function exportPack(out, preset, p = proj) {
   const pck = join(out, `${preset}.pck`);
-  const r = run(['--path', proj, '--export-pack', preset, pck]);
+  const r = run(['--path', p, '--export-pack', preset, pck]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  const l = run(['--path', proj, '-s', 'tests/list_pck.gd', '--', pck]);
+  const l = run(['--path', p, '-s', 'tests/list_pck.gd', '--', pck]);
   return { pck, log: r.stdout + r.stderr, paths: Number(/vs_playtest=(\d+)/.exec(l.stdout)?.[1]), listing: l.stdout };
 }
 const boots = (out, pck) => { const b = run(['--main-pack', pck, '--quit-after', '5'], out); assert.doesNotMatch(b.stdout + b.stderr, /ERROR/); };
-const withTmp = (fn) => { const out = mkdtempSync(join(tmpdir(), 'vsx-')); try { run(['--path', proj, '--import']); fn(out); } finally { rmSync(out, { recursive: true, force: true }); } };
+// Import and export in a temp copy so Godot never writes .uid files or edits project.godot in the repo checkout.
+const withTmp = (fn) => {
+  const out = mkdtempSync(join(tmpdir(), 'vsx-'));
+  const tmpProj = join(out, 'godot');
+  cpSync(proj, tmpProj, { recursive: true, filter: (src) => basename(src) !== '.godot' });
+  try { run(['--path', tmpProj, '--import']); fn(out, tmpProj); } finally { rmSync(out, { recursive: true, force: true }); }
+};
 
-test('Release (text) has no vs_playtest paths and boots; Playtest keeps the addon', { skip }, () => withTmp((out) => {
-  const r = exportPack(out, 'Release');
+test('Release (text) has no vs_playtest paths and boots; Playtest keeps the addon', { skip }, () => withTmp((out, tmpProj) => {
+  const r = exportPack(out, 'Release', tmpProj);
   assert.equal(r.paths, 0, r.listing);
   assert.doesNotMatch(r.listing, /vs_playtest_adapter|(?:^|\/)(?:playable-versions|evidence)(?:\/|\.json)/mi);
   boots(out, r.pck);
-  assert.ok(exportPack(out, 'Playtest').paths > 0);
+  assert.ok(exportPack(out, 'Playtest', tmpProj).paths > 0);
 }));
 
-test('Release in compiled script mode (exclude filter) has no vs_playtest/adapter paths and boots', { skip }, () => withTmp((out) => {
-  const r = exportPack(out, 'ReleaseCompiled');
+test('Release in compiled script mode (exclude filter) has no vs_playtest/adapter paths and boots', { skip }, () => withTmp((out, tmpProj) => {
+  const r = exportPack(out, 'ReleaseCompiled', tmpProj);
   assert.equal(r.paths, 0, r.listing);
   assert.doesNotMatch(r.listing, /vs_playtest_adapter|(?:^|\/)(?:playable-versions|evidence)(?:\/|\.json)/mi);
   boots(out, r.pck);
 }));
 
-test('compiled preset without the exclude filter errors loudly', { skip }, () => withTmp((out) => {
-  const r = exportPack(out, 'ReleaseCompiledUnsafe');
+test('compiled preset without the exclude filter errors loudly', { skip }, () => withTmp((out, tmpProj) => {
+  const r = exportPack(out, 'ReleaseCompiledUnsafe', tmpProj);
   assert.match(r.log, /VS Playtest: this preset exports compiled scripts/);
 }));
 
-test('McpBridge autoload is removed from the export and project.godot is unchanged', { skip }, () => withTmp((out) => {
-  const file = join(proj, 'project.godot');
+test('McpBridge autoload is removed from the export and project.godot is unchanged', { skip }, () => withTmp((out, tmpProj) => {
+  const file = join(tmpProj, 'project.godot');
   const orig = readFileSync(file, 'utf8');
   try {
     writeFileSync(file, orig.replace(/^VSPlaytest=.*$/m, (m) => `${m}\nMcpBridge="*res://.mcp/godot-runtime/bridge/mcp_bridge.gd"`));
-    const r = exportPack(out, 'Release');
+    const r = exportPack(out, 'Release', tmpProj);
     assert.match(r.log, /McpBridge autoload.*stop_project/s);
     assert.equal(readFileSync(r.pck).includes('McpBridge'), false);
     boots(out, r.pck);
