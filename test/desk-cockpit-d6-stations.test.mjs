@@ -31,7 +31,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("station takeover preserves the track and attention, renders Live and Next, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
+test("station takeover preserves the track and attention, renders all 14 stations Live, pins a hit, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
@@ -43,6 +43,7 @@ test("station takeover preserves the track and attention, renders Live and Next,
     const strip = page.getByTestId("shell-v2-station-strip");
     await strip.waitFor();
     assert.equal(await strip.getByRole("button").count(), 15);
+    assert.equal(await strip.getByRole("button", { name: /, Next$/ }).count(), 0);
     const panel = page.getByTestId("shell-v2-station-panel");
     const attention = page.locator('[aria-labelledby="shell-v2-attention-title"]');
     const monitor = page.locator(".shell-v2-center");
@@ -52,13 +53,14 @@ test("station takeover preserves the track and attention, renders Live and Next,
     assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
     assert.equal(await attention.isVisible(), true);
     assert.equal(await monitor.isVisible(), false);
-    const wireframe = strip.getByRole("button", { name: "Release, Next" }); // Wireframe went live (@Dra U2 register); Release is the next unbuilt station
-    await wireframe.click();
-    const stub = panel.getByText("This station is coming next.");
+    const release = strip.getByRole("button", { name: "Release", exact: true }); // All 14 stations are now live
+    await release.click();
+    await panel.getByText("Live", { exact: true }).waitFor();
+    const stub = panel.getByText("Choose a project to open this station.");
     await stub.waitFor();
     await panel.getByRole("button", { name: "Pin a hit" }).click();
     await stub.click();
-    await panel.getByText("Looking at This station is coming next.").waitFor();
+    await panel.getByText("Looking at Choose a project to open this station.").waitFor();
     await panel.getByRole("button", { name: "Looks wrong" }).click();
     assert.equal(await panel.getByRole("textbox").inputValue(), "Looks wrong");
     assert.equal(await panel.getByRole("button", { name: "Send hit" }).isDisabled(), true);
