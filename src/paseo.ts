@@ -166,11 +166,11 @@ export async function stopAgent(agentId: string): Promise<void> {
 type SendArgs = { images?: Array<{ data: string; mimeType: string }>; opts?: { activeTurnBehavior?: ActiveTurnBehavior } };
 const sendArgs = new Map<string, SendArgs>();
 
-async function deliver(agentId: string, text: string, args: SendArgs): Promise<void> {
+async function deliver(agentId: string, text: string, args: SendArgs, clientMsgId: string): Promise<void> {
   const sendOpts = { activeTurnBehavior: "steer" as ActiveTurnBehavior, ...args.opts };
   const lb = (state.agents.get(agentId)?.labels ?? {}) as Record<string, string>;
   perfSendBegin(agentId, lb.team, lb.lane);
-  await runnerSend(agentId, text, { images: args.images, activeTurnBehavior: sendOpts.activeTurnBehavior });
+  await runnerSend(agentId, text, { images: args.images, activeTurnBehavior: sendOpts.activeTurnBehavior, clientMsgId });
   perfSendResolved(agentId);
 }
 
@@ -186,7 +186,7 @@ export async function sendMessage(
   const args = { images, opts };
   sendArgs.set(id, args);
   try {
-    await deliver(agentId, text, args);
+    await deliver(agentId, text, args, id);
     markDelivered(id);
   } catch (e) {
     failPending(id, e instanceof Error ? e.message : String(e));
@@ -198,7 +198,7 @@ export async function retrySend(id: string): Promise<void> {
   const p = retryPending(id);
   if (!p) return;
   try {
-    await deliver(p.agentId, p.text, sendArgs.get(id) ?? {});
+    await deliver(p.agentId, p.text, sendArgs.get(id) ?? {}, p.clientMsgId);
     markDelivered(id);
   } catch (e) {
     failPending(id, e instanceof Error ? e.message : String(e));
