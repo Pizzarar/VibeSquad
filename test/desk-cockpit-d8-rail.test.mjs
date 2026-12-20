@@ -57,11 +57,26 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await decide.getAttribute("href"), "?view=decisions");
     assert.equal(await decide.locator(".shell-v2-rail-badge").textContent(),
       await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").textContent());
+    assert.equal(await decide.locator(".shell-v2-rail-badge").evaluate(el => getComputedStyle(el).insetInlineEnd), "-4px");
     const phone = utilities.locator("summary");
     await phone.press("Enter");
     const hint = utilities.getByText("Open a playable build in Try and choose Phone under Preview size.");
     assert.ok(await hint.isVisible());
+    await rail.evaluate(el => {
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape") el.dataset.escapeBubbled = "true";
+      }, { once: true });
+    });
     await phone.press("Escape");
+    assert.equal(await hint.isVisible(), false);
+    assert.equal(await rail.getAttribute("data-escape-bubbled"), null);
+    await phone.press("Enter");
+    await decide.focus();
+    assert.equal(await hint.isVisible(), false);
+    await phone.press("Enter");
+    await hint.dispatchEvent("pointerdown");
+    assert.ok(await hint.isVisible(), "pressing inside the hint keeps it open");
+    await rail.locator(".shell-v2-rail-logo").dispatchEvent("pointerdown");
     assert.equal(await hint.isVisible(), false);
 
     const shots = process.env.VS_TEST_RAIL_SHOTS;
@@ -157,5 +172,12 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await page.locator(".shell-v2-project-rail").count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    items.length = 0;
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.reload();
+    const emptyDecide = utilities.getByRole("link", { name: "Decide (0)", exact: true });
+    await emptyDecide.waitFor();
+    assert.equal(await emptyDecide.locator(".shell-v2-rail-badge").count(), 0);
   });
 });

@@ -130,7 +130,7 @@ html[data-vibe="boring"] .shell-v2-rail-dot {
 html[data-vibe="boring"] .shell-v2-rail-badge {
   position: absolute;
   top: -7px;
-  right: -8px;
+  inset-inline-end: -8px;
   display: inline-grid;
   place-items: center;
   min-width: 17px;
@@ -182,7 +182,7 @@ html[data-vibe="boring"] .shell-v2-rail-utilities :is(a, button, summary):hover 
   color: var(--rail-text);
 }
 .shell-v2-rail-utilities summary::-webkit-details-marker { display: none; }
-.shell-v2-rail-utilities .shell-v2-rail-badge { inset-inline-end: -4px; }
+html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-badge { inset-inline-end: -4px; }
 .shell-v2-rail-utilities p {
   position: absolute;
   z-index: 3;

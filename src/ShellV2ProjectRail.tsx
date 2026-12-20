@@ -33,7 +33,7 @@ function RailDecide() {
   const count = Object.values(proposals).reduce((total, pending) => total + pending, items.length);
   return (
     <a href="?view=decisions" aria-label={`Decide (${count})`}>
-      Decide<span className="shell-v2-rail-badge" aria-hidden="true">{count}</span>
+      Decide{count > 0 && <span className="shell-v2-rail-badge" aria-hidden="true">{count}</span>}
     </a>
   );
 }
@@ -47,6 +47,7 @@ export function ShellV2ProjectRail({ projects, activeId, onProject }: {
   const [moreBelow, setMoreBelow] = useState(false);
   const list = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLSpanElement>(null);
+  const phoneHint = useRef<HTMLDetailsElement>(null);
   const theme = useTheme();
   const nextTheme = theme === "dark" ? "light" : "dark";
   const role = useDeviceRole();
@@ -60,6 +61,15 @@ export function ShellV2ProjectRail({ projects, activeId, onProject }: {
     });
     observer.observe(end.current);
     return () => observer.disconnect();
+  }, [hasProjects]);
+  useEffect(() => {
+    if (!hasProjects) return;
+    const dismissOutside = (event: PointerEvent) => {
+      const hint = phoneHint.current;
+      if (hint?.open && event.target instanceof Node && !hint.contains(event.target)) hint.open = false;
+    };
+    document.addEventListener("pointerdown", dismissOutside, true);
+    return () => document.removeEventListener("pointerdown", dismissOutside, true);
   }, [hasProjects]);
   if (!hasProjects) return null;
   const active = projects.find(project => project.id === activeId);
@@ -108,12 +118,17 @@ export function ShellV2ProjectRail({ projects, activeId, onProject }: {
       </div>
       <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
         {role === "owner" && !readOnly && <RailDecide />}
-        <details onKeyDown={event => {
-          if (event.key === "Escape" && event.currentTarget.open) {
+        <details ref={phoneHint}
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+          }}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !event.currentTarget.open) return;
             event.preventDefault();
+            event.stopPropagation();
             event.currentTarget.open = false;
-          }
-        }}>
+            event.currentTarget.querySelector("summary")?.focus();
+          }}>
           <summary>Phone</summary>
           <p>Open a playable build in Try and choose Phone under Preview size.</p>
         </details>
