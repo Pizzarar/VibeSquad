@@ -115,15 +115,30 @@ test("hostile ids, malformed JSON, invalid ScreenData, wrong methods", async () 
   assert.equal((await call(owner, "/Bad_Id?project=game")).status, 400);
   assert.equal((await call(owner, "/%E0%A4%A?project=game")).status, 400);
   assert.equal((await call(owner, "/settings", { method: "PUT", body: "{not-json" })).status, 400);
-  assert.equal((await call(owner, "/settings", { method: "PUT", body: { project: "game", data: { name: "" } } })).status, 422);
+  assert.equal((await call(owner, "/settings", { method: "PUT", body: { project: "game", data: { name: "" }, expectedVersion: 0 } })).status, 422);
   assert.equal((await call(owner, "/settings", { method: "POST", body: { project: "game", data: sample() } })).status, 405);
   assert.equal((await call(owner, "", { method: "PUT", body: { project: "game", data: sample() } })).status, 405);
+});
+
+test("L2: PUT without precondition returns 428 PRECONDITION_REQUIRED and does not create or overwrite", async () => {
+  const noPrecondCreate = await call(owner, "/fresh-screen", { method: "PUT", body: { project: "game", data: sample() } });
+  assert.equal(noPrecondCreate.status, 428);
+  assert.equal(noPrecondCreate.data.error, "PRECONDITION_REQUIRED");
+  assert.equal((await call(owner, "/fresh-screen?project=game")).status, 404);
+
+  const before = await call(owner, "/settings?project=game");
+  assert.equal(before.status, 200);
+  const noPrecondUpdate = await call(owner, "/settings", { method: "PUT", body: { project: "game", data: sample({ name: "Clobber" }) } });
+  assert.equal(noPrecondUpdate.status, 428);
+  assert.equal(noPrecondUpdate.data.error, "PRECONDITION_REQUIRED");
+  const after = await call(owner, "/settings?project=game");
+  assert.equal(after.data.version, before.data.version);
 });
 
 test("size caps: >256KiB ScreenData is 413; declared Content-Length >320KiB is 413 before reading body", async () => {
   const big = sample();
   big.boxes[0].intent = "a".repeat(260 * 1024);
-  const r = await call(owner, "/bigscreen", { method: "PUT", body: { project: "game", data: big } });
+  const r = await call(owner, "/bigscreen", { method: "PUT", body: { project: "game", data: big, expectedVersion: 0 } });
   assert.equal(r.status, 413);
   assert.equal(r.data.error, "SCREEN_TOO_LARGE");
 

@@ -1,5 +1,5 @@
 // @Dra wireframe-store: thin client for /__vibesquad/wireframes (owner-only, same-origin). Mirrors src/mockApi.ts.
-import { parseWireframeRecord, type ScreenData, type WireframeRecord } from "./wireframeStationLogic";
+import { parseWireframeRecord, type PutWireframePrecondition, type ScreenData, type WireframeRecord } from "./wireframeStationLogic";
 
 const BASE = "/__vibesquad/wireframes";
 
@@ -69,11 +69,14 @@ export async function putWireframe(
   project: string,
   screenId: string,
   data: ScreenData,
-  opts?: { expectedVersion?: number; expectedEtag?: string | null },
+  opts: PutWireframePrecondition,
   f?: typeof fetch,
 ): Promise<WireframeRecord> {
+  if (opts?.expectedVersion === undefined && (typeof opts?.expectedEtag !== "string" || !opts.expectedEtag)) {
+    throw new WireframeApiError(428, "PRECONDITION_REQUIRED", "PUT requires expectedVersion or expectedEtag");
+  }
   const headers: Record<string, string> = { "content-type": "application/json" };
-  if (opts?.expectedEtag) headers["if-match"] = `"${opts.expectedEtag}"`;
+  if (opts.expectedEtag) headers["if-match"] = `"${opts.expectedEtag}"`;
   const raw = await call<unknown>(
     `${BASE}/${encodeURIComponent(screenId)}`,
     {
@@ -82,8 +85,8 @@ export async function putWireframe(
       body: JSON.stringify({
         project,
         data,
-        ...(opts?.expectedVersion !== undefined ? { expectedVersion: opts.expectedVersion } : null),
-        ...(opts?.expectedEtag !== undefined && opts.expectedEtag !== null ? { expectedEtag: opts.expectedEtag } : null),
+        ...(opts.expectedVersion !== undefined ? { expectedVersion: opts.expectedVersion } : null),
+        ...(opts.expectedEtag !== undefined && opts.expectedEtag !== null ? { expectedEtag: opts.expectedEtag } : null),
       }),
     },
     f,

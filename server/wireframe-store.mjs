@@ -1,9 +1,9 @@
 // Server-backed wireframe grid store (@Dra wireframe-store): pure, atomic writes, size cap,
 // strict project/screen id validation, optimistic concurrency (version/etag), managed scratch root (R19).
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { withFileLock } from "./file-lock.mjs";
+import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { isValidProjectSlug } from "./playable-store.mjs";
 import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 import { GRID_SIZES, validateWireframeGrid } from "./wireframe-grid.ts";
@@ -13,8 +13,10 @@ export const MAX_WIREFRAME_RECORD_BYTES = MAX_WIREFRAME_BYTES + 4096;
 export const MAX_WIREFRAME_LIST = 200;
 export const WIREFRAME_RECORD_VERSION = 1;
 export const WIREFRAME_STORE_DIR = ".wireframes";
+export const STALE_TMP_MS = 5 * 60 * 1000;
 const VERSION_ID_MAX = Number.MAX_SAFE_INTEGER - 1000;
 const SCREEN_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
+const STALE_TMP_RE = /^\.([a-z][a-z0-9-]{0,63})(?:\.json)?\.[a-f0-9]{12}\.tmp$/;
 
 const TOP_KEYS = new Set(["name", "cols", "rows", "boxes", "versions", "riffs", "pinned", "ver"]);
 const VERSION_KEYS = new Set(["v", "label", "boxes", "name", "cols", "rows", "riffs"]);
@@ -72,12 +74,74 @@ function refuseSymlinks(entries) {
   }
 }
 
+function staleTmpAgeMs(options) {
+  return Number.isFinite(options?.staleTmpMs) && options.staleTmpMs >= 0
+    ? options.staleTmpMs
+    : STALE_TMP_MS;
+}
+
+/** Remove stale `.<screenId>.<hex>.tmp` files older than `staleTmpMs` for one screen (caller holds the file lock). */
+function cleanStaleScreenTempsLocked(base, screenId, options) {
+  const cutoff = staleTmpAgeMs(options);
+  const now = Date.now();
+  let entries;
+  try { entries = readdirSync(base, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    const m = STALE_TMP_RE.exec(e.name);
+    if (!m || m[1] !== screenId) continue;
+    const p = path.join(base, e.name);
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    if (now - st.mtimeMs >= cutoff) {
+      try { rmSync(p, { force: true }); } catch { /* best-effort */ }
+    }
+  }
+}
+
+/** Sweep stale temp files during listWireframes, acquiring each screen's file lock non-blockingly (`timeoutMs: 0`). */
+function cleanStaleProjectTemps(base, entries, options) {
+  const cutoff = staleTmpAgeMs(options);
+  const now = Date.now();
+  const byScreen = new Map();
+  for (const e of entries) {
+    const m = STALE_TMP_RE.exec(e.name);
+    if (!m) continue;
+    const p = path.join(base, e.name);
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    if (now - st.mtimeMs < cutoff) continue;
+    const sid = m[1];
+    if (!byScreen.has(sid)) byScreen.set(sid, []);
+    byScreen.get(sid).push(p);
+  }
+  for (const [sid, files] of byScreen) {
+    const target = path.join(base, `${sid}.json`);
+    const lockPath = `${target}.lock`;
+    if (lstatSync(lockPath, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+    try {
+      withFileLockSync(target, () => {
+        const tNow = Date.now();
+        for (const p of files) {
+          const st = lstatSync(p, { throwIfNoEntry: false });
+          if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+          if (tNow - st.mtimeMs >= cutoff) {
+            try { rmSync(p, { force: true }); } catch { /* best-effort */ }
+          }
+        }
+      }, { ...options?.lockOpts, timeoutMs: 0 });
+    } catch {
+      // Active writer holds the lock or fs error: leave cleanup for the writer or a later scan.
+    }
+  }
+}
+
 /**
  * Safely migrate any pre-M4 wireframe records from `<scratch>/<project>/wireframes` into
  * `<scratch>/.wireframes/<project>`. Skips if the new dir already exists, if the legacy path is a symlink,
  * or if a managed scratch unit named `wireframes` is registered for this project.
+ * Each destination file is migrated under its file lock with non-clobbering linkSync so a concurrent PUT is never overwritten.
  */
-function migrateLegacyDir(root, project, nsDir, base) {
+function migrateLegacyDir(root, project, nsDir, base, options) {
   if (lstatSync(base, { throwIfNoEntry: false })) return;
   const legacyProj = path.resolve(root, project);
   const legacy = path.join(legacyProj, "wireframes");
@@ -98,7 +162,7 @@ function migrateLegacyDir(root, project, nsDir, base) {
     const src = path.join(legacy, e.name);
     try {
       const rec = readRecord(src, screenId);
-      if (rec) toCopy.push({ name: e.name, raw: readFileSync(src, "utf8") });
+      if (rec) toCopy.push({ screenId, name: e.name, raw: readFileSync(src, "utf8") });
     } catch { /* skip unreadable or malformed legacy files */ }
     if (toCopy.length >= MAX_WIREFRAME_LIST) break;
   }
@@ -109,12 +173,33 @@ function migrateLegacyDir(root, project, nsDir, base) {
   for (const item of toCopy) {
     const dest = path.join(base, item.name);
     if (lstatSync(dest, { throwIfNoEntry: false })) continue;
-    const tmp = path.join(base, `.${item.name}.${randomBytes(6).toString("hex")}.tmp`);
+    refuseSymlinks([nsDir, base, dest, `${dest}.lock`]);
     try {
-      writeFileSync(tmp, item.raw, { encoding: "utf8", flag: "wx" });
-      renameSync(tmp, dest);
-    } catch {
-      rmSync(tmp, { force: true });
+      withFileLockSync(dest, (lock) => {
+        refuseSymlinks([nsDir, base, dest]);
+        if (lstatSync(dest, { throwIfNoEntry: false })) return;
+        const tmp = path.join(base, `.${item.screenId}.${randomBytes(6).toString("hex")}.tmp`);
+        try {
+          writeFileSync(tmp, item.raw, { encoding: "utf8", flag: "wx" });
+          lock.assertOwned();
+          try {
+            linkSync(tmp, dest);
+          } catch (linkErr) {
+            if (linkErr?.code === "EEXIST") return;
+            if (linkErr?.code === "ENOSYS" || linkErr?.code === "EXDEV" || linkErr?.code === "EPERM") {
+              if (lstatSync(dest, { throwIfNoEntry: false })) return;
+              lock.assertOwned();
+              renameSync(tmp, dest);
+              return;
+            }
+            throw linkErr;
+          }
+        } finally {
+          rmSync(tmp, { force: true });
+        }
+      }, options?.lockOpts);
+    } catch (err) {
+      if (err instanceof WireframeStoreError) throw err;
     }
   }
 }
@@ -304,12 +389,13 @@ const normEtag = (v) => v.trim().replace(/^W\//, "").replace(/^"|"$/g, "");
 export function listWireframes(project, options) {
   const { root, nsDir, base } = projectBase(project, options);
   refuseSymlinks([nsDir, base]);
-  migrateLegacyDir(root, project, nsDir, base);
+  migrateLegacyDir(root, project, nsDir, base, options);
   let entries;
   try { entries = readdirSync(base, { withFileTypes: true }); } catch (e) {
     if (e?.code === "ENOENT") return [];
     throw e;
   }
+  cleanStaleProjectTemps(base, entries, options);
   const limit = Number.isInteger(options?.maxList) && options.maxList > 0
     ? Math.min(options.maxList, MAX_WIREFRAME_LIST)
     : MAX_WIREFRAME_LIST;
@@ -350,7 +436,7 @@ export function listWireframes(project, options) {
 export function getWireframe(project, screenId, options) {
   const { root, nsDir, base, file } = screenPaths(project, screenId, options);
   refuseSymlinks([nsDir, base, file]);
-  migrateLegacyDir(root, project, nsDir, base);
+  migrateLegacyDir(root, project, nsDir, base, options);
   try {
     return readRecord(file, screenId);
   } catch (e) {
@@ -395,6 +481,9 @@ export async function putWireframe(
     }
   }
   const effectiveEtag = ifMatch !== undefined ? ifMatch : expectedEtag;
+  if (expectedVersion === undefined && effectiveEtag === undefined) {
+    fail("PRECONDITION_REQUIRED", "PUT requires expectedVersion, If-Match, or expectedEtag");
+  }
 
   // Size cap first: never walk an oversized or cyclic object with the validator.
   let rawText;
@@ -413,12 +502,13 @@ export async function putWireframe(
 
   return serialize(`${project}/${screenId}`, async () => {
     refuseSymlinks([nsDir, base, file, `${file}.lock`]);
-    migrateLegacyDir(root, project, nsDir, base);
+    migrateLegacyDir(root, project, nsDir, base, options);
     mkdirSync(base, { recursive: true });
     refuseSymlinks([nsDir, base, file, `${file}.lock`]);
 
     return withFileLock(file, (lock) => {
       refuseSymlinks([nsDir, base, file]);
+      cleanStaleScreenTempsLocked(base, screenId, options);
       let existing = null;
       try { existing = readRecord(file, screenId); } catch (e) {
         if (e instanceof WireframeStoreError) throw e;

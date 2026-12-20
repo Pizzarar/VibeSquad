@@ -458,13 +458,17 @@ export const CONFLICT_TOAST = "Updated on another device — kept yours and save
 export const syncChipText = (state: SyncState): string =>
   state === "synced" ? "Synced" : state === "syncing" ? "Syncing…" : state === "local-only" ? "Saved here only" : "Not saved";
 
+export type PutWireframePrecondition =
+  | { expectedVersion: number; expectedEtag?: string | null }
+  | { expectedVersion?: number; expectedEtag: string };
+
 export type WireframeSyncApi = {
   getWireframe: (project: string, screenId: string) => Promise<WireframeRecord | null>;
   putWireframe: (
     project: string,
     screenId: string,
     data: ScreenData,
-    opts?: { expectedVersion?: number; expectedEtag?: string | null },
+    opts: PutWireframePrecondition,
   ) => Promise<WireframeRecord>;
 };
 
@@ -518,6 +522,9 @@ export type ScreenSyncOptions = {
   api: WireframeSyncApi;
   store?: Store | null;
   debounceMs?: number;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  maxRetries?: number;
   onData: (data: ScreenData, toast?: string) => void;
   onStatus: (status: SyncState) => void;
 };
@@ -533,11 +540,16 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
   const { project, screenId, api, onData, onStatus } = opts;
   const store = opts.store === undefined ? defaultStore() : opts.store;
   const debounceMs = opts.debounceMs ?? 600;
+  const retryBaseMs = opts.retryBaseMs ?? 1000;
+  const retryMaxMs = opts.retryMaxMs ?? 30_000;
+  const maxRetries = opts.maxRetries ?? 5;
   const hadLocal = opts.hadLocalData ?? hasStoredScreen(project, screenId, store);
   const storedMeta = loadScreenSyncMeta(project, screenId, store);
 
   let latestLocal: ScreenData = opts.initialData;
-  let localDirty = storedMeta?.dirty ?? false;
+  // H1: Pre-sync drafts (hadLocal && !storedMeta) carry no sync metadata; treat as dirty with unknown serverVersion
+  // so start() routes them through applyConflict (identical -> synced, else merge keeping remote as a Version).
+  let localDirty = storedMeta ? storedMeta.dirty : hadLocal;
   let hydrating = false;
   let inFlight = false;
   let pendingAfterFlight = false;
@@ -547,10 +559,28 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
   let editSeq = 0;
   let lastLocalSaved = true;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
 
   const setStatus = (s: SyncState) => { if (!disposed) onStatus(s); };
   const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+  const clearRetryTimer = () => { if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; } };
   const sameData = (a: ScreenData, b: ScreenData) => JSON.stringify(a) === JSON.stringify(b);
+  const isTransientFlushError = (e: unknown): boolean => {
+    const status = (e as { status?: unknown })?.status;
+    if (typeof status !== "number") return true;
+    return status >= 500 || status === 408 || status === 429;
+  };
+  const scheduleRetry = () => {
+    if (disposed || retryAttempt >= maxRetries) return;
+    clearRetryTimer();
+    const delay = Math.min(retryMaxMs, retryBaseMs * (2 ** retryAttempt));
+    retryAttempt++;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed && localDirty) void flush();
+    }, delay);
+  };
   const persistLocal = (data: ScreenData, dirty: boolean): boolean => {
     const ok = saveScreen(project, screenId, data, store, { dirty, serverVersion, serverEtag });
     lastLocalSaved = ok;
@@ -560,6 +590,7 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
 
   const applyConflict = (rawRemote: unknown) => {
     clearTimer();
+    clearRetryTimer();
     pendingAfterFlight = false;
     const remote = rawRemote ? parseWireframeRecord(rawRemote) : null;
     if (!remote) { setStatus(offlineStatus()); return; }
@@ -567,6 +598,7 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
     serverEtag = remote.etag;
     if (sameData(latestLocal, remote.data)) {
       localDirty = false;
+      retryAttempt = 0;
       saveScreen(project, screenId, remote.data, store, { dirty: false, serverVersion, serverEtag });
       setStatus("synced");
       return;
@@ -577,10 +609,12 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
     const wrote = persistLocal(merged, true);
     if (!disposed) onData(merged, CONFLICT_TOAST);
     setStatus(wrote ? "local-only" : "unsaved");
+    scheduleRetry();
   };
 
   async function flush(): Promise<void> {
     clearTimer();
+    clearRetryTimer();
     if (disposed || hydrating) return;
     if (inFlight) { pendingAfterFlight = true; return; }
     inFlight = true;
@@ -614,6 +648,7 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
         return;
       }
       localDirty = false;
+      retryAttempt = 0;
       saveScreen(project, screenId, snapshot, store, { dirty: false, serverVersion, serverEtag });
       setStatus("synced");
     } catch (e: unknown) {
@@ -630,11 +665,14 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
         return;
       }
       setStatus(offlineStatus());
+      if (isTransientFlushError(e)) scheduleRetry();
     }
   }
 
   async function start(): Promise<void> {
     if (disposed) return;
+    retryAttempt = 0;
+    clearRetryTimer();
     hydrating = true;
     setStatus("syncing");
     try {
@@ -684,6 +722,8 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
   function save(data: ScreenData): void {
     if (disposed) return;
     editSeq++;
+    retryAttempt = 0;
+    clearRetryTimer();
     latestLocal = data;
     localDirty = true;
     persistLocal(data, true);
@@ -695,6 +735,7 @@ export function createScreenSync(opts: ScreenSyncOptions): ScreenSyncController 
   function dispose(): void {
     disposed = true;
     clearTimer();
+    clearRetryTimer();
   }
 
   return { start, save, flush, dispose };

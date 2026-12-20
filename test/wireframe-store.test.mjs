@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { withFileLock } from "../server/file-lock.mjs";
 import { assertManagedScratchPath, createLocalScratch } from "../server/managed-scratch.mjs";
 import {
   MAX_WIREFRAME_BYTES,
   MAX_WIREFRAME_RECORD_BYTES,
+  STALE_TMP_MS,
   WIREFRAME_STORE_DIR,
   WireframeStoreError,
   getWireframe,
@@ -109,7 +111,7 @@ test("oversize payload is rejected before deep validation", async () => {
   const huge = sampleScreen();
   huge.boxes[0].intent = "x".repeat(MAX_WIREFRAME_BYTES + 1024);
   await assert.rejects(
-    () => putWireframe("proj1", "settings", huge, {}, opts),
+    () => putWireframe("proj1", "settings", huge, { expectedVersion: 0 }, opts),
     (e) => e instanceof WireframeStoreError && e.code === "SCREEN_TOO_LARGE",
   );
 });
@@ -136,13 +138,13 @@ test("invalid ScreenData variants are rejected with INVALID_DATA", async () => {
   for (const bad of badCases) {
     assert.equal(validateScreenData(bad).ok, false);
     await assert.rejects(
-      () => putWireframe("proj1", "settings", bad, {}, opts),
+      () => putWireframe("proj1", "settings", bad, { expectedVersion: 0 }, opts),
       (e) => e instanceof WireframeStoreError && e.code === "INVALID_DATA",
     );
   }
   const cyc = sampleScreen();
   cyc.self = cyc;
-  await assert.rejects(() => putWireframe("proj1", "settings", cyc, {}, opts), (e) => e instanceof WireframeStoreError && e.code === "INVALID_DATA");
+  await assert.rejects(() => putWireframe("proj1", "settings", cyc, { expectedVersion: 0 }, opts), (e) => e instanceof WireframeStoreError && e.code === "INVALID_DATA");
 });
 
 test("optimistic concurrency: version/etag conflict and concurrent PUT serialization", async () => {
@@ -334,4 +336,106 @@ test("L2: regular-file check, read-size cap, listing bound, and write queue clea
   );
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(pendingWriteQueueSize(), 0);
+});
+
+test("L2: putWireframe requires a precondition (expectedVersion, If-Match, or expectedEtag)", async () => {
+  const opts = makeHome("l2-precond");
+  await assert.rejects(
+    () => putWireframe("proj1", "settings", sampleScreen(), {}, opts),
+    (e) => e instanceof WireframeStoreError && e.code === "PRECONDITION_REQUIRED",
+  );
+  assert.equal(getWireframe("proj1", "settings", opts), null);
+
+  // expectedVersion: 0 is allowed for create
+  const v1 = await putWireframe("proj1", "settings", sampleScreen(), { expectedVersion: 0 }, opts);
+  assert.equal(v1.version, 1);
+
+  // Unconditional overwrite of existing screen is also rejected
+  await assert.rejects(
+    () => putWireframe("proj1", "settings", sampleScreen({ pinned: true }), {}, opts),
+    (e) => e instanceof WireframeStoreError && e.code === "PRECONDITION_REQUIRED",
+  );
+  assert.equal(getWireframe("proj1", "settings", opts).data.pinned, false);
+});
+
+test("L3: stale temp files are cleaned inside the lock on list and write, while fresh or locked temp files stay intact", async () => {
+  const opts = makeHome("l3-tmp");
+  const v1 = await putWireframe("proj1", "settings", sampleScreen(), { expectedVersion: 0 }, opts);
+  const dir = path.join(opts.homeDir, "scratch", WIREFRAME_STORE_DIR, "proj1");
+
+  const staleForWrite = path.join(dir, ".settings.abcdef012345.tmp");
+  const freshForWrite = path.join(dir, ".settings.112233445566.tmp");
+  const staleForList = path.join(dir, ".cockpit.fedcba987654.tmp");
+  const oldSec = (Date.now() - STALE_TMP_MS - 60_000) / 1000;
+
+  writeFileSync(staleForWrite, "partial");
+  utimesSync(staleForWrite, oldSec, oldSec);
+  writeFileSync(freshForWrite, "in-flight");
+  writeFileSync(staleForList, "partial");
+  utimesSync(staleForList, oldSec, oldSec);
+
+  // Write on settings cleans stale settings temp inside the lock, leaves fresh temp and other screen's temp
+  await putWireframe("proj1", "settings", sampleScreen({ pinned: true }), { expectedVersion: v1.version }, opts);
+  let names = readdirSync(dir);
+  assert.equal(names.includes(".settings.abcdef012345.tmp"), false, "stale temp for settings cleaned on write");
+  assert.equal(names.includes(".settings.112233445566.tmp"), true, "fresh temp left intact");
+  assert.equal(names.includes(".cockpit.fedcba987654.tmp"), true, "other screen temp not touched by settings write");
+
+  // While cockpit's lock is held, listWireframes skips cleaning cockpit's stale temp (proving lock coordination)
+  const cockpitFile = path.join(dir, "cockpit.json");
+  await withFileLock(cockpitFile, () => {
+    listWireframes("proj1", opts);
+    assert.equal(readdirSync(dir).includes(".cockpit.fedcba987654.tmp"), true, "locked screen temp skipped by list");
+  });
+
+  // Once unlocked, listWireframes cleans cockpit's stale temp and keeps fresh temp
+  listWireframes("proj1", opts);
+  names = readdirSync(dir);
+  assert.equal(names.includes(".cockpit.fedcba987654.tmp"), false, "stale temp cleaned on list once lock is free");
+  assert.equal(names.includes(".settings.112233445566.tmp"), true, "fresh temp still intact");
+});
+
+test("L4: legacy migration runs under the file lock and never clobbers a concurrent PUT", async () => {
+  const opts = makeHome("l4-migrate-lock");
+  const legacyDir = path.join(opts.homeDir, "scratch", "proj1", "wireframes");
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(path.join(legacyDir, "settings.json"), JSON.stringify({
+    v: 1, screenId: "settings", version: 1, etag: "w1-111111111111", updatedAt: "2026-12-20T00:00:00.000Z", data: sampleScreen({ name: "Legacy Old" }),
+  }));
+
+  // Race a child process calling getWireframe (triggers migrateLegacyDir) against a parent PUT
+  const storeUrl = fileURLToPath(new URL("../server/wireframe-store.mjs", import.meta.url));
+  const script = `
+    import { getWireframe } from ${JSON.stringify(storeUrl)};
+    const r = getWireframe("proj1", "settings", { homeDir: process.argv[1] });
+    console.log(JSON.stringify({ name: r?.data?.name ?? null, version: r?.version ?? null }));
+  `;
+  const childPromise = new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script, opts.homeDir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "", err = "";
+    child.stdout.on("data", (c) => { out += c; });
+    child.stderr.on("data", (c) => { err += c; });
+    child.on("close", (code) => (code === 0 ? resolve(JSON.parse(out.trim())) : reject(new Error(err))));
+  });
+  // Concurrent PUT either runs before migration (expectedVersion 0 wins) or after migration (CONFLICT with Legacy Old)
+  let putRes = null;
+  let putConflict = false;
+  try {
+    putRes = await putWireframe("proj1", "settings", sampleScreen({ name: "Fresh Put" }), { expectedVersion: 0 }, opts);
+  } catch (e) {
+    if (e instanceof WireframeStoreError && e.code === "CONFLICT") putConflict = true;
+    else throw e;
+  }
+  const childRes = await childPromise;
+  const finalRec = getWireframe("proj1", "settings", opts);
+  assert.ok(finalRec, "record exists after race");
+  if (putRes) {
+    assert.equal(finalRec.data.name, "Fresh Put", "migration must never clobber a winning PUT");
+  } else {
+    assert.equal(putConflict, true);
+    assert.equal(finalRec.data.name, "Legacy Old");
+    assert.equal(childRes.name, "Legacy Old");
+  }
 });

@@ -15,6 +15,7 @@ const STATUS = {
   CONFLICT: 409,
   SCREEN_TOO_LARGE: 413,
   INVALID_DATA: 422,
+  PRECONDITION_REQUIRED: 428,
 };
 
 const ok = (body, status = 200, headers = undefined) => (headers ? { status, body, headers } : { status, body });
