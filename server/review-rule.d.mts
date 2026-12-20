@@ -22,6 +22,7 @@ export const SECURITY_REVIEW_LINE: string;
 export const FINDING_CATEGORIES: readonly ["validation", "docs-scope", "ui", "weak-test", "race-state", "security", "other"];
 export const VERDICT_LINE_NOTE: string;
 export function reviewerDutyText(family: string): string;
+export const GATE_JUSTIFICATION_NOTE: string;
 export function planningDocsReviewText(family: string): string;
 export const MECHANICAL_MODEL_ORDER: string;
 export const PRE_CHECK_ROUTING_TEXT: string;

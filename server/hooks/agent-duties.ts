@@ -555,6 +555,8 @@ export const EVERYONE_LAYER = [
   `- To flag something for the owner (${loadUserSettings().userName}), run \`vs log needs-you "<ask>" --decides "<what it changes>" --lean "<option>" [--alt "<opt>"]... [--kind yesno|answer|offscreen]\` (workers have no vs verb for this: put it in your final message as a blocker).`,
   "- Never log a needs-you that asks \"A, B or C?\" without one `--alt` per option, each option defined in one line.",
   "- Catch up on Squad state with `vs log --since-me` (shares `decision` / `you` / `needs-you` entries across all lanes in the Squad). Naming conventions: docs/NAMING.md.",
+  "- R0 (North star): VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, master push, deletes, money and Tier A security review independence. Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.",
+  "- Process: after one repair pass the owner can try safe slices and residuals are carded (an H on a protected boundary still escalates); to try, run affected tests + typecheck, the full suite at merge only; preview UX to the owner first, UX Review runs alongside, not as a gate, on normal UI; for reversible choices act on your lean, log it, keep the undo, and ask only for protected or outward actions (secrets, master push, deletes, money, Tier A security independence).",
   "- R1 (Search/Read): Use your provider's native search/read tools. If you must use the shell, cap the output (`| head -50`, `-m`, `Select-Object -First`).",
   "- R3 (Images): Don't re-read an image file you've already seen unless it changed. Take screenshots at the needed size, not full-page tall captures.",
   "- R4 (Large files): For files over ~30k chars, grep first, then read with offset/limit. Never re-read from byte 0.",
@@ -637,7 +639,7 @@ export const HUB_LEAD_RULES = [
 
 /** Appended to the Buddy and Lead packs while effective Crunch mode is on (`teams.json`). Off = pack text unchanged. */
 export const CRUNCH_MODE_RULES =
-  "Crunch mode is ON for this Squad: act on your lean end-to-end (plan, hand off, dispatch, merge through the normal gates) until the lane has a tryable build. Log each call as `vs log decision \"(auto) ...\"`. Stop only for deletes, releases, money and outward/public actions: put those in ONE needs-you digest and keep working on everything else. Review, suite, UX Review and merge gates still apply; Crunch skips asking, not checking.";
+  "Crunch mode is ON for this Squad: act on your lean end-to-end (plan, hand off, dispatch, merge through the normal gates) until the lane has a tryable build. Log each call as `vs log decision \"(auto) ...\"`. Stop only for deletes, releases, money and outward/public actions: put those in ONE needs-you digest and keep working on everything else. Review, suite and merge gates still apply; preview UX to the owner first, UX Review runs alongside (not a gate) on normal UI; Crunch skips asking, not checking.";
 
 /** Per-lane variant when effective Crunch comes from an explicit lane flag (`lane.crunch === true`). */
 export const LANE_CRUNCH_MODE_RULES = CRUNCH_MODE_RULES.replace("for this Squad:", "for this lane:");
