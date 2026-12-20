@@ -7,13 +7,20 @@ export function rightStackDecisions(items: readonly DecisionItem[], projectId: s
   const project = projectId?.toLowerCase();
   return items.filter(item => {
     if (project !== undefined && item.squad.toLowerCase() !== project) return false;
-    if (!systemAskers.has(item.askerId || item.asker?.id || "")) return true;
+    if (item.cardType || item.action) return true;
 
-    // The Decision Assistant can infer choices for raw alerts. Keep owner actions
-    // and decisions with fields supplied by the original asker.
-    return Boolean(item.lane?.toLowerCase() === "security" || item.cardType || item.action || item.structured
-      || (!item.inferred && (item.kind === "yesno" || item.kind === "answer" || item.kind === "offscreen"
-        || item.decides?.trim() || item.lean?.trim() || item.alts?.some(alt => alt.trim()))));
+    // Inferred choices can come from the Decision Assistant rewriting a raw notice.
+    if (!item.inferred && (item.kind === "yesno" || item.kind === "answer" || item.kind === "offscreen"
+      || item.decides?.trim() || item.lean?.trim() || item.alts?.some(alt => alt.trim()))) return true;
+
+    // Check the producer's original text because log entries can be reassigned or rewritten.
+    const text = (item.rawText || item.ask || "").trim();
+    const lane = item.lane?.toLowerCase();
+    if (/^(?:Scratch budget exceeded\b|No eligible pool\b|Disk low on\b)/i.test(text)
+      || (lane === "usage" && /\d+% left, resets\s/i.test(text))) return false;
+
+    return !systemAskers.has(item.askerId || item.asker?.id || "")
+      || lane === "security" || Boolean(item.structured && !item.inferred);
   });
 }
 

@@ -10,7 +10,8 @@ const card = n => ({
 });
 
 test("Bugs inbox shows five newest build reports for the selected project", async () => {
-  const cards = [card(1), card(4), card(2), { ...card(6), status: "parked" },
+  const cards = [{ ...card(1), status: "untriaged" }, { ...card(4), status: "active" },
+    { ...card(2), status: "accepted" }, { ...card(6), status: "parked" },
     card(3), { ...card(5), status: "handed-off" },
     { ...card(7), status: "archived" }, { ...card(8), status: "rejected" },
     { ...card(7), teamId: "Other" }, { ...card(8), intent: "note" },
