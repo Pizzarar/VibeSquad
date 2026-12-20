@@ -14,7 +14,7 @@ import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { DEMO } from "./demoFlag";
 import { demoAgents, demoArchived, demoProviderUsage, demoWorkspaces } from "./demo";
 import { perfRecord, perfSendBegin, perfSendResolved } from "./perf";
-import { addPending, failPending, markDelivered, retryPending } from "./pendingSend";
+import { addPending, failPending, getPending, markDelivered, retryPending } from "./pendingSend";
 import { invalidateBareNameMisses } from "./fileLinks";
 import { clearAgentCwd } from "./attachments";
 
@@ -164,7 +164,7 @@ export async function stopAgent(agentId: string): Promise<void> {
 }
 
 type SendArgs = { images?: Array<{ data: string; mimeType: string }>; opts?: { activeTurnBehavior?: ActiveTurnBehavior } };
-const sendArgs = new Map<string, SendArgs>();
+const retryableSends = new Map<string, () => Promise<void>>();
 
 async function deliver(agentId: string, text: string, args: SendArgs, clientMsgId: string): Promise<void> {
   const sendOpts = { activeTurnBehavior: "steer" as ActiveTurnBehavior, ...args.opts };
@@ -174,35 +174,51 @@ async function deliver(agentId: string, text: string, args: SendArgs, clientMsgI
   perfSendResolved(agentId);
 }
 
-/** Send with an optimistic "pending" bubble (src/pendingSend.ts); a rejected send keeps the text as a failed bubble and rethrows. */
+/** Prepare one optimistic send. Calling it again after failure retries the original message and attachments. */
+export function prepareMessage(
+  agentId: string,
+  text: string,
+  images?: SendArgs["images"],
+  opts?: SendArgs["opts"],
+): () => Promise<void> {
+  let id: string | undefined;
+  let attempt: Promise<void> | undefined;
+  const send = async () => {
+    if (DEMO) return;
+    if (!attempt) {
+      if (id) retryPending(id);
+      else {
+        id = addPending(agentId, text);
+        retryableSends.set(id, send);
+      }
+      const sendId = id;
+      attempt = deliver(agentId, text, { images, opts }, sendId).then(() => {
+        retryableSends.delete(sendId);
+        markDelivered(sendId);
+      }, (error) => {
+        attempt = undefined;
+        failPending(sendId, error instanceof Error ? error.message : String(error));
+        throw error;
+      });
+    }
+    return attempt;
+  };
+  return send;
+}
+
+/** A rejected send keeps the text as a failed bubble and rethrows. */
 export async function sendMessage(
   agentId: string,
   text: string,
-  images?: Array<{ data: string; mimeType: string }>,
-  opts?: { activeTurnBehavior?: ActiveTurnBehavior },
+  images?: SendArgs["images"],
+  opts?: SendArgs["opts"],
 ): Promise<void> {
-  if (DEMO) return;
-  const id = addPending(agentId, text);
-  const args = { images, opts };
-  sendArgs.set(id, args);
-  try {
-    await deliver(agentId, text, args, id);
-    markDelivered(id);
-  } catch (e) {
-    failPending(id, e instanceof Error ? e.message : String(e));
-    throw e;
-  }
+  return prepareMessage(agentId, text, images, opts)();
 }
 
 export async function retrySend(id: string): Promise<void> {
-  const p = retryPending(id);
-  if (!p) return;
-  try {
-    await deliver(p.agentId, p.text, sendArgs.get(id) ?? {}, p.clientMsgId);
-    markDelivered(id);
-  } catch (e) {
-    failPending(id, e instanceof Error ? e.message : String(e));
-  }
+  if (!getPending().some((p) => p.id === id && p.state === "failed")) return;
+  await retryableSends.get(id)?.().catch(() => undefined);
 }
 
 export async function archiveAgent(agentId: string): Promise<{ archivedAt: string }> {

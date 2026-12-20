@@ -112,7 +112,9 @@ test("Darkroom project and generated media support navigation, annotations, crop
             return route.fulfill({ json: { ok: true } });
           }
           requests.push({ path: url.pathname, body });
-          if (requests.length === 1) return route.fulfill({ status: 503, json: { error: "Runner unavailable" } });
+          if (requests.length === 1 || body.text.includes("First shadow note")) {
+            return route.fulfill({ status: 503, json: { error: "Runner unavailable" } });
+          }
           await retry.promise;
           return route.fulfill({ json: { ok: true } });
         }
@@ -452,7 +454,8 @@ test("Darkroom project and generated media support navigation, annotations, crop
     retry.resolve();
     await tray.getByRole("status").filter({ hasText: "Sent to Test Art Painter" }).waitFor();
     assert.equal(requests.length, 2);
-    assert.deepEqual(requests[0], requests[1]);
+    assert.match(requests[0].body.clientMsgId, /^[0-9a-f-]{36}$/i);
+    assert.deepEqual(requests[0], requests[1], "retry reuses the original recipient, payload and dedupe ID");
     assert.equal(requests[1].path, "/__vibesquad/runner/agents/rn-test-1/input");
     const { text, images } = requests[1].body;
     assert.match(text, /## Darkroom annotations[\s\S]*art\/frame.svg/);
@@ -500,11 +503,17 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await page.mouse.up();
     await page.getByRole("button", { name: "Pin", exact: true }).click();
     await page.mouse.click(generatedFrame.x + 100, generatedFrame.y + 60);
-    await boxNote.fill("Refine the shadow.");
+    await boxNote.fill("First shadow note");
     await cropImages.nth(1).waitFor();
     await page.waitForFunction(() => [...document.querySelectorAll(".dr-crop")].every(img => img.naturalWidth > 0));
     await send.click();
+    await tray.getByRole("alert").filter({ hasText: "Runner unavailable" }).waitFor();
+    const failedGenerated = requests.at(-1).body;
+    assert.match(failedGenerated.text, /First shadow note/);
+    await boxNote.fill("Refine the shadow.");
+    await send.click();
     await tray.getByRole("status").filter({ hasText: "Sent to Test Art Painter" }).waitFor();
+    assert.notEqual(requests.at(-1).body.clientMsgId, failedGenerated.clientMsgId, "edited annotations start a distinct send");
     assert.match(requests.at(-1).body.text, /\*\*Source:\*\* generated/);
     assert.match(requests.at(-1).body.text, /Refine the shadow/);
     await page.getByRole("button", { name: "Promoted to art/frame.svg" }).click();

@@ -361,7 +361,10 @@ export const StudioWorkspace = () => null;`);
     assert.equal(fetchCalls.length, 0, "no HEAD before the registry settles");
     settleTeams();
     await flush();
-    assert.deepEqual(fetchCalls.map((call) => call.url).sort(), ["/api/storybook/cold-efi", "/api/storybook/cold-efi-2"]);
+    assert.deepEqual(fetchCalls.map(({ url, init }) => `${init.method} ${url}`).sort(), [
+      "HEAD /api/storybook/cold-efi-2?probe=1",
+      "HEAD /api/storybook/cold-efi?probe=1",
+    ]);
     assert.equal(teamsState.listeners.size, 0, "the one-shot settle listener is removed");
     assert.equal(hook.render(), true);
     hook.unmount();

@@ -125,7 +125,7 @@ for (const theme of ["dark", "light"]) {
           initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
           routeHandlers: [
             [/\/(api\/teams|__vibesquad\/teams)(\/|$)/, route => route.fulfill({ json: { teams, folders: [] } })],
-            ["**/api/storybook/vibesquad", route => route.fulfill({ status: 200 })],
+            [/\/api\/storybook\/vibesquad\?probe=1$/, route => route.fulfill({ status: 200 })],
             ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
             ["**/__vibesquad/leave", route => route.fulfill({ json: { projects: [leaveProject] } })],
             [/\/__vibesquad\/return(\?|$)/, route => route.fulfill({ json: { generatedAt, projects } })],
@@ -181,6 +181,13 @@ for (const theme of ["dark", "light"]) {
 
           const leaveSheet = page.getByRole("dialog", { name: "Before you leave" });
           const returnOverlay = page.getByRole("dialog", { name: "While you were away" });
+          const openDialog = async trigger => {
+            const more = station.getByRole("button", { name: "More stations" });
+            const inOverflow = await more.isVisible();
+            if (inOverflow) await more.click();
+            await trigger.click();
+            return inOverflow ? more : trigger;
+          };
           const assertClosed = async (dialog, trigger) => {
             await dialog.waitFor({ state: "hidden" });
             assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
@@ -189,7 +196,7 @@ for (const theme of ["dark", "light"]) {
             [leave, leaveSheet, main.name, "leave"],
             [away, returnOverlay, "Playable results", "return"],
           ]) {
-            await trigger.click();
+            let returnFocus = await openDialog(trigger);
             if (name === "return") await dialog.locator("summary").first().waitFor();
             else await dialog.getByRole("heading", { name: content }).first().waitFor();
             const close = dialog.getByRole("button", { name: "Close", exact: true });
@@ -202,28 +209,28 @@ for (const theme of ["dark", "light"]) {
             await dialog.getByRole("heading", { name: content }).first().click();
             assert.equal(await dialog.isVisible(), true);
             await page.keyboard.press("Escape");
-            await assertClosed(dialog, trigger);
-            await trigger.click();
+            await assertClosed(dialog, returnFocus);
+            returnFocus = await openDialog(trigger);
             await dialog.waitFor();
             await page.mouse.click(2, 2);
-            await assertClosed(dialog, trigger);
+            await assertClosed(dialog, returnFocus);
           }
-          await away.click();
+          let returnFocus = await openDialog(away);
           const returnHeader = returnOverlay.locator(".return-view-header");
           await returnHeader.getByRole("heading", { name: "While you were away" }).waitFor();
           await returnHeader.getByRole("button", { name: "Mark as seen" }).waitFor();
           await returnHeader.getByRole("button", { name: "Close" }).click();
-          await assertClosed(returnOverlay, away);
-          await away.click();
+          await assertClosed(returnOverlay, returnFocus);
+          returnFocus = await openDialog(away);
           assert.equal(await returnOverlay.getAttribute("data-testid"), "boring-return-overlay");
           assert.equal(await returnOverlay.getAttribute("aria-modal"), "true");
           await returnOverlay.getByRole("button", { name: "Decide · 1" }).click();
-          await assertClosed(returnOverlay, away);
+          await assertClosed(returnOverlay, returnFocus);
           const desk = page.getByTestId("boring-decisions-view");
           await desk.waitFor();
-          await away.click();
+          returnFocus = await openDialog(away);
           await returnOverlay.getByRole("button", { name: "Garden", exact: true }).click();
-          await assertClosed(returnOverlay, away);
+          await assertClosed(returnOverlay, returnFocus);
           await page.getByTestId("boring-project-view").waitFor();
           assert.equal(new URL(page.url()).searchParams.get("team"), "garden");
           await header.getByTestId("boring-direction-chip").waitFor({ state: "detached" });

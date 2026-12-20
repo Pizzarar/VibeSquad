@@ -222,6 +222,7 @@ function ContextMenuHost() {
   // Polish idea-1353 / idea-1356 (m10, m11): remember the element focused before the menu opened (including before a right-click
   // mousedown blurred a textarea/input to <body> on a non-focusable target like a timeline message), so Escape and item picks hand focus back.
   const prevFocus = useRef<Element | null>(null);
+  const rightClickAncestor = useRef<Element | null>(null);
   const wasOpenRef = useRef(false);
   const preRightClickFocus = useRef<Element | null>(null);
   const inMenu = (el: Element | null) => Boolean(el?.closest?.('[data-testid="custom-context-menu"]'));
@@ -237,7 +238,7 @@ function ContextMenuHost() {
   };
   const restoreFocus = (anchor: Element | null | undefined = s?.anchor) => {
     const a = document.activeElement;
-    if (isVisibleFocusable(a)) return; // focus already lives on a visible element outside the menu (e.g. a click target or moved by item action): leave it
+    if (a !== rightClickAncestor.current && isVisibleFocusable(a)) return; // focus already lives on a visible element outside the menu (e.g. a click target or moved by item action): leave it
     if (isVisibleFocusable(prevFocus.current)) {
       prevFocus.current.focus({ preventScroll: true });
       if (document.activeElement === prevFocus.current) return;
@@ -284,7 +285,8 @@ function ContextMenuHost() {
     };
     const onFocusIn = (e: FocusEvent) => {
       const t = e.target as Element | null;
-      if (meaningful(t)) preRightClickFocus.current = null;
+      // The browser can focus a tabindex=-1 ancestor on right-click (e.g. the workspace main).
+      if (meaningful(t) && (t === preRightClickFocus.current || !t.contains(preRightClickFocus.current))) clearPre();
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("mousedown", onMouseDown, true);
@@ -308,17 +310,17 @@ function ContextMenuHost() {
     if (!s) {
       wasOpenRef.current = false;
       prevFocus.current = null;
+      rightClickAncestor.current = null;
       return;
     }
     const capturedRightClick = preRightClickFocus.current;
     preRightClickFocus.current = null;
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
-      prevFocus.current = isVisibleFocusable(document.activeElement)
-        ? document.activeElement
-        : s.fromContextMenu && !s.kbd && isVisibleFocusable(capturedRightClick)
-          ? capturedRightClick
-          : null;
+      const active = document.activeElement;
+      const captured = s.fromContextMenu && !s.kbd && isVisibleFocusable(capturedRightClick) ? capturedRightClick : null;
+      rightClickAncestor.current = captured && active !== captured && active?.contains(captured) ? active : null;
+      prevFocus.current = rightClickAncestor.current || !isVisibleFocusable(active) ? captured : active;
     }
     const close = () => {
       setCtx(null);

@@ -102,7 +102,13 @@ test("Normal Ctrl+K binds a lane and sends once in dark and light", { timeout: 1
       await input.press("Enter");
       assert.ok(await palette.isVisible());
       assert.equal(await toast.innerText(), "Sent to Catalog Buddy");
-      assert.deepEqual(sends, [{ text: "What needs review?" }]);
+      const assertSends = (expected) => {
+        const ids = sends.map(({ clientMsgId }) => clientMsgId);
+        for (const id of ids) assert.match(id, /^[0-9a-f-]{36}$/i);
+        assert.equal(new Set(ids).size, ids.length, "distinct messages have distinct dedupe IDs");
+        assert.deepEqual(sends.map(({ clientMsgId, ...body }) => body), expected);
+      };
+      assertSends([{ text: "What needs review?" }]);
 
       if (theme === "dark") {
         await input.press("Backspace");
@@ -132,7 +138,7 @@ test("Normal Ctrl+K binds a lane and sends once in dark and light", { timeout: 1
         await input.press("Enter");
         await toast.getByText("Sent to Catalog Buddy", { exact: true }).waitFor();
         assert.deepEqual(replies, [{ answers: [{ id: "ny-1", choice: "reply", text: "Sort by season." }] }]);
-        assert.deepEqual(sends, [
+        assertSends([
           { text: "What needs review?" },
           { text: "[idea-17] Update the labels." },
           { text: "[docs/PLAN_CATALOG.md] Review this plan." },
