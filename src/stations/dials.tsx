@@ -124,7 +124,7 @@ export function DialsStationBody(_props: { project: string; screenId?: string; a
             {cmp ? "Comparing with main" : "Compare branch vs main"}
           </button>
           <button type="button" className="dl-btn dl-btn-sm primary" onClick={handleSendToLane}>
-            Send tuning to lane
+            Stage tuning (preview)
           </button>
         </div>
         {status && (
@@ -170,7 +170,7 @@ export function DialsStationBody(_props: { project: string; screenId?: string; a
                 <button
                   type="button"
                   className="dl-btn dl-btn-sm dl-lock-btn"
-                  aria-label={`${isLocked ? "Unlock" : "Lock"} ${n.label}`}
+                  aria-label={`Lock ${n.label}`}
                   aria-pressed={isLocked}
                   title={isLocked ? "Band locked" : "Lock band"}
                   onClick={() => handleToggleLock(n.id)}
