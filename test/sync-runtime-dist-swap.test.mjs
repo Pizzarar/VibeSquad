@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DIST_KEEP_BUILDS,
+  extractDistIndexAssetRefs,
   isViteHashedAsset,
   orderSyncFiles,
   pruneOldDistAssets,
@@ -337,4 +338,38 @@ test("idea-2975 P2 H3: pruneOldDistAssets enforces realpath containment and refu
   assert.deepEqual(pruned3, ["dist/assets/real-DeadBeef7.js"]);
   assert.equal(existsSync(outsideFile), true, "external target of symlinked asset/subdir must never be deleted");
   assert.equal(existsSync(join(rt3, "dist", "assets", "link-DeadBeef6.js")), true, "symlinked asset entry is not followed or unlinked");
+});
+
+test("idea-2975 P2 M1: incomplete staged build (index.html referencing missing asset) is refused before touching live runtime", () => {
+  assert.deepEqual(
+    extractDistIndexAssetRefs(
+      '<link rel="stylesheet" href="./assets/style-Ab12Cd34.css?v=1"><script type="module" src="/assets/app-Ef56Gh78.js#x"></script><link rel="icon" href="/vite.svg">',
+    ),
+    ["dist/assets/app-Ef56Gh78.js", "dist/assets/style-Ab12Cd34.css"],
+  );
+
+  const dir = makeRepo();
+  const { runtime, env } = makeEnv();
+
+  // Seed live runtime with a valid v1 build
+  put(dir, "dist/assets/app-V1a2B3c4.js", "v1");
+  put(dir, "dist/index.html", '<script src="/assets/app-V1a2B3c4.js"></script>');
+  assert.equal(syncRuntimeDir(dir, { env }).synced, true);
+
+  // Stage an incomplete v2 build: index.html references a missing CSS chunk alongside an existing JS chunk
+  rmSync(join(dir, "dist"), { recursive: true, force: true });
+  put(dir, "dist/assets/app-V2a2B3c4.js", "v2");
+  put(dir, "dist/index.html", '<link href="./assets/missing-DeadBeef1.css"><script src="/assets/app-V2a2B3c4.js"></script>');
+
+  let renameCalled = false;
+  const res = syncRuntimeDir(dir, {
+    env,
+    ops: { rename: (...a) => { renameCalled = true; return renameSync(...a); } },
+  });
+  assert.equal(res.synced, false);
+  assert.match(res.error, /missing asset.*dist\/assets\/missing-DeadBeef1\.css/);
+  assert.equal(renameCalled, false, "must refuse during staging verification before any live rename");
+  assert.equal(readFileSync(join(runtime, "dist", "index.html"), "utf8"), '<script src="/assets/app-V1a2B3c4.js"></script>');
+  assert.equal(existsSync(join(runtime, "dist", "assets", "app-V1a2B3c4.js")), true);
+  assert.equal(existsSync(join(runtime, "dist", "assets", "app-V2a2B3c4.js")), false);
 });

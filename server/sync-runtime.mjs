@@ -195,6 +195,25 @@ function listRegularFilesNoSymlinks(dir, base, out = []) {
 }
 
 /**
+ * Parse asset references under `./assets/` or `/assets/` (or `assets/`) from a built `dist/index.html`
+ * (`src="..."` / `href="..."`), returning normalized `dist/assets/...` paths.
+ */
+export function extractDistIndexAssetRefs(html) {
+  const refs = new Set();
+  const text = String(html ?? "");
+  for (const m of text.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+    const raw = (m[1] ?? m[2] ?? "").trim();
+    if (!raw) continue;
+    const clean = raw.split(/[?#]/, 1)[0];
+    const match = clean.match(/^(?:\.?\/)?(assets\/.+)$/);
+    if (!match) continue;
+    const rel = `dist/${match[1].replace(/\\/g, "/")}`;
+    refs.add(rel);
+  }
+  return [...refs].sort();
+}
+
+/**
  * Order staged files so `dist/index.html` is always placed strictly last, after all `dist/assets/*` and
  * other non-index files. Combined with single-rename replacement for `dist/*`, a fresh page load never
  * sees an index pointing at a missing chunk or a missing index.
@@ -336,6 +355,21 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       if (trackedKeys.has(pathKey(rel))) continue;
       if (!BUILT_ENTRIES.some((e) => rel.startsWith(`${e}/`))) throw new Error(`staged ${rel} is not tracked at ${short(sha)}`);
       if (statSync(join(stage, rel)).size !== statSync(join(builtRoot, rel)).size) throw new Error(`staged ${rel} does not match the repo copy`);
+    }
+    if (staged.has(DIST_INDEX_KEY)) {
+      const stagedHtml = readFileSync(join(stage, "dist", "index.html"), "utf8");
+      const missingAssets = [];
+      for (const assetRel of extractDistIndexAssetRefs(stagedHtml)) {
+        const parts = assetRel.split("/");
+        if (parts.some((p) => p === "" || p === "." || p === "..") || !staged.has(pathKey(assetRel))) {
+          missingAssets.push(assetRel);
+        }
+      }
+      if (missingAssets.length) {
+        const shown = missingAssets.slice(0, 5).join(", ");
+        const more = missingAssets.length > 5 ? ` +${missingAssets.length - 5} more` : "";
+        throw new Error(`staged dist/index.html references missing asset(s): ${shown}${more}`);
+      }
     }
     const stale = [];
     for (const dir of MIRRORED_DIRS) {
