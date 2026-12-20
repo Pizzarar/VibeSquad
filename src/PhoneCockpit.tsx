@@ -637,7 +637,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
               disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
           } : null}>
             <div key="decide" style={{ display: activeTab === "Decide" ? "flex" : "none", flexDirection: "column" }}>
-              <PhoneOwnerActions slideConfirm={vibe === "boring"} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
+              <PhoneOwnerActions showAllDecisions={shellV2} slideConfirm={vibe === "boring"} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
             </div>
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
             {!shellV2 && shown !== "decide" && body}

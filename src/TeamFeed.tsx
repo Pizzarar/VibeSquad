@@ -29,7 +29,9 @@ export async function fetchLog(team: string): Promise<FeedEntry[]> {
   if (DEMO) return demoLog();
   const res = await fetch(`/__vibesquad/log?team=${encodeURIComponent(team)}`);
   if (!res.ok) throw new Error(`log fetch failed (${res.status})`);
-  return (await res.json()) as FeedEntry[];
+  const entries: unknown = await res.json();
+  if (!Array.isArray(entries)) throw new Error("Invalid log response: expected an array");
+  return entries;
 }
 
 // Owner's entries first (pinned), then everything else newest-first.

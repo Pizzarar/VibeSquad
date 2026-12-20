@@ -83,12 +83,16 @@ test("station strip offers scroll controls at 1280 and 700px", { timeout: 60_000
 test("phone Decide matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let digestFails = true;
+    let useDemoDecisions = true;
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1&squad=vibesquad",
       initScript: live,
       routeHandlers: [
         teams,
-        ["**/__vibesquad/decisions", route => route.fulfill({ status: 503 })],
+        ["**/__vibesquad/decisions", route => useDemoDecisions
+          ? route.fulfill({ status: 503 })
+          : route.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
         ["**/__vibesquad/return?*", route => digestFails
           ? route.fulfill({ status: 503 })
           : route.fulfill({ json: { projects: [] } })],
@@ -103,11 +107,29 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
     const phone = page.getByTestId("phone-cockpit");
     const decide = phone.getByRole("tab", { name: /Decide/ });
     assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), count);
+    await decide.click();
+    const panel = phone.getByRole("tabpanel", { name: /Decide/ });
+    for (const [kind, ask] of [
+      ["yesno", "Make Decision Desk the default Normal landing page?"],
+      ["answer", "Which default timeout (ms) should idle worker health checks use?"],
+      ["offscreen", "Sign and publish v1.14.2 beta to the desktop updater"],
+    ]) {
+      await panel.locator(`[data-row-type="${kind}"]`).getByText(ask, { exact: true }).waitFor();
+    }
+    assert.equal(await panel.locator("[data-row-type]").count(), Number(count));
     await phone.getByRole("tab", { name: "Try", exact: true }).click();
     await phone.getByText("Playable results are unavailable.", { exact: false }).waitFor();
     digestFails = false;
     await phone.getByRole("button", { name: "Retry", exact: true }).click();
     await phone.getByText("No playable results yet.").waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    useDemoDecisions = false;
+    const loaded = page.waitForResponse(response => response.url().endsWith("/__vibesquad/decisions"));
+    await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&squad=vibesquad");
+    await loaded;
+    await decide.click();
+    await panel.getByText("No open decisions.", { exact: true }).waitFor();
+    assert.equal(await decide.locator(".shell-v2-decide-count").count(), 0);
   });
 });
