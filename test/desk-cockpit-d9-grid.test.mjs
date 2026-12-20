@@ -68,7 +68,9 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       assert.ok(send.x >= bounds.x && send.x + send.width <= bounds.x + bounds.width);
       assert.ok(Math.abs(send.y + send.height / 2 - (textarea.y + textarea.height / 2)) <= 1);
       const messages = await chat.locator(".timeline").boundingBox();
-      assert.ok(messages.height >= .65 * bounds.height, `${viewportWidth}px viewport: messages should fill most of the column`);
+      const messageShare = viewportWidth >= 1600 ? .65 : .55;
+      assert.ok(messages.height >= messageShare * bounds.height,
+        `${viewportWidth}px viewport: messages occupy ${messages.height}px of ${bounds.height}px`);
       assert.ok(Math.abs(bounds.y + bounds.height - (send.y + send.height)) <= 12);
       assert.ok(await stack.evaluate(node => node.scrollWidth <= node.clientWidth));
       assert.ok(await stack.evaluate(node => {

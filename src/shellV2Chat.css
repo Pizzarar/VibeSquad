@@ -22,8 +22,10 @@
 
 .shell-v2-right-chat-panel h2 {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .shell-v2-right-chat-panel h2 img {
