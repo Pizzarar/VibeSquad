@@ -2279,35 +2279,26 @@ export function App() {
 
   const topBanners = (
     <>
-      <QuotaAlertBanner />
-      {exposedIps.length > 0 && !isRemote() && !isLanBannerDismissed(exposedIps, dismissedLanKey) && (
-        <div className="exposed-network-banner" data-testid="exposed-network-banner" role="alert" style={{ gridColumn: "1 / -1", background: "#ff2a85", color: "#05060d", fontWeight: 800, padding: "6px 12px", textAlign: "center", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-          <span title={`EXPOSED ON ${exposedIps.join(", ")}: LAN/meshnet access enabled`}>{`⚠ EXPOSED ON ${exposedIps.join(", ")} — LAN/meshnet access enabled`}</span>
-          <button
-            type="button"
-            data-testid="dismiss-lan-banner-btn"
-            aria-label="Dismiss LAN exposure banner"
-            style={{ background: "none", border: "none", cursor: "pointer", fontWeight: 900, fontSize: 16, color: "inherit", lineHeight: 1 }}
-            onClick={() => {
-              const key = lanIpSetKey(exposedIps);
-              setDismissedLanKey(key);
-              localStorage.setItem(DISMISSED_LAN_IPS_KEY, key);
-            }}
-          >
-            ✕
-          </button>
-        </div>
-      )}
-      {localReadOnly && !isRemote() && (
-        <div
-          className="read-only-banner"
-          data-testid="read-only-banner"
-          role="alert"
-          style={{ gridColumn: "1 / -1", background: "#ffb000", color: "#05060d", fontWeight: 800, padding: "6px 12px", textAlign: "center" }}
-        >
-          Read-only: this tab has no VibeSquad local token. Open VibeSquad from its launcher or desktop app, or run vs open.
-        </div>
-      )}
+      <QuotaAlertBanner readOnly={localReadOnly && !isRemote()}>
+        {exposedIps.length > 0 && !isRemote() && !isLanBannerDismissed(exposedIps, dismissedLanKey) && (
+          <div className="exposed-network-banner" data-testid="exposed-network-banner" role="alert" style={{ gridColumn: "1 / -1", background: "#ff2a85", color: "#05060d", fontWeight: 800, padding: "6px 12px", textAlign: "center", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
+            <span title={`EXPOSED ON ${exposedIps.join(", ")}: LAN/meshnet access enabled`}>{`⚠ EXPOSED ON ${exposedIps.join(", ")} — LAN/meshnet access enabled`}</span>
+            <button
+              type="button"
+              data-testid="dismiss-lan-banner-btn"
+              aria-label="Dismiss LAN exposure banner"
+              style={{ background: "none", border: "none", cursor: "pointer", fontWeight: 900, fontSize: 16, color: "inherit", lineHeight: 1 }}
+              onClick={() => {
+                const key = lanIpSetKey(exposedIps);
+                setDismissedLanKey(key);
+                localStorage.setItem(DISMISSED_LAN_IPS_KEY, key);
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+      </QuotaAlertBanner>
       {staleBuild && !isRemote() && !staleBuildDismissed && (
         <div
           className="stale-build-banner"

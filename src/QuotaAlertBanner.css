@@ -6,3 +6,107 @@
 .quota-alert-open:hover, .quota-alert-open:focus-visible { background: #ffe1e6; outline: 2px solid #fff; }
 .quota-alert-dismiss { flex-shrink: 0; background: none; border: 0; color: inherit; font-size: 16px; font-weight: 900; line-height: 1; cursor: pointer; }
 html[data-vibe="boring"] .quota-alert { box-shadow: none; }
+
+.cockpit-alert-strip {
+  --notice-color: var(--st-attn);
+  --notice-bg: var(--st-attn-bg);
+  anchor-name: --cockpit-alert-strip;
+  flex: none;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 28px;
+  padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+  border-block-end: 1px solid var(--notice-color);
+  background: var(--notice-bg);
+  color: var(--notice-color);
+}
+
+.cockpit-alert-strip[data-quota] {
+  --notice-color: var(--st-err);
+  --notice-bg: var(--st-err-bg);
+}
+
+.cockpit-alert-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.cockpit-alert-trigger, .cockpit-alert-close {
+  min-width: 24px;
+  min-height: 24px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.cockpit-alert-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.cockpit-alert-trigger > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cockpit-alert-trigger:focus-visible, .cockpit-alert-details button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+.cockpit-alert-details {
+  position: fixed;
+  position-anchor: --cockpit-alert-strip;
+  inset: max(56px, env(safe-area-inset-top)) auto auto max(8px, env(safe-area-inset-left));
+  inset-block-start: anchor(bottom, 56px);
+  box-sizing: border-box;
+  width: min(44rem, calc(100% - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right))));
+  max-height: min(60dvh, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
+  margin: 0;
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--notice-color);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  box-shadow: 0 8px 24px #0006;
+}
+
+.cockpit-alert-close {
+  display: block;
+  margin-inline-start: auto;
+}
+
+.cockpit-alert-details .quota-alert {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.cockpit-alert-details .quota-alert-text { flex-basis: 12rem; }
+.cockpit-alert-details .quota-alert-actions { margin-inline-start: auto; gap: 4px; }
+.cockpit-alert-details .quota-alert-actions button { min-width: 24px; min-height: 24px; }
+.cockpit-alert-details .quota-alert-open:focus-visible { outline-color: #7a0a1c; }
+
+.cockpit-alert-read-only {
+  padding: 8px;
+  background: var(--st-attn-bg);
+  color: var(--st-attn);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
