@@ -305,3 +305,87 @@ test("idea-2947: vs log decision --override-caller/--override-lane writes the ty
   }
   assert.equal(teamLog().length, before, "a refused emit writes nothing");
 });
+
+// M1 (idea-2992): write-time verified authority stamp on review-override-auth decisions.
+test("idea-2992 M1: /vs-log stamps verified authority for owner and Overlord only, never ordinary leads or forged bodies", async () => {
+  const hubLead = mk({ team: "sq", lane: "sq", role: "lead", labels: {} });
+  // 1. Overlord (hub lead) gets reviewOverrideAuthority: "overlord".
+  const rHub = await vs(["log", "decision", "hub-win", "--override-lanes", "bk-*", "--override-until", "+4h"], { who: hubLead });
+  assert.equal(rHub.status, 0, rHub.stderr);
+  assert.equal(rHub.json().reviewOverrideAuthority, "overlord");
+  assert.equal(teamLog().find((e) => e.ts === rHub.json().ts)?.reviewOverrideAuthority, "overlord");
+
+  // 2. Owner shell gets reviewOverrideAuthority: "owner".
+  const rOwner = await vs(["log", "decision", "owner-win", "--override-lanes", "bk-*", "--override-until", "+4h", "--team", "sq"]);
+  assert.equal(rOwner.status, 0, rOwner.stderr);
+  assert.equal(rOwner.json().reviewOverrideAuthority, "owner");
+  assert.equal(teamLog().find((e) => e.ts === rOwner.json().ts)?.reviewOverrideAuthority, "owner");
+
+  // 3. Ordinary lane lead gets NO reviewOverrideAuthority stamp.
+  const rLead = await vs(["log", "decision", "lead-win", "--override-lanes", "bk-*", "--override-until", "+4h"], { who: ids.lead });
+  assert.equal(rLead.status, 0, rLead.stderr);
+  assert.equal(rLead.json().reviewOverrideAuthority, undefined);
+  assert.equal(teamLog().find((e) => e.ts === rLead.json().ts)?.reviewOverrideAuthority, undefined);
+
+  // 4. Forged reviewOverrideAuthority in POST /vs-log body from an ordinary lead is ignored.
+  const res = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+    teamId: "sq",
+    laneId: "art",
+    type: "decision",
+    text: `review-override-auth lanes=bk-* until=${new Date(Date.now() + 3600_000).toISOString()}`,
+    reviewOverrideAuthority: "overlord",
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.entry.reviewOverrideAuthority, undefined);
+
+  // M2: POST /vs-log refuses an overlong review-override-auth head with HTTP 400 (never silently truncating model=).
+  const before = teamLog().length;
+  const overlongHead = `review-override-auth lanes=bk-${"z".repeat(185)}* until=${new Date(Date.now() + 3600_000).toISOString()} model=claude-sonnet-5-5`;
+  const badRes = await post(agentHeaders(hubLead), "/__vibesquad/vs-log", {
+    teamId: "sq",
+    laneId: "sq",
+    type: "decision",
+    text: overlongHead,
+  });
+  assert.equal(badRes.status, 400);
+  assert.match(badRes.body.error, /exceeds 240-char limit/);
+  assert.equal(teamLog().length, before);
+});
+
+// idea-2992: `vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]`.
+test("idea-2992: vs log decision --override-lanes/--override-until/--override-model writes the standing window record and prints its ref", async () => {
+  const { parseReviewOverrideAuth } = await import("../server/route-override.mjs");
+  const r = await vs(["log", "decision", "bake-off", "--override-lanes", "bk-*", "--override-until", "+4h", "--override-model", "gpt-6.2-sol"], { who: ids.lead });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = r.json();
+  const parsed = parseReviewOverrideAuth(entry.text);
+  assert.ok(parsed && "lanes" in parsed, entry.text);
+  assert.equal(parsed.lanes, "bk-*");
+  assert.equal(parsed.model, "gpt-6.2-sol");
+  assert.equal(parsed.note, "bake-off");
+  assert.ok(r.stderr.includes(`override-auth-ref: ${entry.ts}`), r.stderr);
+  assert.ok(r.stderr.includes(`until ${parsed.until}`), r.stderr);
+
+  const bare = await vs(["log", "decision", "--override-lanes", "bk-*", "--override-until", "+30m"], { who: ids.lead });
+  assert.equal(bare.status, 0, bare.stderr);
+  const bareParsed = parseReviewOverrideAuth(bare.json().text);
+  assert.equal(bareParsed.lanes, "bk-*");
+  assert.equal(bareParsed.model, "");
+  assert.equal(bareParsed.note, "");
+
+  const before = teamLog().length;
+  for (const args of [
+    ["log", "decision", "--override-lanes", "*", "--override-until", "+4h"],
+    ["log", "decision", "--override-lanes", "bk-a-t1", "--override-until", "+4h"],
+    ["log", "decision", "--override-lanes", "bk-*", "--override-until", "+13h"],
+    ["log", "decision", "--override-lanes", "bk-*"],
+    ["log", "decision", "--override-until", "+4h"],
+    ["log", "decision", "--override-caller", ids.worker, "--override-lane", "art", "--override-lanes", "bk-*", "--override-until", "+4h"],
+    ["log", "done", "x", "--override-lanes", "bk-*", "--override-until", "+4h"],
+  ]) {
+    const bad = await vs(args, { who: ids.lead });
+    assert.notEqual(bad.status, 0, args.join(" "));
+    assert.match(bad.stderr, /invalid lanes glob|exceeds 12h cap|override-lanes|cannot mix|decision entries only/, bad.stderr);
+  }
+  assert.equal(teamLog().length, before, "a refused standing emit writes nothing");
+});

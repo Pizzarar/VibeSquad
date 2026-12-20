@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
-import { loadRegistry, resolveTeam as resolveRegistryTeam } from "./registry-resolve.mjs";
+import { loadRegistry, resolveLane as resolveRegistryLane, resolveTeam as resolveRegistryTeam } from "./registry-resolve.mjs";
 export { DEFAULT_FOLDERS, foldersOf, isTeamAsleep, readTeamsConfig, asleepTeamIds } from "./teams-file.mjs";
 import { isHubLane, BUG_LANE_FALLBACK_IDS, AUDIT_LANE_FALLBACK_IDS, laneKindOf, findBugLane, findAuditLane, isHiddenLane, cleanLaneCode, laneCodeCandidates, laneCodesForTeam, freezeLaneCodes } from "./lane-pure.mjs";
 export { isThrowawayLane } from "./lane-pure.mjs";
@@ -890,4 +890,38 @@ export function resolveLeadWinner(candidates) {
   const contenders = conflict ? topTier.map((a) => a.id) : [];
   const pool = sortedDecided.length ? sortedDecided : [...live].sort(compare);
   return { winner: pool[0] ?? null, conflict, pending, stale, contenders };
+}
+
+/**
+ * Shared live-winner Overlord check (idea-2992 M1): true iff `issuer` is the unique live winning
+ * lead for `team`'s non-removed hub lane under `resolveLeadWinner` (excluding orphans, retired/former
+ * leads, pending handoff successors, and roster conflicts). Used at both log write time and redemption.
+ */
+export function isLiveOverlordWinner(agents, teams, team, issuer) {
+  if (!team || !issuer || !Array.isArray(agents)) return false;
+  const reg = loadRegistry(teams);
+  if (reg.faulted) return false;
+  const hit = resolveRegistryTeam(reg, team);
+  if (hit.kind !== "found") return false;
+  const squad = hit.team;
+  const flaggedHub = (squad.lanes ?? []).filter((l) => l?.hub === true);
+  const hub = flaggedHub.length === 1
+    ? flaggedHub[0]
+    : flaggedHub.length === 0
+      ? (() => {
+          const fallback = resolveRegistryLane(reg, squad.id, squad.id);
+          return fallback.kind === "found" ? fallback.lane : null;
+        })()
+      : null;
+  if (!hub || isRemovedLane(hub)) return false;
+  const leads = agents.filter((a) => {
+    if (!a || typeof a !== "object") return false;
+    const labels = extractLabels(a);
+    if (labels.team !== squad.id || labels.lane !== hub.id || labels.role !== "lead") return false;
+    if (/^(1|true)$/i.test(String(labels.orphan ?? "").trim())) return false;
+    if (isRetiredRole(labels.role) || /^\s*\(old\)/i.test(String(a.title ?? a.name ?? ""))) return false;
+    return true;
+  });
+  const { winner, conflict } = resolveLeadWinner(leads);
+  return !conflict && winner?.id === issuer;
 }

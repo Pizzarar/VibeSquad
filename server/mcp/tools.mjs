@@ -284,7 +284,10 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         if (!e?.unreachable) throw e;
         if (closes) throw new Error("vs log --closes: the VS server is not reachable; a close is only checked and written by the server");
         const { appendVsLogEntry } = await import("../brainstorm.mjs");
-        return appendVsLogEntry({ teamId: ctx.identity.team, laneId: ctx.identity.lane, agent: name || "you", type, text, refs, plan, pass, ...structured }).entry;
+        return appendVsLogEntry({
+          teamId: ctx.identity.team, laneId: ctx.identity.lane, agent: name || "you", type, text, refs, plan, pass, ...structured,
+          reviewOverrideAuthority: type === "decision" ? "owner" : undefined,
+        }).entry;
       }
     },
     // fn(backend) runs against the runner. Connect-only: with the runner down this is RUNNER_DOWN. The VS server owns starting it.
@@ -1526,7 +1529,7 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
-    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes whose text is the record review-override-auth caller=<agent-id> lane=<lane-id>, optionally followed by `; <note>`; issue it with vs log decision --override-caller <id> --override-lane <lane>). Returns {id, title}.",
+    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: either a 15-min caller-bound `review-override-auth caller=<agent-id> lane=<lane-id>` issued with `vs log decision --override-caller <id> --override-lane <lane>`, or a standing lane-scoped window `review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>]` up to 12h issued with `vs log decision --override-lanes '<prefix*>' --override-until <ISO|+Nh> [--override-model <id>]`; optional `; <note>`). Returns {id, title}.",
     inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM, promiseRef: PROMISE_REF_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },

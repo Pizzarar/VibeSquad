@@ -13,6 +13,7 @@ import test from "node:test";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
 import { attestedVerdict, evaluateVerdictGate } from "../server/verdict.mjs";
 import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
+import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
@@ -2514,11 +2515,17 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     await h.attachPaseo(agents);
     const scope = { team: "vibesquad", lane: "vibesquad" };
     const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
-    const authRef = new Date().toISOString();
-    const dir = join(env.vsHome, "teams", scope.team);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "log.jsonl"), JSON.stringify({ ts: authRef, type: "decision", agent: "owner",
-      text: "review-override-auth caller=rn-des18 lane=vibesquad" }) + "\n");
+    const { entry: authEntry } = appendVsLogEntry(
+      { teamId: scope.team, laneId: scope.lane, agent: "owner", type: "decision",
+        text: "review-override-auth caller=rn-des18 lane=vibesquad", reviewOverrideAuthority: "owner" },
+      { homeDir: env.vsHome },
+    );
+    const { entry: otherAuthEntry } = appendVsLogEntry(
+      { teamId: scope.team, laneId: "other", agent: "owner", type: "decision",
+        text: "review-override-auth caller=rn-des18 lane=other", reviewOverrideAuthority: "owner" },
+      { homeDir: env.vsHome },
+    );
+    const authRef = authEntry.ts;
     const model = "claude-opus-5-5";
     const spawn = (extra = {}, who = caller, failure) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
       config: { title: "Review", cwd: repo, provider: "claude", model }, prompt: "review this diff",
@@ -2534,7 +2541,7 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     const waiver = await grant({ branch: EV_UNIT });
     await assert.rejects(spawn({ "vs.override-auth-ref": "fake" }), /REVIEW_OVERRIDE_UNAUTHORIZED|unauthorized/i);
     await assert.rejects(spawn({ unit: "other" }), refusal);
-    await assert.rejects(spawn({}, { ...caller, lane: "other" }), refusal);
+    await assert.rejects(spawn({ "vs.override-auth-ref": otherAuthEntry.ts }, { ...caller, lane: "other" }), refusal);
     await assert.rejects(spawn({ profile: "UX Review", unit: "other" }), refusal);
     await assert.rejects(spawn({ reviewRange: "master..other" }), refusal);
     await assert.rejects(spawn({}, caller, "post"), /runner refused create/);

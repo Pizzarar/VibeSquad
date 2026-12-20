@@ -112,8 +112,14 @@ const implementer = {
 };
 const roster = (...agents) => ({ agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }) } });
 let nextTs = Date.now() - 60_000;
-function logDecision(agent, text = directive, ts = new Date(nextTs++).toISOString(), type = "decision") {
-  appendFileSync(file, JSON.stringify({ ts, type, agent, lane: team, text, refs: ["fake"] }) + "\n");
+function logDecision(agent, text = directive, ts = new Date(nextTs++).toISOString(), type = "decision", authority) {
+  const reviewOverrideAuthority = authority !== undefined
+    ? authority
+    : (type === "decision" ? (String(agent).startsWith("rn-") ? "overlord" : "owner") : undefined);
+  appendFileSync(file, JSON.stringify({
+    ts, type, agent, lane: team, text, refs: ["fake"],
+    ...(reviewOverrideAuthority ? { reviewOverrideAuthority } : {}),
+  }) + "\n");
   return ts;
 }
 
@@ -332,4 +338,792 @@ test("ordinary Review and non-review pins do not need grants or emit override ev
   await spawn({ profile: "Pre-check", provider });
   assert.equal(posts.length, 4);
   assert.equal(audit().length, start);
+});
+
+// idea-2992: standing, lane-scoped, time-windowed review-override-auth records.
+test("idea-2992: standing window parser and formatter enforce literal prefix* glob, ISO UTC and optional model", async () => {
+  const mod = await import("../server/route-override.mjs");
+  assert.equal(typeof mod.formatReviewOverrideWindowAuth, "function", "formatReviewOverrideWindowAuth exported");
+  assert.equal(typeof mod.resolveOverrideUntil, "function", "resolveOverrideUntil exported");
+  assert.equal(typeof mod.reviewOverrideLaneMatches, "function", "reviewOverrideLaneMatches exported");
+  const until = "2026-12-20T12:00:00.000Z";
+  for (const [text, expected] of [
+    [`review-override-auth lanes=bk-* until=${until}`, { lanes: "bk-*", until, model: "", note: "" }],
+    [`review-override-auth lanes=bk-* until=2026-12-20T12:00:00Z; bake-off`, { lanes: "bk-*", until: "2026-12-20T12:00:00Z", model: "", note: "bake-off" }],
+    [`review-override-auth lanes=bk-* until=${until} model=gpt-6.2-sol; bake-off`, { lanes: "bk-*", until, model: "gpt-6.2-sol", note: "bake-off" }],
+    [`review-override-auth model=gpt-6.2-sol until=${until} lanes=bk-* -- note`, { lanes: "bk-*", until, model: "gpt-6.2-sol", note: "note" }],
+    [`review-override-auth lanes=bk-* until=${until} model=opencode/foo-1\nline2`, { lanes: "bk-*", until, model: "opencode/foo-1", note: "line2" }],
+  ]) assert.deepEqual(parseReviewOverrideAuth(text), expected, text);
+
+  // Malformed heads, bare-* globs, non-UTC timestamps, mixed forms refused.
+  for (const text of [
+    `review-override-auth lanes=* until=${until}`,
+    `review-override-auth lanes=** until=${until}`,
+    `review-override-auth lanes=bk-*-t1 until=${until}`,
+    `review-override-auth lanes=bk-a-t1 until=${until}`,
+    `review-override-auth lanes=-* until=${until}`,
+    `review-override-auth lanes=bk-* until=2026-12-20T12:00:00+00:00`,
+    `review-override-auth lanes=bk-* until=2026-02-30T12:00:00Z`,
+    `review-override-auth lanes=bk-* until=not-a-date`,
+    `review-override-auth lanes=bk-* until=${until} model=`,
+    `review-override-auth lanes=bk-* until=${until} caller=rn-1`,
+    `review-override-auth caller=rn-1 lane=bk-a-t1 until=${until}`,
+    `review-override-auth caller=rn-1 lane=bk-a-t1 model=gpt-6.2-sol`,
+    `review-override-auth lanes=bk-* lanes=bk-* until=${until}`,
+    `review-override-auth lanes=bk-* -- until=${until}`,
+  ]) assert.equal(parseReviewOverrideAuth(text), null, text);
+
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "bk-a-t1"), true);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "bk-"), true);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "bk"), false);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", "other"), false);
+  assert.equal(mod.reviewOverrideLaneMatches("*", "bk-a-t1"), false);
+  assert.equal(mod.reviewOverrideLaneMatches("bk-*", ""), false);
+
+  assert.equal(
+    mod.formatReviewOverrideWindowAuth({ lanes: "bk-*", until, model: "gpt-6.2-sol", note: "bake-off" }),
+    `review-override-auth lanes=bk-* until=${until} model=gpt-6.2-sol; bake-off`,
+  );
+  assert.equal(
+    mod.formatReviewOverrideWindowAuth({ lanes: "bk-*", until }),
+    `review-override-auth lanes=bk-* until=${until}`,
+  );
+  for (const bad of [
+    { lanes: "*", until },
+    { lanes: "bk-a-t1", until },
+    { lanes: "bk-*", until: "bad" },
+    { lanes: "bk-*", until, model: "bad model" },
+  ]) assert.throws(() => mod.formatReviewOverrideWindowAuth(bad));
+
+  const t0 = Date.parse("2026-12-20T00:00:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("+4h", t0), "2026-12-20T04:00:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("+30m", t0), "2026-12-20T00:30:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("+12h", t0), "2026-12-20T12:00:00.000Z");
+  assert.equal(mod.resolveOverrideUntil("2026-12-20T06:00:00Z", t0), "2026-12-20T06:00:00.000Z");
+  for (const bad of ["+13h", "+721m", "+0h", "-1h", "2026-12-19T23:59:59Z", "2026-12-20T12:00:01Z", "2026-12-20T06:00:00+00:00", "soon"]) {
+    assert.throws(() => mod.resolveOverrideUntil(bad, t0), /until|window/i, bad);
+  }
+});
+
+test("idea-2992: standing window authorizes matching lane/model, logs caller+lane+ref, and enforces all security invariants", async t => {
+  const bkLane = "bk-a-t1";
+  const otherLane = "other-lane";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }, { id: otherLane }] }],
+  }));
+
+  const bkWorker = { id: "rn-bk-lead", role: "lead", lane: bkLane, team };
+  const otherWorker = { id: "rn-other-lead", role: "lead", lane: otherLane, team };
+  const bkImpl = { ...implementer, id: "rn-bk-impl", labels: { ...implementer.labels, lane: bkLane } };
+  const { spawn, posts, setPaseo } = rig(t, bkWorker);
+  const { spawn: spawnOther, posts: postsOther, setPaseo: setPaseoOther } = rig(t, otherWorker);
+  const peer = { id: "rn-bk-peer", labels: { team, lane: bkLane, role: "lead" } };
+  const api = roster(hubAgent, peer, bkImpl, { ...bkWorker, labels: { team, lane: bkLane, role: "lead" } });
+  setPaseo(api);
+  setPaseoOther(api);
+
+  const now = Date.now();
+  const issued2hAgo = new Date(now - 2 * 60 * 60_000).toISOString();
+  const until4hFromNow = new Date(now + 4 * 60 * 60_000).toISOString();
+  const validWindow = `review-override-auth lanes=bk-* until=${until4hFromNow} model=${model}; bake-off`;
+  const validAnyModel = `review-override-auth lanes=bk-* until=${until4hFromNow}; any model`;
+
+  // 1. Valid standing window (>15 min old, still within 12h cap and before until) from hub authorizes matching lane + model.
+  const refHub = logDecision(hub.id, validWindow, issued2hAgo);
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refHub, labels: { lane: bkLane } });
+  assert.equal(posts.length, 1);
+  const row1 = audit().at(-1);
+  assert.match(row1.text, new RegExp(`review-override-authorized review-override=authorized caller=${bkWorker.id} auth=decision-window ref=${refHub.replace(/\./g, "\\.")} lane=${bkLane}`));
+  assert.equal(row1.lane, bkLane);
+  assert.equal(row1.reviewOverride.caller, bkWorker.id);
+  assert.equal(row1.reviewOverride.ref, refHub);
+
+  // 2. Valid standing window without model= from owner authorizes provider-only pin.
+  const refOwner = logDecision("owner", validAnyModel, new Date(now - 30 * 60_000).toISOString());
+  await spawn({ provider, overrideReason: reason, overrideAuthRef: refOwner, labels: { lane: bkLane } });
+  assert.equal(posts.length, 2);
+  assert.match(audit().at(-1).text, /auth=decision-window/);
+
+  // 3. Standing window still requires overrideReason.
+  await assert.rejects(() => spawn({ provider, model, overrideAuthRef: refHub, labels: { lane: bkLane } }), refused);
+
+  // 4. Expired window refused (now >= until).
+  const refExpired = logDecision(hub.id, `review-override-auth lanes=bk-* until=${new Date(now - 1000).toISOString()} model=${model}`, new Date(now - 2 * 60 * 60_000 + 1).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refExpired, labels: { lane: bkLane } }), refused);
+
+  // 5. Window > 12h cap refused (even if now < until and until - now < 12h).
+  const issued10hAgo = new Date(now - 10 * 60 * 60_000).toISOString();
+  const until3hFromNow = new Date(now + 3 * 60 * 60_000).toISOString(); // 13h total window
+  const refOverCap = logDecision("owner", `review-override-auth lanes=bk-* until=${until3hFromNow} model=${model}`, issued10hAgo);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refOverCap, labels: { lane: bkLane } }), refused);
+  const refOverCapFresh = logDecision("owner", `review-override-auth lanes=bk-* until=${new Date(now + 13 * 60 * 60_000).toISOString()}`, new Date(now - 1001).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refOverCapFresh, labels: { lane: bkLane } }), refused);
+
+  // 6. Non-authority issuer (lane lead, caller itself) refused.
+  const refPeer = logDecision(peer.id, validWindow, new Date(now - 1002).toISOString());
+  const refSelf = logDecision(bkWorker.id, validWindow, new Date(now - 1003).toISOString());
+  for (const ref of [refPeer, refSelf]) {
+    await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: ref, labels: { lane: bkLane } }), refused);
+  }
+
+  // 7. Lane outside glob refused.
+  await assert.rejects(() => spawnOther({ provider, model, overrideReason: reason, overrideAuthRef: refHub, labels: { lane: otherLane } }), refused);
+  assert.equal(postsOther.length, 0);
+
+  // 8. Bare-* glob refused.
+  const refBareStar = logDecision("owner", `review-override-auth lanes=* until=${until4hFromNow}`, new Date(now - 2000).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refBareStar, labels: { lane: bkLane } }), refused);
+
+  // 9. Model mismatch refused (different model AND provider-only pin when model= is set).
+  await assert.rejects(() => spawn({ provider, model: "claude-opus-5-5", overrideReason: reason, overrideAuthRef: refHub, labels: { lane: bkLane } }), refused);
+  await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: refHub, labels: { lane: bkLane } }), refused);
+
+  // 10. Forged text in a non-decision log entry refused.
+  for (const badType of ["metric", "done", "blocker", "handoff"]) {
+    const refForged = logDecision("owner", validWindow, new Date(nextTs++).toISOString(), badType);
+    await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refForged, labels: { lane: bkLane } }), refused);
+  }
+
+  // 11. Old caller-bound 15-min form still works and still expires at 15 min.
+  const oldRef = logDecision(hub.id, `review-override-auth caller=${bkWorker.id} lane=${bkLane}`, new Date(now - 5 * 60_000).toISOString());
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: oldRef, labels: { lane: bkLane } });
+  assert.equal(posts.length, 3);
+  assert.match(audit().at(-1).text, /auth=decision ref=/);
+  const oldExpired = logDecision(hub.id, `review-override-auth caller=${bkWorker.id} lane=${bkLane}`, new Date(now - 20 * 60_000).toISOString());
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: oldExpired, labels: { lane: bkLane } }), refused);
+});
+
+// H1: non-overlord caller cannot spoof labels.lane to match a standing window or caller-bound grant for another lane.
+test("idea-2992 H1: override check and audit bind to the runner-assigned (verified) lane, not spoofed request lane", async t => {
+  const bkLane = "bk-a-t1";
+  const otherLane = "other-lane";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }, { id: otherLane }] }],
+  }));
+
+  const otherCaller = { id: "rn-other-h1", role: "lead", lane: otherLane, team };
+  const { create: createOther, posts: postsOther, setPaseo } = rig(t, otherCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; bake-off`, new Date(now - 60_000).toISOString());
+  const callerRef = logDecision(hub.id, `review-override-auth caller=${otherCaller.id} lane=${bkLane}`, new Date(now - 60_000).toISOString());
+
+  // Non-overlord on otherLane passes spoofed labels.lane = bkLane: runner would assign otherLane, so both forms must refuse
+  // and the audit record must log the verified lane (otherLane), never the spoofed bkLane.
+  await assert.rejects(
+    () => createOther({
+      config: { cwd, provider, model },
+      labels: { team, lane: bkLane, profile: "Review", "vs.override-reason": reason, "vs.override-auth-ref": winRef },
+    }),
+    refused,
+  );
+  const winAudit = audit().at(-1);
+  assert.equal(winAudit.lane, otherLane);
+  assert.match(winAudit.text, new RegExp(`lane=${otherLane}\\b`));
+
+  await assert.rejects(
+    () => createOther({
+      config: { cwd, provider, model },
+      labels: { team, lane: bkLane, profile: "Review", "vs.override-reason": reason, "vs.override-auth-ref": callerRef },
+    }),
+    refused,
+  );
+  const callerAudit = audit().at(-1);
+  assert.equal(callerAudit.lane, otherLane);
+  assert.match(callerAudit.text, new RegExp(`lane=${otherLane}\\b`));
+  assert.equal(postsOther.length, 0);
+});
+
+// H2: standing window model= must require an explicit model pin and verify the FINAL resolved launch model.
+test("idea-2992 H2: standing window model= refuses when routing drops foreign model or hops to another model", async t => {
+  const bkLane = "bk-a-t2";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-h2", role: "lead", lane: bkLane, team };
+  const claudeImpl = {
+    id: "rn-claude-impl-h2", cwd, provider: "claude", model: "claude-sonnet-5-5", status: "idle",
+    labels: { role: "worker", profile: "Implement", team, lane: bkLane },
+  };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, claudeImpl));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; bake-off`, new Date(now - 60_000).toISOString());
+
+  // 1. Foreign model (codex + claude-sonnet-5-5): spawn-route drops claude-sonnet-5-5 and picks codex's rung (gpt-6.2-sol).
+  // Final launch model != claude-sonnet-5-5, so it must be refused.
+  await assert.rejects(
+    () => spawn({ provider: "codex", model, overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane } }),
+    refused,
+  );
+  assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+  assert.equal(posts.length, 0);
+
+  // 2. Disabled provider hop: claude disabled -> hops to antigravity-cli/gemini-4-neon, mismatching grant model=.
+  setPaseo(roster(hubAgent, implementer));
+  try {
+    writeFileSync(profilesPath, JSON.stringify({ ...profiles, providers: { disabled: [provider] } }));
+    await assert.rejects(
+      () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane } }),
+      refused,
+    );
+    assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+  } finally {
+    writeFileSync(profilesPath, JSON.stringify(profiles));
+  }
+  assert.equal(posts.length, 0);
+
+  // 3. Matching explicit pin whose final resolved launch model equals model= still succeeds.
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane } });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].model, model);
+  assert.match(audit().at(-1).text, /review-override=authorized .*auth=decision-window/);
+});
+
+// M1: redemption requires BOTH the write-time authority stamp on the log row AND the live issuer check.
+test("idea-2992 M1: unstamped decision written before promotion to Overlord is refused even after promotion", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent, implementer));
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winText = `review-override-auth lanes=feat* until=${until4h} model=${model}; promo-test`;
+
+  // Write raw unstamped rows (simulating an ordinary lead who wrote the decision before becoming Overlord).
+  const tsWin = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsWin, type: "decision", agent: hub.id, lane: team, text: winText, refs: [] }) + "\n");
+  const tsCaller = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsCaller, type: "decision", agent: hub.id, lane: team, text: directive, refs: [] }) + "\n");
+  const tsOwnerUnstamped = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsOwnerUnstamped, type: "decision", agent: "owner", lane: team, text: directive, refs: [] }) + "\n");
+  // Wrong stamp kind (owner stamp on rn-* issuer, overlord stamp on owner issuer).
+  const tsWrongKind1 = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsWrongKind1, type: "decision", agent: hub.id, lane: team, text: directive, refs: [], reviewOverrideAuthority: "owner" }) + "\n");
+  const tsWrongKind2 = new Date(nextTs++).toISOString();
+  appendFileSync(file, JSON.stringify({ ts: tsWrongKind2, type: "decision", agent: "owner", lane: team, text: directive, refs: [], reviewOverrideAuthority: "overlord" }) + "\n");
+
+  for (const ref of [tsWin, tsCaller, tsOwnerUnstamped, tsWrongKind1, tsWrongKind2]) {
+    await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: ref }), refused);
+    assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+  }
+  assert.equal(posts.length, 0);
+});
+
+// M2: appendVsLogEntry must validate the full auth record before storage, refuse if its auth head exceeds 240 chars,
+// and only ever truncate the trailing annotation (never dropping model= or other auth fields).
+test("idea-2992 M2: log writer refuses overlong auth head and only truncates trailing note", async () => {
+  const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
+  const until = "2026-12-20T12:00:00.000Z";
+  // Auth head > 240 chars where slicing at 240 would cut off model=claude-sonnet-5-5 and leave a valid unrestricted window!
+  const longPrefix = "bk-" + "a".repeat(185) + "*";
+  const overlongHead = `review-override-auth lanes=${longPrefix} until=${until} model=${model}`;
+  assert.ok(overlongHead.length > 240, `expected >240, got ${overlongHead.length}`);
+  assert.throws(
+    () => appendVsLogEntry({ teamId: team, laneId: team, agent: "owner", type: "decision", text: overlongHead, reviewOverrideAuthority: "owner" }),
+    /review-override-auth|240|exceeds/i,
+  );
+
+  // Auth head <= 240 chars with an overlong `; note`: succeeds and preserves exact auth fields while truncating only the note.
+  const longNote = "x".repeat(300);
+  const withLongNote = `review-override-auth lanes=bk-* until=${until} model=${model}; ${longNote}`;
+  const { entry } = appendVsLogEntry({ teamId: team, laneId: team, agent: "owner", type: "decision", text: withLongNote, reviewOverrideAuthority: "owner" });
+  assert.ok(entry.text.length <= 240);
+  const parsed = parseReviewOverrideAuth(entry.text);
+  assert.equal(parsed?.lanes, "bk-*");
+  assert.equal(parsed?.until, until);
+  assert.equal(parsed?.model, model);
+  assert.ok(parsed.note.length > 0 && parsed.note.length < longNote.length);
+  assert.equal(entry.reviewOverrideAuthority, "owner");
+
+  // Auth head near 240 chars (238 chars) with " -- note" that would split mid-separator: drops note cleanly, keeps intact auth head.
+  const nearMaxHead = `review-override-auth lanes=bk-${"b".repeat(152)}* until=${until} model=${model}`;
+  assert.equal(nearMaxHead.length, 238, `got ${nearMaxHead.length}`);
+  const { entry: nearEntry } = appendVsLogEntry({
+    teamId: team, laneId: team, agent: "owner", type: "decision",
+    text: `${nearMaxHead} -- trailing note`, reviewOverrideAuthority: "owner",
+  });
+  assert.ok(nearEntry.text.length <= 240);
+  assert.deepEqual(parseReviewOverrideAuth(nearEntry.text), { lanes: `bk-${"b".repeat(152)}*`, until, model, note: "" });
+});
+
+// M3: Tier A weakest-line floor applies to pinned spawns on non-shared pools too (not just automaticRung / shared pools).
+test("idea-2992 M3: Tier A weakest-line floor refuses weakest-line pins on non-shared pools", async t => {
+  const { sharedPoolAllows } = await import("../server/provider-registry.mjs");
+  const haiku = "claude-haiku-5-5";
+  assert.equal(sharedPoolAllows("claude", "top", "review", haiku), false);
+  assert.equal(sharedPoolAllows("claude", "mid", "review", haiku), true);
+  assert.equal(sharedPoolAllows("claude", "top", "review", model), true);
+
+  const bkLane = "bk-a-m3";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-m3", role: "lead", lane: bkLane, team };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const haikuWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${haiku}; bake-off`, new Date(now - 60_000).toISOString());
+  const sonnetWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; bake-off`, new Date(now - 60_000).toISOString());
+
+  // 1. Tier A review pinned to weakest line (haiku) via standing window is refused.
+  await assert.rejects(
+    () => spawn({
+      provider, model: haiku, stakes: "tierA-security", stakesReason: "auth override gate invariant",
+      overrideReason: reason, overrideAuthRef: haikuWin, labels: { lane: bkLane },
+    }),
+    (err) => err?.code === "NO_ROUTE_AVAILABLE" || /inactive-or-role-tier/i.test(String(err?.message ?? "")),
+  );
+  assert.equal(posts.length, 0);
+
+  // 2. Same weakest-line pin at normal stakes is allowed.
+  await spawn({
+    provider, model: haiku, stakes: "normal",
+    overrideReason: reason, overrideAuthRef: haikuWin, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].model, haiku);
+
+  // 3. Tier A review pinned to a non-weakest review line (sonnet) is allowed.
+  await spawn({
+    provider, model, stakes: "tierA-security", stakesReason: "auth override gate invariant",
+    overrideReason: reason, overrideAuthRef: sonnetWin, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].model, model);
+});
+
+// Round 3 M1: write-time authority stamp must use the same live-winner Overlord check as redemption
+// (excluding pending handoff successors and roster conflicts).
+test("idea-2992 R3 M1: write-time Overlord stamp rejects pending handoff successor and roster conflict", async t => {
+  const http = await import("node:http");
+  const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+
+  const pred = {
+    id: "rn-hub-pred", title: "★ Hub1 · Overlord", status: "idle",
+    labels: { team, lane: team, role: "lead", ord: "1" },
+  };
+  const succ = {
+    id: "rn-hub-succ", title: "★ Hub2 · Overlord", status: "idle",
+    labels: { team, lane: team, role: "lead", ord: "2", "vs.handoff-from": pred.id },
+  };
+  const tieA = {
+    id: "rn-hub-tie-a", title: "★ Hub · A", status: "idle",
+    labels: { team, lane: team, role: "lead" },
+  };
+  const tieB = {
+    id: "rn-hub-tie-b", title: "★ Hub · B", status: "idle",
+    labels: { team, lane: team, role: "lead" },
+  };
+
+  let rosterList = [pred, succ];
+  const callerByToken = new Map([
+    ["tok-pred", { id: pred.id, team, lane: team, role: "lead", overlord: true }],
+    ["tok-succ", { id: succ.id, team, lane: team, role: "lead", overlord: true }],
+    ["tok-tie-a", { id: tieA.id, team, lane: team, role: "lead", overlord: true }],
+  ]);
+  const backend = {
+    verifyAgent: async (c) => (c?.token ? callerByToken.get(c.token) ?? null : null),
+    listAgents: async () => rosterList,
+  };
+  const api = createVibesquadMiddleware(home, { backend });
+  const srv = http.createServer((req, res) => api(req, res, () => { res.statusCode = 404; res.end("no"); }));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }));
+  const port = srv.address().port;
+
+  const postLog = async (endpoint, id, token, text) => {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-vs-agent-id": id,
+        "x-vs-agent-token": token,
+      },
+      body: JSON.stringify({ teamId: team, team, laneId: team, lane: team, type: "decision", text }),
+    });
+    assert.equal(res.status, 200, `${endpoint} failed: ${await res.clone().text()}`);
+    const body = await res.json();
+    return body.entry ?? body;
+  };
+
+  const until4h = new Date(Date.now() + 4 * 60 * 60_000).toISOString();
+  const winText = `review-override-auth lanes=feat* until=${until4h} model=${model}; m1-test`;
+
+  // 1. Pending handoff successor must NOT receive reviewOverrideAuthority stamp on /vs-log or /log.
+  const succVsLog = await postLog("/__vibesquad/vs-log", succ.id, "tok-succ", winText);
+  assert.equal(succVsLog.reviewOverrideAuthority, undefined);
+  const succLog = await postLog("/__vibesquad/log", succ.id, "tok-succ", winText);
+  assert.equal(succLog.reviewOverrideAuthority, undefined);
+
+  // 2. Live predecessor (the unique settled winner during pending handoff) DOES receive the stamp.
+  const predVsLog = await postLog("/__vibesquad/vs-log", pred.id, "tok-pred", winText);
+  assert.equal(predVsLog.reviewOverrideAuthority, "overlord");
+
+  // 3. Roster conflict (two tied hub leads): neither receives the stamp.
+  rosterList = [tieA, tieB];
+  const tieVsLog = await postLog("/__vibesquad/vs-log", tieA.id, "tok-tie-a", winText);
+  assert.equal(tieVsLog.reviewOverrideAuthority, undefined);
+  const tieLog = await postLog("/__vibesquad/log", tieA.id, "tok-tie-a", winText);
+  assert.equal(tieLog.reviewOverrideAuthority, undefined);
+
+  // 4. Even after pred retires and succ becomes sole live winner, succ's earlier unstamped decision is refused at redemption.
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(succ, implementer));
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: succVsLog.ts }),
+    refused,
+  );
+  assert.equal(posts.length, 0);
+});
+
+// Round 3 L1: hook must ignore legacy `lead` label as a lane hint (matching runner-backend/runner).
+test("idea-2992 R3 L1: hook ignores legacy lead label so override scope/audit matches runner lane", async t => {
+  const bkLane = "bk-l1";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const overlordCaller = { id: "rn-hub-caller", role: "lead", lane: team, team, overlord: true };
+  const { create, posts, setPaseo } = rig(t, overlordCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  // Legacy `lead` label is stripped by the runner (child lands on hub lane `team`, not `bk-l1`).
+  // Hook must ignore `labels.lead` and bind audit/scope to `caller.lane` (`team`), not `bk-l1`.
+  await create({
+    config: { cwd, provider, model, title: "Review L1" },
+    labels: { team, lead: bkLane, profile: "Review", "vs.override-reason": reason },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].meta.lane, undefined);
+  assert.match(audit().at(-1).text, new RegExp(`lane=${team}\\b`));
+  assert.doesNotMatch(audit().at(-1).text, new RegExp(`lane=${bkLane}\\b`));
+
+  // Real `lane` label (forwarded by runner-backend) is honored for Overlord.
+  await create({
+    config: { cwd, provider, model, title: "Review L1 real lane" },
+    labels: { team, lane: bkLane, profile: "Review", "vs.override-reason": reason },
+  });
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].meta.lane, bkLane);
+  assert.match(audit().at(-1).text, new RegExp(`lane=${bkLane}\\b`));
+});
+
+// Round 3 M2: hook passes its checked team/lane scope to the runner, and the runner refuses
+// POST /agents if the caller moved lanes/teams before dispatch.
+test("idea-2992 R3 M2: runner refuses spawn when caller moves lanes between hook check and dispatch", async t => {
+  const { spawnMetaForAgent } = await import("../runner/runner.mjs");
+  const bkLane = "bk-m2";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-m2", role: "lead", lane: bkLane, team };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; m2-test`, new Date(now - 60_000).toISOString());
+
+  await spawn({
+    provider, model, overrideReason: reason, overrideAuthRef: winRef,
+    labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 1);
+  const postedMeta = posts[0].meta;
+  // Hook must pass the checked team/lane scope to the runner.
+  assert.equal(postedMeta.labels["vs.override-team"], team);
+  assert.equal(postedMeta.labels["vs.override-lane"], bkLane);
+
+  // Runner accepts when caller is still on the same team/lane.
+  const sameScope = spawnMetaForAgent({ id: bkCaller.id, role: "lead", team, lane: bkLane, overlord: false }, postedMeta);
+  assert.equal(sameScope.team, team);
+  assert.equal(sameScope.lane, bkLane);
+
+  // Runner refuses (403) if caller moved to another lane before dispatch.
+  assert.throws(
+    () => spawnMetaForAgent({ id: bkCaller.id, role: "lead", team, lane, overlord: false }, postedMeta),
+    (err) => err?.status === 403 && /override scope mismatch/i.test(String(err?.message ?? "")),
+  );
+
+  // Runner refuses (403) if caller moved to another team before dispatch.
+  assert.throws(
+    () => spawnMetaForAgent({ id: bkCaller.id, role: "lead", team: "other-team", lane: bkLane, overlord: false }, postedMeta),
+    (err) => err?.status === 403 && /override scope mismatch/i.test(String(err?.message ?? "")),
+  );
+});
+
+// Round 3 H1: hook carries server-attested model + Tier A floor result on the spawn record;
+// runner blocks pre-launch config model changes, refuses mismatched model at queued first launch,
+// and kills/refuses if an adapter reports a mismatched model on session start.
+test("idea-2992 R3 H1: runner enforces server-attested model at config, queued launch, and session start", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const bkLane = "bk-h1";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: team, hub: true }, { id: lane }, { id: bkLane }] }],
+  }));
+
+  const bkCaller = { id: "rn-bk-h1", role: "lead", lane: bkLane, team };
+  const { spawn, posts, setPaseo } = rig(t, bkCaller);
+  setPaseo(roster(hubAgent, implementer));
+
+  const now = Date.now();
+  const until4h = new Date(now + 4 * 60 * 60_000).toISOString();
+  const winRef = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until4h} model=${model}; h1-test`, new Date(now - 60_000).toISOString());
+
+  // 1. Hook stamps vs.attested-model and vs.attested-tier-a on the spawn record.
+  await spawn({
+    provider, model, stakes: "tierA-security", stakesReason: "h1 attestation test",
+    overrideReason: reason, overrideAuthRef: winRef, labels: { lane: bkLane },
+  });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].meta.labels["vs.attested-model"], model);
+  assert.equal(posts[0].meta.labels["vs.attested-tier-a"], "pass");
+
+  // 2. Queued Review agent: pre-launch setConfig({ model: different }) is refused (403);
+  //    if meta.model was mutated anyway, queued first launch refuses without starting the adapter.
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-h1-runner-"));
+  t.after(() => rmDir(rDir, { recursive: true, force: true }));
+  const started = [];
+  let releaseBlocker;
+  const blockerDone = new Promise((r) => { releaseBlocker = r; });
+  const adapter = {
+    canPark: false,
+    start({ id, model: m, emit, onExit }) {
+      started.push({ id, model: m });
+      let killed = false;
+      return {
+        pid: 9000 + started.length,
+        send() {
+          emit("status", { status: "running" });
+          if (started.length === 1) {
+            blockerDone.then(() => {
+              if (!killed) { emit("status", { status: "idle" }); onExit({ code: 0 }); }
+            });
+          } else {
+            emit("session", { sessionId: `sess-${id}`, model: m });
+            emit("status", { status: "idle" });
+            onExit({ code: 0 });
+          }
+        },
+        cancel() {},
+        kill() { killed = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  };
+  const runner = new Runner({
+    dir: rDir,
+    adapters: { claude: adapter },
+    turnCaps: { claude: 1 },
+    bgProbe: null,
+  });
+  t.after(() => runner.shutdown());
+
+  // Occupy the single claude slot so the Review spawn queues.
+  runner.create({ provider: "claude", model, cwd: rDir, prompt: "hold slot", meta: { team, lane: bkLane, role: "worker", labels: {} } });
+  const revId = runner.create({
+    provider: "claude", model, cwd: rDir, prompt: "review",
+    meta: { team, lane: bkLane, role: "worker", profile: "Review", labels: { "vs.attested-model": model, "vs.attested-tier-a": "pass" } },
+  });
+  assert.equal(started.length, 1);
+
+  // Pre-launch config model change to a different model must be refused (403).
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.setConfig(revId, { model: "claude-haiku-5-5" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+
+  // Simulate a mutated model in meta before queued launch (e.g. out-of-band / replay), then free the slot.
+  runner.store.append(revId, "meta", { patch: { model: "claude-haiku-5-5" } });
+  releaseBlocker();
+  await new Promise((r) => setTimeout(r, 80));
+  // Adapter must NOT have started for the mismatched Review agent; log must record ATTESTED_MODEL_MISMATCH + exit.
+  assert.equal(started.length, 1);
+  const revEvents = runner.timeline(revId);
+  assert.ok(revEvents.some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+  assert.ok(revEvents.some((e) => e.type === "exit"));
+
+  // 3. Adapter session-start mismatch: adapter reports a different model in its `session` event -> runner kills it.
+  let mismatchKilled = false;
+  const mismatchAdapter = {
+    canPark: false,
+    start({ id, emit, onExit }) {
+      setImmediate(() => {
+        emit("session", { sessionId: `sess-${id}`, model: "claude-haiku-5-5" });
+      });
+      return {
+        pid: 9999,
+        send() {},
+        cancel() {},
+        kill() { mismatchKilled = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  };
+  const rDir2 = mkTmp(join(osTmp(), "vs-h1-runner2-"));
+  t.after(() => rmDir(rDir2, { recursive: true, force: true }));
+  const runner2 = new Runner({ dir: rDir2, adapters: { codex: mismatchAdapter }, bgProbe: null });
+  t.after(() => runner2.shutdown());
+  const acpRevId = runner2.create({
+    provider: "codex", model: "gpt-6.2-sol", cwd: rDir2, prompt: "review",
+    meta: { team, lane: bkLane, role: "worker", profile: "Review", labels: { "vs.attested-model": "gpt-6.2-sol", "vs.attested-tier-a": "pass" } },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(mismatchKilled, true);
+  const acpEvents = runner2.timeline(acpRevId);
+  assert.ok(acpEvents.some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
+});
+
+// Round 4 H1: missing session model fails closed for attested Tier A Review, accepted for non-attested.
+test("idea-2992 R4 H1: missing session model is refused for attested Tier A Review and accepted for non-attested", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-r4-h1-"));
+
+  const runs = new Map();
+  const omitModelAdapter = {
+    canPark: false,
+    start({ id, emit, onExit }) {
+      const rec = { killed: false, promptRan: false };
+      runs.set(id, rec);
+      let readyResolve;
+      const ready = new Promise((r) => { readyResolve = r; });
+      setImmediate(() => {
+        emit("session", { sessionId: `sess-${id}` });
+        readyResolve();
+      });
+      return {
+        pid: 9100 + runs.size,
+        send() {
+          ready.then(() => {
+            if (rec.killed) return;
+            rec.promptRan = true;
+            emit("status", { status: "running" });
+            emit("status", { status: "idle" });
+            onExit({ code: 0 });
+          });
+        },
+        cancel() {},
+        kill() { rec.killed = true; onExit({ code: 1, error: "killed" }); },
+      };
+    },
+  };
+
+  const runner = new Runner({ dir: rDir, adapters: { codex: omitModelAdapter }, bgProbe: null });
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  // 1. Attested Tier A Review without a reported session model -> fail closed and kill before prompt runs.
+  const tierAId = runner.create({
+    provider: "codex", model: "gpt-6.2-sol", cwd: rDir, prompt: "tier-a review",
+    meta: { team, lane, role: "worker", profile: "Review", labels: { "vs.attested-model": "gpt-6.2-sol", "vs.attested-tier-a": "pass" } },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(runs.get(tierAId)?.killed, true);
+  assert.equal(runs.get(tierAId)?.promptRan, false);
+  const tierAEvents = runner.timeline(tierAId);
+  assert.ok(tierAEvents.some((e) => e.type === "error" && (e.code === "ATTESTED_MODEL_UNVERIFIED" || e.code === "ATTESTED_MODEL_MISMATCH")));
+
+  // 2. Non-attested agent without a reported session model -> accepted and runs normally.
+  const plainId = runner.create({
+    provider: "codex", model: "gpt-6.2-sol", cwd: rDir, prompt: "plain work",
+    meta: { team, lane, role: "worker", labels: {} },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(runs.get(plainId)?.killed, false);
+  assert.equal(runs.get(plainId)?.promptRan, true);
+  const plainEvents = runner.timeline(plainId);
+  assert.ok(!plainEvents.some((e) => e.type === "error" && (e.code === "ATTESTED_MODEL_UNVERIFIED" || e.code === "ATTESTED_MODEL_MISMATCH")));
+  assert.ok(plainEvents.some((e) => e.type === "session" && e.sessionId === `sess-${plainId}`));
+});
+
+// Round 4 M1: incompatible model change is refused (403) even after first launch, and resume keeps attested model.
+test("idea-2992 R4 M1: incompatible model change is refused after first launch and resume keeps attested model", async t => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { mkdtempSync: mkTmp, rmSync: rmDir } = await import("node:fs");
+  const { tmpdir: osTmp } = await import("node:os");
+  const rDir = mkTmp(join(osTmp(), "vs-r4-m1-"));
+
+  const starts = [];
+  const parkableAdapter = {
+    canPark: true,
+    start({ id, model: m, resume, emit, onExit }) {
+      starts.push({ id, model: m, resume: resume ?? null });
+      let killed = false;
+      return {
+        pid: 9200 + starts.length,
+        send() {
+          if (killed) return;
+          emit("status", { status: "running" });
+          emit("session", { sessionId: resume || `sess-${id}`, model: m });
+          emit("status", { status: "idle" });
+        },
+        cancel() {},
+        kill() { killed = true; onExit({ code: 0 }); },
+      };
+    },
+  };
+
+  const runner = new Runner({ dir: rDir, adapters: { claude: parkableAdapter }, parkGraceMs: 60_000, bgProbe: null });
+  t.after(() => { runner.shutdown(); rmDir(rDir, { recursive: true, force: true }); });
+
+  // Ordinary Review (vs.attested-tier-a: "na") also carries vs.attested-model.
+  const revId = runner.create({
+    provider: "claude", model, cwd: rDir, prompt: "initial review",
+    meta: { team, lane, role: "worker", profile: "Review", labels: { "vs.attested-model": model, "vs.attested-tier-a": "na" } },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].model, model);
+
+  // Refused (403) while live after first launch, before persisting.
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.setConfig(revId, { model: "claude-haiku-5-5" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+  assert.ok(!runner.timeline(revId).some((e) => e.type === "meta" && e.patch?.model === "claude-haiku-5-5"));
+
+  // Park and also verify refused (403) while parked.
+  runner.park(revId);
+  await assert.rejects(
+    () => Promise.resolve().then(() => runner.setConfig(revId, { model: "claude-haiku-5-5" })),
+    (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? "")),
+  );
+
+  // Resume after the refused changes still launches with the attested model and is not killed.
+  runner.send(revId, "follow-up check");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].resume, `sess-${revId}`);
+  assert.equal(starts[1].model, model);
+  assert.ok(!runner.timeline(revId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
 });

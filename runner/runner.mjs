@@ -182,7 +182,7 @@ export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-bran
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-tier-a'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -191,7 +191,7 @@ export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ON
  * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
  * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */
-export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-tier-a'];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
@@ -210,6 +210,25 @@ export function sanitizeSource(v) {
   const t = typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, 80) : '';
   return t || 'unknown';
 }
+
+// idea-2992 H1: server-attested model carried on Review spawn records (hook-only protected label).
+const attestedModelOf = (meta) => {
+  const m = String(meta?.labels?.['vs.attested-model'] ?? '').trim();
+  return m || null;
+};
+const isAttestedTierA = (meta) => String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
+const normalizeAttestedModel = (m, provider = '') => {
+  let s = String(m ?? '').trim();
+  if (!s) return '';
+  const p = String(provider ?? '').trim();
+  if (p && s.startsWith(`${p}/`)) s = s.slice(p.length + 1);
+  return s.replace(/\[[^[\]]+\]$/, '').trim();
+};
+const attestedModelMatches = (attested, actual, provider = '') => {
+  const want = normalizeAttestedModel(attested, provider);
+  const got = normalizeAttestedModel(actual, provider);
+  return Boolean(want) && want === got;
+};
 
 export function identityOf(meta = {}) {
   const labels = meta?.labels ?? {};
@@ -346,6 +365,16 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
   }
   out.role = role;
   out.labels.role = role;
+  // idea-2992 M2: refuse if the caller's runner-assigned team/lane differs from the scope checked by the spawn hook.
+  if (Object.hasOwn(labels, 'vs.override-team') || Object.hasOwn(labels, 'vs.override-lane')) {
+    const checkedTeam = String(labels['vs.override-team'] ?? '').trim();
+    const checkedLane = String(labels['vs.override-lane'] ?? '').trim();
+    const assignedTeam = String(caller.team ?? '').trim();
+    const assignedLane = String(lane ?? '').trim();
+    if (checkedTeam !== assignedTeam || checkedLane !== assignedLane) {
+      throw forbid(`review override scope mismatch: hook checked ${checkedTeam || '(none)'}/${checkedLane || '(none)'}, runner assigned ${assignedTeam || '(none)'}/${assignedLane || '(none)'}`);
+    }
+  }
   if (lane) { out.lane = lane; out.labels.lane = lane; } else { delete out.lane; delete out.labels.lane; }
   if (caller.team) { out.team = caller.team; out.labels.team = caller.team; } else { delete out.team; delete out.labels.team; }
   out.labels['vs.parent'] = caller.id;
@@ -1002,10 +1031,19 @@ export class Runner {
       id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
       run: () => {
         const cur = this._fold(id)?.meta ?? meta; // a config change while this create sat queued must apply
+        const launchModel = cur.model ?? model;
+        const attested = attestedModelOf(cur) ?? attestedModelOf(meta);
+        if (attested && !attestedModelMatches(attested, launchModel, provider)) {
+          const msg = `refused queued launch: model "${launchModel || '(none)'}" does not match server-attested model "${attested}"`;
+          this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
+          this.store.append(id, 'exit', { code: null, error: msg });
+          this._pump();
+          return;
+        }
         this._requireCwd(cwd); // idea-1198: before _makeRoom, so a doomed create never parks another agent for a slot it cannot use
         this._makeRoom(id, { owner: job.owner === true }); // a coalesced owner send makes the queued create an owner job
-        const entry = this._start(id, { provider, model: cur.model ?? model, cwd, meta: cur, systemPrompt });
-        if (job.text) { this._noteOverCap(job, entry); this._deliver(entry, job.text, job.images ?? []); } // job.text: a send may have coalesced into the queued create
+        const entry = this._start(id, { provider, model: launchModel, cwd, meta: cur, systemPrompt });
+        if (job.text && !entry.killOnStart) { this._noteOverCap(job, entry); this._deliver(entry, job.text, job.images ?? []); } // job.text: a send may have coalesced into the queued create
       },
     };
     this._admit(job);
@@ -1144,7 +1182,24 @@ export class Runner {
           }
         }
       } else if (type === 'permission') { if (data.phase === 'request') entry.perms.add(data.id); else { entry.perms.delete(data.id); permResolved = entry.perms.size === 0; } }
-      else if (type === 'session' && data.sessionId) { entry.sessionId = data.sessionId; entry.setupText = undefined; }
+      else if (type === 'session' && data.sessionId) {
+        entry.sessionId = data.sessionId;
+        entry.setupText = undefined;
+        const attested = attestedModelOf(meta);
+        const reportedModel = String(data.model ?? '').trim();
+        if (attested && (!reportedModel ? isAttestedTierA(meta) : !attestedModelMatches(attested, reportedModel, provider))) {
+          const missing = !reportedModel;
+          const code = missing ? 'ATTESTED_MODEL_UNVERIFIED' : 'ATTESTED_MODEL_MISMATCH';
+          const msg = missing
+            ? `refused session start: adapter omitted session model for attested Tier A Review (attested="${attested}")`
+            : `refused session start: adapter selected model "${reportedModel}" does not match server-attested model "${attested}"`;
+          entry.cancelled = true;
+          this.store.append(id, 'error', { message: msg, code });
+          if (entry.handle) { try { entry.handle.kill(); } catch { /* best effort */ } }
+          else entry.killOnStart = true;
+          return;
+        }
+      }
       else if (type === 'limit') { try { this.limits.record({ ...data, agentId: id }); } catch { /* limits are best-effort */ } }
       else if (type === 'turn_done') {
         const canonical = adapterProvider(provider);
@@ -1190,6 +1245,7 @@ export class Runner {
           this._pump();
         },
       });
+      if (entry.killOnStart) { try { entry.handle?.kill?.(); } catch { /* best effort */ } }
     } catch (err) {
       if (this.live.get(id) === entry) this.live.delete(id);
       if (resume) this.store.append(id, 'error', { message: err.message }); // a failed resume must not end the agent: _failJob re-parks it
@@ -2302,6 +2358,15 @@ export class Runner {
   _resume(id, fallbackSpec = null, { promptless = false, yieldHolds = true, owner = false } = {}) {
     const spec = this._parkedSpec(id) ?? this._lostSpec(id) ?? this._unstartedPlan(id)?.spec ?? fallbackSpec; // fresh from the log: picks up a config change made while the job waited
     if (!spec) return null;
+    if (!spec.resume) {
+      const attested = attestedModelOf(spec.meta);
+      if (attested && !attestedModelMatches(attested, spec.model, spec.provider)) {
+        const msg = `refused unstarted launch: model "${spec.model || '(none)'}" does not match server-attested model "${attested}"`;
+        this.store.append(id, 'error', { message: msg, code: 'ATTESTED_MODEL_MISMATCH' });
+        this.store.append(id, 'exit', { code: null, error: msg });
+        return null;
+      }
+    }
     this._requireCwd(spec.cwd); // idea-1198: before _makeRoom and the 'starting' status
     if (!this._makeRoom(id, { yieldHolds, owner })) throw new Error('no live process slot free');
     this.store.append(id, 'status', { status: 'starting', ...(promptless ? { resume: true } : {}) });
@@ -2311,6 +2376,7 @@ export class Runner {
   // Hands a prompt to a live agent: from now it holds a turn slot until its turn's idle.
   _deliver(entry, text, images = []) {
     if (!entry?.handle) throw new Error('agent is not running');
+    if (entry.killOnStart) return;
     clearTimeout(entry.parkTimer);
     entry.parkTimer = null;
     // inflight counts OPEN TURNS (one per agent at a time), not prompts. A fresh turn takes its slot here — and marks
@@ -2583,6 +2649,16 @@ export class Runner {
     const f = this._fold(id);
     const provider = f.created.provider;
     const e = this.live.get(id);
+    // idea-2992: block incompatible model changes for a Review agent with a server-attested model at any time.
+    if (model !== undefined) {
+      const attested = attestedModelOf(f.meta);
+      if (attested && !attestedModelMatches(attested, model, provider)) {
+        throw Object.assign(
+          new Error(`cannot change model for attested Review agent (attested=${attested}, requested=${model})`),
+          { status: 403 },
+        );
+      }
+    }
     const handle = e?.handle;
     const validateEffort = handle?.validateEffort?.bind(handle);
     const patch = configPatch(PROVIDER_ALIASES[provider] ?? provider, { model, modeId, thinkingOptionId },
