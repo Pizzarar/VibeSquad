@@ -3,7 +3,7 @@ import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -678,4 +678,75 @@ test("M2: syncRuntimeDir refuses symlinked docs or docs/skills in runtimeDir bef
     assert.equal(existsSync(join(outside, "sample.md")), false, `must not write sample.md via ${linkRel}`);
     assert.equal(existsSync(join(outside, "skills", "sample.md")), false, `must not write skills/sample.md via ${linkRel}`);
   }
+});
+
+test("M2: syncRuntimeDir refuses leaf symlinks inside docs/skills (tracked regular file or stale entry)", { skip: process.platform === "win32" }, () => {
+  const dir = trackedRepo();
+  put(dir, "docs/skills/sample.md", "---\nname: sample\ntrigger: test\n---\nBody\n");
+  commitAll(dir, "add builtin skill");
+
+  // 1) Leaf symlink replacing a tracked regular file.
+  {
+    const { env, runtime } = fakeInstall();
+    const outside = tmp();
+    const outsideTarget = join(outside, "secret.md");
+    writeFileSync(outsideTarget, "original-secret\n");
+
+    const linkPath = join(runtime, "docs/skills/sample.md");
+    mkdirSync(join(linkPath, ".."), { recursive: true });
+    symlinkSync(outsideTarget, linkPath);
+
+    const res = syncRuntimeDir(dir, { env });
+    assert.equal(res.synced, false);
+    assert.match(res.error, /refusing symlink\/junction in runtime path/);
+    assert.equal(readFileSync(outsideTarget, "utf8"), "original-secret\n");
+  }
+
+  // 2) Untracked (stale) leaf symlink inside docs/skills/.
+  {
+    const { env, runtime } = fakeInstall();
+    const outside = tmp();
+    const outsideTarget = join(outside, "keep.md");
+    writeFileSync(outsideTarget, "do-not-prune\n");
+
+    const linkPath = join(runtime, "docs/skills/stale-link.md");
+    mkdirSync(join(linkPath, ".."), { recursive: true });
+    symlinkSync(outsideTarget, linkPath);
+
+    const res = syncRuntimeDir(dir, { env });
+    assert.equal(res.synced, false);
+    assert.match(res.error, /refusing symlink\/junction in runtime path/);
+    assert.equal(existsSync(outsideTarget), true);
+    assert.equal(readFileSync(outsideTarget, "utf8"), "do-not-prune\n");
+  }
+});
+
+test("syncRuntimeDir syncs and re-syncs legitimate repo-tracked symlinks like runner/source-shim/cp", { skip: process.platform === "win32" }, () => {
+  const dir = trackedRepo();
+  put(dir, "runner/source-shim/source-write", "#!/bin/sh\necho shim\n");
+  mkdirSync(join(dir, "runner/source-shim"), { recursive: true });
+  symlinkSync("source-write", join(dir, "runner/source-shim/cp"));
+  commitAll(dir, "add source-shim symlink");
+
+  const { env, runtime } = fakeInstall();
+  const first = syncRuntimeDir(dir, { env });
+  assert.equal(first.synced, true, first.error);
+  const destShim = join(runtime, "runner/source-shim/cp");
+  assert.equal(lstatSync(destShim).isSymbolicLink(), true);
+  assert.equal(readlinkSync(destShim), "source-write");
+
+  // Re-syncing when the tracked symlink already exists in runtimeDir must succeed cleanly.
+  const second = syncRuntimeDir(dir, { env });
+  assert.equal(second.synced, true, second.error);
+  assert.equal(lstatSync(destShim).isSymbolicLink(), true);
+  assert.equal(readlinkSync(destShim), "source-write");
+
+  // Updating the tracked symlink target in git replaces the live symlink cleanly.
+  rmSync(join(dir, "runner/source-shim/cp"));
+  symlinkSync("source-write-v2", join(dir, "runner/source-shim/cp"));
+  commitAll(dir, "update source-shim symlink target");
+  const third = syncRuntimeDir(dir, { env });
+  assert.equal(third.synced, true, third.error);
+  assert.equal(lstatSync(destShim).isSymbolicLink(), true);
+  assert.equal(readlinkSync(destShim), "source-write-v2");
 });

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -179,14 +179,14 @@ export function isViteHashedAsset(rel) {
   return VITE_HASHED_ASSET_BASENAME_RE.test(parts.at(-1));
 }
 
-function assertSafeRuntimePath(runtimeDir, rel, realRuntime) {
+function assertSafeRuntimePath(runtimeDir, rel, realRuntime, { allowLeafSymlink = false } = {}) {
   const parts = String(rel).replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
   if (parts.some((p) => p === "..")) {
     throw new Error(`refusing unsafe runtime path: ${rel}`);
   }
   let cur = runtimeDir;
-  for (const part of parts) {
-    cur = join(cur, part);
+  for (let i = 0; i < parts.length; i++) {
+    cur = join(cur, parts[i]);
     let st;
     try {
       st = lstatSync(cur);
@@ -195,6 +195,7 @@ function assertSafeRuntimePath(runtimeDir, rel, realRuntime) {
       throw err;
     }
     if (st.isSymbolicLink()) {
+      if (allowLeafSymlink && i === parts.length - 1) return;
       throw new Error(`refusing symlink/junction in runtime path: ${relative(runtimeDir, cur).replace(/\\/g, "/")}`);
     }
     const realCur = realpathSync(cur);
@@ -556,6 +557,9 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       try {
         const sa = lstatSync(a);
         const sb = lstatSync(b);
+        if (sa.isSymbolicLink() && sb.isSymbolicLink()) {
+          return readlinkSync(a) === readlinkSync(b);
+        }
         if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false;
         if (process.platform !== "win32" && (sa.mode & 0o111) !== (sb.mode & 0o111)) return false;
         return readFileSync(a).equals(readFileSync(b));
@@ -568,11 +572,18 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     const done = [];
     let indexPublished = false;
     const placeFile = (rel) => {
-      assertSafeRuntimePath(runtimeDir, rel, realRuntime);
       const stagedPath = join(stage, rel);
+      const stagedIsSymlink = lstatSync(stagedPath).isSymbolicLink();
+      assertSafeRuntimePath(runtimeDir, rel, realRuntime, {
+        allowLeafSymlink: stagedIsSymlink && !rel.startsWith("dist/"),
+      });
       const dest = join(runtimeDir, rel);
       mkdirSync(dirname(dest), { recursive: true });
-      const had = existsSync(dest);
+      let had = false;
+      try {
+        lstatSync(dest);
+        had = true;
+      } catch {}
       // P1 H4: if the live target already has byte-for-byte identical content, skip the backup+rename
       // dance so RR1 never sees a transient missing-file or hash change on unchanged runner files.
       if (had && filesIdentical(stagedPath, dest)) return;
