@@ -16,7 +16,8 @@ import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
-import { hubOverlordView, skyZonesFor } from "./skyZonesLogic";
+import { resolveRightChatTarget } from "./skyZonesLogic";
+import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import "./shellV2RightStack.css";
@@ -191,8 +192,11 @@ function useCentreComposer() {
 }
 
 const readViews = () => derived().views;
-export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide }: {
+export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy }: {
   projectId: string | null;
+  /** Start the hub Overlord (for the selected project when there is one); the visible way out of the no-agent state. */
+  onStartOverlord?: (view: TeamView) => void | Promise<unknown>;
+  overlordBusy?: boolean;
   /** A lane's own chat fills the centre, so the side column waits for the wider 1600px layout. */
   laneChat?: boolean;
   onOpenLane: (projectId: string, laneId: string) => void;
@@ -218,14 +222,22 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // Collapsed drawer outside a lane: the composer alone stays visible (a lane has its own composer).
   const centreComposer = useCentreComposer();
   const compact = !showPanels && !centreComposer;
+  // Narrow screens stack the page above a lane's chat: bring its composer into view when the chat arrives (the owner can scroll away afterwards).
+  useEffect(() => {
+    if (!centreComposer || !window.matchMedia("(max-width: 1090px)").matches) return;
+    const area = document.querySelector<HTMLElement>(".shell-v2-center footer.composer textarea");
+    if (area && area.getBoundingClientRect().bottom > window.innerHeight) area.scrollIntoView({ block: "center" });
+  }, [centreComposer]);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
-  // No project selected: chat with the hub Overlord so there is always a chat to talk in.
-  const projectOverlord = skyZonesFor(view).overlord.member?.agent;
-  const hubView = hubOverlordView(views);
-  const hubFallback = projectId !== null && !projectOverlord && !!hubView;
-  const chatView = projectId === null || hubFallback ? hubView : view;
-  const overlord = skyZonesFor(chatView).overlord.member?.agent;
+  // Always a chat to talk in: project Overlord, else hub Overlord, else the best live lead, with the recipient named.
+  const target = resolveRightChatTarget(views, projectId);
+  const overlord = target.agent ?? undefined;
+  const startView = view ?? views.find(v => v.team.id.toLowerCase() === "vibesquad") ?? views[0];
+  const chatView = target.view;
+  const isOverlord = target.kind === "project-overlord" || target.kind === "hub-overlord";
+  const hubFallback = target.kind !== "project-overlord" && projectId !== null;
+  const noteFallback = target.kind !== "project-overlord" && target.note !== null;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
   const bugs = quickBugsPinForSquad(view);
@@ -293,31 +305,35 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         )} />}
         <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
-            <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>
-            {hubFallback && overlord && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
-            {overlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
+            <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
+            {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
+            {overlord && !isOverlord && <span className="shell-v2-right-chat-lanes" data-wrap title="The hub Overlord isn't running, so this chat goes to the lead named in the To line.">{target.label}</span>}
+            {isOverlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
             {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
               {chatClosed ? "Expand chat" : "Minimize chat"}
             </button>}
           </header>
           {overlord
             ? <>
-              <p className="shell-v2-right-chat-to">To: <strong>{hubFallback ? "hub Overlord" : "Overlord"}</strong>{hubFallback && " (this project has none)"}</p>
+              <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
-                  chatOnly pinDecisions compactOverlordChat
+                  chatOnly pinDecisions compactOverlordChat compactTarget={isOverlord ? undefined : target.label}
                   onSuccessor={onSuccessor ? (profileName, draft) => onSuccessor(overlord.id, profileName, draft) : undefined}
                   onChatDecisions={noteChatDecisions}
                   decisionFocus={decisionFocus?.agentId === overlord.id ? decisionFocus : undefined}
                   composerPrompts={canDecide && (
-                    <div className="shell-v2-right-prompts" role="group" aria-label="Overlord prompts">
+                    <div className="shell-v2-right-prompts" role="group" aria-label={isOverlord ? "Overlord prompts" : "Chat prompts"}>
                       {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
                         onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
                     </div>
                   )}
                 />
               </div></>
-            : <p role="status" className="shell-v2-right-chat-none">No Overlord running{projectId ? " for this project, and the hub has none either" : ""}, so there is no one to message here. Open a lane to chat with its lead.</p>}
+            : <div role="status" className="shell-v2-right-chat-none" data-testid="shell-v2-right-chat-none">
+              <p>To: <strong>nobody</strong> — hub Overlord isn't running and no lead is live, so there is no one to message.</p>
+              {onStartOverlord && startView && <button type="button" disabled={overlordBusy} onClick={() => void onStartOverlord(startView)}>{overlordBusy ? "Starting…" : "Start Overlord"}</button>}
+            </div>}
         </section>
       </div>}
     </aside>

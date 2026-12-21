@@ -198,7 +198,9 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 
 /* A recipient line is shown only where the header is hidden (compact drawer) or the transcript is minimized. */
 .shell-v2-right-chat-to { display: none; margin: 0; font-size: var(--t-small); color: var(--muted); }
-.shell-v2-right-stack[data-compact] .shell-v2-right-chat-to { display: block; }
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat-to, .shell-v2-right-chat-to[data-explicit] { display: block; }
+.shell-v2-right-chat-none { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0; font-size: var(--t-small); }
+.shell-v2-right-chat-none p { margin: 0; }
 .shell-v2-right-chat[data-minimized] .timeline,
 .shell-v2-right-chat[data-minimized] .shell-v2-right-prompts,
 .shell-v2-right-chat[data-minimized] .decision-sticky-stack { display: none; }

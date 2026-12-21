@@ -153,12 +153,12 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; phoneChat?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode; decisionFocus?: { id: string }; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; phoneChat?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; compactTarget?: string; composerPrompts?: ReactNode; decisionFocus?: { id: string }; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
 
-export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts, decisionFocus, onChatDecisions }: DrawerProps) {
+export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, compactTarget, composerPrompts, decisionFocus, onChatDecisions }: DrawerProps) {
   useTeams();
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const prov = providerSpec(agent.provider);
@@ -804,6 +804,7 @@ ${draft}`);
         onCancelQueued={cancelQueued}
         boringConfig={boringChat || compactOverlordChat || phoneChat ? boringCfg : undefined}
         compactOverlordChat={compactOverlordChat}
+        compactTarget={compactTarget}
         phoneChat={phoneChat}
         prompts={composerPrompts}
         onAskSecondModel={isRiffBot ? () => setCouncilOpen(true) : undefined}
