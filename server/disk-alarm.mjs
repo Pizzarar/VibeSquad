@@ -31,6 +31,7 @@ export const DISK_REARM_PCT = 25;
 const GB = 1024 ** 3;
 const SCRATCH_REARM_RATIO = 0.8;
 // idea-2844: a project's scratch-budget card is refiled at most once per day, and never while its card is still open.
+export const SWEEP_KICK_MS = 10 * 60_000;
 export const SCRATCH_REALERT_MS = 24 * 60 * 60_000;
 const SCRATCH_LOG_DELTA_RATIO = 0.05;
 const SCRATCH_LOG_DELTA_BYTES = 100 * 1024 ** 2;
@@ -301,7 +302,23 @@ export function createDiskAlarm({
   openScratchCard = async () => false, // (project) => Promise<boolean>: an owner-open scratch-budget card for the project exists
   realertMs = SCRATCH_REALERT_MS,
   lookupTimeoutMs = SCRATCH_LOOKUP_TIMEOUT_MS,
+  // idea-3134: alarms no longer file needs-you cards; they log a metric and ask the existing worktree/scratch autosweep
+  // (all its .vs-keep / live-cwd / dirty guards intact) to run a tick. Throttled so a standing alarm sweeps at most once per realertMs.
+  autosweep = null, // () => Promise<unknown>
 } = {}) {
+  let sweptAt = -Infinity;
+  async function kickSweep(reason) {
+    if (typeof autosweep !== "function") return;
+    const t = now();
+    if (t - sweptAt < SWEEP_KICK_MS) return;
+    sweptAt = t;
+    try {
+      await log("metric", `autosweep kicked: ${reason}`);
+      await autosweep();
+    } catch (e) {
+      console.warn(`[vibesquad] disk-alarm: autosweep failed: ${e?.message ?? e}`);
+    }
+  }
   const cardFiledAt = new Map(); // project -> ms of the last scratch-budget card this process filed
   const lookupFails = new Map(); // project -> consecutive open-card lookup failures
   const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
@@ -350,45 +367,13 @@ export function createDiskAlarm({
       overByProject.get(d.project).push(d);
     }
     for (const [project, exceeded] of overByProject) {
-      // idea-2844: one card per project. An open card (or a refile inside the floor) is updated by a metric, not duplicated.
-      let open = false;
-      try {
-        let timer;
-        const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("open scratch card lookup timed out")), lookupTimeoutMs); });
-        try {
-          open = await Promise.race([openScratchCard(project), timeout]);
-        } finally {
-          clearTimeout(timer);
-        }
-        lookupFails.delete(project);
-      } catch (e) {
-        const n = (lookupFails.get(project) ?? 0) + 1;
-        lookupFails.set(project, n);
-        console.warn(`[vibesquad] disk-alarm: open scratch card lookup failed (${n}x): ${e?.message ?? e}`);
-        // Fail closed for a few ticks (a duplicate card is the bug being fixed), but never stay silent for good:
-        // after SCRATCH_LOOKUP_MAX_FAILS in a row the floor alone decides, and a duplicate beats no alarm.
-        if (n < SCRATCH_LOOKUP_MAX_FAILS) continue;
-        open = false;
-      }
+      // idea-3134: no needs-you card (the owner's Review click errored and the cleanup is automatic). Metric only, then autosweep.
+      const sizes = exceeded.map((d) => `${d.name} bytes=${d.bytes}`).join(" ");
+      await log("metric", `scratch-budget exceeded (${project}): ${sizes}`);
       if (!shouldRun()) return;
-      const floored = t0 - (cardFiledAt.get(project) ?? -Infinity) < realertMs;
-      if (open || floored) {
-        const sizes = exceeded.map((d) => `${d.name} bytes=${d.bytes}`).join(" ");
-        await log("metric", `scratch-budget card ${open ? "open" : "recent"}, updated: ${sizes}`);
-        if (!shouldRun()) return;
-        for (const d of exceeded) scratchState.get(d.name).alarmed = true;
-        continue;
-      }
-      const fields = isSweepProject(project)
-        ? { kind: "action", action: { verb: "sweep-apply", args: { project } } }
-        : undefined;
-      const hint = fields ? "" : ". Run vs scratch list to review; pin with .vs-keep.";
-      // The fallback keeps a `project=` tag so the restart-safe matcher still finds a card whose list could not be formatted.
-      const text = formatTop(`Scratch budget exceeded (${project}):`, exceeded, NEEDS_YOU_MAX - hint.length) ?? `Scratch budget exceeded (${project})`;
-      await log("needs-you", text + hint, fields);
-      if (!shouldRun()) return;
-      cardFiledAt.set(project, t0);
       for (const d of exceeded) scratchState.get(d.name).alarmed = true;
+      await kickSweep(`scratch budget ${project}`);
+      if (!shouldRun()) return;
     }
   }
 
@@ -420,7 +405,9 @@ export function createDiskAlarm({
         console.warn(`[vibesquad] disk-alarm: top dirs failed: ${e?.message ?? e}`); // never blocks the alarm
       }
       if (!shouldRun()) return null;
-      await log("needs-you", formatTop(`${head} Biggest:`, dirs) ?? `${head} Free space or move worktrees/artifacts before it hits zero.`);
+      await log("metric", formatTop(`${head} Biggest:`, dirs) ?? head); // idea-3134: metric only, never a card
+      if (!shouldRun()) return null;
+      await kickSweep(`disk low ${drive}`);
       if (!shouldRun()) return null;
       st.alarmed = true; // only after the write succeeded: a failed log retries next tick
       raised = true;
