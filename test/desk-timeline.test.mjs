@@ -1,0 +1,346 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { createWriteStream, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { PNG } from "pngjs";
+import { transformSync } from "rolldown/utils";
+import { stationTabs } from "../src/stations/catalog.ts";
+import {
+  browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession,
+} from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const browserSkip = browserSkipReason({ pw, exe });
+const shotsDir = process.env.TIMELINE_SHOTS_DIR;
+const mockPath = process.env.TIMELINE_MOCK_PATH;
+
+async function loadTimelineModule() {
+  const moduleUrl = code => `data:text/javascript,${encodeURIComponent(code)}`;
+  const empty = moduleUrl("export {};");
+  const source = readFileSync(new URL("../src/ShellV2Timeline.tsx", import.meta.url), "utf8");
+  const { code } = transformSync("ShellV2Timeline.tsx", source, { lang: "tsx", jsx: { runtime: "automatic" } });
+  const imports = {
+    react: import.meta.resolve("react"),
+    "react/jsx-runtime": import.meta.resolve("react/jsx-runtime"),
+    "./boringBusts": moduleUrl('export const bustUrl = role => `/ui/busts/${role}.png`;'),
+    "./demoFlag": moduleUrl("export const DEMO = false;"),
+    "./drafts": moduleUrl("export const clearDraft = () => {}, getDraft = () => '', setDraft = () => {};"),
+    "./panes": moduleUrl("export const openAgent = () => {};"),
+    "./paseo": moduleUrl("export const sendMessage = async () => {};"),
+    "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
+    "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
+    "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
+    "./stations/project": moduleUrl("export const useStationProject = () => undefined;"),
+    "./teams": moduleUrl("export const countsAsNeedsYou = member => !!member.attention, isHiddenLane = (_team, lane) => lane.hidden === true;"),
+    "./userName": moduleUrl("export const useDeviceRole = () => 'owner', useLocalReadOnly = () => false;"),
+    "./shellV2Timeline.css": empty,
+  };
+  const rewritten = code.replace(/from "([^"]+)"/g, (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)
+    .replace(/import "([^"]+)";/g, (_match, id) => `import ${JSON.stringify(imports[id] ?? import.meta.resolve(id))};`);
+  return import(moduleUrl(rewritten));
+}
+
+const work = [
+  { workId: "dock", state: "done", waveNumber: 1, nextAction: "Docked panes", lane: "shell" },
+  { workId: "rail", state: "done", waveNumber: 2, nextAction: "Project rail", lane: "shell", dependencies: ["dock"] },
+  { workId: "timeline", state: "active", waveNumber: 3, nextAction: "Timeline page", lane: "shell", dependencies: ["rail"],
+    dispatch: { attempts: [{ agentId: "worker-1", profile: "Implement", outcome: "written" }, { agentId: "worker-1", profile: "Implement" }] },
+    spend: { usd: 1.25, tokens: 8200 }, spendingLimit: { maxUsd: 3 } },
+  { workId: "links", state: "queued", waveNumber: 4, nextAction: "Dependency links", lane: "track", dependencies: ["timeline"] },
+  { workId: "blocked-preview", state: "queued", waveNumber: 3, nextAction: "Preview gate", lane: "try", dependencies: ["timeline"] },
+  { workId: "replan", state: "queued", waveNumber: 6, nextAction: "Wave replan", lane: "track" },
+  { workId: "finished", state: "done", waveNumber: 1, nextAction: "Finished space card", lane: "complete" },
+].map(item => ({ project: "vibesquad", ...item }));
+const proposal = {
+  laneId: "track", authorizationState: "none", proposal: {
+    id: "light-theme", title: "Light theme", status: "open", revision: 1,
+    promise: { kind: "deliver", direction: "Apply semantic theme tokens", spendingLimit: { maxUsd: 2 } },
+  },
+};
+const registry = {
+  ...TEAMS_REGISTRY,
+  teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad" ? {
+    ...team,
+    lanes: [...team.lanes,
+      { id: "shell", name: "Cockpit shell" }, { id: "track", name: "Promise track" },
+      { id: "try", name: "Try" }, { id: "complete", name: "Complete space" }],
+  } : team),
+};
+const statusBody = { projects: { vibesquad: { waveNumber: 3, kickoffCount: 3 } }, work };
+const timelineRoutes = [
+  ["**/api/teams", route => route.fulfill({ json: registry })],
+  ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: statusBody })],
+  ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: new URL(route.request().url()).searchParams.has("pending")
+    ? { ok: true, items: [proposal] } : { ok: true, ...proposal } })],
+  ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [{
+    id: "timeline-hit", teamId: "vibesquad", intent: "apply", source: "owner-playtest",
+    text: "[Owner playtest]\nTimeline page drops connector", createdAt: "2026-12-20T20:00:00Z",
+    telemetry: { versionId: "timeline-preview" },
+  }] } })],
+];
+
+async function openTimeline(openPage, baseUrl, options = {}) {
+  const { page } = await openPage({
+    url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
+    contextOptions: { viewport: options.viewport ?? { width: 1920, height: 1080 }, colorScheme: options.theme ?? "dark" },
+    initScript: options.initScript ?? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+    routeHandlers: options.routes ?? timelineRoutes,
+    defaultTimeout: 10_000,
+  });
+  const station = page.getByTestId("shell-v2-timeline");
+  await station.waitFor();
+  await station.locator('[data-timeline-card="work:timeline"]').waitFor();
+  return { page, station };
+}
+
+test("Timeline derives waves, dependencies, lenses and empty/error-safe storage from live shapes", async () => {
+  const {
+    buildTimelineModel, readTimelineWaveOverrides, timelineBuildingAgents, timelineDependencies, timelineLensMatch,
+    timelineSpaceActivity, timelineUnblocks,
+  } = await loadTimelineModule();
+  const model = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [{ ...proposal, teamId: "vibesquad" }], views: [], hits: [{
+    id: "h1", title: "Timeline page drops connector", buildTag: "preview", createdAt: "2026-12-20T20:00:00Z",
+  }] });
+  const timeline = model.cards.find(card => card.id === "work:timeline");
+  const links = model.cards.find(card => card.id === "work:links");
+  const blocked = model.cards.find(card => card.id === "work:blocked-preview");
+  const later = model.cards.find(card => card.id === "work:replan");
+  assert.equal(timeline.wave, "now");
+  assert.equal(timeline.progress, 73);
+  assert.equal(timeline.hits.length, 1);
+  assert.equal(links.wave, "next");
+  assert.equal(later.wave, "later");
+  assert.equal(blocked.blocked, true, "Now work with an unfinished prerequisite is blocked");
+  assert.deepEqual(timelineDependencies(links, model.cards).map(card => card.id), ["work:timeline"]);
+  assert.ok(timelineUnblocks(timeline, model.cards).some(card => card.id === "work:links"));
+  assert.equal(timelineLensMatch("issues", timeline), true);
+  assert.equal(timelineLensMatch("blocked", blocked), true);
+  assert.equal(timelineLensMatch("planned", links), true);
+  assert.equal(timelineLensMatch("needs", model.cards.find(card => card.slot.state === "proposed")), true);
+  assert.equal(timelineBuildingAgents(model.cards), 1);
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "shell")).label, "1 building");
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "track")).state, "needs");
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "try")).state, "blocked");
+
+  const quiet = buildTimelineModel({
+    status: { ...statusBody, work: work.map(item => item.workId === "timeline" ? {
+      ...item, dispatch: { attempts: [{ agentId: "worker-1", profile: "Implement", outcome: "passed" }] },
+    } : item) },
+    projectId: "vibesquad", pending: [], views: [],
+  });
+  assert.equal(quiet.cards.find(card => card.id === "work:timeline").status, "building", "Scheduler state stays active");
+  assert.equal(timelineBuildingAgents(quiet.cards), 0, "No live dispatch means no active building pulse");
+  assert.equal(timelineSpaceActivity(quiet.spaces.find(space => space.id === "shell")).state, "idle");
+
+  const replanned = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [], views: [], overrides: { "work:links": "now", "work:timeline": "later" } });
+  assert.equal(replanned.cards.find(card => card.id === "work:links").wave, "now");
+  assert.equal(replanned.cards.find(card => card.id === "work:timeline").wave, "now", "Active work cannot be replanned away from Now");
+  assert.equal(replanned.cards.find(card => card.id === "work:links").blocked, true);
+
+  const empty = buildTimelineModel({ status: null, projectId: "vibesquad", pending: [], views: [] });
+  assert.deepEqual(empty.cards, []);
+  assert.deepEqual(empty.spaces, []);
+  assert.deepEqual(readTimelineWaveOverrides({ getItem: () => "not json" }, "vibesquad"), {});
+  assert.deepEqual(readTimelineWaveOverrides({ getItem: () => JSON.stringify({ "work:a": "next", "work:b": "shipped", "work:c": 4 }) }, "VibeSquad"), { "work:a": "next" });
+});
+
+test("Timeline registration is a scoped station with no shell/track/rail overlap", () => {
+  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "direction", "timeline", "storybook"]);
+  assert.equal(stationTabs.find(tab => tab.id === "timeline").n, 16);
+  const descriptor = readFileSync(new URL("../src/stations/timeline.ts", import.meta.url), "utf8");
+  const builtins = readFileSync(new URL("../src/stations/builtins.ts", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../src/ShellV2Timeline.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/shellV2Timeline.css", import.meta.url), "utf8");
+  assert.match(descriptor, /export const timelineStation: StationDescriptor/);
+  assert.match(builtins, /timelineStation/);
+  assert.doesNotMatch(source, /boring\.css|ShellV2ProjectRail|BoringShellV2|ShellV2TransportBar/);
+  assert.doesNotMatch(source, /Fake data|seedCards|Docked panes|Timeline page drops connector/);
+  assert.match(css, /\.tl-links \{[^}]*pointer-events: none/);
+  assert.match(css, /grid-template-columns: minmax\(0, 1fr\) 318px/);
+  assert.match(css, /\.tl-top \{[^}]*min-height: 52px/);
+  assert.match(css, /--tl-sky: #6cc4ff/);
+  assert.match(css, /html\[data-theme="light"\] \.shell-v2-timeline \{[^}]*--tl-sky: #0b6aa8/);
+});
+
+test("Timeline lenses, elastic focus, inspector selection, local replan and Undo work live", { timeout: 90_000, skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page, station } = await openTimeline(openPage, baseUrl);
+    assert.equal(await station.locator(".tl-lens").count(), 7);
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "1 building");
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "1 building");
+    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Idle");
+    assert.equal(await station.locator('[data-space-row="track"] .tl-space-activity').innerText(), "Needs you");
+    assert.equal(await station.locator('[data-space-row="try"] .tl-space-activity').innerText(), "Blocked");
+    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^1 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
+    assert.equal(await page.getByText("Fake data", { exact: true }).count(), 0);
+    await station.locator('.tl-lens[data-lens="building"]').click();
+    assert.deepEqual(await station.locator('.tl-card[data-lens-match="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.timelineCard)), ["work:timeline"]);
+    await station.locator('.tl-lens[data-lens="issues"]').click();
+    assert.deepEqual(await station.locator('.tl-card[data-lens-match="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.timelineCard)), ["work:timeline"]);
+    await station.locator('.tl-lens[data-lens="all"]').click();
+
+    const before = await station.evaluate(node => node.style.getPropertyValue("--cols"));
+    await station.locator(".tl-column-head").nth(2).click();
+    assert.notEqual(await station.evaluate(node => node.style.getPropertyValue("--cols")), before);
+    assert.equal(await station.locator('[data-timeline-card="work:links"]').getAttribute("data-density"), "block");
+    assert.equal(await station.locator('[data-timeline-card="work:timeline"]').getAttribute("data-density"), "chip");
+
+    await station.locator('[data-space-row="shell"] .tl-space').click();
+    assert.equal(await station.locator(".tl-inspector-head strong").innerText(), "Cockpit shell");
+    await station.locator('[data-timeline-card="work:links"]').click();
+    assert.equal(await station.locator(".tl-inspector-head strong").innerText(), "Dependency links");
+    assert.equal(await station.locator(".tl-fact").count(), 4);
+    assert.equal(await station.locator(".tl-related").filter({ hasText: "Waits on · 1" }).getByText("Timeline page", { exact: true }).count(), 1);
+
+    await station.getByRole("button", { name: "◂ Pull earlier" }).click();
+    assert.equal(await station.locator('[data-timeline-card="work:links"]').evaluate(node => node.closest(".tl-cell").dataset.column), "now");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("vs.timeline.waves.v1:vibesquad"))["work:links"]), "now");
+    await station.getByRole("button", { name: "Undo", exact: true }).waitFor();
+    await station.getByRole("button", { name: "Undo", exact: true }).click();
+    assert.equal(await station.locator('[data-timeline-card="work:links"]').evaluate(node => node.closest(".tl-cell").dataset.column), "next");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("vs.timeline.waves.v1:vibesquad"))["work:links"]), undefined);
+
+    await station.getByRole("button", { name: "Push later ▸" }).click();
+    assert.equal(await station.locator('[data-timeline-card="work:links"]').evaluate(node => node.closest(".tl-cell").dataset.column), "later");
+    await station.getByRole("button", { name: "Undo", exact: true }).click();
+    await station.getByRole("button", { name: "Open in Try" }).click();
+    await page.getByTestId("shell-v2-station-panel").waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("shell-v2-station-strip").getByRole("button", { name: "Try", exact: true }).getAttribute("aria-pressed"), "true");
+    await page.getByTestId("shell-v2-station-strip").getByRole("button", { name: "Timeline", exact: true }).click();
+    await page.getByTestId("shell-v2-timeline").waitFor();
+
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  });
+});
+
+test("Timeline dependency overlay, completed-space fold, approval control and Overlord prefill stay live", { timeout: 90_000, skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page, station } = await openTimeline(openPage, baseUrl);
+    assert.equal(await station.locator(".tl-links > path").count(), 0);
+    await station.locator('[data-timeline-card="work:timeline"]').click();
+    await station.locator(".tl-links > path").first().waitFor({ state: "attached" });
+    assert.ok(await station.locator(".tl-links > path").count() > 0);
+    assert.equal(await station.locator(".tl-links").evaluate(node => getComputedStyle(node).pointerEvents), "none");
+    const selectedCount = await station.locator(".tl-links > path").count();
+    await station.locator(".tl-link-toggle").getByRole("button", { name: "All", exact: true }).click();
+    assert.ok(await station.locator(".tl-links > path").count() >= selectedCount);
+
+    assert.equal(await station.locator('[data-timeline-card="work:finished"]').count(), 0);
+    const complete = station.locator(".tl-complete-band").getByRole("button", { name: /Complete · 1 space/ });
+    await complete.click();
+    assert.equal(await complete.getAttribute("aria-expanded"), "true");
+    await station.locator('[data-timeline-card="work:finished"]').waitFor();
+    assert.equal(await station.locator('[data-space-row="complete"] .tl-space-activity').innerText(), "Idle");
+
+    await station.locator('[data-timeline-card="proposal:vibesquad:track:light-theme"]').click();
+    const approve = station.getByRole("button", { name: "Approve Promise", exact: true });
+    await approve.waitFor();
+    assert.equal(await approve.isDisabled(), false);
+    let authorizations = 0;
+    await page.route("**/__vibesquad/proposals/authorize", route => {
+      authorizations += 1;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await approve.click();
+    const dialog = page.getByRole("dialog", { name: "Approve Promise" });
+    const apply = dialog.getByTestId("proposal-apply-btn");
+    await apply.waitFor();
+    await page.clock.install();
+    await apply.click();
+    await dialog.getByTestId("proposal-apply-undo").click();
+    await page.clock.runFor(8100);
+    assert.equal(authorizations, 0, "Undo cancels the reversible approval before it posts");
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await station.locator(".tl-quick").getByRole("button", { name: "Where are we?", exact: true }).click();
+    await station.getByText("Prefilled Overlord chat with this Timeline selection.").waitFor();
+    const draft = page.getByPlaceholder("Steer Overlord");
+    await draft.waitFor();
+    assert.match(await draft.inputValue(), /Where are we\?[\s\S]*Timeline context: Light theme/);
+  });
+});
+
+test("Timeline handles no cards, malformed local plans and refresh failure without fake content", { timeout: 90_000, skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const routes = [
+      ["**/api/teams", route => route.fulfill({ json: registry })],
+      ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
+      ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+      ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } })],
+    ];
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.waves.v1:vibesquad", "broken");',
+      routeHandlers: routes,
+    });
+    const station = page.getByTestId("shell-v2-timeline");
+    await station.getByText("No live Promise cards in this project.").waitFor();
+    assert.equal(await station.locator(".tl-card").count(), 0);
+    assert.equal(await station.locator(".tl-links > path").count(), 0);
+    assert.equal(await station.locator(".tl-inspector-head strong").innerText(), "Whole project");
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "0 building · quiet");
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "false");
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("aria-label"), "Nothing building · lanes idle");
+    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^0 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
+    const spaceRows = station.locator("[data-space-row]");
+    assert.equal(await station.locator("[data-space-row] .tl-space-activity").count(), await spaceRows.count(), "Every visible Space row has an activity badge");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').getAttribute("data-activity"), "idle");
+    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ status: 503 }));
+    await page.reload();
+    await station.getByText("Promise progress could not refresh.").waitFor();
+    await station.getByRole("button", { name: "Retry", exact: true }).waitFor();
+  });
+});
+
+test("Capture 2560px Timeline dark/light and side-by-side mock comparisons", {
+  timeout: 180_000,
+  skip: browserSkip || (!shotsDir || !mockPath ? "set TIMELINE_SHOTS_DIR and TIMELINE_MOCK_PATH to capture comparisons" : false),
+}, async t => {
+  mkdirSync(shotsDir, { recursive: true });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) {
+      const { page, station } = await openTimeline(openPage, baseUrl, {
+        viewport: { width: 2560, height: 1369 }, theme,
+      });
+      await station.locator(".tl-project-summary > strong").waitFor();
+      await station.locator(".tl-link-toggle").getByRole("button", { name: "All", exact: true }).click();
+      await station.locator(".tl-links > path").first().waitFor({ state: "attached" });
+      const livePath = join(shotsDir, `timeline-live-${theme}-2560x1369.png`);
+      await page.screenshot({ path: livePath, animations: "disabled" });
+
+      const { page: mock } = await openPage({
+        url: `${baseUrl}/timeline-mock.html`,
+        routes: null,
+        routeHandlers: [["**/timeline-mock.html", route => route.fulfill({ contentType: "text/html", body: readFileSync(mockPath, "utf8") })]],
+        contextOptions: { viewport: { width: 2560, height: 1369 }, reducedMotion: "reduce" },
+        defaultTimeout: 10_000,
+      });
+      await mock.locator("#rows .row").first().waitFor();
+      if (theme === "light") await mock.getByRole("button", { name: "Light", exact: true }).click();
+      const mockShot = join(shotsDir, `timeline-mock-${theme}-2560x1369.png`);
+      await mock.screenshot({ path: mockShot, animations: "disabled" });
+      const livePng = PNG.sync.read(readFileSync(livePath));
+      const mockPng = PNG.sync.read(readFileSync(mockShot));
+      assert.deepEqual([livePng.width, livePng.height], [2560, 1369]);
+      assert.deepEqual([mockPng.width, mockPng.height], [2560, 1369]);
+      const comparison = new PNG({ width: 5120, height: 1369 });
+      PNG.bitblt(livePng, comparison, 0, 0, 2560, 1369, 0, 0);
+      PNG.bitblt(mockPng, comparison, 0, 0, 2560, 1369, 2560, 0);
+      const comparisonPath = join(shotsDir, `timeline-compare-${theme}-5120x1369.png`);
+      await new Promise((resolve, reject) => {
+        const output = createWriteStream(comparisonPath);
+        output.on("finish", resolve);
+        output.on("error", reject);
+        comparison.pack().pipe(output);
+      });
+      t.diagnostic(`${theme}: ${livePath}; ${mockShot}; ${comparisonPath}`);
+    }
+  });
+});

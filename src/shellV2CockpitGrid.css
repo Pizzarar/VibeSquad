@@ -106,9 +106,14 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   line-height: 1.1;
 }
 .shell-v2-build-timeline h2 span { color: var(--build-queued); }
+html[data-vibe="boring"] .shell-v2-build-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
 .shell-v2-build-presence {
   display: flex;
-  flex: none;
   align-items: center;
   gap: 7px;
   min-height: 30px;
@@ -219,7 +224,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   color: var(--text-2);
   font-size: 12px;
 }
-.shell-v2-build-flow-empty button {
+html[data-vibe="boring"] .shell-v2-build-status-actions > button {
   min-height: 26px;
   padding: 2px 10px;
   border: 1px solid var(--build-gated);

@@ -69,7 +69,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
           return route.fulfill({ json: { ok: true } });
         }],
       ],
-      url: baseUrl + "/?team=vibesquad&focus=1",
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Ausage",
     });
 
     const chat = page.getByRole("region", { name: "Overlord chat" });
@@ -150,10 +150,11 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     const directionBadge = direction.locator(".shell-v2-decide-count");
     await directionBadge.getByText("3", { exact: true }).waitFor();
     assert.equal(await needs.locator(".shell-v2-right-count").innerText(), "3");
-    await center.getByTestId("shell-v2-inspector").waitFor();
+    const usagePanel = panel.and(page.getByRole("region", { name: "Usage", exact: true }));
+    await usagePanel.waitFor();
     await direction.click();
     await panel.getByTestId("boring-decision-desk").waitFor();
-    assert.equal(await center.getByTestId("shell-v2-inspector").count(), 0);
+    assert.equal(await usagePanel.count(), 0);
     await panel.getByText(independent.ask, { exact: true }).waitFor();
     assert.equal(await panel.locator(".boring-decision-squad-label > span").first().innerText(), "Project");
     assert.equal(await panel.getByText(log.ask, { exact: true }).count(), 0);
@@ -183,7 +184,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
           await page.keyboard.press("Escape");
           await page.locator(".shell-v2-cockpit-stations summary").click();
           await direction.click();
-        } else if (!await panel.isVisible()) {
+        } else if (await direction.getAttribute("aria-pressed") !== "true") {
           await direction.click();
         }
         active = panel;

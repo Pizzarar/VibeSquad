@@ -5,10 +5,13 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   --rail-text: #eceafa;
   --rail-label: #b6bad8;
   --rail-muted: #a6add2;
-  --rail-mint: #5fe3c0;
-  --rail-amber: #f5d76e;
+  --rail-mint: #5fffd0;
+  --rail-accent: #b9a2ff;
+  --rail-accent-bg: #2a2350;
+  --rail-on-accent: #0e0f1d;
+  --rail-amber: #fbbf24;
   --rail-canvas: #0e0f1d;
-  --rail-on-amber: #0e0f1d;
+  --rail-on-amber: #211500;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -27,8 +30,11 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
   --rail-text: #17152b;
   --rail-label: #3d3a5c;
   --rail-muted: #57547c;
-  --rail-mint: #0a7a63;
-  --rail-amber: #8a5a00;
+  --rail-mint: #008a68;
+  --rail-accent: #5b3fc4;
+  --rail-accent-bg: #e6defc;
+  --rail-on-accent: #fff;
+  --rail-amber: #b45309;
   --rail-canvas: #e4e1f1;
   --rail-on-amber: #fff;
 }
@@ -60,6 +66,7 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
 }
 .shell-v2-rail-end { flex: none; width: 1px; height: 1px; }
 .shell-v2-rail-logo {
+  --rail-mark-detail: #f4f0ff;
   display: grid;
   place-items: center;
   flex: none;
@@ -67,6 +74,7 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
   height: 40px;
   margin-block: 8px 4px;
 }
+html[data-vibe="boring"][data-theme="light"] .shell-v2-rail-logo { --rail-mark-detail: #12101f; }
 html[data-vibe="boring"] .shell-v2-rail-projects button {
   display: flex;
   flex: none;
@@ -86,8 +94,8 @@ html[data-vibe="boring"] .shell-v2-rail-projects button {
 }
 html[data-vibe="boring"] .shell-v2-rail-projects button:hover { background: var(--rail-hover); }
 html[data-vibe="boring"] .shell-v2-rail-projects button[aria-current="true"] {
-  background: var(--rail-selected);
-  border-color: var(--rail-line);
+  background: color-mix(in srgb, var(--rail-mint) 10%, var(--rail-selected));
+  border-color: color-mix(in srgb, var(--rail-mint) 45%, var(--rail-line));
   color: var(--rail-text);
   box-shadow: inset 3px 0 0 var(--rail-mint);
 }
@@ -101,9 +109,9 @@ html[data-vibe="boring"] .shell-v2-rail-icon {
   place-items: center;
   width: 36px;
   height: 36px;
-  border: 1px solid var(--rail-line);
+  border: 1px solid currentColor;
   border-radius: 7px;
-  background: #12101f;
+  background: color-mix(in srgb, currentColor 16%, #12101f);
 }
 .shell-v2-project-rail button[data-state="asleep"] .shell-v2-rail-icon { filter: saturate(.25); }
 .shell-v2-rail-initial {
@@ -112,8 +120,10 @@ html[data-vibe="boring"] .shell-v2-rail-icon {
   width: 26px;
   height: 26px;
   border-radius: 4px;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 18%);
   font-size: 17px;
   font-weight: 750;
+  letter-spacing: -.02em;
 }
 html[data-vibe="boring"] .shell-v2-rail-dot {
   position: absolute;
@@ -135,11 +145,14 @@ html[data-vibe="boring"] .shell-v2-rail-badge {
   place-items: center;
   min-width: 17px;
   height: 17px;
-  padding-inline: 4px;
+  padding-inline: 2px;
+  border: 2px solid var(--rail-canvas);
   border-radius: 9px;
   background: var(--rail-amber);
   color: var(--rail-on-amber);
+  font-size: 11px;
   font-weight: 750;
+  line-height: 1;
 }
 .shell-v2-rail-name {
   display: -webkit-box;
@@ -181,6 +194,18 @@ html[data-vibe="boring"] .shell-v2-rail-utilities :is(a, button, summary):hover 
   background: var(--rail-selected);
   color: var(--rail-text);
 }
+html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-new-project {
+  min-height: 34px;
+  border-color: var(--rail-accent);
+  background: var(--rail-accent-bg);
+  color: var(--rail-accent);
+  font-weight: 700;
+  line-height: 1.15;
+}
+html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-new-project:hover {
+  background: var(--rail-accent);
+  color: var(--rail-on-accent);
+}
 .shell-v2-rail-utilities summary::-webkit-details-marker { display: none; }
 html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-badge { inset-inline-end: -4px; }
 .shell-v2-rail-utilities p {
@@ -215,7 +240,14 @@ html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-badge { inset-i
   outline-offset: -2px;
 }
 
-.shell-v2-rail-folder[data-asleep] .shell-v2-rail-folder-tile { color: var(--rail-muted); }
+.shell-v2-rail-folder[data-asleep] {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--rail-hover) 40%, var(--rail-canvas));
+}
+.shell-v2-rail-folder[data-asleep] .shell-v2-rail-folder-tile {
+  background: color-mix(in srgb, var(--rail-selected) 55%, var(--rail-canvas));
+  color: var(--rail-muted);
+}
 .shell-v2-rail-folder-toggle[data-active-child] { box-shadow: inset 3px 0 var(--rail-mint); }
 .shell-v2-rail-folder-tile {
   display: grid;
@@ -250,7 +282,7 @@ html[data-vibe="boring"] .shell-v2-rail-utilities .shell-v2-rail-badge { inset-i
 
 .shell-v2-rail-members { padding: 0 3px 3px 7px; }
 .shell-v2-rail-members .shell-v2-rail-project { width: 100%; }
-.shell-v2-rail-project button[data-state="asleep"] .shell-v2-rail-icon { opacity: .65; }
+.shell-v2-project-rail button[data-state="asleep"] :is(.shell-v2-rail-name, .shell-v2-rail-state) { color: var(--rail-muted); }
 html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-action {
   position: absolute;
   inset: 1px 1px auto auto;

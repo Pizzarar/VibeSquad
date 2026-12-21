@@ -19,7 +19,7 @@ const logo = ["aaaaaaaa", "a......a", "a.w..w.a", "a.w..w.a", "a......a", "a.www
 function RailMark({ rows, color, size }: { rows: readonly string[]; color: string; size: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 8 8" shapeRendering="crispEdges" aria-hidden="true">
-      {Object.entries({ a: color, w: "#f4f0ff", d: "#12101f" }).map(([pixel, fill]) => (
+      {Object.entries({ a: color, w: "var(--rail-mark-detail, #f4f0ff)", d: "#12101f" }).map(([pixel, fill]) => (
         <path key={pixel} fill={fill} d={rows.flatMap((row, y) => [...row].map((cell, x) =>
           cell === pixel ? `M${x} ${y}h1v1h-1z` : "")).join("")} />
       ))}
@@ -244,7 +244,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
             list.current?.querySelectorAll<HTMLButtonElement>("[data-rail-project]")[next]?.focus();
           }}>
           <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
-            <span className="shell-v2-rail-icon">
+            <span className="shell-v2-rail-icon" style={{ color }}>
               {mark ? <RailMark rows={mark} color={color} size={26} /> :
                 <span className="shell-v2-rail-initial" style={{ backgroundColor: color, color: inkFor(color) }}>
                   {initials(name)}
@@ -265,7 +265,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   return (
     <nav className="shell-v2-project-rail" aria-label="Projects"
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(null); }}>
-      <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="#b9a2ff" size={32} /></span>
+      <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="var(--rail-accent)" size={32} /></span>
       <div className="shell-v2-rail-scroll" data-more-below={moreBelow || undefined}>
         <div className="shell-v2-rail-projects" ref={list}>
           {topLevel.map(renderProject)}
@@ -331,8 +331,9 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
         </form>
       </dialog>}
       <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
-        {onNewProject && <button type="button" title="New project" aria-label="New project"
-          data-testid="shell-v2-new-project-btn" onClick={onNewProject}>+ New</button>}
+        {onNewProject && <button type="button" className="shell-v2-rail-new-project" title="New project"
+          aria-label="New project" aria-haspopup="dialog" data-testid="shell-v2-new-project-btn"
+          onClick={onNewProject}>+ New project</button>}
         {canEdit && <button type="button" onClick={() => openDialog({ kind: "create" })}>+ New folder</button>}
         {canEdit && <RailDecide count={decideCount} />}
         <details ref={phoneHint}

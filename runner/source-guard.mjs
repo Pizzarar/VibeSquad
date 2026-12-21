@@ -804,17 +804,51 @@ export function toolCommandText(tool) {
   return typeof raw === 'string' && raw.trim() ? raw : null;
 }
 
-export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
+export function toolPaths(tool) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
+  return [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
+    ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
+    ...(Array.isArray(tool?.locations) ? tool.locations.map(l => l?.path) : []),
+    ...(Array.isArray(tool?.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])];
+}
+
+export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
   const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
   if (name === 'Bash' || name === 'PowerShell' || name === 'execute') {
     return sourceCommandRefusal(toolCommandText(tool), { cwd, env, powershell: name === 'PowerShell', check });
   }
   if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
-  return check(cwd, [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
-    ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
-    ...(Array.isArray(tool.locations) ? tool.locations.map(l => l?.path) : []),
-    ...(Array.isArray(tool.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])]);
+  return check(cwd, toolPaths(tool));
+}
+
+// An explicit Grok Lead uses the ACP kind for both validation and R17 enforcement. A tool's programmatic name cannot
+// bypass the destination checks, and an unknown or omitted kind fails closed even when its input carries a path.
+export function grokLeadToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
+  if (!tool || typeof tool !== 'object' || !Object.hasOwn(tool, 'kind') || tool.kind === undefined) {
+    return 'Grok Lead refused an unknown or missing tool kind';
+  }
+  const kind = reviewToolKind(tool);
+  if (['read', 'search', 'think', 'fetch'].includes(kind)) return null;
+  if (kind === 'execute') {
+    const command = toolCommandText(tool);
+    if (!command) return 'Grok Lead refused an execute request with no readable command';
+    return sourceCommandRefusal(command, { cwd, env, powershell: String(tool.kind).trim().toLowerCase() === 'powershell', check });
+  }
+  if (kind === 'move') {
+    const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
+    const fields = ['source', 'from', 'old_path', 'oldPath', 'src', 'source_path', 'sourcePath',
+      'destination', 'dest', 'to', 'new_path', 'newPath', 'dst', 'target', 'destination_path', 'destinationPath', 'target_path', 'targetPath'];
+    const paths = [...new Set([...toolPaths(tool), ...fields.map(field => input?.[field])]
+      .filter(p => typeof p === 'string' && p.trim()).map(p => p.trim()))];
+    if (paths.length < 2) return 'Grok Lead refused a move request with no usable destination path (both endpoints required)';
+    return check(cwd, paths);
+  }
+  if (['edit', 'write', 'delete'].includes(kind)) {
+    const paths = toolPaths(tool);
+    if (!paths.some(p => typeof p === 'string' && p.trim())) return 'Grok Lead refused a write request with no usable destination path';
+    return check(cwd, paths);
+  }
+  return 'Grok Lead refused an unknown or missing tool kind';
 }
 
 /** idea-2832: a Review / UX Review worker (any family) or a read-only worker (Grok Review/Pre-check): VS_GIT_READ_ONLY=1

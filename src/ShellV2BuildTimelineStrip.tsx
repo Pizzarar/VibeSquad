@@ -248,13 +248,16 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
         <span className="shell-v2-build-eyebrow">Build flow</span>
         <h2>Active <span aria-hidden="true">→</span> Queued <span aria-hidden="true">→</span> Gated</h2>
       </div>
-      <div className="shell-v2-build-presence" data-quiet={!model.loading && model.building === 0 || undefined}
-        data-testid="shell-v2-build-presence" role="status" aria-live="polite">
-        <span className="shell-v2-build-presence-dot" aria-hidden="true" />
-        <strong>{model.loading ? "Build status unavailable" : model.building === 0
-          ? "0 building · lanes idle"
-          : `${model.building} building`}</strong>
-        {!model.loading && model.building > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
+      <div className="shell-v2-build-status-actions">
+        <div className="shell-v2-build-presence" data-quiet={!model.loading && model.building === 0 || undefined}
+          data-testid="shell-v2-build-presence" role="status" aria-live="polite">
+          <span className="shell-v2-build-presence-dot" aria-hidden="true" />
+          <strong>{model.loading ? "Build status unavailable" : model.building === 0
+            ? "0 building · lanes idle"
+            : `${model.building} building`}</strong>
+          {!model.loading && model.building > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
+        </div>
+        {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
       </div>
     </header>
     {model.nodes.length ? <ol className="shell-v2-build-flow" aria-label="Active, queued and gated slices">
@@ -272,7 +275,6 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
       </li>)}
     </ol> : <div className="shell-v2-build-flow-empty">
       <span>{model.loading ? "No scheduler snapshot yet." : "No active, queued, or gated slices."}</span>
-      {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
     </div>}
   </section>;
 }

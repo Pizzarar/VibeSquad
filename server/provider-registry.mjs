@@ -874,6 +874,8 @@ const providerEntries = {
     // Unified 2.0.21 offers default, plan and ask. Review/Pre-check run default (shell on) under the owner's 12-18
     // posture (idea-2839); readOnlyModes (ask) still fail closed: confirmed mode, every ACP permission denied.
     readOnlyWorker: true,
+    // idea-2976: allow explicit-pin Lead evaluation while keeping readOnlyWorker: true for workers and keeping grok out of ROLE_PROVIDER_CHAINS.lead and COORDINATOR_PROFILES.
+    allowExplicitLead: true,
     roleModes: { review: "default", "pre-check": "default" },
     readOnlyModes: ["ask"],
     modes: [["default", "Default", ""], ["ask", "Ask", ""]],
@@ -1329,7 +1331,13 @@ export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_
   if (isRegionGated(model)) return false;
   if (!tier && role === "worker") return true;
   if (pool === GROK_SUB_POOL) {
-    if (!Object.hasOwn(PROVIDERS.grok.roleModes, role) || !grokBuildModelId(model)) return false;
+    if (!grokBuildModelId(model)) return false;
+    // idea-2976: explicit-pin Lead evaluation only (automaticRung still rejects lead, so default Lead routing never picks grok).
+    if (role === "lead" && PROVIDERS.grok.allowExplicitLead) {
+      const row = routingRow(pool, model);
+      return row?.pool === pool && row.status === "active";
+    }
+    if (!Object.hasOwn(PROVIDERS.grok.roleModes, role)) return false;
     // Shadow picks are normal-stakes only. A pin cannot grant a Tier A rung.
     if (tier === "top") return automaticRung(pool, tier, role, model);
     if (role === "review" && tier !== "mid") return false;

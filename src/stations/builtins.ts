@@ -11,10 +11,12 @@ import { releaseStation } from "./release";
 import { soundStation } from "./sound";
 import { squadStation } from "./squad";
 import { storybookStation } from "./storybook";
+import { timelineStation } from "./timeline";
 import { usageStation } from "./usage";
 import { wireframeStation } from "./wireframe";
 
 [
+  timelineStation,
   storybookStation,
   blueprintStation,
   darkroomStation,

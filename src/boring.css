@@ -3249,6 +3249,207 @@ html[data-vibe="boring"] .boring-owner-git-refs dd {
   overflow-wrap: anywhere;
 }
 
+/* Cockpit S3: compact Promise summary, zoom slots, and a spacious, saturated transport readout. */
+html[data-vibe="boring"] .boring-app[data-cockpit] {
+  --cockpit-active: #63b3ff;
+  --cockpit-queued: #b59aff;
+  --cockpit-warning: #ffd166;
+  --cockpit-ok: #4fe0b0;
+  --cockpit-error: #ff7f93;
+  --cockpit-on-ok: #071b15;
+}
+html[data-vibe="boring"][data-theme="light"] .boring-app[data-cockpit] {
+  --cockpit-active: #006ba8;
+  --cockpit-queued: #6b3fc5;
+  --cockpit-warning: var(--st-attn);
+  --cockpit-ok: #00775f;
+  --cockpit-error: #b9234f;
+  --cockpit-on-ok: #ffffff;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track {
+  --track-landed: var(--cockpit-ok);
+  --track-building: var(--cockpit-active);
+  --track-review: var(--cockpit-queued);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px 8px 6px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile {
+  box-sizing: border-box;
+  padding: 3px 7px 4px;
+  line-height: 1.2;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile > span { font-size: 11px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile > b { font-size: 15px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile[data-metric="Built"] b { color: var(--cockpit-ok); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile[data-metric="Scope"] b { color: var(--cockpit-warning); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile[data-metric="Live"] b { color: var(--cockpit-active); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track > .shell-v2-slots {
+  box-sizing: border-box;
+  min-height: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row {
+  --sc: var(--text-3);
+  --slot-accent: var(--sc);
+  box-sizing: border-box;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="landed"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="ready"] { --sc: var(--cockpit-ok); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="active"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Running"] { --sc: var(--cockpit-active); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="queued"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="later"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="parked"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-review] { --sc: var(--cockpit-queued); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="blocked"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Error"] { --sc: var(--cockpit-error); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="proposed"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="held"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Needs you"] { --sc: var(--cockpit-warning); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row::before {
+  width: 4px;
+  background: var(--sc);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-chip {
+  background: color-mix(in srgb, var(--sc) 8%, var(--surface-1));
+  color: var(--sc);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments[data-expanded] { height: 22px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments > span { min-width: 0; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments [data-tone="wait"] {
+  border-color: var(--cockpit-queued);
+  background: color-mix(in srgb, var(--cockpit-queued) 18%, var(--surface-sunken));
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments [data-tone="review"] {
+  box-shadow: 0 3px 0 -1px color-mix(in srgb, var(--cockpit-queued) 18%, transparent);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track button.shell-v2-approve,
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track button.shell-v2-approve:hover:not(:disabled) {
+  min-height: 28px;
+  border-color: var(--cockpit-ok);
+  background: var(--cockpit-ok);
+  color: var(--cockpit-on-ok);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-header[data-cockpit] {
+  box-sizing: border-box;
+  min-height: 52px;
+  padding-block: 2px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-header[data-cockpit] .shell-v2-title strong { font-size: 16px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-project-state[data-state="building"] {
+  background: color-mix(in srgb, var(--cockpit-active) 14%, var(--surface-1));
+  color: var(--cockpit-active);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-bar {
+  flex: none;
+  gap: 12px;
+  min-height: 48px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-controls {
+  flex: none;
+  gap: 4px;
+  padding: 3px;
+  border-color: color-mix(in srgb, var(--cockpit-active) 35%, var(--border));
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-transport-controls > button,
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-transport-controls .shell-v2-hold-button {
+  min-block-size: 36px;
+  padding-inline: 10px;
+  font-size: 13px;
+  line-height: 18px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame [data-testid="shell-v2-ship-wave"] {
+  border-color: var(--cockpit-active);
+  background: color-mix(in srgb, var(--cockpit-active) 10%, var(--surface-1));
+  color: var(--cockpit-active);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-hold-button:not(:disabled) {
+  border-color: var(--st-attn);
+  background: color-mix(in srgb, var(--cockpit-warning) 14%, var(--surface-1));
+  color: var(--cockpit-warning);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] [aria-checked="true"] > .shell-v2-transport-switch { color: var(--cockpit-ok); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-switch {
+  width: 34px;
+  height: 18px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-metrics {
+  flex: none;
+  gap: 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-rate,
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend,
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due {
+  flex: none;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-rate {
+  gap: 7px;
+  font-size: 13px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-vu { height: 18px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-vu i {
+  width: 4px;
+  background: color-mix(in srgb, var(--text-3) 42%, var(--surface-1));
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-vu i[data-lit] {
+  background: var(--cockpit-ok);
+  box-shadow: none;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-vu i:nth-last-child(-n+2)[data-lit] { background: var(--cockpit-warning); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend {
+  box-sizing: border-box;
+  height: 34px;
+  gap: 8px;
+  padding: 0 12px;
+  border-color: color-mix(in srgb, var(--cockpit-warning) 48%, var(--border));
+  font-size: 13px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress {
+  display: block;
+  flex: none;
+  width: 48px;
+  height: 8px;
+  border-color: color-mix(in srgb, var(--cockpit-warning) 55%, var(--border-strong));
+  background: var(--surface-sunken);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress::-webkit-progress-bar { background: var(--surface-sunken); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress::-webkit-progress-value { background: var(--cockpit-warning); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress::-moz-progress-bar { background: var(--cockpit-warning); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 22px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due::before {
+  margin-inline-end: 0;
+  color: var(--cockpit-warning);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-time-left {
+  flex: none;
+  margin-inline-start: 0;
+  white-space: nowrap;
+}
+
 /* Phone Decide confirmation uses the cockpit's existing viewport gate. */
 html[data-vibe="boring"] .phone-action-diff {
   border: 1px solid var(--line);

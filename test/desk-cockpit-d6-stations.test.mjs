@@ -7,9 +7,9 @@ import { getStations, registerStation } from "../src/stations/index.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 test("station catalog and body registry keep the mock order and support replacing a descriptor by id", () => {
-  assert.deepEqual(stationTabs.map(tab => tab.n).sort((a, b) => a - b), [...Array(16).keys()]);
-  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 16);
-  assert.deepEqual(stationTabs.slice(0, 3).map(tab => tab.id), ["try", "direction", "storybook"]);
+  assert.deepEqual(stationTabs.map(tab => tab.n).sort((a, b) => a - b), [...Array(17).keys()]);
+  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 17);
+  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "direction", "timeline", "storybook"]);
   const descriptor = { ...stationTabs.find(tab => tab.id === "wireframe"), Body: () => null };
   registerStation({ ...stationTabs.find(tab => tab.id === "usage"), Body: () => null });
   registerStation(descriptor);
@@ -48,7 +48,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
       return [parseFloat(style.paddingInlineStart), parseFloat(style.paddingInlineEnd)];
     });
     assert.ok(insets.every(inset => inset >= 4), "The station strip keeps its minimum safe-area padding");
-    assert.equal(await strip.getByRole("button").count(), 16);
+    assert.equal(await strip.getByRole("button").count(), 17);
     assert.equal(await strip.getByRole("button", { name: /, Next$/ }).count(), 0);
     const panel = page.getByTestId("shell-v2-station-panel");
     const attention = page.locator('[aria-labelledby="shell-v2-attention-title"]');
@@ -108,7 +108,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
   });
 });
 
-test("project cockpit stations replace the Try workspace beneath the top strip", { timeout: 60_000, skip }, async t => {
+test("project cockpit stations replace the Build workspace beneath the station strip", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
@@ -119,11 +119,12 @@ test("project cockpit stations replace the Try workspace beneath the top strip",
     });
     const strip = page.getByTestId("shell-v2-station-strip");
     const center = page.locator(".shell-v2-cockpit-center");
-    const monitor = center.getByTestId("shell-v2-try-monitor");
-    const inspector = center.getByTestId("shell-v2-inspector");
+    const overview = center.getByTestId("shell-v2-build-overview");
+    const timeline = page.getByTestId("shell-v2-build-timeline");
     const panel = center.getByTestId("shell-v2-station-panel");
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
-    await monitor.waitFor();
+    await overview.waitFor();
+    await timeline.waitFor();
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
     assert.ok((await strip.boundingBox()).y < (await center.boundingBox()).y, "Station tabs appear above the workspace");
 
@@ -132,8 +133,8 @@ test("project cockpit stations replace the Try workspace beneath the top strip",
       await tab.click();
       await panel.locator(".shell-v2-station-header").getByText("Live", { exact: true }).waitFor();
       assert.equal(await tab.getAttribute("aria-pressed"), "true");
-      assert.equal(await monitor.isVisible(), false);
-      assert.equal(await inspector.isVisible(), false);
+      assert.equal(await overview.count(), 0);
+      assert.equal(await timeline.count(), 0);
       assert.deepEqual(await panel.boundingBox(), await center.boundingBox(), name + " fills the center column");
       assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
       assert.equal(await page.locator(".shell-v2-right-stack").isVisible(), true);
@@ -141,7 +142,7 @@ test("project cockpit stations replace the Try workspace beneath the top strip",
 
     await tryTab.click();
     await panel.waitFor({ state: "detached" });
-    await monitor.waitFor();
-    await inspector.waitFor();
+    await overview.waitFor();
+    await timeline.waitFor();
   });
 });

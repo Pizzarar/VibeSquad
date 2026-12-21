@@ -1,6 +1,6 @@
 .shell-v2-station-scroll {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   min-width: 0;
   padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right));
@@ -315,6 +315,222 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station
   border-radius: 5px;
 }
 
+/* S4: comfortable, colourful station tabs with drag and button-based reordering. */
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-scroll {
+  min-height: 50px;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar {
+  min-height: 52px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-strip {
+  gap: 6px;
+  padding: 5px 4px;
+}
+.shell-v2-station-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  min-width: 0;
+  border-radius: 6px;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button {
+  min-height: 40px;
+  padding: 5px 10px;
+  gap: 7px;
+  border-color: color-mix(in srgb, var(--station-accent, var(--accent)) 38%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--station-accent, var(--accent)) 6%, var(--surface-2));
+  color: var(--text-1);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.2;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button:hover:not(:disabled) {
+  border-color: var(--station-accent, var(--accent));
+  background: color-mix(in srgb, var(--station-accent, var(--accent)) 16%, var(--surface-2));
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button[aria-pressed="true"] {
+  border-color: var(--station-accent, var(--accent));
+  background: color-mix(in srgb, var(--station-accent, var(--accent)) 25%, var(--surface-2));
+  color: var(--text-1);
+  box-shadow: inset 0 -3px var(--station-accent, var(--accent)), 0 1px 5px color-mix(in srgb, var(--station-accent, var(--accent)) 35%, transparent);
+}
+.shell-v2-station-tab[data-drop-target="true"] {
+  background: color-mix(in srgb, var(--station-accent, var(--accent)) 24%, var(--surface-2));
+  box-shadow: inset 0 0 0 3px var(--station-accent, var(--accent));
+}
+.shell-v2-station-tab[data-drop-target="true"] > button { cursor: copy; }
+.shell-v2-station-art,
+.shell-v2-station-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+}
+.shell-v2-station-art > img,
+.shell-v2-station-fallback {
+  display: block;
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+  image-rendering: pixelated;
+  pointer-events: none;
+}
+.shell-v2-station-art > .shell-v2-station-icon-light { display: none; }
+html[data-theme="light"] .shell-v2-station-art > .shell-v2-station-icon-dark { display: none; }
+html[data-theme="light"] .shell-v2-station-art > .shell-v2-station-icon-light { display: block; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll-button {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 4px 8px;
+  color: var(--text-1);
+  font-size: 22px;
+}
+.shell-v2-station-order-actions {
+  display: flex;
+  align-items: center;
+  justify-self: end;
+  gap: 4px;
+  padding-inline-start: 4px;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-order-actions button {
+  min-height: 40px;
+  padding: 5px 10px;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 700;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-order-actions button:hover,
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-order-actions button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.shell-v2-station-move {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-move button {
+  min-width: 36px;
+  min-height: 36px;
+  justify-content: center;
+  padding: 3px;
+  border-color: var(--station-accent, var(--accent));
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--station-accent, var(--accent)) 15%, var(--surface-2));
+  color: var(--text-1);
+  font-size: 13px;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-move button:hover:not(:disabled) {
+  background: var(--station-accent, var(--accent));
+  color: var(--surface-0);
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-move button:disabled {
+  cursor: default;
+  opacity: .35;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar > .shell-v2-cockpit-stations {
+  padding-block: 5px;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar > .shell-v2-cockpit-stations > summary {
+  min-height: 40px;
+  align-content: center;
+  padding-inline: 8px;
+  color: var(--text-1);
+  font-weight: 700;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-station-scroll {
+  padding: 5px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
+  box-shadow: 0 8px 22px rgb(0 0 0 / 28%);
+}
+.shell-v2-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 1399px) {
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar {
+    min-height: 48px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar > .shell-v2-cockpit-stations {
+    padding-block: 3px;
+  }
+}
+
+/* Leave more room for chat when stations are in the compact disclosure. */
+@media (max-width: 1280px) and (max-height: 800px) {
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar:has(> .shell-v2-cockpit-stations) {
+    min-height: 36px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar > .shell-v2-cockpit-stations {
+    padding-block: 2px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar > .shell-v2-cockpit-stations > summary {
+    min-height: 30px;
+  }
+}
+
+/* Keep every normal-mode label reachable without scrolling at the existing desktop checkpoint. */
+@media (min-width: 1400px) and (max-width: 2000px) {
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip {
+    gap: 2px;
+    padding-inline: 2px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button {
+    gap: 4px;
+    padding-inline: 3px;
+    font-size: 12px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll-button {
+    min-width: 36px;
+    padding-inline: 5px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-order-actions button {
+    padding-inline: 7px;
+  }
+}
 @media (min-width: 1400px) and (max-width: 1600px) {
-  .shell-v2-station-bar .shell-v2-station-strip button[aria-pressed="false"] img { display: none; }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-tab > button[aria-pressed="false"] :is(.shell-v2-station-art, .shell-v2-station-fallback) {
+    display: none;
+  }
+}
+
+.shell-v2-station-reorder-icon { display: none; }
+
+@media (max-width: 1520px) {
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip {
+    gap: 1px;
+    padding-inline: 2px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button {
+    gap: 2px;
+    padding-inline: 1px;
+    font-size: 12px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-order-actions .shell-v2-station-reorder {
+    min-width: 36px;
+    padding-inline: 4px;
+    font-size: 18px;
+  }
+  .shell-v2-station-bar .shell-v2-station-reorder-label { display: none; }
+  .shell-v2-station-bar .shell-v2-station-reorder-icon { display: inline; }
 }

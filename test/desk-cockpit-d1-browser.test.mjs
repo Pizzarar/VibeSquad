@@ -45,6 +45,7 @@ test("D-1 uses zoom slots and the existing revision guard, and fits on desktop a
     const station = page.getByTestId("boring-station-bar");
     await station.getByRole("button", { name: "Projects", exact: true }).click();
     await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
+    await page.locator("#station-tab-usage").click();
     const track = page.getByRole("complementary", { name: "Promise track" });
     const active = track.getByRole("button", { name: /^Active card/ });
     await track.locator('[data-open] button[aria-label^="Active card"]').waitFor();

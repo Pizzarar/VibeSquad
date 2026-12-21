@@ -12,7 +12,8 @@ import { ACP_PROVIDERS, createAcpAdapter } from '../runner/adapters/acp.mjs';
 import * as acp from '../runner/adapters/acp.mjs';
 import { inspectFirstRunStatus } from '../server/first-run.mjs';
 import { budgetPool } from '../server/provider-budget.mjs';
-import { ROLE_TABLE } from '../server/role-route.mjs';
+import { ROLE_TABLE, resolveRoute } from '../server/role-route.mjs';
+import { roleSpawnProfile } from '../server/spawn-route.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { matchProviderProcess } from '../runner/health-diag.mjs';
 import { readOnlyProtectedPaths, reviewToolRefusal, workerRecords } from '../runner/source-guard.mjs';
@@ -107,7 +108,7 @@ test('unified Grok login discovery checks presence without decoding the CLI sess
 // Scripted ACP peer using a private fake home, without CLI resolution or network access.
 // runLog (idea-2913): the peer acts like Grok and runs an execute request's command (sh -c in its cwd, with the env the
 // adapter spawned it with) only when the answer selects an allow_* option, appending the command to runLog first.
-function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {}, platform = 'linux', runLog } = {}) {
+function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', available = ['grok-4.7', 'grok-4.6', 'grok-4.5', 'auto', 'claude-opus-5-5', 'gpt-6', 'composer-2.5'], roleModes = ASK, tools = FIXTURE_TOOLS, startupTools = [], env: extraEnv = {}, platform = 'linux', runLog } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'vs-grok-peer-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = writeGrokLogin(home);
@@ -138,8 +139,7 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
       const { id } = m;
       if (m.method === 'session/new') {
         const modes = mode && { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: mode }] };
-        const models = { currentModelId: current, availableModels:
-          ['grok-4.7', 'grok-4.6', 'grok-4.5', 'auto', 'claude-opus-5-5', 'gpt-6', 'composer-2.5'].map(modelId => ({ modelId })) };
+        const models = { currentModelId: current, availableModels: available.map(modelId => ({ modelId })) };
         return reply({ id, result: { sessionId: 'fixture', modes, models } });
       }
       if (m.method === 'session/set_mode') {
@@ -153,6 +153,11 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
         if (confirmation === 'conflict') return reply({ id, result: { modes: { currentModeId: 'default' } } });
         if (confirmation === 'late') setImmediate(update);
         return reply({ id, result: {} });
+      }
+      if (m.method === 'session/set_model') {
+        for (const [i, toolCall] of startupTools.entries()) {
+          reply({ id: 50 + i, method: 'session/request_permission', params: { sessionId: 'fixture', toolCall, options: GROK_OPTIONS } });
+        }
       }
       if (m.method === 'session/prompt') {
         for (const [i, toolCall] of tools.entries()) {
@@ -196,10 +201,291 @@ test('Grok Build records token usage without an estimated USD charge', async t =
 
 test('Grok refuses unscoped and write-capable roles before spawn', t => {
   const { start, calls } = fixture(t);
-  for (const meta of [{}, { role: 'lead', profile: 'Review' }, { role: 'worker', profile: 'Implement' }]) {
+  for (const meta of [{}, { role: 'lead', profile: 'Review' }, { role: 'brainstorm', profile: 'Brainstorm' }, { role: 'worker', profile: 'Implement' }]) {
     assert.throws(() => start(meta), /Review or Pre-check/);
   }
   assert.equal(calls.length, 0);
+});
+
+test('idea-2976: explicit-pin Grok Lead strips creds without mutating env, passes MCP, skips read-only git, and enforces R17', async t => {
+  assert.equal(PROVIDERS.grok.allowExplicitLead, true);
+  const repo = mkdtempSync(join(tmpdir(), 'vs-grok-lead-r17-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  mkdirSync(join(repo, '.git'));
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  mkdirSync(join(repo, 'docs'), { recursive: true });
+
+  const tools = [
+    { __request: { toolCall: { kind: 'edit', title: 'write_file', locations: [{ path: 'src/blocked.js' }] }, options: GROK_OPTIONS } },
+    { __request: { toolCall: { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'echo x > src/blocked.js' } }, options: GROK_OPTIONS } },
+    { __request: { toolCall: { kind: 'edit', title: 'write_file', locations: [{ path: 'docs/plan.md' }] }, options: GROK_OPTIONS } },
+    { __request: { toolCall: { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'vs who lead' } }, options: GROK_OPTIONS } },
+  ];
+  const { home, calls, messages, events } = fixture(t, { roleModes: null, tools });
+  const callerEnv = { ...base, HOME: home, USERPROFILE: home };
+  // Re-run via a fresh adapter targeting `repo` as the main checkout cwd.
+  const leadCalls = [];
+  const leadMessages = [];
+  const leadEvents = [];
+  const spawnImpl = (file, args, opts) => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill: () => child.emit('exit', null, 'SIGTERM'),
+    });
+    const reply = frame => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+    leadCalls.push({ file, args, opts, reply, child });
+    child.stdin.on('data', chunk => {
+      const m = JSON.parse(String(chunk));
+      leadMessages.push(m);
+      if (!m.method) return;
+      const { id } = m;
+      if (m.method === 'session/new') {
+        return reply({ id, result: {
+          sessionId: 'lead-fixture',
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] },
+          models: { currentModelId: 'grok-4.7', availableModels: [{ modelId: 'grok-4.7' }] },
+        } });
+      }
+      if (m.method === 'session/prompt') {
+        for (const [i, tool] of tools.entries()) {
+          reply({ id: 200 + i, method: 'session/request_permission', params: { sessionId: 'lead-fixture', toolCall: tool.__request.toolCall, options: tool.__request.options } });
+        }
+        return reply({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } } });
+      }
+      reply({ id, result: {} });
+    });
+    return child;
+  };
+  const adapter = createAcpAdapter({ provider: 'grok', spawnImpl, resolved: { file: 'grok', args: [] }, mcp: true });
+  const handle = adapter.start({
+    cwd: repo, env: callerEnv, meta: { role: 'lead', profile: 'Lead' }, model: 'grok-4.7',
+    emit(type, data) { leadEvents.push({ type, ...data }); }, onExit() {},
+  });
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+
+  // Caller env is never mutated; child env has Grok keys stripped and no read-only git shim.
+  assert.equal(callerEnv.GROK_API_KEY, 'metered');
+  assert.equal(callerEnv.GROK_TOKEN, 'other');
+  assert.equal(callerEnv.VS_GROK_SUB_TOKEN, 'usage');
+  const childEnv = leadCalls[0].opts.env;
+  assert.deepEqual(Object.keys(childEnv).filter(k => /grok/i.test(k)), []);
+  assert.equal(childEnv.VS_GIT_READ_ONLY, undefined);
+  assert.equal(childEnv.VS_ROLE, 'lead');
+  assert.ok(!childEnv.PATH.includes(READ_ONLY_SHIM_ROOT));
+
+  // VS MCP is attached, default mode is used without set_mode, and READ_ONLY_DENY_NOTE is not injected.
+  const sessionNew = leadMessages.find(m => m.method === 'session/new');
+  assert.equal(sessionNew.params.mcpServers.length, 1);
+  assert.ok(!leadMessages.some(m => m.method === 'session/set_mode'));
+  const promptText = leadMessages.find(m => m.method === 'session/prompt').params.prompt.map(b => b.text ?? '').join('');
+  assert.doesNotMatch(promptText, /VibeSquad read-only worker/);
+
+  // R17 sourceToolRefusal blocks main src/ edit & shell write, while allowing docs/ edit and vs commands.
+  const answers = leadMessages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
+  assert.deepEqual(answers, [
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ao' },
+    { outcome: 'selected', optionId: 'ao' },
+  ]);
+  const r17Warnings = leadEvents.filter(e => e.type === 'warning' && /source-guard R17/.test(e.message));
+  assert.equal(r17Warnings.length, 2);
+
+  // A readOnlyWorker without allowExplicitLead still rejects role: 'lead'.
+  const strict = createAcpAdapter({ provider: 'grok', allowExplicitLead: false, spawnImpl, resolved: { file: 'grok', args: [] } });
+  assert.throws(() => strict.start({ cwd: repo, env: callerEnv, meta: { role: 'lead', profile: 'Lead' }, model: 'grok-4.7', emit() {}, onExit() {} }), /Review or Pre-check/);
+  assert.equal(calls.length, 0);
+  assert.equal(messages.length, 0);
+  assert.equal(events.length, 0);
+});
+
+test('idea-2976 M1: Grok Lead permissions are session-bound and granted once only', async t => {
+  const toolCall = { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'vs who lead' } };
+  const tools = [
+    { __request: { sessionId: undefined, toolCall, options: GROK_OPTIONS } },
+    { __request: { sessionId: 'another', toolCall, options: GROK_OPTIONS } },
+    { __request: { toolCall, options: [GROK_OPTIONS[0], GROK_OPTIONS[2]] } },
+    { __request: { toolCall, options: GROK_OPTIONS } },
+  ];
+  const { start, calls, messages, events } = fixture(t, { roleModes: null, tools });
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.deepEqual(replies.map(m => m.result.outcome), [
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ao' },
+  ]);
+  assert.equal(events.filter(e => e.type === 'warning' && /Grok Lead refused.*another session/.test(e.message)).length, 2);
+  assert.match(replies[2].result._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+  assert.ok(!replies.some(m => m.result.outcome.optionId === 'aa'));
+
+  // A direct adapter start cannot promote a trial model to Lead either.
+  for (const model of ['grok-4.6', 'grok-4.5']) {
+    assert.throws(() => start({ role: 'lead', profile: 'Lead' }, model), /Review or Pre-check/);
+  }
+  assert.equal(calls.length, 1);
+});
+
+test('idea-2976 r2 M1: an omitted Grok Lead model selects the active subscription model, never a trial or unknown default', async t => {
+  const selected = fixture(t, { roleModes: null, current: 'grok-4.6' });
+  const handle = selected.start({ role: 'lead', profile: 'Lead' });
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  assert.equal(selected.messages.find(m => m.method === 'session/set_model')?.params.modelId, 'grok-4.7');
+  assert.equal(selected.messages.find(m => m.method === 'session/prompt') !== undefined, true);
+
+  const unknown = fixture(t, { roleModes: null, current: 'grok-9.9', available: ['grok-9.9'] });
+  const rejected = unknown.start({ role: 'lead', profile: 'Lead' });
+  t.after(() => rejected.kill());
+  rejected.send('must not run');
+  await assert.rejects(rejected.ready, /Grok.*model/);
+  assert.equal(unknown.messages.some(m => m.method === 'session/prompt'), false);
+});
+
+test('idea-2976 r2 M2: Grok Lead fails closed on incomplete write permissions but allows reads and valid worktree writes', async t => {
+  const request = toolCall => ({ __request: { toolCall, options: GROK_OPTIONS } });
+  const tools = [
+    request({ kind: 'execute', title: 'run_terminal_command', rawInput: {} }),
+    request({ kind: 'execute', title: 'run_terminal_command', rawInput: { command: '   ' } }),
+    request({ kind: 'edit', title: 'write_file', rawInput: {} }),
+    request({ kind: 'write', title: 'write_file', rawInput: { path: '   ' } }),
+    request({ kind: 'delete', title: 'delete_file', rawInput: { path: null } }),
+    request({ kind: 'move', title: 'move_file', locations: [] }),
+    request({ kind: 'future_write', title: 'mystery', rawInput: {} }),
+    request({ title: 'mystery' }),
+    request({ kind: 'read', title: 'read_file', rawInput: { path: 'README.md' } }),
+    request({ kind: 'search', title: 'grep', rawInput: { query: 'needle' } }),
+    request({ kind: 'think', title: 'think' }),
+    request({ kind: 'edit', title: 'write_file', locations: [{ path: 'src/ok.js' }] }),
+    request({ kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git status --short' } }),
+  ];
+  const { start, home, messages, events } = fixture(t, { roleModes: null, tools });
+  writeFileSync(join(home, '.git'), 'gitdir: ../main/.git/worktrees/unit\n'); // repoKind: linked worktree
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.deepEqual(replies.map(m => m.result.outcome.optionId), [...Array(8).fill('ro'), ...Array(5).fill('ao')]);
+  assert.equal(events.filter(e => e.type === 'warning' && /no readable command/.test(e.message)).length, 2);
+  assert.equal(events.filter(e => e.type === 'warning' && /no usable destination/.test(e.message)).length, 4);
+  assert.equal(events.filter(e => e.type === 'warning' && /unknown or missing tool kind/.test(e.message)).length, 2);
+});
+
+test('idea-2976 r5 H1: Grok Lead move permissions require and check both endpoints', async t => {
+  const request = toolCall => ({ __request: { toolCall, options: GROK_OPTIONS } });
+  const tools = [
+    request({ kind: 'move', title: 'move_file', locations: [{ path: 'docs/a.md' }] }),
+    request({ kind: 'move', title: 'move_file', rawInput: { path: 'docs/a.md' }, locations: [{ path: 'docs/a.md' }] }),
+    request({ kind: 'move', title: 'move_file', rawInput: { path: 'docs/a.md', destination: 'src/blocked.ts' } }),
+    request({ kind: 'move', title: 'move_file', rawInput: { source: 'src/blocked.ts', destination: 'docs/a.md' } }),
+    request({ kind: 'move', title: 'move_file', rawInput: { source: 'docs/a.md', destination: 'docs/b.md' } }),
+  ];
+  const { start, home, messages, events } = fixture(t, { roleModes: null, tools });
+  mkdirSync(join(home, '.git'));
+  mkdirSync(join(home, 'src'));
+  mkdirSync(join(home, 'docs'));
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.deepEqual(replies.map(m => m.result.outcome.optionId), ['ro', 'ro', 'ro', 'ro', 'ao']);
+  assert.equal(events.filter(e => e.type === 'warning' && /no usable destination/.test(e.message)).length, 2);
+  assert.equal(events.filter(e => e.type === 'warning' && /source-guard R17/.test(e.message)).length, 2);
+});
+
+test('idea-2976 r3 H1: Grok Lead enforces R17 by ACP kind and denies unknown kinds', async t => {
+  const request = toolCall => ({ __request: { toolCall, options: GROK_OPTIONS } });
+  const tools = [
+    request({ kind: 'execute', name: 'custom_runner', title: 'custom_runner', rawInput: { command: 'echo x > src/foo.ts' } }),
+    request({ kind: 'edit', name: 'custom_patcher', title: 'custom_patcher', rawInput: { path: 'src/foo.ts' } }),
+    request({ kind: 'mystery', title: 'custom_patcher', rawInput: { path: 'docs/foo.md' } }),
+    request({ title: 'custom_patcher', rawInput: { path: 'docs/foo.md' } }),
+    request({ kind: 'edit', title: 'write_file', rawInput: { path: 'docs/foo.md' } }),
+  ];
+  const { start, home, messages, events } = fixture(t, { roleModes: null, tools });
+  mkdirSync(join(home, '.git'));
+  mkdirSync(join(home, 'src'));
+  mkdirSync(join(home, 'docs'));
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.deepEqual(replies.map(m => m.result.outcome.optionId), ['ro', 'ro', 'ro', 'ro', 'ao']);
+  assert.equal(events.filter(e => e.type === 'warning' && /source-guard R17/.test(e.message)).length, 2);
+  assert.equal(events.filter(e => e.type === 'warning' && /unknown or missing tool kind/.test(e.message)).length, 2);
+});
+
+test('idea-2976 r3 M1: Grok Lead denies permissions until model selection makes the session ready', async t => {
+  const startupTools = [{ kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'vs who lead' } }];
+  const { start, messages, events } = fixture(t, { roleModes: null, current: 'grok-4.6', startupTools });
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  await handle.ready;
+  await new Promise(resolve => setImmediate(resolve));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.equal(replies.length, 1);
+  assert.deepEqual(replies[0].result.outcome, { outcome: 'selected', optionId: 'ro' });
+  assert.ok(events.some(e => e.type === 'warning' && /before the session was ready/.test(e.message)));
+});
+
+test('idea-2976: explicit Grok Lead resolves cleanly while default Lead never selects grok', () => {
+  // Default Lead never selects grok or grok-sub, even when every other lead provider is capped.
+  const def = resolveRoute({ role: 'lead' });
+  assert.notEqual(def.provider, GROK_SUB_POOL);
+  assert.notEqual(def.provider, 'grok');
+  assert.ok(!def.walk.includes(GROK_SUB_POOL));
+  assert.ok(!def.walk.includes('grok'));
+  const allCapped = resolveRoute({ role: 'lead', caps: ['antigravity-cli', 'claude', 'codex'] });
+  assert.notEqual(allCapped.provider, GROK_SUB_POOL);
+  assert.notEqual(allCapped.provider, 'grok');
+
+  // Active-model explicit pins resolve cleanly for both "Lead" and "lead", and for "grok" and "grok-sub".
+  for (const role of ['Lead', 'lead']) {
+    for (const explicit of [
+      { provider: 'grok' },
+      { provider: 'grok', model: 'grok-4.7' },
+      { provider: 'grok-sub', model: 'grok-4.7' },
+      { provider: 'grok-sub', model: 'grok-sub/grok-4.7' },
+    ]) {
+      const r = resolveRoute({ role, explicit });
+      assert.equal(r.provider, GROK_SUB_POOL, `${role} ${JSON.stringify(explicit)}`);
+      assert.equal(r.reason, 'explicit');
+      assert.equal(r.role, 'lead');
+      assert.ok(r.model?.includes('grok-4.7'));
+    }
+  }
+  for (const model of ['grok-4.6', 'grok-4.5']) {
+    const r = resolveRoute({ role: 'lead', explicit: { provider: 'grok', model } });
+    assert.equal(r.reason, 'inactive-or-role-tier', model);
+    assert.equal(r.provider, undefined, model);
+  }
+  const spawned = roleSpawnProfile('lead', { override: { provider: 'grok', model: 'grok-4.7' } });
+  assert.equal(spawned.profile?.provider, 'grok');
+  assert.equal(spawned.profile?.model, 'grok-4.7');
+  assert.equal(spawned.profile?.role, 'lead');
+  assert.equal(spawned.refusal, undefined);
+
+  // brainstorm and non-Review/Pre-check workers are still rejected for grok.
+  for (const role of ['brainstorm', 'implement', 'planner']) {
+    const r = resolveRoute({ role, explicit: { provider: 'grok', model: 'grok-4.7' } });
+    assert.equal(r.reason, 'inactive-or-role-tier', role);
+    assert.equal(r.provider, undefined, role);
+  }
 });
 
 for (const meta of [review, { labels: { role: 'worker', profile: 'Pre-check' } }]) {
