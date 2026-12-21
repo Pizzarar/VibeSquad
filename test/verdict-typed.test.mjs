@@ -46,7 +46,7 @@ test("a rebuilt artifact on the same commit is stale", () => {
 });
 
 test("recorded binding commit that disagrees with the verdict line is stale", () => {
-  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: Y }, current: { commit: X, commitOnly: true } }).status, "stale");
+  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: Y }, current: { commit: X, artifactHash: ART } }).status, "stale");
 });
 
 test("a message with no verdict line is unreadable, not fail; the old gate still says noVerdict", () => {
@@ -68,28 +68,32 @@ test("no review on record is unchecked; a plan verdict is stale for a commit", (
 
 test("resolve() decides abbreviations like the gate", () => {
   const short = X.slice(0, 7);
-  const cur = { commit: X, commitOnly: true };
+  const cur = { commit: X, artifactHash: ART };
   // A resolver answer that is not an extension of the abbreviation proves nothing: unchecked.
-  assert.equal(classifyVerdict({ text: pass(short), reviewed: { commit: X }, current: cur, resolve: () => Y }).status, "unchecked");
-  assert.equal(classifyVerdict({ text: pass(short), reviewed: { commit: X }, current: cur, resolve: () => X }).status, "pass");
+  assert.equal(classifyVerdict({ text: pass(short), reviewed: cur, current: cur, resolve: () => Y }).status, "unchecked");
+  assert.equal(classifyVerdict({ text: pass(short), reviewed: cur, current: cur, resolve: () => X }).status, "pass");
 });
 
-test("H1: missing or malformed digests never pass; hashless current passes only when typed commit-only", () => {
+test("H1: missing or malformed digests never pass; a hashless current is unchecked (no artifact identity)", () => {
   const bad = "zz".repeat(32);
-  // Both hashes missing, current not typed commit-only (worktree/ref or untyped): unchecked, not pass.
-  for (const current of [{ commit: X }, { commit: X, kind: "worktree" }, { commit: X, kind: "ref" }]) {
-    assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current }).status, "unchecked");
+  // Hashless current never clears, whatever it claims (Hub49: commitOnly pass removed).
+  for (const current of [{ commit: X }, { commit: X, kind: "worktree" }, { commit: X, kind: "ref" },
+    { commit: X, kind: "worktree", commitOnly: true }, { commit: X, kind: "artifact", commitOnly: true }]) {
+    const r = classifyVerdict({ text: pass(X), reviewed: { commit: X }, current });
+    assert.equal(r.status, "unchecked");
+    assert.match(r.reason, /no artifact identity/);
+    // Even with a valid reviewed digest on record.
+    assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: ART }, current }).status, "unchecked");
   }
+  // A FAIL on a hashless current is unchecked too (no identity to bind it to).
+  assert.equal(classifyVerdict({ text: failMsg(X), reviewed: { commit: X }, current: { commit: X } }).status, "unchecked");
   // Both malformed and equal: never pass.
   assert.notEqual(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: bad }, current: { commit: X, artifactHash: bad } }).status, "pass");
   assert.notEqual(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: "abc" }, current: { commit: X, artifactHash: "abc" } }).status, "pass");
   // Malformed reviewed digest against a valid current: stale.
   assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: bad }, current: { commit: X, artifactHash: ART } }).status, "stale");
-  // An artifact build with no digest can never be cleared, even if it claims commit-only.
-  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current: { commit: X, kind: "artifact", commitOnly: true } }).status, "unchecked");
-  // Explicit commit-only on a hashless worktree passes; commitOnly must be literally true.
-  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current: { commit: X, kind: "worktree", commitOnly: true } }).status, "pass");
-  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current: { commit: X, commitOnly: "yes" } }).status, "unchecked");
+  // Matching valid digests on both sides: the only pass.
+  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: ART }, current: { commit: X, artifactHash: ART } }).status, "pass");
 });
 
 test("H2: abbreviations are resolved to full ids; verdict, recorded and current must be one commit", () => {
@@ -208,6 +212,38 @@ test("H4: hashing is confined to the artifact roots and never follows links", { 
   assert.equal(hashArtifact(path.join(root, "dist"), { roots: [path.join(dir, "root-alias")] }), before);
   renameSync(path.join(root, "dist", "leak"), path.join(root, "dist", "leak2"));
   assert.notEqual(hashArtifact(path.join(root, "dist"), { roots }), before);
+});
+
+test("H2: root or target swapped to a symlink mid-walk is refused", { skip: process.platform === "win32" && "symlinks need privilege" }, (t) => {
+  const dir = home(t);
+  const build = () => {
+    const root = path.join(dir, `root-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(path.join(root, "dist", "sub"), { recursive: true });
+    writeFileSync(path.join(root, "dist", "index.html"), "in");
+    writeFileSync(path.join(root, "dist", "sub", "a.js"), "a");
+    return root;
+  };
+  const swap = (p) => { renameSync(p, `${p}-old`); symlinkSync(`${p}-old`, p); };
+  // Control: the seam alone changes nothing.
+  const ok = build();
+  assert.match(hashArtifact(path.join(ok, "dist"), { roots: [ok], onDirDone: () => {} }), /^[0-9a-f]{64}$/);
+  // The allowed root is swapped for a symlink after a leaf directory is hashed: refused.
+  const r1 = build();
+  let fired1 = false;
+  const h1 = hashArtifact(path.join(r1, "dist"), { roots: [r1], onDirDone: (d) => {
+    if (!fired1 && d.endsWith(`${path.sep}sub`)) { fired1 = true; swap(r1); }
+  } });
+  assert.equal(fired1, true);
+  assert.equal(h1, null);
+  // The target itself is swapped for a symlink once the walk finishes: refused.
+  const r2 = build();
+  const target = path.join(r2, "dist");
+  let fired2 = false;
+  const h2 = hashArtifact(target, { roots: [r2], onDirDone: (d) => {
+    if (!fired2 && d === target) { fired2 = true; swap(target); }
+  } });
+  assert.equal(fired2, true);
+  assert.equal(h2, null);
 });
 
 test("H4: registerVersion refuses to hash outside its artifact roots", async (t) => {

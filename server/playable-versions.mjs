@@ -121,8 +121,12 @@ function readNoFollow(abs, expect) {
 /** C1: SHA-256 of a built artifact: a file's bytes, or a directory tree (sorted relative paths, file bytes and symlink targets,
  * symlinks never followed). H4: the target must be an absolute path whose real location sits under one of `roots` (each
  * realpath'd); the target itself may not be a symlink; every directory is re-checked to be its own real path before it is
- * listed, and files are opened no-follow and matched to their lstat node. null when missing, unreadable, or outside the roots. */
-export function hashArtifact(target, { roots = defaultArtifactRoots() } = {}) {
+ * listed, and files are opened no-follow and matched to their lstat node. null when missing, unreadable, or outside the roots.
+ * Review H2 (Hub49, carded as hardening): after the walk the root and target realpaths are re-verified and every visited
+ * directory must have sat inside the root; any change fails closed (null).
+ * Residual: Node has no openat/fd-relative traversal, so an ancestor swapped and swapped back between two checks can still
+ * race a path-based walk. Accepted for the local single-user threat model; `onDirDone(dir)` is a test seam only. */
+export function hashArtifact(target, { roots = defaultArtifactRoots(), onDirDone = null } = {}) {
   if (typeof target !== "string" || !target || !path.isAbsolute(target)) return null;
   try {
     const realRoots = [];
@@ -134,14 +138,17 @@ export function hashArtifact(target, { roots = defaultArtifactRoots() } = {}) {
     const top = lstatSync(lexical);
     if (top.isSymbolicLink()) return null;
     const real = realpathSync(lexical);
-    if (!realRoots.some(root => inside(root, real) && real !== root)) return null;
+    const root = realRoots.find(r => inside(r, real) && real !== r);
+    if (!root) return null;
     if (!sameNode(lstatSync(real), top)) return null;
     if (top.isFile()) return createHash("sha256").update(readNoFollow(real, top)).digest("hex");
     if (!top.isDirectory()) return null;
     const h = createHash("sha256");
     const walk = (dir, rel, expect) => {
       // A directory swapped for a link (here or above) after its lstat changes its real path or node: refuse.
-      if (realpathSync(dir) !== dir || !sameNode(lstatSync(dir), expect)) throw new Error("artifact directory changed during hashing");
+      if (realpathSync(dir) !== dir || !inside(root, dir) || !sameNode(lstatSync(dir), expect)) {
+        throw new Error("artifact directory changed during hashing");
+      }
       for (const name of readdirSync(dir).sort()) {
         const abs = path.join(dir, name);
         const r = rel ? `${rel}/${name}` : name;
@@ -150,8 +157,11 @@ export function hashArtifact(target, { roots = defaultArtifactRoots() } = {}) {
         else if (st.isSymbolicLink()) h.update(`l\0${r}\0${readlinkSync(abs)}\0`);
         else if (st.isFile()) h.update(`f\0${r}\0${createHash("sha256").update(readNoFollow(abs, st)).digest("hex")}\0`);
       }
+      if (typeof onDirDone === "function") onDirDone(dir);
     };
     walk(real, "", top);
+    // H2: re-verify after hashing: the root and target still resolve where they did, and the target is the same node.
+    if (realpathSync(root) !== root || realpathSync(lexical) !== real || !sameNode(lstatSync(real), top)) return null;
     return h.digest("hex");
   } catch {
     return null;

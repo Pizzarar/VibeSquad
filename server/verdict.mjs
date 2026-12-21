@@ -810,11 +810,11 @@ function fullCommit(sha, resolve, base = "") {
 
 /**
  * Classify a reviewer's message for the build being cleared. `reviewed`: the {commit, artifactHash} the review ran against
- * (recorded at review spawn). `current`: the {commit, artifactHash, kind?, commitOnly?} to clear (e.g. a playable version).
+ * (recorded at review spawn). `current`: the {commit, artifactHash, kind?} to clear (e.g. a playable version).
  * `resolve(sha, base)`: git rev-parse to a full id; abbreviations never clear without it.
  * Fail closed (only "pass" clears):
  * - unchecked: no current commit, no review message, no recorded review commit, an abbreviation that cannot be resolved to a
- *   full id, a malformed current digest, or a hashless current version not explicitly typed commit-only;
+ *   full id, a malformed current digest, or a hashless current (no artifact identity: never clears, Hub49 H1);
  * - unreadable: a message with no typed verdict line (incl. a malformed FAIL attempt): a reviewer fault, never a FAIL round;
  * - stale: the verdict, recorded and current commits (all resolved to full ids) are not one commit, a plan verdict, or the
  *   reviewed digest is missing/malformed/different from the current artifact's (a review never bound to it cannot clear it);
@@ -824,8 +824,6 @@ function fullCommit(sha, resolve, base = "") {
 export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
   const cur = { commit: lowerOrNull(current?.commit), artifactHash: lowerOrNull(current?.artifactHash) };
   const rev = { commit: lowerOrNull(reviewed?.commit), artifactHash: lowerOrNull(reviewed?.artifactHash) };
-  // H1: a hashless current may only be cleared on its commit when the caller says so; an artifact build never is.
-  const commitOnly = current?.commitOnly === true && current?.kind !== "artifact" && cur.artifactHash == null;
   const out = (status, reason, review = null, commit = rev.commit) => ({
     status, commit: commit ?? null, artifactHash: rev.artifactHash, line: review?.line ?? "", reason, review,
   });
@@ -856,17 +854,12 @@ export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
   if (revFull !== curFull) {
     return out("stale", `stale commit: recorded binding ${revFull.slice(0, 12)} differs from verdict ${shaFull.slice(0, 12)}`, review, revFull);
   }
-  // H1: digests must be valid SHA-256 hex on both sides; missing/malformed never pass.
-  if (cur.artifactHash != null) {
-    if (!DIGEST_RE.test(cur.artifactHash)) return out("unchecked", "unchecked: current artifact digest is malformed", review, curFull);
-    if (!rev.artifactHash || !DIGEST_RE.test(rev.artifactHash) || rev.artifactHash !== cur.artifactHash) {
-      return out("stale", `stale artifact: reviewed ${rev.artifactHash?.slice(0, 12) ?? "none"}, current ${cur.artifactHash.slice(0, 12)}`, review, curFull);
-    }
-  } else if (!commitOnly) {
-    return out("unchecked", current?.kind === "artifact"
-      ? "unchecked: artifact build has no recorded digest"
-      : "unchecked: current has no artifact digest and is not typed commit-only", review, curFull);
+  // H1 (Hub49): pass only when both sides carry matching valid SHA-256 hex digests; a hashless current never clears.
+  if (cur.artifactHash == null) return out("unchecked", "unchecked: no artifact identity", review, curFull);
+  if (!DIGEST_RE.test(cur.artifactHash)) return out("unchecked", "unchecked: current artifact digest is malformed", review, curFull);
+  if (!rev.artifactHash || !DIGEST_RE.test(rev.artifactHash) || rev.artifactHash !== cur.artifactHash) {
+    return out("stale", `stale artifact: reviewed ${rev.artifactHash?.slice(0, 12) ?? "none"}, current ${cur.artifactHash.slice(0, 12)}`, review, curFull);
   }
   const status = review.verdict === "FAIL" ? "fail" : "pass";
-  return out(status, `${review.verdict} on ${curFull.slice(0, 12)}${cur.artifactHash ? ` artifact ${cur.artifactHash.slice(0, 12)}` : " (commit-only)"}`, review, curFull);
+  return out(status, `${review.verdict} on ${curFull.slice(0, 12)} artifact ${cur.artifactHash.slice(0, 12)}`, review, curFull);
 }
