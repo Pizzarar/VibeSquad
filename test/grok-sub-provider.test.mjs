@@ -382,6 +382,30 @@ test('idea-2976 r2 M2: Grok Lead fails closed on incomplete write permissions bu
   assert.equal(events.filter(e => e.type === 'warning' && /unknown or missing tool kind/.test(e.message)).length, 2);
 });
 
+test('idea-2976 r5 H1: Grok Lead move permissions require and check both endpoints', async t => {
+  const request = toolCall => ({ __request: { toolCall, options: GROK_OPTIONS } });
+  const tools = [
+    request({ kind: 'move', title: 'move_file', locations: [{ path: 'docs/a.md' }] }),
+    request({ kind: 'move', title: 'move_file', rawInput: { path: 'docs/a.md' }, locations: [{ path: 'docs/a.md' }] }),
+    request({ kind: 'move', title: 'move_file', rawInput: { path: 'docs/a.md', destination: 'src/blocked.ts' } }),
+    request({ kind: 'move', title: 'move_file', rawInput: { source: 'src/blocked.ts', destination: 'docs/a.md' } }),
+    request({ kind: 'move', title: 'move_file', rawInput: { source: 'docs/a.md', destination: 'docs/b.md' } }),
+  ];
+  const { start, home, messages, events } = fixture(t, { roleModes: null, tools });
+  mkdirSync(join(home, '.git'));
+  mkdirSync(join(home, 'src'));
+  mkdirSync(join(home, 'docs'));
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.deepEqual(replies.map(m => m.result.outcome.optionId), ['ro', 'ro', 'ro', 'ro', 'ao']);
+  assert.equal(events.filter(e => e.type === 'warning' && /no usable destination/.test(e.message)).length, 2);
+  assert.equal(events.filter(e => e.type === 'warning' && /source-guard R17/.test(e.message)).length, 2);
+});
+
 test('idea-2976 r3 H1: Grok Lead enforces R17 by ACP kind and denies unknown kinds', async t => {
   const request = toolCall => ({ __request: { toolCall, options: GROK_OPTIONS } });
   const tools = [

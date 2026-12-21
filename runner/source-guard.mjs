@@ -834,7 +834,16 @@ export function grokLeadToolRefusal(tool, cwd = process.cwd(), env = process.env
     if (!command) return 'Grok Lead refused an execute request with no readable command';
     return sourceCommandRefusal(command, { cwd, env, powershell: String(tool.kind).trim().toLowerCase() === 'powershell', check });
   }
-  if (['edit', 'write', 'delete', 'move'].includes(kind)) {
+  if (kind === 'move') {
+    const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
+    const fields = ['source', 'from', 'old_path', 'oldPath', 'src', 'source_path', 'sourcePath',
+      'destination', 'dest', 'to', 'new_path', 'newPath', 'dst', 'target', 'destination_path', 'destinationPath', 'target_path', 'targetPath'];
+    const paths = [...new Set([...toolPaths(tool), ...fields.map(field => input?.[field])]
+      .filter(p => typeof p === 'string' && p.trim()).map(p => p.trim()))];
+    if (paths.length < 2) return 'Grok Lead refused a move request with no usable destination path (both endpoints required)';
+    return check(cwd, paths);
+  }
+  if (['edit', 'write', 'delete'].includes(kind)) {
     const paths = toolPaths(tool);
     if (!paths.some(p => typeof p === 'string' && p.trim())) return 'Grok Lead refused a write request with no usable destination path';
     return check(cwd, paths);
