@@ -263,7 +263,7 @@ async function loadPromiseTrack() {
     "./proposalApplyLogic": moduleUrl("export const capsText = () => '';"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./stations/StationConceptCard": moduleUrl("export const StationConceptCard = () => null;"),
-    "./teams": moduleUrl("export const countsAsNeedsYou = member => Boolean(member.attention && member.attention.tone !== \"finished\" && member.kind !== \"old-lead\"), isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = () => false, UNASSIGNED = { id: \"_unassigned\" };"),
+    "./teams": moduleUrl("export const countsAsNeedsYou = member => Boolean(member.attention && member.attention.tone !== \"finished\" && member.kind !== \"old-lead\"), isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = (team, lane) => lane.hub === true || (lane.id != null && !team.lanes.some(l => l.hub === true) && lane.id === team.id), UNASSIGNED = { id: \"_unassigned\" };"),
     "./ui": moduleUrl("export const derived = () => ({ views: [] }), subscribeTree = () => {};"),
   };
   const { ShellV2PromiseTrack } = await import(moduleUrl(code.replace(/from "([^"]+)"/g,
@@ -429,6 +429,62 @@ test("live lane deduplicates identical blocker reason and error lines", async ()
     assert.match(markup, /<p title="Approve deploy">Approve deploy<\/p>/);
     assert.match(markup, /class="shell-v2-live-lane-error"/);
   }
+});
+
+test("M1: error deduplication only suppresses blockers on the same agent, preserving matching substrings on other agents", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
+      lanes: [{
+        lane: { id: "bk-a-t2" },
+        members: [
+          { kind: "worker", agent: { title: "Build failed", status: "error", lastError: "Timed out" }, attention: { tone: "error", reason: "Timed out" } },
+          { kind: "worker", agent: { title: "Worker 2", status: "idle" }, attention: { tone: "needs-you", reason: "Timed out" } },
+        ],
+      }],
+    }],
+    projectLogs: {},
+  }));
+  assert.match(markup, /Build failed: Timed out/);
+  assert.match(markup, /<p title="Timed out">Timed out<\/p>/);
+});
+
+test("M2: hub lane Open lane link emits a slot URL that lands on the hub instead of ?lane=<hub-id>", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const riffMarkup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", "studio"), setSelected: () => {},
+    onOpenLane: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "studio", name: "Desk" }] },
+      lanes: [{ lane: { id: "studio", name: "Desk" }, members: [] }],
+    }],
+    projectLogs: {},
+  }));
+  assert.match(riffMarkup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=riffbot"/);
+
+  const lead = { kind: "lead", agent: { id: "ov-1", title: "Overlord", status: "idle" } };
+  const overlordMarkup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", "hub"), setSelected: () => {},
+    onOpenLane: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "hub", name: "Desk", hub: true }] },
+      lanes: [{
+        lane: { id: "hub", name: "Desk", hub: true },
+        lead,
+        members: [lead],
+      }],
+    }],
+    projectLogs: {},
+  }));
+  assert.match(overlordMarkup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=overlord"/);
 });
 
 test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/Spend data exists", async () => {

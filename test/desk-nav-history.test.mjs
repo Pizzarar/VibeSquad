@@ -773,3 +773,23 @@ test("M2: completed (done) lane resolves in boringLaneKnown, boringLandingFromUr
   assert.equal(headOf(t), "Lane completed-lane · no Lead or Brainstorm running");
   assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "completed-lane", role: null, tab: null, returnView: false, homeView: false, decisionProject: null });
 });
+
+test("M2: hub lane Open lane slot URL (?slot=riffbot/overlord) lands on the hub lane instead of Project Overview", () => {
+  const hubView = squad();
+  assert.deepEqual(boringLandingFromUrl([hubView], "?team=vs&slot=riffbot"), { mode: "slot", teamId: "vs", slot: "riffbot" });
+  reset();
+  globalThis.location = { search: "?team=vs&slot=riffbot" };
+  render(props(hubView));
+  let t = render(props(hubView));
+  assert.equal(byId(t, "boring-project-view"), null, "hub ?slot=riffbot does not land on Project Overview");
+  assert.ok(byId(t, "boring-lane-no-agent"), "hub ?slot=riffbot lands on the hub slot card");
+  assert.equal(globalThis.__screenKeys?.slot, "riffbot");
+
+  assert.deepEqual(boringLandingFromUrl([hubView], "?team=vs&slot=overlord"), { mode: "slot", teamId: "vs", slot: "overlord" });
+  reset();
+  globalThis.location = { search: "?team=vs&slot=overlord" };
+  render(props(hubView));
+  t = render(props(hubView));
+  assert.equal(byId(t, "boring-project-view"), null, "hub ?slot=overlord does not land on Project Overview");
+  assert.equal(globalThis.__screenKeys?.slot, "overlord");
+});
