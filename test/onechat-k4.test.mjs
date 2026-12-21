@@ -96,17 +96,10 @@ test("K4 reason transport: immediate, active-turn note, interrupt, family-cap qu
   const { id: a1 } = await h.backend.createAgent({ config: { provider: "claude", cwd: h.dir }, labels: { team: "t1", lane: "l1", role: "worker" } });
   const { id: a2 } = await h.backend.createAgent({ config: { provider: "claude", cwd: h.dir }, labels: { team: "t1", lane: "l1", role: "worker" } });
 
-  // 1. Immediate delivery to idle agent
+  // 1. Immediate delivery to idle agent preserves { ok: true }
   const r1 = await h.postInput(a1, { text: "start task" });
   assert.equal(r1.status, 200);
-  assert.deepEqual(r1.body, {
-    ok: true,
-    queued: false,
-    waitReason: null,
-    waitNext: "Delivered immediately as a new turn",
-    steerEffect: "new",
-    deliveryBlocked: false,
-  });
+  assert.deepEqual(r1.body, { ok: true });
 
   // 2. Active turn running -> note (steer)
   const r2 = await h.postInput(a1, { text: "follow-up note" });
@@ -133,7 +126,7 @@ test("K4 reason transport: immediate, active-turn note, interrupt, family-cap qu
   // Start an exclusive /compact turn on a1
   const rCompact = await h.postInput(a1, { text: "/compact" });
   assert.equal(rCompact.status, 200);
-  assert.equal(rCompact.body.queued, false);
+  assert.deepEqual(rCompact.body, { ok: true });
   assert.equal(h.runner.live.get(a1).slashTurn, true);
 
   // 5. Input while exclusive slash/compact turn is in progress -> deliveryBlocked: true
@@ -153,10 +146,7 @@ test("K4 reason transport: immediate, active-turn note, interrupt, family-cap qu
   h.runner.setDrain({ ttlMs: 30_000, reason: "deploying update" });
   const rDrainIdle = await h.postInput(a2, { text: "hello during drain" });
   assert.equal(rDrainIdle.status, 200);
-  assert.equal(rDrainIdle.body.queued, false);
-  assert.equal(rDrainIdle.body.deliveryBlocked, false);
-  assert.equal(rDrainIdle.body.waitReason, null);
-  assert.equal(rDrainIdle.body.waitNext, "Delivered immediately as a new turn");
+  assert.deepEqual(rDrainIdle.body, { ok: true });
   const rec2 = h.adapter.started.find((s) => s.id === a2);
   assert.equal(rec2.sends.at(-1)?.text, "hello during drain");
 
@@ -200,7 +190,7 @@ test("K4 reason transport: queued behind family cap sets deliveryBlocked: false 
   // Start 3 active owner turns (cap=1 + OWNER_OVER_CAP=2)
   for (let i = 0; i < 3; i++) {
     const res = await h.postInput(ids[i], { text: `turn ${i}` });
-    assert.equal(res.body.queued, false);
+    assert.deepEqual(res.body, { ok: true });
   }
 
   // 4th owner turn queues behind family cap
@@ -294,10 +284,7 @@ test("K4 reason transport works for pilot-lane owner chat via handleRunnerApi", 
 
   const r1 = await h.postInput(leadId, { text: "hello pilot" });
   assert.equal(r1.status, 200);
-  assert.equal(r1.body.queued, false);
-  assert.equal(r1.body.steerEffect, "new");
-  assert.equal(r1.body.deliveryBlocked, false);
-  assert.equal(r1.body.waitReason, null);
+  assert.deepEqual(r1.body, { ok: true });
 
   const r2 = await h.postInput(leadId, { text: "steer pilot" });
   assert.equal(r2.status, 200);

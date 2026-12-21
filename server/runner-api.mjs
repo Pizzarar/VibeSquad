@@ -168,9 +168,10 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });
           const ack = pilot ? sendResult : r;
+          const hasWaitMeta = ack && typeof ack === "object" && (ack.queued === true || ack.deliveryBlocked === true || ack.waitReason != null);
           return sendJson(res, 200, {
             ok: true,
-            ...(ack && typeof ack === "object" ? {
+            ...(hasWaitMeta ? {
               ...(ack.queued !== undefined ? { queued: ack.queued } : {}),
               ...(ack.ahead !== undefined ? { ahead: ack.ahead } : {}),
               ...(ack.waitReason !== undefined ? { waitReason: ack.waitReason } : {}),
