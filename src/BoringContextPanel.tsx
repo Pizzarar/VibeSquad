@@ -177,7 +177,7 @@ export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }:
 export function BoringSelectedContextPanel({ work, laneCard, project, lane, onOpenLane }: {
   work: SchedulerWork | null;
   /** A selected lane row (no scheduler work item behind it). */
-  laneCard?: { state: string } | null;
+  laneCard?: { state: string; stage: string | null } | null;
   project: string;
   lane: string;
   onOpenLane: () => void;
@@ -187,7 +187,7 @@ export function BoringSelectedContextPanel({ work, laneCard, project, lane, onOp
       <WorkspaceTitle id="shell-v2-selected-title">Selected card</WorkspaceTitle>
       <div className="shell-v2-selected-body" aria-live="polite">
         {work ? <SelectedPromiseCard work={work} project={project} lane={lane} onOpenLane={onOpenLane} />
-          : laneCard ? <SelectedLaneCard state={laneCard.state} project={project} lane={lane} onOpenLane={onOpenLane} />
+          : laneCard ? <SelectedLaneCard state={laneCard.state} stage={laneCard.stage} project={project} lane={lane} onOpenLane={onOpenLane} />
           : <WorkspaceEmpty>Select a card on the Promise track.</WorkspaceEmpty>}
       </div>
     </aside>

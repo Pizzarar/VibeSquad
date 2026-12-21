@@ -183,13 +183,16 @@ test("Shell v2 clicking a lane row on the Promise track fills the Selected card 
   });
 });
 
-test("Selected lane card agrees with its track row (idea-3147 W1 M1)", { timeout: 60_000, skip }, async t => {
+for (const stageFixture of [false, true]) test(`Selected lane card prints the exact state of its Live track row${stageFixture ? " with Exploring proposal stages and no scheduled work" : ""} (idea-3147 W1 M1/R3-M1)`, { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
         ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
-        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: stageFixture ? { vibesquad: {
+          riffbot: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+          "art-direction": { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+        } } : {} } })],
       ],
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1440, height: 900 } },
@@ -206,7 +209,10 @@ test("Selected lane card agrees with its track row (idea-3147 W1 M1)", { timeout
       const chip = (await row.locator(".shell-v2-slot-chip").innerText()).trim();
       await row.locator(".shell-v2-slot-toggle").click();
       const state = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
-      assert.ok(state.toLowerCase().includes(chip.toLowerCase()), `row ${i}: track says "${chip}", Selected says "${state}"`);
+      assert.equal(state, chip, `row ${i}: track says "${chip}", Selected says "${state}"`);
+      if (stageFixture && /art|riffbot/i.test(await row.locator(".shell-v2-slot-title").innerText())) {
+        assert.equal((await page.getByTestId("shell-v2-selected-lane-stage").innerText()).trim(), "Exploring");
+      }
       checked++;
       await row.locator(".shell-v2-slot-toggle").click();
     }
@@ -239,7 +245,7 @@ test("Selected Exploring lane keeps its stage and Open lane opens that lane, not
       seen.push(rowState);
       await row.click();
       const text = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
-      assert.ok(text.toLowerCase().endsWith(rowState.toLowerCase()), `exploring row ${i}: row says "${rowState}", Selected says "${text}"`);
+      assert.equal(text, rowState, `exploring row ${i}: row says "${rowState}", Selected says "${text}"`);
       await row.click();
     }
     assert.ok(seen.includes("Running"), `fixture needs a running exploring lane, saw ${seen}`); // RiffBot-only-running: the row says Running
@@ -247,7 +253,7 @@ test("Selected Exploring lane keeps its stage and Open lane opens that lane, not
     await riff.waitFor();
     await riff.click();
     const card = page.getByTestId("shell-v2-selected-lane-card");
-    assert.match(await card.locator(".shell-v2-card-state").innerText(), /Exploring/);
+    assert.equal((await card.getByTestId("shell-v2-selected-lane-stage").innerText()).trim(), "Exploring"); // stage is its own line, the state stays the row's
     await card.getByRole("button", { name: "Open lane" }).click();
     await page.getByTestId("boring-crumb-lane").waitFor();
     assert.match(await page.getByTestId("boring-agent-name").innerText(), /^RiffBot/);

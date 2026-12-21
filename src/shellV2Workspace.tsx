@@ -49,15 +49,17 @@ export function SelectedPromiseCard({ work, project, lane, onOpenLane }: {
 }
 
 /** Selected card for a lane row on the track (exploring / live lane): it has no scheduler work item, so show the lane itself. */
-export function SelectedLaneCard({ state, project, lane, onOpenLane }: {
+export function SelectedLaneCard({ state, stage, project, lane, onOpenLane }: {
   state: string;
+  stage: string | null;
   project: string;
   lane: string;
   onOpenLane: () => void;
 }) {
   return (
-    <article className="shell-v2-selected-card" data-testid="shell-v2-selected-lane-card" data-lane={lane}>
+    <article className="shell-v2-selected-card shell-v2-selected-lane-card" data-testid="shell-v2-selected-lane-card" data-lane={lane}>
       <p className="shell-v2-card-state">{state}</p>
+      {stage && <p className="shell-v2-card-stage" data-testid="shell-v2-selected-lane-stage">{stage}</p>}
       <h3>{lane}</h3>
       <p>{project}</p>
       <div className="shell-v2-card-actions">

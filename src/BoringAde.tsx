@@ -1357,16 +1357,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     && (liveTrack || !laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
       explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
       .some(lane => lane.laneId.toLowerCase() === exploration.laneId)));
-  // Same rule as the track row (liveLaneState); the proposal stage rides along when the lane is also in the Exploring list.
-  const selectedLaneState = (() => {
-    if (!exploration) return "";
-    const entry = exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+  // The card prints the row's own state string (Exploring rows: the row's state; Live rows: liveLaneState). The proposal stage is separate.
+  const selectedLane = (() => {
+    if (!exploration) return null;
+    const entry = liveTrack ? undefined : exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
       explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
       .find(lane => lane.laneId.toLowerCase() === exploration.laneId);
-    // An Exploring-list lane shows the row's own state; any other lane is a live row and shows liveLaneState.
     const state = entry?.state ?? (explorationLaneView ? laneState : "Exploring");
-    const label = entry && entry.stage !== "unknown" ? explorationStages[entry.stage] : null;
-    return label && label !== state ? `${label} · ${state}` : state;
+    const known = Object.entries(laneStages ?? {}).find(([team]) => team.toLowerCase() === exploration.projectId)?.[1];
+    const stage = entry?.stage ?? Object.entries(known ?? {}).find(([lane]) => lane.toLowerCase() === exploration.laneId)?.[1]?.stage;
+    const label = stage && stage !== "unknown" ? explorationStages[stage] : null;
+    return { state, stage: label && label !== state ? label : null };
   })();
   const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
     work.project.toLowerCase() === shellProject.id.toLowerCase() && (work.state === "blocked" || work.state === "active")) : null;
@@ -1416,7 +1417,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
       selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        laneCard={validExploration && exploration ? { state: selectedLaneState } : null}
+        laneCard={validExploration && selectedLane ? selectedLane : null}
         project={selectedWork ? shellProjectLabel(selectedWork.project) : validExploration && exploration ? shellProjectLabel(exploration.projectId) : ""}
         lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : validExploration && exploration ? shellLaneName(exploration.projectId, exploration.laneId) : ""}
         onOpenLane={() => {
