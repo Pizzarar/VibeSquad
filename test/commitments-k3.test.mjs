@@ -6,18 +6,27 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   ALLOWED_TRANSITIONS,
+  COMMITMENT_ERROR_CODES,
+  CommitmentError,
+  commitmentLedgerPath,
   openCommitmentLedger,
+  readLedger,
   reconcileCommitments,
 } from "../server/commitments.mjs";
 import { readReplyReceipt, withReplyLane } from "../server/owner-replies.mjs";
-import { reconcileRestartWithCommitments } from "../server/restart-request.mjs";
+import {
+  createRestartRequest,
+  createRestartRequestLoop,
+  readRestartRequest,
+  reconcileRestartWithCommitments,
+} from "../server/restart-request.mjs";
 import {
   CHIPS_MAX_CHARS,
   CHIPS_MAX_COMMITMENTS,
   buildContextChips,
   withSavedReply,
 } from "../server/context-chips.mjs";
-import { laneChipsContext } from "../server/lead-handoff.mjs";
+import { createLeadHandoffCoordinator, laneChipsContext } from "../server/lead-handoff.mjs";
 
 function makeFixture(teamId = "vibesquad", laneId = "mod") {
   const rootDir = mkdtempSync(join(tmpdir(), "commitments-k3-"));
@@ -329,4 +338,413 @@ test("B7 capped context: buildContextChips and laneChipsContext include open com
   // withSavedReply also keeps the block within CHIPS_MAX_CHARS
   const withReply = withSavedReply(capped, { text: "Owner follow-up ".repeat(100) });
   assert.ok(withReply.length <= CHIPS_MAX_CHARS);
+});
+
+test("H2 regression: reviseCommitment and revision-bumping setCommitment reject re-supplied sha", async () => {
+  const { ledger } = makeFixture();
+  const { commitment: c } = await ledger.add({
+    kind: "bug",
+    title: "Fix reorder",
+    sourceMsgId: "msg-h2",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(c.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  // Cannot re-supply old sha in reviseCommitment
+  await assert.rejects(
+    () => ledger.revise(c.id, { title: "Fix reorder v2", sha: "aaaaaaa1111111" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(ledger.get(c.id).revision, 1);
+
+  // Cannot re-supply old sha in setCommitment when revision bumps (with or without state: building)
+  await assert.rejects(
+    () => ledger.set(c.id, { title: "Fix reorder v2", sha: "aaaaaaa1111111" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  await assert.rejects(
+    () => ledger.set(c.id, { title: "Fix reorder v2", state: "building", sha: "aaaaaaa1111111" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(ledger.get(c.id).revision, 1);
+
+  // Clean revision clears sha and demotes ready_to_try -> building; old sha cannot pass markReady
+  const revised = await ledger.revise(c.id, { title: "Fix reorder v2" });
+  assert.equal(revised.commitment.revision, 2);
+  assert.equal(revised.commitment.state, "building");
+  assert.equal(revised.commitment.sha, undefined);
+  const blocked = await ledger.markReady(c.id, {
+    buildRevision: 2,
+    currentStampCommit: "aaaaaaa1111111",
+  });
+  assert.equal(blocked.ready, false);
+  assert.equal(blocked.reason, "stale_revision");
+});
+
+test("M1 regression: reconcileCommitments ignores replayedItems from an unsettled W1 pending reply", async () => {
+  const { rootDir, scope, ledger } = makeFixture();
+  const replyDir = join(rootDir, "owner-replies");
+  mkdirSync(replyDir, { recursive: true });
+  const gen = "11111111-2222-3333-4444-555555555555";
+  writeFileSync(
+    join(replyDir, "vibesquad.mod.json"),
+    JSON.stringify({
+      gen,
+      seq: 1,
+      targets: [],
+      pending: {
+        id: "rn-lead-1",
+        nonce: "nonce-pending",
+        offset: 0,
+        target: { id: "rn-lead-1", ack: 1 },
+        reply: { seq: 1, agentId: "rn-lead-1", text: "Unsettled pending text" },
+      },
+    }),
+    "utf8",
+  );
+
+  const pendingSourceMsgId = `${gen}:1`;
+  const rec = await reconcileCommitments(scope, {
+    rootDir,
+    currentStampCommit: "aaaaaaa1111111",
+    replayedItems: [
+      { kind: "bug", title: "Should NOT be created", sourceMsgId: pendingSourceMsgId, sourceIndex: 0 },
+      { kind: "work", title: "Accepted item", sourceMsgId: "msg-accepted-other", sourceIndex: 0 },
+    ],
+  });
+  assert.equal(rec.added.length, 1);
+  assert.equal(rec.added[0].sourceMsgId, "msg-accepted-other");
+  assert.equal(ledger.list({ sourceMsgId: pendingSourceMsgId }).length, 0);
+});
+
+test("M2 regression: reconcileCommitments demotes persisted ready_to_try rows with missing sha or mismatched buildRevision", async () => {
+  const { rootDir, scope, ledger } = makeFixture();
+  const file = commitmentLedgerPath(scope, { rootDir });
+  mkdirSync(join(rootDir, "commitments"), { recursive: true });
+  const nowIso = "2026-12-21T01:00:00.000Z";
+  writeFileSync(
+    file,
+    JSON.stringify({
+      schemaVersion: 1,
+      teamId: scope.teamId,
+      laneId: scope.laneId,
+      updatedAt: nowIso,
+      commitments: [
+        {
+          id: "cmt_m2a_000001",
+          kind: "bug",
+          title: "Missing sha ready_to_try",
+          state: "ready_to_try",
+          revision: 1,
+          buildRevision: 1,
+          sourceMsgId: "msg-m2-1",
+          sourceIndex: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: "cmt_m2b_000002",
+          kind: "work",
+          title: "Stale buildRevision ready_to_try",
+          state: "ready_to_try",
+          revision: 2,
+          buildRevision: 1,
+          sha: "aaaaaaa1111111",
+          sourceMsgId: "msg-m2-2",
+          sourceIndex: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  // Normal readLedger still fails closed on invalid ready_to_try rows
+  assert.throws(
+    () => readLedger(scope, { rootDir }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.CORRUPT,
+  );
+
+  // reconcileCommitments recovers both rows by demoting them to building
+  const rec = await reconcileCommitments(scope, {
+    rootDir,
+    currentStampCommit: "aaaaaaa1111111",
+  });
+  assert.equal(rec.demoted.length, 2);
+  assert.deepEqual(
+    rec.demoted.map((d) => [d.id, d.reason]),
+    [
+      ["cmt_m2a_000001", "build_incomplete"],
+      ["cmt_m2b_000002", "stale_revision"],
+    ],
+  );
+  assert.equal(ledger.get("cmt_m2a_000001").state, "building");
+  assert.equal(ledger.get("cmt_m2b_000002").state, "building");
+});
+
+test("M3 regression: reconcileRestartWithCommitments compares string stamp against expectedTip", async () => {
+  const { rootDir, ledger } = makeFixture();
+  const { commitment: c } = await ledger.add({
+    kind: "bug",
+    title: "Ready item",
+    sourceMsgId: "msg-m3",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(c.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  // String stamp matching expectedTip keeps ready_to_try
+  const okRes = await reconcileRestartWithCommitments(
+    { team: "vibesquad", lane: "mod", expectedTip: "aaaaaaa1111111" },
+    { homeDir: rootDir, stamp: "aaaaaaa1111111" },
+  );
+  assert.equal(okRes.stampMismatch, false);
+  assert.equal(okRes.ok, true);
+  assert.equal(ledger.get(c.id).state, "ready_to_try");
+
+  // String stamp NOT matching expectedTip sets stampMismatch=true and demotes ready_to_try
+  const badRes = await reconcileRestartWithCommitments(
+    { team: "vibesquad", lane: "mod", expectedTip: "ddddddd4444444" },
+    { homeDir: rootDir, stamp: "aaaaaaa1111111" },
+  );
+  assert.equal(badRes.stampMismatch, true);
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.demoted.length, 1);
+  assert.equal(ledger.get(c.id).state, "building");
+});
+
+test("M4 regression: withSavedReply sheds log/decisions before commitments and preserves open/held commitments", () => {
+  const commitments = [
+    {
+      id: "cmt_m4_000001",
+      kind: "work",
+      state: "held",
+      revision: 1,
+      buildRevision: 0,
+      title: "Held palette decision",
+      waitReason: "owner pick",
+    },
+    {
+      id: "cmt_m4_000002",
+      kind: "bug",
+      state: "building",
+      revision: 1,
+      buildRevision: 1,
+      title: "Active reorder fix",
+      sha: "abc123456789",
+    },
+  ];
+  const logEntries = Array.from({ length: 20 }, (_, i) => ({
+    ts: `2026-12-21T00:${String(i).padStart(2, "0")}:00Z`,
+    type: "decision",
+    text: "Older log detail ".repeat(12) + i,
+  }));
+  const decisions = Array.from({ length: 12 }, (_, i) => ({
+    id: `ny-${i}`,
+    ask: "Inherited question ".repeat(10) + i,
+  }));
+
+  const chips = buildContextChips({ laneId: "mod", commitments, logEntries, decisions });
+  assert.ok(chips.length <= CHIPS_MAX_CHARS);
+  assert.match(chips, /cmt_m4_000001/);
+  assert.match(chips, /cmt_m4_000002/);
+
+  const withReply = withSavedReply(chips, { text: "Owner follow-up message ".repeat(60) });
+  assert.ok(withReply.length <= CHIPS_MAX_CHARS);
+  assert.match(withReply, /## Latest owner reply/);
+  assert.match(withReply, /## Open commitments/);
+  assert.match(withReply, /cmt_m4_000001/, "held commitment preserved under saved reply trimming");
+  assert.match(withReply, /cmt_m4_000002/, "open commitment preserved under saved reply trimming");
+});
+
+test("H1 integration (restart-request): restart completion reconciles commitments before reporting restart-done", async () => {
+  const home = mkdtempSync(join(tmpdir(), "commitments-h1-restart-"));
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: home });
+
+  const { commitment: cReady } = await ledger.add({
+    kind: "bug",
+    title: "Old-stamp ready item",
+    sourceMsgId: "msg-h1-restart",
+    sourceIndex: 0,
+  });
+  await ledger.transition(cReady.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(cReady.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  const { commitment: cHeld } = await ledger.add({
+    kind: "work",
+    title: "Held across restart",
+    sourceMsgId: "msg-h1-restart",
+    sourceIndex: 1,
+  });
+  await ledger.hold(cHeld.id, { waitReason: "owner review" });
+
+  const T0 = Date.parse("2026-12-21T02:00:00.000Z");
+  let now = T0;
+  let currentStamp = { commit: "aaaaaaa1111111" };
+  const TEAMS = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "mod", name: "Mod" }] }];
+  const LEAD = {
+    id: "rn-mod-1",
+    status: "idle",
+    title: "★ MOD ord1",
+    labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1" },
+  };
+  let stateAtDoneReport = null;
+  const calls = [];
+
+  createRestartRequest(home, {
+    tip: "ddddddd4444444",
+    requestedBy: "owner",
+    team: "vibesquad",
+    lane: "mod",
+    needs: "server-restart",
+    urgent: true,
+    now: T0,
+    stamp: currentStamp,
+  });
+
+  const loop = createRestartRequestLoop({
+    home,
+    teams: () => TEAMS,
+    now: () => now,
+    listAgents: async () => [LEAD],
+    heldList: async () => ({ ids: [], work: {} }),
+    runVs: async (args) => {
+      calls.push(args);
+      if (args.some((a) => typeof a === "string" && a.includes("restart-done"))) {
+        stateAtDoneReport = ledger.get(cReady.id).state;
+      }
+      return { ok: true };
+    },
+    sync: async () => ({ ok: true, commit: "ddddddd4444444", built: false }),
+    fire: async () => ({ ok: true }),
+    stampOf: () => currentStamp,
+  });
+
+  // Tick 1: auto-drain -> ready -> firing
+  await loop.tick();
+  assert.equal(readRestartRequest(home).state, "firing");
+
+  // Simulate restart completion with NEW runtime stamp ddddddd4444444
+  now = T0 + 30_000;
+  currentStamp = { commit: "ddddddd4444444" };
+  writeFileSync(
+    join(home, "restart-20261221-020030.json"),
+    JSON.stringify({
+      ok: true,
+      startedAt: new Date(T0 + 5_000).toISOString(),
+      finishedAt: new Date(now).toISOString(),
+    }),
+    "utf8",
+  );
+
+  // Tick 2: firing -> done; commitments reconciled BEFORE restart-done is reported
+  await loop.tick();
+  assert.equal(readRestartRequest(home).state, "done");
+  assert.equal(stateAtDoneReport, "building", "stale ready_to_try must be demoted before restart-done is reported");
+  assert.equal(ledger.get(cReady.id).state, "building");
+  assert.equal(ledger.get(cHeld.id).state, "held");
+});
+
+test("H1 integration (lead-handoff): handoff reconciles commitments before laneChipsContext builds successor chips", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "commitments-h1-handoff-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(vsHome, { recursive: true });
+  writeFileSync(
+    join(dir, "teams.json"),
+    JSON.stringify({
+      teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "mod", name: "Mod", controller: "one-chat" }], paths: ["VibeSquad"] }],
+    }),
+    "utf8",
+  );
+  const profilesPath = join(vsHome, "profiles.json");
+  writeFileSync(
+    profilesPath,
+    JSON.stringify({
+      profiles: [{ name: "Lead", provider: "claude", model: "claude-opus-5-5" }],
+    }),
+    "utf8",
+  );
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: vsHome });
+  const { commitment: cReady } = await ledger.add({
+    kind: "bug",
+    title: "Stale ready item",
+    sourceMsgId: "msg-h1-handoff",
+    sourceIndex: 0,
+  });
+  await ledger.transition(cReady.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(cReady.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  const { commitment: cHeld } = await ledger.add({
+    kind: "work",
+    title: "Held across handoff",
+    sourceMsgId: "msg-h1-handoff",
+    sourceIndex: 1,
+  });
+  await ledger.hold(cHeld.id, { waitReason: "waiting on owner" });
+
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = vsHome;
+  try {
+    const agents = new Map();
+    const createdAgents = [];
+    const lead = {
+      id: "lead-h1",
+      title: "★ MOD ord1",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      cwd: dir,
+      status: "running",
+      createdAt: "2026-12-21T01:00:00.000Z",
+      labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1", profile: "Lead" },
+    };
+    agents.set(lead.id, lead);
+    const coordinator = createLeadHandoffCoordinator({
+      rootDir: dir,
+      baseHome: vsHome,
+      profilesPath,
+      stampOf: () => ({ commit: "ddddddd4444444" }),
+      listAgents: async () => [...agents.values()],
+      getAgent: async (id) => agents.get(id) ?? null,
+      setLabels: async (id, labels) => {
+        const c = agents.get(id);
+        if (c) c.labels = { ...c.labels, ...labels };
+      },
+      sendMessage: async () => {},
+      createAgent: async (payload) => {
+        const created = {
+          id: `spawned-${createdAgents.length + 1}`,
+          title: payload.title,
+          provider: payload.config.provider,
+          model: payload.config.model,
+          cwd: payload.cwd,
+          status: "idle",
+          labels: { ...payload.labels },
+          prompt: payload.prompt,
+        };
+        createdAgents.push(created);
+        agents.set(created.id, created);
+        return created;
+      },
+      deleteHeartbeat: async () => {},
+      appendLog: () => {},
+    });
+
+    const res = await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
+    assert.equal(res.triggered, true);
+    assert.equal(createdAgents.length, 1);
+
+    // Ledger demoted stale ready_to_try -> building BEFORE laneChipsContext built the successor prompt
+    assert.equal(ledger.get(cReady.id).state, "building");
+    assert.equal(ledger.get(cHeld.id).state, "held");
+    assert.match(createdAgents[0].prompt, new RegExp(`${cReady.id} \\[bug/building\\]`));
+    assert.doesNotMatch(createdAgents[0].prompt, new RegExp(`${cReady.id} \\[bug/ready_to_try\\]`));
+    assert.match(createdAgents[0].prompt, new RegExp(`${cHeld.id} \\[work/held\\]`));
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+  }
 });

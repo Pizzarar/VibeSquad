@@ -569,11 +569,14 @@ export async function reconcileRestartWithCommitments(req, {
   const expectedTip = req.expectedTip
     || (req.sync?.ok && typeof req.sync.commit === "string" && req.sync.commit.trim())
     || req.tip;
-  const check = checkStampAgainstTip(stamp, expectedTip);
+  const normalizedStamp = typeof stamp === "string"
+    ? (stamp.trim() ? { commit: stamp.trim() } : null)
+    : stamp;
+  const check = checkStampAgainstTip(normalizedStamp, expectedTip);
   const stampMismatch = check.checked && !check.match;
   const verifiedStampCommit = stampMismatch
     ? null
-    : (check.stampCommit ?? (typeof stamp === "string" ? stamp : stamp?.commit ?? null));
+    : (check.stampCommit ?? (typeof normalizedStamp?.commit === "string" && normalizedStamp.commit.trim() ? normalizedStamp.commit.trim() : null));
   const reconciled = await reconcileCommitments(
     { teamId, laneId },
     {

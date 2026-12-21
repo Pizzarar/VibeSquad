@@ -49,7 +49,8 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+import { commitmentLedgerPath } from "./commitments.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
@@ -1589,6 +1590,36 @@ export function createRestartRequestLoop({
     // launch is recorded, released once it launched, finished or was aborted.
     if (requestHoldsDrain(successor ?? req, now())) await holdDrain(successor ?? req);
     else await releaseDrain();
+    // K3 (H1): reconcile lane commitment ledgers against the verified post-restart build stamp
+    // before reporting restart-done or waking leads, so stale ready_to_try rows demote to building.
+    if (cur.state === "firing" && req && TERMINAL.has(req.state)) {
+      const scopes = new Map();
+      const addScope = (team, lane) => {
+        const t = String(team ?? "").trim().toLowerCase();
+        const l = String(lane ?? "").trim().toLowerCase();
+        if (t && l) scopes.set(`${t}:${l}`, { team: t, lane: l });
+      };
+      addScope(req.team, req.lane);
+      for (const a of Object.values(req.asked ?? {})) addScope(a?.team, a?.lane);
+      for (const l of leads ?? []) addScope(l?.team, l?.lane);
+      const vsHome = vsHomeOf(home);
+      for (const { team, lane } of scopes.values()) {
+        let hasLedger = false;
+        try { hasLedger = fs.existsSync(commitmentLedgerPath({ teamId: team, laneId: lane }, { rootDir: vsHome })); } catch {}
+        if (!hasLedger) continue;
+        try {
+          const rec = await reconcileRestartWithCommitments(
+            { ...req, team, lane },
+            { homeDir: vsHome, stamp, nowMs: now() },
+          );
+          if (rec?.demoted?.length) {
+            log(`restart-request ${req.id}: demoted ${rec.demoted.length} stale commitment(s) in ${team}/${lane}`);
+          }
+        } catch (e) {
+          log(`restart-request ${req.id}: commitment reconcile failed for ${team}/${lane}: ${e?.message ?? e}`);
+        }
+      }
+    }
     // Effects, after the state that caused them is on disk (an ask is never re-sent, a fire never repeated).
     const outcomes = {};
     const sentTo = new Set();

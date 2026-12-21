@@ -168,7 +168,7 @@ function sourceKey(sourceMsgId, sourceIndex) {
   return `${sourceMsgId}\0${sourceIndex}`;
 }
 
-function validateCommitment(record) {
+function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   if (!record || typeof record !== "object" || Array.isArray(record)) {
     fail("Invalid commitment record");
   }
@@ -199,7 +199,7 @@ function validateCommitment(record) {
     fail("supersededBy is only valid when state is superseded");
   }
 
-  if (record.state === "ready_to_try") {
+  if (record.state === "ready_to_try" && !allowRecoverableReady) {
     if (record.buildRevision !== record.revision) {
       fail("ready_to_try commitment must have current buildRevision");
     }
@@ -217,7 +217,7 @@ function validateCommitment(record) {
   }
 }
 
-function validateDocument(doc, teamId, laneId) {
+function validateDocument(doc, teamId, laneId, { allowRecoverableReady = false } = {}) {
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
     fail("Invalid ledger document");
   }
@@ -231,7 +231,7 @@ function validateDocument(doc, teamId, laneId) {
   const seenIds = new Set();
   const seenSources = new Set();
   for (const record of doc.commitments) {
-    validateCommitment(record);
+    validateCommitment(record, { allowRecoverableReady });
     if (seenIds.has(record.id)) fail("Duplicate commitment id");
     seenIds.add(record.id);
     const sk = sourceKey(record.sourceMsgId, record.sourceIndex);
@@ -330,7 +330,9 @@ async function mutateLedger(scope, opts, edit) {
     } else {
       try {
         doc = JSON.parse(raw.replace(/^\uFEFF/, ""));
-        validateDocument(doc, teamId, laneId);
+        validateDocument(doc, teamId, laneId, {
+          allowRecoverableReady: Boolean(opts?.allowRecoverableReady),
+        });
       } catch (err) {
         throw corruptError(err);
       }
@@ -399,7 +401,7 @@ function applyOptionalMeta(record, patch, { allowSha = true } = {}) {
   if ("sha" in patch && patch.sha !== undefined) {
     if (!allowSha) {
       fail(
-        "Cannot modify sha during hold, release, or adopt",
+        "Cannot modify sha during revision, hold, release, or adopt",
         COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
         409,
       );
@@ -550,8 +552,8 @@ export async function reviseCommitment(scope, id, patch = {}, opts = {}) {
       if (!COMMITMENT_KINDS.includes(patch.kind)) fail(`Invalid commitment kind: ${patch.kind}`);
       record.kind = patch.kind;
     }
+    applyOptionalMeta(record, patch, { allowSha: false });
     delete record.sha;
-    applyOptionalMeta(record, patch);
     record.revision += 1;
     if (record.state === "ready_to_try") {
       record.state = "building";
@@ -609,12 +611,12 @@ export async function setCommitment(scope, id, patch = {}, opts = {}) {
       if (!COMMITMENT_KINDS.includes(patch.kind)) fail(`Invalid commitment kind: ${patch.kind}`);
       record.kind = patch.kind;
     }
-    if (hasRevisionFields || nextState === undefined) {
+    const bumpsRevision = hasRevisionFields || nextState === undefined;
+    applyOptionalMeta(record, patch, {
+      allowSha: !bumpsRevision && nextState !== "held" && nextState !== "adopted",
+    });
+    if (bumpsRevision) {
       delete record.sha;
-    }
-    applyOptionalMeta(record, patch, { allowSha: nextState !== "held" && nextState !== "adopted" });
-
-    if (hasRevisionFields || nextState === undefined) {
       record.revision += 1;
       if (record.state === "ready_to_try") {
         record.state = "building";
@@ -850,7 +852,15 @@ export async function reconcileCommitments(scope, opts = {}) {
     }
   }
 
-  const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
+  const pendingReply = receipt?.pending?.reply;
+  const pendingSourceMsgId =
+    typeof pendingReply?.sourceMsgId === "string" && pendingReply.sourceMsgId.trim()
+      ? pendingReply.sourceMsgId.trim()
+      : (Number.isSafeInteger(pendingReply?.seq)
+          ? (receipt?.gen ? `${receipt.gen}:${pendingReply.seq}` : String(pendingReply.seq))
+          : null);
+
+  const res = await mutateLedger(scope, { ...opts, allowRecoverableReady: true }, (doc, { now, nowMs }) => {
     let dirty = false;
     const preExistingSourceMsgIds = new Set(doc.commitments.map((c) => c.sourceMsgId));
     const dedupedSourceMsgIds = new Set();
@@ -864,6 +874,9 @@ export async function reconcileCommitments(scope, opts = {}) {
 
     const existingIds = new Set(doc.commitments.map((c) => c.id));
     for (const item of normalizedReplay) {
+      if (pendingSourceMsgId && item.sourceMsgId === pendingSourceMsgId && !acceptedIds.has(item.sourceMsgId)) {
+        continue;
+      }
       if (preExistingSourceMsgIds.has(item.sourceMsgId)) {
         dedupedSourceMsgIds.add(item.sourceMsgId);
         continue;

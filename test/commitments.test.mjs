@@ -724,12 +724,12 @@ test("M1 regression: setCommitment applies field edits and state transition atom
   assert.equal(unchanged.revision, 1);
   assert.equal(unchanged.state, "noted");
 
-  // Valid combined edit + transition commits atomically in one revision bump
+  // Valid combined edit + transition commits atomically in one revision bump (sha disallowed on revision bump)
   const updated = await ledger.set(c.id, {
     title: "Updated title",
     kind: "work",
     state: "building",
-    sha: "abc1234567",
+    workId: "wrk_m1",
     expectedRevision: 1,
   });
   assert.equal(updated.commitment.title, "Updated title");
@@ -737,7 +737,13 @@ test("M1 regression: setCommitment applies field edits and state transition atom
   assert.equal(updated.commitment.state, "building");
   assert.equal(updated.commitment.revision, 2);
   assert.equal(updated.commitment.buildRevision, 2);
-  assert.equal(updated.commitment.sha, "abc1234567");
+  assert.equal(updated.commitment.workId, "wrk_m1");
+  assert.equal(updated.commitment.sha, undefined);
+
+  // Non-revising transition to building can stamp sha
+  const stamped = await ledger.set(c.id, { state: "building", sha: "abc1234567", expectedRevision: 2 });
+  assert.equal(stamped.commitment.revision, 2);
+  assert.equal(stamped.commitment.sha, "abc1234567");
 
   // Cannot sneak sha mutation during set -> held
   await assert.rejects(
