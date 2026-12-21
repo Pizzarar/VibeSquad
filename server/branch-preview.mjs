@@ -627,7 +627,7 @@ async function _useCommitmentForMe({
   let latestCommitment = null;
   const { session, previousPinnedVersionId, tryOpId } = await pinJudgingSessionGuarded(proj, targetVersionId, {
     ...playOpts,
-    tryKey: `${String(teamId).toLowerCase()}/${String(laneId).toLowerCase()}/${commitmentId}`,
+    tryKey: `${String(teamId).toLowerCase()}/${String(laneId).toLowerCase()}/${commitmentId}@r${commitment.revision}`,
     wrap: (run) => withFileLock(ledgerFile, run),
     guard: (version) => {
       latestCommitment = requireReadyCommitment({ teamId, laneId, commitmentId, home });

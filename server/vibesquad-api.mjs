@@ -2346,6 +2346,15 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           proposalId: body.proposalId,
           summary: body.summary,
         });
+        if (result.proposal.status === "superseded" || proposalBuildAuthState(result.proposal) === "stale") {
+          await scheduler.reconcilePromiseWork(teamId, laneId, result.proposal, {
+            rootDir,
+            homeDir: opts?.homeDir,
+            appendLog: opts?.appendLog,
+            releaseWorkersFn: opts?.releaseWorkersFn,
+            backend: opts?.backend ?? sharedRunnerBackend(),
+          });
+        }
         return sendJson(res, 200, result);
       }
       return sendJson(res, 400, { ok: false, code: "COMMITMENT_INVALID", error: `Unknown commitment action: ${action || "(missing)"}` });

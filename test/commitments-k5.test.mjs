@@ -5063,3 +5063,289 @@ test("s0 M3 regression (idea-3109): flipBackCommitment restores stored previousP
   assert.equal(flipped.session.pinnedVersionId, baseline.versionId);
   assert.equal(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, baseline.versionId);
 });
+
+test("s0 R2 H1 regression (idea-3109): releaseCommitment validates final previewRef stamp under ledger lock", async (t) => {
+  const f = makeRepoFixture(t);
+  git(f.repo, "checkout", "-q", "-b", "feat/k5-b");
+  const branchBSha = commit(f.repo, "c.txt", "3", "branch b");
+  git(f.repo, "checkout", "-q", "feat/k5-try");
+  assert.notEqual(branchBSha, f.branchSha);
+
+  await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  });
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-try", repoRoot: f.repo, root: f.scratch, home: f.home }));
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Held preview ref swap",
+    sourceMsgId: "msg-s0-r2-h1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+  await ledger.hold(c.id, { waitReason: "pause" });
+
+  // Swapping previewRef to feat/k5-b (which has no preview stamp) must NOT restore ready_to_try.
+  await assert.rejects(
+    () => ledger.release(c.id, { state: "ready_to_try", previewRef: "feat/k5-b" }, { currentStampCommit: f.masterSha }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(ledger.get(c.id).state, "held");
+  assert.equal(ledger.get(c.id).previewRef, "feat/k5-try");
+
+  // Default release with swapped unverified previewRef must demote to building instead of persisting ready_to_try.
+  const released = await ledger.release(c.id, { previewRef: "feat/k5-b" }, { currentStampCommit: f.masterSha });
+  assert.equal(released.commitment.state, "building");
+  assert.equal(released.commitment.previewRef, "feat/k5-b");
+  assert.equal(ledger.get(c.id).state, "building");
+});
+
+test("s0 R2 M1 regression (idea-3109): Try at rev 1 and rev 2 sharing version get distinct tryOpId so delayed rev 1 flip-back cannot undo rev 2", async (t) => {
+  const f = makeRepoFixture(t);
+  const baseline = await registerVersion(
+    { project: "vibesquad", commit: f.masterSha, kind: "ref", branch: "master", label: "baseline" },
+    { homeDir: f.home },
+  );
+  await pinJudgingSession("vibesquad", baseline.versionId, { homeDir: f.home });
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-try", repoRoot: f.repo, root: f.scratch, home: f.home }));
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Same version across revisions",
+    sourceMsgId: "msg-s0-r2-m1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  const try1 = await useCommitmentForMe({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  });
+
+  // Revise commitment to rev 2, start rev 2 build, and mark ready with the same SHA/version.
+  await ledger.revise(c.id, { title: "Same version across revisions (rev 2)" });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  const r2 = await ledger.markReady(c.id, {
+    buildRevision: 2,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+  assert.equal(r2.ready, true);
+
+  const try2 = await useCommitmentForMe({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  });
+
+  assert.equal(try2.versionId, try1.versionId);
+  assert.notEqual(try2.tryOpId, try1.tryOpId);
+
+  // Delayed Flip back from rev 1 must NOT undo rev 2's Try.
+  const staleFlip = await flipBackCommitment({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    previousVersionId: try1.previousPinnedVersionId,
+    expectedVersionId: try1.versionId,
+    expectedTryOpId: try1.tryOpId,
+    expectedPreviewId: try1.previewId,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+  });
+  assert.equal(staleFlip.pinRestored, false);
+  assert.equal(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, try2.versionId);
+});
+
+test("s0 R2 M2 regression (idea-3109): verifyOpenHits with explicit new buildRevision triggers fresh verification on first call", async (t) => {
+  const f = makeRepoFixture(t);
+  const fixedSha = commit(f.repo, "fixed.txt", "ok", "fix repro");
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "bug",
+    title: "Re-verify synced hit at rev 2",
+    sourceMsgId: "msg-s0-r2-m2",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+
+  await addHit({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    sha: f.branchSha,
+    text: "needs fix",
+    repro: ["node", "check.mjs"],
+    lane: "mod",
+    commitmentId: c.id,
+    home: f.home,
+  });
+
+  // First verify resolves and syncs rev 1.
+  const first = await verifyOpenHits({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    lane: "mod",
+    buildRevision: 1,
+    getCurrentStampCommit: () => fixedSha,
+  });
+  assert.equal(first.length, 1);
+  assert.equal(first[0].commitmentSync?.status, "synced");
+  assert.equal(ledger.get(c.id).state, "ready_to_try");
+
+  // Revise commitment to rev 2 and start rev 2 build.
+  await ledger.revise(c.id, { title: "Re-verify synced hit at rev 2 (revised)" });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  assert.equal(ledger.get(c.id).revision, 2);
+  assert.equal(ledger.get(c.id).buildRevision, 2);
+  assert.equal(ledger.get(c.id).state, "building");
+
+  // Single verifyOpenHits call with explicit buildRevision: 2 must re-run repro and sync rev 2 immediately.
+  let reproRuns = 0;
+  const second = await verifyOpenHits({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    lane: "mod",
+    buildRevision: 2,
+    getCurrentStampCommit: () => fixedSha,
+    run: async () => {
+      reproRuns += 1;
+      return { code: 0, timedOut: false };
+    },
+  });
+  assert.equal(reproRuns, 1);
+  assert.equal(second.length, 1);
+  assert.equal(second[0].buildRevision, 2);
+  assert.equal(second[0].commitmentSync?.status, "synced");
+  assert.equal(ledger.get(c.id).state, "ready_to_try");
+  assert.equal(ledger.get(c.id).buildRevision, 2);
+});
+
+test("s0 R2 M3 regression (idea-3109): HTTP propose_for_master reconciles active scheduler work when proposal build grant becomes stale", async (t) => {
+  const f = makeRepoFixture(t);
+  const { authorizeProposalBuild, upsertProposal } = await import("../server/proposals.mjs");
+  const { allocateSlots, createWork, getWork } = await import("../server/studio-scheduler.mjs");
+
+  writeFileSync(join(f.home, "teams.json"), JSON.stringify({
+    teams: [{ id: "vibesquad", paths: [f.repo], lanes: [{ id: "mod", controller: "one-chat" }] }],
+  }));
+
+  const owner = { kind: "owner", id: "owner" };
+  upsertProposal("vibesquad", "mod", {
+    id: "prop-master",
+    title: "Master proposal",
+    promise: {
+      kind: "deliver",
+      direction: "Ship cleanly",
+      accountableLead: "lead-1",
+      completionCondition: "All tests pass",
+      acceptanceScene: "Feature works live",
+      spendingLimit: { maxUsd: 10 },
+    },
+  }, owner, f.repo);
+  authorizeProposalBuild("vibesquad", "mod", { proposalId: "prop-master", revision: 1, targetSha: f.masterSha }, owner, f.repo);
+
+  const schedOpts = { homeDir: f.home, rootDir: f.repo, appendLog() {}, releaseWorkersFn() {} };
+  const { workId } = await createWork({
+    project: "vibesquad",
+    lane: "mod",
+    kind: "deliver",
+    promiseRef: "proposal:prop-master",
+    nextAction: "Build authorized proposal",
+    directionRef: "decision-1",
+  }, schedOpts);
+  await allocateSlots(schedOpts);
+  assert.equal(getWork(workId, schedOpts).state, "active");
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Updated commitment for master",
+    sourceMsgId: "msg-s0-r2-m3",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  const mw = createVibesquadMiddleware(f.repo, {
+    homeDir: f.home,
+    scratchRoot: f.scratch,
+    appendLog() {},
+    releaseWorkersFn() {},
+  });
+  const srv = createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end(); }));
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  t.after(() => srv.close());
+  const { port } = srv.address();
+  const resp = await fetch(`http://127.0.0.1:${port}/api/commitments`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-vibesquad-token": getLocalToken() },
+    body: JSON.stringify({
+      action: "propose_for_master",
+      teamId: "vibesquad",
+      laneId: "mod",
+      id: c.id,
+      proposalId: "prop-master",
+      summary: "Updated proposal summary makes rev 1 grant stale",
+    }),
+  });
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.proposal.id, "prop-master");
+  assert.equal(body.proposal.revision, 2);
+
+  // Active scheduler work bound to rev 1 must have been drained by reconciliation.
+  const updatedWork = getWork(workId, schedOpts);
+  assert.notEqual(updatedWork.state, "active");
+});

@@ -482,10 +482,15 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
     const h = s.hits.find((x) => x.id === id);
     if (!h) throw new HitError("NO_HIT", `unknown hit ${id}`);
     h.lastVerify = { sha, at, code: result.code, timedOut: Boolean(result.timedOut), passed };
+    const boundHitRev = validBuildRev(h.buildRevision) ?? validBuildRev(h.meta?.buildRevision);
     const isUnboundResolved = h.status === "resolved"
-      && validBuildRev(h.buildRevision) === undefined
-      && validBuildRev(h.meta?.buildRevision) === undefined
+      && boundHitRev === undefined
       && requestedRev !== undefined
+      && !revisionMismatched;
+    const isRevisionChangedResolved = h.status === "resolved"
+      && boundHitRev !== undefined
+      && requestedRev !== undefined
+      && boundHitRev !== requestedRev
       && !revisionMismatched;
     const isStaleResolved = h.status === "resolved"
       && (
@@ -494,6 +499,7 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
         || h.commitmentSync?.status === "pending"
         || h.commitmentSync?.status === "failed"
         || demoted
+        || isRevisionChangedResolved
       );
     if (passed && (h.status === "open" || isUnboundResolved || isStaleResolved)) {
       const wasOpen = h.status === "open";
@@ -599,8 +605,7 @@ export async function verifyOpenHits({ project, ref, ...rest }) {
       const requestedRev = validBuildRev(rest.buildRevision);
       const previewStamp = resolveCurrentPreviewStamp(h, { project, ...rest });
       const stampChanged = Boolean(previewStamp && (!h.resolvedSha || !shasMatch(h.resolvedSha, previewStamp)));
-      const retryRevisionChanged = (h.commitmentSync?.status === "pending" || h.commitmentSync?.status === "failed")
-        && boundRev !== undefined
+      const explicitRevisionChanged = boundRev !== undefined
         && requestedRev !== undefined
         && boundRev !== requestedRev;
       const missingSnapshot = !h.resolvedBuildRevisions
@@ -612,13 +617,14 @@ export async function verifyOpenHits({ project, ref, ...rest }) {
         || h.commitmentSync?.status === "pending"
         || h.commitmentSync?.status === "failed"
         || demotedRetry
-        || stampChanged;
+        || stampChanged
+        || explicitRevisionChanged;
       if (!needsRetry) continue;
       const needsFreshVerify = (
         boundRev === undefined
         && requestedRev !== undefined
         && (observedRev === undefined || observedRev !== requestedRev)
-      ) || stampChanged || retryRevisionChanged || missingSnapshot;
+      ) || stampChanged || explicitRevisionChanged || missingSnapshot;
       if (needsFreshVerify && h.repro) {
         out.push(await verifyHit({ project, id: h.id, ...rest, ...(stampChanged ? { verifySha: previewStamp } : {}) }));
       } else {

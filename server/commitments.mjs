@@ -672,6 +672,9 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
         { id: record.id, state: record.state },
       );
     }
+    const previousPreviewRef = record.previewRef;
+    applyOptionalMeta(record, patch, { allowSha: false });
+    const previewRefChanged = record.previewRef !== previousPreviewRef;
     const hasRuntimeStampCheck =
       typeof opts?.getCurrentStampCommit === "function"
       || Object.hasOwn(opts ?? {}, "currentStampCommit");
@@ -680,7 +683,7 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
       || Object.hasOwn(opts ?? {}, "previewStampCommit");
     let stampVerified = true;
     if (record.buildSource === "preview") {
-      if (hasPreviewStampCheck || hasRuntimeStampCheck) {
+      if (hasPreviewStampCheck || hasRuntimeStampCheck || previewRefChanged) {
         let previewStamp = null;
         if (typeof opts?.getPreviewStampCommit === "function") {
           previewStamp = opts.getPreviewStampCommit(structuredClone(record));
@@ -740,7 +743,6 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
       record.buildRevision = record.revision;
       delete record.buildSource;
     }
-    applyOptionalMeta(record, patch, { allowSha: false });
     record.updatedAt = now;
     return { commitment: structuredClone(record) };
   });
