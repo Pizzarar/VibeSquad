@@ -60,7 +60,7 @@ test("project creation opens from the cockpit rail and Home for owners", { timeo
     await modal.waitFor();
 
     const { page: reader } = await openCockpit("read-only");
-    await reader.getByText("Promise progress is shown to the owner.").waitFor();
+    await reader.getByTestId("shell-v2-build-timeline").waitFor();
     await reader.getByRole("navigation", { name: "Projects", exact: true }).waitFor();
     assert.equal(await reader.getByTestId("shell-v2-new-project-btn").count(), 0);
   });
@@ -224,8 +224,8 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     for (const [width, height] of [[3840, 2160], [2560, 1369], [1920, 1080], [1280, 800]]) {
       await page.setViewportSize({ width, height });
       const railBounds = await rail.boundingBox();
-      const track = await grid.locator(":scope > .shell-v2-track").boundingBox();
-      assert.ok(railBounds.x + railBounds.width <= track.x);
+      const timeline = await grid.getByTestId("shell-v2-build-timeline").boundingBox();
+      assert.ok(railBounds.x + railBounds.width <= timeline.x);
       const bounds = await create.boundingBox();
       const next = await decide.boundingBox();
       const list = await rail.locator(".shell-v2-rail-scroll").boundingBox();

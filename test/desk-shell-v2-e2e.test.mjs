@@ -101,6 +101,10 @@ for (const theme of ["dark", "light"]) {
         assert.equal(page.url(), classicUrl);
         assert.equal(await id("boring-shell-v2-btn").count(), 0);
         assert.equal(await id("shell-v2-project").innerText(), "VibeSquad");
+        await id("shell-v2-build-timeline").waitFor();
+        const stationsMenu = frame.locator(".shell-v2-cockpit-stations > summary");
+        if (await stationsMenu.isVisible()) await stationsMenu.click();
+        await page.locator("#station-tab-usage").click();
         await id("shell-v2-promise-slot").first().waitFor();
         assert.equal(await page.locator('[data-metric="Cards"] b').innerText(), "2/5");
         assert.equal(await id("shell-v2-promise-slot").count(), 5);
@@ -126,7 +130,7 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await page.locator(".shell-v2-slot-mascot, .shell-v2-slot-mascot-more, .shell-v2-slot-stamp, .shell-v2-slot-chrome").count(), 0);
         await shot("v2-track");
 
-        // The Inspector auto-selects an active card. Hold Card is in the top Navigate menu.
+        // The Promise track auto-selects an active card. Hold Card is in the Navigate menu.
         const navigation = page.locator(".shell-v2-cockpit-menu > summary");
         await navigation.click();
         const navigationPanel = page.locator(".shell-v2-cockpit-menu > div");
@@ -200,6 +204,9 @@ for (const theme of ["dark", "light"]) {
         await shot("v2-empty");
 
         // Back to Classic via the footer. Every write above is a hold or a lift.
+        if (await stationsMenu.isVisible()) await stationsMenu.click();
+        await page.locator("#station-tab-try").click();
+        await id("shell-v2-build-timeline").waitFor();
         const sent = sentWrites.length;
         const reads = statusReads;
         await navigation.click();

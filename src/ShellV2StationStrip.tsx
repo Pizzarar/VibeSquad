@@ -31,7 +31,7 @@ function StationArt({ item }: { item: StationTab }) {
   return <span className="shell-v2-station-art" aria-hidden="true">
     {(["dark", "light"] as const).map(theme => {
       const src = `${base}-${theme}-20.png`;
-      return <img key={theme} className={`shell-v2-station-icon shell-v2-station-icon-${theme}`} src={src}
+      return <img key={theme} className={`shell-v2-station-icon-${theme}`} src={src}
         srcSet={`${src} 1x, ${base}-${theme}-20@2x.png 2x`} alt="" width={20} height={20} draggable={false} />;
     })}
   </span>;
@@ -222,7 +222,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations right"
         disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
       <div className="shell-v2-station-order-actions" role="group" aria-label="Station order">
-        {reordering && <button type="button" className="shell-v2-station-reset" aria-label="Reset station order" onClick={resetOrder}>Reset</button>}
+        {reordering && <button type="button" aria-label="Reset station order" onClick={resetOrder}>Reset</button>}
         <button type="button" className="shell-v2-station-reorder" aria-pressed={reordering}
           aria-label={reordering ? "Done" : "Reorder"} title={reordering ? "Done" : "Reorder"}
           onClick={() => setReordering(value => !value)}>

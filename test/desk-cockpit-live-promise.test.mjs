@@ -20,7 +20,7 @@ test("the Promise track shows live lanes with no scheduled cards on cold focus l
     const stages = Object.fromEntries(lanes.map(lane => [lane.id,
       { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false }]));
     const { page } = await openPage({
-      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       defaultTimeout: 5000,
@@ -65,7 +65,6 @@ test("the Promise track shows live lanes with no scheduled cards on cold focus l
     await build.getByRole("button").click();
     await build.getByText(/overlap guard/).waitFor();
     assert.equal(await build.getByRole("button").getAttribute("aria-pressed"), "true");
-    assert.equal(await page.getByTestId("shell-v2-inspector-lane").getAttribute("data-lane-id"), "ui-bois");
     await build.getByRole("button").click();
     assert.equal(await build.getByRole("button").getAttribute("aria-pressed"), "false");
     assert.equal(await track.getByRole("region", { name: "Exploring" }).count(), 0);
@@ -104,7 +103,7 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
     for (const colorScheme of ["dark", "light"]) {
       let tokenBoost = 0;
       const { page } = await openPage({
-        url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
+        url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
         contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme },
         initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
         defaultTimeout: 5000,

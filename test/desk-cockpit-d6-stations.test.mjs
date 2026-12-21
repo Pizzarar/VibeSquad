@@ -108,7 +108,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
   });
 });
 
-test("project cockpit stations replace the Try workspace beneath the top strip", { timeout: 60_000, skip }, async t => {
+test("project cockpit stations replace the Build workspace beneath the station strip", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
@@ -119,11 +119,12 @@ test("project cockpit stations replace the Try workspace beneath the top strip",
     });
     const strip = page.getByTestId("shell-v2-station-strip");
     const center = page.locator(".shell-v2-cockpit-center");
-    const monitor = center.getByTestId("shell-v2-try-monitor");
-    const inspector = center.getByTestId("shell-v2-inspector");
+    const overview = center.getByTestId("shell-v2-build-overview");
+    const timeline = page.getByTestId("shell-v2-build-timeline");
     const panel = center.getByTestId("shell-v2-station-panel");
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
-    await monitor.waitFor();
+    await overview.waitFor();
+    await timeline.waitFor();
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
     assert.ok((await strip.boundingBox()).y < (await center.boundingBox()).y, "Station tabs appear above the workspace");
 
@@ -132,8 +133,8 @@ test("project cockpit stations replace the Try workspace beneath the top strip",
       await tab.click();
       await panel.locator(".shell-v2-station-header").getByText("Live", { exact: true }).waitFor();
       assert.equal(await tab.getAttribute("aria-pressed"), "true");
-      assert.equal(await monitor.isVisible(), false);
-      assert.equal(await inspector.isVisible(), false);
+      assert.equal(await overview.count(), 0);
+      assert.equal(await timeline.count(), 0);
       assert.deepEqual(await panel.boundingBox(), await center.boundingBox(), name + " fills the center column");
       assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
       assert.equal(await page.locator(".shell-v2-right-stack").isVisible(), true);
@@ -141,7 +142,7 @@ test("project cockpit stations replace the Try workspace beneath the top strip",
 
     await tryTab.click();
     await panel.waitFor({ state: "detached" });
-    await monitor.waitFor();
-    await inspector.waitFor();
+    await overview.waitFor();
+    await timeline.waitFor();
   });
 });
