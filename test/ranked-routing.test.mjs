@@ -19,9 +19,8 @@ const fixture = registerHooks({
       for (const row of Object.values(providerEntries).flatMap(p => p.models)) {
         if (row.id === "${sol}") {
           for (const { role } of row.bestRoles) row.roleScores[role] = { ...row.roleScores.implement, score: 100 };
+          row.roleScores.lead.score = 99;
         }
-        if (row.id === "${astra}") row.roleScores.lead = { ...row.roleScores.implement, score: 100 };
-        if (row.id === "${sol}") row.roleScores.lead.score = 99;
         if (row.id === "${kimi}") row.roleScores.implement.score = 95;
       }
       $&`);
@@ -45,9 +44,16 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
   assert.deepEqual(ROLE_KEYS, Object.keys(ROLE_TABLE));
   for (const role of ROLE_KEYS) {
     if (role !== "implement") assert.notEqual(shipped.ROLE_PROVIDER_CHAINS[role][0], "codex", role);
+    if (role === "lead") {
+      // Owner idea-3109 pins Lead to claude -> codex (Sol) -> antigravity-cli (Neon) regardless of web priors.
+      assert.deepEqual(ROLE_PROVIDER_CHAINS.lead, ["claude", "codex", gemini]);
+      assert.equal(resolveRoute({ role, lane: "vibesquad", now }).model, "claude-opus-5-5");
+      assert.equal(resolveRoute({ role, lane: "vibesquad", now, caps: ["claude"] }).model, sol);
+      continue;
+    }
     assert.equal(ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     const label = roleProfileLabel(role);
-    const preferred = { lead: astra, "pre-check": hydrogenLow, implement: "gemini-4-hydrogen-medium" };
+    const preferred = { "pre-check": hydrogenLow, implement: "gemini-4-hydrogen-medium" };
     const expected = preferred[role] ?? sol;
     assert.equal(resolveRoute({ role, now }).model, expected, role);
     assert.equal(roleSpawnProfile(label, { now }).profile.model, expected, label);
@@ -61,7 +67,7 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
   assert.equal(roleSpawnProfile("Pre-check", { now, caps }).profile.model, sol);
   assert.equal(roleLandingPick("pre-check", ROLE_TABLE["pre-check"], DEFAULT_TIER_LADDER, "normal", null, { capped: caps }).model, sol);
   for (const alias of ["Lead", "Brainstorm", "Buddy"]) {
-    const expected = alias === "Lead" ? astra : sol;
+    const expected = alias === "Lead" ? "claude-opus-5-5" : sol;
     assert.equal(resolveRoute({ role: alias }).model, expected, alias);
     assert.equal(resolveProfileWithFailover(alias, DEFAULT_PACK_PROFILES, []).profile.model, expected, alias);
   }
@@ -69,12 +75,13 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
   assert.equal(resolveRoute({ role: "Worker" }).model, "claude-sonnet-5-5");
 });
 
-test("Sol takes the Codex Tier A Review fit and Astra serves the other top roles", () => {
+test("Sol takes the Codex Tier A Review and Lead fits and Astra serves Brainstorm and Tier A Implement", () => {
   for (const stakes of ["tierA-invariant", "tierA-security"]) {
     const caps = ["antigravity-cli", "agy-claude", "claude"];
-    for (const role of ["lead", "brainstorm", "implement"]) {
+    for (const role of ["brainstorm", "implement"]) {
       assert.equal(resolveRoute({ role, stakes, caps }).model, astra, role);
     }
+    assert.equal(resolveRoute({ role: "lead", stakes, caps }).model, sol, "lead");
     assert.equal(resolveRoute({ role: "review", stakes, caps }).model, sol);
     const hit = roleSpawnProfile("Review", { stakes, writerFamilies: ["codex"] });
     assert.equal(hit.route.tier, "top");

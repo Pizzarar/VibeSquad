@@ -135,7 +135,9 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   const p = deps.profile;
   if (!p) throw new Error("No active Lead provider");
   const squad = view.team.id;
-  const labels = { team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord) };
+  // idea-3109 r11 H1: the model is the Lead profile's own default, not a user pick. `vs.profile-derived` keeps the spawn hook
+  // from treating it as an explicit pin, so an `off`/manual-only default model fails over (Opus -> Sol -> Neon).
+  const labels = { team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord), "vs.profile-derived": "model" };
   const prompt = `You are the Overlord (hub lead) of the ${view.team.name ?? squad} Squad. If the repo has AGENTS.md, read it. Read your role pack, then run \`vs log --since-me\` and \`vs who all\` to catch up on every lane.`;
   const r = await deps.spawn({
     provider: p.provider,

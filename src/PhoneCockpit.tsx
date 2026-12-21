@@ -31,7 +31,7 @@ import {
   type PhoneSurface,
 } from "./phoneCockpitLogic";
 import type { Pin } from "./pins";
-import { skyZonesFor } from "./skyZonesLogic";
+import { overlordProfile, skyZonesFor } from "./skyZonesLogic";
 import { openStorybook, useStorybookMissing } from "./StorybookView";
 import { openPhoneUsage } from "./phoneUsageStore";
 import { CrunchToggle } from "./CrunchToggle";
@@ -301,9 +301,8 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     : shown === "overlord" || shown === "riffbot" ? zones.hub?.lane.id : null;
   const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
   const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Decide" : "Chat");
-  const overlordProfile = selectCoordinator(
-    coordinatorSwitchChoices(profilesState, "lead", zones.hub?.lane.id ?? ""), undefined, defaultProv,
-  )?.name;
+  // idea-3109 r12 H1: same Lead default as desktop (Opus -> Sol -> Neon); the Buddy provider preference never steers the Overlord.
+  const canStartOverlord = !!view && !!overlordProfile(view, profilesState);
   const restartState = host?.restartRequest?.state ?? null;
   const health = hostHealthLine(runnerConn, host?.hostLabel, restartState);
   const buddy = buddyOf(view, buddyLane);
@@ -376,7 +375,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
-      <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view && overlordProfile ? () => onSpinUpOverlord(view, overlordProfile) : undefined} />
+      <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined} />
     );
   } else if (shown === "riffbot") {
     const m = zones.riffbot.member;

@@ -256,6 +256,7 @@ test("O3: spinUpOverlord spawns role=lead on the hub lane with the Squad's Lead 
   assert.equal(req.labels.team, "sq1");
   assert.equal(req.labels.profile, "Lead");
   assert.equal(req.labels.ord, "1");
+  assert.equal(req.labels["vs.profile-derived"], "model"); // idea-3109 r11 H1: the profile default is not an explicit pin
   assert.equal(req.provider, "claude");
   assert.equal(req.model, "claude-opus-5-5");
   assert.equal(req.modeId, "bypassPermissions");
@@ -281,7 +282,7 @@ test("O3: a closed Overlord keeps its zone read-only (dormant) with Resume Overl
   assert.equal(overlordState(z), "none");
   assert.deepEqual(skyZoneIds(z), ["buddy", "old"]);
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), closed])), "Lead - Gemini");
-  assert.equal(overlordProfileName(view([member("buddy", "brainstorm")])), "Lead - Gemini");
+  assert.equal(overlordProfileName(view([member("buddy", "brainstorm")])), "Lead - Claude");
   const live = skyZonesFor(view([member("buddy", "brainstorm"), closed, member("boss", "lead")]));
   assert.equal(live.overlord.agentId, "boss");
   assert.equal(live.overlord.dormant, false);
@@ -342,7 +343,10 @@ test("O3-fix: cwd comes only from the hub lane; never a feature-lane member", as
 test("O3-fix: profile falls back on the previous lead's provider like HandoffModal", () => {
   const prev = (provider) => ({ ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", provider, labels: { lane: "sq1" } } });
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("antigravity-cli")])), "Lead - Gemini");
-  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("claude")])), "Lead - Sonnet");
+  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("claude")])), "Lead - Claude");
+  // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord picks Lead - Claude (claude-opus-5-5), never Sonnet.
+  const fresh = overlordProfile(view([member("buddy", "brainstorm")]), profileState);
+  assert.deepEqual([fresh?.name, fresh?.provider, fresh?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
 });
 
 test("O3-fix2: a rejected spawn leaves the closed Overlord alone (no retire)", async () => {

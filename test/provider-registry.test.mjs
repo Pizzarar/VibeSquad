@@ -155,10 +155,10 @@ test("registry tables feed the catalog, chains and cap kin unchanged", () => {
 test("pickRoleProfile: by role, caller's provider first, else the role chain order (no provider-named first pick)", () => {
   const P = (name, role, provider) => ({ name, role, provider, model: "m" });
   const list = [P("Senior - DSP", "lead", "opencode"), P("Lead", "lead", "antigravity-cli"), P("Lead", "lead", "claude"), P("Brainstorm", "brainstorm", "antigravity-cli")];
-  assert.equal(pickRoleProfile(list, "lead").provider, "antigravity-cli", "chain order: Gemini first");
+  assert.equal(pickRoleProfile(list, "lead").provider, "claude", "chain order: Claude first");
   assert.equal(pickRoleProfile(list, "lead", "antigravity-cli").provider, "antigravity-cli", "caller's own provider");
   assert.equal(pickRoleProfile(list, "lead", "antigravity-cli/claude-opus-5-5-high").provider, "antigravity-cli", "agy runner");
-  assert.equal(pickRoleProfile(list, "lead", "codex").provider, "antigravity-cli", "no codex lead -> chain");
+  assert.equal(pickRoleProfile(list, "lead", "codex").provider, "claude", "no codex lead -> chain");
   assert.equal(pickRoleProfile(list.filter((p) => p.provider !== "claude"), "lead").provider, "antigravity-cli", "Claude gone -> next in chain");
   assert.equal(pickRoleProfile(list, "brainstorm").name, "Brainstorm");
   assert.equal(pickRoleProfile(list, "worker"), null, "no chain for worker");
@@ -175,13 +175,14 @@ test("Claude coordinator profiles and allowlist are shared across the default pa
   ]) {
     assert.equal(isOpusCoordinatorLane(lane), opus, lane);
     for (const role of ["lead", "brainstorm"]) {
+      const expectOpus = role === "lead" || opus;
       const profile = COORDINATOR_PROFILES.find(p => p.name === defaultClaudeCoordinatorProfile(role, lane));
       assert.deepEqual([profile.provider, profile.model, profile.modeId, profile.thinkingOptionId],
-        ["claude", opus ? "claude-opus-5-5" : "claude-sonnet-5-5", "auto", "medium"]);
+        ["claude", expectOpus ? "claude-opus-5-5" : "claude-sonnet-5-5", "auto", "medium"]);
       assert.equal(DEFAULT_PACK_PROFILES.find(p => p.id === profile.id)?.name, profile.name);
-      assert.equal(resolveRoute({ role, lane }).provider, "antigravity-cli");
+      assert.equal(resolveRoute({ role, lane }).provider, role === "lead" ? "claude" : "antigravity-cli");
       const route = resolveRoute({ role, lane, explicit: { provider: "claude" } });
-      assert.deepEqual([route.provider, route.model, route.tier], [profile.provider, profile.model, opus ? "top" : "mid"]);
+      assert.deepEqual([route.provider, route.model, route.tier], [profile.provider, profile.model, expectOpus ? "top" : "mid"]);
     }
   }
 });

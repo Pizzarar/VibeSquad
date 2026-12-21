@@ -33,12 +33,12 @@ const row = (provider, usedPct, { window = "5h", ageMs = 2 * MIN, resetInMs = 3 
 const usage = (rows) => usageFromLimits(rows, { now: NOW });
 const leadFo = (u) => resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, u);
 
-test("G2: fresh claude 5h >= 95% fails Lead - Claude over to Lead - Gemini", () => {
+test("G2: fresh claude 5h >= 95% fails Lead - Claude over to Lead - Codex", () => {
   const u = usage([row("claude", 96), row("antigravity-cli", 12)]);
   assert.equal(isProviderOverQuota("claude", u).overQuota, true);
   const fo = leadFo(u);
   assert.equal(fo.failedOver, true);
-  assert.equal(fo.profile.name, "Lead - Gemini");
+  assert.equal(fo.profile.name, "Lead - Codex");
   assert.match(fo.reason, /claude usage 96% >= 95%/);
 });
 
@@ -47,13 +47,13 @@ test("G2: claude under soft (69%) does not fail over; 94% is under hard (95%) an
   assert.equal(u69.find((e) => e.id === "claude").windows[0].usedPct, 69, "the reading is kept");
   assert.equal(leadFo(u69).failedOver, false);
 
-  // 94% is under the 95% hard line, but >= 70% soft line -> Lead (non-interruptible) prefers Gemini (12%).
+  // 94% is under the 95% hard line, but >= 70% soft line -> Lead (non-interruptible) follows owner chain to Codex before Gemini.
   const u94 = usage([row("claude", 94), row("antigravity-cli", 12)]);
   assert.equal(isProviderOverQuota("claude", u94).overQuota, false, "hard line unchanged at 95%");
   const fo94 = leadFo(u94);
   assert.equal(fo94.failedOver, true);
-  assert.equal(fo94.profile.name, "Lead - Gemini");
-  assert.match(fo94.reason, /pool 94% >= soft 70: interruptible only -> antigravity-cli/);
+  assert.equal(fo94.profile.name, "Lead - Codex");
+  assert.match(fo94.reason, /pool 94% >= soft 70: interruptible only -> codex/);
   // When every family is past soft, the larger remaining margin wins.
   const allSoft = usage([row("claude", 94), row("antigravity-cli", 80), row("opencode", 80)]);
   assert.equal(leadFo(allSoft).failedOver, true);
@@ -82,7 +82,7 @@ test("G2: the Antigravity Claude/GPT pool row never marks Gemini over quota; mis
   assert.deepEqual(u.map((e) => e.id), ["agy-claude", "claude"]);
   assert.equal(isProviderOverQuota("antigravity-cli", u).overQuota, false);
   assert.equal(isProviderOverQuota("agy-claude", u).overQuota, true);
-  assert.equal(leadFo(u).profile.name, "Lead - Gemini");
+  assert.equal(leadFo(u).profile.name, "Lead - Codex");
   assert.deepEqual(usage([]), []);
   assert.deepEqual(usage(undefined), []);
   assert.equal(leadFo(usage([])).failedOver, false);
@@ -159,8 +159,8 @@ test(
     const h = harness({ cappedProviders: {} });
     try {
       const out = await h.spawn({ provider: "claude", model: "claude-opus-5-5" }, { profile: "Lead - Claude" });
-      assert.equal(out.config.provider, "antigravity-cli");
-      assert.equal(out.labels.profile, "Lead - Gemini");
+      assert.equal(out.config.provider, "codex");
+      assert.equal(out.labels.profile, "Lead - Codex");
       assert.match(out.labels[ROUTE_LABEL], /why=failover$/);
     } finally {
       h.stop?.();
@@ -236,35 +236,35 @@ test(
   "G2 lead successor: resolveLeadProfile fails a stored Lead - Claude over at >=95% (hard) and >=70% (soft); stays under 70%; `vs cap` still wins",
   leadEnv(async ({ profilesPath, noDisk }) => {
     const over = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: [], usageProviders: freshClaude(96) });
-    assert.equal(over.profileName, "Lead - Gemini");
-    assert.equal(over.spawnCfg.provider, "antigravity-cli");
-    assert.deepEqual(over.failover, { from: "Lead - Sonnet", to: "Lead - Gemini", reason: "claude usage 96% >= 95%" });
+    assert.equal(over.profileName, "Lead - Codex");
+    assert.equal(over.spawnCfg.provider, "codex");
+    assert.deepEqual(over.failover, { from: "Lead - Claude", to: "Lead - Codex", reason: "claude usage 96% >= 95%" });
 
     const under = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: [], usageProviders: freshClaude(69) });
-    assert.equal(under.profileName, "Lead - Sonnet");
+    assert.equal(under.profileName, "Lead - Claude");
     assert.equal(under.failover, null);
 
-    // 94% is >= soft 70% and < hard 95%: leads are not interruptible, so handoff prefers Gemini (under soft).
+    // 94% is >= soft 70% and < hard 95%: leads are not interruptible, so handoff prefers Codex (Opus -> Sol -> Neon).
     const softOver = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: [], usageProviders: freshClaude(94) });
-    assert.equal(softOver.profileName, "Lead - Gemini");
-    assert.equal(softOver.spawnCfg.provider, "antigravity-cli");
-    assert.match(softOver.failover?.reason ?? "", /pool 94% >= soft 70: interruptible only -> antigravity-cli/);
+    assert.equal(softOver.profileName, "Lead - Codex");
+    assert.equal(softOver.spawnCfg.provider, "codex");
+    assert.match(softOver.failover?.reason ?? "", /pool 94% >= soft 70: interruptible only -> codex/);
 
-    // A Gemini cap sends the handoff to Codex while Claude is over quota.
+    // A Gemini cap still keeps Codex while Claude is over quota.
     const usageProviders = freshClaude(99);
     const codex = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders });
     assert.equal(codex.profileName, "Lead - Codex");
-    assert.equal(codex.spawnCfg.model, "gpt-6.3-astra");
+    assert.equal(codex.spawnCfg.model, "gpt-6.2-sol");
     assert.equal(codex.spawnCfg.thinkingOptionId, "medium", "medium-all: Lead - Codex ships coordinator.effort medium");
     assert.throws(() => resolveLeadProfile(oldClaudeLead(), profilesPath, {
       ...noDisk, cappedProviders: ["antigravity-cli", "codex"], usageProviders,
     }), { code: "NO_ELIGIBLE_POOL" });
 
-    // Role-name lead: a `vs cap` on Gemini wins over a fresh Gemini quota row that says 10% (caps are read first).
-    const role = resolveLeadProfile(oldClaudeLead("lead"), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders: [{ id: "antigravity-cli", usedPct: 10 }] });
+    // Role-name lead: a `vs cap` on Claude wins over a fresh Claude quota row that says 10% (caps are read first).
+    const role = resolveLeadProfile(oldClaudeLead("lead"), profilesPath, { ...noDisk, cappedProviders: ["claude"], usageProviders: [{ id: "claude", usedPct: 10 }] });
     assert.equal(role.spawnCfg.provider, "codex");
     assert.equal(role.failover?.to, "lead");
-    assert.match(role.failover.reason, /^antigravity-cli status is exhausted$/);
+    assert.match(role.failover.reason, /^claude status is exhausted$/);
   }),
 );
 
@@ -316,20 +316,20 @@ test(
   leadEnv(async (env) => {
     const run = (usageProviders) => runHandoff(env, { usageProviders });
     const { res, payload } = await run(() => freshClaude(97));
-    assert.equal(payload.config.provider, "antigravity-cli");
-    assert.equal(payload.labels.profile, "Lead - Gemini");
-    assert.equal(payload.labels["vs.failover"], "Lead - Sonnet -> Lead - Gemini (claude usage 97% >= 95%)");
-    assert.equal(payload.env.VS_PROFILE, "Lead - Gemini");
+    assert.equal(payload.config.provider, "codex");
+    assert.equal(payload.labels.profile, "Lead - Codex");
+    assert.equal(payload.labels["vs.failover"], "Lead - Claude -> Lead - Codex (claude usage 97% >= 95%)");
+    assert.equal(payload.env.VS_PROFILE, "Lead - Codex");
     assert.equal(payload.env.VS_FAILOVER, payload.labels["vs.failover"]);
-    assert.equal(res.failover?.to, "Lead - Gemini");
-    assert.equal(res.successor.provider, "antigravity-cli");
+    assert.equal(res.failover?.to, "Lead - Codex");
+    assert.equal(res.successor.provider, "codex");
 
     // A throwing source = no data = the requested Claude lead, no failover label.
     const thrown = await run(() => {
       throw new Error("limits read failed");
     });
     assert.equal(thrown.payload.config.provider, "claude");
-    assert.equal(thrown.payload.labels.profile, "Lead - Sonnet");
+    assert.equal(thrown.payload.labels.profile, "Lead - Claude");
     assert.equal(thrown.payload.labels["vs.failover"], undefined);
     assert.equal(thrown.res.failover, undefined);
   }),
@@ -343,11 +343,11 @@ test(
     mkdirSync(join(env.vsHome, "runner"), { recursive: true });
     writeLimits(env.vsHome, 96);
     const { res, payload } = await runHandoff(env, {});
-    assert.equal(payload.config.provider, "antigravity-cli");
-    assert.equal(payload.labels.profile, "Lead - Gemini");
-    assert.equal(payload.labels["vs.failover"], "Lead - Sonnet -> Lead - Gemini (claude usage 96% >= 95%)");
+    assert.equal(payload.config.provider, "codex");
+    assert.equal(payload.labels.profile, "Lead - Codex");
+    assert.equal(payload.labels["vs.failover"], "Lead - Claude -> Lead - Codex (claude usage 96% >= 95%)");
     assert.equal(payload.env.VS_FAILOVER, payload.labels["vs.failover"]);
-    assert.equal(res.failover?.to, "Lead - Gemini");
+    assert.equal(res.failover?.to, "Lead - Codex");
     // An explicit (empty) usageProviders still overrides the live default.
     const explicit = await runHandoff(env, { usageProviders: usage([row("antigravity-cli", 10)]) });
     assert.equal(explicit.payload.config.provider, "claude");
@@ -370,13 +370,13 @@ test(
   "G2 r1 L: the stored-lead quota failover ignores disk caps when the caller passed in-memory caps (as the role path does)",
   leadEnv(async ({ vsHome, profilesPath, noDisk }) => {
     const capFile = join(vsHome, "env-caps.json");
-    writeFileSync(capFile, JSON.stringify({ capped: { "antigravity-cli": { reason: "cap", updatedAt: new Date().toISOString() } } }));
+    writeFileSync(capFile, JSON.stringify({ capped: { codex: { reason: "cap", updatedAt: new Date().toISOString() } } }));
     const prev = process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
     process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = capFile;
     try {
       const r = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: [], usageProviders: freshClaude(96) });
-      assert.equal(r.profileName, "Lead - Gemini");
-      assert.equal(r.spawnCfg.provider, "antigravity-cli");
+      assert.equal(r.profileName, "Lead - Codex");
+      assert.equal(r.spawnCfg.provider, "codex");
     } finally {
       if (prev === undefined) delete process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
       else process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = prev;
@@ -388,25 +388,25 @@ test(
   "G2 r1 L2: a failed-over lead records vs.failover-from; the next handoff returns to it when quota is back, stays over while not",
   leadEnv(async (env) => {
     const hop1 = await runHandoff(env, { usageProviders: () => freshClaude(97) });
-    assert.equal(hop1.payload.labels.profile, "Lead - Gemini");
-    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Sonnet");
-    const fromGemini = { provider: "antigravity-cli", labels: { profile: hop1.payload.labels.profile, "vs.failover-from": hop1.payload.labels["vs.failover-from"] } };
+    assert.equal(hop1.payload.labels.profile, "Lead - Codex");
+    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Claude");
+    const fromCodex = { provider: "codex", labels: { profile: hop1.payload.labels.profile, "vs.failover-from": hop1.payload.labels["vs.failover-from"] } };
 
-    // Hop 2, Claude still >=95%: stays on Gemini, still remembers Claude.
-    const still = await runHandoff(env, { ...fromGemini, usageProviders: () => freshClaude(98) });
-    assert.equal(still.payload.labels.profile, "Lead - Gemini");
-    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Sonnet");
-    assert.match(still.payload.labels["vs.failover"], /^Lead - Sonnet -> Lead - Gemini/);
+    // Hop 2, Claude still >=95%: stays on Codex, still remembers Claude.
+    const still = await runHandoff(env, { ...fromCodex, usageProviders: () => freshClaude(98) });
+    assert.equal(still.payload.labels.profile, "Lead - Codex");
+    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Claude");
+    assert.match(still.payload.labels["vs.failover"], /^Lead - Claude -> Lead - Codex/);
 
-    // Hop 2, Claude back under: returns to Lead - Sonnet, no failover labels left.
-    const back = await runHandoff(env, { ...fromGemini, usageProviders: () => freshClaude(20) });
+    // Hop 2, Claude back under: returns to Lead - Claude, no failover labels left.
+    const back = await runHandoff(env, { ...fromCodex, usageProviders: () => freshClaude(20) });
     assert.equal(back.payload.config.provider, "claude");
-    assert.equal(back.payload.labels.profile, "Lead - Sonnet");
+    assert.equal(back.payload.labels.profile, "Lead - Claude");
     assert.equal(back.payload.labels["vs.failover-from"], undefined);
     assert.equal(back.payload.labels["vs.failover"], undefined);
 
     // An explicit --profile still wins over the remembered one.
-    const asked = resolveLeadProfile({ provider: "antigravity-cli", labels: fromGemini.labels }, env.profilesPath, { ...env.noDisk, requestedProfile: "Lead - Gemini", cappedProviders: [], usageProviders: freshClaude(20) });
+    const asked = resolveLeadProfile({ provider: "codex", labels: fromCodex.labels }, env.profilesPath, { ...env.noDisk, requestedProfile: "Lead - Gemini", cappedProviders: [], usageProviders: freshClaude(20) });
     assert.equal(asked.profileName, "Lead - Gemini");
   }),
 );

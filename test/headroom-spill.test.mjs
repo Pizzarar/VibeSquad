@@ -631,3 +631,8 @@ test("Review spills to each pool until its own reset for a Codex writer", () => 
     assert.equal(pick(afterReviewResets).reviewWaits.kind, "capped");
   }
 });
+
+test("idea-3109 r2 M1: Implement with capped Codex tail, no measured quota, and Claude marked unread preserves base antigravity-cli selection", () => {
+  const r = resolveRoute({ role: "implement", caps: ["codex"], unknown: ["claude"] });
+  assert.equal(r.provider, "antigravity-cli");
+});

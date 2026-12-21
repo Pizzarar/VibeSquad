@@ -119,15 +119,15 @@ test("restoring registry order clears the explicit flag and resumes capability r
   assert.equal(JSON.parse(read()).roles.lead.providersExplicit, true);
   assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "claude");
 
-  const providers = ["antigravity-cli", "codex", "claude"];
+  const providers = ["claude", "codex", "antigravity-cli"];
   assert.equal((await post({ roles: ["lead"], providers })).status, 200);
   const { roles } = JSON.parse(read());
   assert.equal(Object.hasOwn(roles.lead, "providersExplicit"), false);
   assert.equal(roles.brainstorm.providersExplicit, true);
   assert.equal(isRegistryOrder("lead", loadRoles(profilesPath).roles.lead.providers), true);
-  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "antigravity-cli");
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "claude");
   const preview = JSON.parse((await cli("--roles", "--json")).stdout);
-  assert.equal(preview.roles.find(r => r.key === "lead").capabilities["antigravity-cli"].rank, 1);
+  assert.equal(preview.roles.find(r => r.key === "lead").capabilities["claude"].rank, 1);
 });
 
 test("Claude-only Review warns about missing independent reviewers at all four stakes", async () => {
@@ -179,7 +179,7 @@ test("an explicit historical order survives reload and Settings saves while old 
 
 test("spawn and successor role routes honor Claude first, caps, and explicit overrides", async () => {
   seed({ profiles: [] });
-  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "antigravity-cli");
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "claude");
   assert.equal((await post(both)).status, 200);
   const roles = liveRoles([], profilesPath);
   for (const [caps, expected] of [

@@ -127,7 +127,7 @@ test("Lead handoff uses Codex Astra medium (medium-all) for named and role profi
         cappedProviders: disabled ? [] : blocked,
         cappedProvidersPath: join(dirname(profilesPath), "capped-providers.json"),
       });
-      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.3-astra", "medium"]);
+      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "medium"]);
     }
   }
 });
@@ -624,7 +624,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
     assert.equal(succ.labels.ord, "19");
     assert.equal(succ.labels.role, "lead");
     assert.equal(succ.provider, "antigravity-cli");
-    assert.equal(succ.model, "gemini-4-hydrogen-medium");
+    assert.equal(succ.model, "gemini-4-neon");
     assert.equal(succ.modeId, "accept-edits");
 
     // 2. First prompt contains the synthesized handoff doc (with vs log + lane summary + open workers) and latest plan
@@ -2278,4 +2278,34 @@ test("idea-3051: runner fold and ROSTER_FOLD / toAgent track completed turns fro
   const snap = finishFold("rn-turns-test", rf, undefined, undefined, { alive: true, startedAt: 500 });
   assert.equal(snap.turns, 2);
   assert.equal(toAgent({ id: "rn-x", provider: "claude", cwd: "/x", status: "idle", turns: 80 }).turns, 80);
+});
+
+test("idea-3109 r13 H1: notes-only edit on the old shipped Lead - Gemini (Hydrogen) still migrates; Start Overlord and One Chat successor never land on Hydrogen", async (t) => {
+  const { profilesPath, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const { loadProfiles } = await import("../server/profiles.mjs");
+  const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");
+  const stored = JSON.parse(readFileSync(profilesPath, "utf8"));
+  const blocked = ["claude", "codex"];
+  for (const notes of ["My own lead notes", ""]) {
+    const profiles = stored.profiles.map((p) => p.name === "Lead - Gemini"
+      ? { ...p, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", notes }
+      : p.name === "Lead - Codex" ? { ...p, model: "gpt-6.3-astra", thinkingOptionId: "medium", notes } : p);
+    writeFileSync(profilesPath, JSON.stringify({ ...stored, profiles, providers: { disabled: blocked } }));
+    const loaded = loadProfiles(profilesPath, { autoSeed: false }).profiles;
+    const gem = loaded.find((p) => p.name === "Lead - Gemini");
+    assert.deepEqual([gem.model, gem.notes], ["gemini-4-neon", notes], `notes=${JSON.stringify(notes)}: model migrates, notes kept`);
+    assert.equal(loaded.find((p) => p.name === "Lead - Codex").model, "gpt-6.2-sol");
+    const providers = COORDINATOR_PROVIDERS.map((p) => ({ ...p, disabled: blocked.includes(p.id) }));
+    for (const lane of [undefined, "vibesquad", "model-agnostic-ops"]) {
+      const { selected } = coordinatorChoices({ profiles: loaded, providers }, "lead", "", lane);
+      assert.deepEqual([selected?.profile.provider, selected?.profile.model], ["antigravity-cli", "gemini-4-neon"], `Start Overlord lane=${lane}`);
+    }
+    for (const profile of ["Lead - Gemini", "Lead - Claude", "lead"]) {
+      const { spawnCfg } = resolveLeadProfile({ provider: "antigravity-cli", labels: { profile } }, profilesPath, { lane: "model-agnostic-ops", cappedProviders: [] });
+      assert.doesNotMatch(String(spawnCfg.model), /hydrogen/, `successor ${profile}: ${spawnCfg.provider}/${spawnCfg.model}`);
+      assert.equal(spawnCfg.model, "gemini-4-neon", `successor ${profile}`);
+    }
+  }
 });

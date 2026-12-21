@@ -88,26 +88,26 @@ test(
     // No cap, no quota: the stored Claude lead stays Claude, Claude prompt, no failover anywhere.
     const plain = await runHandoff(env);
     assert.equal(plain.payload.config.provider, "claude");
-    assert.equal(plain.payload.labels.profile, "Lead - Sonnet");
+    assert.equal(plain.payload.labels.profile, "Lead - Claude");
     assert.ok(!plain.payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES), "Claude lead gets no non-Claude rules");
     assert.equal(plain.payload.labels["vs.failover"], undefined);
     assert.equal(plain.payload.labels["vs.failover-from"], undefined);
     assert.equal(plain.payload.env.VS_FAILOVER, undefined);
     assert.equal(plain.res.failover, undefined);
 
-    // `vs cap claude` on disk, no quota rows: the successor is built for Gemini end to end.
+    // `vs cap claude` on disk, no quota rows: the successor is built for Codex (Opus -> Sol -> Neon) end to end.
     vsCap(env.capFile, "claude");
     const { res, payload } = await runHandoff(env);
-    assert.equal(payload.config.provider, "antigravity-cli");
-    assert.equal(payload.labels.profile, "Lead - Gemini");
-    assert.equal(payload.env.VS_PROFILE, "Lead - Gemini");
-    assert.ok(payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES), "Gemini successor prompt carries the non-Claude cap rules");
+    assert.equal(payload.config.provider, "codex");
+    assert.equal(payload.labels.profile, "Lead - Codex");
+    assert.equal(payload.env.VS_PROFILE, "Lead - Codex");
+    assert.ok(payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES), "non-Claude successor prompt carries the non-Claude cap rules");
     assert.equal(payload.prompt, payload.initialPrompt);
-    assert.equal(payload.labels["vs.failover"], "Lead - Sonnet -> Lead - Gemini (claude status is exhausted)");
-    assert.equal(payload.labels["vs.failover-from"], "Lead - Sonnet");
+    assert.equal(payload.labels["vs.failover"], "Lead - Claude -> Lead - Codex (claude status is exhausted)");
+    assert.equal(payload.labels["vs.failover-from"], "Lead - Claude");
     assert.equal(payload.env.VS_FAILOVER, payload.labels["vs.failover"]);
-    assert.deepEqual(res.failover, { from: "Lead - Sonnet", to: "Lead - Gemini", reason: "claude status is exhausted" });
-    assert.equal(res.successor.provider, "antigravity-cli");
+    assert.deepEqual(res.failover, { from: "Lead - Claude", to: "Lead - Codex", reason: "claude status is exhausted" });
+    assert.equal(res.successor.provider, "codex");
   }),
 );
 
@@ -117,44 +117,44 @@ test(
     const old = { provider: "claude", model: "claude-opus-5-5", labels: { profile: "Lead - Claude" } };
     // In-memory caps (the deps.cappedProviders shape) with no quota.
     const mem = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile, cappedProviders: ["claude"], usageProviders: [] });
-    assert.deepEqual([mem.profileName, mem.spawnCfg.provider, mem.failover?.from, mem.failover?.to], ["Lead - Gemini", "antigravity-cli", "Lead - Sonnet", "Lead - Gemini"]);
+    assert.deepEqual([mem.profileName, mem.spawnCfg.provider, mem.failover?.from, mem.failover?.to], ["Lead - Codex", "codex", "Lead - Claude", "Lead - Codex"]);
     // Disk cap, usageProviders omitted entirely (no quota list at all).
     vsCap(capFile, "claude");
     const disk = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
-    assert.deepEqual([disk.profileName, disk.spawnCfg.provider], ["Lead - Gemini", "antigravity-cli"]);
-    // Claude and Gemini capped: the handoff uses Codex.
-    vsCap(capFile, "antigravity-cli");
-    const codex = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
-    const { provider, model, thinkingOptionId } = codex.spawnCfg;
-    assert.deepEqual([codex.profileName, provider, model, thinkingOptionId], ["Lead - Codex", "codex", "gpt-6.3-astra", "medium"]);
-    assert.deepEqual(codex.failover, { from: "Lead - Sonnet", to: "Lead - Codex", reason: "claude status is exhausted" });
-
+    assert.deepEqual([disk.profileName, disk.spawnCfg.provider, disk.spawnCfg.model, disk.spawnCfg.thinkingOptionId], ["Lead - Codex", "codex", "gpt-6.2-sol", "medium"]);
+    // Claude and Codex capped: the handoff uses Gemini.
     vsCap(capFile, "codex");
+    const gemini = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
+    const { provider, model, thinkingOptionId } = gemini.spawnCfg;
+    assert.deepEqual([gemini.profileName, provider, model, thinkingOptionId], ["Lead - Gemini", "antigravity-cli", "gemini-4-neon", "medium"]);
+    assert.deepEqual(gemini.failover, { from: "Lead - Claude", to: "Lead - Gemini", reason: "claude status is exhausted" });
+
+    vsCap(capFile, "antigravity-cli");
     assert.throws(() => resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile }), { code: "NO_ELIGIBLE_POOL", role: "lead" });
   }),
 );
 
 test(
-  "L1 + L2: a cap-failed-over lead stays on Gemini while the cap holds, returns to Claude once `vs cap --off` clears it",
+  "L1 + L2: a cap-failed-over lead stays on Codex while the cap holds, returns to Claude once `vs cap --off` clears it",
   capEnv(async (env) => {
     vsCap(env.capFile, "claude");
     const hop1 = await runHandoff(env);
-    assert.equal(hop1.payload.labels.profile, "Lead - Gemini");
-    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Sonnet");
-    const fromGemini = { provider: "antigravity-cli", labels: { profile: hop1.payload.labels.profile, "vs.failover-from": hop1.payload.labels["vs.failover-from"] } };
+    assert.equal(hop1.payload.labels.profile, "Lead - Codex");
+    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Claude");
+    const fromCodex = { provider: "codex", labels: { profile: hop1.payload.labels.profile, "vs.failover-from": hop1.payload.labels["vs.failover-from"] } };
 
-    // Cap still on: stays on Gemini, still remembers Claude, still the non-Claude prompt.
-    const still = await runHandoff(env, fromGemini);
-    assert.equal(still.payload.config.provider, "antigravity-cli");
-    assert.equal(still.payload.labels.profile, "Lead - Gemini");
-    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Sonnet");
+    // Cap still on: stays on Codex, still remembers Claude, still the non-Claude prompt.
+    const still = await runHandoff(env, fromCodex);
+    assert.equal(still.payload.config.provider, "codex");
+    assert.equal(still.payload.labels.profile, "Lead - Codex");
+    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Claude");
     assert.ok(still.payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES));
 
-    // Cap cleared: back to Lead - Sonnet, Claude prompt, no failover labels left.
+    // Cap cleared: back to Lead - Claude, Claude prompt, no failover labels left.
     vsCap(env.capFile, "claude", false);
-    const back = await runHandoff(env, fromGemini);
+    const back = await runHandoff(env, fromCodex);
     assert.equal(back.payload.config.provider, "claude");
-    assert.equal(back.payload.labels.profile, "Lead - Sonnet");
+    assert.equal(back.payload.labels.profile, "Lead - Claude");
     assert.ok(!back.payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES));
     assert.equal(back.payload.labels["vs.failover-from"], undefined);
     assert.equal(back.payload.labels["vs.failover"], undefined);

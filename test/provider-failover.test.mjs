@@ -98,9 +98,10 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   const leadRes = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, claudeOver);
   assert.equal(leadRes.failedOver, true);
   assert.equal(leadRes.fromProfile, "Lead - Claude");
-  assert.equal(leadRes.toProfile, "Lead - Gemini");
-  assert.equal(leadRes.profile.name, "Lead - Gemini");
-  assert.equal(leadRes.profile.provider, "antigravity-cli");
+  assert.equal(leadRes.toProfile, "Lead - Codex");
+  assert.equal(leadRes.profile.name, "Lead - Codex");
+  assert.equal(leadRes.profile.provider, "codex");
+  assert.equal(leadRes.profile.model, "gpt-6.2-sol");
 
   const bsRes = resolveProfileWithFailover("Brainstorm - Claude", DEFAULT_PACK_PROFILES, claudeOver);
   assert.equal(bsRes.failedOver, true);
@@ -160,7 +161,7 @@ test("named Lead and Buddy profiles fall back to Codex when Gemini and Claude ar
       });
       assert.equal(result.failedOver, true);
       const { provider, model, thinkingOptionId } = result.profile;
-      assert.deepEqual([provider, model, thinkingOptionId], ["codex", "gpt-6.3-astra", "medium"]);
+      assert.deepEqual([provider, model, thinkingOptionId], ["codex", role === "lead" ? "gpt-6.2-sol" : "gpt-6.3-astra", "medium"]);
     }
   }
 });
@@ -177,13 +178,13 @@ test("4. toPaseoSpawnConfig with usageProviders fails over automatically and pre
     { id: "antigravity-cli", status: "ok", usedPct: 15, remainingPct: 85 },
   ];
   const cfg = toPaseoSpawnConfig("Lead - Claude", { usageProviders }, DEFAULT_PACK_PROFILES);
-  assert.equal(cfg.provider, "antigravity-cli");
-  assert.equal(cfg.model, "gemini-4-hydrogen-medium");
-  assert.equal(cfg.modeId, "accept-edits");
+  assert.equal(cfg.provider, "codex");
+  assert.equal(cfg.model, "gpt-6.2-sol");
+  assert.equal(cfg.modeId, "default");
   assert.deepEqual(cfg.failover, {
     failedOver: true,
     fromProfile: "Lead - Claude",
-    toProfile: "Lead - Gemini",
+    toProfile: "Lead - Codex",
     reason: "claude usage 99% >= 95%",
   });
 
@@ -229,7 +230,7 @@ test("6. drawer switches and Lead handoffs use the active provider choices", () 
 });
 
 test("7. canonical role/tier names resolve to their primary profiles", () => {
-  assert.equal(resolveProfileWithFailover("Lead", DEFAULT_PACK_PROFILES, []).profile.name, "Lead - Gemini");
+  assert.equal(resolveProfileWithFailover("Lead", DEFAULT_PACK_PROFILES, []).profile.name, "Lead - Claude");
   assert.equal(resolveProfileWithFailover("Brainstorm", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Gemini");
   assert.equal(resolveProfileWithFailover("Worker", DEFAULT_PACK_PROFILES, []).profile.name, "Implement - Sonnet");
   assert.equal(resolveProfileWithFailover("Buddy", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Gemini");
@@ -239,7 +240,7 @@ test("7. canonical role/tier names resolve to their primary profiles", () => {
   assert.equal(resolveProfileWithFailover("Coder", DEFAULT_PACK_PROFILES, []).profile.name, "Implement - Sonnet");
 
   // Also via findProfile in server/profiles.mjs and when stored profiles list is trimmed
-  assert.equal(findProfile("Lead", DEFAULT_PACK_PROFILES)?.name, "Lead - Gemini");
+  assert.equal(findProfile("Lead", DEFAULT_PACK_PROFILES)?.name, "Lead - Claude");
   assert.equal(findProfile("Worker", DEFAULT_PACK_PROFILES)?.name, "Implement - Sonnet");
   assert.equal(findProfile("Reviewer", DEFAULT_PACK_PROFILES)?.name, "Review - Gemini");
   const trimmedList = DEFAULT_PACK_PROFILES.filter((p) => p.name === "Lead - Claude");
@@ -248,7 +249,7 @@ test("7. canonical role/tier names resolve to their primary profiles", () => {
     { id: "antigravity-cli", status: "ok", usedPct: 10 },
   ]);
   assert.equal(failoverFromTrimmed.failedOver, true);
-  assert.equal(failoverFromTrimmed.toProfile, "Lead - Gemini");
+  assert.equal(failoverFromTrimmed.toProfile, "Lead - Codex");
 });
 
 test("8. no automatic direct DeepSeek hop when both claude and gemini are over quota", () => {
@@ -384,14 +385,39 @@ test("active providers without coordinator profiles are unavailable for handoff"
   for (const role of ["lead", "brainstorm"]) assert.equal(coordinatorProfileForProvider(role, id), null);
 });
 
-test("Sonnet coordinator profiles fail over to their Gemini counterparts", () => {
-  for (const role of ["Lead", "Brainstorm"]) {
+test("Sonnet coordinator profiles fail over in role chain order (Lead -> Codex, Brainstorm -> Gemini)", () => {
+  for (const [role, expected] of [["Lead", "Lead - Codex"], ["Brainstorm", "Brainstorm - Gemini"]]) {
     const result = resolveProfileWithFailover(`${role} - Sonnet`, DEFAULT_PACK_PROFILES, [
       { id: "claude", status: "exhausted", usedPct: 100 },
     ], { ignoreDiskCaps: true });
     assert.equal(result.failedOver, true);
-    assert.equal(result.profile.name, `${role} - Gemini`);
+    assert.equal(result.profile.name, expected);
   }
+});
+
+test("idea-3109 H2: Lead - Claude failover with Claude exhausted and Codex/Gemini at 20% picks codex/gpt-6.2-sol before Neon", () => {
+  const usage = [
+    { id: "claude", status: "exhausted", usedPct: 100 },
+    { id: "codex", status: "ok", usedPct: 20, remainingPct: 80 },
+    { id: "antigravity-cli", status: "ok", usedPct: 20, remainingPct: 80 },
+  ];
+  const res = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, usage, { ignoreDiskCaps: true });
+  assert.equal(res.failedOver, true);
+  assert.equal(res.toProfile, "Lead - Codex");
+  assert.equal(res.profile.provider, "codex");
+  assert.equal(res.profile.model, "gpt-6.2-sol");
+});
+
+test("idea-3109 r2 H2: Lead - Claude failover with Claude exhausted, Gemini at 20% (known), and Codex with no quota sample picks codex/gpt-6.2-sol", () => {
+  const usage = [
+    { id: "claude", status: "exhausted", usedPct: 100 },
+    { id: "antigravity-cli", status: "ok", usedPct: 20, remainingPct: 80 },
+  ];
+  const res = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, usage, { ignoreDiskCaps: true });
+  assert.equal(res.failedOver, true);
+  assert.equal(res.toProfile, "Lead - Codex");
+  assert.equal(res.profile.provider, "codex");
+  assert.equal(res.profile.model, "gpt-6.2-sol");
 });
 
 test("region-blocked primary fails over to a healthy model on the same runner", () => {
@@ -463,4 +489,50 @@ test("temporary hard lines apply only to Review profiles and expire per pool", (
   const opts = { role: "Review", now: resets.claude - 1 };
   assert.equal(poolQuota("codex", [{ id: "codex", usedPct: 95 }], opts).overQuota, true);
   assert.equal(poolQuota("agy-claude", [], opts).hard, 85);
+});
+
+test("idea-3109 r3 H2: saved Lead - Gemini pinned to Hydrogen falls back to built-in Neon when Claude and Codex are capped", () => {
+  const savedProfiles = DEFAULT_PACK_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-hydrogen-medium" } : p,
+  );
+  const res = resolveProfileWithFailover("Lead - Claude", savedProfiles, [], {
+    cappedProviders: { claude: { capped: true }, codex: { capped: true } },
+    ignoreDiskCaps: true,
+  });
+  assert.equal(res.refusal, undefined);
+  assert.equal(res.failedOver, true);
+  assert.equal(res.toProfile, "Lead - Gemini");
+  assert.equal(res.profile?.provider, "antigravity-cli");
+  assert.equal(res.profile?.model, "gemini-4-neon");
+});
+
+test("idea-3109 r6 H1: saved Lead - Codex pinned to Astra (off or manual-only) launches Sol on codex at Tier A with Claude and Gemini capped", () => {
+  const savedProfiles = DEFAULT_PACK_PROFILES.map((p) => (p.name === "Lead - Codex" ? { ...p, model: "gpt-6.3-astra" } : p));
+  for (const astraMode of ["off", "manual-only"]) {
+    for (const stakes of ["tierA-security", "tierA-invariant"]) {
+      const res = resolveProfileWithFailover("Lead - Codex", savedProfiles, [], {
+        cappedProviders: { claude: { capped: true }, "antigravity-cli": { capped: true } },
+        ignoreDiskCaps: true,
+        modelModes: { "gpt-6.3-astra": astraMode },
+        stakes,
+      });
+      assert.equal(res.refusal, undefined, `astra=${astraMode} stakes=${stakes}`);
+      assert.equal(res.profile?.provider, "codex", `astra=${astraMode} stakes=${stakes}`);
+      assert.equal(res.profile?.name, "Lead - Codex", `astra=${astraMode} stakes=${stakes}`);
+    }
+  }
+});
+
+test("idea-3109 r6 H1: an ineligible saved primary does not hide the shipped same-name profile on its own runner", () => {
+  const savedProfiles = DEFAULT_PACK_PROFILES.map((p) => (p.name === "Lead - Codex" ? { ...p, model: "gpt-6.3-astra" } : p));
+  for (const astraMode of ["off", "manual-only"]) {
+    const res = resolveProfileWithFailover("Lead - Codex", savedProfiles, [], {
+      cappedProviders: { claude: { capped: true }, "antigravity-cli": { capped: true } },
+      ignoreDiskCaps: true,
+      modelModes: { "gpt-6.3-astra": astraMode },
+    });
+    assert.equal(res.refusal, undefined, `astra=${astraMode}`);
+    assert.equal(res.profile?.provider, "codex", `astra=${astraMode}`);
+    assert.equal(res.profile?.model, "gpt-6.2-sol", `astra=${astraMode}`);
+  }
 });

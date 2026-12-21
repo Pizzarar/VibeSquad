@@ -14,7 +14,15 @@ const laneVariantProvider = Object.entries(PROVIDERS).find(([, p]) => p.coordina
 
 export function defaultClaudeCoordinatorProfile(role, lane) {
   const [id, provider] = laneVariantProvider;
-  return profileName(role, isOpusCoordinatorLane(lane) ? coordinatorLabel(id) : provider.coordinator.laneVariant.label);
+  return profileName(role, role === "lead" || isOpusCoordinatorLane(lane) ? coordinatorLabel(id) : provider.coordinator.laneVariant.label);
+}
+
+/** Shipped Claude coordinator profiles (both labels, both roles), independent of the current default selection. */
+export function isShippedClaudeCoordinatorProfile(name) {
+  const [id, provider] = laneVariantProvider;
+  const wanted = String(name ?? "").trim().toLowerCase();
+  return ["lead", "brainstorm"].some(role =>
+    [coordinatorLabel(id), provider.coordinator.laneVariant.label].some(label => profileName(role, label).toLowerCase() === wanted));
 }
 
 export function coordinatorProfileAlias(name, lane) {
