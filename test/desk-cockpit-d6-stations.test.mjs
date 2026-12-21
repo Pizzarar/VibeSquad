@@ -7,9 +7,9 @@ import { getStations, registerStation } from "../src/stations/index.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 test("station catalog and body registry keep the mock order and support replacing a descriptor by id", () => {
-  assert.deepEqual(stationTabs.map(tab => tab.n).sort((a, b) => a - b), [...Array(16).keys()]);
-  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 16);
-  assert.deepEqual(stationTabs.slice(0, 3).map(tab => tab.id), ["try", "direction", "storybook"]);
+  assert.deepEqual(stationTabs.map(tab => tab.n).sort((a, b) => a - b), [...Array(17).keys()]);
+  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 17);
+  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "direction", "timeline", "storybook"]);
   const descriptor = { ...stationTabs.find(tab => tab.id === "wireframe"), Body: () => null };
   registerStation({ ...stationTabs.find(tab => tab.id === "usage"), Body: () => null });
   registerStation(descriptor);
@@ -48,7 +48,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
       return [parseFloat(style.paddingInlineStart), parseFloat(style.paddingInlineEnd)];
     });
     assert.ok(insets.every(inset => inset >= 4), "The station strip keeps its minimum safe-area padding");
-    assert.equal(await strip.getByRole("button").count(), 16);
+    assert.equal(await strip.getByRole("button").count(), 17);
     assert.equal(await strip.getByRole("button", { name: /, Next$/ }).count(), 0);
     const panel = page.getByTestId("shell-v2-station-panel");
     const attention = page.locator('[aria-labelledby="shell-v2-attention-title"]');
