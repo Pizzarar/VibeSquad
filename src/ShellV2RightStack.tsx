@@ -228,7 +228,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you {decisionCount > 0 && <span className="shell-v2-right-count">{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you {decisionCount > 0 && <span className="shell-v2-right-count" title="Open asks in this project’s chat and decisions (project-scoped; Decide counts all projects)">{decisionCount}</span>}
             </button></h2>
             <a href="?view=decisions">All projects</a>
           </header>
