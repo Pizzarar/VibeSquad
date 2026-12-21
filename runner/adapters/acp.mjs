@@ -573,12 +573,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             // its own session and grants at most allow_once (never allow_always). Review validates fetch calls strictly;
             // non-readOnly Review/UX Review workers keep workerToolRefusal for non-fetch calls (so `vs` and docs/UX_REVIEW_*.md work).
             const sessionBound = reviewPolicy || isExplicitLead;
-            const why = sessionBound && (!sessionId || m.params?.sessionId !== sessionId)
+            const why = isExplicitLead && !sessionReady
+              ? 'Grok Lead refused a permission request before the session was ready'
+              : sessionBound && (!sessionId || m.params?.sessionId !== sessionId)
               ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
               : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
               : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
-              : grok && isExplicitLead ? (grokLeadToolRefusal(m.params?.toolCall) ?? sourceToolRefusal(m.params?.toolCall, cwd, env))
+              : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
               : worker || reviewPolicy ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });

@@ -821,13 +821,25 @@ export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, 
   return check(cwd, toolPaths(tool));
 }
 
-// An explicit Grok Lead may write only a request whose command or destination is visible to the R17 checker.
-export function grokLeadToolRefusal(tool) {
+// An explicit Grok Lead uses the ACP kind for both validation and R17 enforcement. A tool's programmatic name cannot
+// bypass the destination checks, and an unknown or omitted kind fails closed even when its input carries a path.
+export function grokLeadToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
+  if (!tool || typeof tool !== 'object' || !Object.hasOwn(tool, 'kind') || tool.kind === undefined) {
+    return 'Grok Lead refused an unknown or missing tool kind';
+  }
   const kind = reviewToolKind(tool);
-  if (kind === 'execute') return toolCommandText(tool) ? null : 'Grok Lead refused an execute request with no readable command';
   if (['read', 'search', 'think', 'fetch'].includes(kind)) return null;
-  return toolPaths(tool).some(p => typeof p === 'string' && p.trim()) ? null
-    : 'Grok Lead refused a write-capable or unknown request with no usable destination path';
+  if (kind === 'execute') {
+    const command = toolCommandText(tool);
+    if (!command) return 'Grok Lead refused an execute request with no readable command';
+    return sourceCommandRefusal(command, { cwd, env, powershell: String(tool.kind).trim().toLowerCase() === 'powershell', check });
+  }
+  if (['edit', 'write', 'delete', 'move'].includes(kind)) {
+    const paths = toolPaths(tool);
+    if (!paths.some(p => typeof p === 'string' && p.trim())) return 'Grok Lead refused a write request with no usable destination path';
+    return check(cwd, paths);
+  }
+  return 'Grok Lead refused an unknown or missing tool kind';
 }
 
 /** idea-2832: a Review / UX Review worker (any family) or a read-only worker (Grok Review/Pre-check): VS_GIT_READ_ONLY=1
