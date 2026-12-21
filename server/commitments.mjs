@@ -659,6 +659,7 @@ export async function holdCommitment(scope, id, patch = {}, opts = {}) {
 }
 
 export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
+  const { teamId, rootDir } = resolveScope(scope, opts);
   const res = await mutateLedger(scope, opts, (doc, { now }) => {
     const record = findOrThrow(doc.commitments, id);
     assertMutable(record);
@@ -671,14 +672,42 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
         { id: record.id, state: record.state },
       );
     }
-    const hasStampCheck =
+    const hasRuntimeStampCheck =
       typeof opts?.getCurrentStampCommit === "function"
       || Object.hasOwn(opts ?? {}, "currentStampCommit");
-    const stampCommit = typeof opts?.getCurrentStampCommit === "function"
-      ? opts.getCurrentStampCommit()
-      : opts?.currentStampCommit;
-    const stampVerified = !hasStampCheck
-      || (typeof stampCommit === "string" && record.sha !== undefined && shasMatch(record.sha, stampCommit));
+    const hasPreviewStampCheck =
+      typeof opts?.getPreviewStampCommit === "function"
+      || Object.hasOwn(opts ?? {}, "previewStampCommit");
+    let stampVerified = true;
+    if (record.buildSource === "preview") {
+      if (hasPreviewStampCheck || hasRuntimeStampCheck) {
+        let previewStamp = null;
+        if (typeof opts?.getPreviewStampCommit === "function") {
+          previewStamp = opts.getPreviewStampCommit(structuredClone(record));
+        } else if (Object.hasOwn(opts ?? {}, "previewStampCommit")) {
+          previewStamp = opts.previewStampCommit;
+        } else if (record.previewRef) {
+          try {
+            previewStamp = readPreview(teamId, record.previewRef, {
+              home: rootDir,
+              forCommitmentSha: record.sha,
+            })?.pinnedSha ?? null;
+          } catch {
+            previewStamp = null;
+          }
+        }
+        stampVerified = typeof previewStamp === "string"
+          && record.sha !== undefined
+          && shasMatch(record.sha, previewStamp);
+      }
+    } else if (hasRuntimeStampCheck) {
+      const stampCommit = typeof opts?.getCurrentStampCommit === "function"
+        ? opts.getCurrentStampCommit()
+        : opts?.currentStampCommit;
+      stampVerified = typeof stampCommit === "string"
+        && record.sha !== undefined
+        && shasMatch(record.sha, stampCommit);
+    }
     const canRestoreReady =
       record.heldFrom === "ready_to_try"
       && record.buildRevision === record.revision

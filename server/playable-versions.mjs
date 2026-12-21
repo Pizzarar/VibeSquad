@@ -22,7 +22,7 @@ function emptyStore(project) {
   return {
     schemaVersion: 1, project, versions: [],
     session: {
-      pinnedVersionId: null, pinnedAt: null, pinnedTryOpId: null, lastPlayedVersionId: null, lastPlayedAt: null,
+      pinnedVersionId: null, pinnedAt: null, pinnedTryOpId: null, pinnedTryKey: null, lastPlayedVersionId: null, lastPlayedAt: null,
       incomingVersionIds: [], reviewPosition: null, contextRefs: [], parked: emptyPark(),
     },
   };
@@ -35,6 +35,7 @@ function checkStore(store, project) {
   }
   store.session.reviewPosition ??= null;
   store.session.pinnedTryOpId ??= null;
+  store.session.pinnedTryKey ??= null;
   store.session.contextRefs ??= [];
   store.session.parked ??= emptyPark();
   return store;
@@ -162,6 +163,7 @@ function setPin(store, next) {
   session.pinnedVersionId = next;
   session.pinnedAt = next ? now : null;
   session.pinnedTryOpId = null;
+  session.pinnedTryKey = null;
   // Unpinning or selecting a version outside the queue acknowledges no pending builds.
   const index = session.incomingVersionIds.indexOf(next);
   if (index !== -1) session.incomingVersionIds.splice(0, index + 1);
@@ -219,6 +221,7 @@ export function rollbackVersionRegistration(project, versionId, opts) {
         session.pinnedVersionId = fallback?.status === "ready" ? fallback.versionId : null;
         session.pinnedAt = session.pinnedVersionId ? new Date().toISOString() : null;
         session.pinnedTryOpId = null;
+        session.pinnedTryKey = null;
         session.previousPinnedVersionId = null;
       }
       if (session.lastPlayedVersionId === versionId) {
@@ -233,7 +236,7 @@ export function rollbackVersionRegistration(project, versionId, opts) {
   });
 }
 
-export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryOpId, ...opts } = {}) {
+export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryOpId, tryKey, ...opts } = {}) {
   const file = storePath(project, "versions", opts);
   return withFileLock(file, async (lock) => {
     const run = async () => {
@@ -250,6 +253,7 @@ export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryO
       const version = readyVersion(store, versionId);
       if (typeof guard === "function") await guard(structuredClone(version));
       const cleanTryOpId = typeof tryOpId === "string" && tryOpId.trim() ? tryOpId.trim() : null;
+      const cleanTryKey = typeof tryKey === "string" && tryKey.trim() ? tryKey.trim() : null;
       const newTryOpId = cleanTryOpId ?? `try_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
       const currentPinned = store.session.pinnedVersionId ?? null;
       let previousPinnedVersionId;
@@ -260,7 +264,13 @@ export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryO
           previousPinnedVersionId = preserved === version.versionId
             ? version.versionId
             : (preserved ?? null);
-          if (cleanTryOpId) {
+          const sameRetry = Boolean(cleanTryKey && store.session.pinnedTryKey === cleanTryKey);
+          if (!sameRetry) {
+            store.session.pinnedTryOpId = newTryOpId;
+            store.session.pinnedTryKey = cleanTryKey;
+            lock.assertOwned();
+            writeFileAtomic(file, JSON.stringify(store, null, 2) + "\n");
+          } else if (cleanTryOpId) {
             store.session.pinnedTryOpId = cleanTryOpId;
             lock.assertOwned();
             writeFileAtomic(file, JSON.stringify(store, null, 2) + "\n");
@@ -270,6 +280,7 @@ export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryO
           previousPinnedVersionId = currentPinned;
           store.session.previousPinnedVersionId = currentPinned;
           store.session.pinnedTryOpId = cleanTryOpId ?? newTryOpId;
+          store.session.pinnedTryKey = cleanTryKey;
           lock.assertOwned();
           writeFileAtomic(file, JSON.stringify(store, null, 2) + "\n");
         }
@@ -278,6 +289,7 @@ export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryO
         previousPinnedVersionId = currentPinned;
         session = setPin(store, version.versionId);
         session.pinnedTryOpId = newTryOpId;
+        session.pinnedTryKey = cleanTryKey;
         lock.assertOwned();
         writeFileAtomic(file, JSON.stringify(store, null, 2) + "\n");
       }
@@ -314,9 +326,11 @@ export function restoreJudgingPinIfMatch(
     if (!matchesTryPin) {
       return { session: store.session, pinRestored: false, restoredVersionId: null };
     }
-    let cleanPrevious = typeof previousVersionId === "string" && previousVersionId.trim() ? previousVersionId.trim() : null;
+    const storedPrev = store.session.previousPinnedVersionId ?? null;
+    let cleanPrevious = typeof previousVersionId === "string" && previousVersionId.trim()
+      ? previousVersionId.trim()
+      : storedPrev;
     if (cleanPrevious && cleanPrevious === currentPinned) {
-      const storedPrev = store.session.previousPinnedVersionId ?? null;
       if (storedPrev && storedPrev !== currentPinned) {
         cleanPrevious = storedPrev;
       } else if (storedPrev !== currentPinned) {
@@ -327,6 +341,7 @@ export function restoreJudgingPinIfMatch(
     const session = setPin(store, target);
     if (target && target === currentPinned) {
       session.pinnedTryOpId = null;
+      session.pinnedTryKey = null;
     }
     return { session, pinRestored: true, restoredVersionId: target };
   });

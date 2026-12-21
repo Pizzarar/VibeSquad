@@ -28,6 +28,7 @@ export interface JudgingSession {
   pinnedVersionId: string | null;
   pinnedAt: string | null;
   pinnedTryOpId?: string | null;
+  pinnedTryKey?: string | null;
   previousPinnedVersionId?: string | null;
   lastPlayedVersionId: string | null;
   lastPlayedAt: string | null;
@@ -94,6 +95,7 @@ export function pinJudgingSessionGuarded(
     guard?: (version: PlayableVersion) => void | Promise<void>;
     wrap?: <T>(run: () => Promise<T>) => Promise<T>;
     tryOpId?: string | null;
+    tryKey?: string | null;
   },
 ): Promise<{ session: JudgingSession; previousPinnedVersionId: string | null; version: PlayableVersion; tryOpId: string }>;
 export function restoreJudgingPinIfMatch(

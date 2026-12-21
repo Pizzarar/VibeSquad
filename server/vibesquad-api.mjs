@@ -2110,6 +2110,16 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
       ? opts.getCurrentStampCommit()
       : (readBuildStamp(rootDir)?.commit ?? null)
   );
+  const resolvePreviewRepoRoot = () => {
+    if (opts?.repoRoot) return opts.repoRoot;
+    if (existsSync(join(rootDir, ".git"))) return rootDir;
+    const stamp = readBuildStamp(rootDir);
+    if (typeof stamp?.repo === "string" && stamp.repo.trim()) {
+      const repoPath = resolve(stamp.repo.trim());
+      return basename(repoPath).toLowerCase() === ".git" ? dirname(repoPath) : repoPath;
+    }
+    return rootDir;
+  };
   try {
     if (req.method === "GET") {
       if (caller?.kind !== "owner" && !agent) {
@@ -2280,7 +2290,7 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           laneId,
           commitmentId: body.id,
           project,
-          repoRoot: opts?.repoRoot ?? rootDir,
+          repoRoot: resolvePreviewRepoRoot(),
           root: opts?.scratchRoot,
           home: opts?.homeDir,
           build: opts?.previewBuild,
@@ -2316,7 +2326,7 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           expectedTryOpId,
           expectedPreviewId,
           stopPreview: body.stopPreview !== false,
-          repoRoot: opts?.repoRoot ?? rootDir,
+          repoRoot: resolvePreviewRepoRoot(),
           root: opts?.scratchRoot,
           home: opts?.homeDir,
         });
