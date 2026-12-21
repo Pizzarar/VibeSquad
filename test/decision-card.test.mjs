@@ -118,7 +118,7 @@ test("double-tap: the second synchronous acquire is refused until released", asy
 });
 
 test("wiring: pinned in the Overlord chat, inline in Timeline, bug pill in the cockpit slot, duties teach the fence", () => {
-  assert.match(readFileSync("src/PhoneCockpit.tsx", "utf8"), /chatOnly pinDecisions/);
+  assert.match(readFileSync("src/PhoneCockpit.tsx", "utf8"), /chatOnly phoneChat pinDecisions/);
   assert.match(readFileSync("src/Timeline.tsx", "utf8"), /vs:decision/);
   assert.match(readFileSync("src/App.tsx", "utf8"), /bugSlot=\{view \? <PhoneBugPill view=\{view\} \/> : undefined\}/);
   assert.match(readFileSync("server/hooks/agent-duties.ts", "utf8"), /```vs:decision/);
