@@ -339,11 +339,12 @@ test("stale ready refused: revision mismatch or stamp mismatch keeps state build
 
   await ledger.transition(c.id, "building", { sha: "1111111aaaaaaa" });
 
-  // Owner revises scope mid-build -> revision bumps 1 -> 2, buildRevision stays 1
+  // Owner revises scope mid-build -> revision bumps 1 -> 2, buildRevision stays 1, stale sha cleared
   const revised = await ledger.revise(c.id, { title: "Only fix Reorder" });
   assert.equal(revised.commitment.revision, 2);
   assert.equal(revised.commitment.buildRevision, 1);
   assert.equal(revised.commitment.state, "building");
+  assert.equal(revised.commitment.sha, undefined);
 
   // Old build (rev 1) finishes -> refused as stale_revision, stays building
   const staleRev = await ledger.markReady(c.id, {
@@ -354,6 +355,20 @@ test("stale ready refused: revision mismatch or stamp mismatch keeps state build
   assert.equal(staleRev.reason, "stale_revision");
   assert.equal(staleRev.commitment.state, "building");
   assert.equal(ledger.get(c.id).state, "building");
+
+  // K1 M1: markReady(buildRevision: 2) before restarting build (building -> building) is refused as stale_revision
+  const unstartedRev2 = await ledger.markReady(c.id, {
+    buildRevision: 2,
+    sha: "1111111aaaaaaa",
+    currentStampCommit: "1111111aaaaaaa",
+  });
+  assert.equal(unstartedRev2.ready, false);
+  assert.equal(unstartedRev2.reason, "stale_revision");
+
+  // Restart build for revision 2 via building -> building with fresh sha
+  const rebuilt = await ledger.transition(c.id, "building", { sha: "2222222bbbbbbb" });
+  assert.equal(rebuilt.commitment.buildRevision, 2);
+  assert.equal(rebuilt.commitment.sha, "2222222bbbbbbb");
 
   // Current build (rev 2) finishes, but runtime stamp does not match -> refused, stays building
   const staleStamp = await ledger.markReady(c.id, {
@@ -377,7 +392,7 @@ test("stale ready refused: revision mismatch or stamp mismatch keeps state build
   // Current build (rev 2) + matching stamp -> succeeds!
   const ok = await ledger.markReady(c.id, {
     buildRevision: 2,
-    currentStampCommit: "1111111aaaaaaa",
+    currentStampCommit: "2222222bbbbbbb",
   });
   assert.equal(ok.ready, true);
   assert.equal(ok.commitment.state, "ready_to_try");
@@ -709,12 +724,12 @@ test("M1 regression: setCommitment applies field edits and state transition atom
   assert.equal(unchanged.revision, 1);
   assert.equal(unchanged.state, "noted");
 
-  // Valid combined edit + transition commits atomically in one revision bump
+  // Valid combined edit + transition commits atomically in one revision bump (sha disallowed on revision bump)
   const updated = await ledger.set(c.id, {
     title: "Updated title",
     kind: "work",
     state: "building",
-    sha: "abc1234567",
+    workId: "wrk_m1",
     expectedRevision: 1,
   });
   assert.equal(updated.commitment.title, "Updated title");
@@ -722,7 +737,13 @@ test("M1 regression: setCommitment applies field edits and state transition atom
   assert.equal(updated.commitment.state, "building");
   assert.equal(updated.commitment.revision, 2);
   assert.equal(updated.commitment.buildRevision, 2);
-  assert.equal(updated.commitment.sha, "abc1234567");
+  assert.equal(updated.commitment.workId, "wrk_m1");
+  assert.equal(updated.commitment.sha, undefined);
+
+  // Non-revising transition to building can stamp sha
+  const stamped = await ledger.set(c.id, { state: "building", sha: "abc1234567", expectedRevision: 2 });
+  assert.equal(stamped.commitment.revision, 2);
+  assert.equal(stamped.commitment.sha, "abc1234567");
 
   // Cannot sneak sha mutation during set -> held
   await assert.rejects(

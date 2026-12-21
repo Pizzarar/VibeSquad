@@ -48,8 +48,9 @@ import { linesFromEndSync } from "./log-tail.mjs";
 import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
-export { reconcileRestartWithWork, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
+import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+import { commitmentLedgerPath } from "./commitments.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
@@ -1435,6 +1436,7 @@ export function createRestartRequestLoop({
   // idea-1856: does the request's requester have its own `vs watch --restart` (armed, or fired since the request)? Then the
   // watch pings it and the close notice skips it. Fail open to "not watched" (it gets the notice) on an unreadable registry.
   requesterWatch = (req) => requesterHasRestartWatch(req, { home }),
+  reconcileCommitments = reconcileRestartWithCommitments,
 } = {}) {
   let busy = null;
   // The request id this process last set the runner drain for; null once released. `undefined` at start: an earlier server
@@ -1525,10 +1527,10 @@ export function createRestartRequestLoop({
     let progress = null;
     let stamp = null;
     let liveAgents = [];
+    let willClose = TERMINAL.has(cur.state);
     // H1b: read at close, on the request as stepRequest closes it (state, result), not on this pre-step snapshot.
     const requesterWatched = (final) => requesterWatch(final);
     if (!open) {
-      let willClose = TERMINAL.has(cur.state);
       if (cur.state === "firing") {
         try { progress = progressOf(cur); } catch { progress = null; } // idea-653: read before the results (see readRestartProgress)
         results = restartResults(home);
@@ -1554,6 +1556,42 @@ export function createRestartRequestLoop({
     const schedulerOpts = { homeDir: vsHomeOf(home), rootDir };
     const scheduler = cur.state === "firing" ? wakeState(schedulerOpts) : null;
     const workRecords = scheduler ? Object.values(scheduler.work) : [];
+    // K3 (H1): reconcile lane commitment ledgers against the verified post-restart build stamp
+    // BEFORE mutateAsync persists notifiedAt (and before reporting restart-done or waking leads),
+    // so a crash in that window does not skip recovery on the next tick.
+    let reconcileFailed = false;
+    if (cur.state === "firing" && willClose) {
+      const scopes = new Map();
+      const addScope = (team, lane) => {
+        const t = String(team ?? "").trim().toLowerCase();
+        const l = String(lane ?? "").trim().toLowerCase();
+        if (t && l) scopes.set(`${t}:${l}`, { team: t, lane: l });
+      };
+      addScope(cur.team, cur.lane);
+      for (const a of Object.values(cur.asked ?? {})) addScope(a?.team, a?.lane);
+      for (const l of leads ?? []) addScope(l?.team, l?.lane);
+      const vsHome = vsHomeOf(home);
+      for (const { team, lane } of scopes.values()) {
+        let hasLedger = false;
+        try { hasLedger = fs.existsSync(commitmentLedgerPath({ teamId: team, laneId: lane }, { rootDir: vsHome })); } catch {}
+        if (!hasLedger) continue;
+        try {
+          const rec = await reconcileCommitments(
+            { ...cur, team, lane },
+            { homeDir: vsHome, stamp, nowMs: now() },
+          );
+          if (rec?.demoted?.length) {
+            log(`restart-request ${cur.id}: demoted ${rec.demoted.length} stale commitment(s) in ${team}/${lane}`);
+          }
+        } catch (e) {
+          reconcileFailed = true;
+          log(`restart-request ${cur.id}: commitment reconcile failed for ${team}/${lane}: ${e?.message ?? e}`);
+        }
+      }
+    }
+    if (reconcileFailed) {
+      return { state: cur.state, actions: [], reconcileFailed: true };
+    }
     const { req, actions, successor } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
       const req = doc.current;

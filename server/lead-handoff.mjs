@@ -2,6 +2,9 @@ import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } f
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
 import { liveReplyLead, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
 import { buildContextChips, usesContextChips, withSavedReply } from "./context-chips.mjs";
+import { commitmentLedgerPath, listCommitments, reconcileCommitments } from "./commitments.mjs";
+import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
+import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -513,9 +516,18 @@ function pilotLaneScope(lead, rootDir = REPO_ROOT) {
   return scope && usesContextChips(scope.teamId, scope.laneId, { teams }) ? scope : null;
 }
 
-export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [] }) {
+function openLaneCommitments(teamId, laneId, baseHome) {
+  try {
+    return listCommitments({ teamId, laneId }, { open: true }, { rootDir: getBaseHome(baseHome) });
+  } catch {
+    return [];
+  }
+}
+
+export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [], commitments }) {
+  const openCommitments = commitments !== undefined ? commitments : openLaneCommitments(teamId, laneId, baseHome);
   return buildContextChips({
-    laneId, work, openWorkers, decisions,
+    laneId, work, openWorkers, decisions, commitments: openCommitments,
     logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: lead?.createdAt, baseHome, ownLaneHandoffOnly: true }),
   });
 }
@@ -1499,6 +1511,25 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const { quoteLine } = await import("./decisions.mjs");
     const teams = loadTeamsRegistry(rootDir);
     const inherited = await predecessorCards({ teamId, laneId }, oldLead, allAgents, teams);
+    // K3 (H1): reconcile the lane's commitment ledger before laneChipsContext reads it,
+    // so stale ready_to_try rows are demoted to building before showing readiness to the successor.
+    const ledgerRoot = getBaseHome(getBase());
+    let hasCommitmentLedger = false;
+    try { hasCommitmentLedger = existsSync(commitmentLedgerPath({ teamId, laneId }, { rootDir: ledgerRoot })); } catch {}
+    if (hasCommitmentLedger) {
+      let currentStamp = null;
+      try {
+        const s = typeof deps.stampOf === "function" ? deps.stampOf() : readBuildStamp(runtimeDirOf(process.env));
+        currentStamp = typeof s === "string" ? s : (s?.commit ?? null);
+      } catch {
+        currentStamp = null;
+      }
+      try {
+        await reconcileCommitments({ teamId, laneId }, { rootDir: ledgerRoot, currentStampCommit: currentStamp });
+      } catch (e) {
+        console.warn(`[vibesquad] lead-handoff commitment reconcile failed for ${teamId}/${laneId}: ${e?.message ?? e}`);
+      }
+    }
     if (chipsLane) {
       packetContent = laneChipsContext({ teamId, laneId, work, openWorkers, lead: oldLead, baseHome: getBase(), decisions: inherited.map((i) => ({ id: i.id, ask: quoteLine(i.ask, 240) })) });
     }

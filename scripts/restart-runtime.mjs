@@ -35,7 +35,7 @@
 // (src-tauri restart_marker_fresh: valid 120s, so refreshed every 30s) and server.pid, the desktop's server launch
 // (spawn_server_process: node server/serve.mjs, cwd = runtime dir, VIBESQUAD_RUNTIME_DIR/BUNDLED_NODE/PORT/START_RUNNER).
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
@@ -681,6 +681,73 @@ async function verifyResumed(det, d, opts, result, step, fail) {
   else step('resumed agents started after retry', { count: retried.length });
 }
 
+// K3 (H1): reconcile lane commitment ledgers against the verified post-restart build stamp
+// BEFORE re-priming pilot leads or broadcasting restart-done, so leads never see stale ready_to_try chips.
+export async function reconcilePilotCommitments(det, d, result, step, agents, { baseHome } = {}) {
+  if (!baseHome) return;
+  try {
+    const [{ reconcileCommitments, commitmentLedgerPath }, { readBuildStamp }, { toAgent }] = await Promise.all([
+      import('../server/commitments.mjs'),
+      import('../server/stale-runtime.mjs'),
+      import('../server/backend/runner-backend.mjs'),
+    ]);
+    const stamp = typeof d.stampOf === 'function'
+      ? d.stampOf()
+      : (det.serverLaunch?.cwd ? readBuildStamp(det.serverLaunch.cwd) : null);
+    const stampCommit = typeof stamp?.commit === 'string' && stamp.commit.trim() ? stamp.commit.trim() : null;
+    const scopes = new Map();
+    const addScope = (team, lane) => {
+      const t = String(team ?? '').trim().toLowerCase();
+      const l = String(lane ?? '').trim().toLowerCase();
+      if (t && l) scopes.set(`${t}:${l}`, { teamId: t, laneId: l });
+    };
+    for (const raw of agents ?? []) {
+      const a = raw?.meta && !raw?.labels ? toAgent(raw) : raw;
+      addScope(a?.labels?.team, a?.labels?.lane);
+    }
+    const cmtRoot = path.join(baseHome, 'commitments');
+    if (existsSync(cmtRoot)) {
+      for (const entry of readdirSync(cmtRoot, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const stem = entry.name.slice(0, -5);
+        const dotIdx = stem.indexOf('.');
+        if (dotIdx > 0 && dotIdx === stem.lastIndexOf('.')) {
+          addScope(stem.slice(0, dotIdx), stem.slice(dotIdx + 1));
+        }
+      }
+    }
+    const reconciled = [];
+    const errors = [];
+    for (const scope of scopes.values()) {
+      try {
+        const ledgerFile = commitmentLedgerPath(scope, { rootDir: baseHome });
+        if (!existsSync(ledgerFile)) continue;
+        const rec = await reconcileCommitments(scope, {
+          rootDir: baseHome,
+          currentStampCommit: stampCommit,
+          nowMs: d.now(),
+        });
+        if (rec?.demoted?.length || rec?.added?.length) {
+          reconciled.push({ ...scope, demoted: rec.demoted.length, added: rec.added.length });
+        }
+      } catch (err) {
+        const error = err?.message ?? String(err);
+        errors.push({ ...scope, error });
+        step('reconcile commitment lane failed', { ...scope, error });
+      }
+    }
+    if (reconciled.length) {
+      result.reconciledCommitments = reconciled;
+      step('reconciled commitments', { lanes: reconciled.length, demoted: reconciled.reduce((n, x) => n + x.demoted, 0) });
+    }
+    if (errors.length) {
+      result.reconcileCommitmentErrors = errors;
+    }
+  } catch (err) {
+    step('reconcile commitments failed', { error: err?.message ?? String(err) });
+  }
+}
+
 // Reconcile only agents actually resumed by this restart. The lane transaction
 // resolves an interrupted POST from its runner receipt before planning a resend.
 export async function reprimePilotLeads(det, d, result, step, agents, opts = {}) {
@@ -768,10 +835,21 @@ export async function settleUnprobed({ d, fetchHealth, step, last }) {
  * restart gets restart-feedback 'restart-done' in its lane log and a direct message, so it lifts the hold. Best effort:
  * a failed log/send is recorded in result.doneBroadcast, never turns a good restart into a failure.
  */
-async function doneBroadcast(d, outDir, result, step) {
+async function captureDoneBroadcast(d, outDir) {
   try {
     const coord = await d.coord();
     const chain = coord.deferralChain(outDir, { now: d.now() });
+    return { coord, chain, error: null };
+  } catch (e) {
+    return { coord: null, chain: null, error: e };
+  }
+}
+
+async function doneBroadcast(d, outDir, result, step, captured = null) {
+  try {
+    if (captured?.error) throw captured.error;
+    const coord = captured?.coord ?? await d.coord();
+    const chain = captured ? captured.chain : coord.deferralChain(outDir, { now: d.now() });
     if (!chain?.leads.length) return;
     const text = coord.doneText(new Date(d.now()).toISOString());
     const lanes = new Map(chain.leads.map((l) => [`${l.team}/${l.lane}`, l]));
@@ -891,6 +969,19 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const warn = (msg) => { result.warnings = [...(result.warnings ?? []), msg]; log(`WARNING: ${msg}`); };
 
   let det;
+  const resultFile = path.join(outDir, `restart-${result.startedAt.replace(/[:.]/g, '-')}.json`);
+  const writeResult = (logPath = false) => {
+    result.finishedAt = new Date(d.now()).toISOString();
+    try {
+      (d.writeFileSync ?? writeFileSync)(resultFile, JSON.stringify(result, null, 2));
+      result.resultFile = resultFile;
+      if (logPath) log(`result: ${resultFile}`);
+      return true;
+    } catch (e) {
+      log(`could not write result: ${e.message}`);
+      return false;
+    }
+  };
   try {
     // Detection happens under the lock: a concurrent run can no longer change what we read.
     det = await detect(opts, d, env);
@@ -1524,7 +1615,11 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     step('verified', { runnerPid: health.pid, hash: result.newHash, hashChanged: result.oldHash ? result.oldHash !== result.newHash : null, agents: agents.length, serverHealthy: true });
     if (list.status !== 200) fail('verify', `GET /agents?full=1 -> ${list.status}`);
 
+    // K3 (H1): reconcile commitment ledgers and write result BEFORE re-priming pilot leads and broadcasting restart-done.
+    await reconcilePilotCommitments(det, d, result, step, agents, { baseHome: vsHome(env) });
+
     // 7. resume lost agents
+    let pendingDone = null;
     if (opts.resume) {
       // Only agents the restart lost: resuming the whole historic lost roster would wake hundreds of dead sessions.
       const targets = agents.filter((x) => x.status === 'lost' && (opts.resumeAllLost || (lostBefore && !lostBefore.has(x.id))));
@@ -1537,10 +1632,30 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       }
       step('resumed lost agents', { count: result.resumedAgents.length, failed: result.resumedAgents.filter((x) => !x.ok).length });
       await verifyResumed(det, d, opts, result, step, fail);
-      await reprimePilotLeads(det, d, result, step, agents, { baseHome: vsHome(env) });
+      result.ok = result.errors.length === 0;
+      if (result.ok) {
+        pendingDone = await captureDoneBroadcast(d, outDir);
+        if (!writeResult(false)) {
+          fail('write result', 'could not persist restart result before reprime/broadcast');
+          result.ok = false;
+        }
+      }
+      if (result.ok) {
+        await reprimePilotLeads(det, d, result, step, agents, { baseHome: vsHome(env) });
+      }
+    } else {
+      result.ok = result.errors.length === 0;
+      if (result.ok) {
+        pendingDone = await captureDoneBroadcast(d, outDir);
+        if (!writeResult(false)) {
+          fail('write result', 'could not persist restart result before broadcast');
+          result.ok = false;
+        }
+      }
     }
-    result.ok = result.errors.length === 0;
-    if (result.ok) await doneBroadcast(d, outDir, result, step);
+    if (result.ok) {
+      await doneBroadcast(d, outDir, result, step, pendingDone);
+    }
   } catch (e) {
     if (e.message !== 'abort' && !result.errors.length) fail('restart', e);
     result.ok = false;
@@ -1556,9 +1671,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     if (markerTimer) clearInterval(markerTimer);
     rmSync(markerFile, { force: true });
     step('marker cleared');
-    result.finishedAt = new Date(d.now()).toISOString();
-    const file = path.join(outDir, `restart-${result.startedAt.replace(/[:.]/g, '-')}.json`);
-    try { writeFileSync(file, JSON.stringify(result, null, 2)); result.resultFile = file; log(`result: ${file}`); } catch (e) { log(`could not write result: ${e.message}`); }
+    writeResult(true);
     // idea-673: an abort throws straight here; keeping its control nonce lets vs restart abort's ack poll still see it.
     progress('finished', { ok: result.ok, resultFile: result.resultFile ?? null, ...(lastControl ? { control: lastControl } : {}) });
     const holder = readJson(lockFile);

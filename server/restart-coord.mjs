@@ -4,6 +4,7 @@
 // `restart-feedback: restart-done` and tells each asked lead, so they lift the hold. No new verb or log type: the
 // handshake rides the existing restart-feedback metric subtype (stored as type "metric", text "restart-feedback: ...").
 import { checkStampAgainstTip } from "./stale-runtime.mjs";
+import { reconcileCommitments } from "./commitments.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -542,5 +543,57 @@ export function planUnattendedLeadReconstruction(work, {
   return {
     mode: warm ? "warm" : "checkpoint", labels,
     workId: work.workId, checkpoint: work.checkpoints?.at(-1) ?? null,
+  };
+}
+
+/**
+ * K3: Reconcile a lane's commitment ledger against W1 owner-reply receipts and the runtime build
+ * stamp after a restart or handoff. Demotes any ready_to_try commitment whose sha does not match
+ * the verified runtime stamp, keeps held commitments held, dedupes accepted messages by sourceMsgId,
+ * and leaves unsent drafts untouched.
+ */
+export async function reconcileRestartWithCommitments(req, {
+  homeDir,
+  stamp,
+  receipt,
+  acceptedMessages,
+  draft,
+  replayedItems,
+  nowMs,
+} = {}) {
+  const teamId = String(req?.team ?? "").trim();
+  const laneId = String(req?.lane ?? "").trim();
+  if (!teamId || !laneId) {
+    return { ok: true, skipped: true, reason: "no_scope" };
+  }
+  const expectedTip = req.expectedTip
+    || (req.sync?.ok && typeof req.sync.commit === "string" && req.sync.commit.trim())
+    || req.tip;
+  const normalizedStamp = typeof stamp === "string"
+    ? (stamp.trim() ? { commit: stamp.trim() } : null)
+    : stamp;
+  const check = checkStampAgainstTip(normalizedStamp, expectedTip);
+  const stampMismatch = check.checked && !check.match;
+  const verifiedStampCommit = stampMismatch
+    ? null
+    : (check.stampCommit ?? (typeof normalizedStamp?.commit === "string" && normalizedStamp.commit.trim() ? normalizedStamp.commit.trim() : null));
+  const reconciled = await reconcileCommitments(
+    { teamId, laneId },
+    {
+      rootDir: homeDir,
+      currentStampCommit: verifiedStampCommit,
+      ...(receipt !== undefined ? { receipt } : {}),
+      ...(acceptedMessages !== undefined ? { acceptedMessages } : {}),
+      ...(draft !== undefined ? { draft } : {}),
+      ...(replayedItems !== undefined ? { replayedItems } : {}),
+      ...(nowMs !== undefined ? { nowMs } : {}),
+    },
+  );
+  return {
+    ok: !stampMismatch && reconciled.demoted.length === 0,
+    stampMismatch,
+    expectedTip: check.tipCommit ?? expectedTip ?? null,
+    stampCommit: check.stampCommit ?? verifiedStampCommit ?? null,
+    ...reconciled,
   };
 }

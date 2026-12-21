@@ -237,3 +237,35 @@ export function withReplyLane(scope, run) {
     return run({ savedFor, transfer, deliver, targetFor, reply: state.reply });
   }, lockOptions);
 }
+
+/**
+ * Read-only snapshot of a lane's W1 reply receipt store (never quarantines or mutates).
+ * Returns null when no store exists or the store is invalid.
+ */
+export function readReplyReceipt(scope) {
+  if (!scope || typeof scope !== "object") return null;
+  let file;
+  try { file = fileFor(scope); } catch { return null; }
+  const state = read(file, null);
+  if (!state) return null;
+  const sequenceLabel = (seq) => (state.gen ? `${state.gen}:${seq}` : String(seq));
+  return {
+    gen: state.gen ?? null,
+    seq: state.seq,
+    reply: state.reply
+      ? { ...state.reply, sourceMsgId: sequenceLabel(state.reply.seq) }
+      : null,
+    pending: state.pending
+      ? {
+          id: state.pending.id,
+          nonce: state.pending.nonce,
+          offset: state.pending.offset,
+          hasReply: Boolean(state.pending.reply),
+          reply: state.pending.reply
+            ? { ...state.pending.reply, sourceMsgId: sequenceLabel(state.pending.reply.seq) }
+            : null,
+        }
+      : null,
+    targets: structuredClone(state.targets),
+  };
+}
