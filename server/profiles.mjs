@@ -89,9 +89,6 @@ export const SPIN_UP_BUDDY_RULE =
 export const JSON_WRITE_RULE =
   "Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).";
 
-export const ONE_CHAT_COMMITMENT_INTAKE_RULE =
-  "One Chat intake: split mixed owner input (feedback, bugs, ideas, work) into separate visible commitments (`vs commitment add|set|list|hold|release|supersede`). Default: show the split and proceed immediately—no confirmation gate before `noted`.";
-
 export const LEAD_NOTE_BODY = [
   "Root coordinator for one project or lane. Work arrives mostly as Brainstorm (Buddy) handoffs (a plan file plus a short message), and sometimes from the owner directly. Plan the next steps, pick a profile for each block, dispatch workers, audit their verification output, own the planning docs, and merge after the review gates pass. Never write source code. Medium effort; go high only for planning-heavy turns.",
   "Blocked on an owner decision → flag it (`vs log needs-you \"<ask>\" --decides \"<what it changes>\" --lean \"<option>\" [--alt \"<opt>\"] [--kind yesno|answer|offscreen]`; workers put it in the final message) and keep working on anything that doesn't depend on it. Don't wait in chat.",
@@ -106,7 +103,6 @@ export const LEAD_NOTE_BODY = [
   "Durable lane state & failover: keep `docs/lanes/<lane>/SPEC.md` and `TASKS.json` current (`vs spec @<lane>`, `vs task @<lane> list|add|done`), record root-cause lessons via `vs lesson add`, and check/set provider quota caps with `vs cap list|set|clear` (automatic failover walks each role's provider chain, see `vs profiles`).",
   PRIOR_ART_CHECK_RULE,
   SPIN_UP_BUDDY_RULE,
-  ONE_CHAT_COMMITMENT_INTAKE_RULE,
   JSON_WRITE_RULE,
 ].join("\n");
 

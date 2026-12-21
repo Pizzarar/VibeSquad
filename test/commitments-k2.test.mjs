@@ -16,7 +16,6 @@ import {
 } from "../server/commitments.mjs";
 import { buildAck, projectAckCommitment } from "../server/commitment-ack.mjs";
 import { CHIPS_MAX_CHARS, buildContextChips } from "../server/context-chips.mjs";
-import { LEAD_NOTE_BODY, ONE_CHAT_COMMITMENT_INTAKE_RULE } from "../server/profiles.mjs";
 import { agentWriteAllowed, createVibesquadMiddleware, isGatedRead } from "../server/vibesquad-api.mjs";
 import { KNOWN_VERBS, commandCommitment, parseArgs } from "../cli/vs.mjs";
 import { createContext } from "../server/mcp/tools.mjs";
@@ -490,13 +489,10 @@ test("vs commitment CLI round trips add, list, set, hold, release, supersede and
   );
 });
 
-test("coordinator prompt snippet instructs splitting mixed input into visible commitments without confirm gate", () => {
-  assert.ok(LEAD_NOTE_BODY.includes(ONE_CHAT_COMMITMENT_INTAKE_RULE));
-  assert.match(ONE_CHAT_COMMITMENT_INTAKE_RULE, /split mixed owner input/i);
-  assert.match(ONE_CHAT_COMMITMENT_INTAKE_RULE, /no confirmation gate before `noted`/i);
-
+test("One Chat context chips instruct splitting mixed input into visible commitments without confirm gate", () => {
   const chips = buildContextChips({ laneId: "mod" });
   assert.match(chips, /split mixed owner input/i);
+  assert.match(chips, /vs commitment add\|set\|list\|hold\|release\|supersede/);
   assert.match(chips, /no confirm gate before `noted`/i);
   assert.ok(chips.length <= CHIPS_MAX_CHARS);
 });
