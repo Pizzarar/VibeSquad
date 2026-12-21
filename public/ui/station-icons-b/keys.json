@@ -1,0 +1,210 @@
+{
+  "broken-link": {
+    "dark": {
+      "16": {
+        "file": "broken-link-16-dark.png",
+        "file2x": "broken-link-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "broken-link-20-dark.png",
+        "file2x": "broken-link-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "broken-link-16-light.png",
+        "file2x": "broken-link-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "broken-link-20-light.png",
+        "file2x": "broken-link-20-light@2x.png",
+        "size": 20
+      }
+    }
+  },
+  "needs-you": {
+    "dark": {
+      "16": {
+        "file": "needs-you-16-dark.png",
+        "file2x": "needs-you-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "needs-you-20-dark.png",
+        "file2x": "needs-you-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "needs-you-16-light.png",
+        "file2x": "needs-you-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "needs-you-20-light.png",
+        "file2x": "needs-you-20-light@2x.png",
+        "size": 20
+      }
+    }
+  },
+  "promise-track": {
+    "dark": {
+      "16": {
+        "file": "promise-track-16-dark.png",
+        "file2x": "promise-track-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "promise-track-20-dark.png",
+        "file2x": "promise-track-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "promise-track-16-light.png",
+        "file2x": "promise-track-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "promise-track-20-light.png",
+        "file2x": "promise-track-20-light@2x.png",
+        "size": 20
+      }
+    }
+  },
+  "play": {
+    "dark": {
+      "16": {
+        "file": "play-16-dark.png",
+        "file2x": "play-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "play-20-dark.png",
+        "file2x": "play-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "play-16-light.png",
+        "file2x": "play-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "play-20-light.png",
+        "file2x": "play-20-light@2x.png",
+        "size": 20
+      }
+    }
+  },
+  "pause": {
+    "dark": {
+      "16": {
+        "file": "pause-16-dark.png",
+        "file2x": "pause-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "pause-20-dark.png",
+        "file2x": "pause-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "pause-16-light.png",
+        "file2x": "pause-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "pause-20-light.png",
+        "file2x": "pause-20-light@2x.png",
+        "size": 20
+      }
+    }
+  },
+  "stop": {
+    "dark": {
+      "16": {
+        "file": "stop-16-dark.png",
+        "file2x": "stop-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "stop-20-dark.png",
+        "file2x": "stop-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "stop-16-light.png",
+        "file2x": "stop-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "stop-20-light.png",
+        "file2x": "stop-20-light@2x.png",
+        "size": 20
+      }
+    }
+  },
+  "step": {
+    "dark": {
+      "16": {
+        "file": "step-16-dark.png",
+        "file2x": "step-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "step-20-dark.png",
+        "file2x": "step-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "step-16-light.png",
+        "file2x": "step-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "step-20-light.png",
+        "file2x": "step-20-light@2x.png",
+        "size": 20
+      }
+    }
+  },
+  "new-project": {
+    "dark": {
+      "16": {
+        "file": "new-project-16-dark.png",
+        "file2x": "new-project-16-dark@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "new-project-20-dark.png",
+        "file2x": "new-project-20-dark@2x.png",
+        "size": 20
+      }
+    },
+    "light": {
+      "16": {
+        "file": "new-project-16-light.png",
+        "file2x": "new-project-16-light@2x.png",
+        "size": 16
+      },
+      "20": {
+        "file": "new-project-20-light.png",
+        "file2x": "new-project-20-light@2x.png",
+        "size": 20
+      }
+    }
+  }
+}
