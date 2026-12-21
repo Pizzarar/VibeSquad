@@ -3,7 +3,7 @@
 import type { PaseoAgent } from "./agentTypes";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { BORING_STALL_SECONDS, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip.ts";
-import { laneKindOf, type Member } from "./teams.ts";
+import { findAuditLane, findBugLane, isHubLane, laneKindOf, type Member } from "./teams.ts";
 
 export const LATER_MS = 2 * 3_600_000;
 
@@ -103,7 +103,9 @@ const inExplicitlyHiddenLane = (m: Member): boolean => {
   const id = m.laneId?.toLowerCase();
   if (!id || !m.team?.lanes) return false;
   const lane = m.team.lanes.find((l) => l.id.toLowerCase() === id || l.aliases?.some((a) => a.toLowerCase() === id));
-  return lane?.hidden === true && !lane.hub && !lane.standing && !laneKindOf(lane);
+  if (lane?.hidden !== true || lane.hub || lane.standing || laneKindOf(lane)) return false;
+  // Legacy hub / bug / audit lanes carry no flag, only a fallback id (isHubLane, findBugLane, findAuditLane apply it).
+  return !(isHubLane(m.team, lane) || findBugLane(m.team)?.id === lane.id || findAuditLane(m.team)?.id === lane.id);
 };
 
 export function attentionItems(members: Member[], now?: number): AttentionItem[] {

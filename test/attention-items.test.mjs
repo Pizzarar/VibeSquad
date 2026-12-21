@@ -226,3 +226,17 @@ test("vs pin hide: an errored lead in a hidden lane never lists or counts; a vis
   assert.deepEqual(attentionItems([err("hub", "hubx")], NOW).map((i) => i.id), ["hub"]);
   assert.deepEqual(attentionItems([err("b", "bug-runner"), err("a", "aud"), err("s", "st")], NOW).map((i) => i.id).sort(), ["a", "b", "s"]);
 });
+
+test("vs pin hide: legacy hub / bug / audit lanes (role by fallback id, no flags) keep errored leads in Needs you", () => {
+  resetAttentionLocal();
+  const mk = (id, laneId, team) => ({ ...member(agent(id, { status: "error", labels: {} })), kind: "lead", team, laneId });
+  const legacyHub = { id: "p", name: "P", lanes: [{ id: "p", hidden: true }, { id: "x" }] };
+  const legacyBug = { id: "p", name: "P", lanes: [{ id: "bug-chaser", hidden: true }, { id: "x" }] };
+  const legacyBug2 = { id: "p", name: "P", lanes: [{ id: "bug-runner", hidden: true }, { id: "x" }] };
+  const legacyAudit = { id: "p", name: "P", lanes: [{ id: "perfection", hidden: true }, { id: "x" }] };
+  for (const [t, lane] of [[legacyHub, "p"], [legacyBug, "bug-chaser"], [legacyBug2, "bug-runner"], [legacyAudit, "perfection"]]) {
+    const m = mk("m", lane, t);
+    assert.deepEqual(attentionItems([m], NOW).map((i) => i.id), ["m"], lane);
+    assert.equal(needsYouCount([m], NOW), 1, lane);
+  }
+});
