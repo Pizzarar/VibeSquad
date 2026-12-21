@@ -659,6 +659,25 @@ for (const phone of [false, true]) {
       assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);
       assert.equal(fixture.calls.length, 0);
 
+      // L1: editing or clearing the restored pitch persists via PATCH (never starts a round), so revisit/reload reflects it.
+      const editPatch = page.waitForResponse(r => r.request().method() === "PATCH" && r.url().endsWith(`/rooms/${created.id}`));
+      await composer.fill("Edited draft pitch");
+      await composer.blur();
+      assert.equal((await editPatch).status(), 200);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await composer.waitFor();
+      assert.equal(await composer.inputValue(), "Edited draft pitch");
+      assert.equal(fixture.calls.length, 0);
+
+      const clearPatch = page.waitForResponse(r => r.request().method() === "PATCH" && r.url().endsWith(`/rooms/${created.id}`));
+      await composer.fill("");
+      await composer.blur();
+      assert.equal((await clearPatch).status(), 200);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await composer.waitFor();
+      assert.equal(await composer.inputValue(), "");
+      assert.equal(fixture.calls.length, 0);
+
       // Explicitly starting a round clears draftPitch on the server.
       fixture.firstSeat.resolve();
       await composer.fill("Explicit owner send");

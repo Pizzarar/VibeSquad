@@ -1102,15 +1102,28 @@ test("idea-3075: draftPitch persists across create/patch/reload, clears on start
   await service.stop(created.room.id);
 });
 
-test("idea-3075: missing and invalid docPaths return clear card-ready error messages", async () => {
+test("idea-3075: missing, symlink-escaping, and invalid docPaths return clear card-ready errors without an existence oracle", async () => {
   const root = join(opts.baseHome, "squad-docs");
+  const outside = join(opts.baseHome, "outside-secret");
   mkdirSync(root, { recursive: true });
+  mkdirSync(outside, { recursive: true });
   writeFileSync(join(root, "ok.md"), "# ok");
+  writeFileSync(join(outside, "exists.md"), "secret");
+  symlinkSync(join(outside, "exists.md"), join(root, "escape-exists.md"));
+  symlinkSync(join(outside, "nope.md"), join(root, "escape-missing.md"));
   opts.resolveSquadRoot = () => root;
 
   const missing = await call("POST", "rooms", { ...spec, docPaths: ["ok.md", "missing.md"] });
   assert.equal(missing.status, 400);
-  assert.match(missing.error, /attached doc not found: missing\.md/);
+  assert.match(missing.error, /attached doc unavailable: missing\.md/);
+
+  // Outside-root symlinks return the exact same shared error message whether target exists or not.
+  const escapeExists = await call("POST", "rooms", { ...spec, docPaths: ["escape-exists.md"] });
+  const escapeMissing = await call("POST", "rooms", { ...spec, docPaths: ["escape-missing.md"] });
+  assert.equal(escapeExists.status, 400);
+  assert.equal(escapeMissing.status, 400);
+  assert.equal(escapeExists.error, "attached doc unavailable: escape-exists.md");
+  assert.equal(escapeMissing.error, "attached doc unavailable: escape-missing.md");
 
   const invalid = await call("POST", "rooms", { ...spec, docPaths: ["../bad.md"] });
   assert.equal(invalid.status, 400);

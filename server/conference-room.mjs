@@ -167,15 +167,12 @@ function readSquadDoc(root, path) {
   const name = docName(path);
   let target;
   try { target = realpathSync(join(root, name)); }
-  catch (error) {
-    if (error?.code === "ENOENT") throw new RoomError(400, `attached doc not found: ${name}`);
-    throw error;
-  }
+  catch { throw new RoomError(400, `attached doc unavailable: ${name}`); }
   const rel = relative(root, target);
   if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
-    throw new RoomError(400, "doc outside squad root");
+    throw new RoomError(400, `attached doc unavailable: ${name}`);
   }
-  if (docName(rel) !== rel.split(sep).join("/")) throw new RoomError(400, "invalid doc target");
+  if (docName(rel) !== rel.split(sep).join("/")) throw new RoomError(400, `attached doc unavailable: ${name}`);
   const stat = statSync(target);
   if (!stat.isFile() || stat.size > MAX_DOC_CHARS * 4) throw new RoomError(400, "invalid doc file or size");
   const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

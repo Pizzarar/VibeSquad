@@ -30,6 +30,7 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
   let inDocs = false;
   let inPitch = false;
   let pitchIndent = 0;
+  let pitchBodyMode: "unknown" | "indented" | "unindented" = "unknown";
 
   const flushPitch = () => {
     if (!inPitch) return;
@@ -38,15 +39,17 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
     pitchFirst = "";
     pitchLines = [];
     inPitch = false;
+    pitchBodyMode = "unknown";
   };
 
   for (const line of lines) {
     const field = TOP_FIELD.exec(line);
     const indent = field ? field[1].length : line.search(/\S/);
-    // Inside a multiline pitch, indented lines stay literal even if they look like fields
-    // (e.g. "  title: still part of the pitch"). A field at or before pitch's own indent
-    // starts the next top-level field (e.g. docs: or context: after pitch: |).
-    const isField = Boolean(field && (!inPitch || indent <= pitchIndent));
+    // Once an unindented pitch body starts (at or before pitch's own indent), keep the rest
+    // literal so prose lines like "Context: ..." or "Title: ..." stay in the pitch.
+    // End the pitch on a top-level field line only when the body is indented deeper than pitch:
+    // (or before any body lines have started, e.g. a single-line inline pitch followed by docs:).
+    const isField = Boolean(field && (!inPitch || (pitchBodyMode !== "unindented" && indent <= pitchIndent)));
     if (isField && field) {
       flushPitch();
       const key = field[2].toLowerCase();
@@ -60,9 +63,13 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
       } else if (key === "pitch") {
         inPitch = true;
         pitchIndent = indent;
+        pitchBodyMode = "unknown";
         pitchFirst = value === "|" || value === "|-" ? "" : value;
       }
     } else if (inPitch) {
+      if (pitchBodyMode === "unknown" && line.trim()) {
+        pitchBodyMode = indent > pitchIndent ? "indented" : "unindented";
+      }
       pitchLines.push(line);
     } else if (inDocs) {
       for (const path of line.trim().replace(/^-\s+/, "").split(",")) if (path.trim()) docs.push(path.trim());

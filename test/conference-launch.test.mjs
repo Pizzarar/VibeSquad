@@ -87,7 +87,7 @@ test("idea-3075: context alias and docs/context in any field order including aft
 
   const pitchFirst = [
     "pitch: First line",
-    "Second line",
+    "  Second line",
     "context: docs/brief.md",
     "seats: Fable, Carbon",
     "title: Pitch first room",
@@ -97,6 +97,22 @@ test("idea-3075: context alias and docs/context in any field order including aft
     seats: ["Fable", "Carbon"],
     docs: ["docs/brief.md"],
     pitch: "First line\nSecond line",
+  });
+
+  // M1: once a pitch body starts unindented at column 0, keep the rest literal (old rule).
+  const unindentedProse = [
+    "title: Queue discussion",
+    "seats: Fable",
+    "pitch: |",
+    "Discuss",
+    "Context: the queue stalls",
+    "Title: should not replace room title",
+  ].join("\n");
+  assert.deepEqual(parseConferenceLaunch(unindentedProse), {
+    title: "Queue discussion",
+    seats: ["Fable"],
+    docs: [],
+    pitch: "Discuss\nContext: the queue stalls\nTitle: should not replace room title",
   });
 
   assert.deepEqual(parseConferenceLaunch("context: docs/a.md, docs/b.md\ntitle: Context only"), {
