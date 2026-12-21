@@ -353,3 +353,38 @@ test("Capture 2560px Timeline dark/light and side-by-side mock comparisons", {
     }
   });
 });
+
+test("Authorized Promises with no live row become a queued Authorized slot (idea-3147 T2)", async () => {
+  const { cockpitTrack, holdTargets, parseSchedulerStatus } = await import("../src/shellV2Logic.ts");
+  const { buildTimelineModel } = await loadTimelineModule();
+  const entry = { project: "Studio", lane: "art", proposalId: "p1", title: "Ship the logo", workIds: [] };
+  const base = { projects: {}, work: [] };
+  // Absent-safe: no promises -> no change.
+  assert.equal(cockpitTrack(base, "studio", []).slots.length, 0);
+  assert.equal(parseSchedulerStatus({ work: [], promises: "bad" }).promises, undefined);
+  const parsed = parseSchedulerStatus({ work: [], promises: [entry, { nope: 1 }] });
+  assert.equal(parsed.promises.length, 1);
+  const slots = cockpitTrack(parsed, "studio", []).slots;
+  assert.equal(slots.length, 1);
+  assert.equal(slots[0].state, "queued");
+  assert.equal(slots[0].label, "Authorized");
+  assert.equal(slots[0].title, "Ship the logo");
+  assert.equal(slots[0].work.promiseRef, "proposal:p1");
+  assert.equal(cockpitTrack(parsed, "other", []).slots.length, 0, "other project unaffected");
+  const hold = holdTargets(parsed, { projectId: "studio", laneId: "art", workId: slots[0].work.workId }).card;
+  assert.equal(hold.disabled, "No work started yet");
+  assert.deepEqual(hold.place, []);
+  // A real row for the same promiseRef wins (dedupe), including done rows.
+  for (const state of ["queued", "active", "done"]) {
+    const real = { ...parsed, work: [{ workId: "w1", project: "Studio", lane: "art", state, promiseRef: "proposal:p1" }] };
+    const track = cockpitTrack(real, "studio", []);
+    assert.deepEqual(track.slots.map(slot => slot.key), ["work:w1"], state);
+  }
+  // Duplicate entries collapse to one card.
+  assert.equal(cockpitTrack({ ...parsed, promises: [entry, entry] }, "studio", []).slots.length, 1);
+  // Shows on the Timeline model in its lane, queued, not building.
+  const model = buildTimelineModel({ status: parsed, projectId: "studio", pending: [], views: [] });
+  assert.equal(model.cards.length, 1);
+  assert.equal(model.cards[0].statusLabel, "Authorized");
+  assert.equal(model.cards[0].spaceId, "art");
+});

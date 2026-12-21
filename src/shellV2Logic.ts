@@ -82,7 +82,14 @@ export type SchedulerProject = {
   today?: { landed?: number; hitsFixed?: number; decided?: number };
   agentSpend?: AgentSpend[];
 };
-export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[] };
+/** Optional read model: an authorized Promise, with workIds filled once a lead has started work. No work row is implied. */
+export type SchedulerPromise = {
+  project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
+  kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
+};
+export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[] };
+/** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
+export const AUTHORIZED_WORK_PREFIX = "promise:";
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
   typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
@@ -95,7 +102,10 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const projects = b.projects && typeof b.projects === "object" ? b.projects as Record<string, SchedulerProject> : {};
   const work = (b.work as SchedulerWork[]).filter(w => w && typeof w.workId === "string" && typeof w.project === "string"
     && typeof w.lane === "string" && typeof w.state === "string");
-  return { projects, work };
+  const promises = Array.isArray((body as { promises?: unknown }).promises)
+    ? ((body as { promises: SchedulerPromise[] }).promises).filter(p => p && typeof p.project === "string"
+      && typeof p.lane === "string" && typeof p.proposalId === "string") : undefined;
+  return promises?.length ? { projects, work, promises } : { projects, work };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>
@@ -295,6 +305,22 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
   const scheduled = workOf(status, projectId).map(work => scheduledSlot(work, wave));
   const accepted = scheduled.filter(slot => slot.state !== "later");
   const slots: CockpitSlot[] = [...scheduled];
+  const claimed = new Set(workOf(status, projectId).map(w => w.promiseRef?.toLowerCase()).filter(Boolean));
+  for (const entry of status?.promises ?? []) {
+    if (projectId && !same(entry.project, projectId)) continue;
+    const ref = `proposal:${entry.proposalId}`;
+    if (claimed.has(ref.toLowerCase()) || claimed.has(entry.proposalId.toLowerCase())) continue;
+    const ids = Array.isArray(entry.workIds) ? entry.workIds : [];
+    if (ids.some(id => workOf(status, projectId).some(w => w.workId === id && w.state !== "done"))) continue;
+    if (slots.some(slot => slot.state === "queued" && slot.work.promiseRef === ref)) continue;
+    const work: SchedulerWork = {
+      workId: `${AUTHORIZED_WORK_PREFIX}${entry.proposalId}`, project: entry.project, lane: entry.lane, state: "queued",
+      kind: entry.kind, promiseRef: ref, nextAction: entry.title?.trim() || entry.proposalId,
+      spendingLimit: entry.spendingLimit ?? null,
+    };
+    slots.push({ key: `work:${work.workId}`, state: "queued", label: "Authorized", title: work.nextAction!, work,
+      segments: [{ label: "Authorized", tone: "wait" }], now: [], commits: null });
+  }
   for (const row of proposals) {
     if (projectId && !same(row.teamId, projectId)) continue;
     const { proposal } = row;
@@ -359,7 +385,8 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   return {
     card: {
       scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
-      disabled: loading ?? (!card ? "Select a card on the Promise track first"
+      disabled: loading ?? (o.workId?.startsWith(AUTHORIZED_WORK_PREFIX) ? "No work started yet"
+        : !card ? "Select a card on the Promise track first"
         : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
       place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
       lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],
