@@ -98,6 +98,7 @@ import {
   routeRoleKeyOf,
   routeTierOf,
   quotaSnapshot,
+  promiseRefSupplied,
 } from "../spawn-route.mjs";
 import { armRouteFor } from "../exp6-arm.mjs";
 import {
@@ -4746,7 +4747,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           : requestedTeam;
         if (callerTeam) assertTeamCanStart(callerTeam, REPO_ROOT);
         assertTeamCanStart(requestedTeam, REPO_ROOT);
-        const studioPromise = reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF;
+        // idea-3135 M2: presence, not truthiness. false/0/"   " are supplied (invalid) refs the gate refuses.
+        const labelPromise = reqLabels["vs.promise-ref"];
+        const studioPromise = promiseRefSupplied(labelPromise) ? labelPromise : env?.VS_PROMISE_REF;
         const studioWork = assertStudioSpawn({
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
           callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),

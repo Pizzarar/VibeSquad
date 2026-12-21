@@ -24,11 +24,15 @@ const stateFile = opts => join(opts.homeDir, "studio-scheduler", "state.json");
 
 test("five projects share three Deliver and two Explore slots, with paired experiments", async () => {
   const opts = setup();
-  for (const project of ["A", "a", "B", "C", "D", "E"]) await create(opts, project);
+  const queued = {};
+  for (const project of ["A", "a", "B", "C", "D", "E"]) queued[project] = await create(opts, project);
   for (const project of ["A", "A", "D"]) await create(opts, project, { kind: "explore" });
   const { slots } = await allocateSlots(opts);
   assert.deepEqual(slots.map(w => w.project), ["A", "B", "C", "A", "A"]);
-  assert.equal(gate(opts, "D").allowed, false);
+  // idea-3135: a plain dispatch needs no slot; naming the queued work still does.
+  assert.equal(gate(opts, "D").allowed, true);
+  assert.equal(gate(opts, "D").workId, undefined);
+  assert.equal(gate(opts, "D", { workId: queued.D.workId }).code, "NO_STUDIO_SLOT");
   assert.equal(gate(opts, "a", { kind: "deliver" }).workId, slots[0].workId);
   assert.equal(gate(opts, "a", { kind: "explore" }).code, "WORK_ID_REQUIRED");
   assert.equal(gate(opts, "A", { workId: slots[4].workId }).allowed, true);
@@ -51,7 +55,8 @@ test("a new Push waits for the active item's own checkpoint and preserves positi
   assert.equal(old.state, "queued");
   assert.equal(old.displacedBy, b.workId);
   assert.deepEqual(ids(opts), [b.workId]);
-  assert.equal(gate(opts, "A").allowed, false);
+  assert.equal(gate(opts, "A", { workId: a.workId }).allowed, false);
+  assert.equal(gate(opts, "A").allowed, true); // idea-3135: plain dispatch, no slot needed
   assert.equal(old.nextAction, "verify");
   assert.deepEqual(studioSlots(opts).displacements[0].checkpoint, old.checkpoints.at(-1));
 });
@@ -133,9 +138,13 @@ test("real proposal artifact authorization, stale revision on spawn and allocati
   assert.equal((await allocateSlots(opts)).denied[0].code, "PROMISE_NOT_AUTHORIZED");
   await authorizeProposalBuild("a", "art", { proposalId: "p", revision: 1 }, owner, opts.rootDir, opts.baseDir);
   assert.deepEqual((await allocateSlots(opts)).slots.map(w => w.workId), [a.workId]);
-  assert.equal(gate(opts, "A").allowed, true);
+  assert.equal(gate(opts, "A", { promiseRef: "proposal:p" }).workId, a.workId);
   await edit("second");
-  assert.equal(gate(opts, "A").code, "PROMISE_STALE");
+  assert.equal(gate(opts, "A", { promiseRef: "proposal:p" }).code, "PROMISE_STALE");
+  assert.equal(gate(opts, "A", { workId: a.workId }).code, "PROMISE_STALE");
+  // idea-3135 H1: a plain dispatch never inherits the stale promise work.
+  assert.equal(gate(opts, "A").allowed, true);
+  assert.equal(gate(opts, "A").workId, undefined);
   assert.equal((await allocateSlots(opts)).denied[0].code, "PROMISE_STALE");
   assert.deepEqual(ids(opts), []);
   assert.equal((await allocateSlots(opts)).denied[0].code, "PROMISE_STALE");

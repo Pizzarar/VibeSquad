@@ -160,13 +160,32 @@ test("both MCP names and the final hook use verified seats and the registered la
     await spawn({ profile: null, provider: "codex", model: "gpt-6.2-sol" });
     await createAgent({ config: { provider: "codex", cwd: dir }, labels: { team, lane: team, profile: "Implement", role: "worker" } });
     assert.equal(posts.length, postsBeforePlain + 7); // Art Painter also seats its Art Director
+    // idea-3135 M1: promiseRef "" (arg or explicit label) is a plain dispatch on both MCP names and is
+    // never stamped; whitespace-only and non-string refs fail closed before any post.
+    const noRef = () => !JSON.stringify(posts.at(-1)).includes("vs.promise-ref") &&
+      !JSON.stringify(posts.at(-1)).includes("VS_PROMISE_REF");
+    await spawn({ promiseRef: "" });
+    assert.ok(noRef(), `${name}: "" stamped a promise ref`);
+    await spawn({ profile: "Pre-check", promiseRef: "" });
+    assert.ok(noRef(), `${name}: Pre-check "" stamped a promise ref`);
+    await spawn({ labels: { "vs.promise-ref": "" } });
+    assert.ok(noRef(), `${name}: empty label stamped a promise ref`);
+    const postsBeforeBad = posts.length;
+    for (const bad of ["   ", false, 0, {}, ["proposal:p"]]) {
+      for (const profile of ["Implement", "Pre-check"]) {
+        await assert.rejects(spawn({ profile, promiseRef: bad }), { code: "PROMISE_NOT_AUTHORIZED" },
+          `${name} ${profile} promiseRef=${JSON.stringify(bad)}`);
+        await assert.rejects(spawn({ profile, labels: { "vs.promise-ref": bad } }), { code: "PROMISE_NOT_AUTHORIZED" },
+          `${name} ${profile} label=${JSON.stringify(bad)}`);
+      }
+    }
+    assert.equal(posts.length, postsBeforeBad);
     const postsBeforePromise = posts.length;
     const labels = { "vs.promise-ref": promiseRef };
     if (role === "brainstorm") {
       for (const invalid of ["p", "proposal:p/q", [promiseRef]]) {
         await assert.rejects(spawn({ promiseRef: invalid }), { code: "PROMISE_NOT_AUTHORIZED", status: 409 });
       }
-      await assert.rejects(spawn({ profile: "Pre-check", promiseRef: "" }), /Invalid promiseRef/);
       await assert.rejects(spawn({ labels }), { code: "PROMISE_NOT_AUTHORIZED" });
       await assert.rejects(spawn({ promiseRef }), { code: "PROMISE_NOT_AUTHORIZED", status: 409 });
       assert.equal(posts.length, postsBeforePromise);
@@ -192,7 +211,21 @@ test("both MCP names and the final hook use verified seats and the registered la
       }), { code: "PROMISE_STALE", status: 409 });
     }
   }
-  assert.equal(posts.length, 4 + 2 * 7);
+  assert.equal(posts.length, 4 + 2 * 10);
+  // idea-3135 M2: the final hook reads vs.promise-ref by presence, not truthiness: false, 0 and
+  // whitespace-only refs are supplied invalid refs and refuse fail-closed before the runner post.
+  for (const role of ["brainstorm", "lead"]) {
+    record.role = role;
+    record.overlord = role === "lead";
+    const postsBeforeHook = posts.length;
+    for (const bad of [false, 0, "   "]) {
+      await assert.rejects(createAgent({
+        config: { provider: "codex", cwd: dir },
+        labels: { "vs.promise-ref": bad, team, lane, profile: "Implement", role: "worker" },
+      }), { code: "PROMISE_NOT_AUTHORIZED", spawnRefused: true }, `hook ${role} ${JSON.stringify(bad)}`);
+    }
+    assert.equal(posts.length, postsBeforeHook);
+  }
   for (const role of ["brainstorm", "lead"]) {
     record.role = role;
     record.overlord = role === "lead";
@@ -375,10 +408,66 @@ test("idea-3135: hub Overlord and lane lead plain Implement dispatches spawn fre
   const job = await createWork({ ...work, promiseRef }, opts);
   await allocateSlots(opts);
   assert.equal(checkStudioSpawnGate({ ...hub, promiseRef }).workId, job.workId);
-  // Blocked (held) promise work refuses the promise build fail-closed.
+  // H1: a plain dispatch (no promiseRef, no workId) never inherits the lane's active promise work.
+  const plainSeats = Object.values(seats).map(seat => ({ ...opts, ...seat, team, lane, role: "worker", profile: "Implement" }));
+  const plainOk = label => {
+    for (const input of plainSeats) {
+      for (const ref of [undefined, null, ""]) {
+        const plain = checkStudioSpawnGate({ ...input, promiseRef: ref });
+        assert.equal(plain.allowed, true, `${label} ${input.callerRole}@${input.callerLane} ${JSON.stringify(ref)}: ${plain.code}`);
+        assert.equal(plain.workId, undefined, `${label}: plain dispatch inherited ${plain.workId}`);
+      }
+    }
+  };
+  plainOk("active");
+  // Blocked (held) promise work refuses the promise build fail-closed; a plain dispatch is not NO_STUDIO_SLOT.
   await holdHere({ workId: job.workId }, opts);
   assert.equal(checkStudioSpawnGate({ ...hub, promiseRef }).allowed, false);
-  // Stale authorization still refuses the promise build.
+  assert.equal(checkStudioSpawnGate({ ...hub, workId: job.workId }).allowed, false);
+  plainOk("held");
+  // Stale authorization still refuses the promise build; a plain dispatch is not PROMISE_STALE.
   await edit(opts.homeDir, "changed");
   assert.equal(checkStudioSpawnGate({ ...hub, promiseRef, workId: job.workId }).allowed, false);
+  plainOk("held+stale");
+});
+
+test("idea-3135 H1: plain dispatch into a lane with active then stale promise work spawns without its workId", async () => {
+  const opts = setup();
+  await edit(opts.homeDir, "first");
+  await authorize(opts.homeDir);
+  const job = await createWork({ ...work, promiseRef }, opts);
+  await allocateSlots(opts);
+  const lead = { ...opts, callerRole: "lead", callerLane: lane, callerIsHub: true, team, lane, role: "worker", profile: "Implement" };
+  assert.equal(checkStudioSpawnGate({ ...lead, promiseRef }).workId, job.workId);
+  assert.equal(checkStudioSpawnGate(lead).allowed, true);
+  assert.equal(checkStudioSpawnGate(lead).workId, undefined);
+  await edit(opts.homeDir, "changed");
+  assert.equal(checkStudioSpawnGate({ ...lead, promiseRef }).code, "PROMISE_STALE");
+  assert.equal(checkStudioSpawnGate({ ...lead, workId: job.workId }).code, "PROMISE_STALE");
+  const plain = checkStudioSpawnGate(lead);
+  assert.equal(plain.allowed, true, plain.code);
+  assert.equal(plain.workId, undefined);
+  assert.doesNotThrow(() => roleSpawnProfile("Implement", lead));
+  // AUTHORITY_REQUIRED still applies to plain dispatches.
+  assert.equal(checkStudioSpawnGate({ ...lead, action: "release" }).code, "AUTHORITY_REQUIRED");
+});
+
+test("idea-3135 M2: allocator treats false, 0 and whitespace promiseRef as supplied and refuses fail-closed", () => {
+  const opts = setup();
+  for (const seat of [
+    { callerRole: "lead", callerLane: lane, callerIsHub: true },
+    { callerRole: "brainstorm", callerLane: lane },
+    { callerRole: "lead", callerLane: team },
+  ]) {
+    for (const profile of ["Implement", "Pre-check", "Research"]) {
+      const input = { ...opts, ...seat, team, lane, role: "worker", profile };
+      for (const bad of [false, 0, "   ", {}, NaN]) {
+        assert.equal(checkStudioSpawnGate({ ...input, promiseRef: bad }).code, "PROMISE_NOT_AUTHORIZED",
+          `${seat.callerRole} ${profile} ${String(bad)}`);
+      }
+      for (const absent of [undefined, null, ""]) {
+        assert.equal(checkStudioSpawnGate({ ...input, promiseRef: absent }).allowed, true, `${profile} ${String(absent)}`);
+      }
+    }
+  }
 });

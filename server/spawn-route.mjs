@@ -1,6 +1,6 @@
 import { studioTierExceeded } from "./credit-guard.mjs";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
-export { studioHubCaller } from "./studio-allocator.mjs";
+export { studioHubCaller, promiseRefSupplied } from "./studio-allocator.mjs";
 
 function refuseStudioSpawn(code) {
   throw Object.assign(new Error("studio spawn refused: " + code), { code, spawnRefused: true, status: 409 });

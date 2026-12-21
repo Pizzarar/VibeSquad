@@ -774,8 +774,12 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   }
   await refuseOnQuietHours(ctx, { team: labels.team, asLead }); // idea-2153: before createAgent (and before a lane-hold notice is claimed)
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
+  // idea-3135 M1/M2: undefined, null and "" mean no promiseRef (a plain dispatch); anything else is a
+  // supplied ref that must be valid (false, 0, "   " and non-strings fail closed).
   const explicitRef = Object.hasOwn(labels, "vs.promise-ref");
-  const promiseRef = explicitRef ? labels["vs.promise-ref"] : args.promiseRef;
+  const rawRef = explicitRef ? labels["vs.promise-ref"] : args.promiseRef;
+  const promiseRef = rawRef === undefined || rawRef === null || rawRef === "" ? undefined : rawRef;
+  if (explicitRef && promiseRef === undefined) delete labels["vs.promise-ref"];
   if (role === "worker") {
     const { assertStudioSpawn, studioHubCaller } = await import("../spawn-route.mjs");
     const caller = { callerRole: clean(ctx.identity.role).toLowerCase(), callerTeam: team, callerLane: lane };
@@ -789,8 +793,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     if (workId) labels["vs.work-id"] = workId;
   }
   // Preserve the gate's refusal codes above. Optional routes still need a well-formed ref.
-  if (!explicitRef && promiseRef !== undefined) {
-    if (typeof promiseRef !== "string" || !PROMISE_REF_RE.test(promiseRef)) throw new Error("Invalid promiseRef, expected proposal:<id>");
+  if (promiseRef !== undefined) {
+    if (typeof promiseRef !== "string" || !PROMISE_REF_RE.test(promiseRef))
+      throw Object.assign(new Error("Invalid promiseRef, expected proposal:<id>"), { code: "PROMISE_NOT_AUTHORIZED", status: 409 });
     labels["vs.promise-ref"] = promiseRef;
   }
   const env = {
@@ -1494,7 +1499,7 @@ async function postBuddyRestartToServer(body, ctx) {
 const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: true });
 const S = { type: "string" };
 const PROMISE_REF_RE = /^proposal:[\w.-]+$/;
-const PROMISE_REF_PARAM = { ...S, pattern: PROMISE_REF_RE.source, description: "Authorized proposal reference (proposal:<id>). An explicit vs.promise-ref label wins." };
+const PROMISE_REF_PARAM = { ...S, pattern: `^(?:${PROMISE_REF_RE.source.slice(1, -1)})?$`, description: "Authorized proposal reference (proposal:<id>); empty or omitted means a plain dispatch. An explicit vs.promise-ref label wins." };
 const SPAWN_LABELS = obj({
   [ALLOW_MAIN_CHECKOUT_LABEL]: {
     ...S,
