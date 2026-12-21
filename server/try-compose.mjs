@@ -127,6 +127,10 @@ const maxN = (project, home) => {
   return m;
 };
 
+function refExists(repoRoot, ref) {
+  try { git(repoRoot, ["show-ref", "--verify", "--quiet", ref]); return true; } catch { return false; }
+}
+
 /** Reserve the next composition number (create-only marker file) and create its branch ref create-only. Returns {n, branch, release}. */
 function reserve(project, repoRoot, tip, home) {
   mkdirSync(dir(project, home), { recursive: true });
@@ -135,13 +139,20 @@ function reserve(project, repoRoot, tip, home) {
     try { closeSync(openSync(marker, "wx")); } catch (e) { if (e.code === "EEXIST") continue; throw e; }
     const branch = `try/${proj(project)}/${n}`;
     checkRef(branch);
-    try { git(repoRoot, ["update-ref", `refs/heads/${branch}`, tip, ZERO]); } catch { try { unlinkSync(marker); } catch {} continue; } // ref already exists (sibling): never overwrite, take the next number
+    try { git(repoRoot, ["update-ref", `refs/heads/${branch}`, tip, ZERO]); } catch (e) {
+      try { unlinkSync(marker); } catch {}
+      if (refExists(repoRoot, `refs/heads/${branch}`)) continue; // exact candidate exists (sibling): never overwrite, take the next number
+      throw new TryComposeError("REF_FAILED", `cannot create ${branch}: ${String(e.message ?? e).split("\n")[0]}`);
+    }
     return { n, branch, marker };
   }
 }
 
 function build({ project, repoRoot, baseRef, baseSha, takes, journal, home }) {
-  const rec = { v: 1, project, n: 0, branch: "", repoRoot, baseSha, baseRef, tipSha: baseSha, takes: takes.map((t) => ({ ...t, status: "included", mergedSha: null, files: [] })), journal: [...journal], preview: null, createdAt: now(), updatedAt: now() };
+  const pref = `try/${proj(project)}`;
+  if (refExists(repoRoot, `refs/heads/${pref}`)) throw new TryComposeError("REF_CONFLICT", `branch ${pref} exists; it blocks ${pref}/<n> refs. Rename or delete it first`);
+  // inherited excluded/rejected statuses (t.keep) apply before the first replay so the record matches the tree
+  const rec = { v: 1, project, n: 0, branch: "", repoRoot, baseSha, baseRef, tipSha: baseSha, takes: takes.map(({ keep, ...t }) => ({ ...t, status: keep ?? "included", mergedSha: null, files: [] })), journal: [...journal], preview: null, createdAt: now(), updatedAt: now() };
   rec.tipSha = replay(rec, rec.takes, rec.journal);
   const r = reserve(project, repoRoot, rec.tipSha, home);
   rec.n = r.n; rec.branch = r.branch;
@@ -175,11 +186,7 @@ export function addTake({ project, n, take, home, ...opts }) {
   const r = resolveTake(prior.repoRoot, take);
   if (prior.takes.some((t) => t.id === r.id)) throw new TryComposeError("BAD_TAKE", `duplicate take id ${r.id}`);
   const carried = prior.takes.map((t) => ({ id: t.id, ref: t.ref, sha: t.sha, ...(t.status === "excluded" || t.status === "rejected" ? { keep: t.status } : {}) }));
-  const rec = build({ project, repoRoot: prior.repoRoot, baseRef: prior.baseRef, baseSha: prior.baseSha, takes: [...carried, r], journal: [{ at: now(), kind: "fork", note: `alongside composition ${prior.n}` }], home });
-  // carried excluded/rejected takes keep their status (build() starts everything as included).
-  let dirty = false;
-  for (const c of carried) if (c.keep) { rec.takes.find((t) => t.id === c.id).status = c.keep; dirty = true; }
-  return dirty ? rebuildTip(rec, home) : rec;
+  return build({ project, repoRoot: prior.repoRoot, baseRef: prior.baseRef, baseSha: prior.baseSha, takes: [...carried, r], journal: [{ at: now(), kind: "fork", note: `alongside composition ${prior.n}` }], home });
 }
 
 function rebuildTip(rec, home) {

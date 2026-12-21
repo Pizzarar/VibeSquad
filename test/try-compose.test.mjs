@@ -130,3 +130,24 @@ test("M3: take files with spaces, quotes and non-ASCII are recorded unquoted", (
   const rec = composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "o", ref: "todd" }], home: f.home, ...on });
   assert.deepEqual(rec.takes[0].files, [odd]);
 });
+
+test("existing try/<project> branch: fast clear error, no hang", (t) => {
+  const f = fixture(t);
+  git(f.repo, "branch", "try/demo", "master");
+  assert.throws(() => composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "a", ref: "t1" }], home: f.home, ...on }), (e) => e instanceof TryComposeError && e.code === "REF_CONFLICT");
+  assert.deepEqual(listCompositions("demo", { home: f.home }), []);
+});
+
+test("alongside composition: inherited exclusion applied before publish; record matches tree", (t) => {
+  const f = fixture(t);
+  composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "first", ref: "t1" }, { id: "second", ref: "t2" }], home: f.home, ...on });
+  setTakeStatus({ project: "demo", n: 1, takeId: "first", status: "excluded", home: f.home, ...on });
+  const rec = addTake({ project: "demo", n: 1, take: { id: "third", ref: "t3" }, home: f.home, ...on });
+  const tree = git(f.repo, "ls-tree", "-r", "--name-only", rec.branch).split("\n");
+  assert.ok(!tree.includes("a.txt") && tree.includes("b.txt") && tree.includes("c.txt"));
+  assert.equal(rec.takes.find((x) => x.id === "first").mergedSha, null);
+  assert.deepEqual(rec.takes.find((x) => x.id === "first").files, []);
+  assert.ok(!rec.journal.some((j) => j.kind === "take" && j.takeId === "first"));
+  assert.equal(git(f.repo, "rev-parse", rec.branch), rec.tipSha);
+  assert.deepEqual(readComposition("demo", rec.n, { home: f.home }).takes.map((x) => x.status), ["excluded", "included", "included"]);
+});
