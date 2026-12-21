@@ -174,7 +174,7 @@ CLI check: `claude --model claude-opus-5-6 -p "reply ok" --max-turns 1` answers 
 | Lead, Brainstorm, tierA Implement / Planner (top, tierA-security, tierA-invariant rungs) | opus-5-5 first; opus-5-6 = rung `alternatives` (trial line). Lead chain Opus -> Sol -> Neon and `lead-model-guard.mjs` unchanged |
 | Review / normal Implement / mid / cheap | unchanged (sonnet-5-5 / haiku-5-5) |
 
-> fu2 follow-up: the Overlord lead rule (`HUB_LEAD_RULES`, `server/hooks/agent-duties.ts`) now tells leads to add `vs.ui-phase=1` on UI-phase Implement spawns.
+> fu2 follow-up: the lane-lead Routing note (`LEAD_NOTE_BODY`, `server/profiles.mjs` and its mirror `src/profiles.ts`) now tells lane leads to add `vs.ui-phase=1` on UI-phase Implement spawns. The Overlord's `HUB_LEAD_RULES` does not carry it (Overlord spawns no UI-phase work).
 > The route is unchanged; without the label the pin does not apply.
 
 Not done: agy-claude keeps its own `claude-opus-5-5-high` ids.

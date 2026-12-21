@@ -37,7 +37,6 @@ test("rolePack lead gets HUB_LEAD_RULES only for the hub", () => {
   assert.match(hub, /vs cancel <lead>/);
   assert.match(hub, /vs lead handoff --lane <x>/);
   assert.match(hub, /Never raw-archive a lead/);
-  assert.match(hub, /add label `vs\.ui-phase=1` so the route pins claude-opus-5-6/);
   assert.doesNotMatch(rolePack("lead", ""), /Overlord rules/);
   assert.match(injectedPrefix("lead", "", false, true), /Overlord rules/);
   assert.doesNotMatch(injectedPrefix("lead", "", false, false), /Overlord rules/);
