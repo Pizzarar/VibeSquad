@@ -48,6 +48,7 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const selected = id("shell-v2-selected-card");
           await selected.waitFor();
           assert.equal(await selected.getAttribute("data-work-id"), "alpha");
+          assert.equal((await selected.locator(".shell-v2-card-state").innerText()).trim().toLowerCase(), "building"); // the track row's label, not the raw "active"
           assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 0);
           assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 0);
           assert.equal(await selected.getByRole("button", { name: "Keep", exact: true }).isDisabled(), true);
@@ -152,5 +153,175 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
         await context.close();
       }
     }
+  });
+});
+
+test("Shell v2 clicking a lane row on the Promise track fills the Selected card (idea-3147)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const row = page.getByTestId("shell-v2-live-lane").first();
+    await row.waitFor();
+    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 1);
+    const toggle = row.locator(".shell-v2-slot-toggle");
+    const name = await toggle.getAttribute("title");
+    await toggle.click();
+    const card = page.getByTestId("shell-v2-selected-lane-card");
+    await card.waitFor();
+    assert.ok(name && (await card.innerText()).includes(name.split(" · ")[0]));
+    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 0);
+    await toggle.click();
+    await page.getByText("Select a card, proposal or lane on the Promise track.").waitFor();
+  });
+});
+
+for (const stageFixture of [false, true]) test(`Selected lane card prints the exact state of its Live track row${stageFixture ? " with Exploring proposal stages and no scheduled work" : ""} (idea-3147 W1 M1/R3-M1)`, { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: stageFixture ? { vibesquad: {
+          riffbot: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+          "art-direction": { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+        } } : {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const rows = page.getByTestId("shell-v2-live-lane");
+    await rows.first().waitFor();
+    const count = await rows.count();
+    assert.ok(count > 1);
+    let checked = 0;
+    for (let i = 0; i < count; i++) {
+      const row = rows.nth(i);
+      const chip = (await row.locator(".shell-v2-slot-chip").innerText()).trim();
+      await row.locator(".shell-v2-slot-toggle").click();
+      const state = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
+      assert.equal(state, chip, `row ${i}: track says "${chip}", Selected says "${state}"`);
+      if (stageFixture && /art|riffbot/i.test(await row.locator(".shell-v2-slot-title").innerText())) {
+        assert.equal((await page.getByTestId("shell-v2-selected-lane-stage").innerText()).trim(), "Exploring");
+      }
+      checked++;
+      await row.locator(".shell-v2-slot-toggle").click();
+    }
+    assert.equal(checked, count);
+  });
+});
+
+test("Selected Exploring lane keeps its stage and Open lane opens that lane, not the Desk audit worker (idea-3147 W1 M2/m1)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: { vibesquad: {
+          riffbot: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+        } } } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const cards = page.locator(".shell-v2-exploring-card");
+    await cards.first().waitFor();
+    const exploringCount = await cards.count();
+    const seen = [];
+    for (let i = 0; i < exploringCount; i++) {
+      const row = cards.nth(i);
+      const rowState = await row.getAttribute("data-state");
+      seen.push(rowState);
+      await row.click();
+      const text = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
+      assert.equal(text, rowState, `exploring row ${i}: row says "${rowState}", Selected says "${text}"`);
+      await row.click();
+    }
+    assert.ok(seen.includes("Running"), `fixture needs a running exploring lane, saw ${seen}`); // RiffBot-only-running: the row says Running
+    const riff = page.locator(".shell-v2-exploring-card").filter({ hasText: /riffbot/i }).first();
+    await riff.waitFor();
+    await riff.click();
+    const card = page.getByTestId("shell-v2-selected-lane-card");
+    assert.equal((await card.getByTestId("shell-v2-selected-lane-stage").innerText()).trim(), "Exploring"); // stage is its own line, the state stays the row's
+    await card.getByRole("button", { name: "Open lane" }).click();
+    await page.getByTestId("boring-crumb-lane").waitFor();
+    assert.match(await page.getByTestId("boring-agent-name").innerText(), /^RiffBot/);
+    assert.doesNotMatch(await page.getByTestId("boring-agent-name").innerText(), /Audit/);
+  });
+});
+
+test("Exploring row for a legacy inbox lane (no registry entry) is selectable and fills the card (idea-3147 W1 code-review M1)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: { vibesquad: {
+          "legacy-inbox-lane": { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+        } } } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const row = page.locator(".shell-v2-exploring-card").filter({ hasText: /legacy-inbox-lane/ });
+    await row.waitFor();
+    await row.click();
+    assert.equal(await row.getAttribute("aria-pressed"), "true");
+    const card = page.getByTestId("shell-v2-selected-lane-card");
+    await card.waitFor();
+    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 0);
+    // No conversation/pin/lane view behind this lane: Open lane is disabled and says why instead of doing nothing.
+    const open = card.getByRole("button", { name: "Open lane" });
+    assert.equal(await open.isDisabled(), true);
+    assert.match(await open.getAttribute("title"), /No conversation/);
+  });
+});
+
+test("a pending proposal replacing the Live rows drops the selected lane card (idea-3147 W1 code-review M2)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let calls = 0;
+    const pending = { laneId: "desk", authorizationState: "none", proposal: {
+      id: "prop-w1m2", title: "Preview build", status: "open", revision: 1,
+      promise: { kind: "deliver", direction: "Deploy to Preview", spendingLimit: { maxUsd: 12 } },
+    } };
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => {
+          // First load fails (shows "Retry proposals"); the retry returns a pending proposal for every project.
+          if (++calls <= 12 && !route.request().url().includes("__retry")) return route.fulfill({ status: 503, json: { ok: false } });
+          return route.fulfill({ json: { ok: true, items: [pending] } });
+        }],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const rows = page.getByTestId("shell-v2-live-lane");
+    await rows.first().waitFor();
+    await rows.first().locator(".shell-v2-slot-toggle").click();
+    await page.getByTestId("shell-v2-selected-lane-card").waitFor();
+    calls = 100; // later loads succeed
+    await page.getByRole("button", { name: "Retry proposals" }).click();
+    await page.getByTestId("shell-v2-promise-slot").first().waitFor();
+    assert.equal(await rows.count(), 0);
+    assert.equal(await page.getByTestId("shell-v2-selected-lane-card").count(), 0);
+    await page.getByText("Select a card, proposal or lane on the Promise track.").waitFor();
   });
 });
