@@ -1,0 +1,306 @@
+/* One Chat UI slice (idea-3072 + idea-3077): delivery-wait composer banner & mixed-intent ack card.
+   Every selector is scoped under html[data-vibe="boring"] with WCAG >= 4.5:1 dark & light tokens. */
+
+/* ── Delivery-wait explanation in Composer ────────────────────────────────── */
+
+html[data-vibe="boring"] .composer-queued-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+html[data-vibe="boring"] .one-chat-queue-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+html[data-vibe="boring"] .one-chat-queue-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .one-chat-queue-why {
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+html[data-vibe="boring"] .one-chat-queue-next {
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .one-chat-queue-steer {
+  color: var(--text-3);
+}
+
+/* ── Mixed-intent acknowledgment card ─────────────────────────────────────── */
+
+html[data-vibe="boring"] .one-chat-ack {
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+html[data-vibe="boring"] .one-chat-ack-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+
+html[data-vibe="boring"] .one-chat-ack-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .one-chat-ack-summary {
+  font-size: 13px;
+  color: var(--text-1);
+}
+
+html[data-vibe="boring"] .one-chat-ack-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+html[data-vibe="boring"] .one-chat-ack-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-1);
+}
+
+html[data-vibe="boring"] .one-chat-ack-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+html[data-vibe="boring"] .one-chat-ack-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+html[data-vibe="boring"] .one-chat-ack-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+html[data-vibe="boring"] .one-chat-ack-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+html[data-vibe="boring"] .one-chat-ack-rev {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text-3);
+}
+
+html[data-vibe="boring"] .one-chat-ack-wait {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .one-chat-ack-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+/* Kind badges (dark defaults, >= 4.5:1 contrast) */
+html[data-vibe="boring"] .one-chat-ack-kind {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid transparent;
+}
+
+html[data-vibe="boring"] .one-chat-kind-feedback {
+  background: #272242;
+  color: #d6c4ff;
+  border-color: #4f3e8c;
+}
+
+html[data-vibe="boring"] .one-chat-kind-bug {
+  background: #3a1924;
+  color: #ffb3c1;
+  border-color: #7c3048;
+}
+
+html[data-vibe="boring"] .one-chat-kind-idea {
+  background: #173036;
+  color: #9beee4;
+  border-color: #2b6d74;
+}
+
+html[data-vibe="boring"] .one-chat-kind-work {
+  background: #1b3226;
+  color: #a6f0c6;
+  border-color: #2f7250;
+}
+
+/* Kind badges (light theme, >= 4.5:1 contrast) */
+html[data-vibe="boring"][data-theme="light"] .one-chat-kind-feedback {
+  background: #efeafd;
+  color: #4b2d99;
+  border-color: #c8b8f5;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-kind-bug {
+  background: #fcebef;
+  color: #96193c;
+  border-color: #eab3c2;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-kind-idea {
+  background: #e5f5f4;
+  color: #0e5d58;
+  border-color: #aadbd7;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-kind-work {
+  background: #e7f6ee;
+  color: #165c39;
+  border-color: #aedbc2;
+}
+
+/* State pills (dark defaults, >= 4.5:1 contrast) */
+html[data-vibe="boring"] .one-chat-ack-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+
+html[data-vibe="boring"] .one-chat-state-noted {
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .one-chat-state-claimed {
+  color: #c9d9ff;
+  border-color: #3f5996;
+  background: #1d263d;
+}
+
+html[data-vibe="boring"] .one-chat-state-building {
+  color: #9beee4;
+  border-color: #2b6d74;
+  background: #162e33;
+}
+
+html[data-vibe="boring"] .one-chat-state-ready_to_try {
+  color: #a6f0c6;
+  border-color: #2f7250;
+  background: #183024;
+}
+
+html[data-vibe="boring"] .one-chat-state-held {
+  color: #ffd58c;
+  border-color: #7d571a;
+  background: #332512;
+}
+
+html[data-vibe="boring"] .one-chat-state-adopted {
+  color: #d6c4ff;
+  border-color: #4f3e8c;
+  background: #272242;
+}
+
+/* State pills (light theme, >= 4.5:1 contrast) */
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-noted {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-claimed {
+  background: #eaf0ff;
+  color: #244699;
+  border-color: #b8ccf7;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-building {
+  background: #e5f5f4;
+  color: #0e5d58;
+  border-color: #aadbd7;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-ready_to_try {
+  background: #e7f6ee;
+  color: #165c39;
+  border-color: #aedbc2;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-held {
+  background: #fbf1df;
+  color: #784800;
+  border-color: #e5c690;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-adopted {
+  background: #efeafd;
+  color: #4b2d99;
+  border-color: #c8b8f5;
+}
+
+html[data-vibe="boring"] .one-chat-ack-try {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+html[data-vibe="boring"] .one-chat-ack-try:hover {
+  opacity: 0.92;
+}

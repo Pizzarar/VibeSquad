@@ -29,7 +29,7 @@ import { BARE_NAME_RE, bareNameOf, BARE_PATH_RE, bareNamesVersion, isAbsInlinePa
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, summarizeTools, toolDurationMs, toolKind, toolTarget } from "./toolRows";
 import { groupToolRuns, isFailedTool, isRunExpanded, isSubAgentTool, toggleRunExpanded, toolRunToggleKey, type ToolRunGroup } from "./toolRuns";
-import { getPanes } from "./panes";
+import { getPanes, openAgent } from "./panes";
 import { recoveredBlips } from "./transientBlip";
 import { SubagentList } from "./SubagentList";
 import { Spinner, Stamp, TimelineSkeleton, useDelayedBusy } from "./QuickWinsUi";
@@ -52,6 +52,9 @@ import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parseProm
 import { decisionCardId, parseDecision } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock, etDateTime } from "./etTime";
+import { extractEntryOneChatAck, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, type OneChatAck } from "./oneChatAck";
+import { computeBackstageRuns, formatBackstageSummary, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
+import "./oneChat.css";
 
 export class TimelineErrorBoundary extends Component<
   { children: ReactNode; fallbackLabel?: string },
@@ -81,7 +84,64 @@ export class TimelineErrorBoundary extends Component<
   }
 }
 
-export type Entry = { item: any; sourceAgentId?: string; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean };
+export type Entry = { item: any; sourceAgentId?: string; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean; oneChatAck?: unknown; commitments?: unknown };
+
+export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?: () => void }) {
+  return (
+    <section className="one-chat-ack" data-testid="one-chat-ack" aria-label="Mixed-intent acknowledgment">
+      <div className="one-chat-ack-head">
+        <span className="one-chat-ack-label">Split &amp; tracked</span>
+        {ack.summary && <span className="one-chat-ack-summary">{ack.summary}</span>}
+      </div>
+      <ul className="one-chat-ack-list">
+        {ack.commitments.map((c, idx) => (
+          <li
+            key={c.id ?? `${c.kind}-${idx}-${c.title}`}
+            className="one-chat-ack-row"
+            data-testid="one-chat-ack-row"
+            data-kind={c.kind}
+            data-state={c.state}
+          >
+            <div className="one-chat-ack-left">
+              <span className={`one-chat-ack-kind one-chat-kind-${c.kind}`}>
+                {ONE_CHAT_KIND_LABEL[c.kind]}
+              </span>
+              <div className="one-chat-ack-body">
+                <div className="one-chat-ack-title-line">
+                  <span className="one-chat-ack-title">{c.title}</span>
+                  {c.revision && <span className="one-chat-ack-rev">{c.revision}</span>}
+                </div>
+                {c.waitReason && (
+                  <span className="one-chat-ack-wait" data-testid="one-chat-ack-wait">
+                    {c.waitReason}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="one-chat-ack-meta">
+              <span className={`one-chat-ack-state one-chat-state-${c.state}`}>
+                {ONE_CHAT_STATE_LABEL[c.state]}
+              </span>
+              {c.state === "ready_to_try" && onOpenTry && (
+                <button
+                  type="button"
+                  className="one-chat-ack-try"
+                  data-testid="one-chat-ack-try"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onOpenTry();
+                  }}
+                >
+                  Open in Try
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 const MD_IMAGE = /!\[([^\]]*)\]\(((?:file:\/\/|[A-Za-z]:[\\/])[^)\s]+)\)/g;
 const FILE_LINK_RE = /(?<![`"'\w@.\/\x5c:#~-])([a-zA-Z0-9_.\-\/\x5c]+\.[a-zA-Z]{1,6})(?::(\d+)(?:-\d+)?|#L(\d+)(?:-L?\d+)?)(?![a-zA-Z0-9_])/g;
@@ -598,6 +658,10 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
           return <MermaidView key={i} code={tok.code} />;
         }
         const lang = tok.lang.trim().toLowerCase();
+        if (lang === "vs:ack") {
+          const ack = parseOneChatAckFence(tok.code);
+          if (ack) return <OneChatAckCard key={i} ack={ack} onOpenTry={() => openAgent("station:try")} />;
+        }
         if (lang === "vs:conference" && launch && !doc && messageLegacyId && agentId && citing) {
           const spec = parseConferenceLaunch(tok.code);
           if (spec) {
@@ -1030,9 +1094,11 @@ export function TimelineItem({
     case "assistant_message": {
       const timestamp = e.timestamp;
       const canApply = !!applyTarget && !!timestamp && typeof it.text === "string" && !!it.text.trim();
+      const structuredAck = extractEntryOneChatAck(e);
       return (
         <div className={`tl tl-assistant${selected ? " tl-selected" : ""}`} data-vs-msg={msgId} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, [...messageCtxItems(it.text ?? "", agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileActionItems(agentId, ev.target as Element)])}>
           {typeof it.text === "string" ? <MarkdownRenderer text={it.text} agentId={agentId} messageLegacyId={sendToLegacyId(agentId, e)} entries={entries} citing={e} hasMore={hasMore} /> : it.text}
+          {structuredAck && <OneChatAckCard ack={structuredAck} onOpenTry={() => openAgent("station:try")} />}
           {compactOverlordChat ? <ChatBubbleMeta speaker="Overlord" timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
           {(selected || canApply) && <div className={canApply ? "tl-actions promise-actions" : "tl-actions"}>
             {canApply && <button type="button" className="promise-action" onClick={() => openApplyToPromise({
@@ -1576,43 +1642,23 @@ function ToolRunRow({
 
 // ─── Timeline ─────────────────────────────────────────────────────────────────
 
-type BackstageRun = { key: string; count: number };
-
-function hasOwnerCallout({ item }: Entry): boolean {
-  if (["needs-you", "needs_you", "decision"].includes(item?.type)) return true;
-  const text = item?.text;
-  return typeof text === "string" && /vs:/i.test(text) && tokenizeMarkdown(text).some(
+function hasVsCalloutFence(text: string): boolean {
+  return /vs:/i.test(text) && tokenizeMarkdown(text).some(
     (token) => token.type === "code_block" && (
       /^\s*vs:/i.test(token.lang) || /^\s*vs:/im.test(token.code) || hasLooksDone(token.code)
     ),
   );
 }
 
+function hasOwnerCallout(entry: Entry): boolean {
+  return isOwnerCalloutEntry(entry, hasVsCalloutFence);
+}
+
 function backstageRuns(entries: Entry[], compactOverlordChat: boolean): Map<Entry, BackstageRun> {
-  const runs = new Map<Entry, BackstageRun>();
-  let run: BackstageRun | undefined;
-  const providerSwitch = entries.findIndex((entry) => entry.item?.type === "provider_switch");
-  for (let start = 0; start < entries.length;) {
-    const first = entries[start];
-    let end = start + 1;
-    while (end < entries.length && !entries[end - 1].turnEnd &&
-      entries[end].item?.type !== "user_message" && entries[end].turnOwner === first.turnOwner) end++;
-    if (!first.turnOwner || first.turnOwner === "owner") {
-      run = undefined;
-    } else {
-      const turn = entries.slice(start, end);
-      if (turn.some(entry => hasOwnerCallout(entry) || (compactOverlordChat &&
-        (entry.item?.type === "error" || isFailedTool(entry.item))))) {
-        run = undefined;
-      } else {
-        run ??= { key: `${start < providerSwitch ? "previous" : "current"}:${first.seqStart ?? start}`, count: 0 };
-        run.count++;
-        for (const entry of turn) runs.set(entry, run);
-      }
-    }
-    start = end;
-  }
-  return runs;
+  return computeBackstageRuns(entries, compactOverlordChat, {
+    hasVsFence: hasVsCalloutFence,
+    isFailedTool,
+  });
 }
 
 type TimelineProps = {
@@ -2010,7 +2056,7 @@ export function Timeline({
                 return next;
               });
             }}>
-              ⚙ {run.count} backstage {run.count === 1 ? "check-in" : "check-ins"} handled · {expanded ? "click to collapse" : "click to inspect"}
+              {formatBackstageSummary(run, expanded)}
             </button>
           </div>
         )}
