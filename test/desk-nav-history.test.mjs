@@ -105,9 +105,11 @@ stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; 
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("shellV2Logic.mjs", `
+export const cockpitTrack = () => ({ slots: [] });
 export const exploringLanes = () => [];
 export const parseExploringLaneKey = () => null;
 export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
+stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
 stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
