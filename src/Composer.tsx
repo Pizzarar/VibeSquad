@@ -764,16 +764,25 @@ export function Composer({
         <ComposerMore
           compact={compactOverlordChat}
           config={compactOverlordChat && boringConfig ? {
-            model: agent.model || "Default",
+            provider: boringConfig.staged ? `→ ${boringConfig.effectiveProv.name}` : boringConfig.effectiveProv.name,
+            model: boringConfig.staged?.model || agent.model || "Default",
             thinking: boringConfig.thinkingSelect ? boringConfig.stagedThinking || "Default" : undefined,
             fields: (
               <>
+                <label><span>Provider</span>{boringConfig.providerSelect}</label>
                 <label><span>Model</span>{boringConfig.modelControl}</label>
                 {boringConfig.thinkingSelect && <label><span>Think</span>{boringConfig.thinkingSelect}</label>}
+                {boringConfig.modeSelect && <label><span>Mode</span>{boringConfig.modeSelect}</label>}
+                {boringConfig.staged && (
+                  <div className="boring-composer-staged" data-testid="boring-composer-staged" role="status">
+                    Switching to {boringConfig.effectiveProv.name} on your next message
+                  </div>
+                )}
                 {boringConfig.modelError && <span role="alert">{boringConfig.modelError}</span>}
                 {boringConfig.reloadError && <span role="status">{boringConfig.reloadError}</span>}
               </>
             ),
+            switchBtn: boringConfig.providerSwitchBtn,
           } : undefined}
           items={[
             ...(compactOverlordChat && running ? [
