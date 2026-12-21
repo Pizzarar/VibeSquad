@@ -1,6 +1,6 @@
 import { createContext, useEffect, useState, useSyncExternalStore } from "react";
-import { resolveConferenceSeats, type ConferenceLaunchSpec } from "./conferenceLaunch";
-import { conference, conferenceLaunchRooms, setPendingConferencePitch, type TraySeat } from "./conferenceRoomClient";
+import { formatUnavailableSeat, resolveConferenceSeats, type ConferenceLaunchSpec } from "./conferenceLaunch";
+import { conference, conferenceLaunchRooms, type TraySeat } from "./conferenceRoomClient";
 import { sharedSeatLoader, watchSeats } from "./seatWatch";
 
 export const ConferenceLaunchContext = createContext<{
@@ -67,10 +67,13 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
     setError("");
     try {
       const { room } = await conference.create({
-        squad, title: spec.title, lineup: resolved, ...(spec.docs.length ? { docPaths: spec.docs } : {}),
+        squad,
+        title: spec.title,
+        lineup: resolved,
+        ...(spec.docs.length ? { docPaths: spec.docs } : {}),
+        ...(spec.pitch ? { draftPitch: spec.pitch } : {}),
       });
       conferenceLaunchRooms.set(id, room.id);
-      if (spec.pitch) setPendingConferencePitch(room.id, spec.pitch);
       openConference(room.id);
     } catch (error) { setError(errorText(error)); }
     finally { creating.delete(id); notify(); }
@@ -85,7 +88,11 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
         <>
           <div>{resolved.map(seat => seat.label).join(" → ") || "Choose seats in the room"}</div>
           {!!unknown.length && <div className="launch-warning">⚠ Skipping unknown seats · {unknown.join(", ")}</div>}
-          {!!unavailable.length && <div className="launch-warning">⚠ Skipping unavailable seats · {unavailable.join(", ")}</div>}
+          {!!unavailable.length && (
+            <div className="launch-warning">
+              ⚠ Skipping unavailable seats · {unavailable.map(name => formatUnavailableSeat(name, seats ?? [])).join(", ")}
+            </div>
+          )}
           {checking && (
             <div role="status" data-testid="conference-launch-checking">
               Checking seats · {pending.join(", ")}…

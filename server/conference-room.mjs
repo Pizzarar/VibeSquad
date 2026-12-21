@@ -157,19 +157,22 @@ function docName(path) {
   const name = required(path, "doc path", 200).replaceAll("\\", "/");
   if (isAbsolute(name) || win32.isAbsolute(name) || /[:\p{Cc}]/u.test(name)
       || name.split("/").some(part => part.startsWith(".")) || !/\.(md|markdown|txt)$/i.test(name)) {
-    throw new RoomError(400, "expected a visible, squad-relative Markdown or text file");
+    const safeName = name.replace(/[\p{Cc}\p{Cf}]/gu, "");
+    throw new RoomError(400, `invalid doc path "${safeName}": expected a visible, squad-relative Markdown or text file`);
   }
   return name.replace(/\/+/g, "/");
 }
 
 function readSquadDoc(root, path) {
   const name = docName(path);
-  const target = realpathSync(join(root, name));
+  let target;
+  try { target = realpathSync(join(root, name)); }
+  catch { throw new RoomError(400, `attached doc unavailable: ${name}`); }
   const rel = relative(root, target);
   if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
-    throw new RoomError(400, "doc outside squad root");
+    throw new RoomError(400, `attached doc unavailable: ${name}`);
   }
-  if (docName(rel) !== rel.split(sep).join("/")) throw new RoomError(400, "invalid doc target");
+  if (docName(rel) !== rel.split(sep).join("/")) throw new RoomError(400, `attached doc unavailable: ${name}`);
   const stat = statSync(target);
   if (!stat.isFile() || stat.size > MAX_DOC_CHARS * 4) throw new RoomError(400, "invalid doc file or size");
   const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -260,6 +263,18 @@ function edit(room, input, capOpts) {
     checkLength(input.slate, "slate", MAX_SLATE_CHARS);
     room.slate = council.stripFrameTags(input.slate);
     room.slateFlagged = false;
+  }
+  if (input.draftPitch !== undefined) {
+    if (input.draftPitch === null || input.draftPitch === "") {
+      delete room.draftPitch;
+    } else {
+      if (typeof input.draftPitch !== "string") throw new RoomError(400, "invalid draftPitch");
+      checkLength(input.draftPitch, "draftPitch", MAX_MESSAGE_CHARS);
+      if (input.draftPitch.includes("\0")) throw new RoomError(400, "draftPitch contains NUL");
+      const cleaned = council.stripFrameTags(input.draftPitch);
+      if (cleaned.trim()) room.draftPitch = cleaned;
+      else delete room.draftPitch;
+    }
   }
 }
 
@@ -405,7 +420,7 @@ export function createConferenceRoom(opts = {}) {
     if (input.lineup !== undefined) await council.warmGuestSeats(opts.capOpts);
     return write(rooms => {
       const room = roomById(rooms, id);
-      if (running(room) && ["lineup", "finalizer", "slate", "docs"].some(k => input[k] !== undefined)) {
+      if (running(room) && ["lineup", "finalizer", "slate", "docs", "draftPitch"].some(k => input[k] !== undefined)) {
         throw new RoomError(409, "round in progress");
       }
       edit(room, input, opts.capOpts);
@@ -470,6 +485,7 @@ export function createConferenceRoom(opts = {}) {
         // Staged images belong to this pitch only: move them onto the round.
         const images = current.pendingImages;
         current.pendingImages = [];
+        delete current.draftPitch;
         current.rounds.push({
           roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
           slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),

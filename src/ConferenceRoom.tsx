@@ -398,6 +398,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [showJump, setShowJump] = useState(false);
   const [rename, setRename] = useState<string | null>(null);
   const lock = useRef(false);
+  const savedDraft = useRef<string | null>(null);
+  const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latest = room?.rounds.at(-1);
   const running = latest?.status === "running";
   const poll = running;
@@ -415,8 +417,9 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     conference.get(id, abort.signal).then(({ room }) => {
       if (abort.signal.aborted || gen !== roomGen.current) return;
       setRoom(room);
-      const pending = consumePendingConferencePitch(room.id);
-      if (pending) setMessage(pending);
+      const pending = consumePendingConferencePitch(room.id) ?? room.draftPitch;
+      savedDraft.current = room.draftPitch ?? "";
+      if (pending) setMessage(current => current || pending);
     }).catch(error => {
       if (!abort.signal.aborted && gen === roomGen.current) setError(errorText(error));
     });
@@ -500,7 +503,10 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const unlocked = !(running || pitching || stopping || busy);
   useEffect(() => {
     if (unlocked) setImageError(text => text === ROUND_IMAGE_BLOCK ? "" : text);
+    else clearTimeout(draftTimer.current);
   }, [unlocked]);
+
+  useEffect(() => () => clearTimeout(draftTimer.current), []);
 
   if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
   const { lineup, finalizer, finalizerPinned } = room;
@@ -558,8 +564,26 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     }
   }
 
+  function saveDraft(next: string) {
+    clearTimeout(draftTimer.current);
+    if (!room || locked || lock.current || savedDraft.current === null) return;
+    const normalized = next.trim() ? next : "";
+    if (normalized === savedDraft.current) return;
+    const gen = roomGen.current;
+    savedDraft.current = normalized;
+    void conference.edit(id, { draftPitch: normalized }).then(({ room: updated }) => {
+      if (gen === roomGen.current) {
+        roomGen.current += 1;
+        setRoom(updated);
+      }
+    }).catch(() => {
+      if (savedDraft.current === normalized) savedDraft.current = room.draftPitch ?? "";
+    });
+  }
+
   async function pitch() {
     if (locked || lock.current || !lineup.length || !message.trim()) return;
+    clearTimeout(draftTimer.current);
     lock.current = true;
     setGraduated(false);
     setPitching(true);
@@ -569,6 +593,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     try {
       const { room } = await conference.pitch(id, message.trim());
       roomGen.current += 1;
+      savedDraft.current = "";
       setRoom(room);
     } catch (error) {
       setMessage(message);
@@ -805,7 +830,16 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); if (!locked) setDragOver(true); } }}
               onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false); }}
               onDrop={dropImages}>
-              <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
+              <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
+                onChange={e => {
+                  const next = e.target.value;
+                  setMessage(next);
+                  clearTimeout(draftTimer.current);
+                  if (!locked && !lock.current && savedDraft.current !== null) {
+                    draftTimer.current = setTimeout(() => saveDraft(next), 400);
+                  }
+                }}
+                onBlur={() => saveDraft(message)} />
               {!!pending.length && <ImageStrip roomId={id} images={pending} testId="conf-pending-image" removeDisabled={imgBusy} onRemove={locked ? undefined : image => void removeImage(image)} />}
               {blind.length > 0 && <p className="conf-hint" data-testid="conf-images-hint">
                 Text and file names only (can't see images): <strong>{blind.map(seat => seat.label).join(", ")}</strong>

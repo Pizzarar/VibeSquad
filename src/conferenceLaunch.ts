@@ -12,6 +12,8 @@ function pitchText(lines: string[]): string {
   return lines.map(line => line.slice(indent)).join("\n").trim();
 }
 
+const TOP_FIELD = /^(\s*)(title|seats|lineup|docs?|context|pitch)\s*:(.*)$/i;
+
 /** Parse one timeline code token (body, or a complete vs:conference fence). */
 export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | null {
   const lines = rawBlock.replace(/\r\n?/g, "\n").trim().split("\n");
@@ -23,24 +25,57 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
   const seats: string[] = [];
   const docs: string[] = [];
   let pitch = "";
+  let pitchFirst = "";
+  let pitchLines: string[] = [];
   let inDocs = false;
-  for (const [i, line] of lines.entries()) {
-    const field = /^\s*(title|seats|lineup|docs?|pitch)\s*:(.*)$/i.exec(line);
-    const key = field?.[1].toLowerCase();
-    const value = (field?.[2] ?? line).trim();
-    if (key) inDocs = key === "docs" || key === "doc";
-    if (key === "title") title = value.slice(0, 128).trimEnd();
-    else if (key === "seats" || key === "lineup") {
-      for (const seat of value.split(/->|→|,/)) if (seat.trim()) seats.push(seat.trim());
+  let inPitch = false;
+  let pitchIndent = 0;
+  let pitchBodyMode: "unknown" | "indented" | "unindented" = "unknown";
+
+  const flushPitch = () => {
+    if (!inPitch) return;
+    const body = [pitchFirst, pitchText(pitchLines)].filter(Boolean).join("\n");
+    if (body) pitch = pitch ? `${pitch}\n${body}` : body;
+    pitchFirst = "";
+    pitchLines = [];
+    inPitch = false;
+    pitchBodyMode = "unknown";
+  };
+
+  for (const line of lines) {
+    const field = TOP_FIELD.exec(line);
+    const indent = field ? field[1].length : line.search(/\S/);
+    // Once an unindented pitch body starts (at or before pitch's own indent), keep the rest
+    // literal so prose lines like "Context: ..." or "Title: ..." stay in the pitch.
+    // End the pitch on a top-level field line only when the body is indented deeper than pitch:
+    // (or before any body lines have started, e.g. a single-line inline pitch followed by docs:).
+    const isField = Boolean(field && (!inPitch || (pitchBodyMode !== "unindented" && indent <= pitchIndent)));
+    if (isField && field) {
+      flushPitch();
+      const key = field[2].toLowerCase();
+      const value = field[3].trim();
+      inDocs = key === "docs" || key === "doc" || key === "context";
+      if (key === "title") title = value.slice(0, 128).trimEnd();
+      else if (key === "seats" || key === "lineup") {
+        for (const seat of value.split(/->|→|,/)) if (seat.trim()) seats.push(seat.trim());
+      } else if (inDocs) {
+        for (const path of value.replace(/^-\s+/, "").split(",")) if (path.trim()) docs.push(path.trim());
+      } else if (key === "pitch") {
+        inPitch = true;
+        pitchIndent = indent;
+        pitchBodyMode = "unknown";
+        pitchFirst = value === "|" || value === "|-" ? "" : value;
+      }
+    } else if (inPitch) {
+      if (pitchBodyMode === "unknown" && line.trim()) {
+        pitchBodyMode = indent > pitchIndent ? "indented" : "unindented";
+      }
+      pitchLines.push(line);
     } else if (inDocs) {
-      for (const path of value.replace(/^-\s+/, "").split(",")) if (path.trim()) docs.push(path.trim());
-    } else if (key === "pitch") {
-      // The rest is literal, including lines that look like fields.
-      const first = value === "|" || value === "|-" ? "" : value;
-      pitch = [first, pitchText(lines.slice(i + 1))].filter(Boolean).join("\n");
-      break;
+      for (const path of line.trim().replace(/^-\s+/, "").split(",")) if (path.trim()) docs.push(path.trim());
     }
   }
+  flushPitch();
   if (!title && !seats.length && !docs.length && !pitch) return null;
   return { title: title || "Conference", seats, docs, ...(pitch ? { pitch } : {}) };
 }
@@ -64,4 +99,15 @@ export function resolveConferenceSeats<T extends { label: string; model: string;
     else resolved.push(seat);
   }
   return { resolved, unknown, unavailable, pending };
+}
+
+/** Format an unavailable seat name with its availability reason when known (e.g. "Grok (capped)"). */
+export function formatUnavailableSeat<T extends { label: string; model: string; reason?: string }>(
+  name: string, seats: readonly T[],
+): string {
+  const key = name.trim().toLowerCase();
+  const seat = seats.find(s => s.label.toLowerCase() === key)
+    ?? seats.find(s => s.model.toLowerCase() === key);
+  const reason = seat?.reason?.trim();
+  return reason ? `${name} (${reason})` : name;
 }

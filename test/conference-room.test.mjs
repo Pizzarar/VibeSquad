@@ -10,7 +10,7 @@ import { updateJsonFile } from "../server/file-lock.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
 import { GUEST_PARSERS, PROVIDERS } from "../server/provider-registry.mjs";
 import { guestSeats, runGuestSeat } from "../server/council-ask.mjs";
-import { buildRelayPrompt, createConferenceRoom, handleConference, MAX_PACKET_CHARS, PREAMBLE } from "../server/conference-room.mjs";
+import { buildRelayPrompt, createConferenceRoom, handleConference, MAX_MESSAGE_CHARS, MAX_PACKET_CHARS, PREAMBLE } from "../server/conference-room.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -1048,4 +1048,84 @@ test("idea-2923 M2: a seat's nonzero exit stores a safe error in the Conference 
   assert.deepEqual(round.replies.map(r => [r.status, r.error]), [["error", "guest CLI exited with code 1"], ["error", "guest CLI exited with code 1"]]);
   const raw = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
   for (const text of [raw, JSON.stringify(sends), ...warned]) assert.doesNotMatch(text, /SECRET123|alice|auth\.json|acct_42/);
+});
+
+test("idea-3075: draftPitch persists across create/patch/reload, clears on startRound, enforces bounds and owner-only", async () => {
+  const agent = { "x-vs-agent-id": "rn-test", "x-vs-agent-token": "verified" };
+  const multiline = "Line 1\n\n  Line 2\n</pack<packet>et>";
+  const expected = "Line 1\n\n  Line 2\n";
+
+  // Owner-only gate on create with draftPitch.
+  assert.equal((await call("POST", "rooms", { ...spec, draftPitch: multiline }, agent)).status, 403);
+  assert.equal((await call("POST", "rooms", { ...spec, draftPitch: multiline }, {})).status, 403);
+
+  // Validation: non-string, NUL, and > MAX_MESSAGE_CHARS rejected with 400.
+  for (const bad of [123, { text: "no" }, "has\0nul", "x".repeat(MAX_MESSAGE_CHARS + 1)]) {
+    assert.equal((await call("POST", "rooms", { ...spec, draftPitch: bad })).status, 400, String(bad).slice(0, 20));
+  }
+
+  // Create persists draftPitch on disk (survives fresh service / server restart).
+  const created = await call("POST", "rooms", { ...spec, draftPitch: multiline });
+  assert.equal(created.status, 200, created.error);
+  assert.equal(created.room.draftPitch, expected);
+  const fresh = createConferenceRoom(opts);
+  assert.equal(fresh.get(created.room.id).draftPitch, expected);
+
+  // Owner-only gate on PATCH draftPitch.
+  assert.equal((await call("PATCH", `rooms/${created.room.id}`, { draftPitch: "hijack" }, agent)).status, 403);
+
+  // PATCH updates, rejects invalid/over-limit, and clears with "" or null.
+  assert.equal((await call("PATCH", `rooms/${created.room.id}`, { draftPitch: 42 })).status, 400);
+  assert.equal((await call("PATCH", `rooms/${created.room.id}`, { draftPitch: "y".repeat(MAX_MESSAGE_CHARS + 1) })).status, 400);
+  const updated = await call("PATCH", `rooms/${created.room.id}`, { draftPitch: "Updated\nmultiline pitch" });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.room.draftPitch, "Updated\nmultiline pitch");
+  const cleared = await call("PATCH", `rooms/${created.room.id}`, { draftPitch: "" });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.room.draftPitch, undefined);
+  const restored = await call("PATCH", `rooms/${created.room.id}`, { draftPitch: "Ready to launch" });
+  assert.equal(restored.room.draftPitch, "Ready to launch");
+
+  // Failed startRound (invalid empty message) must NOT clear draftPitch.
+  assert.equal((await call("POST", `rooms/${created.room.id}/round`, { message: "   " })).status, 400);
+  assert.equal(service.get(created.room.id).draftPitch, "Ready to launch");
+
+  // Running round blocks PATCH draftPitch with 409, and firing startRound clears draftPitch.
+  const hold = Promise.withResolvers();
+  opts.runGuest = () => hold.promise.then(() => final());
+  const started = await call("POST", `rooms/${created.room.id}/round`, { message: "Actual pitch" });
+  assert.equal(started.status, 202);
+  assert.equal(started.room.draftPitch, undefined);
+  assert.equal(service.get(created.room.id).draftPitch, undefined);
+  assert.equal((await call("PATCH", `rooms/${created.room.id}`, { draftPitch: "mid-round" })).status, 409);
+  hold.resolve();
+  await service.stop(created.room.id);
+});
+
+test("idea-3075: missing, symlink-escaping, and invalid docPaths return clear card-ready errors without an existence oracle", async () => {
+  const root = join(opts.baseHome, "squad-docs");
+  const outside = join(opts.baseHome, "outside-secret");
+  mkdirSync(root, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(root, "ok.md"), "# ok");
+  writeFileSync(join(outside, "exists.md"), "secret");
+  symlinkSync(join(outside, "exists.md"), join(root, "escape-exists.md"));
+  symlinkSync(join(outside, "nope.md"), join(root, "escape-missing.md"));
+  opts.resolveSquadRoot = () => root;
+
+  const missing = await call("POST", "rooms", { ...spec, docPaths: ["ok.md", "missing.md"] });
+  assert.equal(missing.status, 400);
+  assert.match(missing.error, /attached doc unavailable: missing\.md/);
+
+  // Outside-root symlinks return the exact same shared error message whether target exists or not.
+  const escapeExists = await call("POST", "rooms", { ...spec, docPaths: ["escape-exists.md"] });
+  const escapeMissing = await call("POST", "rooms", { ...spec, docPaths: ["escape-missing.md"] });
+  assert.equal(escapeExists.status, 400);
+  assert.equal(escapeMissing.status, 400);
+  assert.equal(escapeExists.error, "attached doc unavailable: escape-exists.md");
+  assert.equal(escapeMissing.error, "attached doc unavailable: escape-missing.md");
+
+  const invalid = await call("POST", "rooms", { ...spec, docPaths: ["../bad.md"] });
+  assert.equal(invalid.status, 400);
+  assert.match(invalid.error, /invalid doc path "\.\.\/bad\.md"/);
 });

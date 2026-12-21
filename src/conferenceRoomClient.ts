@@ -47,6 +47,7 @@ export type RoomDoc = {
 
 type RoomFields = {
   docs?: RoomDoc[];
+  draftPitch?: string;
   id: string;
   title: string;
   lineup: Seat[];
@@ -58,7 +59,7 @@ type RoomFields = {
 };
 export type Room = RoomFields & { rounds: Round[]; pendingImages?: RoomImage[] };
 export type RoomSummary = RoomFields & { roundCount: number; status?: Round["status"] };
-export type RoomEdit = Partial<Pick<RoomFields, "title" | "lineup" | "finalizer" | "slate" | "archived">>;
+export type RoomEdit = Partial<Pick<RoomFields, "title" | "lineup" | "finalizer" | "slate" | "archived" | "draftPitch">>;
 
 export const MAX_LINEUP = 8;
 export const MAX_ROOM_IMAGES = 4;
@@ -184,7 +185,7 @@ export const conference = {
   seats: (signal?: AbortSignal) => request<{ seats: TraySeat[] }>("/__vibesquad/council/seats", "GET", undefined, signal),
   list: (squad: string, signal: AbortSignal) => request<{ rooms: RoomSummary[] }>(`${roomsPath}?squad=${encodeURIComponent(squad)}`, "GET", undefined, signal),
   get: (id: string, signal?: AbortSignal) => request<{ room: Room }>(roomPath(id), "GET", undefined, signal),
-  create: (input: { squad: string; title: string; lineup: Seat[]; docPaths?: string[] }) =>
+  create: (input: { squad: string; title: string; lineup: Seat[]; docPaths?: string[]; draftPitch?: string }) =>
     request<{ room: Room }>(roomsPath, "POST", input),
   edit: (id: string, edit: RoomEdit) => request<{ room: Room }>(roomPath(id), "PATCH", edit),
   addDoc: (id: string, doc: { name: string; text: string; enabled?: boolean; pinned?: boolean }) =>
