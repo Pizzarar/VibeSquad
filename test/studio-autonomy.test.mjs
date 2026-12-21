@@ -87,7 +87,10 @@ for (const [mode, d, e, b] of modes) {
     }
     for (const role of ["brainstorm", "lead", "buddy"]) assert.equal(gate(opts, { role, profile: role }).allowed, true);
     if (mode !== "leave") assert.equal(gate(opts, { profile: "Research" }).allowed, true);
-    assert.equal(gate(opts, { callerIsHub: true, callerRole: "lead" }).code, "INERT_THINKING_SPACE");
+    // idea-3135: a hub plain dispatch (no promiseRef) gets the same verdict as a lane lead's; only the
+    // owner's project direction (explore/health/leave) can refuse it, never INERT_THINKING_SPACE.
+    assert.equal(gate(opts, { callerIsHub: true, callerRole: "lead" }).code ?? null, gate(opts).code ?? null);
+    assert.equal(gate(opts, { callerIsHub: true, callerRole: "lead" }).code ?? null, d);
   });
 
   test(`${mode}: slot allocation, managed spawn, and per-item idle kicks`, async () => {

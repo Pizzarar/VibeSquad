@@ -1,6 +1,6 @@
 import { studioTierExceeded } from "./credit-guard.mjs";
-import { checkStudioSpawnGate } from "./studio-allocator.mjs";
-export { studioHubCaller } from "./studio-allocator.mjs";
+import { checkStudioSpawnGate, promiseRefSupplied } from "./studio-allocator.mjs";
+export { studioHubCaller, promiseRefSupplied, WORK_ID_INFERRED_LABEL, WORK_ID_INFERRED_ENV } from "./studio-allocator.mjs";
 
 function refuseStudioSpawn(code) {
   throw Object.assign(new Error("studio spawn refused: " + code), { code, spawnRefused: true, status: 409 });
@@ -231,7 +231,8 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   const found0 = roleNameHit(hint, table);
   // Check owner limits before any provider walk, including a capped override.
   // A quota cap may change providers. A studio cap terminates the request.
-  const studio = team || callerTeam || workId || promiseRef || homeDir || callerRole || action;
+  // idea-3135 r2 M2: presence, not truthiness (false/0/NaN are supplied refs the gate refuses).
+  const studio = team || callerTeam || workId || promiseRefSupplied(promiseRef) || homeDir || callerRole || action;
   const grant = studio && requireStudioGrant({
     callerTeam, callerRole, callerLane, callerIsHub, profile: hint, role: found0?.key ?? String(hint).toLowerCase(),
     team, lane, kind, action, targetBranch, workId, promiseRef, homeDir, rootDir, baseDir, authorizePromiseFn,

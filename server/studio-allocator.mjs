@@ -456,6 +456,14 @@ function isWorkDispatch({ profile, targetRole, role }) {
 }
 
 const validPromiseRef = ref => typeof ref === "string" && /^proposal:[\w.-]+$/.test(ref);
+// idea-3135 M2: a promiseRef is absent ONLY when undefined, null or "". Any other value (false, 0,
+// "   ", an array, a malformed string) is a supplied promiseRef and must be valid (fail-closed).
+export const promiseRefSupplied = raw => !(raw === undefined || raw === null || raw === "");
+// idea-3135 r2 M1: the MCP preflight marks a workId it inferred for a plain dispatch (no caller workId,
+// no promiseRef). The final spawn hook then re-runs the plain-dispatch check rather than treating it as
+// an explicit, slot-gated workId. Callers cannot set it (the preflight strips it). Mirrored in mcp/tools.mjs.
+export const WORK_ID_INFERRED_LABEL = "vs.work-id-inferred";
+export const WORK_ID_INFERRED_ENV = "VS_WORK_ID_INFERRED";
 
 // Work authorization never confers owner, Release Desk or mainline authority.
 // Leave these operations to their existing authenticated entry points. A generic
@@ -476,11 +484,17 @@ export function checkStudioSpawnGate(opts = {}) {
   try {
     if (requiresSeparateAuthority(opts)) return refuse("AUTHORITY_REQUIRED");
     const readOnly = role !== "kick" && !isWorkDispatch(opts);
-    const requiresPromise = studioHubCaller(opts) && !readOnly;
-    if (requiresPromise && !validPromiseRef(opts.promiseRef))
-      return refuse("INERT_THINKING_SPACE");
+    // idea-3135 (owner 12-21): the promise gate applies only to promise builds. A hub or lane seat's
+    // plain dispatch (no promiseRef) spawns like any lead's; a supplied promiseRef must be a valid,
+    // currently authorized proposal (checked fail-closed below).
+    const suppliedRef = promiseRefSupplied(opts.promiseRef);
+    if (suppliedRef && !validPromiseRef(opts.promiseRef)) return refuse("PROMISE_NOT_AUTHORIZED");
+    const requiresPromise = studioHubCaller(opts) && !readOnly && suppliedRef;
+    // idea-3135 H1: a plain dispatch (no promiseRef, no workId) never matches or attaches a lane's
+    // promise work, so promise/slot checks (PROMISE_*, NO_STUDIO_SLOT) never refuse it.
+    const plainDispatch = role !== "kick" && !suppliedRef && !opts.workId && !opts.dispatchAttempt;
     // Handoffs and restart wakes carry the lane work ID for continuity.
-    if (readOnly && !opts.action && !opts.promiseRef &&
+    if (readOnly && !opts.action && !suppliedRef &&
         ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
     // Whole-registry fault (W2-2 rebuild note §2, I4): a case collision makes resolveTeam "ambiguous", so projectPause
@@ -529,6 +543,22 @@ export function checkStudioSpawnGate(opts = {}) {
     const matches = w => same(w.project, team) && same(w.lane, lane) &&
       (!workId || w.workId === workId) && (!promiseRef || w.promiseRef === promiseRef) &&
       (!requestedKind || w.kind === requestedKind);
+    if (plainDispatch) {
+      // Owner direction still applies to plain dispatches, judged on the request alone (no promise).
+      if (governed) {
+        const code = autonomyRefusal(policy, { project: team, lane, kind: requestedKind }, {});
+        if (code) return refuse(code);
+      }
+      // Attach only the lane's active non-promise work (spend tracking); promise work is never inherited
+      // and no slot is required.
+      const own = active.filter(w => !w.promiseRef && matches(w));
+      if (own.length > 1) return refuse("WORK_ID_REQUIRED");
+      // idea-3135 r2 H1: non-promise work that hit its spend cap leaves `active` (stop -> held /
+      // evidence-ready). A plain dispatch into that lane still refuses SPEND_CAP, as it did before r1.
+      if (all.some(w => !w.promiseRef && w.state !== "done" && matches(w) && overBudget(state, config, team, w)))
+        return refuse("SPEND_CAP");
+      return grant(own[0]);
+    }
     // Recheck the outstanding reservation in the final runner
     // hook too, after route selection, against the live controller and grant.
     if (opts.dispatchAttempt) {

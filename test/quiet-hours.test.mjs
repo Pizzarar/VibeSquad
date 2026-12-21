@@ -234,11 +234,10 @@ test("spawn_worker: exempt Squad lead, owner shell, hub Overlord and hub Buddy s
     assert.equal(owner.creates[0].labels.team, "merc");
 
     const overlord = toolCtx(h, { agentId: "rn-hub-lead", team: "merc", lane: "hub", role: "lead" });
-    // Quiet-hours exemption does not authorize writing from the hub.
-    await assert.rejects(callTool(overlord.ctx, "spawn_worker", { profile: "Implement", prompt: "go", title: "hub w" }),
-      { code: "INERT_THINKING_SPACE" });
+    // idea-3135: a plain hub Overlord dispatch (no promiseRef) spawns freely, writer or not.
+    await callTool(overlord.ctx, "spawn_worker", { profile: "Implement", prompt: "go", title: "hub w" });
     await callTool(overlord.ctx, "spawn_worker", { profile: "Pre-check", prompt: "go", title: "hub w" });
-    assert.equal(overlord.creates.length, 1);
+    assert.equal(overlord.creates.length, 2);
 
     const hubBuddy = toolCtx(h, { agentId: "rn-hub-buddy", team: "merc", lane: "hub", role: "brainstorm" });
     await callTool(hubBuddy.ctx, "spawn_worker", { profile: "Review", prompt: "go", title: "hub buddy w" });
