@@ -31,13 +31,29 @@ export function agoText(ts: string | undefined | null, now: number): string | nu
   return `${Math.floor(hr / 24)}d ago`;
 }
 
-/** Lower sorts first: lanes with running work (waits-on-you ones first), then blocked-only lanes (waits-on-you first), then coming-only, then quiet. */
+/** Lower sorts first: every lane that waits on the owner (running ones first), then running lanes, then blocked-only, then coming-only, then quiet. */
 export function laneUrgency(l: BoardLane): number {
   const needsOwner = l.blocked.some(i => i.waitsOn === "owner");
-  if (l.active.length) return needsOwner ? 0 : 1;
-  if (l.blocked.length || l.blockedMore) return needsOwner ? 2 : 3;
+  if (needsOwner) return l.active.length ? 0 : 1;
+  if (l.active.length) return 2;
+  if (l.blocked.length || l.blockedMore) return 3;
   if (l.coming.length) return 4;
   return 5;
+}
+
+/** A side of a lane shows at most this many rows before it folds. */
+export const FOLD_LIMIT = 3;
+/** Items that need the owner: never folded away. */
+export const needsOwner = (i: BoardItem) => i.waitsOn === "owner" || i.awaitingOwnerOk === true;
+/**
+ * Split one side of a lane into what stays on screen and how many fold behind "+N more". Items that need the owner always stay,
+ * in their original order. Up to FOLD_LIMIT items show; more than that folds the rest (owner items excepted).
+ */
+export function foldSide(items: BoardItem[], expanded: boolean): { shown: BoardItem[]; hidden: number } {
+  if (expanded || items.length <= FOLD_LIMIT) return { shown: items, hidden: 0 };
+  let room = FOLD_LIMIT - items.filter(needsOwner).length;
+  const shown = items.filter(i => needsOwner(i) || room-- > 0);
+  return { shown, hidden: items.length - shown.length };
 }
 /** Ties sort by name so refreshes never reshuffle. */
 export const laneOrder = (a: BoardLane, b: BoardLane) =>
