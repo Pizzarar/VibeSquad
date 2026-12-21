@@ -397,6 +397,31 @@ test("live lane with 0 workers shows inspector, error details, and Open lane lin
   assert.ok(openLink);
   openLink.props.onClick({ preventDefault: () => {} });
   assert.deepEqual(opened, [["studio", "bk-a-t2"]]);
+
+  const hiddenOpen = renderToStaticMarkup(ShellV2PromiseTrack({
+    ...props, project: null, projectLabel: id => id, canOpenLane: () => false,
+  }));
+  assert.doesNotMatch(hiddenOpen, /data-testid="shell-v2-live-lane-open"/);
+});
+
+test("live lane deduplicates identical blocker reason and error lines", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
+      lanes: [{
+        lane: { id: "bk-a-t2" },
+        members: [{ kind: "worker", agent: { title: "Worker 7", status: "error", lastError: "Timed out" }, attention: { tone: "error", reason: "Worker 7: Timed out" } }],
+      }],
+    }],
+    projectLogs: {},
+  }));
+  assert.equal((markup.match(/Worker 7: Timed out/g) ?? []).length, 2); // 1 in title attr + 1 in text of .shell-v2-live-lane-error
+  assert.match(markup, /class="shell-v2-live-lane-error"/);
 });
 
 test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/Spend data exists", async () => {

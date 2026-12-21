@@ -25,7 +25,7 @@ import { isHubPin, isLive, liveBuddyId, perfectionPin, pinsForSquad, quickBugsCh
 import { formatTimestamp, setPref } from "./prefs";
 import { runCheckin } from "./railCheckin";
 import { skyZonesFor } from "./skyZonesLogic";
-import { countsAsNeedsYou, isHiddenLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
+import { countsAsNeedsYou, isHiddenLane, isHubLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
 import { DeskControllerFlip } from "./DeskControllerFlip";
 import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
 import { filterAwakeViews, isViewAsleep, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
@@ -752,8 +752,27 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     openHere(agentId);
   };
   const openNeedsYou = (row: NeedsYouRow) => openAgentIn(row.view, row.item.id);
+  const isHubLaneIdFor = (v: TeamView, laneId: string) => {
+    const idLower = laneId.toLowerCase();
+    if (idLower === "_desk" || idLower === "desk" || idLower === v.team.id.toLowerCase()) return true;
+    const laneDef = v.team.lanes?.find(l => l.id.toLowerCase() === idLower)
+      ?? v.lanes?.find(l => l.lane.id.toLowerCase() === idLower)?.lane;
+    return laneDef ? isHubLane(v.team, laneDef) : false;
+  };
+  const canOpenHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
+    const idLower = laneId.toLowerCase();
+    if (isHubLaneIdFor(v, laneId)) return true;
+    if (idLower === "_overlord" || idLower === "overlord" || idLower === "_riffbot" || idLower === "riffbot" || idLower === "brainstorm") return true;
+    const bugsId = m.core.bugs.pin?.lane.id.toLowerCase();
+    if (idLower === "_bugs" || (bugsId && idLower === bugsId)) return true;
+    if (m.conversations.some(c => c.laneId.toLowerCase() === idLower)) return true;
+    const allPins = pinsForSquad(v, { includeHidden: true });
+    if ([...allPins.pinned, ...allPins.done].some(p => p.lane.id.toLowerCase() === idLower && !isHubPin(p))) return true;
+    return v.lanes?.some(l => l.lane.id.toLowerCase() === idLower && l.lane.state !== "removed") ?? false;
+  };
   const openHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
-    if (laneId === "_desk") {
+    const idLower = laneId.toLowerCase();
+    if (isHubLaneIdFor(v, laneId)) {
       const first = needsYouRows([v], now).find(row => row.lane === "Desk" && isCountedAttention(row.item));
       if (first) return openNeedsYou(first);
       const runningWorker = m.core.deskWorkers.find(worker => worker.agent.status === "running");
@@ -763,12 +782,24 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         return pickCore("_overlord", overlord.agentId, v.team.id);
       return pickCore("_riffbot", riffbot.agentId, v.team.id);
     }
-    if (laneId === "_bugs") {
+    if (idLower === "_overlord" || idLower === "overlord") {
+      return pickCore("_overlord", m.core.overlord.agentId, v.team.id);
+    }
+    const bugsId = m.core.bugs.pin?.lane.id.toLowerCase();
+    if (idLower === "_bugs" || (bugsId && idLower === bugsId)) {
       if (v.team.id !== activeTeamId) onSelectSquad(v.team.id);
       return pickBugs(m.core.bugs, v.team.id);
     }
-    const lane = m.conversations.find(c => c.laneId === laneId);
-    if (lane) openLane(v, lane);
+    const lane = m.conversations.find(c => c.laneId.toLowerCase() === idLower);
+    if (lane) return openLane(v, lane);
+    const allPins = pinsForSquad(v, { includeHidden: true });
+    const pin = [...allPins.pinned, ...allPins.done].find(p => p.lane.id.toLowerCase() === idLower && !isHubPin(p));
+    if (pin) return openLane(v, { pin, laneId: pin.lane.id });
+    if (idLower === "_riffbot" || idLower === "riffbot" || idLower === "brainstorm") {
+      return pickCore("_riffbot", m.core.riffbot.agentId, v.team.id);
+    }
+    const known = v.lanes?.find(l => l.lane.id.toLowerCase() === idLower && l.lane.state !== "removed");
+    if (known) pickRoleIn(v, { brainstorm: null, lead: null } as unknown as Pin, known.lane.id, "brainstorm");
   };
   // idea-1075 r3: the ONE way a slot lane becomes the screen (project page pick, Back/Forward landing, cold-load ?slot=). It clears B17's
   // pane-local right card, so ?slot= (urlSlot) and the rendered card can never name different screens.
@@ -1330,6 +1361,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   }, [cockpit, isExploration, validExploration, selectedWork, shellCardId]);
   const shellProjectLabel = (projectId: string) =>
     allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase())?.team.name || projectId;
+  const canOpenShellLane = (projectId: string, laneId: string) => {
+    const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
+    return projectView ? canOpenHomeLane(projectView, laneId, boringSidebarModel(projectView, now)) : false;
+  };
   const openShellLane = (projectId: string, laneId: string) => {
     const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
     if (projectView) openHomeLane(projectView, laneId, boringSidebarModel(projectView, now));
@@ -1429,7 +1464,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           setShellCardId(undefined);
           focusClassic.current = true;
           setShell("classic");
-        }} onOpenLane={openShellLane} />}
+        }} onOpenLane={openShellLane} canOpenLane={canOpenShellLane} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (
         <dialog ref={returnDialog} className="boring-return-overlay" role="dialog" aria-modal="true"

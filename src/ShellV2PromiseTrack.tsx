@@ -160,7 +160,7 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
   }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));
 }
 
-export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane }: {
+export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, canOpenLane }: {
   owner: boolean;
   project: { id: string; name: string } | null;
   pending: ReturnType<typeof usePendingPromises>;
@@ -175,6 +175,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   awakeViews?: readonly TeamView[];
   projectLogs?: Record<string, FeedEntry[]>;
   onOpenLane?: (projectId: string, laneId: string) => void;
+  canOpenLane?: (projectId: string, laneId: string) => boolean;
 }) {
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
@@ -250,7 +251,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           const workerSummary = workers.length ? `${workers.length} ${workers.length === 1 ? "worker" : "workers"} in flight` : "";
           const workerTitles = workers.map(({ agent }) => agentDisplayName(agent)).filter(Boolean).join(" · ");
           const detail = [leadLabel, workerSummary].filter(Boolean).join(" · ");
-          const hasSummary = Boolean(detail || reasons.length > 0 || errors.length > 0 || event);
+          const uniqueReasons = reasons.filter(reason => !errors.includes(reason));
+          const hasSummary = Boolean(detail || uniqueReasons.length > 0 || errors.length > 0 || event);
           return <li key={key} className="shell-v2-track-row" data-state={state} data-open={pressed || undefined}
             data-testid="shell-v2-live-lane">
             <button type="button" className="shell-v2-slot-toggle" aria-pressed={pressed} title={name}
@@ -260,13 +262,13 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             </button>
             {(hasSummary || pressed) && <div className="shell-v2-live-lane-detail">
               {detail && <p title={detail}>{detail}</p>}
-              {reasons.map(reason => <p key={reason} title={reason}>{reason}</p>)}
+              {uniqueReasons.map(reason => <p key={reason} title={reason}>{reason}</p>)}
               {errors.map(err => <p key={err} className="shell-v2-live-lane-error" title={err}>{err}</p>)}
               {event && <p title={event.text}>{event.text}</p>}
               {pressed && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-live-lane-inspector">
                 {workerTitles ? <p>{workerTitles}</p>
                   : <p>{`Status: ${state}`}{!leadLabel ? " · No active lead" : ""} · 0 workers in flight</p>}
-                {onOpenLane && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
+                {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
                   href={`?team=${encodeURIComponent(projectId)}&lane=${encodeURIComponent(laneId)}`}
                   onClick={event => { event.preventDefault(); onOpenLane(projectId, laneId); }}>Open lane</a>}
               </div>}

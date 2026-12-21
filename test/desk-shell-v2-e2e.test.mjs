@@ -208,6 +208,11 @@ for (const theme of ["dark", "light"]) {
         await idleLane.getByTestId("shell-v2-live-lane-open").waitFor();
         await checkSpend("—");
         await shot("v2-empty");
+        await idleLane.getByTestId("shell-v2-live-lane-open").click();
+        await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
+        await id("boring-crumb-lane").waitFor();
+        await station.getByRole("button", { name: "Projects", exact: true }).click();
+        await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
 
         // Back to Classic via the footer. Every write above is a hold or a lift.
         if (await stationsMenu.isVisible()) await stationsMenu.click();
