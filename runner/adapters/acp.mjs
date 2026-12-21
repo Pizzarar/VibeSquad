@@ -793,17 +793,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (effort && (viaConfig || eopt || strictEffort) && !modelCarriesEffort) {
           const levels = optionValues(eopt);
           if (!eopt) {
-            // idea-3116/3117: on non-Tier-A spawns routed to "default", a model with no reasoning_effort option
-            // is already at its default effort. Tier A and any non-default effort still fail closed.
-            if (!attestedTierA && effort.toLowerCase() === 'default') {
-              confirmedEffort = 'default';
-            } else {
-              const msg = `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option`;
-              if (strictEffort) throw new Error(msg);
-              emit('stderr', { line: msg });
-            }
-          } else if (levels.length && !levels.includes(effort)) {
-            const msg = `reasoning effort "${effort}" not offered for ${current ?? 'this model'} (${levels.join(', ')}); using ${eopt.currentValue ?? 'its default'}`;
+            const msg = `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option`;
+            if (strictEffort) throw new Error(msg);
+            emit('stderr', { line: msg });
+          } else if (Array.isArray(eopt.options) && !levels.includes(effort)) {
+            const msg = `reasoning effort "${effort}" not offered for ${current ?? 'this model'} (${levels.join(', ') || 'none'}); using ${eopt.currentValue ?? 'its default'}`;
             if (strictEffort) throw new Error(msg);
             emit('stderr', { line: msg });
           } else if (effort !== eopt.currentValue) {
