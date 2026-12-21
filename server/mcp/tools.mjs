@@ -19,6 +19,7 @@ import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
 import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.mjs";
 import { planPathInText } from "../plan-log.mjs";
 import { STAKES_VALUES } from "../stakes-ladder.mjs";
+import { UI_PHASE_LABEL, isUiPhaseLabel } from "../provider-registry.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
@@ -238,7 +239,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
       const { loadProfiles } = await import("../profiles.mjs");
       return loadProfiles(undefined, { autoSeed: false }).profiles;
     },
-    async resolveProfile(name, profiles, { lane, stakes, kind, prefer, tier, armModel, override } = {}) {
+    async resolveProfile(name, profiles, { lane, stakes, kind, prefer, tier, armModel, uiPhase, override } = {}) {
       const { findProfile, toPaseoSpawnConfig } = await import("../profiles.mjs");
       // P5c (idea-77): a ROLE name ("Implement", "Review", lowercase "lead") with no stored profile of that name spawns
       // as the role (labels.profile = the role, which the spawn hook routes through resolveRoute). Checked before
@@ -248,7 +249,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         const { roleSpawnConfig } = await import("../spawn-route.mjs");
         // prefer: R1 arm provider for a role spawn; tier: R8 opt-in arm tier; armModel: X2 arm model (carbon).
         // override: the caller's own provider/model (H1), which win.
-        const roleCfg = roleSpawnConfig(name, { profiles, lane, stakes, kind, prefer, tier, armModel, override });
+        const roleCfg = roleSpawnConfig(name, { profiles, lane, stakes, kind, prefer, tier, armModel, uiPhase, override });
         if (roleCfg) return { profile: roleCfg.profile, spawn: toPaseoSpawnConfig(roleCfg.profile, {}, profiles) };
       }
       const profile = findProfile(name, profiles, lane);
@@ -623,6 +624,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       lane: clean(labels.lane),
       stakes: stakesNow,
       ...(kindNow ? { kind: kindNow } : {}),
+      ...(isUiPhaseLabel(labels[UI_PHASE_LABEL]) ? { uiPhase: true } : {}),
       ...(ab?.role && ab.arm && !["pin", "wf"].includes(ab.reason) ? { prefer: ab.provider || armProvider(ab.arm) } : {}),
       ...(ab?.role && ab.tier ? { tier: ab.tier } : {}),
       ...(ab?.role && ab.armModel ? { armModel: ab.armModel } : {}),

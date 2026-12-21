@@ -1903,6 +1903,11 @@ export const SPATIAL_ROLE_MODELS = Object.freeze({
   "ux-review": modelIdByKey("CLAUDE_OPUS_56_MODEL"), "art-director": modelIdByKey("CLAUDE_OPUS_56_MODEL"), "art-painter": modelIdByKey("CLAUDE_OPUS_56_MODEL"),
 });
 
+// idea-3138 fu2: roles that take 5-6 only when the spawn opts in with label vs.ui-phase=1 (normal stakes, see spawn-route.mjs).
+export const UI_PHASE_LABEL = "vs.ui-phase";
+export const UI_PHASE_ROLE_MODELS = Object.freeze({ implement: modelIdByKey("CLAUDE_OPUS_56_MODEL") });
+export const isUiPhaseLabel = (v) => /^(1|true|yes)$/i.test(String(v ?? "").trim());
+
 // Historical snapshots, independent of current routing and pack ordering.
 export const LEGACY_COORDINATOR_DEFAULTS = deepFreeze([
   ["claude", ANTIGRAVITY_PROVIDER_ID, "opencode"],
