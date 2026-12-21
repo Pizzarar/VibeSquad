@@ -56,6 +56,7 @@ import {
   flipBackCommitment,
   proposeCommitmentForMaster,
   useCommitmentForMe,
+  withPreviewLock,
 } from "./branch-preview.mjs";
 import {
   CommitmentError,
@@ -2671,7 +2672,22 @@ async function handleVersions(req, res, path, caller, rootDir, opts) {
       if (route === "/session/position") return ok({ session: await playable.updateReviewPosition(project, body, opts) });
       if (route === "/session/park") return ok({ session: await playable.parkJudgingSession(project, body, opts) });
       if (route === "/session/resume") return ok({ session: await playable.resumeJudgingSession(project, opts) });
-      if (route === "/session/pin") return ok({ session: await playable.pinJudgingSession(project, body.versionId, opts) });
+      if (route === "/session/pin") {
+        const version = typeof body.versionId === "string" && playable.isValidVersionId(body.versionId)
+          ? playable.getVersion(project, body.versionId, opts)
+          : null;
+        if (version?.branch && version?.meta?.preview) {
+          return ok({
+            session: await withPreviewLock(
+              project,
+              version.branch,
+              opts?.homeDir,
+              () => playable.pinJudgingSession(project, body.versionId, opts),
+            ),
+          });
+        }
+        return ok({ session: await playable.pinJudgingSession(project, body.versionId, opts) });
+      }
       if (route === "/session/unpin") return ok({ session: await playable.unpinJudgingSession(project, opts) });
       if (route === "/session/played") return ok({ session: await playable.markVersionPlayed(project, body.versionId, opts) });
     }

@@ -198,8 +198,9 @@ export function previewStatus({ project, ref, repoRoot, home }) {
  * Per-project hooks can also be registered via registerPreviewBuildHook(project, hook); this repo's vite build stays default.
  */
 const previewOpQueues = new Map();
+const PREVIEW_LOCK_HELD = Symbol("previewLockHeld");
 
-async function withPreviewLock(project, ref, home, fn) {
+export async function withPreviewLock(project, ref, home, fn) {
   const lockTarget = stateFile(project, ref, home);
   const prev = previewOpQueues.get(lockTarget) ?? Promise.resolve();
   let releaseQueue;
@@ -230,6 +231,7 @@ function withPreviewTryLock(project, ref, home, fn) {
 
 export async function startPreview(opts = {}) {
   checkRef(opts?.ref);
+  if (opts?.[PREVIEW_LOCK_HELD]) return _startPreview(opts);
   return withPreviewLock(opts.project, opts.ref, opts.home, () => _startPreview(opts));
 }
 
@@ -258,7 +260,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
       return { ...reusedPreview, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
     }
   }
-  if (prior?.scratch || running) await _stopPreview({ project, ref, repoRoot, home, root });
+  if (prior?.scratch || running) await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing: true });
   const unit = previewSlug(ref);
   const sc = createLocalScratch({ root, project, unit, branch: ref, repoRoot });
   assertManagedScratchPath(sc.path, root);
@@ -465,7 +467,7 @@ export async function stopPreview(opts = {}) {
   });
 }
 
-async function _stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot(), expectedPreview = null, versionStoreLock = null } = {}) {
+async function _stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot(), expectedPreview = null, versionStoreLock = null, pruneOutgoing = false } = {}) {
   const rec = readJson(stateFile(project, ref, home));
   if (!rec) return { stopped: false };
   if (expectedPreview && !samePreviewIdentity(rec, expectedPreview)) {
@@ -475,7 +477,7 @@ async function _stopPreview({ project, ref, repoRoot, home, root = resolveManage
   if (rec.scratch) {
     try { assertManagedScratchPath(rec.scratch, root); scratchOk = true; } catch (e) { if (e?.code !== "ENOENT") throw e; }
   }
-  if (rec.versionId && versionStoreLock) {
+  if (rec.versionId && (versionStoreLock || pruneOutgoing)) {
     await pruneVersion(project, rec.versionId, home ? { homeDir: home } : {}, versionStoreLock);
   }
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
@@ -526,11 +528,14 @@ export async function useCommitmentForMe(opts = {}) {
     commitmentId: opts.commitmentId,
     home: opts.home,
   });
+  const project = opts.project ?? opts.teamId;
   return withPreviewTryLock(
-    opts.project ?? opts.teamId,
+    project,
     commitment.previewRef,
     opts.home,
-    () => _useCommitmentForMe(opts),
+    // Refresh owns this lock through teardown, build and publication. Hold it across preview selection
+    // and the judging pin as well, so Try cannot select the outgoing version mid-refresh.
+    () => withPreviewLock(project, commitment.previewRef, opts.home, () => _useCommitmentForMe(opts)),
   );
 }
 
@@ -561,6 +566,7 @@ async function _useCommitmentForMe({
   }
   if (typeof startPreviewFn === "function") {
     preview = await startPreviewFn({
+      [PREVIEW_LOCK_HELD]: true,
       project: proj,
       ref: commitment.previewRef,
       repoRoot,
@@ -592,6 +598,7 @@ async function _useCommitmentForMe({
       targetVersionId = existing.versionId ?? null;
     } else if (repoRoot) {
       preview = await startPreview({
+        [PREVIEW_LOCK_HELD]: true,
         project: proj,
         ref: commitment.previewRef,
         repoRoot,
