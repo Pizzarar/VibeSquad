@@ -85,14 +85,9 @@ export type TimelineSpaceActivity = {
   building: number;
 };
 
-/** Live dispatch activity, not merely a running process or an active scheduler card. */
-export function timelineBuildingAgents(cards: readonly TimelineCard[]) {
-  return new Set(cards.filter(card => card.status === "building" || card.status === "review")
-    .flatMap(card => card.agents).filter(agent => !!agent.trim())).size;
-}
-
+/** Building counts come from one source only: the roster-confirmed agents the board model assigns to each lane. */
 export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount"> & Partial<Pick<TimelineSpace, "buildingAgents" | "workingAgents">>): TimelineSpaceActivity {
-  const building = (space.buildingAgents ?? [...new Set(space.cards.filter(card => card.status === "building" || card.status === "review").flatMap(card => card.agents).filter(agent => !!agent.trim()))]).length;
+  const building = space.buildingAgents?.length ?? 0;
   const working = space.workingAgents?.length ?? 0;
   if (space.needsCount > 0 || space.needsYou.length > 0 || space.cards.some(card => card.wave !== "shipped" && card.needsYou.length > 0)) {
     return { state: "needs", label: "Needs you", building };

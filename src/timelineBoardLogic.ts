@@ -162,15 +162,20 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     } else if (slot.state === "active") {
       const agent = namedAgent(w);
       const mine = agent ? agentItems.get(agent) : undefined;
-      if (mine) {
+      const role = slot.label === "In review" ? "review" : "building";
+      if (mine && mine.bucket === "active" && !claimed.has(agent!)) {
+        // The first row naming a running agent merges into that agent's entry.
         claimed.add(agent!);
         mine.workId = w.workId;
         mine.title = slot.title;
         mine.state = w.state;
+      } else if (mine && mine.bucket === "active") {
+        // A further row naming the same running agent keeps its own entry. No agentId, so the agent still counts once.
+        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, startedAt: mine.startedAt });
       } else {
         // An open dispatch attempt never makes an agent count: no agentId here, so no pulse tally picks it up.
-        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role: slot.label === "In review" ? "review" : "building",
-          noConfirmedAgent: true });
+        // An agent that is not running (idle with a Needs-you flag stays in Blocked) does not confirm the row either.
+        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, noConfirmedAgent: true });
       }
     } else if (slotState === "blocked" || slotState === "held" || slotState === "parked") {
       // Held waits on the owner to resume. Blocked and parked wait on the scheduler or something else.
@@ -208,13 +213,15 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   // Items with no lane go to a "No lane" group.
   const seen = new Set<string>();
   for (const item of items) {
-    if (item.lane && !visible(item.lane) || seen.has(item.key)) continue;
+    // Active scheduler work stays visible even in a hidden or removed lane; everything else there is dropped.
+    const keepHidden = item.bucket === "active" && item.source === "work";
+    if (item.lane && !visible(item.lane) && !keepHidden || seen.has(item.key)) continue;
     seen.add(item.key);
     if (item.lane) lane(item.lane)[item.bucket].push(item);
     else lane(NO_LANE_ID, "No lane")[item.bucket].push({ ...item, lane: NO_LANE_ID });
   }
   for (const [id, entry] of lanes) {
-    if (!visible(id)) { lanes.delete(id); continue; }
+    if (!visible(id) && !(entry.active.length && !entry.inRoster)) { lanes.delete(id); continue; }
     entry.quiet = !entry.active.length && !entry.blocked.length && !entry.coming.length;
     entry.recentlyFinished.sort((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""));
   }

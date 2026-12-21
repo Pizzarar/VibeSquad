@@ -99,7 +99,7 @@ async function openTimeline(openPage, baseUrl, options = {}) {
 
 test("Timeline derives waves, dependencies, lenses and empty/error-safe storage from live shapes", async () => {
   const {
-    buildTimelineModel, readTimelineWaveOverrides, timelineBuildingAgents, timelineLiveAgents, timelineDependencies, timelineLensMatch,
+    buildTimelineModel, readTimelineWaveOverrides, timelineLiveAgents, timelineDependencies, timelineLensMatch,
     timelineSpaceActivity, timelineUnblocks,
   } = await loadTimelineModule();
   const model = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [{ ...proposal, teamId: "vibesquad" }], views: [], hits: [{
@@ -121,7 +121,6 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
   assert.equal(timelineLensMatch("blocked", blocked), true);
   assert.equal(timelineLensMatch("planned", links), true);
   assert.equal(timelineLensMatch("needs", model.cards.find(card => card.slot.state === "proposed")), true);
-  assert.equal(timelineBuildingAgents(model.cards), 1);
   // worker-1 has an open dispatch attempt but no roster (this model has no views): nobody is confirmed running, so the lane is not building.
   assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "shell")).label, "Idle");
   assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "track")).state, "needs");
@@ -134,7 +133,7 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
     projectId: "vibesquad", pending: [], views: [],
   });
   assert.equal(quiet.cards.find(card => card.id === "work:timeline").status, "building", "Scheduler state stays active");
-  assert.equal(timelineBuildingAgents(quiet.cards), 0, "No live dispatch means no active building pulse");
+  assert.equal(quiet.pulse.building, 0, "No live dispatch means no active building pulse");
   assert.equal(timelineSpaceActivity(quiet.spaces.find(space => space.id === "shell")).state, "idle");
 
   // Pulse counts distinct agent ids by role: workers build, a running lead or Buddy is only "working" (idea-3147).
@@ -453,4 +452,36 @@ test("Authorized Promises with no live row become a queued Authorized slot (idea
   assert.equal(model.cards.length, 1);
   assert.equal(model.cards[0].statusLabel, "Authorized");
   assert.equal(model.cards[0].spaceId, "art");
+});
+
+test("Board and Timeline building counts share one roster source; no active work is lost (review fb06af1b M1, M2a, M2b)", async () => {
+  const { buildTimelineBoard } = await import("../src/timelineBoardLogic.ts");
+  const { buildTimelineModel, timelineSpaceActivity } = await loadTimelineModule();
+  const ag = (id, over = {}) => ({ id, status: "running", title: id, labels: {}, ...over });
+  const mem = (a, over = {}) => ({ agent: a, kind: "worker", agentType: "implement", attention: null, ...over });
+  const view = { team: { id: "vibesquad", lanes: [{ id: "a" }, { id: "gone", state: "removed" }] }, lanes: [
+    { lane: { id: "a", name: "a" }, members: [mem(ag("w1")), mem(ag("w2", { status: "idle" }), { attention: { reason: "Pick one", tone: "permission" } })] },
+    { lane: { id: "gone", name: "gone", state: "removed" }, members: [] }] };
+  const row = (workId, lane, agentId) => ({ workId, project: "vibesquad", lane, state: "active", nextAction: workId.toUpperCase(),
+    dispatch: { attempts: [{ agentId, profile: "Implement", ts: "2026-12-21T10:00:00Z" }] } });
+  const status = { projects: {}, work: [row("k1", "a", "w1"), row("k2", "a", "w1"), row("k3", "a", "w2"), row("k4", "gone", "ghost")] };
+  const board = buildTimelineBoard({ status, projectId: "vibesquad", pending: [], views: [view] });
+  const a = board.lanes.find(l => l.laneId === "a");
+  // M2a: both rows naming w1 survive; w1 counts once.
+  assert.deepEqual(a.active.map(i => i.title).sort(), ["K1", "K2", "K3"]);
+  assert.equal(a.active.filter(i => i.agentId === "w1").length, 1);
+  // M2b: idle w2 with a Needs-you flag stays Blocked, and its row keeps its own Active entry with no confirmed agent.
+  assert.equal(a.blocked.filter(i => i.agentId === "w2").length, 1);
+  assert.equal(a.active.find(i => i.title === "K3").noConfirmedAgent, true);
+  assert.equal(a.active.find(i => i.title === "K1").noConfirmedAgent, undefined);
+  // M1: active work in a removed lane stays visible, and every building count agrees (roster only).
+  const gone = board.lanes.find(l => l.laneId === "gone");
+  assert.equal(gone?.active.length, 1);
+  assert.equal(gone.active[0].noConfirmedAgent, true);
+  const model = buildTimelineModel({ status, projectId: "vibesquad", pending: [], views: [view] });
+  assert.equal(model.pulse.building, 1);
+  assert.equal(timelineSpaceActivity(model.spaces.find(sp => sp.id === "gone")).label, "Idle");
+  assert.equal(timelineSpaceActivity(model.spaces.find(sp => sp.id === "gone")).building, 0);
+  assert.equal(timelineSpaceActivity(model.spaces.find(sp => sp.id === "a")).label, "Needs you");
+  assert.equal(timelineSpaceActivity(model.spaces.find(sp => sp.id === "a")).building, 1);
 });
