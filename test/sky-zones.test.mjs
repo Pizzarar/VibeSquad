@@ -353,6 +353,25 @@ test("idea-3109 r14 H2: Resume Overlord with no profile label takes the default 
   assert.deepEqual([fresh?.name, fresh?.provider, fresh?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
 });
 
+// idea-3109 r17 H3 (Review r3 rn-193aed36c613): the Lead successor dialog and Resume Overlord share one pick. A Gemini Lead
+// that failed over from an owner-selected Lead - Codex, Codex now off, Opus back: both land on Lead - Claude.
+test("idea-3109 r17 H3: successor dialog and Resume pick the same profile when the owner choice is off (predecessor's fallback provider never steers)", async () => {
+  const { successorCoordinatorChoice, successorPreferredProfile } = await import("../src/coordinatorChoices.ts");
+  const labels = { lane: "sq1", profile: "Lead - Gemini", "vs.profile-auto": "1", "vs.failover-from": "Lead - Codex" };
+  const prev = { ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", provider: "antigravity-cli", labels } };
+  const state = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: p.id === "codex" })) };
+  const preferred = successorPreferredProfile("sq1", labels);
+  assert.equal(preferred, "Lead - Codex");
+  const dialog = successorCoordinatorChoice(state, "sq1", preferred).picked;
+  const resume = overlordProfile(view([member("buddy", "brainstorm"), prev]), state);
+  assert.equal(resume?.name, "Lead - Claude");
+  assert.equal(dialog?.name, resume?.name, "dialog and Resume agree");
+  const modal = src("HandoffModal.tsx");
+  assert.match(modal, /successorCoordinatorChoice\(profilesState, laneId, preferred\)/, "HandoffModal uses the shared pick");
+  assert.doesNotMatch(modal, /preferred \? currentProvider : undefined/, "the predecessor provider no longer steers the dialog");
+  assert.match(src("skyZonesLogic.ts"), /successorCoordinatorChoice\(state, lane, preferred\)/, "Resume uses the shared pick");
+});
+
 test("O3-fix2: a rejected spawn leaves the closed Overlord alone (no retire)", async () => {
   const closed = { ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", labels: { lane: "sq1", profile: "Lead - Gemini" } } };
   const v = view([withCwd(member("buddy", "brainstorm"), "C:/hub"), closed]);

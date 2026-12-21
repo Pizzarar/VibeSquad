@@ -1,6 +1,6 @@
 import { createSuccessorSpawn, handoffSpawnOverrides, successorSpawnRequest, type HandoffDraft } from "./handoffDraft";
-import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
-import { automaticPickLabels, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
+import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices";
+import { automaticPickLabels } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
@@ -75,18 +75,18 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
   const oldLabels = labelsOf(lead);
   // idea-3109 r16 H3: only an owner choice is sticky (same rule as Resume Overlord, overlordProfile): an automatic pick
   // (vs.profile-auto) re-resolves the default chain, or the owner choice it stood in for (vs.failover-from).
-  const ownerChoice = ownerCoordinatorChoice(oldLabels);
-  const inherited = ownerChoice ? inheritedCoordinatorProfile("lead", laneId, ownerChoice) : "";
+  const inherited = successorPreferredProfile(laneId, oldLabels);
   const [preferred, setPreferred] = useState(initialProfileName ?? inherited);
   const [stagedProvider, setStagedProvider] = useState("");
-  const choices = coordinatorSwitchChoices(profilesState, "lead", laneId, preferred);
+  // idea-3109 r17 H3: the same pick as Resume Overlord (successorCoordinatorChoice); the predecessor's provider never steers it.
+  const { choices, picked: chainPick } = successorCoordinatorChoice(profilesState, laneId, preferred);
   const currentProvider = coordinatorProviderId(lead.agent.provider);
   const stagedTarget = pickProvider && stagedProvider
     ? resolveProviderSwitchTarget(providerSwitchOptions(profilesState, preferred, "lead", laneId), lead.agent.provider, stagedProvider)
     : null;
   const profile = pickProvider
     ? choices.find(choice => choice.name === stagedTarget?.profile)?.profile
-    : selectCoordinator(choices, preferred, preferred ? currentProvider : undefined)?.profile;
+    : chainPick;
   const hasDestination = choices.some(choice => choice.profile.provider !== currentProvider);
   const nextChoice = nextProviderChoice(choices, profile?.provider ?? "", choice => choice.profile.provider);
   const defaults = profile && defaultSpawnConfigFor(profile.provider);

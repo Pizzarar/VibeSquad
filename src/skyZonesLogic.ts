@@ -1,7 +1,7 @@
 import { LEAD_FAILOVER_FROM_LABEL, LEAD_PROFILE_AUTO_LABEL, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): the pure zone→agent mapping. RiffBot is the hub Buddy (left),
 // the Overlord is the hub lead (right). No React here so it is unit-testable under node.
-import { coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices.ts";
+import { coordinatorSwitchChoices, selectCoordinator, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices.ts";
 import type { ProfilesState } from "./profiles.ts";
 import { dormantBuddyId, hubPinForSquad, type Pin } from "./pins.ts";
 import { isCssColor, poseFor, type FaceBot, type FaceMode, type FacesModel, type Pose } from "./squadFloorLogic.ts";
@@ -93,12 +93,10 @@ export function overlordProfile(view: TeamView, state: Pick<ProfilesState, "prof
   const prevLabels = (prev?.agent.labels ?? {}) as Record<string, string | undefined>;
   // idea-3109 r15 H4: only an owner-chosen profile is sticky. An automatic pick (vs.profile-auto) re-resolves the default
   // chain, or the owner choice it stood in for (vs.failover-from).
-  const saved = ownerCoordinatorChoice(prevLabels);
-  const preferred = override ?? (saved ? inheritedCoordinatorProfile("lead", lane, saved) : undefined);
-  const choices = coordinatorSwitchChoices(state, "lead", lane, preferred ?? "");
-  // idea-3109 r14 H2: Resume takes the predecessor's owner-chosen profile, else the default Lead chain (Opus -> Sol -> Neon),
-  // same as a fresh Start Overlord; the predecessor's provider never steers it.
-  const picked = selectCoordinator(choices, preferred)?.profile;
+  // idea-3109 r14 H2 / r17 H3: the same pick as the Lead successor dialog (successorCoordinatorChoice): the owner choice,
+  // else the default Lead chain (Opus -> Sol -> Neon); the predecessor's provider never steers it.
+  const preferred = override ?? (successorPreferredProfile(lane, prevLabels) || undefined);
+  const { picked } = successorCoordinatorChoice(state, lane, preferred);
   if (!picked) return undefined;
   const owned = Boolean(preferred) && picked.name.toLowerCase() === String(preferred).toLowerCase();
   return owned ? picked : { ...picked, auto: true, ...(preferred ? { wanted: preferred } : {}) };

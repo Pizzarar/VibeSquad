@@ -2337,10 +2337,11 @@ test("idea-3109 r16 H3: Lead successor inherits the owner choice, never an autom
   assert.deepEqual(automaticPickLabels("Lead - Codex", ""), { "vs.profile-auto": "1" });
   assert.deepEqual(automaticPickLabels("Lead - Codex", "Lead - Claude"), { "vs.profile-auto": "1", "vs.failover-from": "Lead - Claude" });
   const modal = readFileSync(new URL("../src/HandoffModal.tsx", import.meta.url), "utf8");
-  assert.match(modal, /ownerCoordinatorChoice\(oldLabels\)/, "reads vs.profile-auto / vs.failover-from like overlordProfile");
+  assert.match(modal, /successorPreferredProfile\(laneId, oldLabels\)/, "reads vs.profile-auto / vs.failover-from like overlordProfile (r17 H3 shared helper)");
   assert.doesNotMatch(modal, /oldLabels\["vs\.failover-from"\] \|\| oldLabels\.profile/, "old sticky read is gone");
   assert.match(modal, /automaticPickLabels\(/, "the successor spawn marks an automatic pick");
   assert.match(modal, /labels: \{ \.\.\.next\.labels, \.\.\.pickLabels \}/);
   // An automatic predecessor's provider never steers the default chain (same as Resume Overlord, r14 H2).
-  assert.match(modal, /selectCoordinator\(choices, preferred, preferred \? currentProvider : undefined\)/);
+  // r17 H3: one pick shared with Resume Overlord (successorCoordinatorChoice); no predecessor-provider argument.
+  assert.match(modal, /successorCoordinatorChoice\(profilesState, laneId, preferred\)/);
 });
