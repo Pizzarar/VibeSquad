@@ -149,14 +149,41 @@ test("K4 reason transport: immediate, active-turn note, interrupt, family-cap qu
   rec1.emit("status", { status: "idle" });
   assert.equal(h.runner.live.get(a1).slashTurn, false);
 
-  // 6. Restart drain active -> deliveryBlocked: true
+  // 6. Restart drain active: idle agent receives message immediately (not blocked), while restart gate queues new turns
   h.runner.setDrain({ ttlMs: 30_000, reason: "deploying update" });
-  const rDrain = await h.postInput(a2, { text: "hello during drain" });
-  assert.equal(rDrain.status, 200);
-  assert.match(rDrain.body.waitReason, /Restart drain active: deploying update/);
-  assert.match(rDrain.body.waitNext, /after the restart completes/i);
-  assert.equal(rDrain.body.deliveryBlocked, true);
+  const rDrainIdle = await h.postInput(a2, { text: "hello during drain" });
+  assert.equal(rDrainIdle.status, 200);
+  assert.equal(rDrainIdle.body.queued, false);
+  assert.equal(rDrainIdle.body.deliveryBlocked, false);
+  assert.equal(rDrainIdle.body.waitReason, null);
+  assert.equal(rDrainIdle.body.waitNext, "Delivered immediately as a new turn");
+  const rec2 = h.adapter.started.find((s) => s.id === a2);
+  assert.equal(rec2.sends.at(-1)?.text, "hello during drain");
+
+  // 7. Restart gate active: note into active turn delivers immediately (deliveryBlocked: false), new turn queues (deliveryBlocked: true)
+  // Finish the queued post-compact turn on a1 so a1 is idle
+  rec1.emit("status", { status: "idle" });
+  h.runner.setRestartGate(30_000);
+  const rGateNote = await h.postInput(a2, { text: "note during gate" });
+  assert.equal(rGateNote.status, 200);
+  assert.equal(rGateNote.body.queued, false);
+  assert.equal(rGateNote.body.steerEffect, "note");
+  assert.equal(rGateNote.body.deliveryBlocked, false);
+  assert.equal(rGateNote.body.waitNext, "Delivered as a note into the active turn");
+  assert.equal(rec2.sends.at(-1)?.text, "note during gate");
+
+  const rGateNew = await h.postInput(a1, { text: "new turn during gate" });
+  assert.equal(rGateNew.status, 200);
+  assert.equal(rGateNew.body.queued, true);
+  assert.equal(rGateNew.body.deliveryBlocked, true);
+  assert.match(rGateNew.body.waitReason, /Restart drain active: deploying update/);
+  assert.match(rGateNew.body.waitNext, /after the restart completes/i);
+  assert.equal(rec1.sends.some((s) => s.text === "new turn during gate"), false);
+
+  h.runner.clearRestartGate();
   h.runner.clearDrain();
+  rec1.emit("status", { status: "idle" });
+  rec2.emit("status", { status: "idle" });
 });
 
 test("K4 reason transport: queued behind family cap sets deliveryBlocked: false and waitReason", async (t) => {
@@ -216,13 +243,16 @@ test("K4 safe internal-only yield: yields cleanly for notes, never bypasses slas
   assert.equal(rec.yields, 2);
   h.runner.live.get(id).criticalTools.clear();
 
-  // Restart drain active -> refuses safeYield (genuine block) and internalYield interrupt does not cancel
+  // Restart drain active -> refuses safeYield (genuine block) and internalYield interrupt does not cancel,
+  // while the note itself delivers immediately into the active turn (queued: false, deliveryBlocked: false)
   h.runner.setDrain({ ttlMs: 30_000, reason: "restart" });
   const yDrain = h.runner.safeYield(id);
   assert.deepEqual(yDrain, { yielded: false, reason: "restart-drain", deliveryBlocked: true });
   const sDrain = h.runner.send(id, "try bypass drain", { internalYield: true, activeTurnBehavior: "interrupt", includeDeliveryMeta: true });
   assert.equal(rec.cancels, 0, "internalYield must not cancel during restart drain");
-  assert.equal(sDrain.deliveryBlocked, true);
+  assert.equal(sDrain.queued, false);
+  assert.equal(sDrain.deliveryBlocked, false);
+  assert.equal(sDrain.steerEffect, "note");
   h.runner.clearDrain();
 
   // Finish turn and start exclusive /compact -> refuses safeYield and internalYield interrupt does not cancel
@@ -274,4 +304,57 @@ test("K4 reason transport works for pilot-lane owner chat via handleRunnerApi", 
   assert.equal(r2.body.steerEffect, "note");
   assert.equal(r2.body.waitReason, "Active turn running");
   assert.equal(r2.body.deliveryBlocked, false);
+});
+
+test("K4 M1 regression: safeYield returns yielded: false when adapter lacks a yield hook", async (t) => {
+  const dir = tmp();
+  const agentsDir = path.join(dir, "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  const noYieldAdapter = {
+    canPark: false,
+    start({ emit }) {
+      return {
+        steerable: () => true,
+        send() { emit("status", { status: "running" }); },
+        cancel() {},
+        kill() {},
+      };
+    },
+  };
+  const runner = new Runner({ dir: agentsDir, adapters: { claude: noYieldAdapter }, turnCaps: { claude: 4, other: 4 }, maxLive: 4 });
+  t.after(() => runner.shutdown?.());
+
+  const id = runner.create({ provider: "claude", cwd: dir, prompt: "working" });
+  const y = runner.safeYield(id);
+  assert.deepEqual(y, { yielded: false, reason: "no-yield-hook", deliveryBlocked: false });
+});
+
+test("K4 H1 regression: restartGate alone blocks new turns (deliveryBlocked: true) but delivers active-turn notes immediately (deliveryBlocked: false)", async (t) => {
+  const h = await setupHarness({ turnCaps: { claude: 4, other: 4 }, maxLive: 4 });
+  t.after(() => h.close());
+
+  const { id: activeId } = await h.backend.createAgent({ config: { provider: "claude", cwd: h.dir }, labels: { team: "t1", lane: "l1", role: "worker" } });
+  const { id: idleId } = await h.backend.createAgent({ config: { provider: "claude", cwd: h.dir }, labels: { team: "t1", lane: "l1", role: "worker" } });
+
+  await h.postInput(activeId, { text: "initial turn" });
+  const recActive = h.adapter.started.find((s) => s.id === activeId);
+
+  h.runner.setRestartGate(30_000);
+  const noteRes = await h.postInput(activeId, { text: "note during restart gate" });
+  assert.equal(noteRes.status, 200);
+  assert.equal(noteRes.body.queued, false);
+  assert.equal(noteRes.body.deliveryBlocked, false);
+  assert.equal(noteRes.body.steerEffect, "note");
+  assert.equal(recActive.sends.at(-1)?.text, "note during restart gate");
+
+  const blockedRes = await h.postInput(idleId, { text: "new turn during restart gate" });
+  assert.equal(blockedRes.status, 200);
+  assert.equal(blockedRes.body.queued, true);
+  assert.equal(blockedRes.body.deliveryBlocked, true);
+  assert.equal(blockedRes.body.waitReason, "Restart gate active");
+  assert.match(blockedRes.body.waitNext, /after the restart completes/i);
+  const recIdle = h.adapter.started.find((s) => s.id === idleId);
+  assert.equal(recIdle?.sends.length ?? 0, 0);
+
+  h.runner.clearRestartGate();
 });

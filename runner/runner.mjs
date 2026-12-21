@@ -1226,22 +1226,23 @@ export class Runner {
       return { yielded: false, reason: check.reason, deliveryBlocked };
     }
     const live = this.live.get(id);
-    if (typeof live.handle.yield === 'function') live.handle.yield();
+    if (typeof live.handle.yield !== 'function') return { yielded: false, reason: 'no-yield-hook', deliveryBlocked: false };
+    live.handle.yield();
     return { yielded: true, deliveryBlocked: false };
   }
 
   _deliveryMeta(pre, pos) {
     const { wasInflight, wasSlashTurn, hadMine, isSlashInput, drain, restartGate, interrupted } = pre;
-    if (drain || restartGate) {
-      const waitReason = drain
-        ? (drain.kind === 'request'
-          ? 'Restart drain active (restart request open)'
-          : (drain.reason ? `Restart drain active: ${drain.reason}` : 'Restart drain active'))
-        : 'Restart gate active';
+    const drainReason = drain
+      ? (drain.kind === 'request'
+        ? 'Restart drain active (restart request open)'
+        : (drain.reason ? `Restart drain active: ${drain.reason}` : 'Restart drain active'))
+      : null;
+    if (pos.queued && restartGate) {
       return {
-        waitReason,
+        waitReason: drainReason ?? 'Restart gate active',
         waitNext: 'Will deliver after the restart completes',
-        steerEffect: interrupted ? 'interrupt' : (wasInflight && !wasSlashTurn && !hadMine && !isSlashInput && !pos.queued ? 'note' : 'new'),
+        steerEffect: interrupted ? 'interrupt' : 'new',
         deliveryBlocked: true,
       };
     }
@@ -1250,6 +1251,14 @@ export class Runner {
         waitReason: 'Exclusive slash/compact turn in progress',
         waitNext: 'Queued as a new turn; will deliver when the slash/compact turn finishes',
         steerEffect: 'new',
+        deliveryBlocked: true,
+      };
+    }
+    if (pos.queued && drain) {
+      return {
+        waitReason: drainReason,
+        waitNext: 'Will deliver after the restart completes',
+        steerEffect: interrupted ? 'interrupt' : 'new',
         deliveryBlocked: true,
       };
     }
