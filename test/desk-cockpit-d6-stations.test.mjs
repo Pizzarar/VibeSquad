@@ -59,7 +59,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
     assert.equal(await attention.isVisible(), true);
     assert.equal(await monitor.isVisible(), false);
-    for (const name of ["Release", "Playtest", "Phone play", "Dial Room", "Soundboard"]) {
+    for (const name of ["Playtest", "Phone play", "Dial Room", "Soundboard"]) {
       await strip.getByRole("button", { name, exact: true }).click();
       const body = panel.locator(".shell-v2-station-body");
       const card = body.getByTestId("station-concept");

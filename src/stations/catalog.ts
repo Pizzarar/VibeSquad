@@ -10,7 +10,7 @@ export const stationTabs = [
   { id: "gallery", n: 4, label: "Gallery", role: "riffbot", forLine: "The agent mascot cast, palettes and art rules." },
   { id: "wireframe", n: 5, label: "Wireframe", role: "lead", forLine: "Draw, render and riff on a UI mockup." },
   { id: "conference", n: 6, label: "Conference", role: "overlord", forLine: "Relay a pitch through multiple seats, then have a finalizer write the Slate." },
-  { id: "release", n: 7, label: "Release", role: "lead", forLine: "Request or hold a release. The Release Desk signs and publishes." },
+  { id: "release", n: 7, label: "Release", role: "lead", forLine: "See release readiness. The Release Desk signs and publishes." },
   { id: "usage", n: 8, label: "Usage", role: "worker", forLine: "Check provider limits and see where the spend went." },
   { id: "playtest", n: 9, label: "Playtest", role: "lead", forLine: "Play the running Godot build and show Bugs where it goes wrong." },
   { id: "phone", n: 10, label: "Phone play", role: "lead", forLine: "Play the app on an emulator or a phone streamed into VibeSquad." },
