@@ -46,7 +46,7 @@ function launch(provider, commandHook, role, cwd = main) {
   };
   const options = { provider, spawnImpl, command: process.execPath, args: [], mcp: false, promptsDir: root, resolved: { file: process.execPath, args: [] } };
   const adapter = commandHook === 'drain' ? createClaudeAdapter(options) : createAcpAdapter(options);
-  const meta = PROVIDERS[provider]?.readOnlyWorker ? { role, profile: 'Review' } : { role };
+  const meta = PROVIDERS[provider]?.readOnlyWorker && role === 'worker' ? { role, profile: 'Review' } : { role };
   const env = agentEnv('fixture', meta, base, { provider });
   const handle = adapter.start({ id: 'fixture', cwd, env, meta, emit() {}, onExit() {} });
   handle.kill?.();
@@ -81,7 +81,7 @@ assert.ok(customProviders().has('acme'));
 for (const [id, { commandHook, editPermissionConfig }] of [...Object.entries(PROVIDERS), ...customProviders()]) {
   test(`B1 ${id} via ${commandHook} without a drain`, { skip: !posix }, () => {
     for (const role of ['lead', 'brainstorm', 'worker']) {
-      if (PROVIDERS[id]?.readOnlyWorker && role !== 'worker') {
+      if (PROVIDERS[id]?.readOnlyWorker && role !== 'worker' && !(PROVIDERS[id]?.allowExplicitLead && role === 'lead')) {
         assert.throws(() => launch(id, commandHook, role), /requires a Review or Pre-check worker/);
         continue;
       }
@@ -89,6 +89,18 @@ for (const [id, { commandHook, editPermissionConfig }] of [...Object.entries(PRO
         writeGrokLogin(root);
         const call = launch(id, commandHook, role);
         assert.equal(call.env.SHELL, base.SHELL); // PATH bash bypasses $SHELL. ACP denials have a separate fixture.
+        if (role === 'lead') {
+          assert.equal(call.env.VS_GIT_READ_ONLY, undefined);
+          assert.match(sourceToolRefusal({ kind: 'edit', locations: [{ path: 'src/blocked.js' }] }, main, call.env), /source-guard R17/);
+          assert.equal(sourceToolRefusal({ kind: 'edit', locations: [{ path: 'docs/plan.md' }] }, main, call.env), null);
+          assert.equal(sourceToolRefusal({ kind: 'edit', locations: [{ path: 'src/ok.js' }] }, linked, call.env), null);
+          // A readOnlyWorker provider without allowExplicitLead still rejects lead.
+          const strict = createAcpAdapter({
+            provider: id, allowExplicitLead: false, spawnImpl: () => { throw new Error('should not spawn'); },
+            command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+          });
+          assert.throws(() => strict.start({ id: 'fixture', cwd: main, env: { ...base, HOME: root }, meta: { role: 'lead' }, emit() {}, onExit() {} }), /requires a Review or Pre-check worker/);
+        }
         continue;
       }
       const call = launch(id, commandHook, role);
