@@ -654,6 +654,66 @@ test("backstage folds routine handoffs, restarts, routing, and check-ins while k
   assert.equal(formatBackstageSummary(secondRun, true), "⚙ 1 backstage check-in handled · Collapse");
 });
 
+test("idea-3107: non-owner turns running vs log decision (including review-override-auth) stay collapsed in backstageRuns while needs-you & vs: callouts stay visible", () => {
+  const hasVsFence = (text) => /```[ \t]*vs:/i.test(text);
+  const isFailedTool = (item) => item?.type === "tool_call" && item?.status === "error";
+
+  const entries = [
+    // Turn 1: agent check-in triggering vs log decision "Overlord review-override-auth..."
+    { seqStart: 0, turnOwner: "rn-agent-1", item: { type: "user_message", text: "Requesting review-override-auth" } },
+    {
+      seqStart: 1,
+      turnOwner: "rn-agent-1",
+      item: {
+        type: "tool_call",
+        name: "Bash",
+        status: "done",
+        detail: { command: 'vs log decision "Overlord review-override-auth granted for @desk"' },
+      },
+    },
+    { seqStart: 2, turnOwner: "rn-agent-1", turnEnd: true, item: { type: "assistant_message", text: "Logged review-override-auth decision." } },
+
+    // Turn 2: another non-owner turn running vs log decision via detail.input.command
+    { seqStart: 3, turnOwner: "rn-agent-2", item: { type: "user_message", text: "Routine check-in" } },
+    {
+      seqStart: 4,
+      turnOwner: "rn-agent-2",
+      item: {
+        type: "tool_call",
+        name: "Bash",
+        status: "done",
+        detail: { input: { command: "vs log decision 'Routine bookkeeping'" } },
+      },
+    },
+    { seqStart: 5, turnOwner: "rn-agent-2", turnEnd: true, item: { type: "assistant_message", text: "Ack." } },
+
+    // Turn 3: non-owner turn with structured needs-you stays uncollapsed
+    { seqStart: 6, turnOwner: "rn-agent-3", item: { type: "needs-you", text: "Owner decision needed" } },
+    { seqStart: 7, turnOwner: "rn-agent-3", turnEnd: true, item: { type: "assistant_message", text: "Waiting on owner." } },
+
+    // Turn 4: non-owner turn with fenced vs: callout stays uncollapsed
+    {
+      seqStart: 8,
+      turnOwner: "rn-agent-4",
+      turnEnd: true,
+      item: { type: "assistant_message", text: "Need approval:\n```vs:decision\nsummary: Approve?\n```" },
+    },
+  ];
+
+  const runs = computeBackstageRuns(entries, false, { hasVsFence, isFailedTool });
+
+  const collapsedRun = runs.get(entries[0]);
+  assert.ok(collapsedRun, "review-override-auth turn must collapse into backstage");
+  for (const idx of [0, 1, 2, 3, 4, 5]) {
+    assert.equal(runs.get(entries[idx]), collapsedRun, `entry ${idx} should be in the collapsed backstage run`);
+  }
+  assert.equal(collapsedRun.count, 2);
+
+  for (const idx of [6, 7, 8]) {
+    assert.equal(runs.has(entries[idx]), false, `entry ${idx} (needs-you / vs: callout) must stay uncollapsed`);
+  }
+});
+
 // ── 4. Scoped CSS contract for src/oneChat.css ────────────────────────────────
 
 test("src/oneChat.css scopes every selector under html[data-vibe=\"boring\"] with dark & light tokens", () => {
