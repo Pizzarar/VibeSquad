@@ -1,0 +1,676 @@
+// One Chat K1: file-locked per-team/lane commitment ledger (docs/PLAN_ONE_CHAT_CONTINUOUS.md).
+// Single source of truth for owner commitments, revision CAS, idempotent intake, holds,
+// supersession, and guarded ready_to_try transitions. Corrupt ledgers fail closed.
+import { randomBytes } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { withFileLock } from "./file-lock.mjs";
+import { writeFileAtomic } from "./brief-write.mjs";
+
+export const COMMITMENT_SCHEMA_VERSION = 1;
+export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work"]);
+export const COMMITMENT_STATES = Object.freeze([
+  "noted",
+  "claimed",
+  "building",
+  "ready_to_try",
+  "held",
+  "adopted",
+  "superseded",
+]);
+export const TERMINAL_STATES = Object.freeze(["adopted", "superseded"]);
+export const RELEASE_TARGET_STATES = Object.freeze(["noted", "claimed", "building", "ready_to_try"]);
+export const ALLOWED_TRANSITIONS = Object.freeze({
+  noted: Object.freeze(["claimed", "building", "held", "superseded"]),
+  claimed: Object.freeze(["building", "held", "superseded"]),
+  building: Object.freeze(["ready_to_try", "held", "superseded"]),
+  ready_to_try: Object.freeze(["building", "held", "adopted", "superseded"]),
+  held: Object.freeze(["noted", "claimed", "building", "ready_to_try", "superseded"]),
+  adopted: Object.freeze([]),
+  superseded: Object.freeze([]),
+});
+
+export const MAX_TITLE_LENGTH = 120;
+const MAX_META_LENGTH = 500;
+const MAX_REF_LENGTH = 200;
+export const COMMITMENT_ID_RE = /^cmt_[0-9a-z]+_[0-9a-f]{6}$/;
+const LANE_PART_RE = /^[a-z0-9_-]+$/;
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const ISO_UTC_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/;
+
+export const COMMITMENT_ERROR_CODES = Object.freeze({
+  INVALID: "COMMITMENT_INVALID",
+  NOT_FOUND: "COMMITMENT_NOT_FOUND",
+  IMMUTABLE: "COMMITMENT_IMMUTABLE",
+  INVALID_TRANSITION: "COMMITMENT_INVALID_TRANSITION",
+  REVISION_MISMATCH: "COMMITMENT_REVISION_MISMATCH",
+  CORRUPT: "COMMITMENT_CORRUPT",
+});
+
+export class CommitmentError extends Error {
+  constructor(message, code = COMMITMENT_ERROR_CODES.INVALID, statusCode = 400, details = undefined) {
+    super(message);
+    this.name = "CommitmentError";
+    this.code = code;
+    this.statusCode = statusCode;
+    this.status = statusCode;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+function fail(message, code = COMMITMENT_ERROR_CODES.INVALID, statusCode = 400, details = undefined) {
+  throw new CommitmentError(message, code, statusCode, details);
+}
+
+const lower = (v) => String(v ?? "").trim().toLowerCase();
+
+function resolveScope(scope, opts) {
+  if (!scope || typeof scope !== "object" || Array.isArray(scope)) {
+    fail("Invalid commitment scope");
+  }
+  const teamId = lower(scope.teamId);
+  const laneId = lower(scope.laneId);
+  if (!LANE_PART_RE.test(teamId) || !LANE_PART_RE.test(laneId)) {
+    fail("Invalid teamId or laneId");
+  }
+  const rootDir = scope.rootDir ?? scope.baseHome ?? opts?.rootDir ?? opts?.baseHome
+    ?? process.env.VIBESQUAD_HOME ?? join(homedir(), ".vibesquad");
+  if (typeof rootDir !== "string" || !rootDir.trim()) {
+    fail("Invalid commitment ledger root");
+  }
+  const dir = join(rootDir, "commitments");
+  const file = join(dir, `${teamId}.${laneId}.json`);
+  return { teamId, laneId, rootDir, dir, file };
+}
+
+export function commitmentLedgerPath(scope, opts) {
+  return resolveScope(scope, opts).file;
+}
+
+function checkLedgerPath(file) {
+  const dir = dirname(file);
+  for (const p of [dir, file]) {
+    const stat = lstatSync(p, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink() || (p === file && stat && !stat.isFile())) {
+      fail("Invalid commitment ledger path", COMMITMENT_ERROR_CODES.CORRUPT, 409);
+    }
+  }
+}
+
+function checkTimestamp(value, label = "timestamp") {
+  if (typeof value !== "string" || !ISO_UTC_RE.test(value)) {
+    fail(`Invalid ${label}`);
+  }
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0, 19) !== value.slice(0, 19)) {
+    fail(`Invalid ${label}`);
+  }
+}
+
+function normalizeText(value, name, max, { required = true } = {}) {
+  if (value === undefined) {
+    if (required) fail(`${name} is required`);
+    return undefined;
+  }
+  if (typeof value !== "string") fail(`${name} must be a string`);
+  const trimmed = value.trim();
+  if (required && !trimmed) fail(`${name} must be a non-empty string`);
+  if (trimmed.length > max) fail(`${name} must be at most ${max} characters`);
+  return trimmed;
+}
+
+function normalizeOptionalString(value, name, max) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") fail(`${name} must be a string`);
+  const trimmed = value.trim();
+  if (!trimmed) fail(`${name} must be a non-empty string`);
+  if (trimmed.length > max) fail(`${name} must be at most ${max} characters`);
+  return trimmed;
+}
+
+function normalizeSha(value, { allowNull = false } = {}) {
+  if (value === undefined) return undefined;
+  if (allowNull && value === null) return null;
+  if (typeof value !== "string" || !SHA_RE.test(value.trim())) {
+    fail("Invalid git sha");
+  }
+  return value.trim().toLowerCase();
+}
+
+export function shasMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const x = a.trim().toLowerCase();
+  const y = b.trim().toLowerCase();
+  if (!SHA_RE.test(x) || !SHA_RE.test(y)) return false;
+  if (x === y) return true;
+  return Math.min(x.length, y.length) >= 7 && (x.startsWith(y) || y.startsWith(x));
+}
+
+function checkId(id, name = "commitment id") {
+  if (typeof id !== "string" || !COMMITMENT_ID_RE.test(id)) {
+    fail(`Invalid ${name}`);
+  }
+  return id;
+}
+
+function generateId(existingIds, nowMs = Date.now()) {
+  const epoch = Math.max(0, Math.floor(nowMs)).toString(36);
+  let id;
+  do {
+    id = `cmt_${epoch}_${randomBytes(3).toString("hex")}`;
+  } while (existingIds.has(id));
+  return id;
+}
+
+function sourceKey(sourceMsgId, sourceIndex) {
+  return `${sourceMsgId}\0${sourceIndex}`;
+}
+
+function validateCommitment(record) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    fail("Invalid commitment record");
+  }
+  checkId(record.id);
+  if (!COMMITMENT_KINDS.includes(record.kind)) fail("Invalid commitment kind");
+  normalizeText(record.title, "title", MAX_TITLE_LENGTH, { required: true });
+  if (!COMMITMENT_STATES.includes(record.state)) fail("Invalid commitment state");
+  if (!Number.isSafeInteger(record.revision) || record.revision < 1) fail("Invalid commitment revision");
+  if (!Number.isSafeInteger(record.buildRevision) || record.buildRevision < 0 || record.buildRevision > record.revision) {
+    fail("Invalid commitment buildRevision");
+  }
+  normalizeText(record.sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
+  if (!Number.isSafeInteger(record.sourceIndex) || record.sourceIndex < 0) fail("Invalid sourceIndex");
+  checkTimestamp(record.createdAt, "createdAt");
+  checkTimestamp(record.updatedAt, "updatedAt");
+
+  if (record.waitReason !== undefined) normalizeOptionalString(record.waitReason, "waitReason", MAX_META_LENGTH);
+  if (record.waitNext !== undefined) normalizeOptionalString(record.waitNext, "waitNext", MAX_META_LENGTH);
+  if (record.workId !== undefined) normalizeOptionalString(record.workId, "workId", MAX_REF_LENGTH);
+  if (record.ref !== undefined) normalizeOptionalString(record.ref, "ref", MAX_REF_LENGTH);
+  if (record.sha !== undefined) normalizeSha(record.sha);
+  if (record.previewRef !== undefined) normalizeOptionalString(record.previewRef, "previewRef", MAX_REF_LENGTH);
+
+  if (record.state === "superseded") {
+    checkId(record.supersededBy, "supersededBy");
+    if (record.supersededBy === record.id) fail("Commitment cannot supersede itself");
+  } else if (record.supersededBy !== undefined) {
+    fail("supersededBy is only valid when state is superseded");
+  }
+
+  if (record.state === "ready_to_try" && record.buildRevision !== record.revision) {
+    fail("ready_to_try commitment must have current buildRevision");
+  }
+
+  if (record.state === "held") {
+    if (record.heldFrom !== undefined && !RELEASE_TARGET_STATES.includes(record.heldFrom)) {
+      fail("Invalid heldFrom state");
+    }
+  } else if (record.heldFrom !== undefined) {
+    fail("heldFrom is only valid when state is held");
+  }
+}
+
+function validateDocument(doc, teamId, laneId) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    fail("Invalid ledger document");
+  }
+  if (doc.schemaVersion !== COMMITMENT_SCHEMA_VERSION || doc.teamId !== teamId || doc.laneId !== laneId) {
+    fail("Invalid ledger header");
+  }
+  if (!Array.isArray(doc.commitments)) fail("Invalid commitments list");
+  if (doc.commitments.length > 0 || doc.updatedAt !== "") {
+    checkTimestamp(doc.updatedAt, "updatedAt");
+  }
+  const seenIds = new Set();
+  const seenSources = new Set();
+  for (const record of doc.commitments) {
+    validateCommitment(record);
+    if (seenIds.has(record.id)) fail("Duplicate commitment id");
+    seenIds.add(record.id);
+    const sk = sourceKey(record.sourceMsgId, record.sourceIndex);
+    if (seenSources.has(sk)) fail("Duplicate sourceMsgId+sourceIndex");
+    seenSources.add(sk);
+  }
+  for (const record of doc.commitments) {
+    if (record.supersededBy !== undefined && !seenIds.has(record.supersededBy)) {
+      fail("supersededBy references unknown commitment");
+    }
+  }
+}
+
+function emptyDocument(teamId, laneId) {
+  return {
+    schemaVersion: COMMITMENT_SCHEMA_VERSION,
+    teamId,
+    laneId,
+    updatedAt: "",
+    commitments: [],
+  };
+}
+
+function corruptError(cause) {
+  return new CommitmentError(
+    `Corrupt commitment ledger: ${cause?.message ?? "unreadable"}`,
+    COMMITMENT_ERROR_CODES.CORRUPT,
+    409,
+  );
+}
+
+export function readLedger(scope, opts) {
+  const { teamId, laneId, file } = resolveScope(scope, opts);
+  checkLedgerPath(file);
+  let raw;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return emptyDocument(teamId, laneId);
+    if (err?.code === "EISDIR") throw corruptError(err);
+    throw err;
+  }
+  let doc;
+  try {
+    doc = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    validateDocument(doc, teamId, laneId);
+  } catch (err) {
+    throw corruptError(err);
+  }
+  return doc;
+}
+
+async function mutateLedger(scope, opts, edit) {
+  const { teamId, laneId, file } = resolveScope(scope, opts);
+  checkLedgerPath(file);
+  const lockOpts = opts?.lockOpts ?? {};
+  return withFileLock(file, (lock) => {
+    let raw = null;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch (err) {
+      if (err?.code === "EISDIR") throw corruptError(err);
+      if (err?.code !== "ENOENT") throw err;
+    }
+    let doc;
+    if (raw === null) {
+      doc = emptyDocument(teamId, laneId);
+    } else {
+      try {
+        doc = JSON.parse(raw.replace(/^\uFEFF/, ""));
+        validateDocument(doc, teamId, laneId);
+      } catch (err) {
+        throw corruptError(err);
+      }
+    }
+    const nowMs = opts?.nowMs ?? Date.now();
+    const now = new Date(nowMs).toISOString();
+    const result = edit(doc, { now, nowMs });
+    if (result?.dirty !== false) {
+      doc.updatedAt = now;
+      validateDocument(doc, teamId, laneId);
+      lock.assertOwned();
+      writeFileAtomic(file, JSON.stringify(doc, null, 2) + "\n");
+    }
+    return result;
+  }, lockOpts);
+}
+
+function findOrThrow(commitments, id) {
+  checkId(id);
+  const record = commitments.find((c) => c.id === id);
+  if (!record) fail(`Commitment not found: ${id}`, COMMITMENT_ERROR_CODES.NOT_FOUND, 404);
+  return record;
+}
+
+function assertMutable(record) {
+  if (TERMINAL_STATES.includes(record.state)) {
+    fail(
+      `Commitment ${record.id} is immutable in state ${record.state}`,
+      COMMITMENT_ERROR_CODES.IMMUTABLE,
+      409,
+      { id: record.id, state: record.state },
+    );
+  }
+}
+
+function assertExpectedRevision(record, expectedRevision) {
+  if (expectedRevision === undefined) return;
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+    fail("expectedRevision must be a positive integer");
+  }
+  if (record.revision !== expectedRevision) {
+    fail(
+      `Commitment ${record.id} revision mismatch: expected ${expectedRevision}, got ${record.revision}`,
+      COMMITMENT_ERROR_CODES.REVISION_MISMATCH,
+      409,
+      { id: record.id, expectedRevision, actualRevision: record.revision },
+    );
+  }
+}
+
+function applyOptionalMeta(record, patch) {
+  if (!patch || typeof patch !== "object") return;
+  const specs = [
+    ["waitReason", MAX_META_LENGTH],
+    ["waitNext", MAX_META_LENGTH],
+    ["workId", MAX_REF_LENGTH],
+    ["ref", MAX_REF_LENGTH],
+    ["previewRef", MAX_REF_LENGTH],
+  ];
+  for (const [field, max] of specs) {
+    if (!(field in patch)) continue;
+    const value = normalizeOptionalString(patch[field], field, max);
+    if (value === null) delete record[field];
+    else if (value !== undefined) record[field] = value;
+  }
+  if ("sha" in patch) {
+    const sha = normalizeSha(patch.sha, { allowNull: true });
+    if (sha === null) delete record.sha;
+    else if (sha !== undefined) record.sha = sha;
+  }
+}
+
+/**
+ * Idempotently add a commitment keyed by (sourceMsgId, sourceIndex).
+ * Replaying the same (sourceMsgId, sourceIndex) returns the existing record with created: false.
+ */
+export async function addCommitment(scope, input, opts = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    fail("Invalid commitment input");
+  }
+  if (!COMMITMENT_KINDS.includes(input.kind)) fail(`Invalid commitment kind: ${input.kind}`);
+  const title = normalizeText(input.title, "title", MAX_TITLE_LENGTH, { required: true });
+  const sourceMsgId = normalizeText(input.sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
+  if (!Number.isSafeInteger(input.sourceIndex) || input.sourceIndex < 0) {
+    fail("sourceIndex must be a non-negative integer");
+  }
+
+  const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
+    const existing = doc.commitments.find(
+      (c) => c.sourceMsgId === sourceMsgId && c.sourceIndex === input.sourceIndex,
+    );
+    if (existing) {
+      return { commitment: structuredClone(existing), created: false, dirty: false };
+    }
+    const existingIds = new Set(doc.commitments.map((c) => c.id));
+    const record = {
+      id: generateId(existingIds, nowMs),
+      kind: input.kind,
+      title,
+      state: "noted",
+      revision: 1,
+      sourceMsgId,
+      sourceIndex: input.sourceIndex,
+      buildRevision: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    applyOptionalMeta(record, input);
+    doc.commitments.push(record);
+    return { commitment: structuredClone(record), created: true };
+  });
+  return { commitment: res.commitment, created: res.created };
+}
+
+export function getCommitment(scope, id, opts) {
+  checkId(id);
+  const doc = readLedger(scope, opts);
+  const found = doc.commitments.find((c) => c.id === id);
+  return found ? structuredClone(found) : null;
+}
+
+function asSet(val) {
+  if (val === undefined) return null;
+  return new Set(Array.isArray(val) ? val : [val]);
+}
+
+export function listCommitments(scope, filter = {}, opts) {
+  const doc = readLedger(scope, opts);
+  const states = asSet(filter.state);
+  const kinds = asSet(filter.kind);
+  let items = doc.commitments;
+  if (states) items = items.filter((c) => states.has(c.state));
+  if (kinds) items = items.filter((c) => kinds.has(c.kind));
+  if (filter.sourceMsgId !== undefined) {
+    items = items.filter((c) => c.sourceMsgId === filter.sourceMsgId);
+  }
+  if (filter.workId !== undefined) {
+    items = items.filter((c) => c.workId === filter.workId);
+  }
+  if (filter.open === true || filter.includeTerminal === false) {
+    items = items.filter((c) => !TERMINAL_STATES.includes(c.state));
+  } else if (filter.open === false) {
+    items = items.filter((c) => TERMINAL_STATES.includes(c.state));
+  }
+  if (filter.limit !== undefined) {
+    if (!Number.isSafeInteger(filter.limit) || filter.limit < 0) fail("Invalid list limit");
+    items = items.slice(0, filter.limit);
+  }
+  return structuredClone(items);
+}
+
+/**
+ * Transition a commitment through non-guarded states (claimed, building, held, adopted).
+ * Use markReady() for ready_to_try and supersedeCommitment() for superseded.
+ */
+export async function transitionCommitment(scope, id, nextState, patch = {}, opts = {}) {
+  if (!COMMITMENT_STATES.includes(nextState)) fail(`Invalid target state: ${nextState}`);
+  if (nextState === "ready_to_try") {
+    fail("Use markReady() to transition to ready_to_try", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+  }
+  if (nextState === "superseded") {
+    fail("Use supersedeCommitment() to transition to superseded", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+  }
+
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    assertMutable(record);
+    assertExpectedRevision(record, patch.expectedRevision ?? opts.expectedRevision);
+    const allowed = ALLOWED_TRANSITIONS[record.state] ?? [];
+    if (!allowed.includes(nextState)) {
+      fail(
+        `Invalid transition from ${record.state} to ${nextState}`,
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, from: record.state, to: nextState },
+      );
+    }
+    if (nextState === "held") {
+      record.heldFrom = record.state;
+    } else if (record.state === "held") {
+      delete record.heldFrom;
+    }
+    record.state = nextState;
+    if (nextState === "building") {
+      record.buildRevision = record.revision;
+    }
+    applyOptionalMeta(record, patch);
+    record.updatedAt = now;
+    return { commitment: structuredClone(record) };
+  });
+  return { commitment: res.commitment };
+}
+
+/**
+ * Record an owner revision on a mutable commitment (bumps revision by +1).
+ * If currently ready_to_try, demotes to building so stale builds cannot remain ready.
+ */
+export async function reviseCommitment(scope, id, patch = {}, opts = {}) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    fail("Invalid revision patch");
+  }
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    assertMutable(record);
+    assertExpectedRevision(record, patch.expectedRevision ?? opts.expectedRevision);
+    if (patch.title !== undefined) {
+      record.title = normalizeText(patch.title, "title", MAX_TITLE_LENGTH, { required: true });
+    }
+    if (patch.kind !== undefined) {
+      if (!COMMITMENT_KINDS.includes(patch.kind)) fail(`Invalid commitment kind: ${patch.kind}`);
+      record.kind = patch.kind;
+    }
+    applyOptionalMeta(record, patch);
+    record.revision += 1;
+    if (record.state === "ready_to_try") {
+      record.state = "building";
+    }
+    record.updatedAt = now;
+    return { commitment: structuredClone(record) };
+  });
+  return { commitment: res.commitment };
+}
+
+export async function holdCommitment(scope, id, patch = {}, opts = {}) {
+  return transitionCommitment(scope, id, "held", patch, opts);
+}
+
+export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    assertMutable(record);
+    assertExpectedRevision(record, patch.expectedRevision ?? opts.expectedRevision);
+    if (record.state !== "held") {
+      fail(
+        `Cannot release commitment ${record.id} from state ${record.state}`,
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, state: record.state },
+      );
+    }
+    let target = patch.state ?? record.heldFrom ?? "noted";
+    if (!RELEASE_TARGET_STATES.includes(target)) {
+      fail(
+        `Invalid release target state: ${target}`,
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, to: target },
+      );
+    }
+    // Never release back into ready_to_try if the commitment was revised while held.
+    if (target === "ready_to_try" && record.buildRevision !== record.revision) {
+      target = "building";
+    }
+    delete record.heldFrom;
+    record.state = target;
+    if (target === "building") {
+      record.buildRevision = record.revision;
+    }
+    applyOptionalMeta(record, patch);
+    record.updatedAt = now;
+    return { commitment: structuredClone(record) };
+  });
+  return { commitment: res.commitment };
+}
+
+/**
+ * Supersede commitment `id` with `byId`: bumps revision on `id`, links supersededBy,
+ * and transitions `id` to terminal state `superseded`.
+ */
+export async function supersedeCommitment(scope, id, byId, opts = {}) {
+  checkId(id, "id");
+  checkId(byId, "byId");
+  if (id === byId) fail("Commitment cannot supersede itself");
+
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    assertMutable(record);
+    assertExpectedRevision(record, opts.expectedRevision);
+    const replacement = findOrThrow(doc.commitments, byId);
+    if (replacement.state === "superseded") {
+      fail(
+        `Replacement commitment ${byId} is already superseded`,
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id, byId },
+      );
+    }
+    delete record.heldFrom;
+    record.state = "superseded";
+    record.supersededBy = byId;
+    record.revision += 1;
+    record.updatedAt = now;
+    return { commitment: structuredClone(record) };
+  });
+  return { commitment: res.commitment };
+}
+
+/**
+ * Guarded transition to ready_to_try.
+ * Only succeeds when state === "building" AND buildRevision === revision AND stamp matches.
+ * - Immutable states (adopted/superseded) throw COMMITMENT_IMMUTABLE.
+ * - Other non-building states throw COMMITMENT_INVALID_TRANSITION.
+ * - While building, a stale buildRevision or mismatched stamp refuses cleanly and leaves state === "building".
+ */
+export async function markReady(scope, id, input, opts = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    fail("Invalid markReady input");
+  }
+  const { buildRevision, currentStampCommit, sha, previewRef } = input;
+  if (!Number.isSafeInteger(buildRevision) || buildRevision < 0) {
+    fail("buildRevision must be a non-negative integer");
+  }
+  const normalizedSha = sha !== undefined ? normalizeSha(sha) : undefined;
+  const normalizedPreviewRef = previewRef !== undefined
+    ? normalizeOptionalString(previewRef, "previewRef", MAX_REF_LENGTH)
+    : undefined;
+
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    assertMutable(record);
+    assertExpectedRevision(record, opts.expectedRevision);
+    if (record.state !== "building") {
+      fail(
+        `Cannot markReady commitment ${record.id} from state ${record.state}`,
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, state: record.state },
+      );
+    }
+    if (buildRevision !== record.revision) {
+      return { ready: false, reason: "stale_revision", commitment: structuredClone(record), dirty: false };
+    }
+    const targetSha = normalizedSha ?? record.sha;
+    if (record.sha && normalizedSha && !shasMatch(record.sha, normalizedSha)) {
+      return { ready: false, reason: "stamp_mismatch", commitment: structuredClone(record), dirty: false };
+    }
+    if (!targetSha || typeof currentStampCommit !== "string" || !shasMatch(targetSha, currentStampCommit)) {
+      return { ready: false, reason: "stamp_mismatch", commitment: structuredClone(record), dirty: false };
+    }
+    record.state = "ready_to_try";
+    record.buildRevision = buildRevision;
+    record.sha = targetSha;
+    if (normalizedPreviewRef !== undefined) {
+      if (normalizedPreviewRef === null) delete record.previewRef;
+      else record.previewRef = normalizedPreviewRef;
+    }
+    record.updatedAt = now;
+    return { ready: true, commitment: structuredClone(record) };
+  });
+  return res.ready
+    ? { ready: true, commitment: res.commitment }
+    : { ready: false, reason: res.reason, commitment: res.commitment };
+}
+
+export async function adoptCommitment(scope, id, opts = {}) {
+  return transitionCommitment(scope, id, "adopted", {}, opts);
+}
+
+/** Convenience bound handle for a single (teamId, laneId) ledger. */
+export function openCommitmentLedger(scope, defaultOpts = {}) {
+  const merged = (opts) => (opts ? { ...defaultOpts, ...opts } : defaultOpts);
+  return {
+    path: commitmentLedgerPath(scope, defaultOpts),
+    read: (opts) => readLedger(scope, merged(opts)),
+    add: (input, opts) => addCommitment(scope, input, merged(opts)),
+    get: (id, opts) => getCommitment(scope, id, merged(opts)),
+    list: (filter, opts) => listCommitments(scope, filter, merged(opts)),
+    transition: (id, nextState, patch, opts) => transitionCommitment(scope, id, nextState, patch, merged(opts)),
+    revise: (id, patch, opts) => reviseCommitment(scope, id, patch, merged(opts)),
+    hold: (id, patch, opts) => holdCommitment(scope, id, patch, merged(opts)),
+    release: (id, patch, opts) => releaseCommitment(scope, id, patch, merged(opts)),
+    supersede: (id, byId, opts) => supersedeCommitment(scope, id, byId, merged(opts)),
+    markReady: (id, input, opts) => markReady(scope, id, input, merged(opts)),
+    adopt: (id, opts) => adoptCommitment(scope, id, merged(opts)),
+  };
+}
