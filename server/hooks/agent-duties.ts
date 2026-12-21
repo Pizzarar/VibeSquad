@@ -5095,7 +5095,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if (risk?.elevated && risk.tip && reviewWriter) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
-          for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          // idea-3162/3148: a narrowed delta keeps its range label, so verifyReview never takes it as a full-promise attestation.
+          if (!risk.narrowed) for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
           if (waived) {
@@ -5107,7 +5108,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             });
           }
           const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
-          next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+          next.systemPrompt = risk.narrowed
+            ? `${next.systemPrompt ?? ""}\n${duty} review of the delta ${risk.range.join(" ")}. Review every commit in it, merges included. This is not a full-promise verdict. Report the individual tip in your verdict.`
+            : `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
         }

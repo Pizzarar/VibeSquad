@@ -30,29 +30,62 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   }
   if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
   const historicalRef = expectedTip ? labels["vs.review-base"] : reviewRangeBaseOf(labels);
-  const { base, range } = await reviewScope(cwd, tip, historicalRef);
+  const scope = await reviewScope(cwd, tip, historicalRef);
+  // idea-3162/3148: admission only. vs verdict (expectedTip) always rechecks the full promise.
+  const delta = expectedTip ? null : await deltaReviewRange(cwd, labels, tip);
+  const narrowed = Boolean(delta && (delta.base !== scope.base || delta.tip !== tip));
+  const base = narrowed ? delta.base : scope.base;
+  const range = narrowed ? [`${delta.base}..${delta.tip}`] : scope.range;
   let names = "";
   if (elevateOnPaths) {
-    if (!base) {
-      // No mainline to compare against. Include deletions too, never let an
-      // unavailable fork point turn an elevated change into ordinary work.
-      names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
-    } else if (range.length > 1) {
-      // Inspect unit changes relative to clean merges. Combined diffs miss
-      // resolutions that discard an upstream change by taking one parent.
-      const paths = (...flags) => git("log", "--format=", "--name-only", "-z", "--no-renames", ...flags, ...range, "--");
-      const changes = await paths("--max-parents=2", "--remerge-diff");
-      // Git cannot remerge octopus merges. Include their full parent diffs.
-      const octopus = await paths("--min-parents=3", "--diff-merges=separate");
-      names = changes == null || octopus == null ? null : changes + octopus;
-    } else {
-      names = await git("diff", "--name-only", "-z", "--no-renames", ...range, "--");
+    names = narrowed ? await git("diff", "--name-only", "-z", "--no-renames", ...range, "--") : await changedPaths(scope.base, scope.range);
+    // A narrower delta never lowers the risk of the branch it sits on.
+    if (narrowed && names != null && scope.base && delta.tip === tip) {
+      const branchNames = await changedPaths(scope.base, scope.range);
+      names = branchNames == null ? null : names + branchNames;
     }
     if (names == null) throw new Error("Cannot inspect Review paths");
   }
   const risk = reviewRisk(names ? names.split("\0").filter(Boolean) : [], labels);
   if (risk.elevated && !base) throw new Error("Tier A requires a verifiable full branch base");
-  return { ...risk, base, tip, branch, range };
+  return { ...risk, base, tip: narrowed ? delta.tip : tip, branch, range, ...(narrowed ? { narrowed: true } : {}) };
+
+  async function changedPaths(base, range) {
+    // No mainline to compare against. Include deletions too, never let an
+    // unavailable fork point turn an elevated change into ordinary work.
+    if (!base) return git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
+    if (range.length === 1) return git("diff", "--name-only", "-z", "--no-renames", ...range, "--");
+    // Inspect unit changes relative to clean merges. Combined diffs miss
+    // resolutions that discard an upstream change by taking one parent.
+    const paths = (...flags) => git("log", "--format=", "--name-only", "-z", "--no-renames", ...flags, ...range, "--");
+    const changes = await paths("--max-parents=2", "--remerge-diff");
+    // Git cannot remerge octopus merges. Include their full parent diffs.
+    const octopus = await paths("--min-parents=3", "--diff-merges=separate");
+    return changes == null || octopus == null ? null : changes + octopus;
+  }
+}
+
+/**
+ * idea-3162/3148: the labelled reviewRange base..tip, or null (keep the full-branch scope). Allowlist: one range value
+ * (aliases must agree), both ends resolve to commits, base is a strict ancestor of the end, and the end is the reviewed
+ * branch tip or already on origin/master (post-merge delta). Writer evidence then covers every commit in the range,
+ * merges included, through promiseWriterEvidence: no commit class is exempt from provenance.
+ */
+export async function deltaReviewRange(cwd, labels, branchTip, git = (...args) => defaultGit(cwd, args)) {
+  const values = [...new Set(REVIEW_RANGE_LABEL_KEYS.map(key => String(labels?.[key] ?? "").trim()).filter(Boolean))];
+  if (values.length !== 1) return null;
+  const refs = values[0].split("..");
+  if (refs.length > 2 || !refs.every(ref => /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/.test(ref))) return null;
+  const resolve = async ref => (await git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`))?.trim() ?? "";
+  const base = await resolve(refs[0]);
+  const tip = refs.length === 2 ? await resolve(refs[1]) : branchTip;
+  if (![base, tip].every(sha => /^[0-9a-f]{40,64}$/.test(sha)) || base === tip) return null;
+  if (await git("merge-base", "--is-ancestor", base, tip) !== "") return null;
+  if (tip !== branchTip) {
+    const origin = await resolve("refs/remotes/origin/master");
+    if (!origin || await git("merge-base", "--is-ancestor", tip, origin) !== "") return null;
+  }
+  return { base, tip };
 }
 
 async function describeUnexplained(cwd, commits, runs, stakes) {
