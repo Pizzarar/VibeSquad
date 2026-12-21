@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { fetchLeaveDigest } from "./leaveDigest";
-import { type SchedulerStatus, formatTokens } from "./shellV2Logic";
+import { type SchedulerStatus, formatTokens, hasRecordedSpend } from "./shellV2Logic";
 import { recordedTokensPerMinute, tokenSample, transportMetrics, type TokenSample } from "./shellV2TransportBarLogic";
 import { useNowTick } from "./useNowTick";
 import { saveKeepBuilding } from "./teams";
@@ -101,6 +101,7 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, ch
   }, [status, error, projectId]);
 
   const metrics = transportMetrics(status, projectId);
+  const recorded = hasRecordedSpend(status, projectId); // nothing recorded = no data: hide the readouts rather than show 0 / —
   const lit = rate === null ? 0 : Math.min(10, Math.ceil(rate / 2_000));
   const widthQuery = cockpit ? "(max-width: 60rem)" : "(max-width: 92rem)";
   const subscribe = useCallback((update: () => void) => subscribeToCompactMetrics(widthQuery, update), [widthQuery]);
@@ -111,17 +112,17 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, ch
   );
   const readouts = (
     <div className="shell-v2-transport-metrics" role="group" aria-label="Run metrics">
-      <span className="shell-v2-transport-rate" title="Scheduler-recorded tokens per minute between status reads">
+      {recorded && <span className="shell-v2-transport-rate" title="Scheduler-recorded tokens per minute between status reads">
         <span className="shell-v2-transport-vu" aria-hidden="true">
           {Array.from({ length: 10 }, (_, index) => <i key={index} data-lit={index < lit || undefined} />)}
         </span>
         <span>{rate === null ? "—" : formatTokens(rate)} tok/min</span>
-      </span>
-      <span className="shell-v2-transport-spend" title="Recorded scheduler spend and configured cap">
+      </span>}
+      {recorded && <span className="shell-v2-transport-spend" title="Recorded scheduler spend and configured cap">
         <span>{cockpit ? "" : "Spend "}{metrics.spendLabel}</span>
         {metrics.spendFraction !== null && <progress aria-label="Spend against cap" aria-valuetext={metrics.spendLabel}
           value={metrics.spendFraction} max={1} />}
-      </span>
+      </span>}
       <span className="shell-v2-transport-due" title={metrics.dueTitle}>
         <span className="shell-v2-transport-due-value"><span>{cockpit ? "Due" : "Next due"}</span>{" "}{metrics.dueAt
           ? <time dateTime={metrics.dueAt}>{metrics.dueLabel}</time> : "—"}</span>

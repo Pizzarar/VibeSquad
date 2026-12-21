@@ -117,7 +117,9 @@ for (const theme of ["dark", "light"]) {
         async function checkSpend(label) {
           const metrics = frame.getByText("Metrics", { exact: true });
           if (await metrics.isVisible()) await metrics.click();
-          await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
+          // No recorded spend is no data: the readout is hidden, not shown as zero or a dash.
+          if (label === null) await frame.locator(".shell-v2-transport-spend").waitFor({ state: "detached" });
+          else await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
           if (await metrics.isVisible()) await metrics.click();
         }
         await checkSpend("$313 / $600");
@@ -208,7 +210,7 @@ for (const theme of ["dark", "light"]) {
         await idleLane.getByRole("button").click();
         await idleLane.getByTestId("shell-v2-live-lane-inspector").waitFor();
         await idleLane.getByTestId("shell-v2-live-lane-open").waitFor();
-        await checkSpend("—");
+        await checkSpend(null);
         await shot("v2-empty");
         await idleLane.getByTestId("shell-v2-live-lane-open").click();
         await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });

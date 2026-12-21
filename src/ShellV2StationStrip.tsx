@@ -207,7 +207,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
               }}>
               <StationArt item={item} />
               {item.label}
-              {item.id === "direction" && direction.count > 0 && <span className="shell-v2-decide-count" aria-label={`${direction.count} open`}>{direction.count}</span>}
+              {item.id === "direction" && direction.count > 0 && <span className="shell-v2-decide-count" aria-label={`${direction.count} open in this project’s Direction queue`} title="Part of Decide that belongs to this project">{direction.count}</span>}
               {next && <i aria-hidden="true" />}
             </button>
             {reordering && <span className="shell-v2-station-move">
