@@ -274,10 +274,14 @@ test("usa-84 e2e (phone 390): Routing tab fits, tables scroll inside their box, 
     const widest = await page.locator('[data-testid="usage-routing-failover-row"]').evaluateAll((e) => Math.max(...e.map((x) => x.scrollWidth - x.clientWidth)));
     assert.ok(widest <= 1, `failover rows do not overflow (${widest})`);
     // usa-86 r3 M1: grid role labels stay on one line (no mid-word break)
-    const lh = await page.locator('[data-testid="usage-routing-grid-table"] tbody th[scope="row"]').evaluateAll((e) => e.map((x) => ({ t: x.textContent, h: x.getBoundingClientRect().height, lh: parseFloat(getComputedStyle(x).lineHeight) || 18 })));
+    // Measure the label's own text lines, not the th box: the row grows with its tallest cell (cost/turns sub-line wraps), so th height is not a line count.
+    const lh = await page.locator('[data-testid="usage-routing-grid-table"] tbody th[scope="row"]').evaluateAll((e) => e.map((x) => {
+      const r = document.createRange(); r.selectNodeContents(x);
+      const tops = new Set([...r.getClientRects()].map((q) => Math.round(q.top)));
+      return { t: x.textContent, lines: tops.size };
+    }));
     assert.ok(lh.length > 0);
-    const minH = Math.min(...lh.map((l) => l.h)); // the shortest label is a one-word, one-line row
-    for (const l of lh) assert.ok(l.h <= minH + 1, `grid label "${l.t}" is one line tall like the shortest label (${l.h}px vs ${minH}px)`);
+    for (const l of lh) assert.equal(l.lines, 1, `grid label "${l.t}" stays on one line (${l.lines} lines)`);
   } finally { await closeCtx(context); }
 });
 

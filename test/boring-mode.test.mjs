@@ -178,9 +178,11 @@ stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; 
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => [globalThis.__shellMode, mode => { globalThis.__shellMode = mode; }]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("shellV2Logic.mjs", `
+export const cockpitTrack = () => ({ slots: [] });
 export const exploringLanes = () => [];
 export const parseExploringLaneKey = () => null;
 export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
+stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
 stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
@@ -1660,7 +1662,7 @@ test("R4-6/R4-7: Ctrl+J routes through BoringAde; composer placeholder uses the 
   assert.match(app, /vs:boring-open-agent/);
   assert.match(ade, /BORING_OPEN_AGENT_EVENT/);
   assert.match(ade, /const openNeedsYou = \(row: NeedsYouRow\) => openAgentIn\(/);
-  assert.match(comp, /placeholder=\{compactOverlordChat \? "Steer Overlord" : `Message \$\{composerTargetName\(agent\)\}/);
+  assert.match(comp, /placeholder=\{\s*compactOverlordChat\s*\? "Steer Overlord"\s*: phoneChat\s*\? `Message \$\{phoneTargetName\(agent\)\}…`\s*: `Message \$\{composerTargetName\(agent\)\}/);
   assert.match(ade, /e\.type !== "metric"/);
 });
 

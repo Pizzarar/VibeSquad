@@ -289,6 +289,12 @@ function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot 
 }
 
 /** The scheduler has card states and recorded spend. Wave and day facts are optional. */
+/** The ONE predicate for which rows the Promise track shows and which are selectable: Promise slots (scheduled or proposed) hide the Live rows; Exploring rows need scheduled work. */
+export function trackMode(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {
+  const { slots } = cockpitTrack(status, projectId, proposals);
+  return { showSlots: slots.length > 0, hasScheduledWork: slots.some(slot => slot.state !== "proposed") };
+}
+
 export function cockpitTrack(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {
   const project = projectId ? status?.projects[projectId.toLowerCase()] : null;
   const wave = countOrNull(project?.waveNumber) || null;

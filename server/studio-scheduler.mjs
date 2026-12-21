@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
-import { laneWorkingDir } from "./brief-path.mjs";
+import { laneWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
 import { reviewFamilyOf } from "./review-writer.mjs";
 import { routeTierOf } from "./spawn-route.mjs";
@@ -10,13 +10,15 @@ import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, valida
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { assertAuthorizedPromise, isTargetSha } from "./proposals.mjs";
+import { assertAuthorizedPromise, isTargetSha, readLaneProposals } from "./proposals.mjs";
+import { readOpenUnitsSync, nextUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
 import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
-import { effectiveAgentRole, isLiveAgent } from "./identity.mjs";
-import { directionOf, isTeamAsleep, laneControllerOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { effectiveAgentRole, findLaneInRegistry, isLiveAgent, isRemovedLane } from "./identity.mjs";
+import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
+import { readJsonFileWithBom } from "./user-settings.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
@@ -40,6 +42,14 @@ function readJson(file, fallback) {
 export function teams(opts) {
   const file = privateTeamsFile(opts);
   return opts.teamsConfig ?? (file ? readJson(file, {}) : readTeamsConfig(opts.rootDir));
+}
+
+// Status is read-only: same registry as teams(), but a BOM teams.json is read as-is, never scrubbed back to disk.
+function readonlyTeams(opts) {
+  if (opts.teamsConfig || privateTeamsFile(opts)) return teams(opts);
+  const res = readJsonFileWithBom(resolveTeamsFilePath(opts.rootDir), { label: "teams.json", fallback: null, recordWarning: false, rewriteBom: false });
+  const data = res.data && typeof res.data === "object" ? res.data : {};
+  return { teams: Array.isArray(data.teams) ? data.teams : [], folders: foldersOf(data) };
 }
 
 export function readSchedulerState(opts = {}) {
@@ -204,15 +214,108 @@ export function projectPause(state, reg, project) {
   return { paused: reasons.length > 0, reasons };
 }
 
+// ---- Timeline projections (desk-timeline-reader): read-only, no writes, no locks, never throw. ----
+// ONE resolver for both: requested alias -> lane row (registry resolver) -> that row's checkout, carried forward with no
+// second lookup by lane name. A lane with no usable checkout, or malformed registry rows/paths, is skipped.
+const rows = v => (Array.isArray(v) ? v : []);
+// A lane that names its own checkout uses only that one (missing/invalid -> no checkout, lane skipped); the team's
+// paths serve only lanes that name none.
+function checkoutOf(team, lane, opts) {
+  if (opts.baseDir) return opts.baseDir;
+  if ((lane.paths != null && !Array.isArray(lane.paths)) || (team.paths != null && !Array.isArray(team.paths))) return null;
+  const own = [...rows(lane.paths), ...(lane.path != null ? [lane.path] : [])];
+  for (const p of own.length ? own : rows(team.paths)) {
+    try {
+      const full = typeof p === "string" && opts.rootDir ? resolveProjectPath(p, opts.rootDir) : null;
+      if (full) return full;
+    } catch { /* unusable path: try the next */ }
+  }
+  return null;
+}
+// Exact lane id wins; otherwise the registry's own lookup (alias, name, code) inside this Squad.
+function laneByFilter(cfg, team, query) {
+  const exact = resolveLane(cfg, team.id, query);
+  if (exact.kind === "found") return exact.lane;
+  return exact.kind === "missing" ? findLaneInRegistry(query, [team], team.id)?.lane ?? null : null;
+}
+function resolveScoped(cfg, opts) {
+  const out = [];
+  const teamRows = opts.project ? [resolveTeam(cfg, opts.project)].filter(r => r.kind === "found").map(r => r.team) : rows(cfg?.teams);
+  for (const t of teamRows) {
+    try {
+      const laneRows = opts.lane ? [laneByFilter(cfg, t, opts.lane)].filter(Boolean) : rows(t.lanes);
+      for (const l of laneRows) {
+        try {
+          const base = l && typeof l === "object" && !isRemovedLane(l) && checkoutOf(t, l, opts);
+          if (base) out.push({ team: t, lane: l, base });
+        } catch { /* skip this lane */ }
+      }
+    } catch { /* skip this team */ }
+  }
+  return out;
+}
+
+// Authorized Promises (assertAuthorizedPromise against the lane's real store; stale/revoked excluded). Creates no work rows.
+function listPromises(cfg, work, opts) {
+  const out = [];
+  const read = opts.readProposalsFn ?? readLaneProposals;
+  const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
+  for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
+    try {
+      const doc = read(t.id, l.id, opts.rootDir, base);
+      if (!doc || doc.unreadable) continue;
+      for (const proposal of rows(doc.proposals)) {
+        if (!proposal?.promise) continue;
+        const r = check(t.id, l.id, proposal.id, opts.rootDir, base);
+        if (!r?.authorized) continue;
+        // One snapshot: every field comes from the read that was authorized, never from the earlier listing read.
+        const p = r.proposal;
+        if (!p || p.id !== proposal.id || !p.promise) continue;
+        const revision = r.revision ?? p.revision;
+        // Work counts only for the authorized revision; a row with no authRevision never claims progress.
+        const workIds = work
+          .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && w.authRevision != null && String(w.authRevision) === String(revision) && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
+          .map(w => w.workId);
+        out.push({
+          project: t.id, lane: l.id, proposalId: p.id, title: p.title ?? null,
+          revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
+          kind: r.kind ?? p.promise.kind ?? null, spendingLimit: r.spendingLimit ?? p.promise.spendingLimit ?? null,
+          deadlineAt: r.deadlineAt ?? p.promise.deadlineAt ?? null,
+          state: workIds.length ? "in-progress" : "awaiting-start", workIds,
+        });
+      }
+    } catch { /* unreadable lane store: no entry */ }
+  }
+  return out;
+}
+
+// Next-up units per lane: docs/lanes/<lane>/TASKS.json open units, cap 5, keyed `<project>/<lane>`.
+const LANE_NEXT_CAP = 5;
+function listLaneNext(cfg, opts) {
+  const out = {};
+  for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
+    try {
+      const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
+      const units = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, nextUnitsOf).slice(0, LANE_NEXT_CAP)
+        .map(u => ({ id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo") }));
+      if (units.length) out[`${t.id}/${l.id}`] = units;
+    } catch { /* bad lane path: omitted */ }
+  }
+  return out;
+}
+const safely = (fn, empty) => { try { return fn(); } catch { return empty; } };
+
 export function schedulerStatus(opts = {}) {
   const { projects, work, events, pending, ownerChecks = [] } = readSchedulerState(opts);
-  const cfg = teams(opts);
+  const cfg = readonlyTeams(opts);
   const ids = opts.project ? [opts.project] : [...Object.keys(projects), ...(cfg.teams ?? []).map(t => t.id)];
   const controller = opts.project && opts.lane && laneControllerOf(opts.project, opts.lane, cfg);
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
+    promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
+    laneNext: safely(() => listLaneNext(cfg, opts), {}),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
     // Effects that need the owner (e.g. a legacy release with no frozen scope): one card each on status/Desk.
     ownerChecks: ownerChecks.filter(c => !opts.project || same(c.project, opts.project)),

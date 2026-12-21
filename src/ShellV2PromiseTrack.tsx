@@ -7,14 +7,14 @@ import { ProposalApplyCard } from "./ProposalApplyCard";
 import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import { resolveQuickBugsLane } from "./pins";
 import type { WaitingRow } from "./proposalsWaiting";
-import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
+import { cockpitTrack, trackMode, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
-const explorationStages = { captured: "Captured", exploring: "Exploring", authorized: "Authorized", unknown: "Stage unavailable" };
+export const explorationStages = { captured: "Captured", exploring: "Exploring", authorized: "Authorized", unknown: "Stage unavailable" };
 
 export function usePendingPromises(projectIds: readonly string[]) {
   const scope = projectIds.join("|");
@@ -124,6 +124,20 @@ export function ApprovalDialog({ slot, close, refresh }: { slot: ProposedSlot; c
 
 const laneUrgency = ["Needs you", "Running", "Error", "Idle"] as const;
 
+type LaneMembers = TeamView["lanes"][number]["members"];
+const liveLaneMembers = (members: LaneMembers) =>
+  members.filter(({ kind, agent }) => kind !== "old-lead" && !agent.archivedAt && !agent.archived);
+/** The one activity rule for a lane (any live Lead, Brainstorm or worker running). Track rows, Exploring rows and the Selected card all read it. */
+export const liveLaneRunning = (members: LaneMembers) =>
+  liveLaneMembers(members).some(({ agent }) => agent.status === "running");
+/** The one live-state rule for a lane: the track row, the Exploring row and the Selected card cannot disagree. */
+export function liveLaneState(members: LaneMembers): typeof laneUrgency[number] {
+  const live = liveLaneMembers(members);
+  if (live.some(countsAsNeedsYou)) return "Needs you";
+  if (liveLaneRunning(members)) return "Running";
+  return live.some(({ agent }) => agent.status === "error") ? "Error" : "Idle";
+}
+
 function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry[]>) {
   return views.flatMap(({ team, lanes }) => {
     if (team.id === UNASSIGNED.id) return [];
@@ -138,13 +152,12 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
     return lanes.flatMap(({ lane, lead, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
       if (lane.id === "_other" || definition.state === "removed" || isHiddenLane(team, definition)) return [];
-      const live = members.filter(({ kind, agent }) => kind !== "old-lead" && !agent.archivedAt && !agent.archived);
+      const live = liveLaneMembers(members);
       const blockers = live.filter(countsAsNeedsYou);
       const workers = live.filter(({ kind, agent }) => kind === "worker" && agent.status === "running");
-      const running = workers.length > 0 || live.some(({ kind, agent }) => kind === "lead" && agent.status === "running");
+      const running = liveLaneRunning(members);
       const errorAgents = live.filter(({ agent }) => agent.status === "error");
-      const state: typeof laneUrgency[number] = blockers.length ? "Needs you" : running ? "Running"
-        : errorAgents.length ? "Error" : "Idle";
+      const state = liveLaneState(members);
       const currentLead = lead && live.includes(lead) && lead.agent.status !== "closed" ? lead.agent : null;
       const job = currentLead?.labels?.job?.trim();
       const name = currentLead && agentDisplayName(currentLead, { hub: isHubLane(team, definition) });
@@ -200,20 +213,18 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
-  const hasScheduledWork = track.slots.some(slot => slot.state !== "proposed");
+  const { hasScheduledWork, showSlots } = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const activeExplorations = hasScheduledWork ? views.flatMap(({ team, lanes }) => {
     if (project && project.id.toLowerCase() !== team.id.toLowerCase()) return [];
     return lanes.flatMap(({ lane, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
       if (definition.state === "removed" || isHiddenLane(team, definition)) return [];
-      const running = members.some(member => member.kind !== "old-lead" && member.agent.status === "running" && !member.agent.archivedAt);
-      const state = members.some(countsAsNeedsYou) ? "Needs you" as const : running ? "Running" as const : null;
-      return state ? [{ projectId: team.id, laneId: lane.id, state }] : [];
+      const state = liveLaneState(members);
+      return state === "Needs you" || state === "Running" ? [{ projectId: team.id, laneId: lane.id, state }] : [];
     });
   }) : [];
   const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations) : [];
-  const showSlots = track.slots.length > 0;
   const liveLanes = owner && !showSlots ? liveLaneRows(project
     ? views.filter(({ team }) => team.id.toLowerCase() === project.id.toLowerCase())
     : awakeViews, projectLogs) : [];

@@ -5,6 +5,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { openUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams } from "./studio-scheduler.mjs";
 import { laneControllerOf, onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
@@ -29,8 +30,6 @@ export { effectiveAgentRole, isLiveAgent };
 export const IDLE_KICK_MIN = 10;
 export const IDLE_KICK_ESCALATE_MIN = 30;
 export const IDLE_KICK_TICK_MS = 60_000;
-// Allowlist: a unit is open work only in a live state. done/superseded/dropped/blocked/deferred/anything unknown is not.
-const OPEN_UNIT = new Set(["todo", "running", "ready", "open", "pending", "queued", "in-progress", "in_progress", "inprogress"]);
 export const IDLE_KICK_WORK_TTL_MS = 5 * 60_000;
 const LOG_TAIL_BYTES = 256 * 1024;
 const NEEDS_YOU_MAX_AGE_MS = 7 * 24 * 3_600_000;
@@ -55,8 +54,8 @@ export async function openTaskUnits(tasksPath) {
 
 async function openTaskItems(tasksPath) {
   const j = await readJsonAsync(tasksPath, {});
-  return (j.units ?? []).filter((u) => OPEN_UNIT.has(String(u.status ?? "todo").toLowerCase())).map(u => ({
-    text: `${u.id}${u.goal ? `: ${String(u.goal).slice(0, 100)}` : ""}`, unit: u,
+  return openUnitsOf(j).map(u => ({
+    text: `${u.id}${u.goal ? `: ${String(u.goal).slice(0, GOAL_MAX)}` : ""}`, unit: u,
   }));
 }
 
