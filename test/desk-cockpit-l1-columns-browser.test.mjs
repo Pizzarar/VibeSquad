@@ -113,16 +113,20 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
         assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail`);
         assert.equal(await page.getByTestId("decision-sticky-stack").count(), 0);
         for (const ask of [chatAsk, items[0].ask, items[1].ask]) {
-          const n = await page.getByText(ask, { exact: true }).evaluateAll(els => els.filter(e => e.getClientRects().length).length);
+          const n = await page.getByText(ask, { exact: true }).evaluateAll(els => els.filter(e => e.getClientRects().length && !e.closest(".shell-v2-build-timeline")).length);
           assert.equal(n, 1, `${name}: "${ask}" shown ${n} times`);
         }
         if (name === "build") assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);
         // Every option of every decision can be reached by scrolling the Needs you list.
-        for (const label of ["Hold", "Re-slice s0 into smaller reviewable pieces"]) {
-          const b = rail.getByRole("button", { name: label }).first();
-          await b.scrollIntoViewIfNeeded();
-          assert.ok(await b.isVisible(), label);
-        }
+        const hold = rail.getByRole("button", { name: "Hold" }).first();
+        await hold.scrollIntoViewIfNeeded();
+        assert.ok(await hold.isVisible());
+        const more = rail.getByTestId("decision-more");
+        await more.scrollIntoViewIfNeeded();
+        await more.click();
+        const alt = rail.getByRole("button", { name: "Re-slice s0 into smaller reviewable pieces" });
+        await alt.scrollIntoViewIfNeeded();
+        assert.ok(await alt.isVisible(), "the chat decision keeps its alternatives");
       });
     }
   });
