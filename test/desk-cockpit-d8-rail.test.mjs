@@ -31,8 +31,15 @@ test("project creation opens from the cockpit rail and Home for owners", { timeo
     assert.equal(await create.count(), 1);
     assert.equal(await create.getAttribute("data-testid"), "shell-v2-new-project-btn");
     assert.equal(await create.getAttribute("title"), "New project");
-    await create.click();
+    assert.equal(await create.getAttribute("aria-haspopup"), "dialog");
+    assert.equal(await create.textContent(), "+ New project");
+    await create.focus();
+    await page.keyboard.press("Enter");
     const modal = page.getByTestId("new-squad-name");
+    await modal.waitFor();
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await create.click();
     await modal.waitFor();
     await page.keyboard.press("Escape");
     await modal.waitFor({ state: "detached" });
@@ -232,5 +239,96 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     const attentionOnly = utilities.getByRole("link", { name: `Decide (${mainCount})`, exact: true });
     await attentionOnly.waitFor();
     assert.equal(await attentionOnly.locator(".shell-v2-rail-badge").innerText(), String(mainCount));
+  });
+});
+
+test("rail marks, badges, sleep treatment and new project action stay legible in both themes", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const registry = {
+      ...TEAMS_REGISTRY,
+      folders: [{ name: "Sleep", asleep: true }],
+      teams: [
+        ...TEAMS_REGISTRY.teams,
+        { id: "slimedrift", name: "SlimeDrift (Godot)", color: "#7be06a", lanes: [], paths: [] },
+        { id: "escape", name: "Escape From The Workshop", color: "#645fce", lanes: [], paths: [] },
+        { id: "studiosite", name: "Studio site", color: "#6cc4ff", folder: "Sleep", lanes: [], paths: [] },
+      ],
+    };
+    const items = [
+      ["vibesquad", 1],
+      ["slimedrift", 2],
+      ["studiosite", 1],
+    ].flatMap(([squad, count]) => Array.from({ length: count }, (_, n) => ({
+      id: `ny-polish-${squad}-${n}`, squad, lane: squad, source: "log",
+      ask: `Polish item ${squad} ${n}`, kind: "answer", ts: new Date().toISOString(),
+    })));
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme: "dark" },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
+      ],
+    });
+    const rail = page.getByRole("navigation", { name: "Projects", exact: true });
+    const active = rail.locator('[data-rail-project="vibesquad"][aria-current="true"]');
+    await active.waitFor();
+    const sleep = rail.getByRole("button", { name: /^Sleep folder/ });
+    await sleep.click();
+    const site = rail.getByRole("button", { name: /^Studio site, 1 need you, asleep$/ });
+    await site.waitFor();
+    const initial = rail.locator('[data-rail-project="escape"] .shell-v2-rail-initial');
+    assert.equal(await initial.textContent(), "E");
+    assert.match(await initial.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(95, 227, 192\).*inset|inset.*rgb\(95, 227, 192\)/);
+    assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).filter), "saturate(0.25)");
+    assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");
+    assert.equal(await rail.locator(".shell-v2-rail-folder[data-asleep]").evaluate(el => getComputedStyle(el).borderTopStyle), "dashed");
+
+    const create = rail.getByTestId("shell-v2-new-project-btn");
+    assert.equal(await create.textContent(), "+ New project");
+    assert.equal(await create.getAttribute("aria-haspopup"), "dialog");
+    const badge = active.locator(".shell-v2-rail-badge");
+    assert.ok(Number(await badge.textContent()) >= 1);
+    assert.deepEqual(await badge.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.color, style.borderTopColor, style.borderTopWidth];
+    }), ["rgb(245, 215, 110)", "rgb(14, 15, 29)", "rgb(14, 15, 29)", "2px"]);
+    assert.deepEqual(await create.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.borderTopColor, style.color, style.fontWeight];
+    }), ["rgb(42, 35, 80)", "rgb(185, 162, 255)", "rgb(185, 162, 255)", "700"]);
+    const logoPaths = rail.locator(".shell-v2-rail-logo path");
+    assert.deepEqual(await logoPaths.evaluateAll(nodes => nodes.slice(0, 2).map(node => getComputedStyle(node).fill)),
+      ["rgb(185, 162, 255)", "rgb(244, 240, 255)"]);
+
+    const shots = process.env.VS_TEST_RAIL_SHOTS;
+    if (shots) {
+      const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
+      if (await dismissLan.isVisible()) await dismissLan.click();
+      await page.screenshot({ path: join(shots, "cockpit-dark-2560x1369.png"), animations: "disabled" });
+      await rail.screenshot({ path: join(shots, "rail-dark.png"), animations: "disabled" });
+    }
+
+    await rail.getByRole("button", { name: "Light", exact: true }).click();
+    await rail.getByRole("button", { name: "Dark", exact: true }).waitFor();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+    assert.deepEqual(await badge.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.color, style.borderTopColor, style.borderTopWidth];
+    }), ["rgb(138, 90, 0)", "rgb(255, 255, 255)", "rgb(228, 225, 241)", "2px"]);
+    assert.deepEqual(await create.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.borderTopColor, style.color, style.fontWeight];
+    }), ["rgb(230, 222, 252)", "rgb(91, 63, 196)", "rgb(91, 63, 196)", "700"]);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(10, 122, 99\)/);
+    assert.deepEqual(await logoPaths.evaluateAll(nodes => nodes.slice(0, 2).map(node => getComputedStyle(node).fill)),
+      ["rgb(91, 63, 196)", "rgb(18, 16, 31)"]);
+    assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");
+    if (shots) {
+      await page.screenshot({ path: join(shots, "cockpit-light-2560x1369.png"), animations: "disabled" });
+      await rail.screenshot({ path: join(shots, "rail-light.png"), animations: "disabled" });
+    }
   });
 });
