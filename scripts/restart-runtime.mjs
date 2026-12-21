@@ -835,10 +835,21 @@ export async function settleUnprobed({ d, fetchHealth, step, last }) {
  * restart gets restart-feedback 'restart-done' in its lane log and a direct message, so it lifts the hold. Best effort:
  * a failed log/send is recorded in result.doneBroadcast, never turns a good restart into a failure.
  */
-async function doneBroadcast(d, outDir, result, step) {
+async function captureDoneBroadcast(d, outDir) {
   try {
     const coord = await d.coord();
     const chain = coord.deferralChain(outDir, { now: d.now() });
+    return { coord, chain, error: null };
+  } catch (e) {
+    return { coord: null, chain: null, error: e };
+  }
+}
+
+async function doneBroadcast(d, outDir, result, step, captured = null) {
+  try {
+    if (captured?.error) throw captured.error;
+    const coord = captured?.coord ?? await d.coord();
+    const chain = captured ? captured.chain : coord.deferralChain(outDir, { now: d.now() });
     if (!chain?.leads.length) return;
     const text = coord.doneText(new Date(d.now()).toISOString());
     const lanes = new Map(chain.leads.map((l) => [`${l.team}/${l.lane}`, l]));
@@ -1608,6 +1619,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     await reconcilePilotCommitments(det, d, result, step, agents, { baseHome: vsHome(env) });
 
     // 7. resume lost agents
+    let pendingDone = null;
     if (opts.resume) {
       // Only agents the restart lost: resuming the whole historic lost roster would wake hundreds of dead sessions.
       const targets = agents.filter((x) => x.status === 'lost' && (opts.resumeAllLost || (lostBefore && !lostBefore.has(x.id))));
@@ -1621,22 +1633,28 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       step('resumed lost agents', { count: result.resumedAgents.length, failed: result.resumedAgents.filter((x) => !x.ok).length });
       await verifyResumed(det, d, opts, result, step, fail);
       result.ok = result.errors.length === 0;
-      if (result.ok && !writeResult(false)) {
-        fail('write result', 'could not persist restart result before reprime/broadcast');
-        result.ok = false;
+      if (result.ok) {
+        pendingDone = await captureDoneBroadcast(d, outDir);
+        if (!writeResult(false)) {
+          fail('write result', 'could not persist restart result before reprime/broadcast');
+          result.ok = false;
+        }
       }
       if (result.ok) {
         await reprimePilotLeads(det, d, result, step, agents, { baseHome: vsHome(env) });
       }
     } else {
       result.ok = result.errors.length === 0;
-      if (result.ok && !writeResult(false)) {
-        fail('write result', 'could not persist restart result before broadcast');
-        result.ok = false;
+      if (result.ok) {
+        pendingDone = await captureDoneBroadcast(d, outDir);
+        if (!writeResult(false)) {
+          fail('write result', 'could not persist restart result before broadcast');
+          result.ok = false;
+        }
       }
     }
     if (result.ok) {
-      await doneBroadcast(d, outDir, result, step);
+      await doneBroadcast(d, outDir, result, step, pendingDone);
     }
   } catch (e) {
     if (e.message !== 'abort' && !result.errors.length) fail('restart', e);

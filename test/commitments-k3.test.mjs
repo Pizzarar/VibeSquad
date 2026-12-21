@@ -28,6 +28,7 @@ import {
 } from "../server/context-chips.mjs";
 import { createLeadHandoffCoordinator, laneChipsContext } from "../server/lead-handoff.mjs";
 import { reconcilePilotCommitments, restartRuntime } from "../scripts/restart-runtime.mjs";
+import { deferralChain } from "../server/restart-coord.mjs";
 
 function makeFixture(teamId = "vibesquad", laneId = "mod") {
   const rootDir = mkdtempSync(join(tmpdir(), "commitments-k3-"));
@@ -1265,7 +1266,7 @@ test("M2 regression (rn-f85cf0036248): restartRuntime gates reprimePilotLeads an
     writeFileSync(join(runtimeDir, "server", "serve.mjs"), "// stub\n", "utf8");
     writeFileSync(join(runtimeDir, "scripts", "runner.mjs"), "// stub\n", "utf8");
 
-    let coordCalls = 0;
+    let vsCalls = [];
     let nowMs = Date.parse("2026-12-21T03:30:00.000Z");
     const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_RUNNER_HOME: home, VIBESQUAD_RUNTIME_DIR: runtimeDir };
     const opts = {
@@ -1306,15 +1307,15 @@ test("M2 regression (rn-f85cf0036248): restartRuntime gates reprimePilotLeads an
         }
         return { status: 404, body: {} };
       },
-      coord: async () => {
-        coordCalls += 1;
-        return {
-          deferralChain: () => ({ leads: [{ team: "vibesquad", lane: "mod", leadId: "rn-lead-1" }] }),
-          doneText: () => "restart-done",
-          DONE_TEXT: "restart-done",
-        };
+      coord: async () => ({
+        deferralChain: () => ({ leads: [{ team: "vibesquad", lane: "mod", leadId: "rn-lead-1" }] }),
+        doneText: () => "restart-done",
+        DONE_TEXT: "restart-done",
+      }),
+      runVs: (args) => {
+        vsCalls.push(args);
+        return { ok: true };
       },
-      runVs: () => ({ ok: true }),
       writeFileSync: (file, data, enc) => {
         if (failResultWrite && String(file).includes("restart-")) {
           throw new Error("disk full");
@@ -1323,17 +1324,112 @@ test("M2 regression (rn-f85cf0036248): restartRuntime gates reprimePilotLeads an
       },
     };
     const result = await restartRuntime(opts, deps, env, () => {});
-    return { result, coordCalls };
+    return { result, vsCalls };
   };
 
   const failed = await runCase(true);
   assert.equal(failed.result.ok, false);
   assert.ok(failed.result.errors.some((e) => e.includes("write result")), "writeResult(false) failure must be recorded");
-  assert.equal(failed.coordCalls, 0, "doneBroadcast must not run when writeResult(false) fails");
+  assert.equal(failed.vsCalls.length, 0, "doneBroadcast must not send/log when writeResult(false) fails");
   assert.equal(failed.result.doneBroadcast, undefined);
   assert.equal(failed.result.reprimed, undefined);
 
   const succeeded = await runCase(false);
   assert.equal(succeeded.result.ok, true);
-  assert.equal(succeeded.coordCalls, 1, "doneBroadcast should run when writeResult(false) succeeds");
+  assert.ok(succeeded.vsCalls.some((c) => c[0] === "send" && c[1] === "rn-lead-1"), "doneBroadcast should send when writeResult(false) succeeds");
+});
+
+test("H1 regression (rn-6b1323d277f2): restartRuntime captures pending deferrals via real deferralChain before writeResult(false) writes ok: true", async () => {
+  const runCase = async (resume) => {
+    const tmp = mkdtempSync(join(tmpdir(), "commitments-h1-real-deferral-"));
+    const home = join(tmp, "runner");
+    const configDir = join(tmp, "config");
+    const outDir = join(tmp, "out");
+    const runtimeDir = join(tmp, "runtime");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(join(runtimeDir, "server"), { recursive: true });
+    mkdirSync(join(runtimeDir, "scripts"), { recursive: true });
+    writeFileSync(join(runtimeDir, "server", "serve.mjs"), "// stub\n", "utf8");
+    writeFileSync(join(runtimeDir, "scripts", "runner.mjs"), "// stub\n", "utf8");
+
+    let nowMs = Date.parse("2026-12-21T03:30:00.000Z");
+    const priorAt = new Date(nowMs - 5 * 60000).toISOString();
+    writeFileSync(
+      join(outDir, `restart-${priorAt.replace(/[:.]/g, "-")}.json`),
+      JSON.stringify({
+        startedAt: priorAt,
+        finishedAt: priorAt,
+        dryRun: false,
+        ok: false,
+        deferred: {
+          held: 1,
+          heldAgents: ["rn-a"],
+          running: 0,
+          leads: [{ team: "vibesquad", lane: "mod", leadId: "rn-lead-1", heldAgents: ["rn-a"] }],
+          unresolved: [],
+        },
+      }),
+      "utf8",
+    );
+
+    const vsCalls = [];
+    const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_RUNNER_HOME: home, VIBESQUAD_RUNTIME_DIR: runtimeDir };
+    const opts = {
+      home,
+      runtimeDir,
+      configDir,
+      outDir,
+      vsHome: outDir,
+      port: 4180,
+      wait: false,
+      resume,
+      resumeAllLost: true,
+      force: false,
+      bootTimeoutSec: 5,
+      stopTimeoutSec: 1,
+      resumeVerifySec: 1,
+    };
+    const deps = {
+      now: () => ++nowMs,
+      sleep: async (ms = 50) => { nowMs += ms; },
+      pidAlive: (pid) => pid === 2001 || pid === 2002,
+      procInfo: () => null,
+      listenerPid: () => null,
+      spawnDetached: () => {
+        writeFileSync(join(home, "runner.json"), JSON.stringify({ port: 14180, pid: 2001, token: "tok-test" }), "utf8");
+        writeFileSync(join(home, "token"), "tok-test", "utf8");
+        return 2002;
+      },
+      httpCall: async (url) => {
+        const u = new URL(url);
+        if (u.pathname === "/health") return { status: 200, body: { ok: true, pid: 2001, hash: "new-hash", running: 0 } };
+        if (u.pathname === "/api/health") return { status: 200, body: { ok: true } };
+        if (u.pathname === "/agents") {
+          return {
+            status: 200,
+            body: { agents: [{ id: "rn-lead-1", status: "idle", labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1" } }] },
+          };
+        }
+        return { status: 404, body: {} };
+      },
+      runVs: (args) => {
+        vsCalls.push(args);
+        return { ok: true };
+      },
+    };
+
+    const result = await restartRuntime(opts, deps, env, () => {});
+    assert.equal(result.ok, true, JSON.stringify(result.errors));
+    assert.deepEqual(result.doneBroadcast?.leads, ["rn-lead-1"]);
+    assert.ok(vsCalls.some((c) => c[0] === "log" && c[1] === "restart-feedback" && c[2] === "restart-done"));
+    assert.ok(vsCalls.some((c) => c[0] === "send" && c[1] === "rn-lead-1" && String(c[2]).startsWith("restart-done:")));
+    const persisted = JSON.parse(readFileSync(result.resultFile, "utf8"));
+    assert.equal(persisted.ok, true);
+    assert.equal(deferralChain(outDir, { now: nowMs }), null, "real deferralChain must stop at the newly persisted ok: true receipt");
+  };
+
+  await runCase(true);
+  await runCase(false);
 });
