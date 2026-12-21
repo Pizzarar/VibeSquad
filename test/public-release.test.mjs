@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -471,5 +471,55 @@ describe("needs-you rename", () => {
       assert.equal(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")).userName, "Alex");
       assert.deepEqual((await call("GET")).body, { ok: true, userName: "Alex", lanEnabled: false, activeLanEnabled: false, exposedIps: [] });
     });
+  });
+});
+
+describe("desktop runtime staging", () => {
+  test("stages built-in docs/skills recipes without staging arbitrary docs/", async () => {
+    const { BUILTIN_SKILLS_PATH, listSkills } = await import("../server/vs-skills.mjs");
+    const { stageBuiltinSkills } = await import("../server/build-desktop.mjs");
+    assert.equal(BUILTIN_SKILLS_PATH, "docs/skills");
+
+    const buildDesktopSrc = readFileSync(join(rootDir, "server", "build-desktop.mjs"), "utf8");
+    assert.match(buildDesktopSrc, /import\s+\{\s*BUILTIN_SKILLS_PATH,\s*confinedSkillFiles\s*\}\s+from\s+"\.\/vs-skills\.mjs";/);
+    assert.match(buildDesktopSrc, /for\s+\(const entry of \["dist", "public", "server", "cli", "runner"\]\)\s+cpSync\(/);
+    assert.match(buildDesktopSrc, /\bstageBuiltinSkills\(rootDir,\s*runtimeDir,\s*\{\s*env\s*\}\)/);
+    assert.doesNotMatch(buildDesktopSrc, /cpSync\(join\(rootDir,\s*"docs"\)/);
+    assert.doesNotMatch(buildDesktopSrc, /BUILTIN_SKILLS_PATH\]\)\s*cpSync\(/);
+
+    const skillsDir = join(rootDir, BUILTIN_SKILLS_PATH);
+    const entries = readdirSync(skillsDir, { withFileTypes: true });
+    assert.ok(entries.length > 0, "expected at least one built-in recipe in docs/skills");
+    for (const entry of entries) {
+      assert.equal(entry.isFile(), true, `docs/skills/${entry.name} must be a regular file`);
+      assert.match(entry.name, /\.md$/, `docs/skills/${entry.name} must be a markdown recipe`);
+    }
+
+    const emptyRoot = mkdtempSync(join(tmpdir(), "vs-skills-stage-"));
+    try {
+      const recipes = listSkills({ cwd: emptyRoot, repoRoot: emptyRoot, vibesquadHome: join(emptyRoot, "home") });
+      assert.equal(recipes.length, entries.length, "every built-in docs/skills recipe should parse cleanly");
+
+      const srcRoot = join(emptyRoot, "src");
+      const destRuntime = join(emptyRoot, "runtime");
+      mkdirSync(join(srcRoot, "docs", "skills", "nested"), { recursive: true });
+      mkdirSync(join(srcRoot, "docs", "other"), { recursive: true });
+      writeFileSync(join(srcRoot, "docs", "skills", "valid.md"), "# Valid\n");
+      writeFileSync(join(srcRoot, "docs", "skills", "local.txt"), "ignore non-md\n");
+      writeFileSync(join(srcRoot, "docs", "skills", "nested", "sub.md"), "# Nested\n");
+      writeFileSync(join(srcRoot, "docs", "other", "private.md"), "# Private\n");
+      const outsideFile = join(emptyRoot, "outside.md");
+      writeFileSync(outsideFile, "# Outside\n");
+      try {
+        symlinkSync(outsideFile, join(srcRoot, "docs", "skills", "escape.md"));
+      } catch {}
+
+      const staged = stageBuiltinSkills(srcRoot, destRuntime);
+      assert.deepEqual(staged, ["valid.md"]);
+      assert.deepEqual(readdirSync(join(destRuntime, "docs", "skills")), ["valid.md"]);
+      assert.equal(existsSync(join(destRuntime, "docs", "other")), false);
+    } finally {
+      rmSync(emptyRoot, { recursive: true, force: true });
+    }
   });
 });

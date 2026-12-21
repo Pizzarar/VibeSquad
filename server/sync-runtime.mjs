@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,6 +11,8 @@ import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./
 import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs";
 import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
 
+import { BUILTIN_SKILLS_PATH } from "./vs-skills.mjs";
+
 export { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded };
 
 const rootDir = resolve(import.meta.dirname, "..");
@@ -18,7 +20,7 @@ const rootDir = resolve(import.meta.dirname, "..");
 /** Tracked files the build itself rewrites (`npm run build` runs generate-licenses first): never "dirty" for the guard. */
 const GENERATED = new Set(["public/THIRD-PARTY-LICENSES.txt"]);
 /**
- * idea-401: tracked edits the guard ignores. docs/ and artifacts/ are never copied into the runtime (TRACKED_ENTRIES) nor
+ * idea-401: tracked edits the guard ignores. docs/ and artifacts/ are excluded from the runtime copy except for docs/skills/, and are never
  * built (isUiInput), so lane docs other agents leave uncommitted on master no longer make every sync need --force.
  * Untracked files are ignored too (statusPaths "no"): since idea-404 the copy reads only git-tracked files at the synced
  * commit, so they can't reach the runtime. Anything else dirty (server/, cli/, src/, package.json) refuses.
@@ -71,7 +73,7 @@ const firstLine = (err) => String(err?.message ?? err).split("\n")[0];
  */
 // package.json carries the version server-start.mjs logs; without it the runtime's copy goes stale (idea-496).
 export const TRACKED_ENTRIES = Object.freeze([
-  "public", "server", "cli", "runner", "package.json", "scripts/restart-runtime.mjs",
+  "public", "server", "cli", "runner", BUILTIN_SKILLS_PATH, "package.json", "scripts/restart-runtime.mjs",
   // Imports of the usage export's scorecard worker.
   "scripts/audit-trust.mjs", "scripts/w1-scorecard.mjs", "scripts/audit-owner-stamps.mjs", "scripts/comms-labeler.mjs",
 ]);
@@ -80,9 +82,9 @@ export const BUILT_ENTRIES = Object.freeze(["dist"]);
 /**
  * Runtime dirs that mirror git: a file in them that is not tracked at the synced commit is stale (deleted or renamed in git,
  * or an untracked file an older sync copied) and is removed. node_modules is never touched; neither is anything outside
- * these dirs (the installer's plugin/, docs/, node_modules/, scripts/ extras, the stamps and the lock).
+ * these dirs (the installer's plugin/, other docs/, node_modules/, scripts/ extras, the stamps and the lock).
  */
-const MIRRORED_DIRS = ["public", "server", "cli", "runner"];
+const MIRRORED_DIRS = ["public", "server", "cli", "runner", BUILTIN_SKILLS_PATH];
 const isVendored = (rel) => rel.split("/").includes("node_modules");
 // Case-folded on every platform: the stale scan runs before the swap, so on a case-insensitive disk (Windows, macOS) a file
 // renamed only by case would otherwise be pruned right after its new spelling was placed. A case-only leftover on a
@@ -175,6 +177,32 @@ export function isViteHashedAsset(rel) {
   const parts = norm.split("/");
   if (parts.some((p) => p === "" || p === "." || p === "..")) return false;
   return VITE_HASHED_ASSET_BASENAME_RE.test(parts.at(-1));
+}
+
+function assertSafeRuntimePath(runtimeDir, rel, realRuntime, { allowLeafSymlink = false } = {}) {
+  const parts = String(rel).replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
+  if (parts.some((p) => p === "..")) {
+    throw new Error(`refusing unsafe runtime path: ${rel}`);
+  }
+  let cur = runtimeDir;
+  for (let i = 0; i < parts.length; i++) {
+    cur = join(cur, parts[i]);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err?.code === "ENOENT") return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      if (allowLeafSymlink && i === parts.length - 1) return;
+      throw new Error(`refusing symlink/junction in runtime path: ${relative(runtimeDir, cur).replace(/\\/g, "/")}`);
+    }
+    const realCur = realpathSync(cur);
+    if (!isStrictlyInside(realRuntime, realCur)) {
+      throw new Error(`refusing runtime path escaping runtimeDir: ${relative(runtimeDir, cur).replace(/\\/g, "/")}`);
+    }
+  }
 }
 
 function isStrictlyInside(parentReal, childReal) {
@@ -498,6 +526,12 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       if (!BUILT_ENTRIES.some((e) => rel.startsWith(`${e}/`))) throw new Error(`staged ${rel} is not tracked at ${short(sha)}`);
       if (statSync(join(stage, rel)).size !== statSync(join(builtRoot, rel)).size) throw new Error(`staged ${rel} does not match the repo copy`);
     }
+    const isBuiltinSkillPath = (rel) => rel === BUILTIN_SKILLS_PATH || rel.startsWith(`${BUILTIN_SKILLS_PATH}/`);
+    for (const rel of files) {
+      if (isBuiltinSkillPath(rel) && lstatSync(join(stage, rel)).isSymbolicLink()) {
+        throw new Error(`refusing staged symlink in runtime path: ${rel}`);
+      }
+    }
     if (staged.has(DIST_INDEX_KEY)) {
       const stagedHtml = readFileSync(join(stage, "dist", "index.html"), "utf8");
       const missingAssets = [];
@@ -513,17 +547,25 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         throw new Error(`staged dist/index.html references missing asset(s): ${shown}${more}`);
       }
     }
+    const realRuntime = realpathSync(runtimeDir);
     const stale = [];
     for (const dir of MIRRORED_DIRS) {
+      assertSafeRuntimePath(runtimeDir, dir, realRuntime);
       if (!existsSync(join(runtimeDir, dir))) continue;
       for (const rel of listFiles(join(runtimeDir, dir), runtimeDir, [], { skipVendored: true })) {
-        if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) stale.push(rel);
+        if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) {
+          assertSafeRuntimePath(runtimeDir, rel, realRuntime);
+          stale.push(rel);
+        }
       }
     }
     const filesIdentical = (a, b) => {
       try {
         const sa = lstatSync(a);
         const sb = lstatSync(b);
+        if (sa.isSymbolicLink() && sb.isSymbolicLink()) {
+          return readlinkSync(a) === readlinkSync(b);
+        }
         if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false;
         if (process.platform !== "win32" && (sa.mode & 0o111) !== (sb.mode & 0o111)) return false;
         return readFileSync(a).equals(readFileSync(b));
@@ -537,9 +579,20 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     let indexPublished = false;
     const placeFile = (rel) => {
       const stagedPath = join(stage, rel);
+      const stagedIsSymlink = lstatSync(stagedPath).isSymbolicLink();
+      if (stagedIsSymlink && isBuiltinSkillPath(rel)) {
+        throw new Error(`refusing staged symlink in runtime path: ${rel}`);
+      }
+      assertSafeRuntimePath(runtimeDir, rel, realRuntime, {
+        allowLeafSymlink: stagedIsSymlink && !rel.startsWith("dist/") && !isBuiltinSkillPath(rel),
+      });
       const dest = join(runtimeDir, rel);
       mkdirSync(dirname(dest), { recursive: true });
-      const had = existsSync(dest);
+      let had = false;
+      try {
+        lstatSync(dest);
+        had = true;
+      } catch {}
       // P1 H4: if the live target already has byte-for-byte identical content, skip the backup+rename
       // dance so RR1 never sees a transient missing-file or hash change on unchanged runner files.
       if (had && filesIdentical(stagedPath, dest)) return;
@@ -740,7 +793,7 @@ export function inferLiveNeeds(paths, graph = {}) {
     if (isRunnerHashedMjs(p) || graph.runner?.has(p)) out.add("runner-restart");
     if (isTestFile(p)) continue;
     if (isUiInput(p, graph)) out.add("build").add("frontend-reload");
-    if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || graph.server?.has(p)) out.add("server-restart");
+    if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || p.startsWith(BUILTIN_SKILLS_PATH + "/") || graph.server?.has(p)) out.add("server-restart");
     if (p.startsWith("runner/")) out.add("runner-restart");
   }
   return [...out].sort();

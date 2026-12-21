@@ -67,8 +67,16 @@ test("Implement and Review (all worker-role) prompts are byte-identical to 7ccc9
 });
 
 test("the full lead request has fewer proxy-estimated tokens (chars/4) than before E2", () => {
-  const now = estTok(leadRequest("Lead - Claude"));
+  const req = leadRequest("Lead - Claude");
+  const now = estTok(req);
   assert.ok(now < BEFORE_LEAD_EST_TOK, `${now} < ${BEFORE_LEAD_EST_TOK}`);
+  // Even with a full-cap 248 B skill index (247 B max content + separators), stay <= BEFORE_LEAD_EST_TOK.
+  const indexPrefix = "VS recipes (in-turn: vs skill show <name>): r — ";
+  const maxSkillIndex = indexPrefix + "x".repeat(247 - Buffer.byteLength(indexPrefix));
+  assert.equal(Buffer.byteLength(maxSkillIndex), 247);
+  const worstCase = estTok(req) + Math.ceil((248 - 100) / 4);
+  assert.ok(estTok(req.replace(/VS recipes \(in-turn: vs skill show <name>\): [^\n]+/, maxSkillIndex)) <= BEFORE_LEAD_EST_TOK);
+  assert.ok(worstCase <= BEFORE_LEAD_EST_TOK);
 });
 
 const BASE = { laneId: "x", laneName: "X", nextOrd: 2, oldLead: { id: "a1" }, oldTitle: "old", trigger: "manual", packetPath: "/p.md", packetContent: "pkt", summaryPath: "/home/s.md", latestPlan: "none" };

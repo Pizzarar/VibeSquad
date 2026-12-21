@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BRAINSTORM_PACK, LEAD_FALLBACK_PACK } from "../server/hooks/agent-duties.ts";
+import { BRAINSTORM_PACK, CONFERENCE_FENCE_RULE, LEAD_FALLBACK_PACK, WORKER_PACK, rolePack } from "../server/hooks/agent-duties.ts";
 import {
   buildBrainstormInitialPrompt,
   performBrainstormRestart,
@@ -36,6 +36,19 @@ test("(a) packs carry the new rules", () => {
   for (const pack of [BRAINSTORM_PACK, LEAD_FALLBACK_PACK]) {
     assert.match(pack, /```vs:promise.*proposal: prop-83bab5ab.*optional `lane:`/);
   }
+  // idea-3080 / idea-3081: Brainstorm, Lead, and Overlord (hub Lead) all get the vs:conference docs:/context recipe; workers do not.
+  for (const [label, pack] of [
+    ["BRAINSTORM_PACK", BRAINSTORM_PACK],
+    ["LEAD_FALLBACK_PACK", LEAD_FALLBACK_PACK],
+    ["Overlord (hub lead)", rolePack("lead", "", false, true)],
+  ]) {
+    assert.ok(pack.includes(CONFERENCE_FENCE_RULE), `${label} missing CONFERENCE_FENCE_RULE`);
+    assert.match(pack, /```vs:conference[\s\S]*separate lines/i, `${label} missing separate lines guidance`);
+    assert.match(pack, /```vs:conference[\s\S]*docs:\s*docs\/plan\.md[\s\S]*Squad-relative Markdown or text/i, `${label} missing Squad-relative Markdown or text guidance`);
+    assert.match(pack, /```vs:conference[\s\S]*docs:\s*docs\/plan\.md[\s\S]*room context/i, `${label} missing vs:conference docs/context guidance`);
+    assert.match(pack, /no unrelated chat attachments/i, `${label} missing unrelated chat attachment guard`);
+  }
+  assert.doesNotMatch(WORKER_PACK, /vs:conference/, "workers should not receive vs:conference fence guidance");
   const prompt = buildBrainstormInitialPrompt({ laneId: "pinned", laneUpper: "PINNED", summaryContent: "x", latestPlan: "docs/PLAN_X.md" });
   assert.ok(prompt.includes("vs:looks-done") && prompt.includes("Who's here") && prompt.includes("Done when"));
   assert.ok(readBrainstormSummary("no-such-lane-xyz").content.includes("no brief yet"));
@@ -113,6 +126,47 @@ test("(c) Who's here refresh for the pinned lane", () => {
   } finally {
     if (prevTeams === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
     else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("(d) Lead and Overlord packs include vs:conference recipe with and without nonempty docs/LEAD_RULES.md", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-lead-rules-conf-"));
+  try {
+    // 1. Without docs/LEAD_RULES.md (default fallback pack)
+    for (const [label, pack] of [
+      ["Lead (default)", rolePack("lead", dir, false, false)],
+      ["Overlord (default)", rolePack("lead", dir, false, true)],
+    ]) {
+      assert.ok(pack.includes(CONFERENCE_FENCE_RULE), `${label} missing CONFERENCE_FENCE_RULE`);
+      assert.equal(pack.match(/```vs:conference/g)?.length, 1, `${label} should include vs:conference once`);
+    }
+
+    // 2. With nonempty docs/LEAD_RULES.md omitting vs:conference
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    writeFileSync(join(dir, "docs", "LEAD_RULES.md"), "Role: lead.\n- Custom project rule.\n", "utf8");
+    for (const [label, pack] of [
+      ["Lead (custom LEAD_RULES.md)", rolePack("lead", dir, false, false)],
+      ["Overlord (custom LEAD_RULES.md)", rolePack("lead", dir, false, true)],
+    ]) {
+      assert.ok(pack.includes("Custom project rule."), `${label} missing custom LEAD_RULES.md content`);
+      assert.ok(pack.includes(CONFERENCE_FENCE_RULE), `${label} missing CONFERENCE_FENCE_RULE`);
+      assert.equal(pack.match(/```vs:conference/g)?.length, 1, `${label} should include vs:conference once`);
+    }
+
+    // 3. With nonempty docs/LEAD_RULES.md that already includes vs:conference (no duplication)
+    writeFileSync(
+      join(dir, "docs", "LEAD_RULES.md"),
+      `Role: lead.\n- Custom project rule.\n${CONFERENCE_FENCE_RULE}\n`,
+      "utf8",
+    );
+    for (const [label, pack] of [
+      ["Lead (custom LEAD_RULES.md with recipe)", rolePack("lead", dir, false, false)],
+      ["Overlord (custom LEAD_RULES.md with recipe)", rolePack("lead", dir, false, true)],
+    ]) {
+      assert.equal(pack.match(/```vs:conference/g)?.length, 1, `${label} should not duplicate vs:conference`);
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

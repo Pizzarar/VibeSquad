@@ -1,3 +1,4 @@
+import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
@@ -598,6 +599,9 @@ export const WORKER_PACK = [
 
 const PROMISE_FENCE_RULE = "- Offer a named proposal for one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
 
+export const CONFERENCE_FENCE_RULE =
+  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional pitch: |.";
+
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",
   "- Read `docs/brainstorm/<lane>.md` before anything else. After every decision update it as a short diff (<5k tokens; sections: Who's here / Done when / Decided / Open / In flight). Keep `## Done when`; never edit `## Who's here` (VS writes it). The brief is the handoff: don't write dated docs/BRAINSTORM_HANDOFF_*.md files.",
@@ -608,8 +612,7 @@ export const BRAINSTORM_PACK = [
   "- If the user raises something that belongs to another Team, send it directly: `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"` or `send` to that lane's Buddy, then tell the owner in one line. Only when the target lane is unclear, fall back to a fenced block: line 1 `vs:send-to <lane-id>`, then the idea text (VS shows a one-click Send button). Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes. Unrelated loose ideas: `vs inbox add \"<idea>\"` (or the UI's `Park in Inbox`) and reply \"parked N ideas → Inbox\".",
   "- \"I just thought of X\" / \"spin up a Brainstorm for X\" is a new-pin request: run `vs pin new \"<short name>\" --brief \"<X in 1-3 lines>\"` (same Squad by default). It refuses when X overlaps an existing Team and names it: offer that Team instead. For work in flight that isn't a Team yet, check `vs who brainstorm` / `vs log --since-me` first. `vs pin new` starts no agent: clicking the new pin opens it with a Spin Up button, or once the owner confirms, the hub Buddy or the Overlord starts its first Buddy with `restart_buddy` (MCP) / `vs buddy restart --lane <lane>`.",
   PROMISE_FENCE_RULE,
-  "- Offer a preloaded Conference Room with a fenced ```vs:conference block. Use separate lines for title: Architecture sync and seats: Fable 5.2 -> gemini-4-carbon -> gpt-6.3-astra (exact seat labels or models, last seat finalizes).",
-  "  Optional lines: docs: docs/plan.md, notes.txt (Squad-relative Markdown or text) then pitch: | and indented opening text. The owner launches and reviews before sending.",
+  CONFERENCE_FENCE_RULE,
   "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
 ].join("\n");
 
@@ -664,19 +667,20 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
   return [
     "Role: lead.",
     PROMISE_FENCE_RULE,
-    "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
-    "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
+    CONFERENCE_FENCE_RULE,
+    "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When starting a plan, state `job=<short objective>` in your first `vs log decision` (no vs verb relabels you); refer to agents by short name (e.g. Bug1, Hub5).",
+    "- Title workers `<Code><ord> · <job>` (e.g. `Hub5 · drop files`) and label `job=<job>`, `ord=<ord>`. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile`; send no `features` (the plugin adds provider feature defaults).",
     "- " + STAKES_RULE,
     "- " + TIER_A_PRECHECK_RULE,
-    "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
+    "- On block PASS or plan completion, add that line under `## In flight` in `docs/brainstorm/<lane>.md` (for Brainstorm's \"looks done\"); touch nothing else there.",
     "- " + leadContextNote(thresholds) + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
     "- " + PRIOR_ART_CHECK_RULE,
     "- " + SPIN_UP_BUDDY_RULE,
     "- " + JSON_WRITE_RULE,
-    "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks at the same time by default; say why in one line when you don't.",
-    "- Full-suite slot: run `npm test -- --queue` in the FOREGROUND. It waits FIFO for the machine-wide slot; you no longer ask the Overlord to hand slots out. Workers run only their own test files, never the full suite.",
-    "- Waiting on several items (workers, reviewers, your suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn. You get one ping. Use no `vs wait` loops and no heartbeats for multi-item waits. A single short wait may still use `vs wait <id> --timeout <s>`.",
-    "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (untracked files tripping suites e.g. public-release.test.mjs, worktree node_modules junction gaps, flaky shared tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`). Never leave them only in handoff Gotchas or owner replies.",
+    "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks in parallel by default, or note why in one line.",
+    "- Full-suite slot: run `npm test -- --queue` in FOREGROUND (FIFO slot; no Overlord ask). Workers run only their own test files, never the full suite.",
+    "- Multi-item waits (workers, reviewers, suite, restart): `vs watch add` + end turn (R6; no `vs wait` loops or heartbeats). Single short wait: `vs wait <id> --timeout <s>`.",
+    "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (e.g. untracked files like public-release.test.mjs, node_modules junction gaps, flaky shared tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`), never only in Gotchas or owner replies.",
     "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
   ].join("\n");
 }
@@ -1591,13 +1595,19 @@ export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" =
   const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
   if (role === "lead") {
     let base = leadFallbackPack(leadThresholdsForCwd(cwd));
+    let hasCustomRules = false;
     try {
       const text = fs.readFileSync(path.join(findProjectRoot(cwd), "docs", "LEAD_RULES.md"), "utf8").trim();
-      if (text) base = text;
+      if (text) {
+        base = text;
+        hasCustomRules = true;
+      }
     } catch {
       // fall through
     }
-    return [base, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
+    const conferenceRule =
+      hasCustomRules && !base.includes(CONFERENCE_FENCE_RULE) && !base.includes("```vs:conference") ? CONFERENCE_FENCE_RULE : "";
+    return [base, conferenceRule, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
   }
   if (role === "brainstorm") return [BRAINSTORM_PACK, crunch, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n");
   if (role === "worker") return WORKER_PACK;
@@ -1858,6 +1868,7 @@ export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "l
   return [
     role === "worker" && workerPrefixArm === "core" ? CORE_WORKER_RULES : EVERYONE_LAYER,
     rolePack(role, cwd, vibeMode, isHub, fromLane),
+    (role === "lead" || role === "brainstorm") && formatSkillIndex(listSkills({ cwd })),
     studioEnabled && STORYBOOK_DUTIES,
   ].filter(Boolean).join("\n\n");
 }
