@@ -551,7 +551,7 @@ export function checkStudioSpawnGate(opts = {}) {
       // Before allocation, only a verified proposal can establish the kind
       // of unregistered work. TASKS and inbox items can identify work,
       // but cannot grant maintenance status unavailable to the spawn.
-      const proposal = !blocked && promiseRef && (requiresPromise || governed);
+      const proposal = !blocked && Boolean(promiseRef);
       if (blocked && overBudget(state, config, team, blocked)) return refuse("SPEND_CAP");
       let authorizedPromise;
       let capacityKind = requestedKind ?? "deliver";
@@ -561,8 +561,10 @@ export function checkStudioSpawnGate(opts = {}) {
         const auth = authorization(work, opts, cfg);
         if (auth.code) return refuse(auth.code);
         if (overBudget(state, config, team, blocked, auth.promise)) return refuse("SPEND_CAP");
-        const code = autonomyRefusal(policy, work, auth);
-        if (code) return refuse(code);
+        if (!readOnly) {
+          const code = autonomyRefusal(policy, work, auth);
+          if (code) return refuse(code);
+        }
         authorizedPromise = auth.promise;
         capacityKind = auth.kind ?? work.kind ?? capacityKind;
       } else if (blocked?.promiseRef && (state.slots || workId || promiseRef)) {
