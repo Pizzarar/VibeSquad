@@ -21,6 +21,7 @@ import {
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
+import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
 import { ShellV2RightStack } from "./ShellV2RightStack";
@@ -299,7 +300,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onProject, onNewProject, onSettings, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, canOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -307,6 +308,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   onProject: (id: string) => void;
   onNewProject?: () => void;
   onSettings: () => void;
+  onSuccessor?: OpenSuccessor;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
@@ -322,6 +324,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   work: SchedulerWork | null;
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
+  canOpenLane?: (projectId: string, laneId: string) => boolean;
   onClassic: () => void;
   onCockpit?: () => void;
   cockpit?: {
@@ -361,8 +364,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
-    awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} />;
-  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} onOpenLane={onOpenLane} />;
+    awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} canOpenLane={canOpenLane} />;
+  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} onOpenLane={onOpenLane} onSuccessor={onSuccessor} />;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">

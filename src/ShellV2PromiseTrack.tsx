@@ -5,6 +5,7 @@ import type { SchedulerFeed } from "./BoringShellV2";
 import type { StudioLaneStages } from "./laneStage";
 import { ProposalApplyCard } from "./ProposalApplyCard";
 import { capsText, type ApplyItem } from "./proposalApplyLogic";
+import { resolveQuickBugsLane } from "./pins";
 import type { WaitingRow } from "./proposalsWaiting";
 import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 import { StationConceptCard } from "./stations/StationConceptCard";
@@ -133,6 +134,7 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
       const previous = events.get(key);
       if (!previous || entry.ts >= previous.ts) events.set(key, entry);
     }
+    const bugsLaneId = resolveQuickBugsLane(team)?.id.toLowerCase();
     return lanes.flatMap(({ lane, lead, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
       if (lane.id === "_other" || definition.state === "removed" || isHiddenLane(team, definition)) return [];
@@ -140,14 +142,37 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
       const blockers = live.filter(countsAsNeedsYou);
       const workers = live.filter(({ kind, agent }) => kind === "worker" && agent.status === "running");
       const running = workers.length > 0 || live.some(({ kind, agent }) => kind === "lead" && agent.status === "running");
+      const errorAgents = live.filter(({ agent }) => agent.status === "error");
       const state: typeof laneUrgency[number] = blockers.length ? "Needs you" : running ? "Running"
-        : live.some(({ agent }) => agent.status === "error") ? "Error" : "Idle";
+        : errorAgents.length ? "Error" : "Idle";
       const currentLead = lead && live.includes(lead) && lead.agent.status !== "closed" ? lead.agent : null;
       const job = currentLead?.labels?.job?.trim();
       const name = currentLead && agentDisplayName(currentLead, { hub: isHubLane(team, definition) });
       const leadLabel = job && name !== job && !name?.endsWith(` · ${job}`) ? [name, job].filter(Boolean).join(" · ") : name;
-      return [{ projectId: team.id, laneId: lane.id, state, running, leadLabel, workers,
-        reasons: [...new Set(blockers.flatMap(({ attention }) => attention?.reason?.trim() || []))],
+      const errorEntries = errorAgents.map((member, index) => {
+        const who = agentDisplayName(member.agent);
+        const why = member.agent.lastError?.trim() || member.attention?.reason?.trim();
+        const message = why || "error";
+        return [member, { key: member.agent.id || `error-${index}`, message, text: `${who}: ${message}` }] as const;
+      });
+      const errorByMember = new Map(errorEntries);
+      const errors = errorEntries.map(([, entry]) => entry);
+      const reasons = [...new Set(blockers.flatMap(member => {
+        const reason = member.attention?.reason?.trim();
+        if (!reason) return [];
+        const err = errorByMember.get(member);
+        return err && (err.message === reason || err.text === reason) ? [] : [reason];
+      }))];
+      const hub = isHubLane(team, definition);
+      const bugs = Boolean(bugsLaneId && lane.id.toLowerCase() === bugsLaneId);
+      const brainstorm = live.find(({ kind }) => kind === "brainstorm");
+      const slot = hub
+        ? (lead?.agent.status === "error" || lead?.attention?.tone === "error"
+          || (currentLead && brainstorm?.agent.status !== "error" && brainstorm?.attention?.tone !== "error" && brainstorm?.agent.status !== "running"))
+          ? "overlord" : "riffbot"
+        : bugs ? "bugs" : null;
+      return [{ projectId: team.id, laneId: lane.id, slot, state, running, leadLabel, workers, errors,
+        reasons,
         event: [lane.id, definition.code?.replace(/^@/, ""), ...(definition.aliases ?? [])]
           .map(id => events.get(id?.toLowerCase() ?? ""))
           .reduce<FeedEntry | undefined>((latest, entry) => entry && (!latest || entry.ts > latest.ts) ? entry : latest, undefined) }];
@@ -155,7 +180,7 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
   }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));
 }
 
-export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {} }: {
+export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, canOpenLane }: {
   owner: boolean;
   project: { id: string; name: string } | null;
   pending: ReturnType<typeof usePendingPromises>;
@@ -169,6 +194,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   projectHeld: boolean;
   awakeViews?: readonly TeamView[];
   projectLogs?: Record<string, FeedEntry[]>;
+  onOpenLane?: (projectId: string, laneId: string) => void;
+  canOpenLane?: (projectId: string, laneId: string) => boolean;
 }) {
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
@@ -196,6 +223,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const loadError = owner && !live && feed.error && !feed.status;
   const kickoffLabel = `kickoff scope above, ${track.growth} added since`;
   const spendTop = track.agentSpend[0]?.usd || 1;
+  const hasTodayData = track.today.some(value => value !== null);
+  const hasSpendData = track.usd !== null || track.capUsd !== null || track.agentSpend.length > 0;
+  const showFooter = owner && !empty && (showSlots || hasTodayData || hasSpendData);
   const titleId = useId();
   const exploringTitle = useId();
   return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
@@ -234,13 +264,14 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         <Tile label="Blocked" title="Lanes that need you" value={liveLanes.filter(lane => lane.state === "Needs you").length} />
       </div>
       <ol className="shell-v2-slots shell-v2-live-lanes" aria-label="Live lanes" onKeyDown={moveSlotFocus}>
-        {liveLanes.map(({ projectId, laneId, state, leadLabel, workers, reasons, event }) => {
+        {liveLanes.map(({ projectId, laneId, slot, state, leadLabel, workers, errors, reasons, event }) => {
           const key = exploringLaneKey(projectId, laneId);
           const pressed = selected === key;
           const name = [laneLabel(projectId, laneId), !project && (projectLabel?.(projectId) ?? projectId)].filter(Boolean).join(" · ");
           const workerSummary = workers.length ? `${workers.length} ${workers.length === 1 ? "worker" : "workers"} in flight` : "";
           const workerTitles = workers.map(({ agent }) => agentDisplayName(agent)).filter(Boolean).join(" · ");
           const detail = [leadLabel, workerSummary].filter(Boolean).join(" · ");
+          const hasSummary = Boolean(detail || reasons.length > 0 || errors.length > 0 || event);
           return <li key={key} className="shell-v2-track-row" data-state={state} data-open={pressed || undefined}
             data-testid="shell-v2-live-lane">
             <button type="button" className="shell-v2-slot-toggle" aria-pressed={pressed} title={name}
@@ -248,11 +279,20 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               <span className="shell-v2-slot-title">{name}</span>
               <span className="shell-v2-slot-chip">{state}</span>
             </button>
-            {(detail || reasons.length > 0 || event) && <div className="shell-v2-live-lane-detail">
+            {(hasSummary || pressed) && <div className="shell-v2-live-lane-detail">
               {detail && <p title={detail}>{detail}</p>}
-              {pressed && workerTitles && <p>{workerTitles}</p>}
               {reasons.map(reason => <p key={reason} title={reason}>{reason}</p>)}
+              {errors.map(({ key: errKey, text }) => <p key={errKey} className="shell-v2-live-lane-error" title={text}>{text}</p>)}
               {event && <p title={event.text}>{event.text}</p>}
+              {pressed && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-live-lane-inspector">
+                {workerTitles ? <p>{workerTitles}</p>
+                  : <p>{`Status: ${state}`}{!leadLabel ? " · No active lead" : ""} · 0 workers in flight</p>}
+                {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
+                  href={slot
+                    ? `?team=${encodeURIComponent(projectId)}&slot=${encodeURIComponent(slot)}`
+                    : `?team=${encodeURIComponent(projectId)}&lane=${encodeURIComponent(laneId)}`}
+                  onClick={event => { event.preventDefault(); onOpenLane(projectId, laneId); }}>Open lane</a>}
+              </div>}
             </div>}
           </li>;
         })}
@@ -322,21 +362,25 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">+{exploring.length - EXPLORING_VISIBLE} more</li>}
       </ul>
     </section>}
-    {owner && !empty && <footer className="shell-v2-track-spend">
-      <h3>Today</h3>
-      <div className="shell-v2-tiles">{["Landed", "Hits fixed", "Decided"].map((label, index) =>
-        <Tile key={label} label={label} value={track.today[index]} />)}</div>
-      <div className="shell-v2-spend-head"><h3>Spend</h3><span>
-        {track.usd === null ? "—" : formatUsd(track.usd)}{track.capUsd !== null && ` of ${formatUsd(track.capUsd)}`}
-      </span></div>
-      {track.agentSpend.length ? <div className="shell-v2-track-agents">
-        {track.agentSpend.map(row => <div className="shell-v2-agent-spend" key={row.agent}>
-          <AgentMark agent={row.agent} />
-          <span className="shell-v2-agent-name" title={row.agent}>{row.agent}</span>
-          <meter min={0} max={spendTop} value={row.usd} aria-label={`${row.agent} spend`} />
-          <span className="shell-v2-agent-cost">{formatUsd(row.usd)}</span>
-        </div>)}
-      </div> : <p>Per-agent spend unavailable</p>}
+    {showFooter && <footer className="shell-v2-track-spend">
+      {(showSlots || hasTodayData) && <>
+        <h3>Today</h3>
+        <div className="shell-v2-tiles">{["Landed", "Hits fixed", "Decided"].map((label, index) =>
+          <Tile key={label} label={label} value={track.today[index]} />)}</div>
+      </>}
+      {(showSlots || hasSpendData) && <>
+        <div className="shell-v2-spend-head"><h3>Spend</h3><span>
+          {track.usd === null ? "—" : formatUsd(track.usd)}{track.capUsd !== null && ` of ${formatUsd(track.capUsd)}`}
+        </span></div>
+        {track.agentSpend.length ? <div className="shell-v2-track-agents">
+          {track.agentSpend.map(row => <div className="shell-v2-agent-spend" key={row.agent}>
+            <AgentMark agent={row.agent} />
+            <span className="shell-v2-agent-name" title={row.agent}>{row.agent}</span>
+            <meter min={0} max={spendTop} value={row.usd} aria-label={`${row.agent} spend`} />
+            <span className="shell-v2-agent-cost">{formatUsd(row.usd)}</span>
+          </div>)}
+        </div> : showSlots ? <p>Per-agent spend unavailable</p> : null}
+      </>}
     </footer>}
     {approval && owner && <ApprovalDialog slot={approval} close={() => setApproval(null)}
       refresh={() => { pending.refresh(); feed.refresh(); }} />}

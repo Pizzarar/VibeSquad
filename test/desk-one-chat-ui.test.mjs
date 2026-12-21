@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { rolldown } from "rolldown";
 import {
   composerSendTitle,
   describeQueueWait,
@@ -903,4 +905,228 @@ test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable
       }
     }
   });
+});
+
+// ── 6. One Chat UX polish: backstage preamble/unowned leaks + provider switcher ──
+
+test("backstage folds thinking/tool_call preamble in owner-callout turns and unowned steps between non-owner turns", () => {
+  const hasVsFence = (text) => /```[ \t]*vs:/i.test(text);
+  const isFailedTool = (item) => item?.type === "tool_call" && item?.status === "error";
+
+  const entries = [
+    // Owner turn stays completely visible
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", text: "Status?" } },
+    { seqStart: 1, turnOwner: "owner", item: { type: "reasoning", text: "Checking..." } },
+    { seqStart: 2, turnOwner: "owner", item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "git status" } } },
+    { seqStart: 3, turnOwner: "owner", turnEnd: true, item: { type: "assistant_message", text: "All good." } },
+
+    // Non-owner routine turn followed by unowned reasoning/tool_call steps (missing turnOwner)
+    { seqStart: 4, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Lane 1 ping" } },
+    { seqStart: 5, item: { type: "reasoning", text: "Internal thinking without turnOwner" } },
+    { seqStart: 6, item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "cd /home/user && ls" } } },
+    { seqStart: 7, turnEnd: true, item: { type: "assistant_message", text: "Routine ack" } },
+
+    // Orphan unowned reasoning + tool_call between non-owner turns
+    { seqStart: 8, item: { type: "reasoning", text: "Between-turn thought" } },
+    { seqStart: 9, turnEnd: true, item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "cd /home/user && pwd" } } },
+
+    // Non-owner turn with thinking/tool_call preamble + owner-facing callout card
+    { seqStart: 10, turnOwner: "rn-lane-2", item: { type: "user_message", senderId: "rn-lane-2", text: "Lane 2 needs decision" } },
+    { seqStart: 11, turnOwner: "rn-lane-2", item: { type: "reasoning", text: "Evaluating decision" } },
+    { seqStart: 12, turnOwner: "rn-lane-2", item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "cd /home/user && git diff" } } },
+    { seqStart: 13, turnOwner: "rn-lane-2", item: { type: "tool_call", name: "Bash", status: "error", detail: { type: "shell", command: "failing cmd" } } },
+    {
+      seqStart: 14,
+      turnOwner: "rn-lane-2",
+      turnEnd: true,
+      item: { type: "assistant_message", text: "Need approval\n```vs:decision\nsummary: Ship it?\ndo: Ship\n```" },
+    },
+  ];
+
+  const runs = computeBackstageRuns(entries, true, { hasVsFence, isFailedTool });
+
+  // Owner turn (0..3) stays visible
+  for (const idx of [0, 1, 2, 3]) {
+    assert.equal(runs.has(entries[idx]), false, `owner entry ${idx} must stay visible`);
+  }
+
+  // Non-owner routine turn + unowned internal steps (4..6, 8..9) + preamble (11..12) fold into backstage
+  for (const idx of [4, 5, 6, 8, 9, 11, 12]) {
+    assert.ok(runs.has(entries[idx]), `internal/non-owner entry ${idx} must fold into backstage`);
+  }
+
+  // Unowned assistant reply (7), failed tool (13), and owner callout (14) stay visible
+  assert.equal(runs.has(entries[7]), false, "unowned assistant reply must stay visible");
+  assert.equal(runs.has(entries[13]), false, "failed tool in compactOverlordChat must stay visible");
+  assert.equal(runs.has(entries[14]), false, "owner callout must stay visible");
+});
+
+test("backstage keeps an unowned assistant reply visible directly after non-owner input without turnEnd", () => {
+  const entries = [
+    { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Lane 1 ping" } },
+    { seqStart: 1, item: { type: "assistant_message", text: "Unowned assistant reply" } },
+  ];
+
+  const runs = computeBackstageRuns(entries, true, {
+    hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+    isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+  });
+
+  assert.ok(runs.has(entries[0]), "non-owner input must fold into backstage");
+  assert.equal(runs.has(entries[1]), false, "unowned assistant reply must stay visible");
+});
+
+test("One Chat composer exposes Provider switcher, handoff-to-provider button, and onSuccessor wiring", () => {
+  const composerSrc = readSrc("Composer.tsx");
+  const composerMoreSrc = readSrc("ComposerMore.tsx");
+  const rightStackSrc = readSrc("ShellV2RightStack.tsx");
+  const shellV2Src = readSrc("BoringShellV2.tsx");
+  const boringAdeSrc = readSrc("BoringAde.tsx");
+
+  // Composer passes providerSelect, modeSelect, providerSwitchBtn, and staged hint into compactOverlordChat config
+  assert.match(composerSrc, /provider:\s*boringConfig\.staged\s*\?\s*`→ \$\{boringConfig\.effectiveProv\.name\}`\s*:\s*boringConfig\.effectiveProv\.name/);
+  assert.match(composerSrc, /<span>Provider<\/span>\{boringConfig\.providerSelect\}/);
+  assert.match(composerSrc, /boringConfig\.providerSwitchBtn/);
+  assert.match(composerSrc, /Switching to \{boringConfig\.effectiveProv\.name\} on your next message/);
+
+  // ComposerMore renders provider on the config toggle button
+  assert.match(composerMoreSrc, /config\.provider && <span className="shell-v2-chat-config-provider">\{config\.provider\}<\/span>/);
+
+  // BoringAde -> BoringShellV2 -> ShellV2RightStack -> AgentDrawer wires onSuccessor for Overlord One Chat
+  assert.match(boringAdeSrc, /<BoringShellV2[\s\S]*?onSuccessor=\{onSuccessor\}/);
+  assert.match(shellV2Src, /<ShellV2RightStack[\s\S]*?onSuccessor=\{onSuccessor\}/);
+  assert.match(rightStackSrc, /<AgentDrawer[\s\S]*?compactOverlordChat[\s\S]*?onSuccessor=/);
+});
+
+test("backstage keeps provider_switch dividers and unowned assistant replies uncollapsed and splits runs across them", () => {
+  const hasVsFence = (text) => /```[ \t]*vs:/i.test(text);
+  const isFailedTool = (item) => item?.type === "tool_call" && item?.status === "error";
+
+  const entries = [
+    // Non-owner turn followed by unowned internal steps (no turnEnd before provider_switch)
+    { seqStart: 1, turnOwner: "rn-lane-1", turnEnd: true, item: { type: "user_message", senderId: "rn-lane-1", text: "Pre-switch ping" } },
+    { seqStart: 2, item: { type: "reasoning", text: "Pre-switch unowned reasoning" } },
+    { seqStart: 3, item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "echo pre" } } },
+    // provider_switch divider must end the backstage run and stay visible
+    { seqStart: -1, item: { type: "provider_switch", label: "Claude" } },
+    // Post-switch unowned internal steps followed by an unowned assistant reply
+    { seqStart: 4, item: { type: "reasoning", text: "Post-switch unowned reasoning" } },
+    { seqStart: 5, item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "echo post" } } },
+    { seqStart: 6, turnEnd: true, item: { type: "assistant_message", text: "Unowned assistant reply must stay visible" } },
+    // Another non-owner turn + unowned reasoning after the unowned assistant reply
+    { seqStart: 7, turnOwner: "rn-lane-2", turnEnd: true, item: { type: "user_message", senderId: "rn-lane-2", text: "Lane 2 ping" } },
+    { seqStart: 8, item: { type: "reasoning", text: "Trailing unowned reasoning" } },
+  ];
+
+  const runs = computeBackstageRuns(entries, true, { hasVsFence, isFailedTool });
+
+  // provider_switch divider (index 3) and unowned assistant reply (index 6) must NOT be in runs
+  assert.equal(runs.has(entries[3]), false, "provider_switch divider must stay uncollapsed");
+  assert.equal(runs.has(entries[6]), false, "unowned assistant reply must stay uncollapsed");
+
+  // Pre-switch steps (0, 1, 2) fold into a previous:* run
+  const preRun = runs.get(entries[0]);
+  assert.ok(preRun);
+  assert.equal(runs.get(entries[1]), preRun);
+  assert.equal(runs.get(entries[2]), preRun);
+  assert.ok(preRun.key.startsWith("previous:"), `expected previous:* key, got ${preRun.key}`);
+
+  // Post-switch steps (4, 5) fold into a separate current:* run (not merged across provider_switch)
+  const postRun = runs.get(entries[4]);
+  assert.ok(postRun);
+  assert.equal(runs.get(entries[5]), postRun);
+  assert.notEqual(postRun, preRun, "provider_switch must split backstage runs");
+  assert.ok(postRun.key.startsWith("current:"), `expected current:* key, got ${postRun.key}`);
+
+  // Trailing run after unowned assistant reply (7, 8) is also separate from postRun
+  const trailingRun = runs.get(entries[7]);
+  assert.ok(trailingRun);
+  assert.equal(runs.get(entries[8]), trailingRun);
+  assert.notEqual(trailingRun, postRun, "unowned assistant reply must end the backstage run");
+});
+
+test("ComposerMore closes its config popover when providerSwitchBtn is clicked so handoff dialog receives Escape", { timeout: 45_000, skip: skipBrowser }, async (t) => {
+  const entry = fileURLToPath(new URL("./composer-more-switch-harness.jsx", import.meta.url));
+  const bundle = await rolldown({
+    input: entry,
+    platform: "browser",
+    transform: { define: { "process.env.NODE_ENV": '"development"' } },
+    plugins: [{
+      name: "composer-more-switch-fixture",
+      resolveId(source) {
+        if (source === entry) return entry;
+      },
+      load(id) {
+        if (id !== entry) return;
+        return `
+          import { useEffect, useState } from "react";
+          import { createRoot } from "react-dom/client";
+          import { ComposerMore } from "../src/ComposerMore.tsx";
+
+          function Harness() {
+            const [handoffOpen, setHandoffOpen] = useState(false);
+            const [escapeCount, setEscapeCount] = useState(0);
+            useEffect(() => {
+              if (!handoffOpen) return;
+              const onKey = (e) => {
+                if (e.key === "Escape") {
+                  setEscapeCount((c) => c + 1);
+                  setHandoffOpen(false);
+                }
+              };
+              window.addEventListener("keydown", onKey);
+              return () => window.removeEventListener("keydown", onKey);
+            }, [handoffOpen]);
+
+            return (
+              <div>
+                <ComposerMore
+                  compact
+                  config={{
+                    provider: "Codex",
+                    model: "Default",
+                    fields: <label><span>Provider</span><select aria-label="Provider"><option>Codex</option></select></label>,
+                    switchBtn: (
+                      <button
+                        type="button"
+                        data-testid="drawer-switch-provider-btn"
+                        onClick={() => setHandoffOpen(true)}
+                      >
+                        Switch to Claude
+                      </button>
+                    ),
+                  }}
+                  items={[{ key: "attach", label: "Attach", onSelect: () => {} }]}
+                />
+                {handoffOpen && <div role="dialog" data-testid="handoff-dialog">Handoff</div>}
+                <output data-testid="escape-count">{escapeCount}</output>
+              </div>
+            );
+          }
+
+          createRoot(document.body.appendChild(document.createElement("div"))).render(<Harness />);
+        `;
+      },
+    }],
+  });
+  try {
+    const { output } = await bundle.generate({ format: "iife" });
+    await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+      const { page } = await openPage({ routes: null });
+      await page.addScriptTag({ content: output[0].code });
+
+      await page.getByTestId("composer-more-btn").click();
+      await page.getByTestId("composer-more-menu").waitFor({ state: "visible" });
+
+      await page.getByTestId("drawer-switch-provider-btn").click();
+      await page.getByTestId("handoff-dialog").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("composer-more-menu").count(), 0, "ComposerMore popover must close when switch button is clicked");
+
+      await page.keyboard.press("Escape");
+      assert.equal(await page.getByTestId("handoff-dialog").count(), 0, "Escape must reach handoff dialog without being intercepted by ComposerMore");
+      assert.equal(await page.getByTestId("escape-count").textContent(), "1");
+    });
+  } finally {
+    await bundle.close();
+  }
 });

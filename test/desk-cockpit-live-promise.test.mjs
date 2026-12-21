@@ -259,12 +259,22 @@ async function loadPromiseTrack() {
         useState = value => [value, () => {}], useSyncExternalStore = () => [];
     `),
     "./identity": moduleUrl("export const agentDisplayName = agent => agent.title;"),
+    "./pins": moduleUrl(`export const resolveQuickBugsLane = team => {
+      const lanes = team?.lanes ?? [];
+      const explicit = team?.quickLanes?.bugs?.trim().toLowerCase();
+      if (explicit) {
+        const hit = lanes.find(l => l.state !== "removed" && (l.id.toLowerCase() === explicit || (l.aliases ?? []).some(a => a.toLowerCase() === explicit)));
+        if (hit) return hit;
+      }
+      return lanes.find(l => l.state !== "removed" && Boolean(l.standing) && /^(bugs?|bug-fix|bugfix|fix|fixes)/i.test(l.id)) ?? null;
+    };`),
     "./ProposalApplyCard": moduleUrl("export const ProposalApplyCard = () => null;"),
     "./proposalApplyLogic": moduleUrl("export const capsText = () => '';"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./stations/StationConceptCard": moduleUrl("export const StationConceptCard = () => null;"),
-    "./teams": moduleUrl("export const countsAsNeedsYou = () => false, isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = () => false, UNASSIGNED = { id: \"_unassigned\" };"),
+    "./teams": moduleUrl("export const countsAsNeedsYou = member => Boolean(member.attention && member.attention.tone !== \"finished\" && member.kind !== \"old-lead\"), isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = (team, lane) => lane.hub === true || (lane.id != null && !team.lanes.some(l => l.hub === true) && lane.id === team.id), UNASSIGNED = { id: \"_unassigned\" };"),
     "./ui": moduleUrl("export const derived = () => ({ views: [] }), subscribeTree = () => {};"),
+    "./utilityIcons": moduleUrl("export const UtilityIcon = () => null;"),
   };
   const { ShellV2PromiseTrack } = await import(moduleUrl(code.replace(/from "([^"]+)"/g,
     (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)));
@@ -354,4 +364,196 @@ test("live activity matches the latest lane log under its registered @code", asy
   }));
   assert.match(markup, /Latest handle activity/);
   assert.doesNotMatch(markup, /Older (id|alias) activity/);
+});
+
+test("live lane with 0 workers shows inspector, error details, and Open lane link when selected", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const opened = [];
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  const lanes = [
+    { lane: { id: "bk-a-t2" }, members: [{ kind: "worker", agent: { title: "Worker 7", status: "error", lastError: "Timed out waiting on build" } }] },
+    { lane: { id: "idle-lane" }, members: [] },
+  ];
+  const props = {
+    owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] },
+    feed: { status: { projects: {}, work: [] } }, laneLabel: (_p, l) => l,
+    selected: key, setSelected: () => {},
+    onOpenLane: (projectId, laneId) => opened.push([projectId, laneId]),
+    awakeViews: [{ team: { id: "studio", lanes: lanes.map(({ lane }) => lane) }, lanes }],
+    projectLogs: {},
+  };
+  // Note: when project is set, liveLaneRows reads from views (useSyncExternalStore), so test with project: null & awakeViews
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ ...props, project: null, projectLabel: id => id }));
+  assert.match(markup, /data-testid="shell-v2-live-lane-inspector"/);
+  assert.match(markup, /Worker 7: Timed out waiting on build/);
+  assert.match(markup, /Status: Error.*0 workers in flight/);
+  assert.match(markup, /data-testid="shell-v2-live-lane-open"[^>]*>Open lane</);
+
+  // Also verify Today/Spend footer is hidden when 0 Promises exist and no Today/Spend data exists
+  assert.doesNotMatch(markup, /shell-v2-track-spend/);
+  assert.doesNotMatch(markup, /Per-agent spend unavailable/);
+
+  // Verify Open lane link triggers onOpenLane without requiring a second <button>
+  const findNodes = (node, pred) => {
+    if (!node || typeof node !== "object") return [];
+    const hits = pred(node) ? [node] : [];
+    const kids = node.props?.children;
+    if (kids !== undefined) for (const child of Children.toArray(kids)) hits.push(...findNodes(child, pred));
+    return hits;
+  };
+  const tree = ShellV2PromiseTrack({ ...props, project: null, projectLabel: id => id });
+  const openLink = findNodes(tree, node => node.props?.["data-testid"] === "shell-v2-live-lane-open")[0];
+  assert.ok(openLink);
+  openLink.props.onClick({ preventDefault: () => {} });
+  assert.deepEqual(opened, [["studio", "bk-a-t2"]]);
+
+  const hiddenOpen = renderToStaticMarkup(ShellV2PromiseTrack({
+    ...props, project: null, projectLabel: id => id, canOpenLane: () => false,
+  }));
+  assert.doesNotMatch(hiddenOpen, /data-testid="shell-v2-live-lane-open"/);
+});
+
+test("live lane deduplicates identical blocker reason and error lines", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  for (const reason of ["Timed out", "Worker 7: Timed out"]) {
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+      owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+      laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+      awakeViews: [{
+        team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
+        lanes: [{
+          lane: { id: "bk-a-t2" },
+          members: [
+            { kind: "worker", agent: { title: "Worker 7", status: "error", lastError: "Timed out" }, attention: { tone: "error", reason } },
+            { kind: "lead", agent: { title: "Lead 1", status: "idle" }, attention: { tone: "needs-you", reason: "Approve deploy" } },
+          ],
+        }],
+      }],
+      projectLogs: {},
+    }));
+    assert.equal((markup.match(/Worker 7: Timed out/g) ?? []).length, 2, `reason=${reason}: 1 in title attr + 1 in text`);
+    assert.equal((markup.match(/<p title="Timed out">/g) ?? []).length, 0, `reason=${reason}: unprefixed reason not duplicated`);
+    assert.match(markup, /<p title="Approve deploy">Approve deploy<\/p>/);
+    assert.match(markup, /class="shell-v2-live-lane-error"/);
+  }
+});
+
+test("M1: error deduplication only suppresses blockers on the same agent, preserving matching substrings on other agents", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
+      lanes: [{
+        lane: { id: "bk-a-t2" },
+        members: [
+          { kind: "worker", agent: { title: "Build failed", status: "error", lastError: "Timed out" }, attention: { tone: "error", reason: "Timed out" } },
+          { kind: "worker", agent: { title: "Worker 2", status: "idle" }, attention: { tone: "needs-you", reason: "Timed out" } },
+        ],
+      }],
+    }],
+    projectLogs: {},
+  }));
+  assert.match(markup, /Build failed: Timed out/);
+  assert.match(markup, /<p title="Timed out">Timed out<\/p>/);
+});
+
+test("M2: hub lane Open lane link emits a slot URL that lands on the hub instead of ?lane=<hub-id>", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const riffMarkup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", "studio"), setSelected: () => {},
+    onOpenLane: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "studio", name: "Desk" }] },
+      lanes: [{ lane: { id: "studio", name: "Desk" }, members: [] }],
+    }],
+    projectLogs: {},
+  }));
+  assert.match(riffMarkup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=riffbot"/);
+
+  const lead = { kind: "lead", agent: { id: "ov-1", title: "Overlord", status: "idle" } };
+  const overlordMarkup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", "hub"), setSelected: () => {},
+    onOpenLane: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "hub", name: "Desk", hub: true }] },
+      lanes: [{
+        lane: { id: "hub", name: "Desk", hub: true },
+        lead,
+        members: [lead],
+      }],
+    }],
+    projectLogs: {},
+  }));
+  assert.match(overlordMarkup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=overlord"/);
+});
+
+test("r5 M1: visible Bugs lane Open lane link emits ?slot=bugs instead of ?lane=<id>", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  for (const [team, laneId] of [
+    [{ id: "studio", quickLanes: { bugs: "triage" }, lanes: [{ id: "triage", name: "Bugs" }] }, "triage"],
+    [{ id: "studio", lanes: [{ id: "bug", name: "Bugs", standing: true }] }, "bug"],
+  ]) {
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+      owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+      laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", laneId), setSelected: () => {},
+      onOpenLane: () => {},
+      awakeViews: [{ team, lanes: [{ lane: { id: laneId, name: "Bugs" }, members: [] }] }],
+      projectLogs: {},
+    }));
+    assert.match(markup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=bugs"/);
+  }
+});
+
+test("r5 M2: same-name error agents keep separate rows and suffix-matching blocker on same agent is preserved", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
+      lanes: [{
+        lane: { id: "bk-a-t2" },
+        members: [
+          { kind: "worker", agent: { id: "w-1", title: "Worker", status: "error", lastError: "Build failed: Timed out" }, attention: { tone: "error", reason: "Timed out" } },
+          { kind: "worker", agent: { id: "w-2", title: "Worker", status: "error", lastError: "Build failed: Timed out" } },
+        ],
+      }],
+    }],
+    projectLogs: {},
+  }));
+  assert.equal((markup.match(/class="shell-v2-live-lane-error"/g) ?? []).length, 2, "two agents with identical display name and error render two error rows");
+  assert.match(markup, /<p title="Timed out">Timed out<\/p>/, "distinct blocker whose text matches error suffix is preserved");
+});
+
+test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/Spend data exists", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const baseProps = {
+    owner: true, project: null, pending: { rows: [] },
+    laneLabel: (_p, l) => l, projectLabel: id => id,
+    awakeViews: [{ team: { id: "studio", lanes: [{ id: "build" }] }, lanes: [{ lane: { id: "build" }, members: [] }] }],
+    projectLogs: {},
+  };
+  const noData = renderToStaticMarkup(ShellV2PromiseTrack({ ...baseProps, feed: { status: { projects: {}, work: [] } } }));
+  assert.doesNotMatch(noData, /shell-v2-track-spend/);
+  assert.doesNotMatch(noData, /Per-agent spend unavailable/);
+
+  const withSlots = renderToStaticMarkup(ShellV2PromiseTrack({
+    ...baseProps,
+    feed: { status: { projects: {}, work: [{ workId: "w1", project: "studio", lane: "build", state: "queued" }] } },
+  }));
+  assert.match(withSlots, /shell-v2-track-spend/);
+  assert.match(withSlots, /Per-agent spend unavailable/);
 });

@@ -40,12 +40,67 @@ const ROUTINE_BACKSTAGE_TYPES = new Set([
 
 const CATEGORY_ORDER: BackstageCategory[] = ["handoffs", "restarts", "routing", "status"];
 
+function isAgentTrafficItem(item: any): boolean {
+  if (!item || typeof item !== "object" || item.type !== "user_message") return false;
+  return Boolean(
+    (typeof item.senderId === "string" && item.senderId) ||
+    item.serverPing === true ||
+    (typeof item.origin === "string" && item.origin) ||
+    item.resume === true,
+  );
+}
+
+function isInternalStepEntry(
+  entry: BackstageEntryLike,
+  compactOverlordChat: boolean,
+  opts: { isFailedTool: (item: any) => boolean },
+): boolean {
+  const type = entry.item?.type;
+  if (type === "reasoning") return true;
+  if (type === "tool_call") return !(compactOverlordChat && opts.isFailedTool(entry.item));
+  return false;
+}
+
+function isNonOwnerEntry(entry: BackstageEntryLike): boolean {
+  if (entry.turnOwner && entry.turnOwner !== "owner") return true;
+  return isAgentTrafficItem(entry.item);
+}
+
+function isOwnerContextAt(entries: readonly BackstageEntryLike[], index: number): boolean {
+  for (let i = index - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.item?.type === "provider_switch") return false;
+    if (e.turnOwner === "owner") return !e.turnEnd;
+    if (e.turnOwner && e.turnOwner !== "owner") return false;
+    if (e.item?.type === "user_message") return !isAgentTrafficItem(e.item) && !e.turnEnd;
+    if (e.turnEnd) return false;
+  }
+  return false;
+}
+
+function hasAdjacentNonOwner(entries: readonly BackstageEntryLike[], index: number): boolean {
+  for (let i = index - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.item?.type === "provider_switch") break;
+    if (e.turnOwner) return e.turnOwner !== "owner";
+    if (e.item?.type === "user_message") return isAgentTrafficItem(e.item);
+  }
+  for (let i = index + 1; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.item?.type === "provider_switch") break;
+    if (e.turnOwner) return e.turnOwner !== "owner";
+    if (e.item?.type === "user_message") return isAgentTrafficItem(e.item);
+  }
+  return false;
+}
+
 export function isRoutineBackstageEntry(entry: BackstageEntryLike): boolean {
   if (!entry) return false;
   if (entry.turnOwner && entry.turnOwner !== "owner") return true;
   const it = entry.item;
   if (!it || typeof it !== "object") return false;
   if (it.backstage === true) return true;
+  if (isAgentTrafficItem(it)) return true;
   if (typeof it.type === "string" && ROUTINE_BACKSTAGE_TYPES.has(it.type)) return true;
   return false;
 }
@@ -105,18 +160,32 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
 
   for (let start = 0; start < entries.length;) {
     const first = entries[start];
+    const firstNonOwner = isNonOwnerEntry(first);
+    const unownedNonOwnerStep =
+      compactOverlordChat &&
+      !first.turnOwner &&
+      isInternalStepEntry(first, compactOverlordChat, opts) &&
+      !isOwnerContextAt(entries, start) &&
+      (run !== undefined || hasAdjacentNonOwner(entries, start));
+    const firstBackstage = isRoutineBackstageEntry(first) || unownedNonOwnerStep;
     let end = start + 1;
     while (
+      first.item?.type !== "provider_switch" &&
       end < entries.length &&
       !entries[end - 1].turnEnd &&
       entries[end].item?.type !== "user_message" &&
-      entries[end].turnOwner === first.turnOwner &&
-      isRoutineBackstageEntry(entries[end]) === isRoutineBackstageEntry(first)
+      entries[end].item?.type !== "provider_switch" &&
+      (entries[end].turnOwner === first.turnOwner ||
+        (firstNonOwner && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
+        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts))) &&
+      (isRoutineBackstageEntry(entries[end]) === firstBackstage ||
+        (firstNonOwner && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
+        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)))
     ) {
       end++;
     }
 
-    if (!isRoutineBackstageEntry(first)) {
+    if (!firstBackstage) {
       run = undefined;
     } else {
       const turn = entries.slice(start, end);
@@ -126,6 +195,32 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
           (compactOverlordChat && (entry.item?.type === "error" || opts.isFailedTool(entry.item))),
       );
       if (keepVisible) {
+        const categories = classifyBackstageTurn(turn);
+        let folded = false;
+        for (let k = 0; k < turn.length; k++) {
+          const entry = turn[k];
+          const isInternal =
+            isInternalStepEntry(entry, compactOverlordChat, opts) &&
+            !isOwnerCalloutEntry(entry, opts.hasVsFence);
+          if (isInternal) {
+            if (!run) {
+              run = {
+                key: `${start + k < providerSwitch ? "previous" : "current"}:${entry.seqStart ?? start + k}`,
+                count: 0,
+                categories: [],
+              };
+            }
+            if (!folded) {
+              run.count++;
+              run.categories = mergeCategories(run.categories, categories);
+              folded = true;
+            }
+            runs.set(entry, run);
+          } else if (!(compactOverlordChat && isAgentTrafficItem(entry.item))) {
+            run = undefined;
+            folded = false;
+          }
+        }
         run = undefined;
       } else {
         const categories = classifyBackstageTurn(turn);

@@ -117,7 +117,7 @@ async function openModal(page) {
   const bar = page.locator('[data-testid="boring-composer-ask-guest-btn"]');
   if (await bar.count()) await bar.click();
   else {
-    await page.locator('[data-testid="composer-more-tab"]').click();
+    await page.locator('[data-testid="composer-more-btn"]').click();
     await page.locator('[data-testid="composer-ask-guest-btn"]').click();
   }
   await page.waitForSelector('[data-testid="council-ask-modal"]', { timeout: 10000 });
@@ -127,7 +127,7 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
   test(`council ask modal: seats, preview, meter cap (${name} ${theme})`, async () => {
     const { context, page, calls, errors } = await open(vp, extra, theme, async () => ({ status: 200, body: { ok: true, ask: rec({}) } }));
     try {
-      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-tab"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-btn"]', { timeout: 20000 });
       await openModal(page);
       assert.equal(calls.seats, 1, "seats are loaded when the modal opens");
       const modal = page.locator('[data-testid="council-ask-modal"]');
@@ -205,7 +205,7 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
   test(`council ask modal blocks Send above the packet cap (${name} ${theme})`, async () => {
     const { context, page, errors } = await open(vp, extra, theme, async () => ({ status: 200, body: { ok: true, ask: rec({}) } }));
     try {
-      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-tab"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-btn"]', { timeout: 20000 });
       // Tiny cap so the demo thread's own messages exceed it (the modal mirrors limits.maxPacketChars from the server).
       await page.route("**/__vibesquad/council/seats", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, seats: SEATS, preamble: "p", limits: { ...LIMITS, maxPacketChars: 60 } }) }));
       await openModal(page);
@@ -234,7 +234,7 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
       return { status: 200, body: { ok: true, ask } };
     });
     try {
-      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-tab"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-btn"]', { timeout: 20000 });
       await openModal(page);
       const modal = page.locator('[data-testid="council-ask-modal"]');
       await modal.locator('[data-testid="council-seat"]').first().waitFor();
@@ -305,7 +305,7 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
       return { status: 200, body: { ok: false, ask } };
     });
     try {
-      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-tab"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-btn"]', { timeout: 20000 });
       // 409: stays open with a clean message.
       mode = "409";
       await openModal(page);
@@ -350,9 +350,9 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
 test("the action is RiffBot-only: no 'Ask a second model' on the Overlord, no guest fetch", async () => {
   const { context, page, calls } = await open({ width: 1440, height: 900 }, {}, "dark", async () => ({ status: 200, body: { ok: true, ask: rec({}) } }), "demo-hub-overlord");
   try {
-    await page.waitForSelector('[data-testid="composer-more-tab"], [data-testid="boring-composer-bar"]', { timeout: 20000 });
+    await page.waitForSelector('[data-testid="composer-more-btn"], [data-testid="boring-composer-bar"]', { timeout: 20000 });
     assert.equal(await page.locator('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-ask-guest-btn"]').count(), 0);
-    const tab = page.locator('[data-testid="composer-more-tab"]');
+    const tab = page.locator('[data-testid="composer-more-btn"]');
     if (await tab.count()) { await tab.click(); assert.equal(await page.locator('[data-testid="composer-ask-guest-btn"]').count(), 0); }
     assert.equal(calls.asks, 0, "no ask-history fetch for a non-RiffBot");
   } finally { await context.close(); }
@@ -370,7 +370,7 @@ test("council ask modal: a pending seat holds Send, then turns available on its 
   const [, vp, extra] = VIEWPORTS[0];
   const { context, page, calls, errors } = await open(vp, extra, "dark", async () => ({ status: 200, body: { ok: true, ask: rec({}) } }), "demo-hub-riff", seatList);
   try {
-    await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-tab"]', { timeout: 20000 });
+    await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-btn"]', { timeout: 20000 });
     await openModal(page);
     const modal = page.locator('[data-testid="council-ask-modal"]');
     const sol = modal.locator('[data-testid="council-seat"][data-model="gpt-6.2-sol"]');

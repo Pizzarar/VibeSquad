@@ -1818,3 +1818,35 @@ test("idea-3024 r3 H2: native Claude effort canonicalizes once, persists canonic
   assert.equal(spawnedArgs.length, spawnsBefore, "unsupported Claude effort never spawns CLI");
   assert.ok(runner.timeline(badId).some((e) => e.type === "error" && e.code === "ATTESTED_MODEL_MISMATCH"));
 });
+
+test("idea-3116/3117: opencode-go Review routes kimi-k3.1-pro and minimax-m3 with effort 'default' while effort-bearing providers stay strict", async () => {
+  const { resolveRoute } = await import("../server/role-route.mjs");
+  const { attestedModelMatches } = await import("../runner/runner.mjs");
+  const base = { role: "review", stakes: "normal", routingModes: {}, advertisedModels: {}, caps: ["claude", "agy-claude", "antigravity-cli", "codex"] };
+
+  // Unpinned Review failover to opencode-go lands on kimi-k3.1-pro with effort "default" (not "medium").
+  const kimiRoute = resolveRoute({ ...base, writers: ["gemini"] });
+  assert.equal(kimiRoute.provider, "opencode-go");
+  assert.equal(kimiRoute.model, "opencode-go/kimi-k3.1-pro");
+  assert.equal(kimiRoute.effort, "default");
+
+  // With kimi excluded as writer, failover lands on minimax-m3 with effort "default" (not "medium").
+  const miniRoute = resolveRoute({ ...base, writers: ["kimi", "gemini"] });
+  assert.equal(miniRoute.provider, "opencode-go");
+  assert.equal(miniRoute.model, "opencode-go/minimax-m3");
+  assert.equal(miniRoute.effort, "default");
+
+  // Providers that DO support effort still route medium (normal) / high (tierA) and fail closed on mismatch.
+  for (const prov of ["antigravity-cli", "codex", "claude"]) {
+    const norm = resolveRoute({ role: "review", stakes: "normal", routingModes: {}, advertisedModels: {}, caps: [], explicit: { provider: prov } });
+    const ta = resolveRoute({ role: "review", stakes: "tierA-security", routingModes: {}, advertisedModels: {}, caps: [], explicit: { provider: prov } });
+    assert.equal(norm.effort, "medium", `${prov} normal review stays medium`);
+    assert.equal(ta.effort, "high", `${prov} tierA review stays high`);
+  }
+  assert.equal(attestedModelMatches("opencode-go/kimi-k3.1-pro", "opencode-go/kimi-k3.1-pro", "opencode", { attestedEffort: "default", actualEffort: "default", session: true }), true);
+  assert.equal(attestedModelMatches("opencode-go/kimi-k3.1-pro", "opencode-go/kimi-k3.1-pro", "opencode", { attestedEffort: "default", actualEffort: "low", session: true }), false);
+  assert.equal(attestedModelMatches("opencode-go/kimi-k3.1-pro", "opencode-go/kimi-k3.1-pro", "opencode", { attestedEffort: "default", actualEffort: null, session: true }), false);
+  assert.equal(attestedModelMatches("gemini-4-neon", "gemini-4-neon-medium", "antigravity-cli", { attestedEffort: "high", session: true, tierA: true }), false);
+  assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: "high", actualEffort: null, session: true, tierA: true }), false);
+  assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "high", actualEffort: "medium", session: true, tierA: true }), false);
+});

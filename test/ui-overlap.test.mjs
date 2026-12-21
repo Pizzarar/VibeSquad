@@ -581,7 +581,7 @@ test("click-audit A3 #35-39: sky/hub controls (both panels open/closed, composer
 
   // #35 & #37: RiffBot takeover + composer-more-tab ◂ menu + close
   await openHubSky(page, baseUrl, "riffbot");
-  await page.locator('[data-testid="sky-chat-riffbot"] [data-testid="composer-more-tab"]').click();
+  await page.locator('[data-testid="sky-chat-riffbot"] [data-testid="composer-more-btn"]').click();
   await assertElementUnclipped(page, '[data-testid="composer-more-menu"]');
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "riffbot");
   await page.keyboard.press("Escape");
@@ -594,7 +594,7 @@ test("click-audit A3 #35-39: sky/hub controls (both panels open/closed, composer
   // #36 & #37 & #39: Overlord takeover + composer-more-tab ◂ menu + Escape/outside exit
   await page.locator('[data-testid="sky-face-hit-overlord"]').click();
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "overlord");
-  await page.locator('[data-testid="sky-chat-overlord"] [data-testid="composer-more-tab"]').click();
+  await page.locator('[data-testid="sky-chat-overlord"] [data-testid="composer-more-btn"]').click();
   await assertElementUnclipped(page, '[data-testid="composer-more-menu"]');
   await page.keyboard.press("Escape");
   assert.equal(await page.locator('[data-testid="composer-more-menu"]').count(), 0);
