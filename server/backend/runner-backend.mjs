@@ -220,8 +220,9 @@ export function toAgent(rec) {
     currentModeId: meta.permissionMode ?? meta.acpMode ?? defaultMode,
     thinkingOptionId: meta.thinkingOptionId ?? null,
     availableModes: modesFor(rec),
-    // Only claude has a thinking/effort knob (--effort); ACP providers get none, so the UI offers none.
-    thinkingOptions: providerConfig?.nativePermissionConfig ? CLAUDE_EFFORTS.map((id) => ({ id, label: id })) : [],
+    thinkingOptions: (providerConfig?.nativePermissionConfig ? CLAUDE_EFFORTS : (rec.offered?.efforts ?? []))
+      .filter((id) => typeof id === "string" && id.trim())
+      .map((id) => ({ id, label: id })),
     ...(meta.featureValues ? { featureValues: meta.featureValues } : {}),
     ...(rec.queued ? { queued: { ahead: rec.queued.ahead } } : {}),
     requiresAttention: (rec.pendingPermissions ?? []).length > 0,
@@ -351,7 +352,8 @@ export function feedFoldLine(st, line) {
   else if (e.type === "meta") Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   else if (e.type === "session") {
     if (e.sessionId) st.sessionId = e.sessionId;
-    if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: e.models ?? [] };
+    if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
+    if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
   }
   else if (e.type === "park-held") st.bgHeld = true;
   else if (e.type === "status") { if (e.status !== "idle") st.bgHeld = false; st.status = e.status; st.queued = e.status === "queued" && Number.isInteger(e.ahead) ? { ahead: e.ahead } : null; }

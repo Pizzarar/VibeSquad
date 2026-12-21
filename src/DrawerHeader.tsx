@@ -343,8 +343,7 @@ export function thinkingLevelsFor(
     return ["low", "medium", "high", "xhigh"];
   }
   if (useFallback) {
-    // The native runner applies thinking separately. ACP picks effort through its model or session options.
-    if (!metadata || metadata.adapter === "acp") return [];
+    if (!metadata || (metadata.adapter === "acp" && !metadata.acpThinkingConfig)) return [];
     const ladder = DEFAULT_TIER_LADDER[id];
     return [...new Set<string>(["cheap", "mid", "top"].flatMap(tier =>
       ladder?.[tier]?.effort ? [ladder[tier].effort] : []))];

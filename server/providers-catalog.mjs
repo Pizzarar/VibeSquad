@@ -558,7 +558,7 @@ function foldEvent(st, ev) {
     if (ev.meta?.labels?.["vs.restarted-from"]) st.restartedOrResumed = true;
   } else if (ev.type === "resume") {
     st.restartedOrResumed = true;
-  } else if (ev.type === "session") {
+  } else if (ev.type === "session" && (ev.sessionId || ev.model)) {
     if (ev.model) st.model = ev.model;
     // Provider totals survive a resume of the same session. Estimates restart
     // with every ACP process, even if the session id stays the same.

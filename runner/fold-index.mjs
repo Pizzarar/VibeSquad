@@ -129,6 +129,7 @@ export function foldEvent(st, e) {
   else if (e.type === 'session') {
     if (e.sessionId) st.sessionId = e.sessionId;
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
+    if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
   }
   else if (e.type === 'archive') { st.archivedAt = e.ts; st.archived = true; }
   else if (e.type === 'unarchive') { st.archivedAt = null; st.archived = false; }

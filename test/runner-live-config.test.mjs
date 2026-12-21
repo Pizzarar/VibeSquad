@@ -112,7 +112,7 @@ test('claude: rejects unsupported values with a clear error and appends nothing'
 });
 
 // ACP fake: advertises models + modes, records set_model / set_mode / resume per process.
-function acpSpawn({ session: offered, holdFirst = false, modelConfigOptions } = {}) {
+function acpSpawn({ session: offered, holdFirst = false, modelConfigOptions, effortConfigOptions } = {}) {
   const state = { procs: [] };
   const impl = () => {
     const proc = { calls: [] };
@@ -132,6 +132,8 @@ function acpSpawn({ session: offered, holdFirst = false, modelConfigOptions } = 
         reply({ configOptions: modelConfigOptions(m.params.value) });
       } else if (m.method === 'session/set_config_option' && m.params.value === 'rejected') {
         child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'provider rejected effort' } });
+      } else if (m.method === 'session/set_config_option' && effortConfigOptions) {
+        reply({ configOptions: effortConfigOptions(m.params.value) });
       } else reply({});
     });
   };
@@ -158,19 +160,32 @@ test('antigravity-cli (ACP): next process resumes the session, then session/set_
 });
 
 for (const mechanism of ['config option', 'bracketed model']) {
-  test(`acme applies live effort via ${mechanism} between prompts on the same process and session`, async (t) => {
+  test(`ACP advertises and applies live effort via ${mechanism} between prompts on the same process and session`, async (t) => {
     const config = mechanism === 'config option';
     const session = config
-      ? { sessionId: 'S1', configOptions: [{ id: 'reasoning_effort', currentValue: 'medium', options: [{ value: 'medium' }, { value: 'low' }, { value: 'rejected' }] }] }
+      ? { sessionId: 'S1', configOptions: [{ id: 'reasoning_effort', currentValue: 'medium', options: [{ value: 'medium' }, { value: 'low' }, { value: 'rejected' }, { value: 'low' }] }] }
       : { sessionId: 'S1', models: { currentModelId: 'm[medium]', availableModels: ['m[medium]', 'm[low]', 'other[max]'].map((modelId) => ({ modelId })) } };
-    const spawnImpl = acpSpawn({ session, holdFirst: true });
+    const spawnImpl = acpSpawn({
+      session, holdFirst: true,
+      effortConfigOptions: (value) => [
+        { id: 'reasoning_effort', currentValue: value, options: [{ value: 'low' }, { value: 'rejected' }] },
+      ],
+    });
     const adapter = createAcpAdapter({ spawnImpl, provider: 'acme', command: 'acme', args: [], mcp: false, resolved: { file: '/bin/fake', args: [] } });
-    const runner = new Runner({ dir: tmp(), adapters: { acme: adapter }, parkGraceMs: 60_000 });
+    const home = tmp();
+    const runner = new Runner({ dir: path.join(home, 'agents'), adapters: { acme: adapter }, parkGraceMs: 60_000 });
     const id = runner.create({ provider: 'acme', cwd: '.', prompt: 'first' });
     t.after(() => runner.kill(id));
     for (let i = 0; i < 8 && !spawnImpl.state.procs[0]?.finishFirst; i++) await tick();
     const [proc] = spawnImpl.state.procs;
     assert.equal(typeof proc.finishFirst, 'function');
+    const levels = config ? ['medium', 'low', 'rejected'] : ['medium', 'low'];
+    const { toAgent, readRunnerAgentSync } = await import('../server/backend/runner-backend.mjs');
+    assert.deepEqual(runner.timeline(id).find((event) => event.type === 'session').efforts, levels);
+    assert.deepEqual(runner.status(id).offered.efforts, levels);
+    const options = levels.map((id) => ({ id, label: id }));
+    assert.deepEqual(toAgent(runner.status(id)).thinkingOptions, options);
+    assert.deepEqual(readRunnerAgentSync(id, { home }).thinkingOptions, options);
 
     assert.throws(() => runner.setConfig(id, { thinkingOptionId: 'max' }), /reasoning effort "max" is not offered/);
     assert.deepEqual(runner.setConfig(id, { thinkingOptionId: 'low' }), { appliesFrom: 'next-turn', busy: true });
@@ -188,6 +203,10 @@ for (const mechanism of ['config option', 'bracketed model']) {
       : { sessionId: 'S1', modelId: 'm[low]' });
     assert.equal(runner.status(id).meta.thinkingOptionId, 'low');
     if (config) {
+      const updated = [{ id: 'low', label: 'low' }, { id: 'rejected', label: 'rejected' }];
+      assert.deepEqual(toAgent(runner.status(id)).thinkingOptions, updated);
+      assert.deepEqual(readRunnerAgentSync(id, { home }).thinkingOptions, updated);
+      assert.deepEqual(runner.status(id).offered.models, []);
       assert.deepEqual(runner.setConfig(id, { thinkingOptionId: 'rejected' }), { appliesFrom: 'next-turn', busy: false });
       await tick();
       assert.equal(runner.status(id).meta.thinkingOptionId, 'low');
@@ -215,6 +234,8 @@ test('ACP applies a combined model and effort patch using the target model’s c
   for (let i = 0; i < 8 && runner.status(id).status !== 'idle'; i++) await tick();
 
   assert.equal(runner.status(id).status, 'idle');
+  assert.deepEqual(runner.status(id).offered.efforts, ['medium', 'high']);
+  assert.equal(runner.status(id).meta.thinkingOptionId, 'high');
   const calls = spawnImpl.state.procs[1].calls;
   assert.deepEqual(calls.map((c) => c.method), ['initialize', 'session/resume', 'session/set_config_option', 'session/set_config_option', 'session/prompt']);
   assert.deepEqual(calls.slice(2, 4).map((c) => c.params), [
@@ -322,7 +343,7 @@ test('fix1.1 ACP agent reports the modes/models it really offers; unoffered valu
   assert.deepEqual(rec.offered.modes, ['default', 'accept-edits']);
   const agent = toAgent(rec);
   assert.deepEqual(agent.availableModes.map((m) => m.id), ['default', 'accept-edits'], 'real ACP modes, not claude permission modes');
-  assert.deepEqual(agent.thinkingOptions, [], 'no thinking picker for ACP providers');
+  assert.deepEqual(agent.thinkingOptions, [], 'no ACP effort option was advertised');
   const before = runner.timeline(id).length;
   assert.throws(() => runner.setConfig(id, { modeId: 'plan' }), /mode "plan" is not offered \(one of default, accept-edits\)/);
   assert.throws(() => runner.setConfig(id, { model: 'gpt-9' }), /model "gpt-9" is not offered/);

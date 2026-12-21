@@ -436,14 +436,33 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let activeModel = model;
       let configOptions = [];
       let availableModelIds = [];
+      let lastOfferedEfforts = [];
       let configuring = false;
       const effortChanges = [];
+
+      const effortVariants = (family) => availableModelIds.filter((id) => modelFamily(id) === family && id !== family);
+
+      function offeredEfforts() {
+        const option = effortOption(configOptions);
+        const family = modelFamily(activeModel);
+        const levels = option ? optionValues(option) : effortVariants(family).map((id) => id.slice(family.length + 1, -1));
+        return [...new Set(levels.filter((level) => typeof level === 'string' && level.trim()))];
+      }
+
+      function publishEffortUpdate() {
+        if (!sessionReady || configuring || stopped) return;
+        const efforts = offeredEfforts();
+        if (efforts.length === lastOfferedEfforts.length && efforts.every((level, i) => level === lastOfferedEfforts[i])) return;
+        lastOfferedEfforts = efforts;
+        // A partial session event updates the offer without triggering session-start attestation again.
+        emit('session', { efforts });
+      }
 
       function effortRequest(effort, targetModel = activeModel) {
         const family = modelFamily(targetModel);
         const option = effortOption(configOptions);
         const configLevels = family === modelFamily(activeModel) ? optionValues(option) : [];
-        const variants = family ? availableModelIds.filter((id) => modelFamily(id) === family && id !== family) : [];
+        const variants = effortVariants(family);
         const modelId = `${family}[${effort}]`;
         if (configLevels.includes(effort)) {
           return ['session/set_config_option', { sessionId, configId: option.id, value: effort }];
@@ -527,7 +546,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               }
               break;
             case 'config_option_update':
-              if (Array.isArray(u.configOptions)) configOptions = u.configOptions;
+              if (sessionId && m.params.sessionId !== sessionId) break;
+              if (Array.isArray(u.configOptions)) {
+                configOptions = u.configOptions;
+                publishEffortUpdate();
+              }
               break;
             case 'agent_message_chunk':
             case 'agent_thought_chunk':
@@ -739,7 +762,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   const reported = configOptions.find(o => o.id === opt.id)?.currentValue;
                   if (reported !== undefined && reported !== id) throw new Error(`agent reported model ${reported}`);
                 }
-              } else await request('session/set_model', { sessionId, modelId: id });
+              } else {
+                const r = await request('session/set_model', { sessionId, modelId: id });
+                if (Array.isArray(r?.configOptions)) configOptions = r.configOptions;
+              }
               current = id;
             } catch (e) {
               modelUnavailable = `set model ${id} failed: ${e.message}`;
@@ -828,7 +854,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
         sessionReady = true;
-        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds });
+        lastOfferedEfforts = offeredEfforts();
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts });
       })();
       let failed = null;
       ready.catch((e) => {
@@ -868,6 +895,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
           configuring = false;
           if (stopped) return;
+          publishEffortUpdate();
         }
         dropOrphanSteers();
         if (!queue.length) {

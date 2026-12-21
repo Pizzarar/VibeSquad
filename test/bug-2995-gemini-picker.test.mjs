@@ -108,7 +108,7 @@ test("2. buildProviderModelOptions over real agy registry + CLI output yields ex
   assert.equal(opts.some((id) => /^claude/i.test(id)), false, "no routed Claude rows");
 });
 
-test("3. thinkingLevelsFor exposes per-line effort levels for Gemini and leaves other providers unchanged", async () => {
+test("3. thinkingLevelsFor uses provider-specific live and staged effort levels", async () => {
   const { thinkingLevelsFor } = await loadDrawerHelpers();
   const liveModels = REAL_AGY_IDS.map((id) => ({ id }));
   assert.deepEqual(
@@ -131,7 +131,12 @@ test("3. thinkingLevelsFor exposes per-line effort levels for Gemini and leaves 
   // Other providers unchanged:
   assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [{ id: "low" }, { id: "high" }] }, false, "claude"), ["low", "high"]);
   assert.deepEqual(thinkingLevelsFor({}, true, "claude"), ["low", "medium", "high"]);
-  assert.deepEqual(thinkingLevelsFor({}, true, "codex"), []);
+  const codex = { provider: "codex", thinkingOptions: [{ id: "medium" }, { id: "max" }] };
+  assert.deepEqual(thinkingLevelsFor(codex, false), ["medium", "max"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex"), ["low", "medium", "high"]);
+  assert.deepEqual(thinkingLevelsFor({}, false, "codex"), []);
+  assert.deepEqual(thinkingLevelsFor({}, false, "grok"), []);
+  assert.deepEqual(thinkingLevelsFor({}, false, "opencode"), []);
   assert.deepEqual(thinkingLevelsFor({}, true, "grok"), []);
   assert.deepEqual(thinkingLevelsFor({}, true, "opencode"), []);
 });

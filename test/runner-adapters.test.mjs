@@ -112,7 +112,11 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
     assert.deepEqual(child.written.at(-1).result, readOnly
       ? { outcome: { outcome: 'selected', optionId: 'rej' }, _meta: { 'vibesquad/denyReason': child.written.at(-1).result?._meta?.['vibesquad/denyReason'] } }
       : { outcome: { outcome: 'selected', optionId: 'yes' } });
-    assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, target);
+    const session = runner.timeline(id).find((e) => e.type === 'session');
+    assert.equal(session.model, target);
+    assert.deepEqual(session.efforts, []);
+    const { toAgent } = await import('../server/backend/runner-backend.mjs');
+    assert.deepEqual(toAgent(runner.status(id)).thinkingOptions, []);
     runner.cancel(id);
     await tick();
     assert.equal(child.written.at(-1).method, 'session/cancel');
@@ -1456,11 +1460,14 @@ const effortRun = async (efforts, thinkingOptionId, current) => {
   const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
   const id = runner.create({ provider: 'codex', model: 'gpt-6.3-astra', meta: { thinkingOptionId }, cwd: '.' });
   await tick(); await tick(); await tick(); await tick();
-  return { sets: spawnImpl.last.written.filter((m) => m.method === 'session/set_config_option').map((m) => m.params), tl: runner.timeline(id) };
+  return { sets: spawnImpl.last.written.filter((m) => m.method === 'session/set_config_option').map((m) => m.params), tl: runner.timeline(id), record: runner.status(id) };
 };
 
 test('codex effort: gpt-6.3-astra + medium sets model then reasoning_effort=medium when the session is not at medium', async () => {
-  const { sets } = await effortRun(['low', 'medium', 'high', 'max'], 'medium', 'high');
+  const { sets, record, tl } = await effortRun(['low', 'medium', 'high', 'max'], 'medium', 'high');
+  const { toAgent } = await import('../server/backend/runner-backend.mjs');
+  assert.deepEqual(tl.find((e) => e.type === 'session').efforts, ['low', 'medium', 'high', 'max']);
+  assert.deepEqual(toAgent(record).thinkingOptions, ['low', 'medium', 'high', 'max'].map((id) => ({ id, label: id })));
   assert.deepEqual(sets, [{ sessionId: 'S', configId: 'model', value: 'gpt-6.3-astra' }, { sessionId: 'S', configId: 'reasoning_effort', value: 'medium' }]);
 });
 
