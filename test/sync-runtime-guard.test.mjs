@@ -750,3 +750,30 @@ test("syncRuntimeDir syncs and re-syncs legitimate repo-tracked symlinks like ru
   assert.equal(lstatSync(destShim).isSymbolicLink(), true);
   assert.equal(readlinkSync(destShim), "source-write-v2");
 });
+
+test("M1: syncRuntimeDir rejects git-tracked symlinks under docs/skills before publication", { skip: process.platform === "win32" }, () => {
+  const dir = trackedRepo();
+  put(dir, "docs/skills/good.md", "---\nname: good\ntrigger: test\n---\nBody\n");
+  const base = commitAll(dir, "add valid builtin skill");
+
+  const { env, runtime } = fakeInstall();
+  const initial = syncRuntimeDir(dir, { env });
+  assert.equal(initial.synced, true, initial.error);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base);
+
+  // Commit a tracked symlink under docs/skills/ alongside a legitimate server change.
+  const outside = tmp();
+  const secretPath = join(outside, "secret.md");
+  writeFileSync(secretPath, "top-secret\n");
+  symlinkSync(secretPath, join(dir, "docs/skills/evil.md"));
+  put(dir, "server/a.mjs", "a2-should-not-publish");
+  commitAll(dir, "add tracked symlink under docs/skills");
+
+  const res = syncRuntimeDir(dir, { env });
+  assert.equal(res.synced, false);
+  assert.match(res.error, /refusing staged symlink in runtime path: docs\/skills\/evil\.md/);
+  assert.throws(() => lstatSync(join(runtime, "docs/skills/evil.md")), { code: "ENOENT" }, "tracked skill symlink must not be installed");
+  assert.equal(read(runtime, "server/a.mjs"), "a1", "rejection must happen before publishing other files");
+  assert.equal(read(runtime, "docs/skills/good.md"), "---\nname: good\ntrigger: test\n---\nBody\n");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "build-stamp.json must not advance on refusal");
+});

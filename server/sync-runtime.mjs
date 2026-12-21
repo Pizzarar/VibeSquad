@@ -526,6 +526,12 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       if (!BUILT_ENTRIES.some((e) => rel.startsWith(`${e}/`))) throw new Error(`staged ${rel} is not tracked at ${short(sha)}`);
       if (statSync(join(stage, rel)).size !== statSync(join(builtRoot, rel)).size) throw new Error(`staged ${rel} does not match the repo copy`);
     }
+    const isBuiltinSkillPath = (rel) => rel === BUILTIN_SKILLS_PATH || rel.startsWith(`${BUILTIN_SKILLS_PATH}/`);
+    for (const rel of files) {
+      if (isBuiltinSkillPath(rel) && lstatSync(join(stage, rel)).isSymbolicLink()) {
+        throw new Error(`refusing staged symlink in runtime path: ${rel}`);
+      }
+    }
     if (staged.has(DIST_INDEX_KEY)) {
       const stagedHtml = readFileSync(join(stage, "dist", "index.html"), "utf8");
       const missingAssets = [];
@@ -574,8 +580,11 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     const placeFile = (rel) => {
       const stagedPath = join(stage, rel);
       const stagedIsSymlink = lstatSync(stagedPath).isSymbolicLink();
+      if (stagedIsSymlink && isBuiltinSkillPath(rel)) {
+        throw new Error(`refusing staged symlink in runtime path: ${rel}`);
+      }
       assertSafeRuntimePath(runtimeDir, rel, realRuntime, {
-        allowLeafSymlink: stagedIsSymlink && !rel.startsWith("dist/"),
+        allowLeafSymlink: stagedIsSymlink && !rel.startsWith("dist/") && !isBuiltinSkillPath(rel),
       });
       const dest = join(runtimeDir, rel);
       mkdirSync(dirname(dest), { recursive: true });
