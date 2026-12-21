@@ -1,12 +1,12 @@
 // C1 (docs/PLAN_TRY_FIRST_1221.md): typed verdict bound to {commit, artifactHash}, and the artifact hash recorded at registerVersion.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { classifyVerdict, evaluateVerdictGate, GATE_EXIT, VERDICT_STATUS } from "../server/verdict.mjs";
-import { getVersion, hashArtifact, registerVersion, squadArtifactRoots } from "../server/playable-versions.mjs";
+import { getVersion, hashArtifact, isValidCommit, registerVersion, squadArtifactRoots } from "../server/playable-versions.mjs";
 
 const X = "a".repeat(40);
 const Y = "b".repeat(40);
@@ -319,8 +319,78 @@ test("Review M1: registerVersion hashes only under the registering Squad's own m
   // The Squad's own registration of that path works.
   assert.equal((await registerVersion({ project: "Beta", commit: X, kind: "artifact", runnablePath: other }, opts)).artifactHash, real);
   // Root list is per-Squad; missing bases and traversal slugs allow nothing.
-  assert.deepEqual(squadArtifactRoots("alpha", [scratch, worktrees]), [path.join(scratch, "Alpha")]);
+  assert.deepEqual(squadArtifactRoots("alpha", [scratch, worktrees]), [path.join(realpathSync.native(scratch), "Alpha")]);
   assert.deepEqual(squadArtifactRoots("Gamma", [scratch, worktrees]), []);
   assert.deepEqual(squadArtifactRoots("../Beta", [scratch, worktrees]), []);
   assert.deepEqual(squadArtifactRoots("alpha", [path.join(dir, "missing")]), []);
+});
+
+test("Review H1 (rn-65c21398d0f3): a symlinked Squad root is refused", { skip: process.platform === "win32" && "symlinks need privilege" }, async (t) => {
+  const dir = home(t);
+  const scratch = path.join(dir, "scratch");
+  const opts = { homeDir: path.join(dir, "home"), artifactRoots: [scratch] };
+  const beta = path.join(scratch, "Beta", "unit", "dist");
+  const outside = path.join(dir, "outside", "unit", "dist");
+  for (const d of [beta, outside]) { mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "index.html"), "x"); }
+  // "Alpha" at the Squad root is a link to another Squad's folder: not an Alpha root, and Alpha can't hash through it.
+  symlinkSync(path.join(scratch, "Beta"), path.join(scratch, "Alpha"));
+  assert.deepEqual(squadArtifactRoots("alpha", [scratch]), []);
+  const viaLink = await registerVersion({ project: "alpha", commit: X, kind: "artifact", runnablePath: path.join(scratch, "Alpha", "unit", "dist") }, opts);
+  assert.equal(viaLink.artifactHash, null);
+  const direct = await registerVersion({ project: "alpha", commit: X, kind: "artifact", runnablePath: beta }, opts);
+  assert.equal(direct.artifactHash, null);
+  // "Gamma" links outside the managed base entirely: refused too.
+  symlinkSync(path.join(dir, "outside"), path.join(scratch, "Gamma"));
+  assert.deepEqual(squadArtifactRoots("gamma", [scratch]), []);
+  const out = await registerVersion({ project: "gamma", commit: X, kind: "artifact", runnablePath: path.join(scratch, "Gamma", "unit", "dist") }, opts);
+  assert.equal(out.artifactHash, null);
+  // Control: the real Beta folder still counts for Beta, and a base reached via a symlink is realpath'd.
+  const realBeta = path.join(realpathSync.native(scratch), "Beta");
+  assert.deepEqual(squadArtifactRoots("beta", [scratch]), [realBeta]);
+  symlinkSync(scratch, path.join(dir, "scratch-alias"));
+  assert.deepEqual(squadArtifactRoots("beta", [path.join(dir, "scratch-alias")]), [realBeta]);
+  assert.match((await registerVersion({ project: "Beta", commit: X, kind: "artifact", runnablePath: beta }, opts)).artifactHash, /^[0-9a-f]{64}$/);
+});
+
+test("Review H2 (rn-65c21398d0f3): raw name bytes are hashed, not their UTF-8 decoding",
+  { skip: process.platform !== "linux" && "win32/mac filesystems require Unicode names, so non-UTF-8 bytes can't exist" }, (t) => {
+  const dir = home(t);
+  const mk = (tag, nameBytes) => {
+    const tree = path.join(dir, tag);
+    mkdirSync(tree);
+    writeFileSync(Buffer.concat([Buffer.from(tree + path.sep), nameBytes]), "same");
+    return tree;
+  };
+  // 0xff and 0xfe are both invalid UTF-8 and both decode to U+FFFD.
+  const a = mk("a", Buffer.from([0x66, 0xff]));
+  const b = mk("b", Buffer.from([0x66, 0xfe]));
+  assert.equal(Buffer.from([0x66, 0xff]).toString("utf8"), Buffer.from([0x66, 0xfe]).toString("utf8"));
+  const ha = hashArtifact(a, { roots: [dir] });
+  const hb = hashArtifact(b, { roots: [dir] });
+  assert.match(ha, /^[0-9a-f]{64}$/);
+  assert.match(hb, /^[0-9a-f]{64}$/);
+  assert.notEqual(ha, hb);
+  // Same bytes in another tree hash identically (deterministic), and a nested non-UTF-8 directory is walked by Buffer path.
+  assert.equal(hashArtifact(mk("a2", Buffer.from([0x66, 0xff])), { roots: [dir] }), ha);
+  const nested = path.join(dir, "n");
+  const sub = Buffer.concat([Buffer.from(nested + path.sep), Buffer.from([0xc3, 0x28])]);
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(Buffer.concat([sub, Buffer.from(path.sep + "x")]), "1");
+  const h1 = hashArtifact(nested, { roots: [dir] });
+  assert.match(h1, /^[0-9a-f]{64}$/);
+  writeFileSync(Buffer.concat([sub, Buffer.from(path.sep + "x")]), "2");
+  assert.notEqual(hashArtifact(nested, { roots: [dir] }), h1);
+});
+
+test("NEW-CLASS L (rn-65c21398d0f3): full 64-char SHA-256 object ids are accepted", async (t) => {
+  const dir = home(t);
+  const opts = { homeDir: path.join(dir, "home"), artifactRoots: [dir] };
+  const sha256Id = "c".repeat(64);
+  assert.equal(isValidCommit(sha256Id), true);
+  assert.equal(isValidCommit("C".repeat(64)), true);
+  assert.equal(isValidCommit(X), true);
+  for (const bad of ["c".repeat(41), "c".repeat(63), "c".repeat(65), "g".repeat(64)]) assert.equal(isValidCommit(bad), false);
+  const v = await registerVersion({ project: "demo", commit: sha256Id.toUpperCase(), kind: "ref" }, opts);
+  assert.equal(v.commit, sha256Id);
+  await assert.rejects(registerVersion({ project: "demo", commit: "c".repeat(63), kind: "ref" }, opts), /7–40 or 64/);
 });

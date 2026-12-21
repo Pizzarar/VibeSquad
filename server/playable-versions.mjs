@@ -12,7 +12,8 @@ export function isValidVersionId(id) {
 }
 
 export function isValidCommit(commit) {
-  return typeof commit === "string" && /^[0-9a-fA-F]{7,40}$/.test(commit);
+  // SHA-1 ids/prefixes (7-40 hex) or a full SHA-256 object id (64 hex).
+  return typeof commit === "string" && /^(?:[0-9a-fA-F]{7,40}|[0-9a-fA-F]{64})$/.test(commit);
 }
 
 function emptyPark() {
@@ -101,16 +102,30 @@ export function defaultArtifactRoots() {
 
 /** Review M1: the roots one Squad's artifacts may be hashed under: `<base>/<project>` for each managed base (scratch + worktree
  * sanctuary, or `bases`). Squad ids compare case-insensitively (bindAgentTeam), so every case variant of the project folder
- * counts; another Squad's folder never does. A missing base allows nothing. */
+ * counts; another Squad's folder never does. A missing base allows nothing.
+ * Review H1 (rn-65c21398d0f3): the folder name alone is not trusted. Each base is native-realpath'd, and a Squad root counts
+ * only if it is a real directory (lstat: not a symlink) whose realpath is a direct child of the base's realpath. Returned
+ * roots are those realpaths, so a symlinked Squad folder can never redirect hashing to another Squad or outside the base. */
 export function squadArtifactRoots(project, bases = defaultArtifactRoots()) {
   if (typeof project !== "string" || !project || /[\\/]/.test(project) || project === "." || project.includes("..")) return [];
   const want = project.toLowerCase();
   const out = [];
   for (const base of Array.isArray(bases) ? bases : []) {
     if (typeof base !== "string" || !path.isAbsolute(base)) continue;
+    let realBase;
     let names = [];
-    try { names = readdirSync(base); } catch { continue; }
-    for (const name of names) if (name.toLowerCase() === want) out.push(path.join(base, name));
+    try { realBase = realpathSync.native(base); names = readdirSync(realBase); } catch { continue; }
+    for (const name of names) {
+      if (name.toLowerCase() !== want) continue;
+      const cand = path.join(realBase, name);
+      try {
+        const st = lstatSync(cand);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        const real = realpathSync.native(cand);
+        if (path.dirname(real) !== realBase || !sameNode(lstatSync(real), st)) continue;
+        if (!out.includes(real)) out.push(real);
+      } catch { /* vanished or unreadable: allows nothing */ }
+    }
   }
   return out;
 }
@@ -159,12 +174,12 @@ export function hashArtifact(target, { roots = defaultArtifactRoots(), onDirDone
     const realRoots = [];
     for (const r of Array.isArray(roots) ? roots : []) {
       if (typeof r !== "string" || !path.isAbsolute(r)) continue;
-      try { realRoots.push(realpathSync(r)); } catch { /* a missing root allows nothing */ }
+      try { realRoots.push(realpathSync.native(r)); } catch { /* a missing root allows nothing */ }
     }
     const lexical = path.resolve(target);
     const top = lstatSync(lexical);
     if (top.isSymbolicLink()) return null;
-    const real = realpathSync(lexical);
+    const real = realpathSync.native(lexical);
     const root = realRoots.find(r => inside(r, real) && real !== r);
     if (!root) return null;
     if (!sameNode(lstatSync(real), top)) return null;
@@ -177,24 +192,32 @@ export function hashArtifact(target, { roots = defaultArtifactRoots(), onDirDone
     const h = createHash("sha256").update(`${ARTIFACT_TAG}dir\0`);
     // Each entry: a one-byte type, then the framed relative path, then (link/file) the framed target or content digest.
     const entry = (type, rel, payload = null) => { h.update(type); frame(h, rel); if (payload !== null) frame(h, payload); };
+    // Review H2 (rn-65c21398d0f3): names are raw bytes (readdir as Buffers) and children are opened by Buffer path, so two
+    // non-UTF-8 names never collapse to one decoded string. Paths and relative names stay Buffers end to end.
+    const SEP = Buffer.from(path.sep);
+    const SLASH = Buffer.from("/");
+    const rootBuf = Buffer.from(root);
+    const rootPrefix = root.endsWith(path.sep) ? rootBuf : Buffer.concat([rootBuf, SEP]);
+    const insideBuf = (p) => p.equals(rootBuf) || (p.length > rootPrefix.length && p.subarray(0, rootPrefix.length).equals(rootPrefix));
     const walk = (dir, rel, expect) => {
       // A directory swapped for a link (here or above) after its lstat changes its real path or node: refuse.
-      if (realpathSync(dir) !== dir || !inside(root, dir) || !sameNode(lstatSync(dir), expect)) {
+      if (!realpathSync.native(dir, { encoding: "buffer" }).equals(dir) || !insideBuf(dir) || !sameNode(lstatSync(dir), expect)) {
         throw new Error("artifact directory changed during hashing");
       }
-      for (const name of readdirSync(dir).sort()) {
-        const abs = path.join(dir, name);
-        const r = rel ? `${rel}/${name}` : name;
+      const dirPrefix = dir.subarray(dir.length - SEP.length).equals(SEP) ? dir : Buffer.concat([dir, SEP]);
+      for (const name of readdirSync(dir, { encoding: "buffer" }).sort(Buffer.compare)) {
+        const abs = Buffer.concat([dirPrefix, name]);
+        const r = rel ? Buffer.concat([rel, SLASH, name]) : name;
         const st = lstatSync(abs);
         if (st.isDirectory()) { entry("d", r); walk(abs, r, st); }
         else if (st.isSymbolicLink()) entry("l", r, readlinkSync(abs, { encoding: "buffer" }));
         else if (st.isFile()) entry("f", r, sha256(readNoFollow(abs, st)));
       }
-      if (typeof onDirDone === "function") onDirDone(dir);
+      if (typeof onDirDone === "function") onDirDone(dir.toString());
     };
-    walk(real, "", top);
+    walk(realpathSync.native(lexical, { encoding: "buffer" }), null, top);
     // H2: re-verify after hashing: the root and target still resolve where they did, and the target is the same node.
-    if (realpathSync(root) !== root || realpathSync(lexical) !== real || !sameNode(lstatSync(real), top)) return null;
+    if (realpathSync.native(root) !== root || realpathSync.native(lexical) !== real || !sameNode(lstatSync(real), top)) return null;
     return h.digest("hex");
   } catch {
     return null;
@@ -204,7 +227,7 @@ export function hashArtifact(target, { roots = defaultArtifactRoots(), onDirDone
 export async function registerVersion(input, opts) {
   const { project, commit, kind, versionId, branch = null, label = null, runnablePath = null,
     launchScript = null, createdBy = null, meta = {}, artifactHash: givenHash = null } = input ?? {};
-  if (!isValidCommit(commit)) fail("INVALID_COMMIT", "Expected a 7–40 character hex commit");
+  if (!isValidCommit(commit)) fail("INVALID_COMMIT", "Expected a 7–40 or 64 character hex commit");
   if (!["worktree", "artifact", "ref"].includes(kind)) fail("INVALID_KIND", "Invalid version kind");
   if (versionId !== undefined && !isValidVersionId(versionId)) fail("INVALID_VERSION_ID", "Invalid versionId");
   for (const field of [branch, label, runnablePath, launchScript, createdBy]) {
