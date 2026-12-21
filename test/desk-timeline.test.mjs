@@ -98,7 +98,8 @@ async function openTimeline(openPage, baseUrl, options = {}) {
 
 test("Timeline derives waves, dependencies, lenses and empty/error-safe storage from live shapes", async () => {
   const {
-    buildTimelineModel, readTimelineWaveOverrides, timelineDependencies, timelineLensMatch, timelineUnblocks,
+    buildTimelineModel, readTimelineWaveOverrides, timelineBuildingAgents, timelineDependencies, timelineLensMatch,
+    timelineSpaceActivity, timelineUnblocks,
   } = await loadTimelineModule();
   const model = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [{ ...proposal, teamId: "vibesquad" }], views: [], hits: [{
     id: "h1", title: "Timeline page drops connector", buildTag: "preview", createdAt: "2026-12-20T20:00:00Z",
@@ -119,6 +120,20 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
   assert.equal(timelineLensMatch("blocked", blocked), true);
   assert.equal(timelineLensMatch("planned", links), true);
   assert.equal(timelineLensMatch("needs", model.cards.find(card => card.slot.state === "proposed")), true);
+  assert.equal(timelineBuildingAgents(model.cards), 1);
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "shell")).label, "1 building");
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "track")).state, "needs");
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "try")).state, "blocked");
+
+  const quiet = buildTimelineModel({
+    status: { ...statusBody, work: work.map(item => item.workId === "timeline" ? {
+      ...item, dispatch: { attempts: [{ agentId: "worker-1", profile: "Implement", outcome: "passed" }] },
+    } : item) },
+    projectId: "vibesquad", pending: [], views: [],
+  });
+  assert.equal(quiet.cards.find(card => card.id === "work:timeline").status, "building", "Scheduler state stays active");
+  assert.equal(timelineBuildingAgents(quiet.cards), 0, "No live dispatch means no active building pulse");
+  assert.equal(timelineSpaceActivity(quiet.spaces.find(space => space.id === "shell")).state, "idle");
 
   const replanned = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [], views: [], overrides: { "work:links": "now", "work:timeline": "later" } });
   assert.equal(replanned.cards.find(card => card.id === "work:links").wave, "now");
@@ -145,12 +160,22 @@ test("Timeline registration is a scoped station with no shell/track/rail overlap
   assert.doesNotMatch(source, /Fake data|seedCards|Docked panes|Timeline page drops connector/);
   assert.match(css, /\.tl-links \{[^}]*pointer-events: none/);
   assert.match(css, /grid-template-columns: minmax\(0, 1fr\) 318px/);
+  assert.match(css, /\.tl-top \{[^}]*min-height: 52px/);
+  assert.match(css, /--tl-sky: #6cc4ff/);
+  assert.match(css, /html\[data-theme="light"\] \.shell-v2-timeline \{[^}]*--tl-sky: #0b6aa8/);
 });
 
 test("Timeline lenses, elastic focus, inspector selection, local replan and Undo work live", { timeout: 90_000, skip: browserSkip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, station } = await openTimeline(openPage, baseUrl);
     assert.equal(await station.locator(".tl-lens").count(), 7);
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "1 building");
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "1 building");
+    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Idle");
+    assert.equal(await station.locator('[data-space-row="track"] .tl-space-activity').innerText(), "Needs you");
+    assert.equal(await station.locator('[data-space-row="try"] .tl-space-activity').innerText(), "Blocked");
+    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^1 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
     assert.equal(await page.getByText("Fake data", { exact: true }).count(), 0);
     await station.locator('.tl-lens[data-lens="building"]').click();
     assert.deepEqual(await station.locator('.tl-card[data-lens-match="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.timelineCard)), ["work:timeline"]);
@@ -211,6 +236,7 @@ test("Timeline dependency overlay, completed-space fold, approval control and Ov
     await complete.click();
     assert.equal(await complete.getAttribute("aria-expanded"), "true");
     await station.locator('[data-timeline-card="work:finished"]').waitFor();
+    assert.equal(await station.locator('[data-space-row="complete"] .tl-space-activity').innerText(), "Idle");
 
     await station.locator('[data-timeline-card="proposal:vibesquad:track:light-theme"]').click();
     const approve = station.getByRole("button", { name: "Approve Promise", exact: true });
@@ -258,6 +284,14 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     assert.equal(await station.locator(".tl-card").count(), 0);
     assert.equal(await station.locator(".tl-links > path").count(), 0);
     assert.equal(await station.locator(".tl-inspector-head strong").innerText(), "Whole project");
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "0 building · quiet");
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "false");
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("aria-label"), "Nothing building · lanes idle");
+    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^0 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
+    const spaceRows = station.locator("[data-space-row]");
+    assert.equal(await station.locator("[data-space-row] .tl-space-activity").count(), await spaceRows.count(), "Every visible Space row has an activity badge");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').getAttribute("data-activity"), "idle");
     await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ status: 503 }));
     await page.reload();
     await station.getByText("Promise progress could not refresh.").waitFor();
@@ -275,7 +309,7 @@ test("Capture 2560px Timeline dark/light and side-by-side mock comparisons", {
       const { page, station } = await openTimeline(openPage, baseUrl, {
         viewport: { width: 2560, height: 1369 }, theme,
       });
-      await station.locator('[data-timeline-card="work:timeline"]').click();
+      await station.locator(".tl-project-summary > strong").waitFor();
       await station.locator(".tl-link-toggle").getByRole("button", { name: "All", exact: true }).click();
       await station.locator(".tl-links > path").first().waitFor({ state: "attached" });
       const livePath = join(shotsDir, `timeline-live-${theme}-2560x1369.png`);

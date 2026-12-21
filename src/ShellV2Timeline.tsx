@@ -73,6 +73,28 @@ export type TimelineModel = {
   waveNumber: number | null;
 };
 
+export type TimelineSpaceActivity = {
+  state: "building" | "idle" | "blocked" | "needs";
+  label: string;
+  building: number;
+};
+
+/** Live dispatch activity, not merely a running process or an active scheduler card. */
+export function timelineBuildingAgents(cards: readonly TimelineCard[]) {
+  return new Set(cards.filter(card => card.status === "building" || card.status === "review")
+    .flatMap(card => card.agents).filter(agent => !!agent.trim())).size;
+}
+
+export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount">): TimelineSpaceActivity {
+  const building = timelineBuildingAgents(space.cards);
+  if (space.needsCount > 0 || space.needsYou.length > 0 || space.cards.some(card => card.wave !== "shipped" && card.needsYou.length > 0)) {
+    return { state: "needs", label: "Needs you", building };
+  }
+  if (space.cards.some(card => card.blocked)) return { state: "blocked", label: "Blocked", building };
+  if (building > 0) return { state: "building", label: `${building} building`, building };
+  return { state: "idle", label: "Idle", building };
+}
+
 const same = (a: string | null | undefined, b: string | null | undefined) =>
   !!a && !!b && a.toLowerCase() === b.toLowerCase();
 const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
@@ -552,7 +574,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const complete = model.spaces.filter(space => space.cards.length > 0 && space.cards.every(card => card.wave === "shipped"));
   const open = model.spaces.filter(space => !complete.includes(space));
   const done = model.cards.filter(card => card.wave === "shipped").length;
-  const building = model.cards.filter(card => card.status === "building" || card.status === "review").length;
+  const building = timelineBuildingAgents(model.cards);
   const blocked = model.cards.filter(card => card.blocked).length;
   const issueCount = model.cards.reduce((sum, card) => sum + card.hits.length, 0) + model.unassignedHits.length + previewHits.more;
   const built = model.cards.length ? Math.round(model.cards.reduce((sum, card) => sum + (card.progress ?? (card.wave === "shipped" ? 100 : 0)), 0) / model.cards.length) : 0;
@@ -602,14 +624,19 @@ export function ShellV2Timeline({ project }: { project: string }) {
     }
   };
 
-  const renderRow = (space: TimelineSpace, compact = false) => <div className="tl-row" data-selected={effectiveSelection.kind === "space" && same(effectiveSelection.id, space.id) || undefined}
-    data-complete={compact || undefined} data-space-row={space.id} key={space.id}>
+  const renderRow = (space: TimelineSpace, compact = false) => {
+    const activity = timelineSpaceActivity(space);
+    return <div className="tl-row" data-selected={effectiveSelection.kind === "space" && same(effectiveSelection.id, space.id) || undefined}
+      data-complete={compact || undefined} data-space-row={space.id} key={space.id}>
     <button type="button" className="tl-space" aria-pressed={effectiveSelection.kind === "space" && same(effectiveSelection.id, space.id)}
-      onClick={() => selectSpace(space.id)} title={`${space.name} · ${space.cards.filter(card => card.wave === "shipped").length}/${space.cards.length} shipped`}>
+      onClick={() => selectSpace(space.id)} title={`${space.name} · ${activity.label} · ${space.cards.filter(card => card.wave === "shipped").length}/${space.cards.length} shipped`}>
       <span className="tl-space-title"><AvatarStack agents={space.lead ? [space.lead] : []} lead /><b>{space.name}</b>
         {space.needsCount > 0 && <span className="tl-needs-count" title={space.needsYou.join("; ")}>{space.needsCount}</span>}</span>
-      {!compact && <span className="tl-space-meta"><span className="tl-health">{space.cards.map(card => <i key={card.id} data-status={card.blocked ? "blocked" : card.status} />)}</span>
-        <small>{space.cards.filter(card => card.wave === "shipped").length}/{space.cards.length}</small></span>}
+      <span className="tl-space-meta">
+        <span className="tl-space-activity" data-activity={activity.state}><i aria-hidden="true" />{activity.label}</span>
+        {!compact && <><span className="tl-health">{space.cards.map(card => <i key={card.id} data-status={card.blocked ? "blocked" : card.status} />)}</span>
+          <small>{space.cards.filter(card => card.wave === "shipped").length}/{space.cards.length}</small></>}
+      </span>
     </button>
     {compact ? <div className="tl-cell tl-complete-cards">{space.cards.map(card => <TimelineCardButton key={card.id} card={card} cards={model.cards}
       density="chip" selected={effectiveSelection.kind === "card" && effectiveSelection.id === card.id} match={timelineLensMatch(lens, card)}
@@ -632,6 +659,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         {column === "shipped" && !space.cards.some(card => card.wave === "shipped") && <span className="tl-none">nothing yet</span>}
       </div>)}
   </div>;
+  };
 
   const projectFacts: [string, string | number][] = [["Cards", model.cards.length], ["Shipped", done], ["Building", building], ["Built", `${built}%`]];
   const spaceCards = selectedSpace?.cards ?? [];
@@ -640,19 +668,29 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const spaceWaits = selectedSpace ? model.cards.filter(card => spaceCards.some(own => own.dependencies.includes(card.id)) && !spaceCards.includes(card)) : [];
   const spaceOuts = selectedSpace ? model.cards.filter(card => card.dependencies.some(id => spaceCards.some(own => own.id === id)) && !spaceCards.includes(card)) : [];
   const blockers = model.cards.filter(card => card.blocked).sort((a, b) => timelineUnblocks(b, model.cards).length - timelineUnblocks(a, model.cards).length);
+  const projectActivities = model.spaces.map(space => timelineSpaceActivity(space));
+  const idleSpaces = projectActivities.filter(activity => activity.state === "idle").length;
+  const attentionSpaces = projectActivities.filter(activity => activity.state === "blocked" || activity.state === "needs").length;
+  const projectPulse = `${building} building · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
+  const projectDetails = model.cards.length
+    ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
+    : "No Promise cards yet. Scheduled work and pending proposals will appear here as they are added.";
   const summary = selectedCard
     ? `${selectedCard.title} is ${selectedCard.blocked ? "blocked" : selectedCard.statusLabel.toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
     : selectedSpace
       ? `${selectedSpace.name}: ${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
-      : model.cards.length
-        ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${building} in flight, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
-        : "No Promise cards yet. Scheduled work and pending proposals will appear here as they are added.";
+      : "";
 
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     <header className="tl-top">
       <strong>Timeline</strong>
+      <span className="tl-build-pulse" data-active={building > 0} role="status" aria-live="polite"
+        aria-label={building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} actively building` : "Nothing building · lanes idle"}
+        title={building > 0 ? "Live dispatches actively building" : "Nothing building · lanes idle"}>
+        <i aria-hidden="true" /><strong>{building > 0 ? `${building} building` : "0 building · quiet"}</strong>
+      </span>
       <div className="tl-lenses" role="group" aria-label="Timeline filters">
         {TIMELINE_LENSES.map(item => {
           const label = item === "needs" ? "Needs you" : item[0].toUpperCase() + item.slice(1);
@@ -704,7 +742,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
           {effectiveSelection.kind !== "project" && <button type="button" aria-label="Clear Timeline selection" onClick={() => setSelection({ kind: "project" })}>×</button>}
         </header>
         <div className="tl-inspector-body">
-          <p className="tl-summary">{summary}</p>
+          {selectedCard || selectedSpace ? <p className="tl-summary">{summary}</p> : <p className="tl-summary tl-project-summary" data-active={building > 0}>
+            <strong>{projectPulse}</strong><span>{projectDetails}</span>
+          </p>}
           {selectedCard ? <>
             <div className="tl-card-location"><button type="button" onClick={() => selectSpace(selectedCard.spaceId)}>{selectedCard.spaceName}</button><span>{selectedCard.wave}</span><AvatarStack agents={selectedCard.agents} /></div>
             <Segments segments={selectedCard.segments} large />
