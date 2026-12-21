@@ -22,9 +22,12 @@ export function WorkspaceEmpty({ children }: { children: ReactNode }) {
   return <div className="shell-v2-workspace-empty"><WorkspaceVignette /><p>{children}</p></div>;
 }
 
+const noLaneTarget = "No conversation for this lane yet.";
 const tasteUnavailable = "Keep and Reject require a playable version linked to this Promise card.";
 
-export function SelectedPromiseCard({ work, project, lane, onOpenLane }: {
+export function SelectedPromiseCard({ work, stateLabel, canOpen = true, project, lane, onOpenLane }: {
+  stateLabel?: string;
+  canOpen?: boolean;
   work: SchedulerWork;
   project: string;
   lane: string;
@@ -32,12 +35,12 @@ export function SelectedPromiseCard({ work, project, lane, onOpenLane }: {
 }) {
   return (
     <article className="shell-v2-selected-card" data-testid="shell-v2-selected-card" data-work-id={work.workId}>
-      <p className="shell-v2-card-state">{work.state}</p>
+      <p className="shell-v2-card-state">{stateLabel ?? work.state}</p>
       <h3>{work.nextAction?.trim() || work.promiseRef || work.workId}</h3>
       <p>{project} · {lane}</p>
       {work.promiseRef && <p className="shell-v2-card-reference">{work.promiseRef}</p>}
       <div className="shell-v2-card-actions">
-        <button type="button" onClick={onOpenLane}>Open lane</button>
+        <button type="button" onClick={onOpenLane} disabled={!canOpen} title={canOpen ? undefined : noLaneTarget}>Open lane</button>
         <span className="shell-v2-taste-actions" title={tasteUnavailable}>
           <button type="button" disabled aria-describedby="shell-v2-taste-reason">Keep</button>
           <button type="button" disabled aria-describedby="shell-v2-taste-reason">Reject</button>
@@ -49,7 +52,8 @@ export function SelectedPromiseCard({ work, project, lane, onOpenLane }: {
 }
 
 /** Selected card for a lane row on the track (exploring / live lane): it has no scheduler work item, so show the lane itself. */
-export function SelectedLaneCard({ state, stage, project, lane, onOpenLane }: {
+export function SelectedLaneCard({ canOpen = true, state, stage, project, lane, onOpenLane }: {
+  canOpen?: boolean;
   state: string;
   stage: string | null;
   project: string;
@@ -63,7 +67,7 @@ export function SelectedLaneCard({ state, stage, project, lane, onOpenLane }: {
       <h3>{lane}</h3>
       <p>{project}</p>
       <div className="shell-v2-card-actions">
-        <button type="button" onClick={onOpenLane}>Open lane</button>
+        <button type="button" onClick={onOpenLane} disabled={!canOpen} title={canOpen ? undefined : noLaneTarget}>Open lane</button>
       </div>
     </article>
   );

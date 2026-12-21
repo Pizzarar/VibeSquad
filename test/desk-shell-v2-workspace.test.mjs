@@ -48,6 +48,7 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const selected = id("shell-v2-selected-card");
           await selected.waitFor();
           assert.equal(await selected.getAttribute("data-work-id"), "alpha");
+          assert.equal((await selected.locator(".shell-v2-card-state").innerText()).trim().toLowerCase(), "building"); // the track row's label, not the raw "active"
           assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 0);
           assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 0);
           assert.equal(await selected.getByRole("button", { name: "Keep", exact: true }).isDisabled(), true);
@@ -170,16 +171,16 @@ test("Shell v2 clicking a lane row on the Promise track fills the Selected card 
     });
     const row = page.getByTestId("shell-v2-live-lane").first();
     await row.waitFor();
-    assert.equal(await page.getByText("Select a card on the Promise track.").count(), 1);
+    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 1);
     const toggle = row.locator(".shell-v2-slot-toggle");
     const name = await toggle.getAttribute("title");
     await toggle.click();
     const card = page.getByTestId("shell-v2-selected-lane-card");
     await card.waitFor();
     assert.ok(name && (await card.innerText()).includes(name.split(" · ")[0]));
-    assert.equal(await page.getByText("Select a card on the Promise track.").count(), 0);
+    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 0);
     await toggle.click();
-    await page.getByText("Select a card on the Promise track.").waitFor();
+    await page.getByText("Select a card, proposal or lane on the Promise track.").waitFor();
   });
 });
 
@@ -282,7 +283,11 @@ test("Exploring row for a legacy inbox lane (no registry entry) is selectable an
     assert.equal(await row.getAttribute("aria-pressed"), "true");
     const card = page.getByTestId("shell-v2-selected-lane-card");
     await card.waitFor();
-    assert.equal(await page.getByText("Select a card on the Promise track.").count(), 0);
+    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 0);
+    // No conversation/pin/lane view behind this lane: Open lane is disabled and says why instead of doing nothing.
+    const open = card.getByRole("button", { name: "Open lane" });
+    assert.equal(await open.isDisabled(), true);
+    assert.match(await open.getAttribute("title"), /No conversation/);
   });
 });
 
@@ -317,6 +322,6 @@ test("a pending proposal replacing the Live rows drops the selected lane card (i
     await page.getByTestId("shell-v2-promise-slot").first().waitFor();
     assert.equal(await rows.count(), 0);
     assert.equal(await page.getByTestId("shell-v2-selected-lane-card").count(), 0);
-    await page.getByText("Select a card on the Promise track.").waitFor();
+    await page.getByText("Select a card, proposal or lane on the Promise track.").waitFor();
   });
 });
