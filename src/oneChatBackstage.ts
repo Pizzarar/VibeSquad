@@ -17,7 +17,9 @@ export type BackstageEntryLike = {
   item?: any;
   seqStart?: number;
   turnOwner?: string;
+  turnOwnerQueued?: boolean;
   turnEnd?: boolean;
+  ownerBoundary?: boolean;
   oneChatAck?: unknown;
   commitments?: unknown;
 };
@@ -70,10 +72,12 @@ function isOwnerContextAt(entries: readonly BackstageEntryLike[], index: number)
   for (let i = index - 1; i >= 0; i--) {
     const e = entries[i];
     if (e.item?.type === "provider_switch") return false;
-    if (e.turnOwner === "owner") return !e.turnEnd;
+    if (e.turnEnd || e.ownerBoundary) return false;
+    // A queued input did not produce the open turn's output; keep looking for the actual owner context.
+    if (e.turnOwnerQueued) continue;
+    if (e.turnOwner === "owner") return true;
     if (e.turnOwner && e.turnOwner !== "owner") return false;
-    if (e.item?.type === "user_message") return !isAgentTrafficItem(e.item) && !e.turnEnd;
-    if (e.turnEnd) return false;
+    if (e.item?.type === "user_message") return !isAgentTrafficItem(e.item);
   }
   return false;
 }
@@ -118,6 +122,27 @@ export function isOwnerCalloutEntry(
     if (typeof it.text === "string" && hasVsFence(it.text)) return true;
   }
   return false;
+}
+
+function isUnownedAgentReply(
+  entries: readonly BackstageEntryLike[],
+  start: number,
+  end: number,
+  firstNonOwner: boolean,
+  compactOverlordChat: boolean,
+  opts: {
+    hasVsFence: (text: string) => boolean;
+    isFailedTool: (item: any) => boolean;
+  },
+): boolean {
+  const first = entries[start];
+  const entry = entries[end];
+  if (!firstNonOwner || first.turnOwnerQueued || entry.turnOwner || entry.item?.type !== "assistant_message") return false;
+  // dc212190 fail-open: without an intervening work step, the unowned reply's audience is ambiguous.
+  if (end === start + 1 || !isInternalStepEntry(entries[end - 1], compactOverlordChat, opts)) return false;
+  if (isOwnerContextAt(entries, end) || isOwnerCalloutEntry(entry, opts.hasVsFence)) return false;
+  if (entry.item?.error || opts.isFailedTool(entry.item)) return false;
+  return !entries.slice(start, end).some((e) => e.item?.type === "error" || opts.isFailedTool(e.item));
 }
 
 export function classifyBackstageTurn(turn: readonly BackstageEntryLike[]): BackstageCategory[] {
@@ -172,15 +197,17 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
     while (
       first.item?.type !== "provider_switch" &&
       end < entries.length &&
-      !entries[end - 1].turnEnd &&
+      !(entries[end - 1].turnEnd || entries[end - 1].ownerBoundary) &&
       entries[end].item?.type !== "user_message" &&
       entries[end].item?.type !== "provider_switch" &&
       (entries[end].turnOwner === first.turnOwner ||
         (firstNonOwner && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
-        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts))) &&
+        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
+        isUnownedAgentReply(entries, start, end, firstNonOwner, compactOverlordChat, opts)) &&
       (isRoutineBackstageEntry(entries[end]) === firstBackstage ||
         (firstNonOwner && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
-        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)))
+        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
+        isUnownedAgentReply(entries, start, end, firstNonOwner, compactOverlordChat, opts))
     ) {
       end++;
     }

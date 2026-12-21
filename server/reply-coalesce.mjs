@@ -6,10 +6,10 @@
 // Design: rows never move and seqStart is never touched (it is the React key, the data-tl-seq target, the jump target
 // and the paging cursor). Text that follows a thought is absorbed into the assistant message before it, whose seqEnd
 // grows; the thought row stays where it is, after the message: [msg(10..12), thought(11)]. Thought rows do not separate
-// a reply; a user message, a tool call, an error, a turn boundary (turnEnd / differing turnId) or a differing message
-// id does. No function here mutates its input.
+// a reply; a user message, a tool call, an error, a turn boundary (turnEnd / ownerBoundary / differing turnId) or a
+// differing message id does. No function here mutates its input. turnEnd means completion; ownerBoundary only clears ownership.
 //
-// Entries look like { item, seqStart, seqEnd, liveSeqs, sourceSeqRanges, segStart, turnId, turnEnd }.
+// Entries look like { item, seqStart, seqEnd, liveSeqs, sourceSeqRanges, segStart, turnId, turnEnd, ownerBoundary }.
 
 /** Two assistant items are one message unless both carry a message id and the ids differ. */
 export function sameMessage(a, b) {
@@ -33,10 +33,11 @@ export function firstSeqOf(e) {
 }
 
 const isThought = (e) => e?.item?.type === "reasoning";
+const hasBoundary = (e) => e?.turnEnd || e?.ownerBoundary;
 
 /** `msg` + the thoughts after it + `next` are one reply: no turn boundary, no differing message / turn id. */
 function canJoin(msg, thoughts, next) {
-  if (msg.turnEnd || thoughts.some((t) => t.turnEnd)) return false;
+  if (hasBoundary(msg) || thoughts.some(hasBoundary)) return false;
   if (!sameMessage(msg.item, next.item)) return false;
   let id;
   for (const p of [msg, ...thoughts, next]) {
@@ -84,7 +85,7 @@ function hasSeparatingThought(msg, thoughts, next) {
  */
 export function canExtendThought(entries) {
   const last = entries[entries.length - 1];
-  if (!isThought(last) || last.turnEnd) return false;
+  if (!isThought(last) || hasBoundary(last)) return false;
   let i = entries.length - 2;
   while (i >= 0 && isThought(entries[i])) i--;
   const msg = entries[i];
@@ -126,6 +127,7 @@ export function joinInto(target, next, { trailing = [], snapshot = false } = {})
   if (next.sourceSeqRanges) out.sourceSeqRanges = [...(target.sourceSeqRanges ?? []), ...next.sourceSeqRanges];
   if (next.turnId != null) out.turnId = next.turnId;
   if (next.turnEnd) out.turnEnd = true;
+  if (next.ownerBoundary) out.ownerBoundary = true;
   return out;
 }
 

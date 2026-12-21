@@ -1,4 +1,4 @@
-type Ent = { item: any; seqStart?: number; seqEnd?: number; liveSeqs?: number[]; sourceSeqRanges?: { startSeq: number; endSeq: number }[]; segStart?: number; turnId?: string; turnEnd?: boolean; [k: string]: any };
+type Ent = { item: any; seqStart?: number; seqEnd?: number; liveSeqs?: number[]; sourceSeqRanges?: { startSeq: number; endSeq: number }[]; segStart?: number; turnId?: string; turnEnd?: boolean; ownerBoundary?: boolean; [k: string]: any };
 export function sameMessage(a: any, b: any): boolean;
 export function lastSeqOf(e: Ent): number | null;
 export function firstSeqOf(e: Ent): number | null;
