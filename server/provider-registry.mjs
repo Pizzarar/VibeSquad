@@ -415,6 +415,7 @@ export const MODEL_FAMILIES = deepFreeze({
  * process overrides orphan detection for CLI aliases and runtime wrappers. usageTable describes a CLI quota poll.
  * credentialStore describes vendor credential paths and integration IDs independently of model routing.
  * nativePermissionConfig opts into native permission modes and CLI effort validation.
+ * acpThinkingConfig opts into staged effort defaults for providers with an ACP effort control.
  * textOnlySeat marks a runner whose adapter supports text-only (vs.tools=none) mock seats.
  * quotaMatchers names the upstream error classifiers that may cap this route.
  * capPool names a runner's dedicated quota pool, including before it reports a model.
@@ -586,6 +587,7 @@ const providerEntries = {
     legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
+    acpThinkingConfig: true,
     process: {
       wrapped: /@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i,
     },

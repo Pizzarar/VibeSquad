@@ -125,10 +125,16 @@ export function foldEvent(st, e) {
   else if (e.type === 'usage') st.usage = { contextTokens: e.contextTokens, contextMax: e.contextMax, inputTokens: e.inputTokens, outputTokens: e.outputTokens, costUsd: e.costUsd, ...(e.compacted ? { compacted: true } : {}) };
   else if (e.type === 'turn_done') st.turns = (st.turns ?? 0) + 1;
   else if (e.type === 'permission') { if (e.phase === 'request') st.perms.set(e.id, { id: e.id, toolName: e.toolName }); else st.perms.delete(e.id); }
-  else if (e.type === 'meta') Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
+  else if (e.type === 'meta') {
+    if (st.offered?.efforts?.length && e.patch?.model !== undefined && e.patch.model !== (st.meta.model ?? st.created?.model)) {
+      st.offered = { ...st.offered, efforts: [] };
+    }
+    Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
+  }
   else if (e.type === 'session') {
     if (e.sessionId) st.sessionId = e.sessionId;
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
+    if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
   }
   else if (e.type === 'archive') { st.archivedAt = e.ts; st.archived = true; }
   else if (e.type === 'unarchive') { st.archivedAt = null; st.archived = false; }

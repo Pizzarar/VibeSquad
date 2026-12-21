@@ -1269,6 +1269,7 @@ export class Runner {
           }
         }
       } else if (type === 'permission') { if (data.phase === 'request') entry.perms.add(data.id); else { entry.perms.delete(data.id); permResolved = entry.perms.size === 0; } }
+      else if (type === 'session' && !data.sessionId && entry.configStale) return;
       else if (type === 'session' && data.sessionId) {
         entry.sessionId = data.sessionId;
         entry.setupText = undefined;
@@ -2782,11 +2783,22 @@ export class Runner {
       }
     }
     const handle = e?.handle;
-    const validateEffort = handle?.validateEffort?.bind(handle);
-    const patch = configPatch(PROVIDER_ALIASES[provider] ?? provider, { model, modeId, thinkingOptionId },
-      validateEffort && ((effort, model) => validateEffort(effort, model ?? (e.configStale ? f.meta?.model : undefined))));
-    // An ACP agent that has told us what it offers: anything else is refused here (HTTP 400), not skipped at the next start.
     const offered = f.offered;
+    const currentModel = effModel(f.created, f.meta);
+    // Parked sessions retain the last advertised levels for the same model.
+    const validateParkedEffort = offered?.efforts?.length && ((effort, targetModel) => {
+      if (targetModel !== undefined && targetModel !== currentModel) {
+        throw new Error(`${provider}: thinking levels for "${targetModel}" are not known until it starts`);
+      }
+      if (!offered.efforts.includes(effort)) {
+        throw new Error(`${provider}: reasoning effort "${effort}" is not offered (one of ${offered.efforts.join(', ')})`);
+      }
+    });
+    const patch = configPatch(PROVIDER_ALIASES[provider] ?? provider, { model, modeId, thinkingOptionId },
+      handle?.validateEffort
+        ? (effort, targetModel) => handle.validateEffort(effort, targetModel ?? (e.configStale ? f.meta?.model : undefined))
+        : validateParkedEffort);
+    // An ACP agent that has told us what it offers: anything else is refused here (HTTP 400), not skipped at the next start.
     if (offered && patch.acpMode !== undefined && offered.modes.length && !offered.modes.includes(patch.acpMode)) throw new Error(`${provider}: mode "${patch.acpMode}" is not offered (one of ${offered.modes.join(', ')})`);
     if (offered && patch.model !== undefined && offered.models.length && pickModel(patch.model, offered.models.map((m) => ({ modelId: m }))) === null && !this.adapters[provider]?.allowsUnlistedModel) throw new Error(`${provider}: model "${patch.model}" is not offered (one of ${offered.models.join(', ')})`);
     if (!Object.keys(patch).length) throw new Error('nothing to change');
