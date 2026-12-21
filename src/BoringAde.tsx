@@ -1352,10 +1352,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const explorationMembers = explorationLaneView?.members ?? [];
   const laneState = liveLaneState(explorationMembers);
   const explorationLiveState = laneState === "Needs you" || laneState === "Running" ? laneState : null;
-  const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
-    explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
-    .some(lane => lane.laneId.toLowerCase() === exploration.laneId));
   const laneVisible = !!explorationLane && explorationLane.state !== "removed" && !!explorationView && !isHiddenLane(explorationView.team, explorationLane);
+  const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+    explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [], laneVisible ? exploration : null)
+    .some(lane => lane.laneId.toLowerCase() === exploration.laneId));
   // A legacy inbox lane has no registry entry but the track still lists it under Exploring, so a listed row is selectable.
   const validExploration = !!(exploration && explorationView && (laneVisible || (!explorationLane && !liveTrack && inExploringList))
     && (liveTrack || !laneStages || inExploringList));
@@ -1363,7 +1363,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const selectedLane = (() => {
     if (!exploration) return null;
     const entry = liveTrack ? undefined : exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
-      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
+      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [], laneVisible ? exploration : null)
       .find(lane => lane.laneId.toLowerCase() === exploration.laneId);
     const state = entry?.state ?? (explorationLaneView ? laneState : "Exploring");
     const known = Object.entries(laneStages ?? {}).find(([team]) => team.toLowerCase() === exploration.projectId)?.[1];

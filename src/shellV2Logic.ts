@@ -185,7 +185,7 @@ export function promiseTrack(status: SchedulerStatus | null, projectId: string |
 
 type LaneLocation = { projectId: string; laneId: string };
 type LiveLane = LaneLocation & { state: "Needs you" | "Running" };
-type ExploringLane = LaneLocation & { stage: LaneProposalStage | "unknown"; state: LiveLane["state"] | "Exploring" };
+type ExploringLane = LaneLocation & { stage: LaneProposalStage | "unknown"; state: LiveLane["state"] | "Exploring" | "Idle" };
 
 const EXPLORING_PREFIX = "exploring:";
 export const EXPLORING_VISIBLE = 8;
@@ -213,7 +213,7 @@ function isSyntheticLane(projectId: string, laneId: string): boolean {
 
 /** One lane card per exploration, plus live lanes whose activity has no scheduled card. */
 export function exploringLanes(status: SchedulerStatus | null, projectId: string | null,
-  stages: StudioLaneStages | null, live: readonly LiveLane[]): ExploringLane[] {
+  stages: StudioLaneStages | null, live: readonly LiveLane[], keep: LaneLocation | null = null): ExploringLane[] {
   const summaries = new Map<string, ExploringLane>();
   const cards = new Map<string, ExploringLane>();
   const scheduled = new Set(workOf(status, projectId).filter(work => work.state !== "done")
@@ -236,6 +236,11 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
     if (summary?.stage === "exploring" || !scheduled.has(key)) {
       cards.set(key, { ...lane, stage: summary?.stage ?? "unknown" });
     }
+  }
+  // A selected lane that still exists keeps its row (idle) even with no stage and no live activity, so row and card agree.
+  if (keep && !isSyntheticLane(keep.projectId, keep.laneId) && (!projectId || same(keep.projectId, projectId))) {
+    const key = exploringLaneKey(keep.projectId, keep.laneId);
+    if (!cards.has(key)) cards.set(key, { ...keep, stage: summaries.get(key)?.stage ?? "unknown", state: "Idle" });
   }
   return [...cards.values()];
 }

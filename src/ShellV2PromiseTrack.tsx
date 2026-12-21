@@ -7,7 +7,7 @@ import { ProposalApplyCard } from "./ProposalApplyCard";
 import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import { resolveQuickBugsLane } from "./pins";
 import type { WaitingRow } from "./proposalsWaiting";
-import { cockpitTrack, trackMode, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
+import { cockpitTrack, trackMode, parseExploringLaneKey, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
@@ -224,7 +224,15 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       return state === "Needs you" || state === "Running" ? [{ projectId: team.id, laneId: lane.id, state }] : [];
     });
   }) : [];
-  const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations) : [];
+  const selectedLane = parseExploringLaneKey(selected);
+  const selectedExists = !!selectedLane && views.some(({ team, lanes }) => team.id.toLowerCase() === selectedLane.projectId
+    && (!project || project.id.toLowerCase() === selectedLane.projectId)
+    && lanes.some(({ lane }) => {
+      const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
+      return lane.id.toLowerCase() === selectedLane.laneId && definition.state !== "removed" && !isHiddenLane(team, definition);
+    }));
+  const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations,
+    selectedExists ? selectedLane : null) : [];
   const liveLanes = owner && !showSlots ? liveLaneRows(project
     ? views.filter(({ team }) => team.id.toLowerCase() === project.id.toLowerCase())
     : awakeViews, projectLogs) : [];

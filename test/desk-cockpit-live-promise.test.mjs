@@ -589,3 +589,21 @@ test("Selected card and track row print the same state label for wave-2 work in 
   const ade = readFileSync(join(import.meta.dirname, "../src/BoringAde.tsx"), "utf8");
   assert.match(ade, /slotStateLabel\(schedulerFeed\.status, shellProject\?\.id \?\? null, selectedWork\.workId\)/, "the card takes the track's scope, not the work's own project");
 });
+
+test("a selected existing lane keeps its Exploring row (idle) when stages are unavailable; a gone lane gets no row", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey, exploringLanes } = await import("../src/shellV2Logic.ts");
+  const status = { projects: {}, work: [{ workId: "w1", project: "studio", lane: "build", state: "queued" }] };
+  assert.deepEqual(exploringLanes(status, "studio", null, []), [], "no stages and no live work: no row without a selection");
+  assert.deepEqual(exploringLanes(status, "studio", null, [], { projectId: "studio", laneId: "wiki" }),
+    [{ projectId: "studio", laneId: "wiki", stage: "unknown", state: "Idle" }]);
+  const props = key => ({
+    owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] }, feed: { status }, stages: null,
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+    awakeViews: [], projectLogs: {},
+  });
+  const key = exploringLaneKey("studio", "wiki");
+  const present = renderToStaticMarkup(ShellV2PromiseTrack(props(key)));
+  // The component reads its lanes from the shared tree store; with none registered the lane is not known to exist.
+  assert.doesNotMatch(present, /shell-v2-exploring-card/, "a lane the tree does not know gets no row");
+});
