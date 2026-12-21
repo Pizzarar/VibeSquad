@@ -173,7 +173,7 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool 
 .shell-v2-right-chat .shell-v2-right-prompts {
   display: flex;
   flex-wrap: wrap; /* short labels keep it to one row at the default rail width */
-  gap: 4px;
+  gap: 3px;
   margin-block-end: 5px;
 }
 
@@ -181,7 +181,7 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool 
   flex: none;
   white-space: nowrap;
   min-height: 24px;
-  padding: 1px 8px;
+  padding: 1px 6px;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface-sunken);

@@ -460,7 +460,8 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 }
 
 @media (max-width: 1090px) {
-  .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: 64px minmax(150px, 24%) minmax(0, 1fr); overflow: auto; }
+  /* Same html[data-vibe] prefix as the wide template above, or the six-column one wins at narrow widths. */
+  html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: 64px minmax(150px, 24%) minmax(0, 1fr); overflow: auto; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] {
     grid-template-columns: 64px minmax(0, 1fr);
     grid-template-rows: 140px minmax(340px, auto) auto;
@@ -477,7 +478,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 }
 
 @media (max-width: 767px) {
-  .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: minmax(0, 1fr); }
+  html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: minmax(0, 1fr); }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: 140px auto auto; }
   .shell-v2-cockpit-grid > .shell-v2-rail-slot { display: none; }
   .shell-v2-cockpit-menu-settings { display: inline-block; }

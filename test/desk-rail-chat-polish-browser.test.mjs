@@ -61,7 +61,11 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
     });
     const chat = page.getByRole("region", { name: "Overlord chat" });
     const timeline = chat.locator(".timeline");
-    await chat.getByTestId("decision-sticky-stack").waitFor();
+    // L1: decisions live once, as folded rows in the rail's Needs you (not a sticky stack over the transcript).
+    const needs = page.getByRole("region", { name: "Needs you" });
+    assert.equal(await chat.getByTestId("decision-sticky-stack").count(), 0);
+    await needs.getByRole("list", { name: "Open decisions" }).waitFor();
+    const openRow = async row => { const fold = row.locator(".shell-v2-right-fold").first(); if ((await fold.getAttribute("aria-expanded")) === "false") await fold.click(); };
     await timeline.locator(".tl-assistant").first().waitFor();
 
     await t.test("1: rail chat uses the Timeline's normal size (not viewport scaled)", async () => {
@@ -110,7 +114,9 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
           el.style.cssText += `;width:${w}px;max-width:${w}px;min-width:0;font-size:${f}px`;
           for (const panel of el.querySelectorAll(".shell-v2-right-panels")) panel.style.cssText += `;width:${w}px;max-width:${w}px`;
         }, [width, font]);
-        const card = chat.getByTestId("decision-card-pin").first();
+        const chatRow = needs.getByTestId("needs-you-chat-decision");
+        await openRow(chatRow);
+        const card = chatRow.getByTestId("decision-card-pin");
         await card.waitFor();
         if (!(await card.getByTestId("decision-alts").count())) await card.getByTestId("decision-more").click();
         const bad = await card.evaluate(c => {
@@ -136,6 +142,7 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
         }, width);
         const rows = page.locator(".shell-v2-right-decision").filter({ hasText: "how do we land s0" });
         await rows.first().waitFor();
+        await openRow(rows.first());
         const bad = await rows.first().evaluate(row => {
           const box = row.closest(".shell-v2-right-stack, .shell-v2-right-panels").getBoundingClientRect();
           const buttons = [...row.querySelectorAll(".boring-decision-choice")];
@@ -161,6 +168,7 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       const click = async (askText, label) => {
         answers.length = 0;
         const row = page.locator(".shell-v2-right-decision").filter({ hasText: askText }).first();
+        await openRow(row);
         await row.getByRole("button", { name: label, exact: true }).click();
         await page.waitForTimeout(150);
         assert.equal(answers.length, 1, `one answer posted for ${label}`);

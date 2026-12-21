@@ -76,8 +76,8 @@ function DecisionRow({ item, defaultOpen }: { item: DecisionItem; defaultOpen: b
 
   return (
     <li className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined}>
-      <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} onClick={() => setFolded(value => !value)}>
-        <span className="shell-v2-right-chevron" aria-hidden="true" />{item.ask}</button></h3>
+      <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} title={item.ask} onClick={() => setFolded(value => !value)}>
+        <span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{item.ask}</span></button></h3>
       <p className="shell-v2-right-reason">{item.decides || item.lane || item.squadName || item.squad}</p>
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
         {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending} title={lean}
@@ -104,8 +104,8 @@ function RailChatDecision({ offer, defaultOpen, children }: { offer: ChatDecisio
   const [folded, setFolded] = useState(!defaultOpen);
   const bodyId = useId();
   return <li className="shell-v2-right-decision shell-v2-right-chat-decision" data-testid="needs-you-chat-decision" data-folded={folded || undefined}>
-    <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} aria-controls={bodyId}
-      onClick={() => setFolded(value => !value)}><span className="shell-v2-right-chevron" aria-hidden="true" />{offer.summary}</button></h3>
+    <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} aria-controls={bodyId} title={offer.summary}
+      onClick={() => setFolded(value => !value)}><span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{offer.summary}</span></button></h3>
     <div id={bodyId} className="shell-v2-right-chat-decision-body" hidden={folded}>{children}</div>
   </li>;
 }

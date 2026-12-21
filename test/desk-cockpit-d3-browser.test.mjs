@@ -123,6 +123,8 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await needs.getByRole("heading", { name: action.ask }).waitFor();
     await needs.getByRole("heading", { name: proposal.ask }).waitFor();
     await stack.evaluate(element => Object.assign(element.style, { width: "304px", boxSizing: "border-box" }));
+    // Rows are folded to one line (L1); the owner opens the row to see its options.
+    for (const ask of [fourOptions.ask, duplicateLean.ask, blankLean.ask]) await needs.getByRole("button", { name: ask, exact: true }).click();
     const choices = needs.getByRole("group", { name: fourOptions.ask });
     const buttons = await choices.getByRole("button").evaluateAll(elements => elements.map(element => {
       const { width, height, top } = element.getBoundingClientRect();
