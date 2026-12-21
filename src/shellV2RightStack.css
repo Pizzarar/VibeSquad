@@ -227,7 +227,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     max-height: 52dvh;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] > .shell-v2-right-disclosure-body:not([hidden]) {
-    max-height: 72px;
+    max-height: 42px; /* one hit row; the rest scroll, so Bugs hits never takes the transcript below half the rail */
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel {
     display: flex;
