@@ -1046,6 +1046,104 @@ test("backstage keeps unowned agent replies with callouts, vs fences, or errors 
   assert.equal(failedToolRuns.has(failedToolReply), false, "reply after a failed tool must stay visible");
 });
 
+const backstageTimelineOpts = {
+  hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+  isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+};
+const backstageTimelineEvent = (seq, type, fields = {}) => ({ seq, ts: 1700000000000 + seq, type, ...fields });
+
+test("backstage keeps an unowned reply visible after the real converter crosses an idle boundary", () => {
+  const entries = toTimeline([
+    backstageTimelineEvent(0, "input", { text: "Agent check-in", senderId: "rn-lane-1" }),
+    backstageTimelineEvent(1, "status", { status: "idle" }),
+    backstageTimelineEvent(2, "thought", { text: "Unowned post-idle reasoning" }),
+    backstageTimelineEvent(3, "output", { text: "Unowned post-idle reply" }),
+  ]);
+  const input = entries.find((entry) => entry.item.text === "Agent check-in");
+  const reply = entries.find((entry) => entry.item.text === "Unowned post-idle reply");
+  assert.equal(input.turnEnd, true, "idle must expose a turn boundary to the fold");
+  assert.equal(reply.turnOwner, undefined, "the converter must not carry agent ownership across idle");
+
+  for (const compactOverlordChat of [true, false]) {
+    const runs = computeBackstageRuns(entries, compactOverlordChat, backstageTimelineOpts);
+    assert.equal(runs.has(reply), false, `post-idle reply must stay visible (compact=${compactOverlordChat})`);
+  }
+});
+
+test("backstage never lets a queued agent row claim an open owner turn's unowned reply", () => {
+  const entries = toTimeline([
+    backstageTimelineEvent(0, "input", { text: "Owner question", owner: true }),
+    backstageTimelineEvent(1, "input", { text: "Queued agent check-in", senderId: "rn-lane-1", ownTurn: true }),
+    backstageTimelineEvent(2, "status", { status: "idle" }),
+    backstageTimelineEvent(3, "thought", { text: "Unowned reasoning after the boundary" }),
+    backstageTimelineEvent(4, "output", { text: "Ambiguous reply after the owner turn" }),
+  ]);
+  const queued = entries.find((entry) => entry.item.text === "Queued agent check-in");
+  const reply = entries.find((entry) => entry.item.text === "Ambiguous reply after the owner turn");
+  assert.equal(queued.turnOwner, "rn-lane-1", "the queued row keeps its own display owner");
+  assert.equal(queued.turnOwnerQueued, true, "queued provenance is distinct from the run that produced output");
+  assert.equal(queued.turnEnd, true, "idle closes the owner turn on the last visible row");
+  assert.equal(reply.turnOwner, undefined, "idle clears the open owner turn before the ambiguous reply");
+
+  for (const compactOverlordChat of [true, false]) {
+    const runs = computeBackstageRuns(entries, compactOverlordChat, backstageTimelineOpts);
+    assert.equal(runs.has(reply), false, `queued input must not fold the reply (compact=${compactOverlordChat})`);
+  }
+});
+
+test("backstage keeps an owner reply visible when agent input is interleaved with its open turn", () => {
+  const entries = toTimeline([
+    backstageTimelineEvent(0, "input", { text: "Owner question", owner: true }),
+    backstageTimelineEvent(1, "input", { text: "Agent steer", senderId: "rn-lane-1", steerOnly: true }),
+    backstageTimelineEvent(2, "input", { text: "Queued agent check-in", senderId: "rn-lane-2", ownTurn: true }),
+    backstageTimelineEvent(3, "thought", { text: "Reasoning for the owner" }),
+    backstageTimelineEvent(4, "output", { text: "Reply to the owner" }),
+  ]);
+  const reasoning = entries.find((entry) => entry.item.text === "Reasoning for the owner");
+  const reply = entries.find((entry) => entry.item.text === "Reply to the owner");
+  assert.equal(reasoning.turnOwner, "owner");
+  assert.equal(reply.turnOwner, "owner");
+
+  for (const compactOverlordChat of [true, false]) {
+    const runs = computeBackstageRuns(entries, compactOverlordChat, backstageTimelineOpts);
+    assert.equal(runs.has(reasoning), false, "owner-turn reasoning must stay visible");
+    assert.equal(runs.has(reply), false, "interleaved agent input must not fold the owner reply");
+  }
+});
+
+test("backstage handles an empty streaming assistant entry with positive same-turn agent ownership", () => {
+  const entries = toTimeline([
+    backstageTimelineEvent(0, "input", { text: "Agent check-in", senderId: "rn-lane-1" }),
+    backstageTimelineEvent(1, "thought", { text: "Working" }),
+    backstageTimelineEvent(2, "output", { text: "" }),
+  ]);
+  const reply = entries.find((entry) => entry.item.type === "assistant_message");
+  assert.equal(reply.turnOwner, "rn-lane-1");
+
+  for (const compactOverlordChat of [true, false]) {
+    const runs = computeBackstageRuns(entries, compactOverlordChat, backstageTimelineOpts);
+    assert.ok(runs.has(reply), `an empty owned check-in may fold without hiding text (compact=${compactOverlordChat})`);
+  }
+});
+
+test("backstage reveals a partial streaming reply when it later gains a vs fence", () => {
+  const events = [
+    backstageTimelineEvent(0, "input", { text: "Agent check-in", senderId: "rn-lane-1" }),
+    backstageTimelineEvent(1, "thought", { text: "Working" }),
+    backstageTimelineEvent(2, "output", { text: "Partial reply" }),
+  ];
+  const entries = toTimeline(events);
+  const reply = entries.find((entry) => entry.item.type === "assistant_message");
+  assert.ok(computeBackstageRuns(entries, true, backstageTimelineOpts).has(reply));
+
+  events.push(backstageTimelineEvent(3, "output", { text: "\n```vs:decision\nsummary: Owner approval needed\n```" }));
+  const updatedEntries = toTimeline(events);
+  const updatedReply = updatedEntries.find((entry) => entry.item.type === "assistant_message");
+  assert.equal(updatedEntries.filter((entry) => entry.item.type === "assistant_message").length, 1, "the fence extends the same streaming reply");
+  const updated = computeBackstageRuns(updatedEntries, true, backstageTimelineOpts);
+  assert.equal(updated.has(updatedReply), false, "the newly streamed owner callout must immediately leave backstage");
+});
+
 test("One Chat composer exposes Provider switcher, handoff-to-provider button, and onSuccessor wiring", () => {
   const composerSrc = readSrc("Composer.tsx");
   const composerMoreSrc = readSrc("ComposerMore.tsx");

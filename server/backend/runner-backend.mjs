@@ -601,9 +601,15 @@ export function toTimeline(events) {
       for (const q of done) { queued.splice(queued.indexOf(q), 1); if (e.how !== "dropped" && turnOwner !== "owner") { turnOwner = q.who; lostOwner = undefined; } }
     } else if (e.type === "exit") queued.length = 0; // a process exit drops what was queued; status: lost still re-delivers or drops via inputs-consumed
     const own = rowOwner ?? turnOwner;
-    const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(own ? { turnOwner: own } : {}) };
+    const base = {
+      timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq,
+      ...(own ? { turnOwner: own } : {}),
+      // A queued row labels its future turn; it is not proof that the currently open turn belongs to that sender.
+      ...(rowOwner ? { turnOwnerQueued: true } : {}),
+    };
     const last = entries[entries.length - 1];
-    if (endsTurn(e)) {
+    const turnEnds = endsTurn(e);
+    if (turnEnds) {
       lostOwner = e.type === "status" && e.status === "lost" ? turnOwner : undefined;
       turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
     }
@@ -648,7 +654,6 @@ export function toTimeline(events) {
         }
         break;
       case "turn_done":
-        if (last) last.turnEnd = true; // a real turn boundary: the next turn's text never rejoins this reply
         break;
       case "error":
         entries.push({ ...base, item: { type: "error", message: e.message } });
@@ -660,6 +665,9 @@ export function toTimeline(events) {
       default:
         break;
     }
+    // idle / parked / lost / exit end ownership just like turn_done. Expose that boundary to reply coalescing and
+    // backstage folding; when exit emits an error row, mark that row rather than the entry before it.
+    if (turnEnds && entries.length) entries[entries.length - 1].turnEnd = true;
   }
   return entries;
 }
