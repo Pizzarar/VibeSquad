@@ -15,6 +15,7 @@ import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
+import { hubOverlordView } from "./shellV2ProjectRailLogic";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
 import { skyZonesFor } from "./skyZonesLogic";
 import { derived, subscribeTree } from "./ui";
@@ -190,8 +191,10 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const showPanels = wide || expanded;
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
-  const overlord = skyZonesFor(view).overlord.member?.agent;
-  const laneCount = view?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
+  // No project selected: chat with the hub Overlord so there is always a chat to talk in.
+  const chatView = projectId === null ? hubOverlordView(views) : view;
+  const overlord = skyZonesFor(chatView).overlord.member?.agent;
+  const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
   const bugs = quickBugsPinForSquad(view);
   const role = useDeviceRole();
@@ -276,7 +279,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
                   )}
                 />
               </div>
-            : <p>{projectId ? "No Overlord is running for this project." : "Choose a project to chat with its Overlord."}</p>}
+            : <p>{projectId ? "No Overlord is running for this project." : "No Overlord is running yet. Start a project to chat."}</p>}
         </section>
       </div>}
     </aside>

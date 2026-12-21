@@ -351,7 +351,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
   const [directionRequested, setDirectionRequested] = useState(false);
   const directionOpened = useCallback(() => setDirectionRequested(false), []);
-  const railProjects = cockpit ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
+  const homeRail = !cockpit && workspace;
+  const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
@@ -441,6 +442,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     </main>
   </>} />;
 
-  return <>{attention.observers}{frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
+  return <>{attention.observers}
+    {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} /></div>}
+    {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} />)}{track}{right}{navigate}</>;
 }
