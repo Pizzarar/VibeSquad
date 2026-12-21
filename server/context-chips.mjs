@@ -32,7 +32,7 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   const logSorted = [...logEntries].sort((a, b) => cmp(String(a?.ts), String(b?.ts)) || cmp(String(a?.type), String(b?.type)) || cmp(String(a?.text), String(b?.text)));
   const logLines = logSorted.slice(-CHIPS_MAX_LOG).map((e) => `- [${clip(e.ts, 30)}] ${clip(e.type, 20)}: ${clip(e.text)}`);
 
-  const head = `# Context chips (${laneId}, from vs records; capped ${maxChars} chars)`;
+  const head = `# Context chips (${laneId}, from vs records; capped ${maxChars} chars)\nIntake: split mixed owner input into separate visible commitments (\`vs commitment add|set|list|hold|release|supersede\`); show the split and proceed—no confirm gate before \`noted\`.`;
   // Inherited open needs-you cards live inside the cap: at most CHIPS_MAX_DECISIONS, then one "…and N more" line.
   const decLines = decisions.slice(0, CHIPS_MAX_DECISIONS).map((d) => `- ${clip(d.id, 80)} ${clip(d.ask)}`);
   if (decisions.length > CHIPS_MAX_DECISIONS) decLines.push(`- …and ${decisions.length - CHIPS_MAX_DECISIONS} more`);

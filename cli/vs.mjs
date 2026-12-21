@@ -392,6 +392,11 @@ export function parseArgs(argv) {
   const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
     "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
+  const commitmentFields = new Set([
+    "sourceMsgId", "sourceIndex", "state", "waitReason", "waitNext", "workId", "sha", "previewRef",
+    "expectedRevision", "buildRevision", "stampCommit", "currentStampCommit", "by", "supersededBy",
+    "limit", "nextAction",
+  ]);
   const booleans = new Set([
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
@@ -430,6 +435,8 @@ export function parseArgs(argv) {
     "here",
     "summary",
     "catchUp",
+    "open",
+    "closed",
   ]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -455,6 +462,7 @@ export function parseArgs(argv) {
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
     const commandValue = (proposal && PROPOSAL_FIELDS.has(key))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
+      || (flags._[0] === "commitment" && commitmentFields.has(key))
       || (flags._[0] === "evidence" && key === "summary")
       || (pref && (key === "value" || key === "mode"));
     // Only consume the literal opt-out. A following runner id is still a positional watch target.
@@ -477,7 +485,7 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
     }
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
@@ -738,6 +746,12 @@ Usage:
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
   vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
   All scheduler writes accept --idempotency-key <key> and --json.
+  vs commitment add "<title>" --kind <feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--wait-reason <text>] [--wait-next <text>] [--team <t>] [--lane <l>] [--json]
+  vs commitment set <id> [--state <s>] [--title <t>] [--kind <k>] [--wait-reason <text>] [--wait-next <text>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--expected-revision <n>] [--build-revision <n>] [--stamp-commit <sha>] [--by <id>] [--team <t>] [--lane <l>] [--json]
+  vs commitment list [--state <s1,s2>] [--kind <k1,k2>] [--source-msg-id <id>] [--work-id <id>] [--open|--closed] [--limit <n>] [--team <t>] [--lane <l>] [--json]
+  vs commitment hold <id> [--wait-reason <text>|--reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
+  vs commitment release <id> [--state <s>] [--wait-reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
+  vs commitment supersede <id> <byId> [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
     position|park [--object <ref>] [--evidence <evd_id>] [--promise <ref>] [--cursor <text>] [--note <text>] [--context <ref1,ref2>]
     park also accepts --extra-versions <pv1,pv2>. Use resume to return to the saved position.
@@ -4803,7 +4817,153 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
   return 0;
 }
 
+export async function commandCommitment(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
+  const [sub = "list", first, second] = flags._;
+  const route = "/api/commitments";
+  const identity = resolveIdentity(flags);
+  const team = String(flags.team ?? ctx.env?.VS_TEAM ?? identity.team.id ?? "").trim();
+  const lane = String(flags.lane ?? ctx.env?.VS_LANE ?? identity.lane ?? "").trim();
+  const parseNonNegInt = (raw, label) => {
+    const s = String(raw ?? "").trim();
+    if (!/^\d+$/.test(s)) throw new Error(`${label} must be a non-negative integer`);
+    const n = Number(s);
+    if (!Number.isSafeInteger(n)) throw new Error(`${label} must be a non-negative integer`);
+    return n;
+  };
+  const parsePosInt = (raw, label) => {
+    const n = parseNonNegInt(raw, label);
+    if (n < 1) throw new Error(`${label} must be a positive integer`);
+    return n;
+  };
+  const optionalFields = () => {
+    const body = {};
+    if (flags.waitReason !== undefined || flags.reason !== undefined) body.waitReason = flags.waitReason ?? flags.reason;
+    if (flags.waitNext !== undefined || flags.nextAction !== undefined) body.waitNext = flags.waitNext ?? flags.nextAction;
+    if (flags.workId !== undefined) body.workId = flags.workId;
+    if (Array.isArray(flags.ref) && flags.ref.length) body.ref = flags.ref[0];
+    if (flags.sha !== undefined) body.sha = flags.sha;
+    if (flags.previewRef !== undefined) body.previewRef = flags.previewRef;
+    if (flags.expectedRevision !== undefined) body.expectedRevision = parsePosInt(flags.expectedRevision, "--expected-revision");
+    return body;
+  };
+  const formatLine = (c) => [
+    c.id,
+    `[${c.kind}]`,
+    c.state,
+    `r${c.revision}`,
+    c.title,
+    c.workId && `work=${c.workId}`,
+    c.ref && `ref=${c.ref}`,
+    c.sha && `sha=${c.sha.slice(0, 7)}`,
+    c.supersededBy && `-> ${c.supersededBy}`,
+    c.waitReason && `wait=${c.waitReason}`,
+  ].filter(Boolean).join(" ");
+
+  let result;
+  if (sub === "list" || sub === "ls") {
+    const query = new URLSearchParams();
+    if (team) query.set("team", team);
+    if (lane) query.set("lane", lane);
+    if (flags.state) query.set("state", flags.state);
+    if (flags.kind) query.set("kind", flags.kind);
+    if (flags.sourceMsgId) query.set("sourceMsgId", flags.sourceMsgId);
+    if (flags.workId) query.set("workId", flags.workId);
+    if (flags.open && flags.closed) throw new Error("use --open or --closed, not both");
+    if (flags.open) query.set("open", "true");
+    if (flags.closed) query.set("open", "false");
+    if (flags.limit !== undefined) query.set("limit", String(parseNonNegInt(flags.limit, "--limit")));
+    result = await getFromVsServer(ctx, `${route}?${query.toString()}`);
+    if (flags.json) out(JSON.stringify(result) + "\n");
+    else {
+      const items = result.commitments ?? [];
+      out((items.length ? items.map(formatLine).join("\n") : "No commitments") + "\n");
+    }
+    return 0;
+  }
+
+  if (sub === "add") {
+    const title = flags.title ?? first;
+    if (!title || !String(title).trim()) throw new Error('usage: vs commitment add "<title>" --kind <feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>]');
+    if (!flags.kind) throw new Error("commitment add requires --kind <feedback|bug|idea|work>");
+    if (!flags.sourceMsgId) throw new Error("commitment add requires --source-msg-id <id>");
+    const sourceIndex = flags.sourceIndex !== undefined ? parseNonNegInt(flags.sourceIndex, "--source-index") : 0;
+    result = await postToVsServer(ctx, route, {
+      action: "add",
+      team,
+      lane,
+      kind: flags.kind,
+      title,
+      sourceMsgId: flags.sourceMsgId,
+      sourceIndex,
+      ...optionalFields(),
+    });
+  } else if (sub === "set") {
+    const id = first;
+    if (!id) throw new Error("usage: vs commitment set <id> [--state <s>] [--title <t>] [--kind <k>] ...");
+    const body = {
+      action: "set",
+      team,
+      lane,
+      id,
+      ...optionalFields(),
+    };
+    if (flags.state !== undefined) body.state = flags.state;
+    if (flags.title !== undefined) body.title = flags.title;
+    if (flags.kind !== undefined) body.kind = flags.kind;
+    if (flags.buildRevision !== undefined) body.buildRevision = parseNonNegInt(flags.buildRevision, "--build-revision");
+    if (flags.stampCommit !== undefined || flags.currentStampCommit !== undefined) {
+      body.currentStampCommit = flags.currentStampCommit ?? flags.stampCommit;
+    }
+    if (flags.by !== undefined || flags.supersededBy !== undefined) {
+      body.supersededBy = flags.supersededBy ?? flags.by;
+    }
+    result = await postToVsServer(ctx, route, body);
+  } else if (sub === "hold") {
+    const id = first;
+    if (!id) throw new Error("usage: vs commitment hold <id> [--wait-reason <text>] [--wait-next <text>]");
+    result = await postToVsServer(ctx, route, {
+      action: "hold",
+      team,
+      lane,
+      id,
+      ...optionalFields(),
+    });
+  } else if (sub === "release") {
+    const id = first;
+    if (!id) throw new Error("usage: vs commitment release <id> [--state <s>]");
+    const body = {
+      action: "release",
+      team,
+      lane,
+      id,
+      ...optionalFields(),
+    };
+    if (flags.state !== undefined) body.state = flags.state;
+    result = await postToVsServer(ctx, route, body);
+  } else if (sub === "supersede") {
+    const id = first;
+    const byId = second ?? flags.by ?? flags.supersededBy;
+    if (!id || !byId) throw new Error("usage: vs commitment supersede <id> <byId>");
+    result = await postToVsServer(ctx, route, {
+      action: "supersede",
+      team,
+      lane,
+      id,
+      byId,
+      ...(flags.expectedRevision !== undefined ? { expectedRevision: parsePosInt(flags.expectedRevision, "--expected-revision") } : {}),
+    });
+  } else {
+    throw new Error(`unknown commitment subcommand "${sub}". Use: vs commitment add | set | list | hold | release | supersede`);
+  }
+
+  if (flags.json) out(JSON.stringify(result) + "\n");
+  else if (result?.commitment) out(formatLine(result.commitment) + "\n");
+  else out(JSON.stringify(result) + "\n");
+  return 0;
+}
+
 export const KNOWN_VERBS = [
+  "commitment",
   "scheduler",
   "controller",
   "art",
@@ -5190,6 +5350,7 @@ export function main(argv) {
     if (command === "evidence") return commandEvidence(flags);
     if (command === "judgment") return commandJudgment(flags);
     if (command === "scheduler") return commandScheduler(flags);
+    if (command === "commitment") return commandCommitment(flags);
     if (command === "controller") return commandController(flags);
     if (command === "version") {
       if (flags.apply && argv.some(arg => arg.startsWith("--apply="))) throw new Error("use --apply without a value, or omit it for a dry run");
