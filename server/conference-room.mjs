@@ -352,6 +352,9 @@ function roomById(rooms, id) {
 const findImage = (room, imageId) => (room.pendingImages ?? []).find(i => i.id === imageId)
   ?? room.rounds.flatMap(r => r.images ?? []).find(i => i.id === imageId);
 const running = room => room.rounds.at(-1)?.status === "running";
+/** Only on a running round: whether THIS process holds a live relay for it (false after a restart orphaned it). */
+const withRelay = room => running(room) ? { ...room, relayActive: controllers.has(room.rounds.at(-1).roundId) } : room;
+export const INTERRUPTED_LABEL = "interrupted by restart";
 const controllers = new Map(); // keyed by server-generated round UUID
 
 function graduateLabel(value) {
@@ -468,6 +471,42 @@ export function createConferenceRoom(opts = {}) {
     return room;
   }
 
+  /*
+   * Mark interrupted (idea-3094). Owner-only, manual, never runs a seat.
+   * Round states: running -> done | stopped | interrupted.
+   *  running + no live relay in this process -> interrupted (label "interrupted by restart"; one locked write)
+   *  running + live relay here               -> 409 "round is live, use Stop"
+   *  interrupted                             -> no-op (200, changed:false; nothing written, updatedAt untouched)
+   *  done/stopped/none, or roundId mismatch  -> 409 (nothing written)
+   * The caller passes the roundId it showed; it is checked against the current round under the store lock.
+   * An interrupted round is terminal: relay never records into it or dispatches a seat for it, and the room unlocks
+   * for a fresh pitch. No resume, no boot scan, no PID or clock heuristics.
+   * ASSUMPTION: one server process owns the store (single-server). A relay in a second process on the same store is
+   * not tracked (only the disk check before each seat dispatch applies); cross-process ownership is out of scope.
+   */
+  async function markInterrupted(id, expectedRoundId) {
+    const noWrite = Symbol("no-write");
+    let changed = false;
+    let current;
+    try {
+      current = await write(rooms => {
+        const room = roomById(rooms, id);
+        const round = room.rounds.at(-1);
+        if (expectedRoundId && round?.roundId !== expectedRoundId) throw new RoomError(409, "round changed, nothing to mark interrupted");
+        if (round?.status === "interrupted") { current = room; throw noWrite; }
+        if (!running(room)) throw new RoomError(409, "round is not running, nothing to mark interrupted");
+        if (controllers.has(round.roundId)) throw new RoomError(409, "round is live, use Stop");
+        round.status = "interrupted";
+        round.interruptedLabel = INTERRUPTED_LABEL;
+        changed = true;
+        return room;
+      });
+    } catch (error) {
+      if (error !== noWrite) throw error;
+    }
+    return { room: current, changed };
+  }
+
   async function startRound(id, input) {
     const owner = required(input.message ?? input.owner, "message", MAX_MESSAGE_CHARS, { trim: false });
     const roundId = randomUUID();
@@ -525,6 +564,9 @@ export function createConferenceRoom(opts = {}) {
         catch (e) { console.warn("conference images unreadable", e?.message ?? e); }
       }
       for (let i = 0; i < room.lineup.length && !controller.signal.aborted; i++) {
+        // A round marked interrupted or replaced (possibly by another process) must not dispatch another paid seat.
+        const onDisk = read().find(r => r.id === id)?.rounds.at(-1);
+        if (onDisk?.roundId !== roundId || onDisk.status !== "running") break;
         const seat = room.lineup[i];
         const isFinalizer = i === room.finalizer;
         // Recompute from the live registry spec right before the packet is built, so the prompt never tells a seat the
@@ -556,7 +598,7 @@ export function createConferenceRoom(opts = {}) {
           return current;
         });
         const latest = room.rounds.at(-1);
-        if (latest.roundId !== roundId || latest.status === "stopped") break;
+        if (latest.roundId !== roundId || latest.status === "stopped" || latest.status === "interrupted") break;
         if (reply.status === "ok" && !result.usageRecorded) {
           try {
             council.recordGuestUsage({ askId: `${roundId}-${i}`, teamId: room.squad, laneId: room.squad, seat, usage: reply.usage, baseHome: opts.baseHome });
@@ -656,7 +698,7 @@ export function createConferenceRoom(opts = {}) {
         roundCount: rounds.length, status: rounds.at(-1)?.status,
       }));
   }
-  return { addImage, changeDoc, create, graduate, get: id => roomById(read(), id), list, patch, readImage, removeImage, round, startRound, stop };
+  return { addImage, changeDoc, create, graduate, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, round, startRound, stop };
 }
 
 export async function handleConference(req, res, ctx) {
@@ -669,7 +711,7 @@ export async function handleConference(req, res, ctx) {
   const docs = /^rooms\/([\w-]+)\/docs(?:\/([\w-]+))?$/.exec(path);
   const graduate = /^rooms\/([\w-]+)\/graduate$/.exec(path);
   const images = /^rooms\/([\w-]+)\/attachments(?:\/([\w-]+))?$/.exec(path);
-  const action = /^(?:rooms\/)?([\w-]+)\/(round|stop)$/.exec(path);
+  const action = /^(?:rooms\/)?([\w-]+)\/(round|stop|interrupt)$/.exec(path);
   if (path !== "rooms" && !detail && !docs && !action && !graduate && !images) return fail(404, "unknown conference route");
   const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts, resolveSquadRoot: ctx.resolveSquadRoot });
   try {
@@ -679,6 +721,15 @@ export async function handleConference(req, res, ctx) {
     }
     if (req.method === "GET" && detail) return ok({ room: service.get(detail[1]) });
     if (req.method === "POST" && action?.[2] === "stop") return ok({ room: await service.stop(action[1]) });
+    if (req.method === "POST" && action?.[2] === "interrupt") {
+      // Single-server assumption: the live-relay check covers this process only (see markInterrupted).
+      let body;
+      try { body = await ctx.readBody(req); }
+      catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
+      const roundId = body && typeof body === "object" && !Array.isArray(body) ? body.roundId : undefined;
+      if (typeof roundId !== "string" || !roundId) return fail(400, "roundId required");
+      return ok(await service.markInterrupted(action[1], roundId));
+    }
     if (docs?.[2] && req.method === "DELETE") return ok(await service.changeDoc(docs[1], { docId: docs[2], remove: true }));
     const expectedMethod = detail || docs?.[2] ? "PATCH" : "POST";
     if (req.method !== expectedMethod) return fail(405, "method not allowed");

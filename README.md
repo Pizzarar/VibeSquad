@@ -136,3 +136,5 @@ No prompt or transcript content is logged. See [docs/PRIVACY.md](./docs/PRIVACY.
 ## License
 
 MIT — see [LICENSE](./LICENSE).
+
+**Conference Room:** assumes a single VibeSquad server process owns `conference-rooms.json`; "Mark interrupted" only recovers a round orphaned by a restart of that server and does not guard against a second server on the same store.

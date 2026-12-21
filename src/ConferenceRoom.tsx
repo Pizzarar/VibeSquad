@@ -2,7 +2,7 @@ import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
 import "./ConferenceRoom.css";
 
@@ -86,7 +86,6 @@ function SearchBadge({ toolsAllowed }: { toolsAllowed?: string[] }) {
 }
 
 const replyLabels = { ok: "Answered", timeout: "Timed out", error: "Failed" };
-const roundLabels = { running: "Running", done: "Complete", stopped: "Stopped" };
 const trayDrag = "application/x-vs-conference-seat";
 const lineupDrag = "application/x-vs-conference-lineup";
 
@@ -202,7 +201,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat 
           <span aria-hidden="true">{open ? "▾" : "▸"}</span>
           <strong>Round {number}</strong>
           {!open && <span className="conf-preview">· Owner: {round.owner}</span>}
-          <span className="conf-round-status">{roundLabels[round.status]}</span>
+          <span className="conf-round-status" data-status={round.status}>{ROUND_STATUS_LABELS[round.status]}</span>
         </button>
       </h3>
       <div id={id}>
@@ -681,6 +680,18 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     void addImages(Array.from(event.dataTransfer.files));
   }
 
+  async function markInterrupted(roundId: string) {
+    if (!window.confirm(MARK_INTERRUPTED_CONFIRM)) return;
+    setStopping(true);
+    setError("");
+    try {
+      const { room } = await conference.markInterrupted(id, roundId);
+      roomGen.current += 1;
+      setRoom(room);
+    } catch (error) { setError(errorText(error)); }
+    finally { setStopping(false); }
+  }
+
   async function stop() {
     setStopping(true);
     setError("");
@@ -855,6 +866,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
                     : pending.length ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Paste or drop images here` : "Paste or drop images here"}</span>}
                 <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch</button>
                 {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
+                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="This round has no live relay (the server restarted)" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
               </div>
             </form>
           </section>

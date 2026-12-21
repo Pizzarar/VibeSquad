@@ -334,3 +334,5 @@ html[data-theme="dark"] .conference {
   .conference .conf-add-image { min-width: 44px; min-height: 44px; }
   .conference .conf-thumb-x { position: static; min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; }
 }
+.conf-round-status[data-status="interrupted"] { color: var(--st-attn, #b45309); font-weight: 600; }
+.conf-mark-interrupted { font-size: 12px; opacity: .85; }
