@@ -2269,6 +2269,7 @@ export function Timeline({
           </div>
         ))}
       <div />
+      </div>
       {!isPinned && (
         <button
           className="tl-jump-bottom"
@@ -2283,7 +2284,6 @@ export function Timeline({
           ↓ Follow output
         </button>
       )}
-      </div>
     </div>
     </LiveCommitmentsContext.Provider>
   );

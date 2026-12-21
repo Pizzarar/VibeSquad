@@ -148,7 +148,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
             <button type="button" className="btn ghost small" onClick={dismiss}>Dismiss</button>
           </>
         ) : <>
-          <button type="button" className="btn dc-primary" data-testid="decision-do" disabled={busy} onClick={() => onOption(offer.action, () => void act(approvalText(offer)))}>
+          <button type="button" className="btn dc-primary" data-testid="decision-do" title={`Do obvious fix: ${offer.action}`} disabled={busy} onClick={() => onOption(offer.action, () => void act(approvalText(offer)))}>
             ✓ Do obvious fix: {offer.action}
           </button>
           {variant !== "queue" && offer.riffLane && (
@@ -162,7 +162,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
           {open && (
             <div className="dc-alts" data-testid="decision-alts">
               {offer.alternatives.map((a) => (
-                <button key={a} type="button" className="btn dc-alt" disabled={busy} onClick={() => onOption(a, () => void act(alternativeText(a)))}>
+                <button key={a} type="button" className="btn dc-alt" title={a} disabled={busy} onClick={() => onOption(a, () => void act(alternativeText(a)))}>
                   {a}
                 </button>
               ))}

@@ -41,7 +41,7 @@ function DecisionRow({ item }: { item: DecisionItem }) {
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
   const hasChoices = hasDecisionOptions(item);
-  const alts = hasChoices ? item.alts ?? [] : [];
+  const alts = hasChoices ? (item.alts ?? []).filter(alt => alt.trim()) : [];
   const letteredLean = resolveLeanAlt(item);
   const trimmedLean = item.lean?.trim();
   const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : alts.findIndex(alt => alt.trim() === trimmedLean);
@@ -75,11 +75,11 @@ function DecisionRow({ item }: { item: DecisionItem }) {
       <h3>{item.ask}</h3>
       <p className="shell-v2-right-reason">{item.decides || item.lane || item.squadName || item.squad}</p>
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
-        {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending}
+        {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending} title={lean}
           onClick={() => void choose(leanStage(item), lean)}>{lean}</button>}
         {alts.map((alt, index) => (
           <button key={index} type="button" className={index === leanAlt ? "boring-decision-choice is-lean suggested" : "boring-decision-choice"}
-            disabled={sending} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
+            disabled={sending} title={alt} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
         ))}
         {explicitLean && classifyDecisionRow(item) === "yesno" && (
           <button type="button" className="boring-decision-choice is-not" disabled={sending}

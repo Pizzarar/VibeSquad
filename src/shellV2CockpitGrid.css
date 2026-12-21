@@ -402,7 +402,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > section:not(.shell-v2-right-chat-panel) { display: none; }
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel,
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
-  --cockpit-chat-type: clamp(15px, calc(12px + .22vw), 18px);
+  --cockpit-chat-type: 14px;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
