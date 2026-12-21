@@ -3,7 +3,7 @@
 import type { PaseoAgent } from "./agentTypes";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { BORING_STALL_SECONDS, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip.ts";
-import { findAuditLane, findBugLane, isHubLane, laneKindOf, type Member } from "./teams.ts";
+import type { Member } from "./teams.ts";
 
 export const LATER_MS = 2 * 3_600_000;
 
@@ -98,14 +98,25 @@ export function stalledReason(a: PaseoAgent, now: number): string | null {
  * Everything that needs the owner. Pass `now` to also list running agents that went quiet as `stalled`
  * (opt-in: badges and the other queues keep counting only what Paseo/labels flag).
  */
-/** `vs pin hide` sets lane.hidden === true: such a lane's agents never produce rows (standing / bug / audit lanes are created hidden: true but the Trinity stays visible, so they are excluded). */
+/**
+ * `vs pin hide` sets lane.hidden === true: such a lane's agents never produce rows (standing / bug / audit lanes are created hidden: true but the Trinity stays visible, so they are excluded).
+ * The lane-role checks mirror teams.ts (isHubLane, laneKindOf, findBugLane, findAuditLane) inline: a runtime import of teams.ts would break the test fixtures that transpile this file alone.
+ */
+const BUG_FALLBACK_IDS = ["bug-runner", "bug-chaser"];
+const AUDIT_FALLBACK_IDS = ["perfection"];
+type LaneLike = { id: string; kind?: string; bug?: boolean; hub?: boolean };
+const kindOfLane = (l: LaneLike): "bug" | "audit" | undefined => (l.kind === "bug" || l.kind === "audit" ? l.kind : l.bug === true ? "bug" : undefined);
+const kindLaneId = (lanes: LaneLike[], kind: "bug" | "audit", fallback: string[]): string | undefined =>
+  (lanes.find((l) => kindOfLane(l) === kind) ?? lanes.find((l) => kindOfLane(l) === undefined && fallback.includes(l.id)))?.id;
 const inExplicitlyHiddenLane = (m: Member): boolean => {
   const id = m.laneId?.toLowerCase();
   if (!id || !m.team?.lanes) return false;
+  const lanes = m.team.lanes as LaneLike[];
   const lane = m.team.lanes.find((l) => l.id.toLowerCase() === id || l.aliases?.some((a) => a.toLowerCase() === id));
-  if (lane?.hidden !== true || lane.hub || lane.standing || laneKindOf(lane)) return false;
-  // Legacy hub / bug / audit lanes carry no flag, only a fallback id (isHubLane, findBugLane, findAuditLane apply it).
-  return !(isHubLane(m.team, lane) || findBugLane(m.team)?.id === lane.id || findAuditLane(m.team)?.id === lane.id);
+  if (lane?.hidden !== true || lane.hub || lane.standing || kindOfLane(lane)) return false;
+  // Legacy hub / bug / audit lanes carry no flag, only a fallback id.
+  const legacyHub = !lanes.some((l) => l.hub === true) && lane.id === m.team.id;
+  return !(legacyHub || kindLaneId(lanes, "bug", BUG_FALLBACK_IDS) === lane.id || kindLaneId(lanes, "audit", AUDIT_FALLBACK_IDS) === lane.id);
 };
 
 export function attentionItems(members: Member[], now?: number): AttentionItem[] {
