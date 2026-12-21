@@ -44,8 +44,7 @@ test("Lever 1: Gemini Lead defaults to gemini-4-hydrogen-medium (medium), keepin
   const highHel = resolveRoute({ role: "lead", explicit: { provider: "antigravity-cli", model: "gemini-helium-high", effort: "high" }, ...HERMETIC });
   assert.deepEqual([highHel.provider, highHel.model, highHel.effort], ["antigravity-cli", "gemini-helium-high", "high"]);
 
-  // Implement and Review keep gemini-4-neon; Pre-check and Pre-check - Flash default to gemini-4-hydrogen-low.
-  assert.equal(resolveRoute({ role: "implement", explicit: { provider: "antigravity-cli" }, ...HERMETIC }).model, "gemini-4-neon");
+  // Review stays on Neon and Pre-check defaults to Hydrogen low.
   assert.equal(resolveRoute({ role: "review", explicit: { provider: "antigravity-cli" }, ...HERMETIC }).model, "gemini-4-neon");
   const pc = resolveRoute({ role: "pre-check", explicit: { provider: "antigravity-cli" }, ...HERMETIC });
   assert.deepEqual([pc.provider, pc.model, pc.effort], ["antigravity-cli", "gemini-4-hydrogen-low", "low"]);
@@ -63,6 +62,17 @@ test("Lever 1: Gemini Lead defaults to gemini-4-hydrogen-medium (medium), keepin
   }
   const legPin = resolveRoute({ role: "Lead - Gemini", stakes: "tierA-security", explicit: { model: "gemini-4-neon" }, ...HERMETIC });
   assert.deepEqual([legPin.provider, legPin.model], ["antigravity-cli", "gemini-4-neon"], "legacy Lead explicit model pin preserved");
+});
+
+test("Gemini Implement uses Hydrogen at normal stakes and Neon at Tier A", () => {
+  for (const [stakes, model, tier] of [
+    ["normal", "gemini-4-hydrogen-medium", "mid"],
+    ["tierA-invariant", "gemini-4-neon", "top"],
+    ["tierA-security", "gemini-4-neon", "top"],
+  ]) {
+    const route = resolveRoute({ role: "implement", stakes, explicit: { provider: "antigravity-cli" }, ...HERMETIC });
+    assert.deepEqual([route.provider, route.model, route.effort, route.tier], ["antigravity-cli", model, "medium", tier], stakes);
+  }
 });
 
 test("M1 regression: loadProfiles upgrades unmodified previous shipped Lead - Gemini (gemini-4-neon -> gemini-4-hydrogen-medium) and preserves deliberate pins", (t) => {

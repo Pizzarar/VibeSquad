@@ -53,6 +53,11 @@ export function roleRungs(pool, tier, role, rung, {
   return eligible;
 }
 
+// A preferred role model keeps its pool's place on the role's mid rung.
+function prefersMidRole(candidate, role) {
+  return candidate.tier === "mid" && candidate.requestedTier === "mid" && candidate.row?.preferredFor?.includes(role);
+}
+
 // Re-rank the actual rungs after tier, model availability and writer
 // filtering. Explicit provider preferences and stored custom orders win.
 export function isRegistryOrder(role, providers) {
@@ -67,6 +72,7 @@ export function rankRoleWalk(order, role, choice, now = Date.now(), lookup) {
   });
   if (ranked.some(c => !c.row)) return order; // user-supplied ladder model
   return ranked.sort((a, b) => Number(b.tier === "cheap" && b.preferred) - Number(a.tier === "cheap" && a.preferred)
+    || Number(!!prefersMidRole(b, role)) - Number(!!prefersMidRole(a, role))
     || compareRoleRank(a, b, role, false)).map(c => c.pool);
 }
 
@@ -146,6 +152,7 @@ export function rankSpill(candidates, { role, useScores = true, slots, modality,
       || Number(a.unread) - Number(b.unread)
       || Number(a.last) - Number(b.last)
       || Number(useScores && b.tier === "cheap" && b.preferred) - Number(useScores && a.tier === "cheap" && a.preferred)
+      || Number(!!prefersMidRole(b, rankedRole)) - Number(!!prefersMidRole(a, rankedRole))
       || compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin)));
   }
   const pick = eligible[0]?.candidate;

@@ -514,7 +514,7 @@ test(
 // Case 13 (R10 review gap 2): upstream-respawn (agent-duties.ts ~3266) derives fromFam via spawnFamily(provider, model),
 // so a dead agy-claude worker hops off agy-claude onto direct claude instead of respawning back onto agy-claude.
 test(
-  "R10-13: upstream-respawn on an agy-claude worker hops off agy-claude to Neon",
+  "R10-13: upstream-respawn on an agy-claude worker hops off agy-claude to Hydrogen",
   withEnv(async () => {
     const dead = {
       id: "rn-agy-dead",
@@ -563,7 +563,7 @@ test(
       await host.emit("agent.upstream_exit", { agent: await backend.getAgent(dead.id), error: "HTTP 503 service unavailable", ts: Date.now() });
       assert.equal(created.length, 1, "one respawn created");
       assert.equal(created[0].provider, A, "hops off agy-claude to the first active provider");
-      assert.equal(created[0].model, "gemini-4-neon");
+      assert.equal(created[0].model, "gemini-4-hydrogen-medium");
     } finally {
       host.dispose();
     }

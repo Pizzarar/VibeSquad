@@ -837,8 +837,8 @@ test("fu3: spawn_worker result.ab.provider reports the landed provider (soft hop
     assert.equal(soft.agent.provider, "antigravity-cli");
     assert.equal(soft.res.ab.arm, "sonnet");
     assert.equal(soft.res.ab.provider, "antigravity-cli");
-    assert.equal(soft.res.ab.model, "gemini-4-neon");
-    assert.equal(soft.res.spawned, "Implement · gemini-4-neon · soft");
+    assert.equal(soft.res.ab.model, "gemini-4-hydrogen-medium");
+    assert.equal(soft.res.spawned, "Implement · gemini-4-hydrogen-medium · soft");
     assert.equal(soft.res.soft, "Claude pool at 83%, soft line 70%");
     assert.match(soft.logs[0].text, /Implement@antigravity-cli\b/);
 

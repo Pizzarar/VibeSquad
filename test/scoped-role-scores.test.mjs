@@ -209,5 +209,5 @@ test("on load only an exact previous default adopts the new Implement order", ()
   const upgraded = load(prior);
   assert.deepEqual(upgraded.providers, ROLE_TABLE.implement.providers);
   assert.deepEqual(load([...prior].reverse()).providers, [...prior].reverse());
-  assert.equal(resolveRoute({ role, now }, { roles: { implement: upgraded } }).model, neon);
+  assert.equal(resolveRoute({ role, now }, { roles: { implement: upgraded } }).model, "gemini-4-hydrogen-medium");
 });
