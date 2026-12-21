@@ -319,7 +319,9 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
     const key = exploringLaneKey(keep.projectId, keep.laneId);
     if (!cards.has(key)) cards.set(key, { ...keep, stage: summaries.get(key)?.stage ?? "unknown", state: "Idle" });
   }
-  return [...cards.values()];
+  // Needs you first, then Running, then passive rows (stable inside each group), so the cut never hides a live lane behind an idle one.
+  const rank = (lane: ExploringLane) => lane.state === "Needs you" ? 0 : lane.state === "Running" ? 1 : 2;
+  return [...cards.values()].sort((a, b) => rank(a) - rank(b));
 }
 
 type SlotState = "landed" | "active" | "queued" | "later" | "blocked" | "held" | "parked" | "ready" | "unknown";

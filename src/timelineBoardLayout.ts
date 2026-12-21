@@ -63,28 +63,33 @@ export function foldSide(items: BoardItem[], expanded: boolean): { shown: BoardI
   const folded = items.filter(i => !shown.includes(i));
   return { shown, hidden: folded.length, hiddenNoAgent: folded.filter(i => i.noConfirmedAgent).length };
 }
-/** What a fold button says it hides: never "building" for jobs with no agent running. */
+/** What a fold button says it hides: rows, never "building" for jobs with no agent running. The tile counts agents; a fold counts rows. */
 export function foldLabel(hidden: number, hiddenNoAgent: number, noun: string): string {
+  const rows = (n: number) => (n === 1 ? "row" : "rows");
   const real = hidden - hiddenNoAgent;
-  if (hiddenNoAgent === 0) return `+${hidden} more ${noun}`;
-  if (real === 0) return `+${hidden} more, no agent running`;
-  return `+${hidden} more: ${real} ${noun}, ${hiddenNoAgent} no agent running`;
+  if (hiddenNoAgent === 0) return `+${hidden} more ${noun} ${rows(hidden)}`;
+  if (real === 0) return `+${hidden} more ${rows(hidden)}, no agent running`;
+  return `+${hidden} more ${rows(hidden)}: ${real} ${noun}, ${hiddenNoAgent} no agent running`;
 }
 /** Owner waits lead the blocked list; the sort is stable so the feed's order holds inside each group. */
 export const sortBlocked = (items: BoardItem[]) => [...items].sort((a, b) => Number(needsOwner(b)) - Number(needsOwner(a)));
 
-/** Keys of every item a lane list really draws, given the filter and which folded sides the owner opened ("<laneId>|<side>"). */
-export function visibleItemKeys(lanes: readonly BoardLane[], filter: BoardFilter, open: ReadonlySet<string>): Set<string> {
-  const keys = new Set<string>();
+/** Every item a lane list really draws, given the filter and which folded sides the owner opened ("<laneId>|<side>"). */
+export function visibleItems(lanes: readonly BoardLane[], filter: BoardFilter, open: ReadonlySet<string>): Map<string, { item: BoardItem; laneName: string }> {
+  const found = new Map<string, { item: BoardItem; laneName: string }>();
   for (const l of lanes) {
     const sides: [BoardBucket, BoardItem[]][] = [["active", l.active], ["blocked", sortBlocked(l.blocked)], ["coming", l.coming]];
     for (const [side, items] of sides) {
       if (filter && filter !== side) continue;
-      for (const i of foldSide(items, open.has(`${l.laneId}|${side}`)).shown) keys.add(i.key);
+      for (const i of foldSide(items, open.has(`${l.laneId}|${side}`)).shown) found.set(i.key, { item: i, laneName: l.name });
     }
   }
-  return keys;
+  return found;
 }
+export const visibleItemKeys = (lanes: readonly BoardLane[], filter: BoardFilter, open: ReadonlySet<string>): Set<string> => new Set(visibleItems(lanes, filter, open).keys());
+/** The selected item as it is on the current board, or null when it is gone, filtered out or folded away. Never a saved copy. */
+export const resolveBoardSelection = (key: string | null, lanes: readonly BoardLane[], filter: BoardFilter, open: ReadonlySet<string>) =>
+  key ? visibleItems(lanes, filter, open).get(key) ?? null : null;
 
 /** Ties sort by name so refreshes never reshuffle. */
 export const laneOrder = (a: BoardLane, b: BoardLane) =>
@@ -103,8 +108,9 @@ export function layoutBoard(board: TimelineBoard, filter: BoardFilter): BoardLay
 /** A feed that has not refreshed this long is treated as stale: a stalled request leaves no error to show. */
 export const STALE_MS = 120_000;
 export type BoardFeedState = {
-  scheduler: { loadedAt: number | null; failed: boolean; loading: boolean };
-  proposals: { loadedAt: number | null; failed: boolean };
+  /** startedAt: when the first load attempt began. Without a success, a first attempt older than STALE_MS counts as missing, not loading. */
+  scheduler: { loadedAt: number | null; failed: boolean; loading: boolean; startedAt?: number | null };
+  proposals: { loadedAt: number | null; failed: boolean; startedAt?: number | null };
 };
 export type FeedHealth = "loading" | "missing" | "stale" | "ok";
 export type FeedStatus = {
@@ -118,18 +124,17 @@ export type FeedStatus = {
   /** Plain sentences naming what is missing or old. Empty when both feeds are fresh. */
   problems: string[];
 };
-function health(f: { loadedAt: number | null; failed: boolean; loading?: boolean }, now: number): FeedHealth {
-  if (f.loadedAt === null) return f.failed ? "missing" : "loading";
+function health(f: { loadedAt: number | null; failed: boolean; loading?: boolean; startedAt?: number | null }, now: number): FeedHealth {
+  if (f.loadedAt === null) return f.failed || (typeof f.startedAt === "number" && now - f.startedAt > STALE_MS) ? "missing" : "loading";
   return f.failed || now - f.loadedAt > STALE_MS ? "stale" : "ok";
 }
 export function feedStatus(feed: BoardFeedState, now: number): FeedStatus {
   const scheduler = health(feed.scheduler, now), proposals = health(feed.proposals, now);
-  const age = (at: number | null) => at === null ? "" : agoText(new Date(at).toISOString(), now) ?? "";
   const problems: string[] = [];
-  if (scheduler === "missing") problems.push("Promise progress could not load. Only running agents and owner asks from the roster are shown; work rows, Promises and next-up units are missing, so the counts are partial.");
-  else if (scheduler === "stale") problems.push(`Promise progress is out of date (last loaded ${age(feed.scheduler.loadedAt)}${feed.scheduler.failed ? ", the refresh failed" : ", the refresh is not completing"}). Showing the last good board.`);
-  if (proposals === "missing") problems.push("Proposals could not load. Coming may be missing proposals that wait for your OK.");
-  else if (proposals === "stale") problems.push(`Proposals are out of date (last loaded ${age(feed.proposals.loadedAt)}${feed.proposals.failed ? ", the refresh failed" : ", the refresh is not completing"}).`);
+  if (scheduler === "missing") problems.push("Some work couldn't load. Active and Blocked counts may be incomplete, and upcoming work may be missing.");
+  else if (scheduler === "stale") problems.push("Couldn't refresh. Showing the last available work data.");
+  if (proposals === "missing" && scheduler !== "missing") problems.push("Some proposals couldn't load. Upcoming work waiting for your OK may be missing.");
+  else if (proposals === "stale" && scheduler !== "stale") problems.push("Couldn't refresh. Showing the last available work data.");
   const sched = scheduler === "ok";
   return {
     scheduler, proposals, problems,
@@ -141,22 +146,17 @@ export function feedStatus(feed: BoardFeedState, now: number): FeedStatus {
 
 export const BUCKET_LABEL: Record<BoardBucket, string> = { active: "Active", blocked: "Blocked", coming: "Coming" };
 
-/** Facts under each count, from what the data really says. */
+/** Facts under each count. Agent numbers come from the board's one distinct roster-id set, so the tile, the roles line and the folds agree. */
 export function countNotes(board: TimelineBoard) {
-  let building = 0, review = 0, working = 0, noAgent = 0, needYou = 0, awaitingOk = 0, more = 0;
+  let noAgent = 0, needYou = 0, awaitingOk = 0, more = 0;
   for (const l of board.lanes) {
     more += l.blockedMore;
-    for (const i of l.active) {
-      if (i.sameAgentRow) continue;
-      if (i.noConfirmedAgent) noAgent++;
-      else if (i.role === "review") review++;
-      else if (i.role === "building") building++;
-      else working++;
-    }
+    noAgent += l.active.filter(i => i.noConfirmedAgent).length;
     needYou += l.blocked.filter(i => i.waitsOn === "owner").length;
     awaitingOk += l.coming.filter(i => i.awaitingOwnerOk).length;
   }
-  return { building, review, working, noAgent, needYou, awaitingOk, moreBlocked: more };
+  const { building, review, working, total, shown, hidden } = board.agents;
+  return { building, review, working, agents: total, shown, hiddenAgents: hidden, noAgent, needYou, awaitingOk, moreBlocked: more };
 }
 
 /** Plain-language context for the "Ask about this" prefill. */

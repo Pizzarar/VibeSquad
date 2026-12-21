@@ -440,6 +440,11 @@ html[data-vibe="boring"] :is(.shell-v2-exploring-label small, .shell-v2-explorin
   font-size: var(--t-caption);
 }
 html[data-vibe="boring"] .shell-v2-exploring-more { padding-inline: 7px; }
+html[data-vibe="boring"] .shell-v2-exploring-more button {
+  min-height: 28px; padding: 2px 8px; border: 1px solid var(--border-strong); border-radius: 4px;
+  background: transparent; color: var(--text-1); font: inherit; cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-exploring-more button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 html[data-vibe="boring"] .shell-v2-track[data-empty] { align-self: start; }
 html[data-vibe="boring"] .shell-v2-approval {
   width: min(34rem, calc(100% - 24px));

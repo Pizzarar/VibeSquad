@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
-import { agoText, BUCKET_LABEL, countNotes, feedStatus, foldLabel, foldSide, layoutBoard, needsOwner, sortBlocked, visibleItemKeys, type BoardFeedState, type BoardFilter } from "./timelineBoardLayout";
+import { agoText, BUCKET_LABEL, countNotes, feedStatus, foldLabel, foldSide, layoutBoard, needsOwner, resolveBoardSelection, sortBlocked, type BoardFeedState, type BoardFilter } from "./timelineBoardLayout";
 import "./timelineBoardView.css";
 
 export type { BoardFeedState };
@@ -46,20 +46,20 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
 
 function FoldControl({ hidden, noAgent, expanded, noun, onToggle }: { hidden: number; noAgent: number; expanded: boolean; noun: string; onToggle: () => void }) {
   return <button type="button" className="tb-fold" aria-expanded={expanded} onClick={onToggle}
-    title={expanded ? "Show fewer in this lane" : `Show the ${hidden} folded ${noun} items in this lane`}>
+    title={expanded ? "Show fewer in this lane" : `Show the ${hidden} folded ${noun} ${hidden === 1 ? "row" : "rows"} in this lane`}>
     {expanded ? "Show fewer" : foldLabel(hidden, noAgent, noun)}
   </button>;
 }
 
 function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
-  lane: BoardLane; filter: BoardFilter; now: number; selectedKey: string | null; onSelect: (item: BoardItem, laneName: string) => void;
+  lane: BoardLane; filter: BoardFilter; now: number; selectedKey: string | null; onSelect: (item: BoardItem) => void;
   /** Which folded sides of this lane the owner opened. */
   open: ReadonlySet<string>; onToggle: (side: string) => void;
 }) {
   const show = (bucket: BoardBucket) => !filter || filter === bucket;
   const finished = filter ? [] : lane.recentlyFinished;
   const shownFinished = finished.slice(0, 1);
-  const pick = (item: BoardItem) => <ItemBar key={item.key} item={item} lane={lane} now={now} selected={selectedKey === item.key} onSelect={() => onSelect(item, lane.name)} />;
+  const pick = (item: BoardItem) => <ItemBar key={item.key} item={item} lane={lane} now={now} selected={selectedKey === item.key} onSelect={() => onSelect(item)} />;
   const needs = lane.blocked.some(i => i.waitsOn === "owner");
   // Owner waits lead the blocked list; the sort is stable so the feed's order holds inside each group.
   const blockedSorted = sortBlocked(lane.blocked);
@@ -93,14 +93,15 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
   </div>;
 }
 
-export function TimelineBoardView({ board, projectName, now, filter, onFilter, selection, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onClose }: {
+export function TimelineBoardView({ board, projectName, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onClose }: {
   board: TimelineBoard;
   projectName: string;
   now: number;
   filter: BoardFilter;
   onFilter: (next: BoardFilter) => void;
-  selection: BoardSelection;
-  onSelect: (item: BoardItem, laneName: string) => void;
+  /** Only the key is stored; the item shown in details is looked up on the current board each render. */
+  selectedKey: string | null;
+  onSelect: (item: BoardItem) => void;
   quietOpen: boolean;
   onQuietToggle: () => void;
   feed: BoardFeedState;
@@ -116,12 +117,12 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   const rootRef = useRef<HTMLElement>(null);
   const fs = feedStatus(feed, now);
   const notes = countNotes(board);
-  // A filter or fold that hides the selected card clears the selection; nothing else opens in its place.
-  const selectionShown = !selection || visibleItemKeys(layout.lanes, filter, open).has(selection.item.key);
-  const shownSelection = selectionShown ? selection : null;
-  useEffect(() => { if (selection && !selectionShown) onClose(); }, [selection, selectionShown, onClose]);
+  // The selected key is resolved against what the board draws now. A card that changed shows its new text; one that is gone,
+  // filtered out or folded away closes the details, and nothing else opens in its place.
+  const shownSelection: BoardSelection = resolveBoardSelection(selectedKey, layout.lanes, filter, open);
+  useEffect(() => { if (selectedKey && !shownSelection) onClose(); }, [selectedKey, shownSelection, onClose]);
   const close = () => {
-    const key = selection?.item.key;
+    const key = selectedKey;
     onClose();
     // Focus goes back to the card, or to the filter tile when the card is gone.
     window.requestAnimationFrame(() => {
@@ -132,14 +133,15 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   };
   const activeParts = [notes.building && `${notes.building} building`, notes.review && `${notes.review} review`, notes.working && `${notes.working} lead/buddy`,
     ].filter((x): x is string => !!x);
-  const confirmed = board.totals.active - notes.noAgent;
-  const partialTag = fs.partial ? "partial" : "may be out of date";
+  // The headline is the project total of distinct running agents; the second line says how many have a row here.
+  const confirmed = notes.agents;
+  const partialTag = fs.partial ? "partial" : "not refreshed";
   const count = (bucket: BoardBucket) => bucket === "active" ? confirmed : board.totals[bucket];
   const tiles: { bucket: BoardBucket; note: string[]; warn?: string }[] = [
     { bucket: "active", warn: !fs.waiting && notes.noAgent ? `${notes.noAgent} started, no agent running` : undefined,
       note: fs.waiting ? ["loading"] : !fs.known.active && !confirmed ? ["unknown"]
-        : [...(activeParts.length ? activeParts : board.hiddenActiveAgents ? [] : ["nothing running"]),
-          ...(board.hiddenActiveAgents ? [`${board.hiddenActiveAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
+        : [...(activeParts.length ? activeParts : ["nothing running"]),
+          ...(notes.hiddenAgents ? [`${notes.shown} shown · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
         : [`${notes.needYou} need you`, ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
     { bucket: "coming", note: fs.waiting ? ["loading"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
@@ -147,7 +149,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   ];
   const dash = (bucket: BoardBucket) => fs.waiting || (!fs.known[bucket] && count(bucket) === 0);
   const allKnown = fs.known.active && fs.known.blocked && fs.known.coming;
-  return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board">
+  return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board" data-filter={filter ?? undefined}>
     <div className="tb-counts" role="group" aria-label="Filter by status">
       {tiles.map(({ bucket, note, warn }) => <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} aria-pressed={filter === bucket}
         title={filter === bucket ? `Showing only ${BUCKET_LABEL[bucket]}. Click to show everything.` : `Show only ${BUCKET_LABEL[bucket]}`}

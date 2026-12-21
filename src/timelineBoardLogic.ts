@@ -3,7 +3,7 @@
 // status.promises and status.laneNext are optional and the model works without them.
 import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { WaitingRow } from "./proposalsWaiting.ts";
-import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
+import { countsAsNeedsYou, isHiddenLane, type LaneDef, type Member, type TeamView } from "./teams.ts";
 
 export type BoardBucket = "active" | "blocked" | "coming";
 /** building / review are workers; lead and buddy are chat agents and must not be shown as "building". */
@@ -62,8 +62,12 @@ export type BoardLane = {
   quiet: boolean;
 };
 export type BoardTotals = { active: number; blocked: number; coming: number };
-/** hiddenActiveAgents: running agents in hidden lanes. They are not listed, but the board never claims "nothing active" past them. */
-export type TimelineBoard = { lanes: BoardLane[]; totals: BoardTotals; hiddenActiveAgents: number };
+/**
+ * Running roster agents, counted once each by roster id for the whole project (hidden lanes included).
+ * total = building + review + working; shown = agents with a row on the board; hidden = total - shown (running in hidden lanes with no scheduler row).
+ */
+export type BoardAgents = { total: number; building: number; review: number; working: number; shown: number; hidden: number };
+export type TimelineBoard = { lanes: BoardLane[]; totals: BoardTotals; agents: BoardAgents; agentRoles: Record<string, BoardRole> };
 
 const same = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const clean = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
@@ -131,17 +135,23 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     return found;
   };
   const rosterMembers: Member[] = [];
-  const hiddenLanes = new Set<string>();
-  const hiddenNames = new Map<string, string>();
+  // Lane visibility comes from the registry (team.lanes, then the roster row's own lane), never from which lanes the view lists:
+  // a removed lane absent from view.lanes is still hidden.
+  const registry = new Map<string, { name: string; hidden: boolean }>();
+  const register = (def: LaneDef) => {
+    const key = def.id.toLowerCase();
+    if (!registry.has(key)) registry.set(key, { name: def.name || def.id, hidden: def.state === "removed" || isHiddenLane(view!.team, def) });
+  };
+  for (const def of view?.team.lanes ?? []) register(def);
   const laneOfMember = new Map<string, string>();
   for (const row of view?.lanes ?? []) {
     // Members in _other have no lane of their own: they go to the No lane group (lane "").
     if (row.lane.id === "_other") { for (const m of row.members) { laneOfMember.set(m.agent.id, ""); if (isLive(m)) rosterMembers.push(m); } continue; }
-    const hidden = row.lane.state === "removed" || isHiddenLane(view!.team, row.lane);
-    if (hidden) { hiddenLanes.add(row.lane.id.toLowerCase()); hiddenNames.set(row.lane.id.toLowerCase(), row.lane.name); } else lane(row.lane.id, row.lane.name, true);
+    register(row.lane);
+    if (!registry.get(row.lane.id.toLowerCase())!.hidden) lane(row.lane.id, registry.get(row.lane.id.toLowerCase())!.name, true);
     for (const m of row.members) { laneOfMember.set(m.agent.id, row.lane.id); if (isLive(m)) rosterMembers.push(m); }
   }
-  const visible = (laneId: string) => !hiddenLanes.has(laneId.toLowerCase());
+  const visible = (laneId: string) => !registry.get(laneId.toLowerCase())?.hidden;
 
   // One item per agent that is running or needs the owner. Blocked wins over Active.
   const agentItems = new Map<string, BoardItem>();
@@ -187,21 +197,17 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     } else if (slot.state === "active") {
       const agent = namedAgent(w);
       const mine = agent ? agentItems.get(agent) : undefined;
-      const role = slot.label === "In review" ? "review" : "building";
-      if (mine && mine.bucket === "active" && !claimed.has(agent!)) {
-        // The first row naming a running agent merges into that agent's entry.
+      if (mine && mine.bucket === "active") {
+        // The row stays in its scheduler lane with its scheduler identity; the confirmed roster role and times come from the agent.
+        // The first row naming the agent stands for it; a further row is shown but never counts the agent again.
+        const first = !claimed.has(agent!);
         claimed.add(agent!);
-        mine.workId = w.workId;
-        mine.title = slot.title;
-        mine.state = w.state;
-        mine.dispatchedAt = stamp(w);
-      } else if (mine && mine.bucket === "active") {
-        // A further row naming the same running agent keeps its own entry, but the agent still counts once.
-        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, agentId: agent!, sameAgentRow: true, startedAt: mine.startedAt, dispatchedAt: stamp(w) });
+        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role: mine.role, agentId: agent!, startedAt: mine.startedAt,
+          createdAt: mine.createdAt, dispatchedAt: stamp(w), ...(first ? {} : { sameAgentRow: true }) });
       } else {
         // An open dispatch attempt never makes an agent count: no agentId here, so no pulse tally picks it up.
         // An agent that is not running (idle with a Needs-you flag stays in Blocked) does not confirm the row either.
-        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, noConfirmedAgent: true, dispatchedAt: stamp(w) });
+        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role: slot.label === "In review" ? "review" : "building", noConfirmedAgent: true, dispatchedAt: stamp(w) });
       }
     } else if (slotState === "blocked" || slotState === "held" || slotState === "parked") {
       // Held waits on the owner to resume. Blocked and parked wait on the scheduler or something else.
@@ -213,7 +219,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
       coming.push({ ...base, key: slot.key, bucket: "coming", source: "work", rank: comingRank.work });
     }
   }
-  for (const item of agentItems.values()) items.push(item);
+  for (const item of agentItems.values()) if (!(item.agentId && claimed.has(item.agentId))) items.push(item);
 
   // laneNext: skip a unit that a card, promise or proposal already shows.
   const known = new Set<string>();
@@ -248,23 +254,20 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   coming.sort((a, b) => a.rank - b.rank);
   for (const { rank: _rank, ...item } of coming) items.push(item);
 
-  // Items in a hidden or removed lane: blocked work, owner asks and active scheduler work stay (the lane is tagged hidden); the rest is dropped.
-  // Items with no lane go to a "No lane" group.
+  // Items in a hidden or removed lane: blocked work, owner asks, and active or queued scheduler work stay (the lane is tagged hidden);
+  // everything else (finished rows, roster-only running agents, lane units) is dropped. Items with no lane go to a "No lane" group.
+  const keepInHidden = (i: BoardItem) => i.bucket === "blocked" || needsOwnerItem(i) || ((i.bucket === "active" || i.bucket === "coming") && (i.source === "work" || i.source === "promise"));
   const seen = new Set<string>();
-  const hiddenActive = new Set<string>();
   for (const item of items) {
     if (seen.has(item.key)) continue;
-    if (item.lane && !visible(item.lane)) {
-      const keep = item.bucket === "blocked" || needsOwnerItem(item) || (item.bucket === "active" && item.source === "work");
-      if (!keep) { if (item.bucket === "active" && item.agentId) hiddenActive.add(item.agentId); continue; }
-    }
+    if (item.lane && !visible(item.lane) && !keepInHidden(item)) continue;
     seen.add(item.key);
     if (item.lane) lane(item.lane)[item.bucket].push(item);
     else lane(NO_LANE_ID, "No lane")[item.bucket].push({ ...item, lane: NO_LANE_ID });
   }
   for (const [id, entry] of lanes) {
     if (!visible(id) && !entry.active.length && !entry.blocked.length && !entry.coming.length) { lanes.delete(id); continue; }
-    if (!visible(id)) { entry.hidden = true; entry.name = hiddenNames.get(id) ?? entry.name; }
+    if (!visible(id)) { entry.hidden = true; entry.name = registry.get(id)?.name ?? entry.name; }
     entry.quiet = !entry.active.length && !entry.blocked.length && !entry.coming.length;
     entry.recentlyFinished.sort((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""));
   }
@@ -274,13 +277,22 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     const id = totalKey.slice(prefix.length).toLowerCase();
     const more = Math.max(0, Math.floor(total) - (blockedListed.get(id) ?? 0));
     const target = more ? lanes.get(id) ?? lane(totalKey.slice(prefix.length)) : undefined;
-    if (target && more) { target.blockedMore = more; target.quiet = false; if (!visible(id)) { target.hidden = true; target.name = hiddenNames.get(id) ?? target.name; } }
+    if (target && more) { target.blockedMore = more; target.quiet = false; if (!visible(id)) { target.hidden = true; target.name = registry.get(id)?.name ?? target.name; } }
   }
   const list = [...lanes.values()];
-  return { lanes: list, totals: {
-    // One per running agent: a second row naming the same agent adds nothing.
-    active: list.reduce((n, l) => n + l.active.filter(i => !i.sameAgentRow).length, 0),
+  // Agents: one set of distinct roster ids. A second row naming an agent, or a lead on five rows, is still one agent with its one role.
+  const agentRoles: Record<string, BoardRole> = {};
+  for (const item of agentItems.values()) if (item.bucket === "active" && item.agentId && item.role) agentRoles[item.agentId] = item.role;
+  const shownIds = new Set(list.flatMap(l => l.active.map(i => i.agentId).filter((x): x is string => !!x)));
+  const roles = Object.values(agentRoles);
+  const total = roles.length;
+  const shown = Object.keys(agentRoles).filter(id => shownIds.has(id)).length;
+  const agents: BoardAgents = { total, building: roles.filter(r => r === "building").length, review: roles.filter(r => r === "review").length,
+    working: roles.filter(r => r === "lead" || r === "buddy").length, shown, hidden: total - shown };
+  return { lanes: list, agents, agentRoles, totals: {
+    // Confirmed agents (project total) plus started rows that no running agent confirms.
+    active: total + list.reduce((n, l) => n + l.active.filter(i => i.noConfirmedAgent).length, 0),
     blocked: list.reduce((n, l) => n + l.blocked.length + l.blockedMore, 0),
     coming: list.reduce((n, l) => n + l.coming.length, 0),
-  }, hiddenActiveAgents: hiddenActive.size };
+  } };
 }

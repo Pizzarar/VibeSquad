@@ -4,6 +4,7 @@ import {
 } from "react";
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
+import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
 import { getDraft, setDraft } from "./drafts";
@@ -291,26 +292,24 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
   }
   // The pulse comes from the board model, which already assigns each agent one role: building/review vs lead/Buddy.
   const board = buildTimelineBoard({ status, projectId, pending, views });
-  const allBuilding = new Set<string>();
-  const allWorking = new Set<string>();
+  // Per-lane chips use the rows each lane shows; the totals come from the board's distinct roster ids, one role each.
   for (const boardLane of board.lanes) {
     const space = spaces.get(boardLane.laneId.toLowerCase());
+    if (!space) continue;
     const mine = { building: new Set<string>(), working: new Set<string>() };
     for (const item of boardLane.active) {
       if (!item.agentId) continue;
-      if (item.role === "building" || item.role === "review") { mine.building.add(item.agentId); allBuilding.add(item.agentId); }
-      else if (item.role === "lead" || item.role === "buddy") { mine.working.add(item.agentId); allWorking.add(item.agentId); }
+      if (item.role === "building" || item.role === "review") mine.building.add(item.agentId);
+      else if (item.role === "lead" || item.role === "buddy") mine.working.add(item.agentId);
     }
-    if (space) { space.buildingAgents = [...mine.building]; space.workingAgents = [...mine.working]; }
+    space.buildingAgents = [...mine.building]; space.workingAgents = [...mine.working];
   }
-  // One agent, one tally: a building agent is not also "working".
-  for (const id of allBuilding) allWorking.delete(id);
   return {
     spaces: [...spaces.values()],
     cards,
     unassignedHits: hits.filter(hit => !usedHits.has(hit.id)),
     waveNumber: track.wave,
-    pulse: { building: allBuilding.size, working: allWorking.size },
+    pulse: { building: board.agents.building + board.agents.review, working: board.agents.working },
   };
 }
 
@@ -336,7 +335,10 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
 function useTimelineScheduler(projectId: string) {
   const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
   const [attempt, setAttempt] = useState(0);
+  // When this load cycle began: a first load that never answers is judged from this age, so it reaches Retry instead of loading forever.
+  const [startedAt, setStartedAt] = useState(() => Date.now());
   useEffect(() => {
+    setStartedAt(Date.now());
     let current = true;
     let revision = 0;
     const load = async () => {
@@ -352,10 +354,10 @@ function useTimelineScheduler(projectId: string) {
     };
     void load();
     const timer = window.setInterval(load, 30_000);
-    window.addEventListener("focus", load);
-    return () => { current = false; window.clearInterval(timer); window.removeEventListener("focus", load); };
+    const stopListening = listenTabReturn(dedupedLoader(load));
+    return () => { current = false; window.clearInterval(timer); stopListening(); };
   }, [projectId, attempt]);
-  return { ...state, refresh: () => setAttempt(value => value + 1) };
+  return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
 function useTimelineHits(projectId: string) {
@@ -571,10 +573,17 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const [askNote, setAskNote] = useState<{ text: string; error?: boolean } | null>(null);
   const [viewMode, setViewMode] = useState<TimelineViewMode>(() => readViewMode(localStorageOrNull()));
   const [boardFilter, setBoardFilter] = useState<BoardFilter>(null);
-  const [boardPick, setBoardPick] = useState<BoardSelection>(null);
+  // Only the selected card's key is kept; the board resolves it against what it shows now.
+  const [boardPick, setBoardPick] = useState<string | null>(null);
   const [quietOpen, setQuietOpen] = useState(() => readQuietOpen(localStorageOrNull()));
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 30_000); return () => window.clearInterval(timer); }, []);
+  useEffect(() => {
+    const tick = () => setNow(Date.now());
+    const timer = window.setInterval(tick, 30_000);
+    // Background tabs throttle the interval: the clock catches up the moment the tab is back.
+    const stopListening = listenTabReturn(tick);
+    return () => { window.clearInterval(timer); stopListening(); };
+  }, []);
   const bodyRef = useRef<HTMLDivElement>(null);
   const model = useMemo(() => buildTimelineModel({
     status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], hits: previewHits.hits, overrides,
@@ -650,8 +659,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
   const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
   const boardFeed = {
-    scheduler: { loadedAt: scheduler.status ? scheduler.loadedAt : null, failed: scheduler.error, loading: scheduler.loading },
-    proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error },
+    scheduler: { loadedAt: scheduler.status ? scheduler.loadedAt : null, failed: scheduler.error, loading: scheduler.loading, startedAt: scheduler.startedAt },
+    proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error, startedAt: pending.startedAt },
   };
   const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); };
   const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
@@ -728,7 +737,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     {viewMode === "board" && <>
       <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}{asOfLabel(scheduler.loadedAt)}</small><span style={{ flex: 1 }} />{viewToggle}</header>
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
-        selection={boardPick} onSelect={(item: BoardItem, laneName) => setBoardPick(current => current?.item.key === item.key ? null : { item, laneName })}
+        selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
         feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onClose={() => setBoardPick(null)} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
