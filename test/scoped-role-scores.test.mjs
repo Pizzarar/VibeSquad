@@ -38,6 +38,7 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
   const pairs = modelRows().flatMap(row => {
     if (/^docs\/lanes\/usage\/MODEL_RESEARCH_1218B?\.md#L/.test(row.scoreSource ?? "")) return [];
     if (row.id === "gemini-4-hydrogen-medium" && row.scoreSource === "docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30") return []; // Added after 1216 scorecard for idea-3050 Lead bake-off.
+    if (row.id === "claude-opus-5-6" && row.scoreSource === "docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L31") return []; // Added 12-21 (idea-3138) after the 1216 scorecard; web priors carry over the Opus 5.5 scores until 5.6 has runs.
     if (row.id === GROK_SUB_PREFIX + "grok-4.7") return []; // Activated after the 1216 scorecard without a score.
     const supported = ROLE_KEYS.filter(key => row.status === "active" &&
       row.bestRoles.some(b => b.role === "*" || b.role === key));

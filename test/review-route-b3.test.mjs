@@ -469,7 +469,8 @@ test("Claude-written work uses only eligible review lines after cross-family quo
       const fallback = roleSpawnProfile(role, capped);
       const tierA = stakes.startsWith("tierA");
       assert.equal(fallback.route.crossLine.mode, "cross");
-      assert.equal(fallback.profile.model, tierA ? "claude-opus-5-5" : "claude-haiku-5-5");
+      // idea-3138: Tier A UX Review is the spatial pin (Opus 5.6 first rung); Review keeps 5.5, non-Tier-A keeps Haiku.
+      assert.equal(fallback.profile.model, tierA ? (role === "UX Review" ? "claude-opus-5-6" : "claude-opus-5-5") : "claude-haiku-5-5");
       if (!tierA) {
         assert.equal(roleSpawnProfile(role, { ...capped, ladder }).reviewWaits.kind, "capped");
         assert.throws(() => roleSpawnConfig(role, { stakes, override: { model: "opus" } }), {
