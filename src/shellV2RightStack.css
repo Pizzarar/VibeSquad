@@ -195,3 +195,12 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 .shell-v2-right-stack[data-compact] .shell-v2-right-chat .timeline,
 .shell-v2-right-stack[data-compact] .shell-v2-right-prompts { display: none; }
 .shell-v2-right-stack[data-compact] .shell-v2-right-chat { max-height: none; }
+
+/* A recipient line is shown only where the header is hidden (compact drawer) or the transcript is minimized. */
+.shell-v2-right-chat-to { display: none; margin: 0; font-size: var(--t-small); color: var(--muted); }
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat-to { display: block; }
+.shell-v2-right-chat[data-minimized] .timeline,
+.shell-v2-right-chat[data-minimized] .shell-v2-right-prompts,
+.shell-v2-right-chat[data-minimized] .decision-sticky-stack { display: none; }
+.shell-v2-right-chat[data-minimized] { max-height: none; }
+.shell-v2-right-chat-panel:has(.shell-v2-right-chat[data-minimized]) .shell-v2-right-chat-to { display: block; }

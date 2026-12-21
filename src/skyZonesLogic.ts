@@ -54,6 +54,11 @@ export function skyZonesFor(view: TeamView | null | undefined): SkyZones {
   return { hub, riffbot: zoneOf("riffbot", riffbot, dormant), overlord: overlordZone };
 }
 
+/** The chat for "All projects": the hub project's Overlord only. Never another project's Overlord, so a message never reaches an agent the panel does not name. */
+export function hubOverlordView(views: readonly TeamView[]): TeamView | undefined {
+  return views.find(view => view.team.id.toLowerCase() === "vibesquad" && skyZonesFor(view).overlord.member?.agent);
+}
+
 /** The slice of a profile the Overlord spawn needs (src/profiles.ts Profile satisfies it). */
 export type OverlordProfile = {
   name: string;

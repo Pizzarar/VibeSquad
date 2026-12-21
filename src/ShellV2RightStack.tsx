@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { withoutChatDecisionMirrors } from "./attentionItems";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -15,9 +15,8 @@ import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
-import { hubOverlordView } from "./shellV2ProjectRailLogic";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
-import { skyZonesFor } from "./skyZonesLogic";
+import { hubOverlordView, skyZonesFor } from "./skyZonesLogic";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import "./shellV2RightStack.css";
@@ -37,7 +36,16 @@ function addOverlordPrompt(agentId: string, prompt: string) {
   setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
 }
 
-function DecisionRow({ item }: { item: DecisionItem }) {
+/** Plain clicks route in-app (keeps demo/session state and the composer); modified clicks keep the link's native behaviour. */
+function decideClick(onDecide?: () => void) {
+  return onDecide ? (event: MouseEvent<HTMLAnchorElement>) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+    event.preventDefault();
+    onDecide();
+  } : undefined;
+}
+
+function DecisionRow({ item, onDecide }: { item: DecisionItem; onDecide?: () => void }) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
@@ -86,7 +94,7 @@ function DecisionRow({ item }: { item: DecisionItem }) {
           <button type="button" className="boring-decision-choice is-not" disabled={sending}
             onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts })}</button>
         )}
-        {!lean && alts.length === 0 && <a href="?view=decisions">Open Decision Desk</a>}
+        {!lean && alts.length === 0 && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
       </div>
       {proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
         onDismiss={() => setProposalId(null)} />}
@@ -214,8 +222,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
   // No project selected: chat with the hub Overlord so there is always a chat to talk in.
   const projectOverlord = skyZonesFor(view).overlord.member?.agent;
-  const hubFallback = projectId !== null && !projectOverlord;
-  const chatView = projectId === null || hubFallback ? hubOverlordView(views) : view;
+  const hubView = hubOverlordView(views);
+  const hubFallback = projectId !== null && !projectOverlord && !!hubView;
+  const chatView = projectId === null || hubFallback ? hubView : view;
   const overlord = skyZonesFor(chatView).overlord.member?.agent;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
@@ -224,7 +233,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const readOnly = useLocalReadOnly();
   const canDecide = role === "owner" && !readOnly;
   const chatOffers = chatDecisions?.agentId === overlord?.id ? chatDecisions?.offers ?? [] : [];
-  const openChatOffers = chatOffers.filter(offer => !offer.answered);
+  // In the hub fallback the shown chat is not this project's: its open asks stay in that chat, not under "this project".
+  const openChatOffers = hubFallback ? [] : chatOffers.filter(offer => !offer.answered);
   // Chat offers belong to the resolved chat project (the hub on Home), so mirror-suppress against it, not the null route.
   const chatProjectId = chatView?.team.id ?? projectId;
   const decisions = withoutChatDecisionMirrors(rightStackDecisions(items, projectId), chatProjectId, chatOffers);
@@ -256,13 +266,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Decisions <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project. The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects. The Decide screen also counts agent alerts."}>{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Decisions <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project. This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project. The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects. The Decide screen also counts agent alerts."}>{decisionCount}</span>}
             </button></h2>
-            <a href="?view=decisions" onClick={onDecide ? event => {
-              if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
-              event.preventDefault();
-              onDecide();
-            } : undefined}>All projects</a>
+            <a href="?view=decisions" onClick={decideClick(onDecide)}>All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
           <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
@@ -276,9 +282,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                       setDecisionFocus({ agentId: overlord.id, id: offer.id });
                     }}>{offer.summary}</button>
                 </li>)}
-                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
+                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} onDecide={onDecide} />)}
               </ul>
-              {moreDecisions > 0 && <p><a href="?view=decisions">{moreDecisions} more</a></p>}
+              {moreDecisions > 0 && <p><a href="?view=decisions" onClick={decideClick(onDecide)}>{moreDecisions} more</a></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
         </section>}
@@ -288,14 +294,16 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
             <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>
-            {hubFallback && overlord && <span className="shell-v2-right-chat-lanes" title="This project has no running Overlord, so you are talking to the hub Overlord.">hub chat · no Overlord in this project</span>}
+            {hubFallback && overlord && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
             {overlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
             {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
-              {chatClosed ? "Open chat" : "Hide chat"}
+              {chatClosed ? "Expand chat" : "Minimize chat"}
             </button>}
           </header>
           {overlord
-            ? <div className="shell-v2-right-chat" hidden={chatClosed}>
+            ? <>
+              <p className="shell-v2-right-chat-to">To: <strong>{hubFallback ? "hub Overlord" : "Overlord"}</strong>{hubFallback && " (this project has none)"}</p>
+              <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
                   chatOnly pinDecisions compactOverlordChat
                   onSuccessor={onSuccessor ? (profileName, draft) => onSuccessor(overlord.id, profileName, draft) : undefined}
@@ -308,8 +316,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                     </div>
                   )}
                 />
-              </div>
-            : <p>{projectId ? "No Overlord is running for this project, and no hub Overlord is available. Open a lane to chat with its lead." : "No Overlord is running yet. Start a project to chat."}</p>}
+              </div></>
+            : <p role="status" className="shell-v2-right-chat-none">No Overlord running{projectId ? " for this project, and the hub has none either" : ""}, so there is no one to message here. Open a lane to chat with its lead.</p>}
         </section>
       </div>}
     </aside>

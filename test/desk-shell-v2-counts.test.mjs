@@ -56,3 +56,14 @@ test("a hub chat offer suppresses its mirrored decision record on Home (resolved
   const stack = readFileSync(new URL("../src/ShellV2RightStack.tsx", import.meta.url), "utf8");
   assert.match(stack, /withoutChatDecisionMirrors\(rightStackDecisions\(items, projectId\), chatProjectId, chatOffers\)/);
 });
+
+test("the All-projects / no-Overlord fallback chat only ever targets the hub Overlord, never another project's", async () => {
+  const { hubOverlordView } = await import("../src/skyZonesLogic.ts");
+  const mk = (id, withLead) => ({
+    team: { id, name: id, color: "#fff", lanes: [] }, lanes: [],
+    members: withLead ? [{ kind: "lead", laneId: id, agent: { id: `lead-${id}`, status: "idle", labels: { role: "lead", lane: id } }, state: "idle" }] : [],
+  });
+  assert.equal(hubOverlordView([mk("site", true), mk("vibesquad", false)]), undefined, "other project's Overlord is not a fallback");
+  assert.equal(hubOverlordView([mk("site", true), mk("vibesquad", true)])?.team.id, "vibesquad");
+  assert.equal(hubOverlordView([]), undefined);
+});

@@ -1,6 +1,5 @@
 import { isViewAsleep } from "./boringFolders";
 import type { SchedulerStatus } from "./shellV2Logic";
-import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 
 export type RailProject = {
@@ -42,10 +41,4 @@ export function nextRailIndex(key: string, index: number, length: number): numbe
     default:
       return null;
   }
-}
-
-/** The chat for "All projects": the hub project's Overlord, else the first project with a live Overlord. */
-export function hubOverlordView(views: readonly TeamView[]): TeamView | undefined {
-  const live = views.filter(view => skyZonesFor(view).overlord.member?.agent);
-  return live.find(view => view.team.id.toLowerCase() === "vibesquad") ?? live[0];
 }
