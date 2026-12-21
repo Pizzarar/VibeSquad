@@ -99,7 +99,34 @@ export function defaultArtifactRoots() {
   return [resolveManagedScratchRoot(), resolveManagedWorktreeRoot()];
 }
 
+/** Review M1: the roots one Squad's artifacts may be hashed under: `<base>/<project>` for each managed base (scratch + worktree
+ * sanctuary, or `bases`). Squad ids compare case-insensitively (bindAgentTeam), so every case variant of the project folder
+ * counts; another Squad's folder never does. A missing base allows nothing. */
+export function squadArtifactRoots(project, bases = defaultArtifactRoots()) {
+  if (typeof project !== "string" || !project || /[\\/]/.test(project) || project === "." || project.includes("..")) return [];
+  const want = project.toLowerCase();
+  const out = [];
+  for (const base of Array.isArray(bases) ? bases : []) {
+    if (typeof base !== "string" || !path.isAbsolute(base)) continue;
+    let names = [];
+    try { names = readdirSync(base); } catch { continue; }
+    for (const name of names) if (name.toLowerCase() === want) out.push(path.join(base, name));
+  }
+  return out;
+}
+
 const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+// Review H1: domain-separated, length-prefixed digest input. A file and a directory never share a preimage, and no entry
+// boundary is ambiguous (every variable field carries its 8-byte big-endian length).
+const ARTIFACT_TAG = "vs-artifact-v1\0";
+const frame = (h, data) => {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf8");
+  const len = Buffer.alloc(8);
+  len.writeBigUInt64BE(BigInt(buf.length));
+  h.update(len);
+  h.update(buf);
+};
+const sha256 = (buf) => createHash("sha256").update(buf).digest();
 const inside = (root, p) => {
   const rel = path.relative(root, p);
   return rel === "" || (!!rel && !rel.startsWith("..") && !path.isAbsolute(rel));
@@ -141,9 +168,15 @@ export function hashArtifact(target, { roots = defaultArtifactRoots(), onDirDone
     const root = realRoots.find(r => inside(r, real) && real !== r);
     if (!root) return null;
     if (!sameNode(lstatSync(real), top)) return null;
-    if (top.isFile()) return createHash("sha256").update(readNoFollow(real, top)).digest("hex");
+    if (top.isFile()) {
+      const fh = createHash("sha256").update(`${ARTIFACT_TAG}file\0`);
+      frame(fh, readNoFollow(real, top));
+      return fh.digest("hex");
+    }
     if (!top.isDirectory()) return null;
-    const h = createHash("sha256");
+    const h = createHash("sha256").update(`${ARTIFACT_TAG}dir\0`);
+    // Each entry: a one-byte type, then the framed relative path, then (link/file) the framed target or content digest.
+    const entry = (type, rel, payload = null) => { h.update(type); frame(h, rel); if (payload !== null) frame(h, payload); };
     const walk = (dir, rel, expect) => {
       // A directory swapped for a link (here or above) after its lstat changes its real path or node: refuse.
       if (realpathSync(dir) !== dir || !inside(root, dir) || !sameNode(lstatSync(dir), expect)) {
@@ -153,9 +186,9 @@ export function hashArtifact(target, { roots = defaultArtifactRoots(), onDirDone
         const abs = path.join(dir, name);
         const r = rel ? `${rel}/${name}` : name;
         const st = lstatSync(abs);
-        if (st.isDirectory()) { h.update(`d\0${r}\0`); walk(abs, r, st); }
-        else if (st.isSymbolicLink()) h.update(`l\0${r}\0${readlinkSync(abs)}\0`);
-        else if (st.isFile()) h.update(`f\0${r}\0${createHash("sha256").update(readNoFollow(abs, st)).digest("hex")}\0`);
+        if (st.isDirectory()) { entry("d", r); walk(abs, r, st); }
+        else if (st.isSymbolicLink()) entry("l", r, readlinkSync(abs, { encoding: "buffer" }));
+        else if (st.isFile()) entry("f", r, sha256(readNoFollow(abs, st)));
       }
       if (typeof onDirDone === "function") onDirDone(dir);
     };
@@ -183,7 +216,10 @@ export async function registerVersion(input, opts) {
   }
   // C1: bind verdicts to the built bytes. Only an artifact build is hashed (a worktree is a live checkout, not a build).
   // H3: the digest is always derived from the registered bytes; a supplied one is only a check and must match exactly.
-  const artifactHash = kind === "artifact" ? hashArtifact(runnablePath, { roots: opts?.artifactRoots ?? defaultArtifactRoots() }) : null;
+  // M1: only the registering Squad's own managed folders count (`<base>/<project>`), never another Squad's path.
+  const artifactHash = kind === "artifact"
+    ? hashArtifact(runnablePath, { roots: squadArtifactRoots(project, opts?.artifactRoots ?? defaultArtifactRoots()) })
+    : null;
   if (givenHash && givenHash.toLowerCase() !== artifactHash) {
     fail("ARTIFACT_HASH_MISMATCH", "artifactHash does not match the registered artifact bytes");
   }

@@ -798,10 +798,10 @@ const FULL_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const lowerOrNull = (v) => (v == null || String(v).trim() === "" ? null : String(v).trim().toLowerCase());
 
-/** C1 H2: a full commit id for `sha`, or null when it cannot be proven (short sha with no resolver, resolver error/garbage). */
+/** C1 H2: a full commit id for `sha`, or null when it cannot be proven (no resolver, resolver error/garbage).
+ * Review M2: a 40-hex id is only an abbreviation in a SHA-256 repo, so every id goes through the resolver (rev-parse). */
 function fullCommit(sha, resolve, base = "") {
   if (!sha || !HEX_COMMIT_RE.test(sha)) return null;
-  if (FULL_COMMIT_RE.test(sha)) return sha;
   if (typeof resolve !== "function") return null;
   let full;
   try { full = lowerOrNull(resolve(sha, base)); } catch { return null; }
