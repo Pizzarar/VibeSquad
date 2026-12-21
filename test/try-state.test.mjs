@@ -295,7 +295,7 @@ test("H4: a hard link pre-placed at the report path is never written through", (
   } finally { f.cleanup(); }
 });
 
-test("M1: a parallel save that appears mid-copy is never replaced; restore publishes under the next free name", () => {
+test("M1: a parallel save that appears mid-copy (before the free-name scan) is skipped, never replaced; restore takes the next free name", () => {
   const f = fixture();
   try {
     const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
@@ -353,5 +353,103 @@ test("M3: entries the snapshot skipped carry through fork; restore never reports
     assert.equal(r.equivalent, false);
     assert.equal(r.status, "not equivalent");
     assert.deepEqual(r.reasons, [{ path: "link.txt", status: "skipped", note: "symlink" }]);
+  } finally { f.cleanup(); }
+});
+
+// ---- Tier A review rn-876eda42df31: one fail-before test per finding ----
+
+test("H1 (rn-876): save path `link/../save` is canonicalized in fs order; the guard protects the dir actually read", () => {
+  const f = fixture();
+  try {
+    // fs order: project/lnk -> real/deep, so `project/lnk/../saves` is real/saves (lexically it would be project/saves).
+    const real = join(f.root, "real");
+    mkdirSync(join(real, "deep"), { recursive: true });
+    cpSync(f.save, join(real, "saves"), { recursive: true });
+    symlinkSync(join(real, "deep"), join(f.root, "project", "lnk"));
+    const trueSave = join(real, "saves");
+    const h0 = hashStateDir(trueSave).digest;
+    const decoy0 = hashStateDir(f.save).digest;
+    const viaLink = join(f.root, "project", "lnk") + "/../saves";
+    // Snapshot root inside the true save: must be refused.
+    assert.throws(() => snapshotState({ saveDir: viaLink, snapshotRoot: join(trueSave, "snaps") }), { code: "WRITE_INTO_ORIGINAL" });
+    assert.throws(() => assertOutsideSaveDir(viaLink, join(trueSave, "x")), { code: "WRITE_INTO_ORIGINAL" });
+    // A target root spelled through the symlink + `..` that lands in the true save is refused too.
+    assert.throws(() => snapshotState({ saveDir: trueSave, snapshotRoot: `${viaLink}/snaps` }), { code: "WRITE_INTO_ORIGINAL" });
+    assert.deepEqual(readdirSync(trueSave).sort(), ["profile.json", "settings.bin", "slots"], "original save untouched");
+    assert.equal(hashStateDir(trueSave).digest, h0);
+    // Default restore target sits beside the *true* save, not beside the lexical decoy.
+    const snap = snapshotState({ saveDir: viaLink, snapshotRoot: f.snaps });
+    assert.equal(snap.manifest.source, trueSave);
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: viaLink });
+    const r = restoreState({ saveDir: viaLink, forkDir, label: "lnk" });
+    assert.equal(r.parallelSaveDir, join(real, "saves.try-lnk-1"));
+    assert.equal(hashStateDir(trueSave).digest, h0);
+    assert.equal(hashStateDir(f.save).digest, decoy0);
+    // A path that continues with `..` past a not-yet-existing component is refused (fs would ENOENT).
+    assert.throws(() => snapshotState({ saveDir: trueSave, snapshotRoot: join(f.root, "nope") + "/../snaps2" }), { code: "BAD_PATH" });
+    symlinkSync(join(f.root, "gone"), join(f.root, "dangling"));
+    assert.throws(() => assertOutsideSaveDir(trueSave, join(f.root, "dangling", "x")), { code: "BAD_PATH" });
+  } finally { f.cleanup(); }
+});
+
+test("M1 (rn-876): empty directories survive snapshot -> fork -> restore and count toward equivalence", () => {
+  const f = fixture();
+  try {
+    mkdirSync(join(f.save, "empty", "nested"), { recursive: true });
+    mkdirSync(join(f.save, "slots", "blank"));
+    const h0 = hashStateDir(f.save).digest;
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    assert.ok(existsSync(join(snap.dir, "data", "empty", "nested")));
+    assert.ok(verifySnapshot(snap.dir));
+    const { forkDir, stateDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    assert.equal(hashStateDir(stateDir).digest, h0);
+    const r = restoreState({ saveDir: f.save, forkDir, label: "e" });
+    assert.equal(r.status, "equivalent");
+    assert.ok(existsSync(join(r.parallelSaveDir, "empty", "nested")));
+    assert.ok(existsSync(join(r.parallelSaveDir, "slots", "blank")));
+    assert.equal(hashStateDir(r.parallelSaveDir).digest, h0);
+    // An empty dir differs from no dir: removing it from the snapshot data is detected.
+    rmSync(join(snap.dir, "data", "empty", "nested"), { recursive: true });
+    assert.equal(verifySnapshot(snap.dir), false);
+  } finally { f.cleanup(); }
+});
+
+test("L1 (rn-876): a dir appearing between the free-name check and the exclusive claim is never replaced", () => {
+  const f = fixture();
+  try {
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    const theirs = join(f.root, "project", "saves.try-l1-1");
+    let raced = false;
+    const beforeMutate = (op, p) => {
+      if (raced || op !== "mkdir" || p !== theirs) return;
+      mkdirSync(theirs); writeFileSync(join(theirs, "mine.txt"), "theirs"); // lands right before the claim mkdir
+      raced = true;
+    };
+    const r = restoreState({ saveDir: f.save, forkDir, label: "l1", testHooks: { beforeMutate } });
+    assert.equal(raced, true, "race seam hit at the exclusive claim");
+    assert.equal(r.parallelSaveDir, join(f.root, "project", "saves.try-l1-2"));
+    assert.deepEqual(readdirSync(theirs), ["mine.txt"]);
+    assert.equal(readFileSync(join(theirs, "mine.txt"), "utf8"), "theirs");
+    assert.ok(!existsSync(`${theirs}.try-state.json`), "report for the lost name withdrawn");
+  } finally { f.cleanup(); }
+});
+
+test("L1 (rn-876): content appearing in our empty claim before rename is never replaced", () => {
+  const f = fixture();
+  try {
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    const claim = join(f.root, "project", "saves.try-l1b-1");
+    let raced = false;
+    const beforeMutate = (op) => {
+      if (raced || op !== "rename" || !existsSync(claim)) return;
+      writeFileSync(join(claim, "mine.txt"), "theirs");
+      raced = true;
+    };
+    const r = restoreState({ saveDir: f.save, forkDir, label: "l1b", testHooks: { beforeMutate } });
+    assert.equal(raced, true);
+    assert.equal(r.parallelSaveDir, join(f.root, "project", "saves.try-l1b-2"));
+    assert.deepEqual(readdirSync(claim), ["mine.txt"]);
   } finally { f.cleanup(); }
 });

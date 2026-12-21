@@ -40,20 +40,33 @@ export class TryStateError extends Error {
 
 const lexists = (p) => { try { lstatSync(p); return true; } catch { return false; } };
 
-/** Resolve a path through symlinks; for a not-yet-existing path, resolve its nearest existing ancestor. */
-function realish(p) {
-  const abs = resolve(p);
-  let cur = abs;
+/**
+ * Canonical path, resolved in *filesystem* order (as the kernel would): each existing component is
+ * followed through symlinks before a later `..` applies, so `link/../save` means `<link target>/../save`,
+ * not the lexical `./save`. The not-yet-existing tail is appended as plain names; a `..` after a missing
+ * component is refused (the fs would ENOENT, while path.resolve would silently collapse it).
+ * Callers canonicalize every root once at entry and use only the result for guard checks and fs ops.
+ */
+export function canonical(p) {
+  if (typeof p !== "string" || !p || p.includes("\0")) throw new TryStateError("BAD_PATH", `bad path: ${JSON.stringify(p)}`);
+  const raw = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
+  const parts = raw.split(process.platform === "win32" ? /[\\/]+/ : "/");
+  let cur = realpathSync(parts[0] === "" ? sep : `${parts[0]}${sep}`);
   const tail = [];
-  while (!existsSync(cur)) {
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    tail.unshift(basename(cur));
-    cur = parent;
+  for (const c of parts.slice(1)) {
+    if (c === "" || c === ".") continue;
+    if (tail.length) {
+      if (c === "..") throw new TryStateError("BAD_PATH", `\`..\` after a missing component in ${p}`);
+      tail.push(c);
+      continue;
+    }
+    if (c === "..") { cur = dirname(cur); continue; } // cur is already symlink-free
+    const next = join(cur, c);
+    if (!lexists(next)) { tail.push(c); continue; }
+    if (!lstatSync(next).isSymbolicLink()) { cur = next; continue; }
+    try { cur = realpathSync(next); } catch { throw new TryStateError("BAD_PATH", `dangling symlink ${next} in ${p}`); }
   }
-  let base;
-  try { base = realpathSync(cur); } catch { base = cur; }
-  return tail.length ? join(base, ...tail) : base;
+  return tail.length ? join(cur, ...tail) : cur;
 }
 
 /** Whole-component containment: `save/..foo` is under `save`; `save/../x` is not. */
@@ -66,8 +79,8 @@ export function isAtOrUnder(child, parent) {
 
 /** Throws WRITE_INTO_ORIGINAL if `target` is the save dir, inside it, or contains it. */
 export function assertOutsideSaveDir(saveDir, target) {
-  const s = realish(saveDir);
-  const t = realish(target);
+  const s = canonical(saveDir);
+  const t = canonical(target);
   if (isAtOrUnder(t, s)) {
     throw new TryStateError("WRITE_INTO_ORIGINAL", `refusing to write into original save dir: ${t} is under ${s}`);
   }
@@ -85,10 +98,9 @@ const sameIdent = (st, id) => !!id && st.dev === id.dev && st.ino === id.ino;
  * `hooks.beforeMutate(op, path)` runs after verification, right before the mutation (test seam).
  */
 function makeGuard(saveDir, hooks = {}) {
-  const saveReal = () => realish(saveDir);
+  const s = canonical(saveDir); // once, at entry; callers pass canonical roots too
   const refuse = (msg) => { throw new TryStateError("WRITE_INTO_ORIGINAL", msg); };
   const verify = (real, { around = false, within } = {}) => {
-    const s = saveReal();
     if (isAtOrUnder(real, s)) refuse(`blocked write into original save dir: ${real}`);
     if (around && isAtOrUnder(s, real)) refuse(`blocked mutation of a dir containing the original save dir: ${real}`);
     if (within && !isAtOrUnder(real, within)) refuse(`blocked write outside this operation's staging dir: ${real}`);
@@ -103,6 +115,10 @@ function makeGuard(saveDir, hooks = {}) {
     const dir = dirname(abs);
     const name = leaf(abs);
     if (!BIND) {
+      // Residual (review rn-876eda42df31 L2, carded as hardening by Hub49): off Linux the op is not
+      // fd-bound, and on any platform an ancestor above the verified parent can still be renamed or
+      // symlink-swapped by a hostile local process after verification. Threat model is a local
+      // single-user box where agents do not race the fs; the canonical-at-entry roots cover misconfig.
       const real = realpathSync(dir);
       verify(join(real, name), opts);
       hooks.beforeMutate?.(op, abs);
@@ -175,6 +191,7 @@ const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 
 function walk(root) {
   const files = [];
+  const dirs = [];
   const skipped = [];
   const visit = (abs, rel) => {
     for (const name of readdirSync(abs).sort()) {
@@ -182,30 +199,35 @@ function walk(root) {
       const r = rel ? `${rel}/${name}` : name;
       const st = lstatSync(a);
       if (st.isSymbolicLink()) skipped.push({ path: r, reason: "symlink" });
-      else if (st.isDirectory()) visit(a, r);
+      else if (st.isDirectory()) { dirs.push(r); visit(a, r); }
       else if (st.isFile()) files.push(r);
       else skipped.push({ path: r, reason: "special" });
     }
   };
   visit(root, "");
-  return { files, skipped };
+  return { files, dirs, skipped };
 }
 
-function digestOf(entries) {
+/** Digest over files (path+hash) and every directory (so empty dirs count). */
+function digestOf(entries, dirs) {
   const h = createHash("sha256");
   for (const e of entries) h.update(`${e.path}\0${e.sha256}\n`);
+  for (const d of dirs) h.update(`${d}/\0dir\n`);
   return h.digest("hex");
 }
 
-/** Hash every regular file under `dir` (read-only). Symlinks/special files are listed in `skipped`, never followed. */
+/**
+ * Hash every regular file under `dir` (read-only) and list every subdirectory (`dirs`, so empty dirs
+ * are part of the state). Symlinks/special files are listed in `skipped`, never followed.
+ */
 export function hashStateDir(dir) {
   if (!existsSync(dir) || !lstatSync(dir).isDirectory()) throw new TryStateError("NO_STATE_DIR", `not a directory: ${dir}`);
-  const { files, skipped } = walk(dir);
+  const { files, dirs, skipped } = walk(dir);
   const entries = files.map((p) => {
     const buf = readFileSync(join(dir, ...p.split("/")));
     return { path: p, size: buf.length, sha256: sha256(buf) };
   });
-  return { files: entries, skipped, digest: digestOf(entries) };
+  return { files: entries, dirs, skipped, digest: digestOf(entries, dirs) };
 }
 
 /** True when `dir` still hashes to `digest`. */
@@ -235,9 +257,11 @@ function makeStaging(guard, parent, stem) {
  * Copy inventory `entries` (each with its verified sha256) from `srcDir` into `staging/<dataSub>`.
  * Bytes are re-hashed as they are read; a mismatch throws `changedCode` (the source moved under us).
  */
-function copyInto({ guard, staging, srcDir, entries, transform, onFile, dataSub, changedCode }) {
+function copyInto({ guard, staging, srcDir, entries, dirs, transform, onFile, dataSub, changedCode }) {
   const base = dataSub ? join(staging.path, dataSub) : staging.path;
   if (dataSub) guard.subdir(base, staging.real);
+  // Recreate every dir first (walk order is parent-before-child), so empty dirs survive.
+  for (const rel of dirs) guard.subdir(join(base, ...relParts(rel)), staging.real);
   const out = [];
   let i = 0;
   for (const e of entries) {
@@ -318,7 +342,9 @@ const cleanSkips = (list) => {
  * Snapshot `saveDir` into `snapshotRoot/<id>/` (data/ + manifest). Read-only on `saveDir`.
  * @returns {{ id: string, dir: string, manifest: object }}
  */
-export function snapshotState({ saveDir, snapshotRoot, label, onFile, testHooks }) {
+export function snapshotState({ saveDir: saveIn, snapshotRoot: rootIn, label, onFile, testHooks }) {
+  const saveDir = canonical(saveIn);
+  const snapshotRoot = canonical(rootIn);
   assertOutsideSaveDir(saveDir, snapshotRoot);
   const guard = makeGuard(saveDir, testHooks);
   const before = hashStateDir(saveDir);
@@ -326,13 +352,13 @@ export function snapshotState({ saveDir, snapshotRoot, label, onFile, testHooks 
   const id = newId(label);
   const dir = join(snapshotRoot, id);
   const manifest = withStaging(guard, snapshotRoot, id, (staging) => {
-    copyInto({ guard, staging, srcDir: saveDir, entries: before.files, onFile, dataSub: DATA, changedCode: "SOURCE_CHANGED" });
+    copyInto({ guard, staging, srcDir: saveDir, entries: before.files, dirs: before.dirs, onFile, dataSub: DATA, changedCode: "SOURCE_CHANGED" });
     const copied = hashStateDir(join(staging.path, DATA));
     if (copied.digest !== before.digest || copied.skipped.length) throw new TryStateError("SOURCE_CHANGED", "save dir changed during snapshot");
     const m = {
       version: TRY_STATE_VERSION, kind: "snapshot", id, label: label ?? null,
-      source: realish(saveDir), createdAt: new Date().toISOString(),
-      files: before.files, skipped: before.skipped, digest: before.digest,
+      source: saveDir, createdAt: new Date().toISOString(),
+      files: before.files, dirs: before.dirs, skipped: before.skipped, digest: before.digest,
     };
     guard.writeNew(join(staging.path, MANIFEST), JSON.stringify(m, null, 2), { within: staging.real });
     if (!verifyUnchanged(saveDir, before.digest)) throw new TryStateError("ORIGINAL_CHANGED", "original save dir changed during snapshot");
@@ -352,7 +378,7 @@ function readManifest(dir) {
 
 function readSnapshotManifest(dir) {
   const m = readManifest(dir);
-  if (m?.kind !== "snapshot" || typeof m.id !== "string" || !ID_RE.test(m.id) || !Array.isArray(m.files) || typeof m.digest !== "string") {
+  if (m?.kind !== "snapshot" || typeof m.id !== "string" || !ID_RE.test(m.id) || !Array.isArray(m.files) || !Array.isArray(m.dirs) || typeof m.digest !== "string") {
     throw new TryStateError("BAD_MANIFEST", `invalid snapshot manifest in ${dir}`);
   }
   cleanSkips(m.skipped);
@@ -377,7 +403,8 @@ function verifiedInventory(snapshotDir) {
   const m = readSnapshotManifest(snapshotDir);
   const inv = hashStateDir(join(snapshotDir, DATA));
   const sameList = inv.files.length === m.files.length
-    && inv.files.every((f, i) => m.files[i]?.path === f.path && m.files[i]?.sha256 === f.sha256 && m.files[i]?.size === f.size);
+    && inv.files.every((f, i) => m.files[i]?.path === f.path && m.files[i]?.sha256 === f.sha256 && m.files[i]?.size === f.size)
+    && inv.dirs.length === m.dirs.length && inv.dirs.every((d, i) => m.dirs[i] === d);
   if (inv.digest !== m.digest || inv.skipped.length || !sameList) {
     throw new TryStateError("SNAPSHOT_CORRUPT", `snapshot ${m.id} does not match its manifest`);
   }
@@ -397,7 +424,10 @@ export function verifySnapshot(snapshotDir) {
  * Copies from the verified inventory, never from the manifest's file list.
  * @returns {{ forkDir: string, stateDir: string, manifest: object }}
  */
-export function forkState({ snapshotDir, tryRoot, saveDir, onFile, testHooks }) {
+export function forkState({ snapshotDir: snapIn, tryRoot: rootIn, saveDir: saveIn, onFile, testHooks }) {
+  const saveDir = canonical(saveIn);
+  const tryRoot = canonical(rootIn);
+  const snapshotDir = canonical(snapIn);
   assertOutsideSaveDir(saveDir, tryRoot);
   const guard = makeGuard(saveDir, testHooks);
   const { manifest: snap, inv } = verifiedInventory(snapshotDir);
@@ -405,7 +435,7 @@ export function forkState({ snapshotDir, tryRoot, saveDir, onFile, testHooks }) 
   const forkId = `${snap.id}-fork`;
   const forkDir = join(tryRoot, forkId);
   const manifest = withStaging(guard, tryRoot, forkId, (staging) => {
-    copyInto({ guard, staging, srcDir: join(snapshotDir, DATA), entries: inv.files, onFile, dataSub: DATA, changedCode: "SNAPSHOT_CORRUPT" });
+    copyInto({ guard, staging, srcDir: join(snapshotDir, DATA), entries: inv.files, dirs: inv.dirs, onFile, dataSub: DATA, changedCode: "SNAPSHOT_CORRUPT" });
     const m = {
       version: TRY_STATE_VERSION, kind: "fork", id: forkId, snapshotId: snap.id, source: snap.source,
       createdAt: new Date().toISOString(), baseDigest: inv.digest, skipped: cleanSkips(snap.skipped),
@@ -433,8 +463,10 @@ function inheritedSkips(forkDir, forkData) {
  * The report `<parallelSaveDir>.try-state.json` is published before the parallel save dir.
  * @returns {{ parallelSaveDir: string, status: 'equivalent'|'not equivalent', equivalent: boolean, reasons: object[], files: object[], originalDigest: string, originalUnchanged: true }}
  */
-export function restoreState({ saveDir, forkDir, targetRoot, label, migrate, onFile, testHooks }) {
-  const root = resolve(targetRoot ?? dirname(resolve(saveDir)));
+export function restoreState({ saveDir: saveIn, forkDir: forkIn, targetRoot, label, migrate, onFile, testHooks }) {
+  const saveDir = canonical(saveIn);
+  const forkDir = canonical(forkIn);
+  const root = targetRoot == null ? dirname(saveDir) : canonical(targetRoot);
   const forkData = existsSync(join(forkDir, DATA)) ? join(forkDir, DATA) : forkDir;
   assertOutsideSaveDir(saveDir, forkData);
   const guard = makeGuard(saveDir, testHooks);
@@ -442,7 +474,7 @@ export function restoreState({ saveDir, forkDir, targetRoot, label, migrate, onF
   const inherited = inheritedSkips(forkDir, forkData);
   const fork = hashStateDir(forkData);
   guard.ensureDir(root);
-  const stem = `${basename(resolve(saveDir))}.try-${cleanLabel(label, "restore")}`;
+  const stem = `${basename(saveDir)}.try-${cleanLabel(label, "restore")}`;
   assertOutsideSaveDir(saveDir, join(root, stem));
   const transform = (p, buf) => {
     if (!migrate) return { status: "same", data: buf };
@@ -452,7 +484,7 @@ export function restoreState({ saveDir, forkDir, targetRoot, label, migrate, onF
     return { status, data, note: r.note };
   };
   return withStaging(guard, root, stem, (staging) => {
-    const files = copyInto({ guard, staging, srcDir: forkData, entries: fork.files, transform, onFile, dataSub: "", changedCode: "SOURCE_CHANGED" });
+    const files = copyInto({ guard, staging, srcDir: forkData, entries: fork.files, dirs: fork.dirs, transform, onFile, dataSub: "", changedCode: "SOURCE_CHANGED" });
     const reasons = [];
     for (const f of files) {
       if (f.status === "partial" || f.status === "incompatible" || f.status === "dropped") reasons.push({ path: f.path, status: f.status, note: f.note ?? null });
