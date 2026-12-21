@@ -1,5 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import path from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { fail, isPlainObject, isValidEvidenceId, isValidObjectRef, storePath } from "./playable-store.mjs";
 
@@ -92,9 +93,35 @@ export function getJudgingSession(project, opts) {
   return readStore(project, opts).session;
 }
 
+/** C1: SHA-256 of a built artifact: a file's bytes, or a directory tree (sorted relative paths, file bytes and symlink targets,
+ * symlinks never followed). null when the path is missing or unreadable. */
+export function hashArtifact(target) {
+  if (typeof target !== "string" || !target) return null;
+  try {
+    const top = lstatSync(target);
+    if (top.isFile()) return createHash("sha256").update(readFileSync(target)).digest("hex");
+    if (!top.isDirectory()) return null;
+    const h = createHash("sha256");
+    const walk = (dir, rel) => {
+      for (const name of readdirSync(dir).sort()) {
+        const abs = path.join(dir, name);
+        const r = rel ? `${rel}/${name}` : name;
+        const st = lstatSync(abs);
+        if (st.isDirectory()) { h.update(`d\0${r}\0`); walk(abs, r); }
+        else if (st.isSymbolicLink()) h.update(`l\0${r}\0${readlinkSync(abs)}\0`);
+        else if (st.isFile()) h.update(`f\0${r}\0${createHash("sha256").update(readFileSync(abs)).digest("hex")}\0`);
+      }
+    };
+    walk(target, "");
+    return h.digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 export async function registerVersion(input, opts) {
   const { project, commit, kind, versionId, branch = null, label = null, runnablePath = null,
-    launchScript = null, createdBy = null, meta = {} } = input ?? {};
+    launchScript = null, createdBy = null, meta = {}, artifactHash: givenHash = null } = input ?? {};
   if (!isValidCommit(commit)) fail("INVALID_COMMIT", "Expected a 7–40 character hex commit");
   if (!["worktree", "artifact", "ref"].includes(kind)) fail("INVALID_KIND", "Invalid version kind");
   if (versionId !== undefined && !isValidVersionId(versionId)) fail("INVALID_VERSION_ID", "Invalid versionId");
@@ -102,6 +129,11 @@ export async function registerVersion(input, opts) {
     if (field !== null && typeof field !== "string") fail("INVALID_FIELD", "Expected string or null");
   }
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) fail("INVALID_META", "Expected metadata object");
+  if (givenHash !== null && !(typeof givenHash === "string" && /^[0-9a-fA-F]{64}$/.test(givenHash))) {
+    fail("INVALID_ARTIFACT_HASH", "artifactHash must be a 64-character hex SHA-256 or null");
+  }
+  // C1: bind verdicts to the built bytes. Only an artifact build is hashed (a worktree is a live checkout, not a build).
+  const artifactHash = givenHash ? givenHash.toLowerCase() : kind === "artifact" ? hashArtifact(runnablePath) : null;
 
   return changeStore(project, opts, (store) => {
     const now = Date.now();
@@ -116,6 +148,7 @@ export async function registerVersion(input, opts) {
     const version = {
       versionId: id, project, commit: commit.toLowerCase(), branch, label, kind, runnablePath, launchScript,
       createdAt: new Date(now).toISOString(), createdBy, protectedBy: [], lastPlayedAt: null, status: "ready", meta,
+      artifactHash,
     };
     store.versions.push(version);
     const session = store.session;

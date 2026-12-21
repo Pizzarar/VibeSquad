@@ -19,10 +19,12 @@ export interface PlayableVersion {
   lastPlayedAt: string | null;
   status: "ready" | "pruned" | "missing";
   meta: Record<string, unknown>;
+  /** C1: SHA-256 of the built artifact at registration (null: not an artifact build, or unreadable; absent on old records). */
+  artifactHash?: string | null;
 }
 
 export type RegisterVersionInput = Pick<PlayableVersion, "project" | "commit" | "kind">
-  & Partial<Pick<PlayableVersion, "versionId" | "branch" | "label" | "runnablePath" | "launchScript" | "createdBy" | "meta">>;
+  & Partial<Pick<PlayableVersion, "versionId" | "branch" | "label" | "runnablePath" | "launchScript" | "createdBy" | "meta" | "artifactHash">>;
 
 export interface JudgingSession {
   pinnedVersionId: string | null;
@@ -93,3 +95,5 @@ export function pruneVersions(project: string, options?: PruneOptions, opts?: St
 export function updateReviewPosition(project: string, input?: ReviewUpdate, opts?: StoreOptions): Promise<JudgingSession>;
 export function parkJudgingSession(project: string, input?: ReviewUpdate & { extraVersionIds?: string[] }, opts?: StoreOptions): Promise<JudgingSession>;
 export function resumeJudgingSession(project: string, opts?: StoreOptions): Promise<Omit<JudgingSession, "pinnedAt" | "lastPlayedAt">>;
+
+export function hashArtifact(target: string | null | undefined): string | null;

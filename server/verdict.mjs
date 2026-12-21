@@ -786,3 +786,52 @@ export function formatVerdictOverrides(result, { action = "push", logged = [] } 
   for (const m of ov) lines.push(`  ${m.sha ? `${m.sha.slice(0, 8)} ` : ""}${String(m.subject ?? "").slice(0, 80)}  tip ${m.tip.slice(0, 8)}: no recorded PASS required (vs.verdictOverride)`);
   return `${lines.join("\n")}\n`;
 }
+
+// ---- C1 (docs/PLAN_TRY_FIRST_1221.md): typed verdict bound to {commit, artifactHash} ----
+// Additive: parseVerdictLine / reviewVerdict / evaluateVerdictGate / evaluateMergeVerdicts are unchanged. Only "pass" clears.
+
+/** The five typed outcomes, in display order. */
+export const VERDICT_STATUS = Object.freeze(["pass", "fail", "unreadable", "stale", "unchecked"]);
+
+const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
+const lowerOrNull = (v) => (v == null || String(v).trim() === "" ? null : String(v).trim().toLowerCase());
+
+/**
+ * Classify a reviewer's message for the build being cleared. `reviewed`: the {commit, artifactHash} the review ran against
+ * (recorded at review spawn; both optional). `current`: the {commit, artifactHash} to clear (e.g. a playable version).
+ * `resolve(sha)`: optional git rev-parse, so an abbreviation only names the commit it resolves to (as latestRecordedVerdict).
+ * - unchecked: no current commit, or no review message on record;
+ * - unreadable: a message with no typed verdict line (incl. a malformed FAIL attempt): a reviewer fault, never a FAIL round;
+ * - stale: the verdict names another commit (or a plan), the recorded binding commit disagrees with the line, or the
+ *   artifact hash differs from the current one (rebuilt artifact; a review never bound to an artifact cannot clear one);
+ * - fail / pass: the typed verdict, bound to the current commit and artifact.
+ * Returns { status, commit, artifactHash, line, reason, review }: commit/artifactHash are the binding the verdict speaks for.
+ */
+export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
+  const cur = { commit: lowerOrNull(current?.commit), artifactHash: lowerOrNull(current?.artifactHash) };
+  const rev = { commit: lowerOrNull(reviewed?.commit), artifactHash: lowerOrNull(reviewed?.artifactHash) };
+  const out = (status, reason, review = null, commit = rev.commit) => ({
+    status, commit: commit ?? null, artifactHash: rev.artifactHash, line: review?.line ?? "", reason, review,
+  });
+  if (!cur.commit || !HEX_COMMIT_RE.test(cur.commit)) return out("unchecked", "no current commit to check against");
+  if (!String(text ?? "").trim()) return out("unchecked", "no review on record");
+  const review = reviewVerdict(text);
+  if (!review) {
+    return out("unreadable", failureVerdictLine(text)
+      ? "malformed FAIL attempt: no typed verdict line"
+      : "no verdict line: expected one PASS|FAIL H/M/L <tip|base..tip>");
+  }
+  if (review.kind !== "code") return out("stale", "stale: plan verdict cannot clear a commit", review);
+  const sha = review.sha.toLowerCase();
+  const names = cur.commit.startsWith(sha)
+    && (typeof resolve !== "function" || lowerOrNull(resolve(sha, review.base ?? "")) === cur.commit);
+  if (!names) return out("stale", `stale commit: reviewed ${sha.slice(0, 12)}, current ${cur.commit.slice(0, 12)}`, review, sha);
+  if (rev.commit && !(rev.commit.startsWith(sha) || sha.startsWith(rev.commit))) {
+    return out("stale", `stale commit: recorded binding ${rev.commit.slice(0, 12)} differs from verdict ${sha.slice(0, 12)}`, review);
+  }
+  if (rev.artifactHash !== cur.artifactHash) {
+    return out("stale", `stale artifact: reviewed ${rev.artifactHash?.slice(0, 12) ?? "none"}, current ${cur.artifactHash?.slice(0, 12) ?? "none"}`, review, cur.commit);
+  }
+  const status = review.verdict === "FAIL" ? "fail" : "pass";
+  return out(status, `${review.verdict} on ${cur.commit.slice(0, 12)}${cur.artifactHash ? ` artifact ${cur.artifactHash.slice(0, 12)}` : ""}`, review, cur.commit);
+}

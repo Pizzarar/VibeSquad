@@ -58,3 +58,19 @@ export function evaluateVerdictGate(args: {
   branch?: string;
   planSha?: string;
 }): { code: number; ok: boolean; line: string; reason: string; review: ReviewVerdict | null };
+export const VERDICT_STATUS: readonly ["pass", "fail", "unreadable", "stale", "unchecked"];
+export type VerdictStatus = (typeof VERDICT_STATUS)[number];
+export type VerdictBinding = { commit?: string | null; artifactHash?: string | null };
+export function classifyVerdict(args?: {
+  text?: unknown;
+  reviewed?: VerdictBinding | null;
+  current?: VerdictBinding | null;
+  resolve?: (sha: string, base: string) => string | null | undefined;
+}): {
+  status: VerdictStatus;
+  commit: string | null;
+  artifactHash: string | null;
+  line: string;
+  reason: string;
+  review: ReviewVerdict | null;
+};
