@@ -74,7 +74,7 @@ function resolveScope(scope, opts) {
   if (!LANE_PART_RE.test(teamId) || !LANE_PART_RE.test(laneId)) {
     fail("Invalid teamId or laneId");
   }
-  const rootDir = scope.rootDir ?? scope.baseHome ?? opts?.rootDir ?? opts?.baseHome
+  const rootDir = opts?.rootDir ?? opts?.baseHome
     ?? process.env.VIBESQUAD_HOME ?? join(homedir(), ".vibesquad");
   if (typeof rootDir !== "string" || !rootDir.trim()) {
     fail("Invalid commitment ledger root");
@@ -199,8 +199,13 @@ function validateCommitment(record) {
     fail("supersededBy is only valid when state is superseded");
   }
 
-  if (record.state === "ready_to_try" && record.buildRevision !== record.revision) {
-    fail("ready_to_try commitment must have current buildRevision");
+  if (record.state === "ready_to_try") {
+    if (record.buildRevision !== record.revision) {
+      fail("ready_to_try commitment must have current buildRevision");
+    }
+    if (record.sha === undefined) {
+      fail("ready_to_try commitment must have sha");
+    }
   }
 
   if (record.state === "held") {
@@ -284,6 +289,7 @@ async function mutateLedger(scope, opts, edit) {
   checkLedgerPath(file);
   const lockOpts = opts?.lockOpts ?? {};
   return withFileLock(file, (lock) => {
+    checkLedgerPath(file);
     let raw = null;
     try {
       raw = readFileSync(file, "utf8");
@@ -348,7 +354,7 @@ function assertExpectedRevision(record, expectedRevision) {
   }
 }
 
-function applyOptionalMeta(record, patch) {
+function applyOptionalMeta(record, patch, { allowSha = true } = {}) {
   if (!patch || typeof patch !== "object") return;
   const specs = [
     ["waitReason", MAX_META_LENGTH],
@@ -363,7 +369,14 @@ function applyOptionalMeta(record, patch) {
     if (value === null) delete record[field];
     else if (value !== undefined) record[field] = value;
   }
-  if ("sha" in patch) {
+  if ("sha" in patch && patch.sha !== undefined) {
+    if (!allowSha) {
+      fail(
+        "Cannot modify sha during hold, release, or adopt",
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+      );
+    }
     const sha = normalizeSha(patch.sha, { allowNull: true });
     if (sha === null) delete record.sha;
     else if (sha !== undefined) record.sha = sha;
@@ -484,7 +497,7 @@ export async function transitionCommitment(scope, id, nextState, patch = {}, opt
     if (nextState === "building") {
       record.buildRevision = record.revision;
     }
-    applyOptionalMeta(record, patch);
+    applyOptionalMeta(record, patch, { allowSha: nextState !== "held" && nextState !== "adopted" });
     record.updatedAt = now;
     return { commitment: structuredClone(record) };
   });
@@ -538,6 +551,18 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
         { id: record.id, state: record.state },
       );
     }
+    const canRestoreReady =
+      record.heldFrom === "ready_to_try"
+      && record.buildRevision === record.revision
+      && record.sha !== undefined;
+    if (patch.state === "ready_to_try" && !canRestoreReady) {
+      fail(
+        "Use markReady() to transition to ready_to_try",
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, from: record.state, to: "ready_to_try" },
+      );
+    }
     let target = patch.state ?? record.heldFrom ?? "noted";
     if (!RELEASE_TARGET_STATES.includes(target)) {
       fail(
@@ -547,8 +572,8 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
         { id: record.id, to: target },
       );
     }
-    // Never release back into ready_to_try if the commitment was revised while held.
-    if (target === "ready_to_try" && record.buildRevision !== record.revision) {
+    // Never release back into ready_to_try unless held from a still-current verified ready_to_try.
+    if (target === "ready_to_try" && !canRestoreReady) {
       target = "building";
     }
     delete record.heldFrom;
@@ -556,7 +581,7 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
     if (target === "building") {
       record.buildRevision = record.revision;
     }
-    applyOptionalMeta(record, patch);
+    applyOptionalMeta(record, patch, { allowSha: false });
     record.updatedAt = now;
     return { commitment: structuredClone(record) };
   });

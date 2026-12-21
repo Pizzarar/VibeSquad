@@ -32,9 +32,10 @@ const MODULE_URL = pathToFileURL(fileURLToPath(new URL("../server/commitments.mj
 
 function makeFixture(teamId = "vibesquad", laneId = "mod") {
   const rootDir = mkdtempSync(join(tmpdir(), "commitments-"));
-  const scope = { teamId, laneId, rootDir };
-  const ledger = openCommitmentLedger(scope);
-  return { rootDir, scope, ledger, file: commitmentLedgerPath(scope) };
+  const scope = { teamId, laneId };
+  const opts = { rootDir };
+  const ledger = openCommitmentLedger(scope, opts);
+  return { rootDir, scope, opts, ledger, file: commitmentLedgerPath(scope, opts) };
 }
 
 test("record shape, id format, kinds, title bounds, and per-team/lane isolation", async () => {
@@ -79,10 +80,17 @@ test("record shape, id format, kinds, title bounds, and per-team/lane isolation"
   assert.deepEqual(ledger.get(created[1].id), created[1]);
 
   // Isolated lane & team ledgers
-  const otherLane = openCommitmentLedger({ teamId: "vibesquad", laneId: "desk", rootDir });
-  const otherTeam = openCommitmentLedger({ teamId: "otherteam", laneId: "mod", rootDir });
+  const otherLane = openCommitmentLedger({ teamId: "vibesquad", laneId: "desk" }, { rootDir });
+  const otherTeam = openCommitmentLedger({ teamId: "otherteam", laneId: "mod" }, { rootDir });
   assert.deepEqual(otherLane.list(), []);
   assert.deepEqual(otherTeam.list(), []);
+
+  // L2: rootDir/baseHome are only read from opts, never from scope
+  const ignoredScopeRoot = join(rootDir, "ignored-scope-root");
+  assert.equal(
+    commitmentLedgerPath({ teamId: "vibesquad", laneId: "mod", rootDir: ignoredScopeRoot, baseHome: ignoredScopeRoot }, { rootDir }),
+    file,
+  );
 
   // Title > 120 chars rejected
   await assert.rejects(
@@ -138,7 +146,7 @@ test("idempotent replay keyed by sourceMsgId+sourceIndex returns same record", a
 });
 
 test("concurrent adds (in-process and cross-process) preserve all records and dedupe replays", async () => {
-  const { scope, ledger } = makeFixture();
+  const { scope, opts, ledger } = makeFixture();
 
   // 20 concurrent distinct adds
   const distinctResults = await Promise.all(
@@ -148,7 +156,7 @@ test("concurrent adds (in-process and cross-process) preserve all records and de
         title: `Concurrent item ${i}`,
         sourceMsgId: "msg-batch",
         sourceIndex: i,
-      }),
+      }, opts),
     ),
   );
   assert.equal(distinctResults.every((r) => r.created), true);
@@ -164,7 +172,7 @@ test("concurrent adds (in-process and cross-process) preserve all records and de
         title: "Cramped layout",
         sourceMsgId: "msg-dup",
         sourceIndex: 0,
-      }),
+      }, opts),
     ),
   );
   assert.equal(replayResults.filter((r) => r.created).length, 1);
@@ -176,18 +184,26 @@ test("concurrent adds (in-process and cross-process) preserve all records and de
   const childScript = `
     import { addCommitment } from ${JSON.stringify(MODULE_URL)};
     const scope = JSON.parse(process.argv[1]);
-    const idx = Number(process.argv[2]);
+    const opts = JSON.parse(process.argv[2]);
+    const idx = Number(process.argv[3]);
     const res = await addCommitment(scope, {
       kind: "work",
       title: "Child process item " + idx,
       sourceMsgId: "msg-child",
       sourceIndex: idx,
-    });
+    }, opts);
     process.stdout.write(JSON.stringify(res));
   `;
   const children = await Promise.all(
     [0, 1, 2, 3].map((idx) =>
-      execFileAsync(process.execPath, ["--input-type=module", "-e", childScript, JSON.stringify(scope), String(idx)]),
+      execFileAsync(process.execPath, [
+        "--input-type=module",
+        "-e",
+        childScript,
+        JSON.stringify(scope),
+        JSON.stringify(opts),
+        String(idx),
+      ]),
     ),
   );
   const childIds = new Set(children.map((c) => JSON.parse(c.stdout).commitment.id));
@@ -197,7 +213,7 @@ test("concurrent adds (in-process and cross-process) preserve all records and de
 });
 
 test("crash between write and ack: reload recovers record and replay does not duplicate", async () => {
-  const { scope, file } = makeFixture();
+  const { scope, opts, file } = makeFixture();
 
   // Writer persists to disk, then "crashes" before returning/saving ack
   const persisted = await addCommitment(scope, {
@@ -205,19 +221,19 @@ test("crash between write and ack: reload recovers record and replay does not du
     title: "Crash-recovery item",
     sourceMsgId: "msg-crash-1",
     sourceIndex: 0,
-  });
+  }, opts);
   assert.equal(existsSync(file), true);
 
   // Simulate an orphaned temp file left from an interrupted subsequent write
   writeFileSync(`${file}.99999.zzzz.tmp`, "{partial");
 
   // Fresh reload after restart (no shared in-memory state)
-  const reloaded = readLedger(scope);
+  const reloaded = readLedger(scope, opts);
   assert.equal(reloaded.commitments.length, 1);
   assert.deepEqual(reloaded.commitments[0], persisted.commitment);
 
   // Replay of the un-acked message returns the exact same record
-  const freshHandle = openCommitmentLedger(scope);
+  const freshHandle = openCommitmentLedger(scope, opts);
   const replayed = await freshHandle.add({
     kind: "bug",
     title: "Crash-recovery item",
@@ -230,7 +246,7 @@ test("crash between write and ack: reload recovers record and replay does not du
 });
 
 test("state machine happy path, invalid transitions, and revision CAS", async () => {
-  const { scope, ledger } = makeFixture();
+  const { scope, opts, ledger } = makeFixture();
   const { commitment: c } = await ledger.add({
     kind: "work",
     title: "Build ledger",
@@ -241,12 +257,12 @@ test("state machine happy path, invalid transitions, and revision CAS", async ()
   // Invalid direct transitions from noted
   for (const bad of ["ready_to_try", "adopted", "superseded"]) {
     await assert.rejects(
-      () => transitionCommitment(scope, c.id, bad),
+      () => transitionCommitment(scope, c.id, bad, {}, opts),
       (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
     );
   }
   await assert.rejects(
-    () => markReady(scope, c.id, { buildRevision: 1, currentStampCommit: "abc1234" }),
+    () => markReady(scope, c.id, { buildRevision: 1, currentStampCommit: "abc1234" }, opts),
     (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
   );
 
@@ -281,8 +297,14 @@ test("state machine happy path, invalid transitions, and revision CAS", async ()
   assert.equal(ready.commitment.state, "ready_to_try");
   assert.equal(ready.commitment.previewRef, "preview/k1");
 
+  // ready_to_try -> adopted cannot mutate sha
+  await assert.rejects(
+    () => transitionCommitment(scope, c.id, "adopted", { sha: "deadbeef1234567" }, opts),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+
   // ready_to_try -> adopted (terminal)
-  const adopted = await adoptCommitment(scope, c.id);
+  const adopted = await adoptCommitment(scope, c.id, opts);
   assert.equal(adopted.commitment.state, "adopted");
 
   // Adopted is immutable for every mutator
@@ -366,7 +388,7 @@ test("stale ready refused: revision mismatch or stamp mismatch keeps state build
 });
 
 test("supersede bumps revision, links supersededBy, and refuses late markReady", async () => {
-  const { scope, ledger } = makeFixture();
+  const { scope, opts, ledger } = makeFixture();
   const { commitment: oldC } = await ledger.add({
     kind: "idea",
     title: "Timeline beside Build",
@@ -381,7 +403,7 @@ test("supersede bumps revision, links supersededBy, and refuses late markReady",
   });
 
   await ledger.transition(oldC.id, "building", { sha: "aaaaaaa1111111" });
-  const sup = await supersedeCommitment(scope, oldC.id, newC.id);
+  const sup = await supersedeCommitment(scope, oldC.id, newC.id, opts);
   assert.equal(sup.commitment.state, "superseded");
   assert.equal(sup.commitment.supersededBy, newC.id);
   assert.equal(sup.commitment.revision, 2);
@@ -409,7 +431,7 @@ test("supersede bumps revision, links supersededBy, and refuses late markReady",
 });
 
 test("hold carried across reload and release restores prior state safely", async () => {
-  const { scope, ledger } = makeFixture();
+  const { scope, opts, ledger } = makeFixture();
   const { commitment: c } = await ledger.add({
     kind: "work",
     title: "Refactor tabs",
@@ -421,12 +443,12 @@ test("hold carried across reload and release restores prior state safely", async
   const held = await holdCommitment(scope, c.id, {
     waitReason: "Owner paused for design review",
     waitNext: "Resume after go-signal",
-  });
+  }, opts);
   assert.equal(held.commitment.state, "held");
   assert.equal(held.commitment.waitReason, "Owner paused for design review");
 
   // Reload from disk after restart: hold is carried
-  const reloaded = getCommitment(scope, c.id);
+  const reloaded = getCommitment(scope, c.id, opts);
   assert.equal(reloaded.state, "held");
   assert.equal(reloaded.heldFrom, "building");
   assert.equal(reloaded.waitReason, "Owner paused for design review");
@@ -443,7 +465,7 @@ test("hold carried across reload and release restores prior state safely", async
   );
 
   // Release restores building and clears heldFrom
-  const released = await releaseCommitment(scope, c.id, { waitReason: null, waitNext: null });
+  const released = await releaseCommitment(scope, c.id, { waitReason: null, waitNext: null }, opts);
   assert.equal(released.commitment.state, "building");
   assert.equal("heldFrom" in released.commitment, false);
   assert.equal("waitReason" in released.commitment, false);
@@ -454,17 +476,94 @@ test("hold carried across reload and release restores prior state safely", async
     (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
   );
 
-  // If held from ready_to_try and revised while held, release downgrades to building
+  // If held from ready_to_try and unchanged, release restores ready_to_try
   await ledger.markReady(c.id, { buildRevision: 1, currentStampCommit: "beef123456" });
   await ledger.hold(c.id);
+  const restoredReady = await ledger.release(c.id);
+  assert.equal(restoredReady.commitment.state, "ready_to_try");
+  assert.equal(restoredReady.commitment.sha, "beef123456");
+
+  // If held from ready_to_try and revised while held, explicit release({state:"ready_to_try"}) is refused
+  // and default release downgrades to building
+  await ledger.hold(c.id);
   await ledger.revise(c.id, { title: "Refactor tabs v2" });
+  await assert.rejects(
+    () => ledger.release(c.id, { state: "ready_to_try" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
   const releasedAfterEdit = await ledger.release(c.id);
   assert.equal(releasedAfterEdit.commitment.state, "building");
   assert.equal(releasedAfterEdit.commitment.revision, 2);
 });
 
+test("H1 regression: hold/release cannot bypass markReady stamp check or mutate sha", async () => {
+  const { ledger } = makeFixture();
+
+  // Bypass path 1: building (no sha) -> hold -> release({ state: "ready_to_try" }) must fail
+  const { commitment: c1 } = await ledger.add({
+    kind: "work",
+    title: "No-sha bypass attempt",
+    sourceMsgId: "msg-h1-1",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c1.id, "building");
+  await ledger.hold(c1.id);
+  await assert.rejects(
+    () => ledger.release(c1.id, { state: "ready_to_try" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(ledger.get(c1.id).state, "held");
+
+  // Even when building already has a sha, building -> hold -> release({ state: "ready_to_try" }) must fail
+  await ledger.release(c1.id);
+  await ledger.transition(c1.id, "held");
+  await ledger.release(c1.id, { state: "claimed" });
+  await ledger.transition(c1.id, "building", { sha: "1234567abcdef" });
+  await ledger.hold(c1.id);
+  await assert.rejects(
+    () => ledger.release(c1.id, { state: "ready_to_try" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(ledger.get(c1.id).state, "held");
+
+  // Bypass path 2: ready_to_try -> hold({ sha: "..." }) -> release() must not allow sha mutation
+  const { commitment: c2 } = await ledger.add({
+    kind: "bug",
+    title: "Sha-swap bypass attempt",
+    sourceMsgId: "msg-h1-2",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c2.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(c2.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  await assert.rejects(
+    () => ledger.hold(c2.id, { sha: "bbbbbbb2222222" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  await assert.rejects(
+    () => ledger.hold(c2.id, { sha: null }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(ledger.get(c2.id).state, "ready_to_try");
+  assert.equal(ledger.get(c2.id).sha, "aaaaaaa1111111");
+
+  // Holding cleanly, then attempting to swap/clear sha on release must also fail
+  await ledger.hold(c2.id);
+  await assert.rejects(
+    () => ledger.release(c2.id, { sha: "bbbbbbb2222222" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  await assert.rejects(
+    () => ledger.release(c2.id, { sha: null }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  const cleanRelease = await ledger.release(c2.id);
+  assert.equal(cleanRelease.commitment.state, "ready_to_try");
+  assert.equal(cleanRelease.commitment.sha, "aaaaaaa1111111");
+});
+
 test("list filters by state, kind, sourceMsgId, workId, open/terminal, and limit", async () => {
-  const { scope, ledger } = makeFixture();
+  const { scope, opts, ledger } = makeFixture();
   const a = (await ledger.add({ kind: "feedback", title: "A", sourceMsgId: "m1", sourceIndex: 0, workId: "w1" })).commitment;
   const b = (await ledger.add({ kind: "bug", title: "B", sourceMsgId: "m1", sourceIndex: 1, workId: "w2" })).commitment;
   const c = (await ledger.add({ kind: "idea", title: "C", sourceMsgId: "m2", sourceIndex: 0, workId: "w1" })).commitment;
@@ -476,16 +575,16 @@ test("list filters by state, kind, sourceMsgId, workId, open/terminal, and limit
   await ledger.supersede(c.id, d.id);
   await ledger.hold(d.id);
 
-  assert.deepEqual(listCommitments(scope, { state: "noted" }).map((x) => x.id), [a.id]);
-  assert.deepEqual(listCommitments(scope, { state: ["noted", "held"] }).map((x) => x.id), [a.id, d.id]);
-  assert.deepEqual(listCommitments(scope, { kind: "bug" }).map((x) => x.id), [b.id]);
-  assert.deepEqual(listCommitments(scope, { kind: ["feedback", "idea"] }).map((x) => x.id), [a.id, c.id]);
-  assert.deepEqual(listCommitments(scope, { sourceMsgId: "m1" }).map((x) => x.id), [a.id, b.id]);
-  assert.deepEqual(listCommitments(scope, { workId: "w1" }).map((x) => x.id), [a.id, c.id]);
-  assert.deepEqual(listCommitments(scope, { open: true }).map((x) => x.id), [a.id, d.id]);
-  assert.deepEqual(listCommitments(scope, { includeTerminal: false }).map((x) => x.id), [a.id, d.id]);
-  assert.deepEqual(listCommitments(scope, { open: false }).map((x) => x.id), [b.id, c.id]);
-  assert.equal(listCommitments(scope, { limit: 2 }).length, 2);
+  assert.deepEqual(listCommitments(scope, { state: "noted" }, opts).map((x) => x.id), [a.id]);
+  assert.deepEqual(listCommitments(scope, { state: ["noted", "held"] }, opts).map((x) => x.id), [a.id, d.id]);
+  assert.deepEqual(listCommitments(scope, { kind: "bug" }, opts).map((x) => x.id), [b.id]);
+  assert.deepEqual(listCommitments(scope, { kind: ["feedback", "idea"] }, opts).map((x) => x.id), [a.id, c.id]);
+  assert.deepEqual(listCommitments(scope, { sourceMsgId: "m1" }, opts).map((x) => x.id), [a.id, b.id]);
+  assert.deepEqual(listCommitments(scope, { workId: "w1" }, opts).map((x) => x.id), [a.id, c.id]);
+  assert.deepEqual(listCommitments(scope, { open: true }, opts).map((x) => x.id), [a.id, d.id]);
+  assert.deepEqual(listCommitments(scope, { includeTerminal: false }, opts).map((x) => x.id), [a.id, d.id]);
+  assert.deepEqual(listCommitments(scope, { open: false }, opts).map((x) => x.id), [b.id, c.id]);
+  assert.equal(listCommitments(scope, { limit: 2 }, opts).length, 2);
 });
 
 test("corrupt ledger file fails closed on read and write without overwriting", async () => {
@@ -506,6 +605,27 @@ test("corrupt ledger file fails closed on read and write without overwriting", a
           title: "Stale",
           state: "ready_to_try",
           revision: 2,
+          buildRevision: 1,
+          sourceMsgId: "m1",
+          sourceIndex: 0,
+          createdAt: "2026-12-21T00:00:00.000Z",
+          updatedAt: "2026-12-21T00:00:00.000Z",
+        }],
+      }),
+    },
+    {
+      name: "ready_to_try without sha invariant violation",
+      raw: JSON.stringify({
+        schemaVersion: 1,
+        teamId: "vibesquad",
+        laneId: "mod",
+        updatedAt: "2026-12-21T00:00:00.000Z",
+        commitments: [{
+          id: "cmt_abc123_123456",
+          kind: "bug",
+          title: "Missing sha",
+          state: "ready_to_try",
+          revision: 1,
           buildRevision: 1,
           sourceMsgId: "m1",
           sourceIndex: 0,
@@ -538,17 +658,17 @@ test("corrupt ledger file fails closed on read and write without overwriting", a
   ];
 
   for (const tc of cases) {
-    const { scope, file } = makeFixture();
+    const { scope, opts, file } = makeFixture();
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, tc.raw, "utf8");
 
     assert.throws(
-      () => readLedger(scope),
+      () => readLedger(scope, opts),
       (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.CORRUPT,
       `readLedger should fail closed on ${tc.name}`,
     );
     await assert.rejects(
-      () => addCommitment(scope, { kind: "bug", title: "New", sourceMsgId: "m-new", sourceIndex: 0 }),
+      () => addCommitment(scope, { kind: "bug", title: "New", sourceMsgId: "m-new", sourceIndex: 0 }, opts),
       (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.CORRUPT,
       `addCommitment should fail closed on ${tc.name}`,
     );
@@ -557,13 +677,13 @@ test("corrupt ledger file fails closed on read and write without overwriting", a
   }
 
   // Symlinked ledger path also fails closed
-  const { scope, rootDir, file } = makeFixture();
+  const { scope, opts, rootDir, file } = makeFixture();
   const target = join(rootDir, "elsewhere.json");
   writeFileSync(target, "{}", "utf8");
   mkdirSync(dirname(file), { recursive: true });
   symlinkSync(target, file);
   assert.throws(
-    () => readLedger(scope),
+    () => readLedger(scope, opts),
     (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.CORRUPT,
   );
 });
