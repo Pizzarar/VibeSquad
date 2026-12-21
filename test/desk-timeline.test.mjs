@@ -841,7 +841,7 @@ test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 300_000, skip: br
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       for (const [w, h] of [[1440, 900], [2560, 1440], [840, 900]]) {
-        const { page, board } = await openBoard(openPage, baseUrl, { status: busyStatus(), viewport: { width: w, height: h }, theme });
+        const { page, board } = await openBoard(openPage, baseUrl, { status: boardStatus, viewport: { width: w, height: h }, theme });
         await board.locator(".tb-lane").first().waitFor();
         await page.screenshot({ path: join(shotsOut, `board-${w}-${theme}.png`), animations: "disabled" });
       }
