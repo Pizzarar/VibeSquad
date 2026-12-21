@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { listPreviews, stopPreview } from "../server/branch-preview.mjs";
@@ -150,4 +150,48 @@ test("alongside composition: inherited exclusion applied before publish; record 
   assert.ok(!rec.journal.some((j) => j.kind === "take" && j.takeId === "first"));
   assert.equal(git(f.repo, "rev-parse", rec.branch), rec.tipSha);
   assert.deepEqual(readComposition("demo", rec.n, { home: f.home }).takes.map((x) => x.status), ["excluded", "included", "included"]);
+});
+
+test("H1: injected save failure leaves the branch at the record tip (ref rolled back)", (t) => {
+  const f = fixture(t);
+  const rec = composeTakes({ project: "demo", repoRoot: f.repo, takes: ["t1", "t2"].map((r, i) => ({ id: `k${i + 1}`, ref: r })), home: f.home, ...on });
+  // a directory squatting on the temp path makes writeFileSync fail with EISDIR
+  mkdirSync(join(f.home, "try-compose", "demo", `1.json.${process.pid}.tmp`));
+  assert.throws(() => setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on }), /EISDIR/);
+  const disk = readComposition("demo", 1, { home: f.home });
+  assert.equal(disk.tipSha, rec.tipSha);
+  assert.equal(disk.takes[1].status, "included");
+  assert.equal(git(f.repo, "rev-parse", rec.branch), disk.tipSha);
+  assert.ok(!existsSync(join(f.home, "try-compose", "demo", "1.lock")), "lock released after failure");
+});
+
+test("H2: a journal write racing the ref update (other process) survives", async (t) => {
+  const f = fixture(t);
+  composeTakes({ project: "demo", repoRoot: f.repo, takes: ["t1", "t2"].map((r, i) => ({ id: `k${i + 1}`, ref: r })), home: f.home, ...on });
+  const dirp = join(f.home, "..");
+  const done = join(dirp, "child.done"), fired = join(dirp, "fired");
+  const mod = new URL("../server/try-compose.mjs", import.meta.url).href;
+  writeFileSync(join(dirp, "child.mjs"), `import { journalDecision } from ${JSON.stringify(mod)};\nimport { writeFileSync } from "node:fs";\njournalDecision({ project: "demo", n: 1, note: "raced", home: ${JSON.stringify(f.home)}, env: { VS_TRY_COMPOSE: "1" } });\nwriteFileSync(${JSON.stringify(done)}, "ok");\n`);
+  const hook = join(f.repo, ".git", "hooks", "reference-transaction");
+  writeFileSync(hook, `#!/bin/sh\n[ "$1" = prepared ] || exit 0\n[ -e ${fired} ] && exit 0\n: > ${fired}\nnohup ${process.execPath} ${join(dirp, "child.mjs")} >/dev/null 2>&1 </dev/null &\nsleep 0.5\nexit 0\n`);
+  chmodSync(hook, 0o755);
+  setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on });
+  assert.ok(existsSync(fired), "hook fired during update-ref");
+  for (let i = 0; i < 200 && !existsSync(done); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(existsSync(done), "child finished");
+  const rec = readComposition("demo", 1, { home: f.home });
+  assert.ok(rec.journal.some((j) => j.kind === "decision" && j.note === "raced"), "racing decision kept");
+  assert.ok(rec.journal.some((j) => j.kind === "status"), "status entry kept");
+  assert.equal(git(f.repo, "rev-parse", rec.branch), rec.tipSha);
+});
+
+test("L1: excluded/rejected takes carry no stale mergedSha/files", (t) => {
+  const f = fixture(t);
+  composeTakes({ project: "demo", repoRoot: f.repo, takes: ["t1", "t2"].map((r, i) => ({ id: `k${i + 1}`, ref: r })), home: f.home, ...on });
+  const ex = setTakeStatus({ project: "demo", n: 1, takeId: "k1", status: "excluded", home: f.home, ...on });
+  assert.equal(ex.takes[0].mergedSha, null);
+  assert.deepEqual(ex.takes[0].files, []);
+  const rj = setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "rejected", home: f.home, ...on });
+  assert.equal(rj.takes[1].mergedSha, null);
+  assert.deepEqual(rj.takes[1].files, []);
 });

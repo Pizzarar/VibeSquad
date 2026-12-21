@@ -33,7 +33,7 @@
  *   readComposition(project,n,{home}) / listCompositions(project,{home}) -> Record | null / Record[]   (readers; no flag needed)
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { checkRef, startPreview } from "./branch-preview.mjs";
 import { scratchNameOf } from "./managed-scratch.mjs";
@@ -76,6 +76,23 @@ function save(rec, home) {
   return rec;
 }
 
+/** Per-composition lock (O_EXCL lockfile) held across a whole read-modify-write of record + ref. Cross-process safe; stale locks (>30s) are broken. */
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function withLock(project, n, home, fn, { waitMs = 15000, staleMs = 30000 } = {}) {
+  mkdirSync(dir(project, home), { recursive: true });
+  const lock = join(dir(project, home), `${Number(n)}.lock`);
+  const t0 = Date.now();
+  for (;;) {
+    try { closeSync(openSync(lock, "wx")); break; } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      try { if (Date.now() - statSync(lock).mtimeMs > staleMs) { unlinkSync(lock); continue; } } catch {}
+      if (Date.now() - t0 > waitMs) throw new TryComposeError("LOCKED", `composition ${project}/${n} is locked by another writer`);
+      sleepSync(15);
+    }
+  }
+  try { return fn(); } finally { try { unlinkSync(lock); } catch {} }
+}
+
 function resolveTake(repoRoot, t) {
   if (!t || typeof t.id !== "string" || !t.id) throw new TryComposeError("BAD_TAKE", "take needs an id");
   let sha = t.sha;
@@ -107,7 +124,7 @@ function mergeOnto(repoRoot, tip, take) {
 function replay(rec, takes, journal) {
   let tip = rec.baseSha;
   for (const t of takes) {
-    if (t.status !== "included") continue;
+    if (t.status !== "included") { t.mergedSha = null; t.files = []; continue; } // not in the tree: no stale merge data
     const m = mergeOnto(rec.repoRoot, tip, t);
     if (!m.ok) {
       t.status = "conflict"; t.mergedSha = null; t.files = [];
@@ -189,34 +206,44 @@ export function addTake({ project, n, take, home, ...opts }) {
   return build({ project, repoRoot: prior.repoRoot, baseRef: prior.baseRef, baseSha: prior.baseSha, takes: [...carried, r], journal: [{ at: now(), kind: "fork", note: `alongside composition ${prior.n}` }], home });
 }
 
+/** Caller holds the composition lock. Ref moves compare-and-swap from the record's tip; a failed save rolls the ref back, so the ref never runs ahead of the record. */
 function rebuildTip(rec, home) {
+  const oldTip = rec.tipSha;
   for (const t of rec.takes) if (t.status === "conflict") t.status = "included"; // a conflict may clear once its blocker is excluded: re-try it
   rec.tipSha = replay(rec, rec.takes, rec.journal);
-  git(rec.repoRoot, ["update-ref", `refs/heads/${rec.branch}`, rec.tipSha]);
-  return save(rec, home);
+  const ref = `refs/heads/${rec.branch}`;
+  try { git(rec.repoRoot, ["update-ref", ref, rec.tipSha, oldTip]); } catch (e) { throw new TryComposeError("REF_FAILED", `cannot move ${rec.branch}: ${String(e.message ?? e).split("\n")[0]}`); }
+  try { return save(rec, home); } catch (e) {
+    try { git(rec.repoRoot, ["update-ref", ref, oldTip, rec.tipSha]); } catch {}
+    throw e;
+  }
 }
 
 /** Change a take's status (A2: excluded = temporary, rejected = blocks re-add) and rebuild the branch tip from the included takes. */
 export function setTakeStatus({ project, n, takeId, status, note, home, ...opts }) {
   gate(opts);
   if (!STATUSES.has(status) || status === "conflict") throw new TryComposeError("BAD_STATUS", `bad status ${status}`);
-  const rec = readComposition(project, n, { home });
-  if (!rec) throw new TryComposeError("NOT_FOUND", `no composition ${project}/${n}`);
-  const t = rec.takes.find((x) => x.id === takeId);
-  if (!t) throw new TryComposeError("NOT_FOUND", `no take ${takeId}`);
-  const from = t.status;
-  t.status = status;
-  rec.journal.push({ at: now(), kind: "status", takeId, note, data: { from, to: status } });
-  return rebuildTip(rec, home);
+  return withLock(project, n, home, () => {
+    const rec = readComposition(project, n, { home });
+    if (!rec) throw new TryComposeError("NOT_FOUND", `no composition ${project}/${n}`);
+    const t = rec.takes.find((x) => x.id === takeId);
+    if (!t) throw new TryComposeError("NOT_FOUND", `no take ${takeId}`);
+    const from = t.status;
+    t.status = status;
+    rec.journal.push({ at: now(), kind: "status", takeId, note, data: { from, to: status } });
+    return rebuildTip(rec, home);
+  });
 }
 
 /** Append a simulated decision to the journal (never touches master or the take branches). */
 export function journalDecision({ project, n, note, data, home, ...opts }) {
   gate(opts);
-  const rec = readComposition(project, n, { home });
-  if (!rec) throw new TryComposeError("NOT_FOUND", `no composition ${project}/${n}`);
-  rec.journal.push({ at: now(), kind: "decision", note, data });
-  return save(rec, home);
+  return withLock(project, n, home, () => {
+    const rec = readComposition(project, n, { home });
+    if (!rec) throw new TryComposeError("NOT_FOUND", `no composition ${project}/${n}`);
+    rec.journal.push({ at: now(), kind: "decision", note, data });
+    return save(rec, home);
+  });
 }
 
 /** Serve the composition on its own port via startPreview (pins the branch tip; other compositions' previews are not touched). */
@@ -226,9 +253,10 @@ export async function startComposition({ project, n, repoRoot, home, force, env,
   if (!rec) throw new TryComposeError("NOT_FOUND", `no composition ${project}/${n}`);
   const p = await startPreview({ project, ref: rec.branch, repoRoot: repoRoot ?? rec.repoRoot, home, ...previewOpts });
   // The build awaited: re-read the CURRENT record (exclude/decisions may have landed meanwhile) and apply only the preview metadata.
-  // Read-modify-write below is fully synchronous, so it is serialized against every other mutation in this process.
-  const cur = readComposition(project, n, { home }) ?? rec;
-  cur.preview = { ref: cur.branch, url: p.url, port: p.port, pinnedSha: p.pinnedSha, versionId: p.versionId };
-  cur.journal.push({ at: now(), kind: "preview", data: cur.preview });
-  return save(cur, home);
+  return withLock(project, n, home, () => {
+    const cur = readComposition(project, n, { home }) ?? rec;
+    cur.preview = { ref: cur.branch, url: p.url, port: p.port, pinnedSha: p.pinnedSha, versionId: p.versionId };
+    cur.journal.push({ at: now(), kind: "preview", data: cur.preview });
+    return save(cur, home);
+  });
 }
