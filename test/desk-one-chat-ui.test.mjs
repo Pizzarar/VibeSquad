@@ -21,6 +21,8 @@ import {
   computeBackstageRuns,
   formatBackstageSummary,
 } from "../src/oneChatBackstage.ts";
+import { toTimeline } from "../server/backend/runner-backend.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const readSrc = (file) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
 
@@ -389,4 +391,178 @@ test("src/oneChat.css scopes every selector under html[data-vibe=\"boring\"] wit
     assert.ok(s.startsWith('html[data-vibe="boring"]'), `unscoped selector in oneChat.css: ${s}`);
   }
   assert.match(css, /html\[data-vibe="boring"\]\[data-theme="light"\]/);
+});
+
+// ── 5. Phone layout (390x844 & 320x568, dark & light) Playwright regression ───
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skipBrowser = browserSkipReason({ pw, exe });
+
+test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable and queued wait banner within viewport", { timeout: 180_000, skip: skipBrowser }, async (t) => {
+  const agents = [
+    {
+      id: "rn-overlord",
+      title: "Overlord",
+      status: "running",
+      openToolName: "Bash",
+      cwd: "/workspace/project",
+      provider: "codex",
+      labels: { team: "project", lane: "hub", role: "lead" },
+    },
+  ];
+  const teams = [{ id: "project", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
+  const ackFence = JSON.stringify({
+    summary: "Split your message into 3 tracked items",
+    commitments: [
+      { id: "c1", kind: "feedback", title: "Tighten header spacing on narrow screens", state: "noted" },
+      {
+        id: "c2",
+        kind: "work",
+        title: "Ship One Chat composer delivery-wait banner",
+        state: "building",
+        waitReason: "queued because Reorder is building",
+        revision: "rev-12",
+      },
+      { id: "c3", kind: "idea", title: "Add quick keyboard filter for Try builds", state: "ready_to_try" },
+    ],
+  });
+  const events = [
+    { type: "input", seq: 0, ts: 1700000000000, owner: true, text: "Tighten header, ship banner, add filter" },
+    { type: "output", seq: 1, ts: 1700000000001, text: `Got it.\n\`\`\`vs:ack\n${ackFence}\n\`\`\`` },
+    { type: "turn_done", seq: 2, ts: 1700000000002 },
+  ];
+  const entries = toTimeline(events);
+  const queuedStorage = {
+    "rn-overlord": [
+      {
+        id: "q-1",
+        text: "Please check mobile padding next and make sure the queued wait banner wraps cleanly without clipping",
+        createdAt: 1700000000100,
+      },
+    ],
+  };
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    for (const [width, height] of [[390, 844], [320, 568]]) {
+      for (const theme of ["dark", "light"]) {
+        await t.test(`${width}x${height} (${theme})`, async () => {
+          const { page } = await openPage({
+            url: null,
+            contextOptions: { viewport: { width, height }, colorScheme: theme },
+            initScript: `
+              localStorage.setItem("vs.vibePicked", "1");
+              localStorage.setItem("vs.firstRunDone", "1");
+              localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": ${JSON.stringify(theme)}, "app.vibe": "boring"}));
+              localStorage.setItem("vs.composer-queue", ${JSON.stringify(JSON.stringify(queuedStorage))});
+              class FixtureEventSource {
+                constructor() {
+                  setTimeout(() => {
+                    this.onopen?.();
+                    this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+                  }, 50);
+                }
+                close() {}
+              }
+              window.EventSource = FixtureEventSource;
+            `,
+            routeHandlers: [
+              ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+              [/\/__vibesquad\/log(?:\?|$)/, (route) => route.fulfill({ json: [] })],
+              ["**/__vibesquad/decisions", (route) => route.fulfill({ json: { ok: true, items: [], count: 0, agentsOk: true } })],
+              ["**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } })],
+              ["**/__vibesquad/scheduler/status", (route) => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+              ["**/__vibesquad/first-run/status", (route) => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+              ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, lanEnabled: false } })],
+              ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
+              [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries, hasOlder: false } })],
+            ],
+          });
+
+          await page.goto(`${baseUrl}/?team=project&agent=rn-overlord`);
+          await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
+          const chatTab = page.locator("#shell-v2-phone-tab-chat");
+          if (await chatTab.count()) await chatTab.click();
+          const overlordTab = page.getByRole("tab", { name: "Overlord" });
+          if (await overlordTab.count()) await overlordTab.click();
+          const ackCard = page.getByTestId("one-chat-ack");
+          const banner = page.getByTestId("composer-queued-banner");
+          await ackCard.waitFor({ timeout: 10_000 });
+          await banner.waitFor({ timeout: 10_000 });
+
+          const measured = await page.evaluate(() => {
+            const rectOf = (el) => {
+              const r = el.getBoundingClientRect();
+              return {
+                left: Math.round(r.left * 10) / 10,
+                right: Math.round(r.right * 10) / 10,
+                width: Math.round(r.width * 10) / 10,
+                height: Math.round(r.height * 10) / 10,
+                scrollWidth: el.scrollWidth,
+                clientWidth: el.clientWidth,
+              };
+            };
+            const titles = Array.from(document.querySelectorAll(".one-chat-ack-title")).map((el) => ({
+              text: el.textContent?.trim(),
+              ...rectOf(el),
+            }));
+            const ack = rectOf(document.querySelector('[data-testid="one-chat-ack"]'));
+            const bannerEl = document.querySelector('[data-testid="composer-queued-banner"]');
+            const sendNowEl = document.querySelector('[data-testid="composer-send-now-btn"]');
+            const cancelEl = document.querySelector('[data-testid="composer-queued-cancel-btn"]');
+            const steerEl = document.querySelector('[data-testid="composer-queue-steer"]');
+            return {
+              ack,
+              titles,
+              banner: rectOf(bannerEl),
+              sendNow: rectOf(sendNowEl),
+              cancel: rectOf(cancelEl),
+              steer: rectOf(steerEl),
+            };
+          });
+
+          const minTitleWidth = width >= 390 ? 150 : 110;
+          t.diagnostic(
+            `${width}x${height} ${theme}: ack.right=${measured.ack.right} titles=[${measured.titles.map((x) => `${x.width}px(r=${x.right})`).join(", ")}] banner=${measured.banner.scrollWidth}/${measured.banner.clientWidth}(r=${measured.banner.right}) sendNow.r=${measured.sendNow.right} cancel.r=${measured.cancel.right} steer.r=${measured.steer.right}`,
+          );
+          assert.equal(measured.titles.length, 3);
+          for (const title of measured.titles) {
+            assert.ok(
+              title.width > minTitleWidth,
+              `${width}x${height} ${theme}: title "${title.text}" width=${title.width}px <= ${minTitleWidth}px`,
+            );
+            assert.ok(
+              title.right <= width + 0.5,
+              `${width}x${height} ${theme}: title "${title.text}" right=${title.right}px > ${width}px`,
+            );
+          }
+          assert.ok(
+            measured.ack.right <= width + 0.5,
+            `${width}x${height} ${theme}: ack right=${measured.ack.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.banner.scrollWidth <= measured.banner.clientWidth + 1,
+            `${width}x${height} ${theme}: banner scrollWidth=${measured.banner.scrollWidth} > clientWidth=${measured.banner.clientWidth}`,
+          );
+          assert.ok(
+            measured.banner.right <= width + 0.5,
+            `${width}x${height} ${theme}: banner right=${measured.banner.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.sendNow.right <= width + 0.5,
+            `${width}x${height} ${theme}: sendNow right=${measured.sendNow.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.cancel.right <= width + 0.5,
+            `${width}x${height} ${theme}: cancel right=${measured.cancel.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.steer.right <= width + 0.5,
+            `${width}x${height} ${theme}: steer right=${measured.steer.right}px > ${width}px`,
+          );
+          await page.close();
+        });
+      }
+    }
+  });
 });

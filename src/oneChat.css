@@ -7,7 +7,12 @@ html[data-vibe="boring"] .composer-queued-banner {
   display: flex;
   flex-direction: column;
   align-items: stretch;
+  flex-wrap: wrap;
   gap: 4px;
+  max-width: 100%;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -17,9 +22,20 @@ html[data-vibe="boring"] .composer-queued-banner {
 
 html[data-vibe="boring"] .one-chat-queue-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   min-width: 0;
+  max-width: 100%;
+}
+
+html[data-vibe="boring"] .one-chat-queue-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 html[data-vibe="boring"] .one-chat-queue-meta {
@@ -27,6 +43,8 @@ html[data-vibe="boring"] .one-chat-queue-meta {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px 12px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   line-height: 1.4;
   color: var(--text-2);
@@ -35,14 +53,29 @@ html[data-vibe="boring"] .one-chat-queue-meta {
 html[data-vibe="boring"] .one-chat-queue-why {
   color: var(--text-1);
   font-weight: 500;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 html[data-vibe="boring"] .one-chat-queue-next {
   color: var(--text-2);
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 html[data-vibe="boring"] .one-chat-queue-steer {
   color: var(--text-3);
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 /* ── Mixed-intent acknowledgment card ─────────────────────────────────────── */
@@ -50,6 +83,9 @@ html[data-vibe="boring"] .one-chat-queue-steer {
 html[data-vibe="boring"] .one-chat-ack {
   margin: 8px 0 4px;
   padding: 10px 12px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
   background: var(--surface-2);
@@ -62,6 +98,7 @@ html[data-vibe="boring"] .one-chat-ack-head {
   align-items: baseline;
   gap: 6px 10px;
   margin-bottom: 8px;
+  min-width: 0;
 }
 
 html[data-vibe="boring"] .one-chat-ack-label {
@@ -75,6 +112,9 @@ html[data-vibe="boring"] .one-chat-ack-label {
 html[data-vibe="boring"] .one-chat-ack-summary {
   font-size: 13px;
   color: var(--text-1);
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 html[data-vibe="boring"] .one-chat-ack-list {
@@ -84,13 +124,18 @@ html[data-vibe="boring"] .one-chat-ack-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 html[data-vibe="boring"] .one-chat-ack-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -102,13 +147,14 @@ html[data-vibe="boring"] .one-chat-ack-left {
   align-items: flex-start;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 220px;
 }
 
 html[data-vibe="boring"] .one-chat-ack-body {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 0%;
   min-width: 0;
 }
 
@@ -117,12 +163,17 @@ html[data-vibe="boring"] .one-chat-ack-title-line {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 6px;
+  min-width: 0;
 }
 
 html[data-vibe="boring"] .one-chat-ack-title {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-1);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 html[data-vibe="boring"] .one-chat-ack-rev {
@@ -134,6 +185,10 @@ html[data-vibe="boring"] .one-chat-ack-rev {
 html[data-vibe="boring"] .one-chat-ack-wait {
   font-size: 12px;
   color: var(--text-2);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 html[data-vibe="boring"] .one-chat-ack-row-superseded {
@@ -150,6 +205,10 @@ html[data-vibe="boring"] .one-chat-ack-row-superseded .one-chat-ack-title {
 html[data-vibe="boring"] .one-chat-ack-superseded-by {
   font-size: 12px;
   color: var(--text-2);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 html[data-vibe="boring"] .one-chat-ack-superseded-link {
@@ -174,9 +233,12 @@ html[data-vibe="boring"] .one-chat-ack-superseded-id {
 
 html[data-vibe="boring"] .one-chat-ack-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Kind badges (dark defaults, >= 4.5:1 contrast) */
@@ -351,4 +413,89 @@ html[data-vibe="boring"] .one-chat-ack-try {
 
 html[data-vibe="boring"] .one-chat-ack-try:hover {
   opacity: 0.92;
+}
+
+/* ── Narrow / phone layout (<= 640px) ─────────────────────────────────────── */
+
+@media (max-width: 640px) {
+  html[data-vibe="boring"] .composer-queued-banner {
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  html[data-vibe="boring"] .one-chat-queue-top {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  html[data-vibe="boring"] .composer-queued-banner .composer-queued-text {
+    flex: 0 0 auto;
+    width: 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: normal;
+    line-height: 1.35;
+  }
+
+  html[data-vibe="boring"] .one-chat-queue-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  html[data-vibe="boring"] .composer-queued-banner .composer-send-now-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 40px;
+    white-space: normal;
+  }
+
+  html[data-vibe="boring"] .composer-queued-banner .composer-queued-cancel-btn {
+    flex: 0 0 auto;
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  html[data-vibe="boring"] .one-chat-queue-meta {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+  }
+
+  html[data-vibe="boring"] .one-chat-ack {
+    padding: 9px 10px;
+  }
+
+  html[data-vibe="boring"] .one-chat-ack-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px 9px;
+  }
+
+  html[data-vibe="boring"] .one-chat-ack-left {
+    flex-direction: column;
+    align-items: flex-start;
+    flex: 0 0 auto;
+    gap: 5px;
+    width: 100%;
+  }
+
+  html[data-vibe="boring"] .one-chat-ack-body {
+    width: 100%;
+    flex: 0 0 auto;
+  }
+
+  html[data-vibe="boring"] .one-chat-ack-title-line {
+    width: 100%;
+  }
+
+  html[data-vibe="boring"] .one-chat-ack-meta {
+    width: 100%;
+    justify-content: flex-start;
+  }
 }

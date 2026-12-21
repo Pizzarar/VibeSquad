@@ -500,27 +500,31 @@ export function Composer({
             <span className="composer-queued-text">
               Queued ({queuedItems.length}): {queuedItems[0].text.slice(0, 80)}{queuedItems[0].text.length > 80 ? "…" : ""}
             </span>
-            {onSendQueuedNow && (
-              <button
-                type="button"
-                className="btn small ok composer-send-now-btn"
-                data-testid="composer-send-now-btn"
-                title={queueWait.steerEffect}
-                onClick={onSendQueuedNow}
-              >
-                Send this now
-              </button>
-            )}
-            {onCancelQueued && (
-              <button
-                type="button"
-                className="btn ghost small composer-queued-cancel-btn"
-                data-testid="composer-queued-cancel-btn"
-                title="Remove queued message and restore to draft"
-                onClick={() => onCancelQueued()}
-              >
-                ✕
-              </button>
+            {(onSendQueuedNow || onCancelQueued) && (
+              <div className="one-chat-queue-actions">
+                {onSendQueuedNow && (
+                  <button
+                    type="button"
+                    className="btn small ok composer-send-now-btn"
+                    data-testid="composer-send-now-btn"
+                    title={queueWait.steerEffect}
+                    onClick={onSendQueuedNow}
+                  >
+                    Send this now
+                  </button>
+                )}
+                {onCancelQueued && (
+                  <button
+                    type="button"
+                    className="btn ghost small composer-queued-cancel-btn"
+                    data-testid="composer-queued-cancel-btn"
+                    title="Remove queued message and restore to draft"
+                    onClick={() => onCancelQueued()}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
             )}
           </div>
           <div className="one-chat-queue-meta" data-testid="composer-queue-wait">
