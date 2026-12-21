@@ -122,7 +122,8 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
   assert.equal(timelineLensMatch("planned", links), true);
   assert.equal(timelineLensMatch("needs", model.cards.find(card => card.slot.state === "proposed")), true);
   assert.equal(timelineBuildingAgents(model.cards), 1);
-  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "shell")).label, "1 building");
+  // worker-1 has an open dispatch attempt but no roster (this model has no views): nobody is confirmed running, so the lane is not building.
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "shell")).label, "Idle");
   assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "track")).state, "needs");
   assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "try")).state, "blocked");
 
@@ -161,13 +162,13 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
   const live = buildTimelineModel({ status: rosterStatus, projectId: "vibesquad", pending: [], views: [rosterView] });
   const act = id => timelineSpaceActivity(live.spaces.find(space => space.id === id));
   assert.deepEqual([act("a").state, act("a").label], ["working", "Working"], "a running lead alone is not building");
-  assert.equal(live.pulse.building, 3, "w-b once (two cards), w-c, and the card-named ghost: distinct ids across the project");
+  assert.equal(live.pulse.building, 2, "roster w-b (named by two cards) and w-c; the card-named ghost is not in the roster, so not counted");
   assert.equal(live.pulse.working, 2, "lead and Buddy are working, not building");
-  assert.equal(timelineLiveAgents(live), 3);
+  assert.equal(timelineLiveAgents(live), 2);
   // A card that names one agent while the roster shows another in that lane: both count.
   const split = buildTimelineModel({ status: { projects: {}, work: [{ workId: "k9", project: "vibesquad", lane: "c", state: "active", nextAction: "K9",
     dispatch: { attempts: [{ agentId: "elsewhere", profile: "Implement" }] } }] }, projectId: "vibesquad", pending: [], views: [rosterView] });
-  assert.equal(split.pulse.building, 3, "roster w-b, w-c and the named agent");
+  assert.equal(split.pulse.building, 2, "roster w-b and w-c; the agent only named by a card is not counted");
 
   const replanned = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [], views: [], overrides: { "work:links": "now", "work:timeline": "later" } });
   assert.equal(replanned.cards.find(card => card.id === "work:links").wave, "now");
@@ -203,10 +204,10 @@ test("Timeline lenses, elastic focus, inspector selection, local replan and Undo
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, station } = await openTimeline(openPage, baseUrl);
     assert.equal(await station.locator(".tl-lens").count(), 7);
-    // Demo roster: 10 running workers in the roster plus the card's own agent (worker-1, not in the roster) = 11 distinct agents.
-    assert.equal(await station.locator(".tl-build-pulse").innerText(), "11 building");
+    // Demo roster: 10 running workers (9 in vibesquad + 1 in ui-bois). worker-1 is only in the dispatch fixture with no running roster entry, so it is not counted.
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "10 building");
     assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
-    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "1 building");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle", "worker-1 is only named by an open attempt, not running in the roster");
     // riffbot has only a running Buddy and lead: working, not building.
     assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Working");
     assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').getAttribute("data-activity"), "working");
@@ -214,7 +215,7 @@ test("Timeline lenses, elastic focus, inspector selection, local replan and Undo
     for (const idle of ["art-direction", "runner-pilot", "wiki"]) assert.equal(await station.locator(`[data-space-row="${idle}"] .tl-space-activity`).innerText(), "Idle", idle);
     assert.equal(await station.locator('[data-space-row="track"] .tl-space-activity').innerText(), "Needs you");
     assert.equal(await station.locator('[data-space-row="try"] .tl-space-activity').innerText(), "Blocked");
-    assert.equal(await station.locator(".tl-project-summary > strong").innerText(), "11 building · 4 idle spaces · 4 blocked/needs-you");
+    assert.equal(await station.locator(".tl-project-summary > strong").innerText(), "10 building · 5 idle spaces · 4 blocked/needs-you");
     assert.equal(await page.getByText("Fake data", { exact: true }).count(), 0);
     await station.locator('.tl-lens[data-lens="building"]').click();
     assert.deepEqual(await station.locator('.tl-card[data-lens-match="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.timelineCard)), ["work:timeline"]);

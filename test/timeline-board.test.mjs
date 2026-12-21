@@ -214,3 +214,43 @@ test("a finished row does not hide a newly authorized revision of the same promi
   assert.deepEqual(a.coming.map(i => [i.source, i.title]), [["promise", "Rev 2"]]);
   assert.deepEqual(a.recentlyFinished.map(f => f.workId), ["old"]);
 });
+
+test("an open dispatch attempt never makes an agent count: idle, missing and running agents (M1)", () => {
+  const open = id => ({ dispatch: { attempts: [{ profile: "Implement", agentId: id }] } });
+  const v = view([{ lane: L("a"), members: [member(agent("idle1", { status: "idle" })), member(agent("run1"))] }]);
+  const b = run(status({ work: [
+    w("k-idle", "a", "active", open("idle1")), w("k-miss", "a", "active", open("ghost")), w("k-run", "a", "active", open("run1")),
+  ] }), [v]);
+  const a = byLane(b, "a");
+  const get = id => a.active.find(i => i.workId === id);
+  // All three rows stay Active, and the roster-running agent is the only one that counts.
+  assert.equal(a.active.length, 3);
+  assert.equal(b.totals.active, 3);
+  assert.deepEqual([get("k-idle").agentId, get("k-idle").noConfirmedAgent], [undefined, true]);
+  assert.deepEqual([get("k-miss").agentId, get("k-miss").noConfirmedAgent], [undefined, true]);
+  assert.deepEqual([get("k-run").agentId, get("k-run").noConfirmedAgent], ["run1", undefined]);
+  assert.deepEqual(a.active.filter(i => i.agentId).map(i => i.agentId), ["run1"]);
+});
+
+test("parked, held and blocked belong under Blocked with their reason in the current and a future wave (M2)", () => {
+  const cp = (ts, summary) => ({ ts, summary, actor: "scheduler" });
+  const rows = [];
+  for (const [wave, tag] of [[3, "now"], [4, "future"]]) {
+    rows.push(
+      w(`p-${tag}`, "a", "parked", { waveNumber: wave, parkedAt: "T1", checkpoints: [cp("T1", "Wait for parts")] }),
+      w(`h-${tag}`, "a", "held", { waveNumber: wave, heldAt: "T2", checkpoints: [cp("T2", "Waiting on legal")] }),
+      w(`b-${tag}`, "a", "blocked", { waveNumber: wave, blockReason: "Needs API key" }),
+    );
+  }
+  const b = run(status({ projects: { [P]: { waveNumber: 3 } }, work: rows }), [view([{ lane: L("a") }])]);
+  const a = byLane(b, "a");
+  const get = id => a.blocked.find(i => i.workId === id);
+  const want = { p: "Wait for parts", h: "Waiting on legal", b: "Needs API key" };
+  for (const tag of ["now", "future"]) for (const k of ["p", "h", "b"]) {
+    assert.equal(get(`${k}-${tag}`)?.reason, want[k], `${k}-${tag}`);
+    assert.equal(get(`${k}-${tag}`).reasonRecorded, true, `${k}-${tag}`);
+  }
+  assert.deepEqual([a.blocked.length, a.coming.length, b.totals.blocked, b.totals.coming], [6, 0, 6, 0]);
+  assert.equal(get("h-future").waitsOn, "owner");
+  assert.equal(get("p-future").waitsOn, "other");
+});

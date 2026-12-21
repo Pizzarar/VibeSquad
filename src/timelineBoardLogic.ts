@@ -33,6 +33,8 @@ export type BoardItem = {
   reason?: string;
   reasonRecorded?: boolean;
   waitsOn?: BoardWaitsOn;
+  /** Active scheduler work only: true when the roster does not confirm anyone running on it (open dispatch attempt alone is not proof). */
+  noConfirmedAgent?: boolean;
   /** Coming only: a proposal waiting for the owner's OK. */
   awaitingOwnerOk?: boolean;
 };
@@ -150,6 +152,8 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
       continue;
     }
     const w = slot.work;
+    // scheduledSlot folds a parked item in a future wave into "later"; parked still belongs under Blocked, in any wave.
+    const slotState = slot.state === "later" && w.state === "parked" ? "parked" : slot.state;
     const base = { lane: w.lane, title: slot.title, workId: w.workId, state: w.state };
     if (slot.state === "landed") {
       const finishedAt = clean(w.publish?.finishedAt) || clean(w.updatedAt) || null;
@@ -164,13 +168,14 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
         mine.title = slot.title;
         mine.state = w.state;
       } else {
+        // An open dispatch attempt never makes an agent count: no agentId here, so no pulse tally picks it up.
         items.push({ ...base, key: slot.key, bucket: "active", source: "work", role: slot.label === "In review" ? "review" : "building",
-          ...(agent ? { agentId: agent } : {}) });
+          noConfirmedAgent: true });
       }
-    } else if (slot.state === "blocked" || slot.state === "held" || slot.state === "parked") {
+    } else if (slotState === "blocked" || slotState === "held" || slotState === "parked") {
       // Held waits on the owner to resume. Blocked and parked wait on the scheduler or something else.
-      items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...reasonOf(slot.state === "blocked" ? w.blockReason : holdReason(w, slot.state) || w.blockReason),
-        waitsOn: slot.state === "held" ? "owner" : "other" });
+      items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...reasonOf(slotState === "blocked" ? w.blockReason : holdReason(w, slotState) || w.blockReason),
+        waitsOn: slotState === "held" ? "owner" : "other" });
     } else if (w.workId.startsWith("promise:")) {
       coming.push({ ...base, key: slot.key, bucket: "coming", source: "promise", rank: comingRank.promise });
     } else {
