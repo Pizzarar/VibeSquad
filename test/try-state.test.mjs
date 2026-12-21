@@ -20,7 +20,7 @@ function fixture() {
   const root = mkdtempSync(join(BASE, "case-"));
   const save = join(root, "project", "saves");
   mkdirSync(join(save, "slots"), { recursive: true });
-  writeFileSync(join(save, "profile.json"), JSON.stringify({ schema: 1, gold: 42, name: "aub" }));
+  writeFileSync(join(save, "profile.json"), JSON.stringify({ schema: 1, gold: 42, name: "pat" }));
   writeFileSync(join(save, "slots", "slot1.json"), JSON.stringify({ schema: 1, level: 3 }));
   writeFileSync(join(save, "settings.bin"), Buffer.from([0, 1, 2, 3, 255]));
   return { root, save, snaps: join(root, "try", "snapshots"), tries: join(root, "try", "forks"), cleanup: () => rmSync(root, { recursive: true, force: true }) };
