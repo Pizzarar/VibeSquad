@@ -4,7 +4,7 @@ import test from "node:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWork, setProjectPosture } from "../server/studio-scheduler.mjs";
+import { createWork, holdHere, readSchedulerState, setProjectPosture } from "../server/studio-scheduler.mjs";
 import { allocateSlots, checkStudioSpawnGate, setStudioCaps } from "../server/studio-allocator.mjs";
 import { authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
 import { WRITER_ROLES } from "../server/role-route.mjs";
@@ -201,4 +201,137 @@ test("both MCP names and the final hook use verified seats and the registered la
       assert.equal(posts.length, postsBeforeSpawn + 1);
     }
   }
+});
+
+test("unmanaged feature lane allows authorized explore/deliver promiseRef and fails closed otherwise", async () => {
+  const opts = setup();
+  const featureLane = "desk";
+  const otherLane = "other";
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: lane, hub: true }, { id: featureLane }, { id: otherLane }] }],
+  }));
+  await setProjectPosture({ project: team, posture: "maintain" }, opts);
+  const initialState = readSchedulerState(opts);
+  assert.deepEqual(initialState.work, {});
+  assert.equal(initialState.slots, undefined);
+
+  const explorePromise = { kind: "explore", curiosity: "palette", experiment: "compare swatches", spendingLimit: { maxUsd: 2 } };
+  const deliverPromise = { ...promise, accountableLead: featureLane };
+  await upsertProposal(team, featureLane, { title: "exp", id: "p-exp", promise: explorePromise }, owner, opts.rootDir, opts.baseDir);
+  await upsertProposal(team, featureLane, { title: "del", id: "p-del", promise: deliverPromise }, owner, opts.rootDir, opts.baseDir);
+  await upsertProposal(team, otherLane, { title: "other", id: "p-other", promise: { ...promise, accountableLead: otherLane } }, owner, opts.rootDir, opts.baseDir);
+  await authorizeProposalBuild(team, otherLane, { proposalId: "p-other", revision: 1 }, owner, opts.rootDir, opts.baseDir);
+
+  const gate = extra => checkStudioSpawnGate({
+    ...opts, callerRole: "lead", callerLane: featureLane, team, lane: featureLane,
+    role: "worker", profile: "Implement", ...extra,
+  });
+
+  // Unauthorized, missing, wrong-lane, and malformed promiseRefs fail closed.
+  assert.equal(gate({ promiseRef: "proposal:p-exp" }).code, "PROMISE_NOT_AUTHORIZED");
+  assert.equal(gate({ promiseRef: "proposal:p-del" }).code, "PROMISE_NOT_AUTHORIZED");
+  assert.equal(gate({ promiseRef: "proposal:missing" }).code, "PROMISE_NOT_AUTHORIZED");
+  assert.equal(gate({ promiseRef: "proposal:p-other" }).code, "PROMISE_NOT_AUTHORIZED");
+  for (const bad of ["p-del", "proposal:", "proposal:p/q", ["proposal:p-del"]]) {
+    assert.equal(gate({ promiseRef: bad }).code, "PROMISE_NOT_AUTHORIZED");
+  }
+
+  // Authorized explore and deliver promises are allowed on the unmanaged feature lane.
+  await authorizeProposalBuild(team, featureLane, { proposalId: "p-exp", revision: 1 }, owner, opts.rootDir, opts.baseDir);
+  await authorizeProposalBuild(team, featureLane, { proposalId: "p-del", revision: 1 }, owner, opts.rootDir, opts.baseDir);
+  assert.equal(gate({ promiseRef: "proposal:p-exp" }).allowed, true);
+  assert.equal(gate({ promiseRef: "proposal:p-exp", kind: "explore" }).allowed, true);
+  assert.equal(gate({ promiseRef: "proposal:p-del" }).allowed, true);
+  assert.equal(gate({ promiseRef: "proposal:p-del", kind: "deliver" }).allowed, true);
+  assert.equal(gate({ promiseRef: "proposal:p-exp", kind: "deliver" }).code, "PROMISE_NOT_AUTHORIZED");
+
+  // Editing the proposal makes the prior authorization stale until re-authorized.
+  await upsertProposal(team, featureLane, { title: "del v2", id: "p-del", promise: deliverPromise }, owner, opts.rootDir, opts.baseDir);
+  assert.equal(gate({ promiseRef: "proposal:p-del" }).code, "PROMISE_STALE");
+  await authorizeProposalBuild(team, featureLane, { proposalId: "p-del", revision: 2 }, owner, opts.rootDir, opts.baseDir);
+  assert.equal(gate({ promiseRef: "proposal:p-del" }).allowed, true);
+});
+
+test("read-only spawns with promiseRef on an unmanaged lane authorize cleanly without write-autonomy false refusals", async () => {
+  const featureLane = "desk";
+  for (const autonomy of [null, "health"]) {
+    const opts = setup();
+    writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify({
+      teams: [{ id: team, ...(autonomy ? { direction: { autonomy } } : {}), lanes: [{ id: lane, hub: true }, { id: featureLane }] }],
+    }));
+    const explorePromise = { kind: "explore", curiosity: "palette", experiment: "compare swatches", spendingLimit: { maxUsd: 2 } };
+    await upsertProposal(team, featureLane, { title: "exp", id: "p-exp", promise: explorePromise }, owner, opts.rootDir, opts.baseDir);
+    await authorizeProposalBuild(team, featureLane, { proposalId: "p-exp", revision: 1 }, owner, opts.rootDir, opts.baseDir);
+
+    const gate = extra => checkStudioSpawnGate({
+      ...opts, callerRole: "lead", callerLane: featureLane, team, lane: featureLane,
+      role: "worker", ...extra,
+    });
+
+    for (const profile of ["Review", "Pre-check"]) {
+      assert.equal(gate({ profile, promiseRef: "proposal:p-exp" }).allowed, true, `${autonomy}/${profile}`);
+      assert.equal(gate({ profile, promiseRef: "proposal:missing" }).code, "PROMISE_NOT_AUTHORIZED", `${autonomy}/${profile}`);
+      assert.equal(gate({ profile, promiseRef: "bad-ref" }).code, "PROMISE_NOT_AUTHORIZED", `${autonomy}/${profile}`);
+    }
+    if (autonomy === "health") {
+      assert.equal(gate({ profile: "Implement", promiseRef: "proposal:p-exp" }).code, "AUTONOMY_HEALTH_ONLY");
+    }
+    await upsertProposal(team, featureLane, { title: "exp v2", id: "p-exp", promise: explorePromise }, owner, opts.rootDir, opts.baseDir);
+    assert.equal(gate({ profile: "Review", promiseRef: "proposal:p-exp" }).code, "PROMISE_STALE");
+  }
+});
+
+test("unmanaged feature-lane promiseRef still enforces capacity, spend, blocked work, and managed slots", async t => {
+  const opts = setup();
+  const featureLane = "desk";
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: lane, hub: true }, { id: featureLane }] }],
+  }));
+  const gate = extra => checkStudioSpawnGate({
+    ...opts, callerRole: "lead", callerLane: featureLane, team, lane: featureLane,
+    role: "worker", profile: "Implement", ...extra,
+  });
+
+  // Spend limit enforced on unmanaged feature-lane promiseRef.
+  assert.equal(gate({
+    promiseRef: "proposal:exp",
+    authorizePromiseFn: () => ({ authorized: true, revision: 1, kind: "explore", spendingLimit: { maxUnits: 0 } }),
+  }).code, "SPEND_CAP");
+
+  // Capacity limit (exploreSlots: 0) enforced while still unmanaged (state.slots === undefined).
+  const prevExploreSlots = process.env.VS_STUDIO_EXPLORE_SLOTS;
+  t.after(() => {
+    if (prevExploreSlots === undefined) delete process.env.VS_STUDIO_EXPLORE_SLOTS;
+    else process.env.VS_STUDIO_EXPLORE_SLOTS = prevExploreSlots;
+  });
+  process.env.VS_STUDIO_EXPLORE_SLOTS = "0";
+  assert.equal(readSchedulerState(opts).slots, undefined);
+  assert.equal(gate({
+    promiseRef: "proposal:exp",
+    authorizePromiseFn: () => ({ authorized: true, revision: 1, kind: "explore" }),
+  }).code, "NO_STUDIO_SLOT");
+  delete process.env.VS_STUDIO_EXPLORE_SLOTS;
+
+  // Queued and held (blocked) work still refuses with NO_STUDIO_SLOT before allocation.
+  const deliverPromise = { ...promise, accountableLead: featureLane };
+  await upsertProposal(team, featureLane, { title: "del", id: "p-del", promise: deliverPromise }, owner, opts.rootDir, opts.baseDir);
+  await authorizeProposalBuild(team, featureLane, { proposalId: "p-del", revision: 1 }, owner, opts.rootDir, opts.baseDir);
+  const queued = await createWork({ project: team, lane: featureLane, kind: "deliver", promiseRef: "proposal:p-del" }, opts);
+  assert.equal(readSchedulerState(opts).slots, undefined);
+  assert.equal(gate({ promiseRef: "proposal:p-del" }).code, "NO_STUDIO_SLOT");
+  await holdHere({ workId: queued.workId }, opts);
+  assert.equal(gate({ promiseRef: "proposal:p-del" }).code, "NO_STUDIO_SLOT");
+
+  // Managed studio (state.slots set after allocateSlots) still refuses unallocated promiseRef with NO_STUDIO_SLOT.
+  await allocateSlots(opts);
+  assert.ok(Array.isArray(readSchedulerState(opts).slots));
+  assert.equal(gate({
+    promiseRef: "proposal:exp",
+    authorizePromiseFn: () => ({ authorized: true, revision: 1, kind: "explore" }),
+  }).code, "NO_STUDIO_SLOT");
+  assert.equal(gate({
+    profile: "Review",
+    promiseRef: "proposal:exp",
+    authorizePromiseFn: () => ({ authorized: true, revision: 1, kind: "explore" }),
+  }).code, "NO_STUDIO_SLOT");
 });
