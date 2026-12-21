@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { SelectedPromiseCard, WorkspaceEmpty } from "./shellV2Workspace";
+import { SelectedLaneCard, SelectedPromiseCard, WorkspaceEmpty } from "./shellV2Workspace";
 import { WorkspaceTitle } from "./BoringDecisionDesk";
 export { WorkspaceEmpty } from "./shellV2Workspace";
 import type { SchedulerWork } from "./shellV2Logic";
@@ -174,8 +174,10 @@ export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }:
 }
 
 /** `agent` is absent on a lane with no live Lead/Brainstorm (idea-468): Workers, Plan and Feed still work; agent-bound tabs say so. */
-export function BoringSelectedContextPanel({ work, project, lane, onOpenLane }: {
+export function BoringSelectedContextPanel({ work, laneCard, project, lane, onOpenLane }: {
   work: SchedulerWork | null;
+  /** A selected lane row (no scheduler work item behind it). */
+  laneCard?: { state: string } | null;
   project: string;
   lane: string;
   onOpenLane: () => void;
@@ -185,6 +187,7 @@ export function BoringSelectedContextPanel({ work, project, lane, onOpenLane }: 
       <WorkspaceTitle id="shell-v2-selected-title">Selected card</WorkspaceTitle>
       <div className="shell-v2-selected-body" aria-live="polite">
         {work ? <SelectedPromiseCard work={work} project={project} lane={lane} onOpenLane={onOpenLane} />
+          : laneCard ? <SelectedLaneCard state={laneCard.state} project={project} lane={lane} onOpenLane={onOpenLane} />
           : <WorkspaceEmpty>Select a card on the Promise track.</WorkspaceEmpty>}
       </div>
     </aside>

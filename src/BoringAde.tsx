@@ -1395,9 +1395,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
       selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        project={selectedWork ? shellProjectLabel(selectedWork.project) : ""}
-        lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : ""}
-        onOpenLane={() => { if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane); }} />}>
+        laneCard={validExploration ? { state: explorationLiveState ?? "Exploring" } : null}
+        project={selectedWork ? shellProjectLabel(selectedWork.project) : validExploration && exploration ? shellProjectLabel(exploration.projectId) : ""}
+        lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : validExploration && exploration ? shellLaneName(exploration.projectId, exploration.laneId) : ""}
+        onOpenLane={() => {
+          if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane);
+          else if (validExploration && exploration) openShellLane(exploration.projectId, exploration.laneId);
+        }} />}>
       {content}
     </DecisionDesk.DecisionDeskWorkspace>
   );

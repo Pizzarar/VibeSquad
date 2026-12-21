@@ -154,3 +154,31 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
     }
   });
 });
+
+test("Shell v2 clicking a lane row on the Promise track fills the Selected card (idea-3147)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const row = page.getByTestId("shell-v2-live-lane").first();
+    await row.waitFor();
+    assert.equal(await page.getByText("Select a card on the Promise track.").count(), 1);
+    const toggle = row.locator(".shell-v2-slot-toggle");
+    const name = await toggle.getAttribute("title");
+    await toggle.click();
+    const card = page.getByTestId("shell-v2-selected-lane-card");
+    await card.waitFor();
+    assert.ok(name && (await card.innerText()).includes(name.split(" · ")[0]));
+    assert.equal(await page.getByText("Select a card on the Promise track.").count(), 0);
+    await toggle.click();
+    await page.getByText("Select a card on the Promise track.").waitFor();
+  });
+});
