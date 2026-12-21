@@ -496,3 +496,51 @@ test('configChangeMetric: role read through identityOf (labels role / "buddy" al
   configChangeMetric(mk({ team: 't', lane: 'l', labels: { role: 'lead' } }), (e) => logs.push(e), 'rn-2', { thinkingOptionId: 'high' }, 'api');
   assert.equal(logs.length, 2);
 });
+
+// idea-3109 r16 H2 (Review r2 rn-1dbbe3048c31): every runner launch re-checks the Lead model rule (server/lead-model-guard.mjs).
+const LEAD_SESSION = { sessionId: 'S1', models: { currentModelId: 'gemini-4-neon-medium', availableModels: ['gemini-4-neon-medium', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low'].map((modelId) => ({ modelId })) }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } };
+const leadRunner = () => {
+  const spawnImpl = acpSpawn({ session: LEAD_SESSION });
+  const adapter = createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  return { spawnImpl, runner: new Runner({ dir: tmp(), adapters: { 'antigravity-cli': adapter }, parkGraceMs: 60_000 }) };
+};
+const setModels = (proc) => proc.calls.filter((c) => c.method === 'session/set_model').map((c) => c.params.modelId);
+const LEAD_META = (labels = {}) => ({ role: 'lead', thinkingOptionId: 'medium', labels: { role: 'lead', lane: 'l', ...labels } });
+
+test('idea-3109 r16 H2: a pre-upgrade Hydrogen Lead with no recorded owner pin launches and resumes on gemini-4-neon', async () => {
+  const { runner, spawnImpl } = leadRunner();
+  const id = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-hydrogen-medium', cwd: '.', prompt: 'hi', meta: LEAD_META() });
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(runner.status(id).model, 'gemini-4-neon');
+  assert.deepEqual(setModels(spawnImpl.state.procs[0]).filter((m) => /hydrogen/.test(m)), []);
+  runner.park(id);
+  runner.send(id, 'again');
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(spawnImpl.state.procs.length, 2);
+  assert.deepEqual(spawnImpl.state.procs.flatMap(setModels).filter((m) => /hydrogen/.test(m)), []);
+  assert.ok(runner.timeline(id).some((e) => e.type === 'meta' && e.source === 'lead-guard' && e.patch.model === 'gemini-4-neon'));
+});
+
+test('idea-3109 r16 H2: a recorded owner pin keeps exactly the pinned Hydrogen model; a non-Lead keeps Hydrogen', async () => {
+  const { runner } = leadRunner();
+  const pinned = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-hydrogen-medium', cwd: '.', prompt: 'hi', meta: LEAD_META({ 'vs.lead-pin': 'gemini-4-hydrogen-medium' }) });
+  const worker = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-hydrogen-low', cwd: '.', prompt: 'hi', meta: { role: 'worker', labels: { role: 'worker' } } });
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(runner.status(pinned).model, 'gemini-4-hydrogen-medium');
+  assert.equal(runner.status(worker).model, 'gemini-4-hydrogen-low');
+});
+
+test('idea-3109 r16 H2: a Lead config change to Hydrogen is refused without an owner pin; the owner change records the pin and launches', async () => {
+  const { runner, spawnImpl } = leadRunner();
+  const id = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-neon', cwd: '.', prompt: 'hi', meta: LEAD_META() });
+  for (let i = 0; i < 8; i++) await tick();
+  assert.throws(() => runner.setConfig(id, { model: 'gemini-4-hydrogen-medium', source: 'rn-lead' }), (e) => e.status === 403);
+  assert.throws(() => runner.setConfig(id, { model: 'gemini-4-hydrogen-medium', source: 'profile-enforce' }), (e) => e.status === 403);
+  assert.equal(runner.status(id).model, 'gemini-4-neon');
+  runner.setConfig(id, { model: 'gemini-4-hydrogen-medium', source: 'ui-picker', ownerPin: true });
+  runner.send(id, 'again');
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(runner.status(id).model, 'gemini-4-hydrogen-medium');
+  assert.ok(spawnImpl.state.procs.length >= 2);
+  assert.deepEqual(setModels(spawnImpl.state.procs.at(-1)), ['gemini-4-hydrogen-medium']);
+});

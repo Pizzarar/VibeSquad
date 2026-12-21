@@ -152,7 +152,7 @@ import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } 
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
-import { leadHydrogenGuard } from "../lead-model-guard.mjs";
+import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, reportsFailure, reviewTurnText, reviewVerdict, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
@@ -2891,7 +2891,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const leadFix = leadHydrogenGuard({
         lead: [labels.role, profile.role, legacyProfileRole(hint)?.role].includes("lead") && !isReviewRole(hint) && !isReviewRole(profile.name),
         model: profile.model,
-        ownerPins: [parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL])?.model],
+        // r16 H1: only the hook-stamped owner pin (LEAD_PIN_LABEL), never a request-supplied route override label.
+        ownerPins: [labels[LEAD_PIN_LABEL]],
       });
       if (leadFix) profile = { ...profile, model: leadFix.model, thinkingOptionId: leadFix.effort };
       let diffs = profileFieldDiffs(actual, profile);
@@ -4124,16 +4125,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // then exactly the pinned model launches (M1). Runs before the route stamp (M2) and again before launch.
         const leadSpawn = [explicitRole, titleRole, role, matchedProfile?.role, legacyProfileRole(requestedProfileName)?.role]
           .includes("lead");
+        // idea-3109 r16 H1: request-supplied routing intent (route override, caller model) counts as an owner pin only on the
+        // owner path (no agent caller) or the Squad's Overlord. A Buddy-spawned Lead resolves like an unpinned one.
+        const leadGuardOn = (leadSpawn || roleRoute?.route?.role === "lead") && !reviewSpawn;
+        let leadPinCaller: any = { kind: "owner" };
+        if (leadGuardOn && reviewCaller) leadPinCaller = await reviewCaller().catch(() => null);
+        const leadPinTrusted = Boolean(leadPinCaller) && (leadPinCaller.kind !== "agent" || leadPinCaller.overlord === true);
+        const leadOwnerPins = leadPinTrusted ? [routeOverride?.model, ownerCallerModel] : [];
+        const leadPinEffort = leadPinTrusted && !derivedFields.includes("thinking") ? String(config.thinkingOptionId ?? "").trim() : "";
         const applyLeadGuard = () => {
           const fix = leadHydrogenGuard({
-            lead: (leadSpawn || roleRoute?.route?.role === "lead") && !reviewSpawn,
-            model: next.model,
-            ownerPins: [routeOverride?.model, ownerCallerModel],
+            lead: leadGuardOn, model: next.model, effort: next.thinkingOptionId, ownerPins: leadOwnerPins, pinEffort: leadPinEffort,
           });
-          if (!fix) return;
+          if (!fix) return false;
           next.model = fix.model;
           next.thinkingOptionId = fix.effort;
           changed = true;
+          return true;
         };
 
         /** P5c: the tier the route resolved to, stamped as the `tier` label below. */
@@ -5036,6 +5044,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
+        }
+        // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
+        // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at
+        // every launch from LEAD_PIN_LABEL, which only this trusted path stamps.
+        if (leadGuardOn) {
+          applyLeadGuard();
+          const launched = String(next.model ?? "");
+          const labelsNow: Labels = { ...(nextReqLabels ?? reqLabels) };
+          let relabel = false;
+          const pinned = isLeadHydrogen(launched) ? launched.split("/").pop() ?? "" : "";
+          if (pinned && labelsNow[LEAD_PIN_LABEL] !== pinned) { labelsNow[LEAD_PIN_LABEL] = pinned; relabel = true; }
+          if (!pinned && LEAD_PIN_LABEL in labelsNow) { delete labelsNow[LEAD_PIN_LABEL]; relabel = true; }
+          const bareLaunched = launched.split("/").pop() ?? "";
+          if (bareLaunched) {
+            for (const k of ["model", "vs.model"]) {
+              if (labelsNow[k] !== undefined && labelsNow[k] !== bareLaunched) { labelsNow[k] = bareLaunched; relabel = true; }
+            }
+            const routeText = String(labelsNow[ROUTE_LABEL] ?? "");
+            const fixedRoute = routeText.replace(/\bmodel=\S+/, `model=${bareLaunched}`);
+            if (fixedRoute !== routeText) { labelsNow[ROUTE_LABEL] = fixedRoute; relabel = true; }
+          }
+          if (relabel) {
+            nextReqLabels = labelsNow;
+            if (config.labels) next.labels = labelsNow;
+            changed = true;
+          }
         }
         return changed
           ? {

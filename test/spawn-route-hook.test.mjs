@@ -1,6 +1,6 @@
 import { probeModelLists, clearModelProbeCache } from "../server/providers-catalog.mjs";
 import { modelProbeCache } from "../server/model-advertisements.mjs";
-import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { inspectSpawn, routingFixture } from "./fixtures/inspect-spawn.mjs";
 import { checkPoolBudget } from "../server/provider-budget.mjs";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
@@ -105,7 +105,13 @@ function harness(overrides = {}) {
     if (/review/i.test(req.labels?.profile || req.env?.VS_PROFILE)) req.env = { VS_WRITER_FAMILY: "glm", ...req.env };
     return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
   };
-  return { stop, spawn, onCreated: on.get("agent.created"), calls };
+  // idea-3109 r16 H1: the hook as an agent caller reaches it (runner-backend reviewCaller), not the owner fixture path.
+  const spawnAs = async (caller, config = {}, extra = {}) => {
+    now++;
+    const req = { config: { cwd: CWD, ...config }, ...extra };
+    return (await inspectSpawn((ctx) => before.get("agent.create")({ ...ctx, reviewCaller: async () => caller }), req)) ?? req;
+  };
+  return { stop, spawn, spawnAs, onCreated: on.get("agent.created"), calls };
 }
 
 const LABELS = (profile, extra = {}) => ({ profile, team: "vibesquad", lane: "vibesquad", role: "worker", ...extra });
@@ -2071,3 +2077,69 @@ for (const [off, firstName, firstProvider] of [[[C], "Lead - Codex", "codex"], [
     }
   }, AUTO_PROFILES));
 }
+
+// idea-3109 r16 (Review r2 rn-1dbbe3048c31): one final Lead chokepoint after catalog / registry fallback; trusted pins only.
+const HYDROGEN_OVERRIDE = `provider=${A} model=gemini-4-hydrogen-medium`;
+const stampModel = (out) => String(out.labels?.[ROUTE_LABEL] ?? "").match(/\bmodel=(\S+)/)?.[1];
+const bareModel = (out) => String(out.config.model ?? "").split("/").pop();
+
+test("idea-3109 r16 H1: a Buddy-supplied Hydrogen route override or caller model on a Lead is no owner pin; the owner's and the Overlord's are", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+  const overlord = { kind: "agent", id: "rn-ov", role: "lead", overlord: true, team: "vibesquad", lane: "vibesquad" };
+  try {
+    for (const [config, extra] of [
+      [{}, { [ROUTE_OVERRIDE_LABEL]: HYDROGEN_OVERRIDE }],
+      [{ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" }, {}],
+    ]) {
+      const labels = LABELS("Lead - Gemini", { role: "lead", "vs.override-reason": "x", ...extra });
+      const asBuddy = await h.spawnAs(buddy, config, { labels });
+      assert.doesNotMatch(pm(asBuddy), /hydrogen/, JSON.stringify(config));
+      assert.equal(asBuddy.labels?.["vs.lead-pin"], undefined);
+      const asOverlord = await h.spawnAs(overlord, config, { labels });
+      assert.equal(pm(asOverlord), `${A}/gemini-4-hydrogen-medium`, JSON.stringify(config));
+      assert.equal(asOverlord.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+      const asOwner = await h.spawn(config, { labels });
+      assert.equal(pm(asOwner), `${A}/gemini-4-hydrogen-medium`);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r16 H4: catalog / registry fallback never lands a Lead on Hydrogen after the guard; the stamp names the launch model", withEnv(async () => {
+  // No Helium in the catalog: gemini-helium-medium's registered fallback is gemini-4-hydrogen-low.
+  const noHelium = ["gemini-4-neon-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"].map((id) => ({ id, label: id }));
+  modelProbeCache.set(A, { at: Date.now(), value: { models: noHelium, source: "probe", at: Date.now() } });
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const config of [{ provider: A, model: "gemini-helium-medium" }, { provider: A, model: "gemini-helium", thinkingOptionId: "medium" }]) {
+      for (const profile of ["Lead - Gemini", "lead"]) {
+        const out = await tryPm(h.spawn(config, { labels: LABELS(profile, { role: "lead" }) }));
+        assert.doesNotMatch(out, /hydrogen/, `${profile} ${JSON.stringify(config)}`);
+        if (out.startsWith("refused")) continue;
+        const full = await h.spawn(config, { labels: LABELS(profile, { role: "lead" }) });
+        assert.equal(stampModel(full), bareModel(full), `${profile} stamp`);
+        assert.equal(full.labels?.["vs.model"] ?? bareModel(full), bareModel(full));
+      }
+    }
+  } finally {
+    h.stop();
+    modelProbeCache.delete(A);
+  }
+}));
+
+test("idea-3109 r16 H5: an owner Hydrogen pin launches exactly the pinned model and effort (label-only on shipped Neon Lead - Gemini; conflicting low effort)", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const labelOnly = await h.spawn({}, { labels: LABELS("Lead - Gemini", { role: "lead", [ROUTE_OVERRIDE_LABEL]: HYDROGEN_OVERRIDE }) });
+    assert.deepEqual([pm(labelOnly), labelOnly.config.thinkingOptionId], [`${A}/gemini-4-hydrogen-medium`, "medium"]);
+    const conflicting = await h.spawn({ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "low" },
+      { labels: LABELS("Lead - Gemini", { role: "lead", [ROUTE_OVERRIDE_LABEL]: HYDROGEN_OVERRIDE }) });
+    assert.deepEqual([pm(conflicting), conflicting.config.thinkingOptionId], [`${A}/gemini-4-hydrogen-medium`, "medium"]);
+    assert.equal(stampModel(conflicting), "gemini-4-hydrogen-medium");
+    assert.equal(conflicting.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+  } finally {
+    h.stop();
+  }
+}));

@@ -21,6 +21,7 @@ import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
+import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { customProviders, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, splitThinkingSuffix } from '../server/provider-registry.mjs';
@@ -191,12 +192,17 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // idea-1798: vs.claude-cross (review-writer.mjs CLAUDE_CROSS_LABEL) likewise: the hook's record that a Claude reviewer was
 // allowed on Claude-written work; agent.created queues the Gemini spot-check from it.
 // W3: vs verdict trusts only a spawn hook's immutable full-promise record.
+// idea-3109 r16 H1: Lead routing provenance. vs.profile-auto (automatic default-chain pick), vs.failover-from (the owner choice a
+// fallback stood in for) and vs.route-override (an explicit provider/model pin) are written by the VS server (lead-handoff,
+// brainstorm, failover respawn) and the owner UI. vs.route-override on a Lead may come only from the owner or the Squad's
+// Overlord. A Buddy-spawned Lead has all three stripped (spawnMetaForAgent) and no agent may patch them later.
+export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override'];
 export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence'];
 // Shadow reviews are excluded from earned trust. A caller must never be able
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a'];
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -205,7 +211,7 @@ export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ON
  * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
  * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */
-export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a'];
+export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
@@ -437,6 +443,10 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
     if (laneHasLiveLead(caller.team, targetLane)) throw forbid(`lane "${targetLane}" already has a live lead`);
     role = 'lead';
     lane = targetLane;
+    if (!asOverlord) {
+      for (const k of [...LEAD_ROUTING_LABELS, LEAD_PIN_LABEL]) delete out.labels[k];
+      if (out.env && typeof out.env === 'object') delete out.env.VS_ROUTE_OVERRIDE;
+    }
   } else if (want.role && want.role !== 'worker') {
     throw forbid(`an agent may not spawn role "${want.role}"`);
   } else if (caller.overlord && want.lane) {
@@ -1311,6 +1321,16 @@ export class Runner {
 
   // The only place an agent process is started (create and resume-from-park).
   _start(id, { provider, model, cwd, meta, systemPrompt, resume }) {
+    // idea-3109 r16 H2: every launch (fresh, queued, parked resume, lost / restart rehydrate) funnels here: the Lead model
+    // rule (server/lead-model-guard.mjs, the same one the spawn hook runs last) re-checks the folded model. A Hydrogen Lead
+    // with no recorded owner pin (LEAD_PIN_LABEL; e.g. a pre-upgrade Lead) launches the default chain's Gemini rung, and
+    // the fold records it so the drawer, usage and the next resume agree.
+    const leadFix = leadLaunchGuard({ meta, model });
+    if (leadFix) {
+      model = leadFix.model;
+      meta = { ...(meta ?? {}), model: leadFix.model, thinkingOptionId: leadFix.effort };
+      try { this.store.append(id, 'meta', { patch: { model: leadFix.model, thinkingOptionId: leadFix.effort }, source: 'lead-guard' }); } catch { /* log gone */ }
+    }
     // idea-1195: never spawn into a missing cwd (a swept worktree). Fail before the live entry exists, with a plain reason:
     // a resume re-parks (_failJob) and the log carries the error, not a spawn ENOENT that reads as a provider/binary fault.
     // Not recreated here: the runner does not know whether the worktree is a managed one whose branch still exists.
@@ -2876,10 +2896,16 @@ export class Runner {
 
   // idea-2850: `source` records who asked (ui-picker / profile-enforce / api / a caller agent id); absent = 'unknown'. Pure provenance on
   // the meta event next to the patch (never inside it): it changes nothing about the config.
-  _setConfig(id, { model, modeId, thinkingOptionId, source }) {
+  _setConfig(id, { model, modeId, thinkingOptionId, source, ownerPin = false }) {
     source = sanitizeSource(source);
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
+    // idea-3109 r16 H2: a Lead goes to gemini-4-hydrogen-* only on an owner config change (ownerPin: admin caller, not the
+    // server's profile-enforce), which records the pin; an agent (the Lead itself, its Buddy) is refused.
+    if (model !== undefined && isLeadHydrogen(model) && (f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role) === 'lead') {
+      if (!ownerPin) throw Object.assign(new Error(`a Lead runs ${model} only on an owner pin (the default Lead chain is Opus -> Sol -> Neon)`), { status: 403 });
+      this.store.append(id, 'meta', { patch: { labels: { [LEAD_PIN_LABEL]: String(model).split('/').pop() } }, source });
+    }
     const provider = f.created.provider;
     const e = this.live.get(id);
     // idea-2992 / idea-3024: block incompatible model or effort changes for a Review agent with a server-attested model/effort at any time.
