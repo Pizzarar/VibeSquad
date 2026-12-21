@@ -71,6 +71,15 @@ test("Codex legacy stakes ladder selects Astra at both Tier A stakes (medium for
   }
 });
 
+test("idea-3109 r3 H1: Codex legacy Tier A Lead selects Sol (never Astra) at both Tier A stakes", () => {
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const byProfileRole = resolveStakesRoute("codex", { role: "lead", model: "gpt-6.2-sol" }, stakes, false, { ladder: DEFAULT_STAKES_LADDER });
+    assert.deepEqual([byProfileRole.model, byProfileRole.effort], ["gpt-6.2-sol", "medium"], `profile.role ${stakes}`);
+    const byOptRole = resolveStakesRoute("codex", { model: "gpt-6.2-sol" }, stakes, false, { ladder: DEFAULT_STAKES_LADDER, role: "lead" });
+    assert.deepEqual([byOptRole.model, byOptRole.effort], ["gpt-6.2-sol", "medium"], `opts.role ${stakes}`);
+  }
+});
+
 test("Codex legacy Tier A Review selects Sol at both stakes", () => {
   for (const stakes of ["tierA-security", "tierA-invariant"]) {
     const { model, effort } = resolveStakesRoute("codex", { model: "gpt-6.2-sol" }, stakes, false, {

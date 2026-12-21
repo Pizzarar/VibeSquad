@@ -424,3 +424,23 @@ test("idea-2800 activeMember resolves the Buddy only on the Buddy surface (no pr
   assert.match(s, /shown === "bugs" \? bugs\.member : shown === "buddy" \? buddy : undefined;/);
   assert.doesNotMatch(s, /shown === "bugs" \? bugs\.member : buddy;/);
 });
+
+// idea-3109 r12 H1: phone Start Overlord with shipped profiles, no saved preference, every provider active launches Lead - Claude
+// (claude/claude-opus-5-5), like desktop; the Buddy provider preference (e.g. antigravity-cli) must not steer it.
+test("r12 H1: phone Start Overlord uses the Lead default, not the Buddy provider preference", async () => {
+  const { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  const { overlordProfile, spinUpOverlord } = await import("../src/skyZonesLogic.ts");
+  const c = src("PhoneCockpit.tsx");
+  assert.ok(c.includes("onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined}"), "phone passes no profile override");
+  assert.ok(!/onSpinUpOverlord\(view, /.test(c), "no Buddy-derived override");
+  assert.ok(!/coordinatorSwitchChoices\(profilesState, "lead"[^)]*\), undefined, defaultProv/.test(c), "Overlord pick ignores defaultProv");
+  const providers = COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active" }));
+  const state = { profiles: COORDINATOR_PROFILES, providers };
+  const buddy = { agent: { id: "rb", title: "rb", status: "idle", updatedAt: "2026-12-21T00:00:00Z", archivedAt: null, labels: { lane: "sq1", role: "brainstorm" }, createdAt: "2026-12-21T00:00:00Z", cwd: "/w", provider: "antigravity-cli" }, attention: null, kind: "brainstorm", agentType: "brainstorm", laneId: "sq1" };
+  const v = { team: { id: "sq1", name: "Squad One", color: "#fff", lanes: [] }, lanes: [], members: [buddy] };
+  const profile = overlordProfile(v, state);
+  assert.equal(profile?.name, "Lead - Claude");
+  let req;
+  await spinUpOverlord(v, { spawn: async (r) => ((req = r), { id: "new" }), profile });
+  assert.equal(`${req.provider}/${req.model}`, "claude/claude-opus-5-5");
+});

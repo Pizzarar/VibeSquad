@@ -705,22 +705,56 @@ function upgradeCheapDefaults(profiles) {
   return changed;
 }
 
-// idea-3050: upgrade unmodified previous shipped Lead - Gemini (gemini-4-neon -> gemini-4-hydrogen-medium),
-// while preserving user-edited notes or deliberate model pins.
+// idea-3109 r13 H1: identity (id, name, role, provider, modeId) only. Notes are free text and say nothing about the model:
+// a notes-only edit on a built-in still carrying the previous shipped model + effort is unmodified for migration purposes.
+// Callers check model + effort equal the old shipped default before calling this.
+function isUnmodifiedBuiltinProfile(def, profile) {
+  if (!def || !profile) return false;
+  if (profile.id && def.id && profile.id !== def.id) return false;
+  if (profile.name !== def.name) return false;
+  if (profile.role !== def.role || profile.provider !== def.provider) return false;
+  if (profile.modeId && def.modeId && profile.modeId !== def.modeId) return false;
+  return true;
+}
+
+// idea-3109: migrate unmodified Lead - Gemini profiles that were auto-upgraded to gemini-4-hydrogen-medium
+// under idea-3050 back to gemini-4-neon, while preserving custom IDs, custom modeId, renames, or other model pins
+// (r13 H1: edited notes alone still migrate).
 export function upgradeLeadGeminiDefault(profiles) {
   const top = modelRowByKey("GEMINI_TOP_MODEL");
   const def = DEFAULT_PACK_PROFILES.find(
-    (p) => p.role === "lead" && p.model === "gemini-4-hydrogen-medium",
+    (p) => p.role === "lead" && p.provider === top.provider && p.model === top.id,
   );
   if (!def) return false;
   let changed = false;
   for (const profile of profiles) {
     if (
-      profile.role !== def.role ||
-      profile.provider !== def.provider ||
-      profile.model !== top.id ||
-      !matchesProfileIdentity(def, profile) ||
-      !isKnownDefaultNote(profile.notes)
+      profile.model !== "gemini-4-hydrogen-medium" ||
+      (profile.thinkingOptionId && profile.thinkingOptionId !== "medium") ||
+      !isUnmodifiedBuiltinProfile(def, profile)
+    ) {
+      continue;
+    }
+    profile.model = def.model;
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
+// idea-3109: migrate unmodified built-in Lead - Codex profiles from gpt-6.3-astra to gpt-6.2-sol,
+// while preserving custom IDs, custom modeId, renames, or other model pins (r13 H1: edited notes alone still migrate).
+export function upgradeLeadCodexDefault(profiles) {
+  const def = DEFAULT_PACK_PROFILES.find(
+    (p) => p.role === "lead" && p.model === "gpt-6.2-sol",
+  );
+  if (!def) return false;
+  let changed = false;
+  for (const profile of profiles) {
+    if (
+      profile.model !== "gpt-6.3-astra" ||
+      (profile.thinkingOptionId && profile.thinkingOptionId !== "medium") ||
+      !isUnmodifiedBuiltinProfile(def, profile)
     ) {
       continue;
     }
@@ -787,6 +821,7 @@ export function loadProfiles(profilesPath, options = {}) {
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
         if (upgradeLeadGeminiDefault(profiles)) dirty = true;
+        if (upgradeLeadCodexDefault(profiles)) dirty = true;
         if (upgradePrecheckFlashDefault(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
         const normalizedPaseo = paseoInfo.agentProfiles.map(normalizeProfile).filter(Boolean);
@@ -836,6 +871,7 @@ export function loadProfiles(profilesPath, options = {}) {
     const imported = importPaseoProfiles(paseoInfo.agentProfiles);
     upgradeCheapDefaults(imported.profiles);
     upgradeLeadGeminiDefault(imported.profiles);
+    upgradeLeadCodexDefault(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {
       const mergedProfiles = [...imported.profiles];
       if (options.mergeDefaultPack !== false) {

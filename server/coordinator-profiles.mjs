@@ -3,6 +3,63 @@ import { roleRungs } from "./headroom-spill.mjs";
 import { DEFAULT_TIER_LADDER, PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, poolOfKey } from "./provider-registry.mjs";
 import { andList, planningDocsReviewText } from "./review-rule.mjs";
 
+/** idea-3109 r15 H4: a Lead whose profile was picked automatically (default chain, providers off), not by the owner.
+ * Resume Overlord and Lead successors re-resolve the default chain for it instead of keeping the fallback. */
+export const LEAD_PROFILE_AUTO_LABEL = "vs.profile-auto";
+/** Same key as server/provider-failover.mjs FAILOVER_FROM_LABEL (browser-safe copy). */
+export const LEAD_FAILOVER_FROM_LABEL = "vs.failover-from";
+
+/** idea-3109 r18 H2: positive provenance. The coordinator profile was the owner's explicit choice (or inherits one). */
+export const LEAD_PROFILE_OWNER_LABEL = "vs.profile-owner";
+
+/** idea-3109 r18 H2: a profile the default chain can pick by itself (role names re-resolve by role anyway), so a bare label proves nothing. */
+function defaultChainProfileName(name) {
+  const n = String(name ?? "").trim().toLowerCase();
+  return isShippedClaudeCoordinatorProfile(n) ||
+    COORDINATOR_PROFILES.some((p) => p.name.toLowerCase() === n);
+}
+
+/** idea-3109 r16 H3 / r18 H2: the profile a coordinator successor (Lead handoff, Resume Overlord) inherits: the owner choice an
+ * automatic pick stood in for (vs.failover-from), else the profile when positively marked as the owner's (vs.profile-owner)
+ * or when only an explicit pick could have chosen it (a custom profile). A legacy default-chain label with no marker
+ * (base automatic Start) and an automatic pick (vs.profile-auto) return "" = re-resolve the default chain.
+ * @param {Record<string, string | undefined> | undefined} labels */
+export function ownerCoordinatorChoice(labels) {
+  const l = labels ?? {};
+  const from = String(l[LEAD_FAILOVER_FROM_LABEL] ?? "").trim();
+  if (from) return from;
+  const profile = String(l.profile ?? "").trim();
+  if (!profile || l[LEAD_PROFILE_AUTO_LABEL] === "1") return "";
+  return l[LEAD_PROFILE_OWNER_LABEL] === "1" || !defaultChainProfileName(profile) ? profile : "";
+}
+
+/** idea-3109 r16 H3 / r18 H2: labels a successor spawn carries: the owner marker when it runs the owner's choice (preferred),
+ * else automatic plus the choice it stands in for.
+ * @param {string} picked @param {string | undefined} preferred @returns {Record<string, string>} */
+export function automaticPickLabels(picked, preferred) {
+  const want = String(preferred ?? "").trim();
+  if (want && String(picked ?? "").trim().toLowerCase() === want.toLowerCase()) return { [LEAD_PROFILE_OWNER_LABEL]: "1" };
+  return { [LEAD_PROFILE_AUTO_LABEL]: "1", ...(want ? { [LEAD_FAILOVER_FROM_LABEL]: want } : {}) };
+}
+
+/** idea-3109 r5 H1: models the shipped Lead profiles used to launch (by profile name). A saved copy still on one of them is a
+ * legacy shipped record; migration only rewrites an unedited one, so an effort-only edit survives it. */
+const LEGACY_LEAD_MODELS = Object.freeze({ "lead - codex": ["gpt-6.3-astra"], "lead - gemini": ["gemini-4-hydrogen-medium"] });
+
+/** idea-3109 r5 H1: the shipped model an AUTOMATIC pick runs for a legacy shipped Lead profile (any effort), else "".
+ * The caller keeps the saved effort and every other field; owner picks / custom profiles never call this.
+ * @param {{ name?: string, role?: string, provider?: string, model?: string, modeId?: string } | undefined} profile */
+export function currentShippedLeadModel(profile) {
+  const name = String(profile?.name ?? "").trim().toLowerCase();
+  const legacy = LEGACY_LEAD_MODELS[name];
+  const model = String(profile?.model ?? "").trim().split("/").pop();
+  if (!legacy?.includes(model) || (profile?.role && profile.role !== "lead")) return "";
+  const def = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.name.toLowerCase() === name);
+  if (!def || (profile?.provider && profile.provider !== def.provider)) return "";
+  if (profile?.modeId && def.modeId && profile.modeId !== def.modeId) return "";
+  return def.model === model ? "" : def.model;
+}
+
 export const OPUS_COORDINATOR_LANES = Object.freeze(["vibesquad", "bug-chaser", "release-desk"]);
 
 export function isOpusCoordinatorLane(lane) {
@@ -14,7 +71,15 @@ const laneVariantProvider = Object.entries(PROVIDERS).find(([, p]) => p.coordina
 
 export function defaultClaudeCoordinatorProfile(role, lane) {
   const [id, provider] = laneVariantProvider;
-  return profileName(role, isOpusCoordinatorLane(lane) ? coordinatorLabel(id) : provider.coordinator.laneVariant.label);
+  return profileName(role, role === "lead" || isOpusCoordinatorLane(lane) ? coordinatorLabel(id) : provider.coordinator.laneVariant.label);
+}
+
+/** Shipped Claude coordinator profiles (both labels, both roles), independent of the current default selection. */
+export function isShippedClaudeCoordinatorProfile(name) {
+  const [id, provider] = laneVariantProvider;
+  const wanted = String(name ?? "").trim().toLowerCase();
+  return ["lead", "brainstorm"].some(role =>
+    [coordinatorLabel(id), provider.coordinator.laneVariant.label].some(label => profileName(role, label).toLowerCase() === wanted));
 }
 
 export function coordinatorProfileAlias(name, lane) {

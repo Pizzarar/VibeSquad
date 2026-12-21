@@ -107,7 +107,7 @@ function makeTempEnv() {
   };
 }
 
-test("Lead handoff uses Codex Astra medium (medium-all) for named and role profiles when Gemini and Claude are blocked", (t) => {
+test("Lead handoff uses Codex Sol medium (medium-all, idea-3109) for named and role profiles when Gemini and Claude are blocked", (t) => {
   const { profilesPath, cleanup } = makeTempEnv();
   t.after(cleanup);
   const stored = JSON.parse(readFileSync(profilesPath, "utf8"));
@@ -127,8 +127,20 @@ test("Lead handoff uses Codex Astra medium (medium-all) for named and role profi
         cappedProviders: disabled ? [] : blocked,
         cappedProvidersPath: join(dirname(profilesPath), "capped-providers.json"),
       });
-      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.3-astra", "medium"]);
+      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "medium"]);
     }
+  }
+});
+
+// idea-3109 r14 H2: a successor with no profile label (or the bare role name) takes the default chain Opus -> Sol -> Neon
+// with every provider enabled, whatever provider the predecessor ran on.
+test("idea-3109 r14 H2: successor handoff from a Gemini or Codex predecessor with no profile label lands on Lead - Claude", (t) => {
+  const { profilesPath, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const noDisk = { cappedProviders: [], cappedProvidersPath: join(dirname(profilesPath), "no-caps.json") };
+  for (const [provider, model] of [["antigravity-cli", "gemini-4-neon"], ["antigravity-cli", "gemini-4-hydrogen-medium"], ["codex", "gpt-6.2-sol"]]) {
+    const { profileName, spawnCfg } = resolveLeadProfile({ provider, model, labels: { role: "lead", lane: "site-polish" } }, profilesPath, noDisk);
+    assert.deepEqual([profileName, spawnCfg.provider, spawnCfg.model], ["Lead - Claude", "claude", "claude-opus-5-5"], `${provider}/${model}`);
   }
 });
 
@@ -525,6 +537,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
         role: "lead",
         ord: "18",
         profile: "Lead - Gemini",
+        "vs.profile-owner": "1", // idea-3109 r18 H2: an owner choice (unmarked = legacy automatic, re-resolves)
       },
       lastUsage: { contextWindowUsedTokens: 305_000 },
     };
@@ -624,7 +637,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
     assert.equal(succ.labels.ord, "19");
     assert.equal(succ.labels.role, "lead");
     assert.equal(succ.provider, "antigravity-cli");
-    assert.equal(succ.model, "gemini-4-hydrogen-medium");
+    assert.equal(succ.model, "gemini-4-neon");
     assert.equal(succ.modeId, "accept-edits");
 
     // 2. First prompt contains the synthesized handoff doc (with vs log + lane summary + open workers) and latest plan
@@ -2278,4 +2291,90 @@ test("idea-3051: runner fold and ROSTER_FOLD / toAgent track completed turns fro
   const snap = finishFold("rn-turns-test", rf, undefined, undefined, { alive: true, startedAt: 500 });
   assert.equal(snap.turns, 2);
   assert.equal(toAgent({ id: "rn-x", provider: "claude", cwd: "/x", status: "idle", turns: 80 }).turns, 80);
+});
+
+test("idea-3109 r13 H1: notes-only edit on the old shipped Lead - Gemini (Hydrogen) still migrates; Start Overlord and One Chat successor never land on Hydrogen", async (t) => {
+  const { profilesPath, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const { loadProfiles } = await import("../server/profiles.mjs");
+  const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");
+  const stored = JSON.parse(readFileSync(profilesPath, "utf8"));
+  const blocked = ["claude", "codex"];
+  for (const notes of ["My own lead notes", ""]) {
+    const profiles = stored.profiles.map((p) => p.name === "Lead - Gemini"
+      ? { ...p, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", notes }
+      : p.name === "Lead - Codex" ? { ...p, model: "gpt-6.3-astra", thinkingOptionId: "medium", notes } : p);
+    writeFileSync(profilesPath, JSON.stringify({ ...stored, profiles, providers: { disabled: blocked } }));
+    const loaded = loadProfiles(profilesPath, { autoSeed: false }).profiles;
+    const gem = loaded.find((p) => p.name === "Lead - Gemini");
+    assert.deepEqual([gem.model, gem.notes], ["gemini-4-neon", notes], `notes=${JSON.stringify(notes)}: model migrates, notes kept`);
+    assert.equal(loaded.find((p) => p.name === "Lead - Codex").model, "gpt-6.2-sol");
+    const providers = COORDINATOR_PROVIDERS.map((p) => ({ ...p, disabled: blocked.includes(p.id) }));
+    for (const lane of [undefined, "vibesquad", "model-agnostic-ops"]) {
+      const { selected } = coordinatorChoices({ profiles: loaded, providers }, "lead", "", lane);
+      assert.deepEqual([selected?.profile.provider, selected?.profile.model], ["antigravity-cli", "gemini-4-neon"], `Start Overlord lane=${lane}`);
+    }
+    for (const profile of ["Lead - Gemini", "Lead - Claude", "lead"]) {
+      const { spawnCfg } = resolveLeadProfile({ provider: "antigravity-cli", labels: { profile } }, profilesPath, { lane: "model-agnostic-ops", cappedProviders: [] });
+      assert.doesNotMatch(String(spawnCfg.model), /hydrogen/, `successor ${profile}: ${spawnCfg.provider}/${spawnCfg.model}`);
+      assert.equal(spawnCfg.model, "gemini-4-neon", `successor ${profile}`);
+    }
+  }
+});
+
+// idea-3109 r18 H2 (Review r4 rn-83731d320799): a legacy Lead record (profile label, no provenance marker) came from an
+// automatic Start on the base; it re-resolves the default chain (Opus with all providers active). An owner-marked choice
+// (vs.profile-owner) stays sticky; a custom profile the owner could only have picked explicitly stays sticky unmarked.
+test("idea-3109 r18 H2: legacy unmarked coordinator profiles re-resolve the default chain; owner-marked choices stay sticky", async (t) => {
+  const { ownerCoordinatorChoice, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  const { successorPreferredProfile, successorCoordinatorChoice } = await import("../src/coordinatorChoices.ts");
+  for (const profile of ["Lead - Gemini", "Lead - Codex", "lead - gemini"]) {
+    assert.equal(ownerCoordinatorChoice({ profile, role: "lead" }), "", `legacy ${profile}`);
+    assert.equal(ownerCoordinatorChoice({ profile, "vs.profile-owner": "1" }), profile, `owner ${profile}`);
+  }
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - My Custom" }), "Lead - My Custom");
+  // Successor dialog (HandoffModal: successorPreferredProfile -> successorCoordinatorChoice), all providers active.
+  const all = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: false })) };
+  const dialog = (labels) => successorCoordinatorChoice(all, "model-agnostic-ops", successorPreferredProfile("model-agnostic-ops", labels) || undefined).picked;
+  const legacy = dialog({ profile: "Lead - Gemini", role: "lead" });
+  assert.deepEqual([legacy?.name, legacy?.provider, legacy?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
+  assert.equal(dialog({ profile: "Lead - Gemini", role: "lead", "vs.profile-owner": "1" })?.name, "Lead - Gemini");
+  // Server successor (lead-handoff resolveLeadProfile) reads the same rule and marks what it launches.
+  const { profilesPath, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const legacyCfg = resolveLeadProfile({ provider: "antigravity-cli", labels: { profile: "Lead - Gemini" } }, profilesPath, { lane: "model-agnostic-ops", cappedProviders: [] });
+  assert.deepEqual([legacyCfg.spawnCfg.provider, legacyCfg.auto], ["claude", true]);
+  const ownedCfg = resolveLeadProfile({ provider: "antigravity-cli", labels: { profile: "Lead - Gemini", "vs.profile-owner": "1" } }, profilesPath, { lane: "model-agnostic-ops", cappedProviders: [] });
+  assert.deepEqual([ownedCfg.profileName, ownedCfg.spawnCfg.provider, ownedCfg.auto], ["Lead - Gemini", "antigravity-cli", false]);
+  const src = readFileSync(new URL("../server/lead-handoff.mjs", import.meta.url), "utf8");
+  assert.match(src, /ownerCoordinatorChoice\(oldLabels\)/, "server successor shares the provenance rule");
+  assert.match(src, /\[LEAD_PROFILE_OWNER_LABEL\]: "1"/, "server successor marks an owner choice");
+  const modal = readFileSync(new URL("../src/HandoffModal.tsx", import.meta.url), "utf8");
+  assert.match(modal, /pickProvider \? \{ \[LEAD_PROFILE_OWNER_LABEL\]: "1" \}/, "a staged provider pick is marked as the owner's");
+});
+
+// idea-3109 r16 H3 (Review r2 rn-1dbbe3048c31): a Lead successor (HandoffModal) inherits only an owner choice. An automatic
+// pick (vs.profile-auto=1) re-resolves the default chain, or the owner choice it stood in for (vs.failover-from); the
+// successor's own automatic pick carries both labels forward.
+test("idea-3109 r16 H3: Lead successor inherits the owner choice, never an automatic pick", async () => {
+  const { ownerCoordinatorChoice, automaticPickLabels } = await import("../server/coordinator-profiles.mjs");
+  // r18 H2: only a positively marked owner choice (vs.profile-owner) of a default-chain profile is sticky.
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-owner": "1" }), "Lead - Gemini");
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-auto": "1" }), "");
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-auto": "1", "vs.failover-from": "Lead - Claude" }), "Lead - Claude");
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Codex", "vs.failover-from": "Lead - Claude" }), "Lead - Claude");
+  assert.equal(ownerCoordinatorChoice(undefined), "");
+  assert.deepEqual(automaticPickLabels("Lead - Claude", "Lead - Claude"), { "vs.profile-owner": "1" });
+  assert.deepEqual(automaticPickLabels("lead - claude", "Lead - Claude"), { "vs.profile-owner": "1" });
+  assert.deepEqual(automaticPickLabels("Lead - Codex", ""), { "vs.profile-auto": "1" });
+  assert.deepEqual(automaticPickLabels("Lead - Codex", "Lead - Claude"), { "vs.profile-auto": "1", "vs.failover-from": "Lead - Claude" });
+  const modal = readFileSync(new URL("../src/HandoffModal.tsx", import.meta.url), "utf8");
+  assert.match(modal, /successorPreferredProfile\(laneId, oldLabels\)/, "reads vs.profile-auto / vs.failover-from like overlordProfile (r17 H3 shared helper)");
+  assert.doesNotMatch(modal, /oldLabels\["vs\.failover-from"\] \|\| oldLabels\.profile/, "old sticky read is gone");
+  assert.match(modal, /automaticPickLabels\(/, "the successor spawn marks an automatic pick");
+  assert.match(modal, /labels: \{ \.\.\.next\.labels, \.\.\.pickLabels \}/);
+  // An automatic predecessor's provider never steers the default chain (same as Resume Overlord, r14 H2).
+  // r17 H3: one pick shared with Resume Overlord (successorCoordinatorChoice); no predecessor-provider argument.
+  assert.match(modal, /successorCoordinatorChoice\(profilesState, laneId, preferred\)/);
 });

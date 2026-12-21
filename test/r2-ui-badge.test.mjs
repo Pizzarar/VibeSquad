@@ -23,10 +23,11 @@ const role = { name: "Implement", tier: "mid", providers: ["claude", "antigravit
 test("landingPick: nothing capped lands on the first provider via ladder", () => {
   assert.deepEqual(landingPick(role, ladder, "normal", { capped: [] }), { provider: "claude", model: "claude-sonnet-5-5", via: "ladder", allCapped: false });
 });
-test("Codex coordinator previews show Astra at normal stakes and at Tier A", () => {
-  for (const key of ["lead", "brainstorm"]) {
+// idea-3109: Codex Lead runs Sol at every stakes level; Codex Brainstorm keeps Astra.
+test("Codex coordinator previews: Lead shows Sol, Brainstorm shows Astra, at normal stakes and at Tier A", () => {
+  for (const [key, model] of [["lead", "gpt-6.2-sol"], ["brainstorm", "gpt-6.3-astra"]]) {
     const def = ROLE_TABLE[key];
-    for (const [stakes, model] of [["normal", "gpt-6.3-astra"], ["tierA-invariant", "gpt-6.3-astra"], ["tierA-security", "gpt-6.3-astra"]]) {
+    for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
       const capped = landingPick(def, DEFAULT_TIER_LADDER, stakes, { roleKey: key, capped: ["claude", "antigravity-cli"] });
       assert.deepEqual([capped.provider, capped.model], ["codex", model]);
       const pinned = landingPick(def, DEFAULT_TIER_LADDER, stakes, { roleKey: key, override: { provider: "codex" } });

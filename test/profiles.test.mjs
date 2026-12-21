@@ -187,12 +187,10 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     for (const paseoProf of rawFixture.profiles) {
       const vsSpawn = toPaseoSpawnConfig(paseoProf.name, {}, profiles);
       assert.equal(vsSpawn.provider, paseoProf.provider);
-      // idea-3050: Lead - Gemini switched to gemini-4-hydrogen-medium; Pre-check - Flash switched to gemini-4-hydrogen-low (low).
-      const wantModel = paseoProf.name === "Lead - Gemini"
-        ? "gemini-4-hydrogen-medium"
-        : paseoProf.name === "Pre-check - Flash"
-          ? "gemini-4-hydrogen-low"
-          : paseoProf.model;
+      // idea-3109: Lead - Gemini returned to gemini-4-neon; Pre-check - Flash stays gemini-4-hydrogen-low (low).
+      const wantModel = paseoProf.name === "Pre-check - Flash"
+        ? "gemini-4-hydrogen-low"
+        : paseoProf.model;
       const wantThinking = paseoProf.name === "Pre-check - Flash" ? "low" : paseoProf.thinkingOptionId;
       assert.equal(vsSpawn.model, wantModel);
       assert.equal(vsSpawn.modeId, paseoProf.modeId);
@@ -1034,8 +1032,8 @@ test("Add Buddy keeps custom profiles on a shared provider and requires an expli
 test("findProfileOrFallback resolves a coordinator fallback in the target lane", () => {
   const warnings = [];
   const profile = findProfileOrFallback("Unknown", "Lead", DEFAULT_PACK_PROFILES, (warning) => warnings.push(warning), "bug-chaser");
-  assert.equal(profile?.name, "Lead - Gemini");
-  assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Gemini"']);
+  assert.equal(profile?.name, "Lead - Claude");
+  assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Claude"']);
 });
 
 test("Art Painter profile note bounds batches and directs painters to reuse one 2x gallery", async () => {
@@ -1139,5 +1137,76 @@ test("idea-2880: lead notes render leadContextNote() from the thresholds (compac
   for (const p of leads) {
     assert.ok(p.notes.includes(note), `${p.name}: lead note carries the rendered context sentence`);
     assert.doesNotMatch(p.notes, /~100k/, `${p.name}: no stale 100k`);
+  }
+});
+
+test("idea-3109 H2+M1: previous shipped Lead - Codex (gpt-6.3-astra) and Lead - Gemini (gpt-hydrogen) migrate only for unmodified built-ins", () => {
+  const env = makeTempEnv();
+  try {
+    const builtinCodex = PACK.find((p) => p.name === "Lead - Codex");
+    const builtinGemini = PACK.find((p) => p.name === "Lead - Gemini");
+    assert.equal(builtinCodex.model, "gpt-6.2-sol");
+    assert.equal(builtinGemini.model, "gemini-4-neon");
+
+    // Previous shipped pack entries (unmodified built-in IDs, modeIds, default notes) upgrade cleanly.
+    const oldCodex = { ...builtinCodex, model: "gpt-6.3-astra", thinkingOptionId: "medium" };
+    const oldGemini = { ...builtinGemini, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" };
+    // M1: custom profiles sharing name and default notes (custom ID and/or custom modeId: "plan") must NOT be rewritten.
+    const customGemini = {
+      ...builtinGemini,
+      id: "custom_lead_gemini",
+      model: "gemini-4-hydrogen-medium",
+      modeId: "plan",
+      thinkingOptionId: "medium",
+    };
+    const customCodex = {
+      ...builtinCodex,
+      id: "custom_lead_codex",
+      model: "gpt-6.3-astra",
+      modeId: "plan",
+      thinkingOptionId: "medium",
+    };
+    const planModeNoIdGemini = {
+      name: builtinGemini.name,
+      role: "lead",
+      provider: builtinGemini.provider,
+      model: "gemini-4-hydrogen-medium",
+      modeId: "plan",
+      thinkingOptionId: "medium",
+      notes: builtinGemini.notes,
+    };
+    // r2 M2: renamed profiles that still carry the built-in ID must NOT be rewritten.
+    const renamedCodex = {
+      ...builtinCodex,
+      name: "My lead",
+      model: "gpt-6.3-astra",
+      thinkingOptionId: "medium",
+    };
+    const renamedGemini = {
+      ...builtinGemini,
+      name: "My lead",
+      model: "gemini-4-hydrogen-medium",
+      thinkingOptionId: "medium",
+    };
+    mkdirSync(join(env.dir, ".vibesquad"), { recursive: true });
+    writeFileSync(
+      env.profilesPath,
+      JSON.stringify({ version: 1, profiles: [oldCodex, oldGemini, customGemini, customCodex, planModeNoIdGemini, renamedCodex, renamedGemini] }),
+      "utf8",
+    );
+    const res = loadProfilesDirect(env.profilesPath, { paseoProfiles: [], autoSeed: false });
+    const byId = (id) => res.profiles.find((p) => p.id === id);
+    assert.equal(byId(builtinCodex.id).model, "gpt-6.2-sol", "built-in Lead - Codex migrates from gpt-6.3-astra to gpt-6.2-sol");
+    assert.equal(byId(builtinGemini.id).model, "gemini-4-neon", "built-in Lead - Gemini migrates from gemini-4-hydrogen-medium to gemini-4-neon");
+    assert.equal(byId("custom_lead_gemini").model, "gemini-4-hydrogen-medium", "M1: custom Lead - Gemini with custom ID + plan mode untouched");
+    assert.equal(byId("custom_lead_codex").model, "gpt-6.3-astra", "M1: custom Lead - Codex with custom ID + plan mode untouched");
+    const noId = res.profiles.find((p) => !p.id && p.name === builtinGemini.name);
+    assert.equal(noId.model, "gemini-4-hydrogen-medium", "M1: custom modeId=plan without ID untouched");
+    const renamedCodexAfter = res.profiles.find((p) => p.id === builtinCodex.id && p.name === "My lead");
+    const renamedGeminiAfter = res.profiles.find((p) => p.id === builtinGemini.id && p.name === "My lead");
+    assert.equal(renamedCodexAfter.model, "gpt-6.3-astra", "r2 M2: renamed Lead - Codex with built-in ID untouched");
+    assert.equal(renamedGeminiAfter.model, "gemini-4-hydrogen-medium", "r2 M2: renamed Lead - Gemini with built-in ID untouched");
+  } finally {
+    env.cleanup();
   }
 });

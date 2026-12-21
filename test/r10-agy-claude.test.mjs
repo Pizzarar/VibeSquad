@@ -223,17 +223,18 @@ test(
   withEnv(async () => {
     const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW });
     const caps = cappedFamilies(u);
-    for (const roleKey of ["lead", "brainstorm"]) {
-      assert.equal(roleSpawnProfile(roleKey, { caps: [...caps, A] }).route.provider, "codex");
+    // idea-3109: Lead heads on direct Claude (Opus -> Sol -> Neon); Brainstorm still heads on Gemini.
+    for (const [roleKey, head] of [["lead", C], ["brainstorm", A]]) {
+      assert.equal(roleSpawnProfile(roleKey, { caps: [...caps, head] }).route.provider, "codex", roleKey);
       const rp = roleSpawnProfile(roleKey, { caps });
-      assert.equal(rp.profile.provider, A, roleKey);
-      assert.equal(rp.route.provider, A, roleKey);
+      assert.equal(rp.profile.provider, head, roleKey);
+      assert.equal(rp.route.provider, head, roleKey);
       assert.ok(!rp.route.walk.includes(AGY_CLAUDE_FAMILY), `${roleKey} walk must exclude agy-claude`);
     }
     const h = harness({ usageProviders: u });
     try {
       const lead = await h.spawn({ provider: C }, { labels: LABELS("lead", { role: "lead" }) });
-      assert.equal(lead.config.provider, A);
+      assert.equal(lead.config.provider, C);
       assert.doesNotMatch(lead.labels[ROUTE_LABEL], /family=agy-claude/);
 
       const buddy = await h.spawn({ provider: C }, { labels: LABELS("Brainstorm", { role: "brainstorm" }) });
@@ -570,7 +571,7 @@ test(
   }),
 );
 
-// Case 14 (R10 review gap 3 + fu1): callerFamily fix (agent-duties.ts ~2497) treats a bare Claude id inherited by a Gemini
+// Case 14 (R10 review gap 3 + fu1; idea-3109: on the Gemini Lead profile since Lead now heads on Claude): callerFamily fix (agent-duties.ts ~2497) treats a bare Claude id inherited by a Gemini
 // spawn as foreign (callerFamily=antigravity-cli), not agy-claude, so Lead keeps an explicit thinkingOptionId
 // that differs from the tierA-invariant top-tier rung default ("high").
 test(
@@ -580,10 +581,10 @@ test(
     try {
       const out = await h.spawn(
         { provider: A, model: "claude-opus-5-5", thinkingOptionId: "low" },
-        { labels: LABELS("Lead", { role: "lead", stakes: "tierA-invariant" }) },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "tierA-invariant" }) },
       );
       assert.equal(out.config.provider, A);
-      assert.equal(out.config.model, "gemini-4-hydrogen-low");
+      assert.equal(out.config.model, "gemini-4-neon", "idea-3109: Lead on Gemini is Neon (hydrogen only via an explicit owner pin)");
       assert.equal(out.config.thinkingOptionId, "low", "caller effort 'low' kept instead of overwritten by tierA top rung 'medium'");
     } finally {
       h.stop?.();

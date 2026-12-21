@@ -495,13 +495,13 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
   // Matching profile preserves staged model, effort, and mode:
   assert.deepEqual(
     handoffDraft.handoffSpawnOverrides(leadProfile, "default", draft, "Lead - Gemini"),
-    { model: "gemini-4-carbon", modeId: "plan", thinkingOptionId: "high" },
+    { model: "gemini-4-carbon", modeId: "plan", thinkingOptionId: "high", labels: {} },
   );
 
   // Switching to a different profile inside HandoffModal drops the previous profile's staged model/effort:
   assert.deepEqual(
     handoffDraft.handoffSpawnOverrides(otherProfile, "default", draft, "Lead - Gemini"),
-    { model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high" },
+    { model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high", labels: {} },
   );
 
   // Verify AgentDrawer, HandoffModal, and paseo.ts wire model + thinkingOptionId end-to-end:
@@ -514,9 +514,8 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
   const handoffModalSrc = readFileSync(resolve(ROOT, "src", "HandoffModal.tsx"), "utf8");
   assert.match(handoffModalSrc, /handoffSpawnOverrides\(/, "HandoffModal applies handoffSpawnOverrides");
   const paseoSrc = readFileSync(resolve(ROOT, "src", "paseo.ts"), "utf8");
-  assert.match(
-    paseoSrc,
-    /runnerSpawn\(\{\s*config:\s*\{[\s\S]*?thinkingOptionId:\s*req\.thinkingOptionId/,
-    "spawnTeamAgent forwards req.thinkingOptionId to runnerSpawn",
-  );
+  assert.match(paseoSrc, /runnerSpawn\(runnerSpawnRequest\(req\)\)/, "spawnTeamAgent sends the shared runner spawn body");
+  const { runnerSpawnRequest } = await import("../src/spawn-env.ts");
+  assert.equal(runnerSpawnRequest({ provider: "gemini", thinkingOptionId: "high" }).config.thinkingOptionId, "high",
+    "runnerSpawnRequest forwards req.thinkingOptionId to runnerSpawn");
 });

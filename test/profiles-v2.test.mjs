@@ -34,11 +34,9 @@ const USER_PROFILES = FIXTURE_DATA.profiles;
 // The routing oracle reads the file as the server sees it after the N1 load-time migration (gemini-4-argon -> gemini-4-neon,
 // server/profiles.mjs migrateRetiredProfileModels); the raw fixture stays the v2-migration input.
 const LIVE_PROFILES = USER_PROFILES.map(p => {
-  const model = p.name === "Lead - Gemini"
-    ? "gemini-4-hydrogen-medium"
-    : p.name === "Pre-check - Flash"
-      ? "gemini-4-hydrogen-low"
-      : migrateModelId(p.model);
+  const model = p.name === "Pre-check - Flash"
+    ? "gemini-4-hydrogen-low"
+    : migrateModelId(p.model);
   return {
     ...p,
     model,
@@ -623,17 +621,20 @@ test("R2 upgrades saved worker defaults without reordering custom provider lists
   assert.deepEqual(review.providers, ["claude", "antigravity-cli"]);
 });
 
-test("v2 coordinator defaults upgrade to Gemini first without reordering custom providers", () => {
-  for (const key of ["lead", "brainstorm"]) {
+test("v2 coordinator defaults upgrade to registry order without reordering custom providers", () => {
+  for (const [key, expected, priorList, customList] of [
+    ["lead", [C, "codex", A], [[C, A, O], [C, A, "codex", O], [C, A], [A, C], [A, "codex", C]], [[C], [A, C, O], [O, C, A], [C, A, "codex"]]],
+    ["brainstorm", [A, "codex", C], [[C, A, O], [C, A, "codex", O], [C, A], [A, C]], [[C], [A, C, O], [O, C, A], [C, "codex", A]]],
+  ]) {
     const load = providers => normalizeRoles({ [key]: { providers, prompt: "my prompt" } })[key];
-    for (const prior of [[C, A, O], [C, A, "codex", O], [C, A], [A, C]]) {
+    for (const prior of priorList) {
       const upgraded = load(prior);
-      assert.deepEqual(upgraded.providers, [A, "codex", C]);
+      assert.deepEqual(upgraded.providers, expected, `${key} prior ${prior}`);
       assert.equal(upgraded.prompt, "my prompt");
       assert.deepEqual(load(upgraded.providers), upgraded);
     }
-    for (const custom of [[C], [A, C, O], [O, C, A], [C, "codex", A]]) {
-      assert.deepEqual(load(custom).providers, custom);
+    for (const custom of customList) {
+      assert.deepEqual(load(custom).providers, custom, `${key} custom ${custom}`);
     }
   }
 });

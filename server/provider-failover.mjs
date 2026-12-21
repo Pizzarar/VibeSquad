@@ -1110,17 +1110,27 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const stakesLadder = stakesTier(opts.stakes) ? loadStakesLadder() : null;
   const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   const review = legacyProfileRoleKey === "review" || legacyProfileRoleKey === "ux-review";
-  const targetModel = p => migrateProviderModelId(p.provider,
-    (stakesLadder && resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder, review }).model) || p.model);
+  const stakesRouteFor = p => stakesLadder
+    ? resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder, review, role: legacyProfileRoleKey, routingModes: checkOpts.routingModes })
+    : null;
+  const targetModel = p => migrateProviderModelId(p.provider, stakesRouteFor(p)?.model || p.model);
+  // idea-3109 r6 M1: a caller's explicit model pin on the requested profile's own provider is governed by explicit
+  // eligibility (only `off` blocks), not by the automatic stakes-ladder rung.
+  const explicitModel = opts.explicitModel ? migrateProviderModelId(stored.provider, opts.explicitModel) : "";
   const blocked = p => {
+    if (explicitModel && p === profile) return isModelHardDisabled(p.provider, explicitModel, checkOpts);
+    const sr = stakesRouteFor(p);
+    if (sr?.ineligible) return true;
     const model = targetModel(p);
+    // idea-3109 r6 H1: a ladder rung replaces the saved model at launch, so the launch model's mode governs.
+    if (sr?.apply && sr.model && model !== p.model) return isModelAutoDisabled(p.provider, model, checkOpts);
     return isProfileDisabled(p, checkOpts) || (model !== p.model && isModelAutoDisabled(p.provider, model, checkOpts));
   };
   const cheapCaps = extractUsageList(usageProviders).filter(isCheapModelCapUsage).map(entry => entry.id);
   const available = (p, model = p.model) => availableCheapModel(p.provider, model, p.thinkingOptionId, {
     advertisedModels: advertisements, caps: cheapCaps, routingModes: checkOpts.routingModes,
   }) !== null;
-  const primaryModel = opts.requestedModel || targetModel(profile);
+  const primaryModel = opts.requestedModel || explicitModel || targetModel(profile);
   const unavailable = !available(profile, primaryModel);
   const primary = spawnFamily(profile.provider, primaryModel);
   const regionBlockedModel = [profile.model, targetModel(profile)].find(isRegionGated);
@@ -1150,10 +1160,26 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     lookupProfileInList(name, effectiveProfiles) ||
     lookupProfileInList(name, defaultPool) ||
     lookupProfileInList(name, BUILTIN_FALLBACK_PROFILES);
-  const push = candidate => {
-    if (!candidate?.name || seen.has(candidate.name)) return;
+  const push = (candidate, fallback = null) => {
+    if (!candidate?.name) return;
+    // idea-3109 r6 H1: an ineligible saved profile must not hide the shipped same-name profile (another model).
+    if (seen.has(candidate.name)) {
+      const shipped = fallback ?? (candidate.name === profile.name && candidate !== stored ? candidate : null);
+      const key = shipped && `${shipped.name}\u0000${migrate(shipped).model}`;
+      if (shipped && candidate.name === profile.name && migrate(shipped).model !== profile.model && !seen.has(key)) {
+        seen.add(key);
+        candidates.push({ candidate: shipped, fallback: null });
+      }
+      return;
+    }
     seen.add(candidate.name);
-    candidates.push(candidate);
+    candidates.push({ candidate, fallback: fallback && fallback !== candidate && fallback.model !== candidate.model ? fallback : null });
+  };
+  const builtinFallbackFor = stored => {
+    if (!stored?.name) return null;
+    const builtin = lookupProfileInList(stored.name, defaultPool) || lookupProfileInList(stored.name, BUILTIN_FALLBACK_PROFILES);
+    return builtin && builtin !== stored && builtin.provider === stored.provider && builtin.role === stored.role && builtin.model !== stored.model
+      ? builtin : null;
   };
 
   const curFamily = normalizeProviderFamily(profile.provider);
@@ -1166,14 +1192,19 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       const candidate = coordinatorProfileForProvider(profile.role, provider, opts);
       if (!candidate) continue;
       const stored = lookup(candidate.name);
-      push(stored?.provider === candidate.provider && stored.role === candidate.role ? stored : candidate);
+      if (stored?.provider === candidate.provider && stored.role === candidate.role) {
+        push(stored, candidate);
+      } else {
+        push(candidate);
+      }
     }
   } else {
-    push(lookup(counterpartProfileName(profile.name)));
-    for (const name of ROLE_FAILOVER_CHAINS[profile.name] || []) push(lookup(name));
+    const pushStored = c => push(c, builtinFallbackFor(c));
+    pushStored(lookup(counterpartProfileName(profile.name)));
+    for (const name of ROLE_FAILOVER_CHAINS[profile.name] || []) pushStored(lookup(name));
     for (const p of effectiveProfiles) {
       if (p?.role === profile.role && (LEGACY_PROFILE_ROLES[p.name] ?? p.role) === legacyProfileRoleKey && (normalizeProviderFamily(p.provider) !== curFamily || regionBlocked || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
-        push(lookup(p.name));
+        pushStored(lookup(p.name));
       }
     }
   }
@@ -1190,40 +1221,45 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     || (!forcedTier && !coordinator && sourceFits?.length && sourceFits.every(cheapFit));
   const choices = [{ pool: primary, model: regionBlockedModel ?? profile.model, quota: check, profile }];
   const exclusions = {};
-  for (const storedCandidate of candidates) {
-    const cand = migrate(storedCandidate);
-    if (!cand.provider || manualOnly.has(cand.name)) continue;
+  const evaluateCandidate = rawCandidate => {
+    const cand = migrate(rawCandidate);
+    if (!cand.provider || manualOnly.has(cand.name)) return { skip: true };
     const row = registryRow(cand.model);
-    const routed = mechanicalLadder && resolveStakesRoute(cand.provider, cand, opts.stakes, false, { ladder: mechanicalLadder });
+    const routed = mechanicalLadder && resolveStakesRoute(cand.provider, cand, opts.stakes, false, { ladder: mechanicalLadder, role: legacyProfileRoleKey, routingModes: checkOpts.routingModes });
     const model = migrateProviderModelId(cand.provider, routed?.model ?? cand.model);
     const modelRow = registryRow(model);
-    if (isRegionGated(row) || isRegionGated(modelRow)) {
-      exclusions[cand.name] = "region-blocked";
-      continue;
-    }
+    if (isRegionGated(row) || isRegionGated(modelRow)) return { name: cand.name, exclusion: "region-blocked" };
     const fits = modelRow?.bestRoles.filter(model === cand.model ? roleFit : () => true);
     const eligible = !modelRow || (modelRow.status === "active" && (cheapOnly ? fits.some(cheapFit)
       : coordinator || forcedTier === "top" || fits.some(allowedBelowTop)));
     if (!eligible || (row && (row.status !== "active" || !row.bestRoles.some(roleFit)))) {
-      exclusions[cand.name] = "inactive-or-role";
-      continue;
+      return { name: cand.name, exclusion: "inactive-or-role" };
     }
     const target = model === cand.model ? cand : { ...cand, model, thinkingOptionId: routed?.effort ?? cand.thinkingOptionId };
-    if (!available(target, targetModel(target))) {
-      exclusions[cand.name] = "model-unavailable";
-      continue;
-    }
-    if (skipCandidate?.(target) || blocked(target)) {
-      exclusions[cand.name] = "excluded-or-disabled";
-      continue;
-    }
+    if (!available(target, targetModel(target))) return { name: cand.name, exclusion: "model-unavailable" };
+    if (skipCandidate?.(target) || blocked(target)) return { name: cand.name, exclusion: "excluded-or-disabled" };
     const pool = spawnFamily(target.provider, target.model);
-    choices.push({
-      pool, model, profile: target, quota: poolQuota(pool, usageProviders, checkOpts),
-      late: coordinator && modelRow?.lateFor?.includes(profile.role),
-    });
+    return {
+      choice: {
+        pool, model, profile: target, quota: poolQuota(pool, usageProviders, checkOpts),
+        late: coordinator && modelRow?.lateFor?.includes(profile.role),
+      },
+    };
+  };
+  for (const { candidate: storedCandidate, fallback } of candidates) {
+    let res = evaluateCandidate(storedCandidate);
+    if (res.exclusion && fallback) {
+      const fb = evaluateCandidate(fallback);
+      if (fb.choice) res = fb;
+    }
+    if (res.skip) continue;
+    if (res.exclusion) {
+      exclusions[res.name] = res.exclusion;
+      continue;
+    }
+    choices.push(res.choice);
   }
-  const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, useScores: false, exclusions });
+  const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, useScores: false, useOwnerChain: true, exclusions });
   if (!pick) {
     // Keep quota-blocked profiles for the review wait path.
     if (unavailable) exclusions[profile.name] = "model-unavailable";

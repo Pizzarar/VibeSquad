@@ -83,7 +83,7 @@ test("legacy names and aliases use findProfile and label the resolved profile", 
   for (const [asked, label, role = "worker"] of [
     ["Implement - Sonnet", "Implement - Sonnet"],
     ["Review - Gemini", "Review - Gemini"],
-    ["Lead", "Lead - Gemini", "lead"],
+    ["Lead", "Lead - Claude", "lead"],
     ["lead", "lead", "lead"],
     ["Lead - Claude", "Lead - Claude", "lead"],
     ["Builder - Gemini", "Lead - Gemini", "lead"],
@@ -122,8 +122,8 @@ test("a Buddy spawns its lane lead by the lead ROLE (profile 'lead'), labelled l
     assert.equal(creates[0].labels.profile, "lead");
     assert.equal(creates[0].labels.role, "lead");
     assert.equal(creates[0].labels.lead, "feat");
-    assert.equal(creates[0].config.provider, "antigravity-cli");
-    assert.equal(creates[0].config.model, "gemini-4-hydrogen-medium");
+    assert.equal(creates[0].config.provider, "claude");
+    assert.equal(creates[0].config.model, "claude-opus-5-5");
     assert.equal(creates[0].config.thinkingOptionId, "medium");
   }
   {

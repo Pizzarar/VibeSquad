@@ -2,7 +2,7 @@ import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
-import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { leadContextNote } from "../lead-thresholds.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
@@ -56,7 +56,7 @@ import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
-import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
+import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadCodexDefault, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
@@ -152,6 +152,7 @@ import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } 
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
+import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, reportsFailure, reviewTurnText, reviewVerdict, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
@@ -733,6 +734,14 @@ function profilesFilePath(): string {
   return path.join(baseDir(), "profiles.json");
 }
 
+/** idea-3109 r15 H2: stored profile -> its saved model as on disk (retired ids migrated), before Lead default upgrades. */
+const SAVED_PROFILE_MODEL = new WeakMap<object, string>();
+/** The model a stored profile was saved with (a caller echoing it is no owner pin). */
+export function savedProfileModelOf(profile: StoredProfile | null | undefined): string {
+  if (!profile) return "";
+  return SAVED_PROFILE_MODEL.get(profile) ?? String(profile.model ?? "");
+}
+
 export function loadStoredProfiles(): StoredProfile[] {
   for (const candidate of [
     profilesFilePath(),
@@ -751,7 +760,10 @@ export function loadStoredProfiles(): StoredProfile[] {
     // gemini-4-argon) reads as its replacement even before server/profiles.mjs loadProfiles() rewrites the file.
     if (list.length > 0) {
       const normalized = list.map((p: any) => (p && typeof p === "object" ? { ...p, role: deriveRole(p.name, p.role), model: migrateModelId(p.model) } : p)) as StoredProfile[];
+      // idea-3109 r15 H2: remember the saved model before the cosmetic Lead upgrades below rewrite the in-memory copy.
+      for (const p of normalized) if (p && typeof p === "object") SAVED_PROFILE_MODEL.set(p, String(p.model ?? ""));
       upgradeLeadGeminiDefault(normalized);
+      upgradeLeadCodexDefault(normalized);
       upgradePrecheckFlashDefault(normalized);
       return normalized;
     }
@@ -784,8 +796,8 @@ export function matchStoredProfile(
   if (mappedHint) {
     const exact = list.find((p) => p.name === mappedHint || p.name.toLowerCase() === mappedHint.toLowerCase() || (p.id && p.id === mappedHint));
     if (exact) return { profile: exact, explicit: true };
-    const sonnetCoordinator = (["lead", "brainstorm"] as const).some((role) =>
-      defaultClaudeCoordinatorProfile(role).toLowerCase() === mappedHint.toLowerCase());
+    // Shipped Claude coordinators (Sonnet and Claude labels) resolve from the pack whatever the current default Lead is.
+    const sonnetCoordinator = isShippedClaudeCoordinatorProfile(mappedHint);
     // spawn_worker can resolve a legacy review from the pack even when a stored profile list omits it.
     const legacyReview = Boolean(legacyProfileRole(mappedHint)) && isReviewRole(mappedHint);
     if (!customProfilesPassed && (!process.env.VIBESQUAD_PROFILES_PATH || sonnetCoordinator || legacyReview)) {
@@ -2874,6 +2886,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const mid = legacyReviewMidRung(profile.provider, profile.model, labels.stakes);
         if (mid) profile = { ...profile, model: mid.model, thinkingOptionId: mid.effort };
       }
+      // idea-3109 r15 H3: the Lead Hydrogen guard covers the post-create patch too, so a saved Hydrogen Lead profile never
+      // writes gemini-4-hydrogen-* onto a Lead unless the owner pinned it (route override).
+      const leadFix = leadHydrogenGuard({
+        lead: [labels.role, profile.role, legacyProfileRole(hint)?.role].includes("lead") && !isReviewRole(hint) && !isReviewRole(profile.name),
+        model: profile.model,
+        // r16 H1: only the hook-stamped owner pin (LEAD_PIN_LABEL), never a request-supplied route override label.
+        ownerPins: [labels[LEAD_PIN_LABEL]],
+      });
+      if (leadFix) profile = { ...profile, model: leadFix.model, thinkingOptionId: leadFix.effort };
       let diffs = profileFieldDiffs(actual, profile);
       // R10: one runner provider, two quota families (antigravity-cli runs Gemini and agy-claude): a family clash is a
       // provider clash (refuse, as for any off-route provider), never a model patch that silently swaps the quota family.
@@ -3172,6 +3193,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const next: any = { ...config };
         let nextReqLabels: Labels | undefined = rawReqLabels ? { ...rawReqLabels } : undefined;
         let failoverProfileName = "";
+        /** idea-3109 r16 H3: the profile a live failover moved off (first hop), recorded on a Lead as vs.failover-from. */
+        let failoverOriginName = "";
 
         const explicitRole =
           rawRole === "lead"
@@ -3200,6 +3223,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let routeLane = callerLane || env?.VS_LANE || "";
         let profileMatch = matchStoredProfile(profileHint, provider, title, explicitRole || titleRole || "worker", undefined, routeLane);
         let matchedProfile = profileMatch?.profile ?? null;
+        /** The saved profile model before failover / stakes rewrites (idea-3109 r14: never an owner pin by itself). */
+        const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, savedProfileModelOf(matchedProfile));
 
         st.mark("match-profile");
         slots.refresh();
@@ -3213,6 +3238,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const configuredCallerModel = callerSetModel ? String(config.model ?? "").trim() : "";
         const callerSelection = splitProviderModel(provider, config.model);
         const rawCallerModel = callerSetModel ? migrateProviderModelId(callerSelection.provider, callerSelection.model) : "";
+        // idea-3109 r15 H2: a caller model equal to the saved profile's model (raw, or its migrated in-memory copy) is an
+        // echo, not an owner pin: it resolves exactly like omitting it.
+        const echoesSavedModel = Boolean(rawCallerModel && matchedProfile) && [
+          savedProfileModel, migrateProviderModelId(matchedProfile?.provider, matchedProfile?.model ?? ""),
+        ].includes(rawCallerModel);
+        const ownerCallerModel = echoesSavedModel ? "" : rawCallerModel;
         /** The name the caller asked for, before any failover relabel (the `legacy-name` metric + shadow check key on it). */
         const requestedProfileName = String(profileHint ?? "").trim();
 
@@ -3226,7 +3257,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
+        // idea-3109 r16 H1 / r18 H1: request-supplied Lead routing intent is an owner pin only on the owner path (no agent
+        // caller) or from the Squad's Overlord. Resolved once, shared by the pre-failover pin check and the final guard.
+        let leadPinTrustedMemo: Promise<boolean> | null = null;
+        const leadPinTrustedNow = () => (leadPinTrustedMemo ??= (async () => {
+          const c: any = reviewCaller ? await reviewCaller().catch(() => null) : { kind: "owner" };
+          return Boolean(c) && (c.kind !== "agent" || c.overlord === true);
+        })());
         const spawnRoles = requestedProfileName && !profileMatch?.explicit ? liveRoles(loadStoredProfiles()) : undefined;
+        // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
+        // (role-route, stakes ladder, failover cheapOnly) would land on gemini-helium / gemini-4-hydrogen-low or Haiku.
+        if (normalizeStakes(stakesRaw) === "mechanical" && (
+          explicitRole === "lead" || titleRole === "lead" || matchedProfile?.role === "lead" ||
+          legacyProfileRole(requestedProfileName)?.role === "lead" || roleNameHit(requestedProfileName, spawnRoles)?.key === "lead"
+        )) stakesRaw = "normal";
         // A config hint cannot hide the Review profile persisted from labels or env.
         const reviewHint = (n?: string) => Boolean(n && (isReviewRole(n) || (spawnRoles && isReviewRole(n, { roles: spawnRoles }))));
         const matchedReview = [requestedProfileName, matchedProfile?.name, matchedProfile?.roleKey].some(reviewHint);
@@ -3305,6 +3349,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           availableSpawnModel(callerSelection.provider, rawCallerModel, config.thinkingOptionId) === null;
         let legacySpill: any;
         let legacyFailedOver = false;
+        /** idea-3109 r6/r7: the caller's explicit model pin that failover judged by explicit eligibility (only `off` blocks). */
+        let explicitModelPin = "";
+        let admittedModelPin = "";
         let roleRoute: {
           refusal?: Error;
           profile: any;
@@ -3677,6 +3724,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerPm = splitProviderModel(config.provider, config.model);
           const matchedPm = splitProviderModel(matchedProfile.provider, matchedProfile.model);
           const fuzzyOnCallerProvider = !callerPm.provider || callerPm.provider === matchedPm.provider;
+          // idea-3109 r10b M1: caller model pins on a named profile apply to Lead profiles only; any other named
+          // profile (e.g. Worker - Opus) keeps the profile's own model and the field=model override audit.
+          // idea-3109 r18 H1: a staged picker choice (vs.route-override from the handoff drawer) is the owner's Lead pin even
+          // when it equals the saved model; admit it here (owner / Overlord caller only, as the final guard) so failover
+          // judges it by explicit eligibility (manual-only allowed, off refused) instead of dropping it for another family.
+          const overridePm = routeOverride?.model ? splitProviderModel(routeOverride.provider || callerPm.provider, routeOverride.model) : null;
+          const overrideOnMatched = matchedProfile.role === "lead" && !reviewSpawn && overridePm?.model &&
+            (!overridePm.provider || overridePm.provider === matchedPm.provider) && await leadPinTrustedNow()
+            ? migrateProviderModelId(matchedPm.provider, overridePm.model) : "";
+          const leadPinModel = ownerCallerModel || overrideOnMatched;
+          const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (callerPm.provider === matchedPm.provider || overrideOnMatched) &&
+            spawnFamily(matchedProfile.provider, leadPinModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
+            !isForeignModel(matchedProfile.provider, leadPinModel) ? leadPinModel : "";
+          // idea-3109 r7/r8 M1: an explicit pin on an `off` model is refused before catalog availability and before
+          // failover, never swapped to another family even when the catalog omits that model.
+          if (callerModelOnMatched && !legacyReviewPinned && (wasExplicit || fuzzyOnCallerProvider)) {
+            const pinMode = effectiveModelMode(matchedProfile.provider, callerModelOnMatched);
+            if (pinMode === "off") {
+              const pinPool = spawnFamily(matchedProfile.provider, callerModelOnMatched);
+              const reason = effectiveProviderMode(pinPool) === "off" ? "provider-disabled" : "model-disabled";
+              throw routingModeRefusal(requestedProfileName || matchedProfile.name, `${pinPool}/${callerModelOnMatched}`, reason, "off");
+            }
+          }
+          // idea-3109 r6 M1: an explicit, available model pin on the matched profile's own provider is judged by
+          // explicit eligibility, so the automatic stakes-ladder rung cannot fail it over to another family.
+          if (callerModelOnMatched && (overrideOnMatched === callerModelOnMatched
+            ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, config.thinkingOptionId) !== null
+            : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
@@ -3700,11 +3775,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             // idea-1517 M3: an old review name never fails over (soft or hard) into the writer's family. Past only the soft
             // line it stays on its own non-writer family (soft line = no wait); hard-capped with no other family = waits below.
             const writerFams = reviewSpawn && isReviewRole(matchedProfile.name) ? (reviewWriter?.families ?? []) : [];
+            // idea-3109 r6 H1: an automatic pick of a legacy shipped Lead model is judged as the current shipped model, so
+            // failover eligibility (off / manual-only) sees the model that will launch. Same conditions as applyLeadGuard.
+            if (matchedProfile.role === "lead" && !reviewSpawn && (nextReqLabels ?? reqLabels)[LEAD_PROFILE_AUTO_LABEL] === "1" &&
+                (nextReqLabels ?? reqLabels)[LEAD_PROFILE_OWNER_LABEL] !== "1" && await leadPinTrustedNow()) {
+              const bareSaved = String(matchedProfile.model ?? "").split("/").pop();
+              const pinned = [routeOverride?.model, ownerCallerModel].some((q) => String(q ?? "").split("/").pop() === bareSaved);
+              const curShipped = pinned ? "" : currentShippedLeadModel(matchedProfile);
+              if (curShipped) matchedProfile = { ...matchedProfile, model: String(matchedProfile.model).includes("/") ? `${String(matchedProfile.model).split("/").slice(0, -1).join("/")}/${curShipped}` : curShipped };
+            }
             const fo = resolveProfileWithFailover(matchedProfile, loadStoredProfiles(), usageList, {
               lane: routeLane,
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name, slots, modality: config.modality ?? reqLabels.modality,
+              ...(explicitModelPin ? { explicitModel: explicitModelPin } : {}),
               ...(fuzzyOnCallerProvider && unavailableCallerModel &&
                 (!wasExplicit || normalizeStakes(stakesRaw) !== "normal" || reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE)
                 ? { requestedModel: rawCallerModel } : {}),
@@ -3727,6 +3812,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             if (fo.failedOver && fo.profile) {
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
+              if (!failoverOriginName) failoverOriginName = String(matchedProfile?.name ?? "");
               matchedProfile = fo.profile;
               legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
@@ -3746,6 +3832,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               reqLabels.profile = fo.profile.name;
             } else if (fo.profile) {
               matchedProfile = fo.profile;
+            }
+            // idea-3109 r7/r8 H1 + r9 M1: failover admitted the caller's explicit pin (e.g. a Lead handoff carrying the
+            // shipped Sol fallback); keep the saved profile's original model intact for audit comparisons (kept=caller)
+            // and apply the admitted pin to the launch configuration below.
+            if (!fo.failedOver && explicitModelPin && matchedProfile && profileMatch &&
+              migrateProviderModelId(matchedProfile.provider, matchedProfile.model) !== explicitModelPin) {
+              admittedModelPin = explicitModelPin;
             }
           }
         }
@@ -3994,9 +4087,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           beforeConfiguredSpawns.set(`${title}::${cwd}`, now);
           if (reqAgentId) beforeConfiguredSpawns.set(reqAgentId, now);
+          const effectiveProfile = admittedModelPin && matchedProfile.role === "lead" && !legacyFailedOver && !roleRoute && !legacyReviewMid
+            ? { ...matchedProfile, model: admittedModelPin }
+            : matchedProfile;
           // An explicitly named profile wins over the caller's provider/model/mode/thinking.
-          const diffs = profileFieldDiffs(config, matchedProfile);
-          const want = splitProviderModel(matchedProfile.provider, matchedProfile.model);
+          const diffs = profileFieldDiffs(config, effectiveProfile);
+          const want = splitProviderModel(effectiveProfile.provider, effectiveProfile.model);
           const callerPm = splitProviderModel(config.provider, config.model);
           const providerSwapped = !!want.provider && want.provider !== callerPm.provider;
           // A swapped provider can't keep the caller's model/mode/thinking: they belong to the old one.
@@ -4052,6 +4148,40 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // idea-3109 r14 H1 + r15: the one resolver check for Lead / One Chat (every entry point lands here: Start Overlord desktop
+        // and phone, handoff and One Chat successors, role names, stakes=mechanical). gemini-4-hydrogen-* launches only on an
+        // explicit owner pin: a route override, or a caller model that is not just an echo of the saved profile's own model;
+        // then exactly the pinned model launches (M1). Runs before the route stamp (M2) and again before launch.
+        const leadSpawn = [explicitRole, titleRole, role, matchedProfile?.role, legacyProfileRole(requestedProfileName)?.role]
+          .includes("lead");
+        // idea-3109 r16 H1: request-supplied routing intent (route override, caller model) counts as an owner pin only on the
+        // owner path (no agent caller) or the Squad's Overlord. A Buddy-spawned Lead resolves like an unpinned one.
+        const leadGuardOn = (leadSpawn || roleRoute?.route?.role === "lead") && !reviewSpawn;
+        const leadPinTrusted = leadGuardOn ? await leadPinTrustedNow() : true;
+        const leadOwnerPins = leadPinTrusted ? [routeOverride?.model, ownerCallerModel] : [];
+        const leadPinEffort = leadPinTrusted && !derivedFields.includes("thinking") ? String(config.thinkingOptionId ?? "").trim() : "";
+        const applyLeadGuard = () => {
+          // idea-3109 r5 H1: an automatic pick (trusted vs.profile-auto, no owner marker, no owner pin on the model) of a
+          // legacy shipped Lead model runs the current shipped model; the saved effort stays. Migration never reaches an
+          // effort-edited record, so the pick resolves it.
+          if (leadGuardOn && leadPinTrusted && next.model) {
+            const l = nextReqLabels ?? reqLabels;
+            const bare = String(next.model).split("/").pop();
+            if ((l[LEAD_PROFILE_AUTO_LABEL] === "1" || failoverOriginName) && l[LEAD_PROFILE_OWNER_LABEL] !== "1" && !leadOwnerPins.some((p) => String(p ?? "").split("/").pop() === bare)) {
+              const cur = currentShippedLeadModel({ ...(matchedProfile ?? {}), name: String(matchedProfile?.name ?? l.profile ?? ""), model: bare });
+              if (cur) { next.model = String(next.model).includes("/") ? `${String(next.model).split("/").slice(0, -1).join("/")}/${cur}` : cur; changed = true; }
+            }
+          }
+          const fix = leadHydrogenGuard({
+            lead: leadGuardOn, model: next.model, effort: next.thinkingOptionId, ownerPins: leadOwnerPins, pinEffort: leadPinEffort,
+          });
+          if (!fix) return false;
+          next.model = fix.model;
+          next.thinkingOptionId = fix.effort;
+          changed = true;
+          return true;
+        };
+
         /** P5c: the tier the route resolved to, stamped as the `tier` label below. */
         let stampTier = "";
         // Routing by stakes (PLAN_ROUTING_BY_STAKES R1/R2): applied for the provider the spawn ended up on after
@@ -4079,13 +4209,22 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // Direct, hosted and runner-native routes can share model IDs without sharing model overrides.
           const crossesHostedRoute = HOSTED_POOLS.some(([id, { runner, direct }]) =>
             (finalFamily === runner && modelFamily === direct) || (finalFamily === direct && modelFamily === id));
-          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute ? "" : rawModel;
+          // idea-3109 r16 M1: the ladder keeps only an owner pin (r15 H2 echo rule): an echo of the saved profile's model (an
+          // effort-edited, unmigrated Astra Lead - Codex) resolves like omission. rawModel still names the caller's family.
+          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute ? "" : ownerCallerModel;
           const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value
           // equal to the route's own pick (brainstorm/lead-handoff respawns pass the role route's model + effort, and their
           // labels never reach this hook) changes nothing, so it is not counted as explicit. Old names: unchanged (stakes only).
           const ladderActive = Boolean(roleRoute) || stakesOn;
+          // idea-3109 r8 M1: an owner pin on an `off` model refuses (MODEL_DISABLED) before catalog availability; the
+          // stakes ladder never swaps it for its own rung. Role routes judge their pins in resolveRoute.
+          if (!roleRoute && stakesOn && sameProvider && callerModel && callerModel === ownerCallerModel &&
+              effectiveModelMode(finalFamily, callerModel) === "off") {
+            const reason = effectiveProviderMode(finalFamily) === "off" ? "provider-disabled" : "model-disabled";
+            throw routingModeRefusal(requestedProfileName || matchedProfile?.name || "spawn", `${finalFamily}/${callerModel}`, reason, "off");
+          }
           const keepModel =
             ladderActive && sameProvider && !roleRoute?.explicitCapped && Boolean(callerModel) &&
             availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
@@ -4117,7 +4256,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 model: undefined as string | undefined,
                 effort: undefined as string | undefined,
               }
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn });
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, routingModes: readRoutingModes() });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
@@ -4142,6 +4281,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const walkedPast = Boolean(roleRoute && !roleRoute.override && roleRoute.route.reasons.includes("failover"));
           const baseReason = route.reason === "default" && failoverProfileName ? "failover" : route.reason;
           const reason = roleRoute?.route?.reasons.includes("review-coverage") ? "review-coverage" : walkedPast && /^explicit/.test(baseReason) ? `${baseReason}+failover` : baseReason;
+          // idea-3109 r15 M2: the stamp (and its shadow replay check) names the model the guard launches.
+          applyLeadGuard();
           // P5c stamps: tier + role from resolveRoute. Old names/aliases: today's walk above decided the route; resolveRoute
           // replays it as a shadow (tier/role stamp, `legacy-name`, `shadow=` on any disagreement). Never the authority.
           let routeTier = "";
@@ -4242,6 +4383,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // idea-3109 r14 H1: last word on the Lead model (run again after the stakes block for routes that skip it).
+        applyLeadGuard();
         const launch = splitProviderModel(next.provider ?? provider, next.model);
         const launchModel = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model
           ? availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: Object.keys(readCappedProviderMap()), routingModes: readRoutingModes() })
@@ -4671,6 +4814,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes)) refuseTierAReviewModel(finalModel);
         if (launchModel === null ||
             (admission.replaceModel && availableSpawnModel(launch.provider, finalModel, next.thinkingOptionId) === null)) {
+          // idea-3109 r8 M1: a model that is turned off refuses as off (MODEL_DISABLED), ahead of catalog availability.
+          const offMode = effectiveModelMode(admission.provider, finalModel);
+          if (offMode === "off") {
+            const reason = effectiveProviderMode(pool) === offMode ? "provider-disabled" : "model-disabled";
+            throw routingModeRefusal(key, `${pool}/${finalModel}`, reason, offMode);
+          }
           throw spillRefusal(requestedProfileName || "spawn", { [launch.provider]: "model-unavailable" }, "model-unavailable");
         }
         if (reqLabels["vs.scheduler-attempt"] && admission.review &&
@@ -4762,7 +4911,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // stakes rewrite. Profile-derived fields and failover hops are automatic.
         const routingMode = effectiveModelMode(admission.provider, finalModel);
         const directPick = !wasExplicit && Boolean(rawCallerModel || routeOverride || provider.includes("/"));
-        const explicitPick = !reqLabels.schedule && (keepCaller ||
+        // idea-3109 r7 M1: the explicit model pin failover judged by explicit eligibility is explicit here too.
+        const pinnedModel = !legacyFailedOver && Boolean(explicitModelPin) &&
+          migrateProviderModelId(admission.provider, finalModel) === explicitModelPin;
+        const explicitPick = !reqLabels.schedule && (keepCaller || pinnedModel ||
           (!legacyFailedOver && !roleRoute?.override?.hopped && (roleRoute?.override || directPick)));
         if (routingMode === "off" || (routingMode === "manual-only" && !explicitPick)) {
           const reason = effectiveProviderMode(pool) === routingMode ? "provider-disabled" : "model-disabled";
@@ -4933,10 +5085,63 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
         }
+        // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
+        // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at
+        // every launch from LEAD_PIN_LABEL, which only this trusted path stamps.
+        // gap 4a: a title-only MCP create (no request labels) still returns the stamped labels.
+        let leadRelabeled = false;
+        if (leadGuardOn) {
+          applyLeadGuard();
+          const launched = String(next.model ?? "");
+          // idea-3109 r17 H2: the mode check above judged finalModel; a guard rewrite since (e.g. Helium -> catalog Hydrogen
+          // fallback -> Neon) must obey Settings too. Never launch an off model; manual-only needs the owner's own pin.
+          if (launched && launched !== finalModel) {
+            const leadMode = effectiveModelMode(admission.provider, launched);
+            const ownerPinned = leadOwnerPins.some((p) => String(p ?? "").split("/").pop() === launched.split("/").pop());
+            if (leadMode === "off" || (leadMode === "manual-only" && !ownerPinned)) {
+              const reason = effectiveProviderMode(pool) === leadMode ? "provider-disabled" : "model-disabled";
+              throw routingModeRefusal(key, `${pool}/${launched}`, reason, leadMode);
+            }
+          }
+          const labelsNow: Labels = { ...(nextReqLabels ?? reqLabels) };
+          let relabel = false;
+          const pinned = isLeadHydrogen(launched) ? launched.split("/").pop() ?? "" : "";
+          if (pinned && labelsNow[LEAD_PIN_LABEL] !== pinned) { labelsNow[LEAD_PIN_LABEL] = pinned; relabel = true; }
+          if (!pinned && LEAD_PIN_LABEL in labelsNow) { delete labelsNow[LEAD_PIN_LABEL]; relabel = true; }
+          // idea-3109 r16 H3: routing provenance. An untrusted caller's (Buddy) vs.profile-auto / vs.failover-from are dropped;
+          // a live failover marks the pick automatic and records the choice it stands in for (an existing value wins; an
+          // automatic default-chain pick invents none), so a successor / Resume re-resolves instead of keeping the fallback.
+          if (!leadPinTrusted) {
+            for (const k of [LEAD_PROFILE_AUTO_LABEL, FAILOVER_FROM_LABEL, LEAD_PROFILE_OWNER_LABEL]) if (k in labelsNow) { delete labelsNow[k]; relabel = true; }
+          }
+          if (failoverOriginName) {
+            if (!labelsNow[FAILOVER_FROM_LABEL] && labelsNow[LEAD_PROFILE_AUTO_LABEL] !== "1" && failoverOriginName !== labelsNow.profile) {
+              labelsNow[FAILOVER_FROM_LABEL] = failoverOriginName;
+              relabel = true;
+            }
+            if (labelsNow[LEAD_PROFILE_AUTO_LABEL] !== "1") { labelsNow[LEAD_PROFILE_AUTO_LABEL] = "1"; relabel = true; }
+            // r18 H2: the launched fallback is not the owner's choice (vs.failover-from carries that).
+            if (LEAD_PROFILE_OWNER_LABEL in labelsNow) { delete labelsNow[LEAD_PROFILE_OWNER_LABEL]; relabel = true; }
+          }
+          const bareLaunched = launched.split("/").pop() ?? "";
+          if (bareLaunched) {
+            for (const k of ["model", "vs.model"]) {
+              if (labelsNow[k] !== undefined && labelsNow[k] !== bareLaunched) { labelsNow[k] = bareLaunched; relabel = true; }
+            }
+            const routeText = String(labelsNow[ROUTE_LABEL] ?? "");
+            const fixedRoute = routeText.replace(/\bmodel=\S+/, `model=${bareLaunched}`);
+            if (fixedRoute !== routeText) { labelsNow[ROUTE_LABEL] = fixedRoute; relabel = true; }
+          }
+          if (relabel) {
+            nextReqLabels = labelsNow;
+            if (config.labels) next.labels = labelsNow;
+            leadRelabeled = changed = true;
+          }
+        }
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || attestedReview || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || leadRelabeled || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || attestedReview || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }

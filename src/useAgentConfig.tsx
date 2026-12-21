@@ -84,7 +84,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     if (staged) {
       // Staging: pick the model for the *target* provider without touching the old agent.
       setModelValue(next);
-      stageSwitch({ ...staged, model: next });
+      stageSwitch({ ...staged, model: next, modelPicked: true }); // idea-3109 r17 H4: an owner pick, not the prefilled model
       return;
     }
     setModelBusy(true);
@@ -330,7 +330,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                   const resolvedEffort = splitThinkingSuffix(resolved).effort ?? (nextEffort || null);
                   setModelValue(resolved);
                   if (staged) {
-                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort });
+                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort, modelPicked: true });
                     return;
                   }
                   if (resolved && resolved !== (agent.model ?? "") && resolved !== modelSubmittedRef.current) {
@@ -412,7 +412,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                   const resolvedEffort = splitThinkingSuffix(resolved).effort ?? (stagedThinking || null);
                   setModelValue(resolved);
                   if (staged) {
-                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort });
+                    stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort, modelPicked: true });
                     return;
                   }
                   if (resolved && resolved !== (agent.model ?? "") && resolved !== modelSubmittedRef.current) {

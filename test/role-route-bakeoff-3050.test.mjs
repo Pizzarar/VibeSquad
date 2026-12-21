@@ -24,21 +24,29 @@ const HERMETIC = { routingModes: {}, caps: [], advertisedModels: {} };
 const TMP = process.env.VS_TEST_TMPDIR || join(process.env.HOME, ".cache", "vs-test-tmp");
 mkdirSync(TMP, { recursive: true });
 
-test("Lever 1: Gemini Lead defaults to gemini-4-hydrogen-medium (medium), keeping explicit overrides and other roles intact", () => {
+test("Lever 1 (updated idea-3109): Lead chain is Opus -> Sol -> Neon, keeping explicit overrides and other roles intact", () => {
   for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
-    const def = resolveRoute({ role: "lead", stakes, ...HERMETIC });
-    assert.deepEqual([def.provider, def.model, def.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"], `default lead/${stakes}`);
-    const agy = resolveRoute({ role: "lead", stakes, explicit: { provider: "antigravity-cli" }, ...HERMETIC });
-    assert.deepEqual([agy.provider, agy.model, agy.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"], `agy lead/${stakes}`);
+    const def = resolveRoute({ role: "lead", lane: "vibesquad", stakes, ...HERMETIC });
+    assert.deepEqual([def.provider, def.model, def.effort], ["claude", "claude-opus-5-5", "medium"], `default lead/${stakes}`);
+    const codex = resolveRoute({ role: "lead", lane: "vibesquad", stakes, ...HERMETIC, caps: ["claude"] });
+    assert.deepEqual([codex.provider, codex.model, codex.effort], ["codex", "gpt-6.2-sol", "medium"], `codex lead/${stakes}`);
+    const agy = resolveRoute({ role: "lead", lane: "vibesquad", stakes, ...HERMETIC, caps: ["claude", "codex"] });
+    assert.deepEqual([agy.provider, agy.model, agy.effort], ["antigravity-cli", "gemini-4-neon", "medium"], `agy lead/${stakes}`);
+    const agyPin = resolveRoute({ role: "lead", stakes, explicit: { provider: "antigravity-cli" }, ...HERMETIC });
+    assert.deepEqual([agyPin.provider, agyPin.model, agyPin.effort], ["antigravity-cli", "gemini-4-neon", "medium"], `agy explicit lead/${stakes}`);
   }
 
-  // Coordinator profile uses gemini-4-hydrogen-medium; Brainstorm stays gemini-4-neon.
+  // Coordinator profiles use Opus / Sol / Neon; Brainstorm stays gemini-4-neon.
   const leadGem = COORDINATOR_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const leadCodex = COORDINATOR_PROFILES.find((p) => p.name === "Lead - Codex");
   const bsGem = COORDINATOR_PROFILES.find((p) => p.name === "Brainstorm - Gemini");
-  assert.deepEqual([leadGem.model, leadGem.thinkingOptionId], ["gemini-4-hydrogen-medium", "medium"]);
+  assert.deepEqual([leadGem.model, leadGem.thinkingOptionId], ["gemini-4-neon", "medium"]);
+  assert.deepEqual([leadCodex.model, leadCodex.thinkingOptionId], ["gpt-6.2-sol", "medium"]);
   assert.deepEqual([bsGem.model, bsGem.thinkingOptionId], ["gemini-4-neon", "medium"]);
 
-  // Explicit overrides to hydrogen-high and helium-high remain reachable.
+  // Explicit overrides to hydrogen-medium, hydrogen-high, and helium-high remain reachable.
+  const medHyd = resolveRoute({ role: "lead", explicit: { provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", effort: "medium" }, ...HERMETIC });
+  assert.deepEqual([medHyd.provider, medHyd.model, medHyd.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"]);
   const highHyd = resolveRoute({ role: "lead", explicit: { provider: "antigravity-cli", model: "gemini-4-hydrogen-high", effort: "high" }, ...HERMETIC });
   assert.deepEqual([highHyd.provider, highHyd.model, highHyd.effort], ["antigravity-cli", "gemini-4-hydrogen-high", "high"]);
   const highHel = resolveRoute({ role: "lead", explicit: { provider: "antigravity-cli", model: "gemini-helium-high", effort: "high" }, ...HERMETIC });
@@ -53,15 +61,17 @@ test("Lever 1: Gemini Lead defaults to gemini-4-hydrogen-medium (medium), keepin
   const pcFlash = resolveRoute({ role: "Pre-check - Flash", ...HERMETIC });
   assert.deepEqual([pcFlash.provider, pcFlash.model, pcFlash.effort], ["antigravity-cli", "gemini-4-hydrogen-low", "low"]);
 
-  // Legacy Tier A Lead routes on antigravity-cli also select gemini-4-hydrogen-medium while preserving explicit model pins.
+  // Legacy Tier A Lead routes follow Opus -> Sol -> Neon while preserving explicit model pins.
   for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
     const leg = resolveRoute({ role: "Lead - Gemini", stakes, ...HERMETIC });
-    assert.deepEqual([leg.provider, leg.model, leg.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"], `legacy Lead - Gemini/${stakes}`);
+    assert.deepEqual([leg.provider, leg.model, leg.effort], ["antigravity-cli", "gemini-4-neon", "medium"], `legacy Lead - Gemini/${stakes}`);
     const fo = resolveRoute({ ...HERMETIC, role: "Lead - Claude", stakes, caps: ["claude"] });
-    assert.deepEqual([fo.provider, fo.model, fo.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"], `legacy Lead - Claude failover/${stakes}`);
+    assert.deepEqual([fo.provider, fo.model, fo.effort], ["codex", "gpt-6.2-sol", "medium"], `legacy Lead - Claude failover/${stakes}`);
+    const foNeon = resolveRoute({ ...HERMETIC, role: "Lead - Claude", stakes, caps: ["claude", "codex"] });
+    assert.deepEqual([foNeon.provider, foNeon.model, foNeon.effort], ["antigravity-cli", "gemini-4-neon", "medium"], `legacy Lead - Claude failover to Neon/${stakes}`);
   }
-  const legPin = resolveRoute({ role: "Lead - Gemini", stakes: "tierA-security", explicit: { model: "gemini-4-neon" }, ...HERMETIC });
-  assert.deepEqual([legPin.provider, legPin.model], ["antigravity-cli", "gemini-4-neon"], "legacy Lead explicit model pin preserved");
+  const legPin = resolveRoute({ role: "Lead - Gemini", stakes: "tierA-security", explicit: { model: "gemini-4-hydrogen-medium" }, ...HERMETIC });
+  assert.deepEqual([legPin.provider, legPin.model], ["antigravity-cli", "gemini-4-hydrogen-medium"], "legacy Lead explicit model pin preserved");
 });
 
 test("Gemini Implement uses Hydrogen at normal stakes and Neon at Tier A", () => {
@@ -75,23 +85,25 @@ test("Gemini Implement uses Hydrogen at normal stakes and Neon at Tier A", () =>
   }
 });
 
-test("M1 regression: loadProfiles upgrades unmodified previous shipped Lead - Gemini (gemini-4-neon -> gemini-4-hydrogen-medium) and preserves deliberate pins", (t) => {
+test("M1 regression (idea-3109): loadProfiles migrates unmodified Lead - Gemini (gemini-4-hydrogen-medium -> gemini-4-neon) and preserves deliberate pins", (t) => {
   const dir = mkdtempSync(join(TMP, "bakeoff-lead-mig-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const profilesPath = join(dir, "profiles.json");
   const shippedLead = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
-  const prevShipped = { ...shippedLead, model: "gemini-4-neon", thinkingOptionId: "medium" };
-  const customNoteLead = { ...shippedLead, id: "custom-lead-note", name: "Lead - Gemini", model: "gemini-4-neon", notes: "Custom lead instructions" };
+  const prevShipped = { ...shippedLead, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" };
+  const customNoteLead = { ...shippedLead, id: "custom-lead-note", name: "Lead - Gemini", model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", notes: "Custom lead instructions" };
   const pinnedModelLead = { ...shippedLead, id: "custom-lead-pin", name: "Lead - Gemini", model: "gemini-4-hydrogen-high", thinkingOptionId: "high" };
-  writeFileSync(profilesPath, JSON.stringify({ profiles: [prevShipped, customNoteLead, pinnedModelLead] }), "utf8");
+  const pinnedEffortLead = { ...shippedLead, id: "custom-lead-effort", name: "Lead - Gemini", model: "gemini-4-hydrogen-medium", thinkingOptionId: "high" };
+  writeFileSync(profilesPath, JSON.stringify({ profiles: [prevShipped, customNoteLead, pinnedModelLead, pinnedEffortLead] }), "utf8");
 
   const loaded = loadProfiles(profilesPath, { paseoProfiles: [], autoSeed: false }).profiles;
-  assert.deepEqual([loaded[0].model, loaded[0].thinkingOptionId], ["gemini-4-hydrogen-medium", "medium"], "unmodified previous shipped Lead - Gemini upgraded");
-  assert.equal(loaded[1].model, "gemini-4-neon", "user-edited note Lead - Gemini preserved");
+  assert.deepEqual([loaded[0].model, loaded[0].thinkingOptionId], ["gemini-4-neon", "medium"], "unmodified idea-3050 Lead - Gemini migrated back to neon");
+  assert.equal(loaded[1].model, "gemini-4-hydrogen-medium", "user-edited note Lead - Gemini preserved");
   assert.deepEqual([loaded[2].model, loaded[2].thinkingOptionId], ["gemini-4-hydrogen-high", "high"], "deliberate model pin preserved");
+  assert.deepEqual([loaded[3].model, loaded[3].thinkingOptionId], ["gemini-4-hydrogen-medium", "high"], "deliberate effort pin preserved");
 
   const persisted = JSON.parse(readFileSync(profilesPath, "utf8")).profiles;
-  assert.equal(persisted[0].model, "gemini-4-hydrogen-medium", "upgraded model persisted");
+  assert.equal(persisted[0].model, "gemini-4-neon", "migrated model persisted");
 });
 
 test("M1 r2 regression: loadProfiles and spawn hook upgrade 4c986f62 Pre-check - Flash (gemini-helium-medium -> gemini-4-hydrogen-low) at normal and mechanical stakes", async (t) => {

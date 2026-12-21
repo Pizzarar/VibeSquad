@@ -1,6 +1,6 @@
-import { createSuccessorSpawn, handoffSpawnOverrides, type HandoffDraft } from "./handoffDraft";
-import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
-import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { createSuccessorSpawn, handoffSpawnOverrides, successorSpawnRequest, type HandoffDraft } from "./handoffDraft";
+import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices";
+import { LEAD_PROFILE_OWNER_LABEL, automaticPickLabels } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
@@ -73,17 +73,20 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
   const laneName = lane?.name ?? laneId;
   const ord = ordOf(lead.agent);
   const oldLabels = labelsOf(lead);
-  const inherited = inheritedCoordinatorProfile("lead", laneId, oldLabels["vs.failover-from"] || oldLabels.profile || "");
+  // idea-3109 r16 H3: only an owner choice is sticky (same rule as Resume Overlord, overlordProfile): an automatic pick
+  // (vs.profile-auto) re-resolves the default chain, or the owner choice it stood in for (vs.failover-from).
+  const inherited = successorPreferredProfile(laneId, oldLabels);
   const [preferred, setPreferred] = useState(initialProfileName ?? inherited);
   const [stagedProvider, setStagedProvider] = useState("");
-  const choices = coordinatorSwitchChoices(profilesState, "lead", laneId, preferred);
+  // idea-3109 r17 H3: the same pick as Resume Overlord (successorCoordinatorChoice); the predecessor's provider never steers it.
+  const { choices, picked: chainPick } = successorCoordinatorChoice(profilesState, laneId, preferred);
   const currentProvider = coordinatorProviderId(lead.agent.provider);
   const stagedTarget = pickProvider && stagedProvider
     ? resolveProviderSwitchTarget(providerSwitchOptions(profilesState, preferred, "lead", laneId), lead.agent.provider, stagedProvider)
     : null;
   const profile = pickProvider
     ? choices.find(choice => choice.name === stagedTarget?.profile)?.profile
-    : selectCoordinator(choices, preferred, currentProvider)?.profile;
+    : chainPick;
   const hasDestination = choices.some(choice => choice.profile.provider !== currentProvider);
   const nextChoice = nextProviderChoice(choices, profile?.provider ?? "", choice => choice.profile.provider);
   const defaults = profile && defaultSpawnConfigFor(profile.provider);
@@ -99,6 +102,9 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
     task: "",
     job: "",
   });
+  // A staged provider pick (pickProvider) is the owner's choice (r18 H2: marked positively); otherwise a profile other than
+  // the preferred one is automatic and the preferred one carries the owner marker forward.
+  const pickLabels: Record<string, string> = !profile ? {} : pickProvider ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : automaticPickLabels(profile.name, preferred);
   const oldTitle = retiredLeadTitle(laneName || laneId, laneId, ord, labelsOf(lead).job);
 
   const workers = useMemo(
@@ -145,21 +151,10 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
         throw new Error("The selected Lead provider is unavailable.");
       }
       setStep("Spawning successor…");
-      const r = await spawnOnce((prompt) => spawnTeamAgent({
-        provider: profile.provider,
-        model: effectiveSpawn?.model,
-        modeId: effectiveSpawn?.modeId,
-        thinkingOptionId: effectiveSpawn?.thinkingOptionId,
-        featureValues: profile.featureValues,
-        notes: profile.notes,
-        approvalPolicy: defaults.approvalPolicy,
-        sandbox: defaults.sandbox,
-        shareMcp: defaults.shareMcp,
-        title,
-        labels: next.labels,
-        prompt,
-        cwd: lead.agent.cwd,
-      }), prompt, draft);
+      const r = await spawnOnce((prompt) => spawnTeamAgent(successorSpawnRequest({
+        profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd,
+        labels: { ...next.labels, ...pickLabels },
+      })), prompt, draft);
       setStep("Retiring old lead…");
       await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord) } });
       setStep(`Re-parenting ${workers.length} worker(s)…`);

@@ -1,5 +1,6 @@
 import { probeModelLists, clearModelProbeCache } from "../server/providers-catalog.mjs";
-import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { modelProbeCache } from "../server/model-advertisements.mjs";
+import { inspectSpawn, routingFixture } from "./fixtures/inspect-spawn.mjs";
 import { checkPoolBudget } from "../server/provider-budget.mjs";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
@@ -12,6 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
+import { spinUpOverlord } from "../src/skyZonesLogic.ts";
+import { spawnEnvFor } from "../src/spawn-env.ts";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { LEGACY_PROFILE_ALIASES, legacyProfileRole } from "../server/profiles.mjs";
@@ -102,11 +105,19 @@ function harness(overrides = {}) {
     if (/review/i.test(req.labels?.profile || req.env?.VS_PROFILE)) req.env = { VS_WRITER_FAMILY: "glm", ...req.env };
     return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
   };
-  return { stop, spawn, onCreated: on.get("agent.created"), calls };
+  // idea-3109 r16 H1: the hook as an agent caller reaches it (runner-backend reviewCaller), not the owner fixture path.
+  const spawnAs = async (caller, config = {}, extra = {}) => {
+    now++;
+    const req = { config: { cwd: CWD, ...config }, ...extra };
+    return (await inspectSpawn((ctx) => before.get("agent.create")({ ...ctx, reviewCaller: async () => caller }), req)) ?? req;
+  };
+  return { stop, spawn, spawnAs, onCreated: on.get("agent.created"), calls };
 }
 
 const LABELS = (profile, extra = {}) => ({ profile, team: "vibesquad", lane: "vibesquad", role: "worker", ...extra });
 const capMap = (caps) => Object.fromEntries(caps.map((f) => [f, { capped: true }]));
+const pm = (out) => `${out.config.provider}/${out.config.model}`;
+const tryPm = (p) => p.then(pm, (e) => `refused:${e.code ?? e.message}`);
 const landed = (out) => ({
   provider: out.config.provider,
   model: out.config.model,
@@ -149,9 +160,14 @@ test(
             const metric = String(out.labels?.[ROUTE_LABEL] ?? "");
             assert.match(metric, /reason=\S*legacy-name/, `${at}: ${metric}`);
             if (expected.provider === "codex" && !a2Rerouted(name, caps)) {
-              // The legacy shadow still replays the historical two-provider coordinator walk.
-              assert.match(metric, /shadow=provider:codex!=/, `${at}: ${metric}`);
               const role = legacyProfileRole(name).role;
+              if (role === "lead") {
+                // idea-3109 r3 M1: legacy Lead diagnostic follows Opus -> Sol -> Neon, so no shadow mismatch.
+                assert.doesNotMatch(metric, /shadow=/, `${at}: ${metric}`);
+              } else {
+                // Brainstorm legacy shadow still replays the historical two-provider coordinator walk.
+                assert.match(metric, /shadow=provider:codex!=/, `${at}: ${metric}`);
+              }
               assert.equal(out.labels.profile, role === "lead" ? "Lead - Codex" : "Brainstorm - Codex", at);
               n++;
               continue;
@@ -542,7 +558,7 @@ test(
             // idea-2951: a mechanical old-name writer pin with the other cheap Review family capped is no longer
             // stranded (NO_ELIGIBLE_REVIEWER): its Review steps up to the mid tier, so it runs today's walk.
             const out = await pending;
-            assert.deepEqual(landed(out), today(name, caps, s), `${name} caps=[${caps}] stakes=${s}`);
+            assert.deepEqual(landed(out), todayHook(name, caps, s), `${name} caps=[${caps}] stakes=${s}`);
             assert.doesNotMatch(String(out.labels[ROUTE_LABEL]), /reason=override/, name);
           }
         }
@@ -584,17 +600,17 @@ test(
 );
 
 test(
-  "role row: lowercase lead with claude capped -> antigravity top rung, reason=default, label lead, not refused after spawn",
+  "role row: lowercase lead with claude capped -> codex Sol top rung, reason=failover, label lead, not refused after spawn",
   withEnv(async () => {
     const h = harness({ cappedProviders: { claude: { capped: true } } });
     try {
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS("lead", { role: "lead" }) });
-      assert.equal(out.config.provider, A);
-      assert.equal(out.config.model, "gemini-4-hydrogen-medium");
+      assert.equal(out.config.provider, "codex");
+      assert.equal(out.config.model, "gpt-6.2-sol");
       assert.equal(out.config.thinkingOptionId, "medium");
       assert.equal(out.labels.profile, "lead");
       assert.equal(out.labels.tier, "top");
-      assert.match(out.labels[ROUTE_LABEL], /reason=default tier=top role=lead/);
+      assert.match(out.labels[ROUTE_LABEL], /reason=failover tier=top role=lead/);
 
       const agent = { id: "lead-1", title: "LEAD", cwd: CWD, provider: out.config.provider, model: out.config.model, labels: { ...out.labels } };
       const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
@@ -681,10 +697,10 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(roleSpawnConfig("Lead", { profiles: USER_PROFILES }), null, "bare Lead stays the old alias");
   const lead = roleSpawnConfig("lead", { profiles: USER_PROFILES });
   assert.equal(lead.profileName, "lead");
-  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
+  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [C, "claude-opus-5-5", "medium"]);
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
-  assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
+  assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "medium"]);
   // A2 (idea-986): mechanical work orders use Hydrogen.
   const wo = roleSpawnConfig("Work Order", { profiles: USER_PROFILES, stakes: "mechanical" });
   assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [A, "gemini-helium-medium"]);
@@ -698,17 +714,17 @@ test(
     const noDisk = { cappedProvidersPath: join(vsHome, "none.json") };
     const fresh = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: [] });
     assert.equal(fresh.profileName, "lead");
-    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
+    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [C, "claude-opus-5-5", "medium"]);
 
     const capped = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     assert.equal(capped.profileName, "lead");
-    assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
+    assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "medium"]);
 
     const old = resolveLeadProfile({ provider: "claude", labels: { profile: "Lead - Claude" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
-    // @per G2 L1: a stored name with its provider capped fails over here (same walk as the hook), so prompt + labels match.
-    assert.equal(old.profileName, "Lead - Gemini");
-    assert.equal(old.spawnCfg.provider, A, "stored names: a `vs cap` fails over on the successor path, not only in the hook");
-    assert.equal(old.failover?.from, "Lead - Sonnet");
+    // @per G2 L1 + idea-3109: a stored name with its provider capped fails over here (Opus -> Sol -> Neon), so prompt + labels match.
+    assert.equal(old.profileName, "Lead - Codex");
+    assert.equal(old.spawnCfg.provider, "codex", "stored names: a `vs cap` fails over on the successor path, not only in the hook");
+    assert.equal(old.failover?.from, "Lead - Claude");
   }),
 );
 
@@ -897,7 +913,7 @@ test(
       usageProviders: [{ id: "claude", usedPct: 99 }],
     });
     assert.equal(over.profileName, "lead");
-    assert.deepEqual([over.spawnCfg.provider, over.spawnCfg.model, over.spawnCfg.thinkingOptionId], [A, "gemini-4-hydrogen-medium", "medium"]);
+    assert.deepEqual([over.spawnCfg.provider, over.spawnCfg.model, over.spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "medium"]);
   }),
 );
 
@@ -1143,10 +1159,12 @@ test("Claude coordinator spawns use the lane tier and honor named Opus profiles"
   const h = harness({ cappedProviders: capMap([A, "codex"]) });
   try {
     for (const role of ["lead", "brainstorm"]) {
-      for (const [lane, model, tier] of [
+      for (const [lane, bsModel, bsTier] of [
         ["usage", "claude-sonnet-5-5", "mid"],
         ["release-desk", "claude-opus-5-5", "top"],
       ]) {
+        const model = role === "lead" ? "claude-opus-5-5" : bsModel;
+        const tier = role === "lead" ? "top" : bsTier;
         const out = await h.spawn({ provider: C }, { labels: LABELS(role, { role, lane }) });
         assert.equal(out.config.model, model, `${role}/${lane}`);
         assert.equal(out.labels.tier, tier);
@@ -1164,7 +1182,7 @@ test("Claude coordinator spawns use the lane tier and honor named Opus profiles"
 test("lead handoff migrates inherited Claude labels and honors named Opus overrides", withEnv(async ({ profilesPath }) => {
   for (const lane of ["usage", "bug-chaser"]) {
     const opts = { cappedProviders: [] };
-    const expected = lane === "usage" ? "Lead - Sonnet" : "Lead - Claude";
+    const expected = "Lead - Claude";
     const old = { provider: "claude", labels: { lane, profile: "Lead - Claude" } };
     const failedOver = { provider: A, labels: { lane, profile: "Lead - Gemini", "vs.failover-from": "Lead - Claude" } };
     assert.equal(resolveLeadProfile(old, profilesPath, opts).profileName, expected);
@@ -1256,7 +1274,7 @@ test("stored legacy UX Review on Antigravity uses the Antigravity Sonnet model b
 
 test("fuzzy failover applies the same provider and model that admission reserves", withEnv(async () => {
   const source = USER_PROFILES.find(p => p.name === "Lead - Gemini");
-  const target = DEFAULT_TIER_LADDER[C].mid;
+  const target = DEFAULT_TIER_LADDER[C].top;
   const slots = createDispatchSlots();
   let create;
   const stop = createPlugin({
@@ -1442,7 +1460,8 @@ test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(asy
     // Budget warnings still apply to metered runs, but a budget cannot enable an off row.
     const warning = () => checkPoolBudget("opencode-xai", vsHome, model);
     assert.equal(await warning(), "");
-    await assert.rejects(spawn, { reason: "model-unavailable", spawnRefused: true });
+    // idea-3109 r8 M1: a pin of an off row refuses as off (MODEL_DISABLED) ahead of catalog availability.
+    await assert.rejects(spawn, { reason: "model-disabled", code: "MODEL_DISABLED", spawnRefused: true });
     writeFileSync(run, turn(8), { flag: "a" });
     assert.match(await warning(), /budget-warning=80%/);
     writeFileSync(run, turn(10), { flag: "a" });
@@ -1452,4 +1471,917 @@ test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(asy
   } finally {
     h.stop();
   }
+}));
+
+test("idea-3109 r3 H1: named Lead - Claude at Tier A stakes with Claude capped lands on codex/gpt-6.2-sol even when Astra is off or manual-only", withEnv(async ({ profilesPath }) => {
+  for (const astraMode of [null, "off", "manual-only"]) {
+    writeFileSync(profilesPath, JSON.stringify({
+      profiles: USER_PROFILES,
+      ...(astraMode ? { providers: { modelModes: { "gpt-6.3-astra": astraMode } } } : {}),
+    }), "utf8");
+    const h = harness({ cappedProviders: capMap([C]) });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { stakes }) });
+        assert.deepEqual(landed(out), row("codex", "gpt-6.2-sol", "medium", "default"), `astra=${astraMode} stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Codex", `astra=${astraMode} stakes=${stakes}`);
+        assert.doesNotMatch(String(out.labels?.[ROUTE_LABEL] ?? ""), /shadow=/, `astra=${astraMode} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+test("idea-3109 r3 H2: saved Lead - Gemini pinned to Hydrogen falls back to Neon when Claude and Codex are capped", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap([C, "codex"]) });
+  try {
+    const out = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude") });
+    assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"));
+    assert.equal(out.labels.profile, "Lead - Gemini");
+  } finally {
+    h.stop();
+  }
+}, USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-hydrogen-medium" } : p))));
+
+test("idea-3109 r4 H1: saved Lead - Codex pinned to Astra fails over to Neon at Tier A when Claude is capped and Sol is off or manual-only", withEnv(async ({ profilesPath }) => {
+  const savedProfiles = [
+    ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"),
+    { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "medium", notes: "Pinned to Astra" },
+  ];
+  for (const solMode of ["off", "manual-only"]) {
+    writeFileSync(profilesPath, JSON.stringify({
+      profiles: savedProfiles,
+      providers: { modelModes: { "gpt-6.2-sol": solMode } },
+    }), "utf8");
+    const h = harness({ cappedProviders: capMap([C]) });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn({ provider: "codex" }, { labels: LABELS("Lead - Codex", { role: "lead", stakes }) });
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"), `sol=${solMode} stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Gemini", `sol=${solMode} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+test("idea-3109 r4 M1: legacy Lead - Claude with Claude capped, no Codex quota sample, and Gemini at 20% launches Sol with no shadow mismatch", withEnv(async () => {
+  const h = harness({
+    cappedProviders: {},
+    usageProviders: [
+      { id: C, status: "exhausted", usedPct: 100 },
+      { id: A, status: "ok", usedPct: 20, remainingPct: 80 },
+    ],
+  });
+  try {
+    for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+      const out = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", stakes }) });
+      assert.deepEqual(landed(out), row("codex", "gpt-6.2-sol", "medium", "default"), `stakes=${stakes}`);
+      assert.equal(out.labels.profile, "Lead - Codex", `stakes=${stakes}`);
+      assert.doesNotMatch(String(out.labels?.[ROUTE_LABEL] ?? ""), /shadow=/, `stakes=${stakes}: ${out.labels?.[ROUTE_LABEL]}`);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r5 M1: explicit Lead/Brainstorm - Sonnet omitted from saved profiles still resolves the shipped Sonnet profile", withEnv(async () => {
+  const h = harness();
+  const logs = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...a) => logs.push(a.join(" "));
+  console.error = (...a) => logs.push(a.join(" "));
+  try {
+    for (const [name, role] of [["Lead - Sonnet", "lead"], ["Brainstorm - Sonnet", "brainstorm"]]) {
+      logs.length = 0;
+      const out = await h.spawn({ provider: C }, { labels: LABELS(name, { role }) });
+      assert.equal(out.config.provider, C, name);
+      assert.equal(out.config.model, "claude-sonnet-5-5", name);
+      assert.ok(!logs.some((l) => l.includes("caller settings kept")), `${name}: ${logs.join("\n")}`);
+    }
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+    h.stop();
+  }
+}, USER_PROFILES.filter((p) => !/^(Lead|Brainstorm) - Sonnet$/.test(p.name))));
+
+test("idea-3109 r6 H1: saved Lead - Codex pinned to Astra (off or manual-only) launches codex/Sol at Tier A with Claude and Gemini capped", withEnv(async ({ profilesPath }) => {
+  const savedProfiles = [
+    ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"),
+    { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "medium", notes: "Pinned to Astra" },
+  ];
+  for (const astraMode of ["off", "manual-only"]) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: savedProfiles, providers: { modelModes: { "gpt-6.3-astra": astraMode } } }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, A]) });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn({ provider: "codex" }, { labels: LABELS("Lead - Codex", { role: "lead", stakes }) });
+        assert.equal(out.config.provider, "codex", `astra=${astraMode} stakes=${stakes}`);
+        assert.equal(out.config.model, "gpt-6.2-sol", `astra=${astraMode} stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Codex", `astra=${astraMode} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+// r15 H2: the pin differs from the saved (shipped Sol) Lead - Codex model; an echo of a saved Astra is no pin (r15 echo test).
+test("idea-3109 r6 M1: explicit gpt-6.3-astra on Lead - Codex (saved Sol) at Tier A stays on codex/Astra when Sol is off or manual-only", withEnv(async ({ profilesPath }) => {
+  const savedProfiles = USER_PROFILES;
+  for (const solMode of ["off", "manual-only"]) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: savedProfiles, providers: { modelModes: { "gpt-6.2-sol": solMode } } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn({ provider: "codex", model: "gpt-6.3-astra" }, { labels: LABELS("Lead - Codex", { role: "lead", stakes }) });
+        assert.equal(out.config.provider, "codex", `sol=${solMode} stakes=${stakes}`);
+        assert.equal(out.config.model, "gpt-6.3-astra", `sol=${solMode} stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Codex", `sol=${solMode} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+test("idea-3109 r7 H1: Lead handoff with Claude+Gemini capped and saved Lead - Codex on an off Astra launches the shipped codex/Sol through before.agent.create", withEnv(async ({ profilesPath }) => {
+  const savedProfiles = [
+    ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"),
+    { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "medium", notes: "Pinned to Astra" },
+  ];
+  writeFileSync(profilesPath, JSON.stringify({ profiles: savedProfiles, providers: { modelModes: { "gpt-6.3-astra": "off" } } }), "utf8");
+  const caps = [C, A];
+  const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json") };
+  const oldLead = { provider: "codex", model: "gpt-6.3-astra", labels: { profile: "Lead - Codex", role: "lead", lane: "vibesquad" } };
+  const { profileName, spawnCfg } = resolveLeadProfile(oldLead, profilesPath, { ...noDisk, cappedProviders: caps });
+  assert.deepEqual([profileName, spawnCfg.provider, spawnCfg.model], ["Lead - Codex", "codex", "gpt-6.2-sol"]);
+  const h = harness({ cappedProviders: capMap(caps) });
+  try {
+    for (const stakes of [undefined, "tierA-invariant"]) {
+      const env = { VS_ROLE: "lead", VS_PROFILE: profileName, ...(stakes ? { VS_STAKES: stakes } : {}) };
+      const out = await h.spawn(
+        { provider: spawnCfg.provider, model: spawnCfg.model, modeId: spawnCfg.modeId, thinkingOptionId: spawnCfg.thinkingOptionId, title: "Lead successor" },
+        { env, labels: LABELS(profileName, { role: "lead", ...(stakes ? { stakes } : {}) }) },
+      );
+      assert.equal(out.config.provider, "codex", `stakes=${stakes}`);
+      assert.equal(out.config.model, "gpt-6.2-sol", `stakes=${stakes}`);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
+const SAVED_ASTRA_CODEX = [
+  ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"),
+  { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "medium", notes: "Pinned to Astra" },
+];
+
+test("idea-3109 r7 M1: explicit gpt-6.3-astra pin on named Tier A Lead - Codex passes final admission when Astra is manual-only and Sol is off; Astra off still refuses", withEnv(async ({ profilesPath }) => {
+  for (const astraMode of ["manual-only", "off"]) {
+   // r15 H2: only a pin that differs from the saved model is explicit (SAVED_ASTRA_CODEX echoes: r15 echo test below).
+   for (const saved of [USER_PROFILES]) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: saved, providers: { modelModes: { "gpt-6.2-sol": "off", "gpt-6.3-astra": astraMode } } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const spawn = h.spawn({ provider: "codex", model: "gpt-6.3-astra" }, { labels: LABELS("Lead - Codex", { role: "lead", stakes }) });
+        if (astraMode === "off") {
+          const err = await spawn.then((o) => ({ code: "LAUNCHED", message: `launched ${o.config.provider}/${o.config.model}` }), (e) => e);
+          assert.equal(err.code, "MODEL_DISABLED", `astra=off saved=${saved === SAVED_ASTRA_CODEX} stakes=${stakes}: ${err.message}`);
+          continue;
+        }
+        const out = await spawn;
+        assert.equal(out.config.provider, "codex", `astra=${astraMode} stakes=${stakes}`);
+        assert.equal(out.config.model, "gpt-6.3-astra", `astra=${astraMode} stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Codex", `astra=${astraMode} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+    }
+  }
+}));
+
+test("idea-3109 r8 H1: Lead handoff with Claude+Gemini capped and active saved Lead - Codex on Astra launches resolved codex/Sol at normal stakes", withEnv(async ({ profilesPath }) => {
+  writeFileSync(profilesPath, JSON.stringify({ profiles: SAVED_ASTRA_CODEX, providers: { modelModes: { "gpt-6.3-astra": "active" } } }), "utf8");
+  const caps = [C, A];
+  const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json") };
+  const oldLead = { provider: C, model: "claude-opus-5-5", labels: { profile: "Lead - Claude", role: "lead", lane: "vibesquad" } };
+  const { profileName, spawnCfg } = resolveLeadProfile(oldLead, profilesPath, { ...noDisk, cappedProviders: caps });
+  assert.deepEqual([profileName, spawnCfg.provider, spawnCfg.model], ["Lead - Codex", "codex", "gpt-6.2-sol"]);
+  const h = harness({ cappedProviders: capMap(caps) });
+  try {
+    const out = await h.spawn(
+      { provider: spawnCfg.provider, model: spawnCfg.model, modeId: spawnCfg.modeId, thinkingOptionId: spawnCfg.thinkingOptionId, title: "Lead successor" },
+      { env: { VS_ROLE: "lead", VS_PROFILE: profileName }, labels: LABELS(profileName, { role: "lead" }) },
+    );
+    assert.equal(out.config.provider, "codex");
+    assert.equal(out.config.model, "gpt-6.2-sol");
+    assert.equal(out.labels.profile, "Lead - Codex");
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r8 M1: explicit gpt-6.3-astra pin on Lead - Codex (saved Sol) refuses MODEL_DISABLED when Astra is off even with a Sol-only Codex catalog", withEnv(async ({ profilesPath }) => {
+  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "gpt-6.3-astra": "off" } } }), "utf8");
+  modelProbeCache.set("codex", { at: Date.now(), value: { models: [{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }], source: "probe", at: Date.now() } });
+  const h = harness({ cappedProviders: {} });
+  try {
+    for (const stakes of [undefined, "tierA-security", "tierA-invariant"]) {
+      const err = await h.spawn(
+        { provider: "codex", model: "gpt-6.3-astra" },
+        { labels: LABELS("Lead - Codex", { role: "lead", ...(stakes ? { stakes } : {}) }) },
+      ).then((o) => ({ code: "LAUNCHED", message: `launched ${o.config.provider}/${o.config.model}` }), (e) => e);
+      assert.equal(err.code, "MODEL_DISABLED", `stakes=${stakes}: ${err.message}`);
+    }
+  } finally {
+    clearModelProbeCache();
+    h.stop();
+  }
+}));
+
+test("idea-3109 r10b M1: named Worker - Opus with a Sonnet caller model launches Opus (field=model audit) and ignores Sonnet off", withEnv(async ({ profilesPath, vsHome }) => {
+  const savedProfiles = [
+    ...USER_PROFILES.filter((p) => p.name !== "Worker - Opus"),
+    { name: "Worker - Opus", role: "worker", provider: C, model: "claude-opus-5-5", modeId: "bypassPermissions", thinkingOptionId: "high" },
+  ];
+  const modelMetrics = () => readFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"), "utf8")
+    .trim().split("\n").map(JSON.parse)
+    .filter((e) => e.type === "metric" && e.text.startsWith("profile-override") && e.text.includes("field=model"))
+    .map((e) => e.text);
+  for (const sonnetMode of ["active", "off"]) {
+    const providers = sonnetMode === "off" ? { modelModes: { "claude-sonnet-5-5": "off" } } : {};
+    writeFileSync(profilesPath, JSON.stringify({ profiles: savedProfiles, providers }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      const out = await h.spawn(
+        { provider: C, model: "claude-sonnet-5-5", title: `opus worker ${sonnetMode}` },
+        { labels: LABELS("Worker - Opus") },
+      ).catch((e) => assert.fail(`sonnet=${sonnetMode}: ${e.code} ${e.message}`));
+      assert.equal(out.config.provider, C, `sonnet=${sonnetMode}`);
+      assert.equal(out.config.model, "claude-opus-5-5", `sonnet=${sonnetMode}`);
+      assert.ok(
+        modelMetrics().some((t) => t.includes(`agent=opus worker ${sonnetMode}`) && t.includes("caller=claude-sonnet-5-5") && t.includes("profile=claude-opus-5-5")),
+        `sonnet=${sonnetMode}: ${modelMetrics().join("\n")}`,
+      );
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+test("idea-3109 r11 H1: UI default Overlord launch (skyZonesLogic Lead - Claude + Opus) fails over through before.agent.create when Opus is off or manual-only", withEnv(async ({ profilesPath }) => {
+  const leadClaude = USER_PROFILES.find((p) => p.name === "Lead - Claude");
+  assert.equal(leadClaude?.model, "claude-opus-5-5");
+  const hubView = {
+    team: { id: "vibesquad", name: "VibeSquad", color: "#fff", lanes: [] },
+    lanes: [],
+    members: [{
+      agent: { id: "buddy", title: "buddy", status: "idle", updatedAt: "2026-12-21T00:00:00Z", archivedAt: null, labels: { lane: "vibesquad" }, createdAt: "2026-12-21T00:00:00Z", cwd: CWD },
+      attention: null, kind: "brainstorm", agentType: "brainstorm", laneId: "vibesquad",
+    }],
+  };
+  const cases = [
+    [{ "claude-opus-5-5": "off" }, "codex", "gpt-6.2-sol"],
+    [{ "claude-opus-5-5": "manual-only" }, "codex", "gpt-6.2-sol"],
+    [{ "claude-opus-5-5": "off", "gpt-6.2-sol": "off" }, A, "gemini-4-neon"],
+  ];
+  for (const [modelModes, wantProvider, wantModel] of cases) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    const tag = JSON.stringify(modelModes);
+    try {
+      let out;
+      await spinUpOverlord(hubView, {
+        profile: leadClaude,
+        spawn: async (req) => {
+          assert.equal(req.model, "claude-opus-5-5", tag);
+          assert.equal(req.labels["vs.profile-derived"], "model", tag);
+          const { labels, prompt: _p, approvalPolicy: _a, sandbox: _s, shareMcp: _m, ...config } = req;
+          out = await h.spawn(config, { labels, env: spawnEnvFor(labels, req.provider) })
+            .catch((e) => assert.fail(`${tag}: ${e.code} ${e.message}`));
+          return { id: "overlord" };
+        },
+      });
+      assert.equal(out.config.provider, wantProvider, tag);
+      assert.equal(out.config.model, wantModel, tag);
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+// r15 H2 supersedes r11: a caller model equal to the saved profile model is an echo and resolves like omission; only a
+// caller model that differs from the saved one (or a route override) is an explicit pin.
+test("idea-3109 r11 H1 guard + r15 H2: an unmarked echo of Lead - Claude's Opus resolves like omission; a differing off pin refuses MODEL_DISABLED", withEnv(async ({ profilesPath }) => {
+  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "claude-opus-5-5": "off", "claude-sonnet-5-5": "off" } } }), "utf8");
+  const h = harness({ cappedProviders: {} });
+  try {
+    const omitted = await tryPm(h.spawn({ provider: C, title: "Overlord" }, { labels: LABELS("Lead - Claude", { role: "lead" }) }));
+    const echoed = await tryPm(h.spawn({ provider: C, model: "claude-opus-5-5", title: "Overlord" }, { labels: LABELS("Lead - Claude", { role: "lead" }) }));
+    assert.equal(echoed, omitted);
+    const err = await h.spawn({ provider: C, model: "claude-sonnet-5-5", title: "Overlord" }, { labels: LABELS("Lead - Claude", { role: "lead" }) })
+      .then((o) => ({ code: "LAUNCHED", message: `launched ${o.config.provider}/${o.config.model}` }), (e) => e);
+    assert.equal(err.code, "MODEL_DISABLED", err.message);
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r12 M1: Lead - Sonnet with Sonnet off and Opus active dispatches claude/claude-opus-5-5 with no shadow mismatch at normal and Tier A", withEnv(async ({ profilesPath }) => {
+  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "claude-sonnet-5-5": "off", "claude-opus-5-5": "active" } } }), "utf8");
+  const h = harness({ cappedProviders: {} });
+  try {
+    for (const stakes of ["normal", "tierA-security"]) {
+      const out = await h.spawn({ provider: C }, { labels: LABELS("Lead - Sonnet", { role: "lead", stakes }) });
+      assert.equal(`${out.config.provider}/${out.config.model}`, `${C}/claude-opus-5-5`, `stakes=${stakes}`);
+      assert.doesNotMatch(String(out.labels?.[ROUTE_LABEL] ?? ""), /shadow=/, `stakes=${stakes}: ${out.labels?.[ROUTE_LABEL]}`);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r13 H2: Lead with stakes=mechanical and no pin never lands on gemini-4-hydrogen-* (hydrogen-only Gemini catalog)", withEnv(async () => {
+  const hydrogenOnly = ["low", "medium", "high"].map((e) => ({ id: `gemini-4-hydrogen-${e}`, label: `Gemini Hydrogen (${e})` }));
+  modelProbeCache.set(A, { at: Date.now(), value: { models: hydrogenOnly, source: "probe", at: Date.now() } });
+  try {
+    for (const caps of [[], [C], [C, "codex"]]) {
+      const h = harness({ cappedProviders: capMap(caps) });
+      try {
+        for (const profile of ["lead", "Lead", "Lead - Claude", "Lead - Gemini"]) {
+          const out = await h.spawn({}, { labels: LABELS(profile, { role: "lead", stakes: "mechanical" }) })
+            .catch((e) => ({ config: { provider: "refused", model: e.code ?? e.message } }));
+          assert.doesNotMatch(String(out.config.model), /hydrogen|helium|haiku/, `${profile} caps=${caps}: ${out.config.provider}/${out.config.model}`);
+        }
+      } finally {
+        h.stop();
+      }
+    }
+  } finally {
+    clearModelProbeCache();
+  }
+}));
+
+// idea-3109 r14 H1: one resolver guard keeps Lead / One Chat off gemini-4-hydrogen-* whatever the saved profile carries.
+// The saved Lead - Gemini below differs from the shipped one in modeId, so the cosmetic profile migration skips it
+// (r12/r13/r14 leaks: notes, mode, name case); only the resolver guard keeps the launch on Neon.
+const HYDROGEN_LEAD_GEMINI = { name: "Lead - Gemini", role: "lead", provider: A, model: "gemini-4-hydrogen-medium", modeId: "default", thinkingOptionId: "medium", notes: "my notes" };
+const HYDROGEN_PROFILES = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), HYDROGEN_LEAD_GEMINI];
+const GUARD_CAPS = [C, "codex"];
+const guardHubView = (members = []) => ({
+  team: { id: "vibesquad", name: "VibeSquad", color: "#fff", lanes: [] },
+  lanes: [],
+  members: [{
+    agent: { id: "buddy", title: "buddy", status: "idle", updatedAt: "2026-12-21T00:00:00Z", archivedAt: null, labels: { lane: "vibesquad" }, createdAt: "2026-12-21T00:00:00Z", cwd: CWD },
+    attention: null, kind: "brainstorm", agentType: "brainstorm", laneId: "vibesquad",
+  }, ...members],
+});
+const guardState = async (disabledIds = []) => {
+  const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  return { profiles: HYDROGEN_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: disabledIds.includes(p.id) })) };
+};
+async function overlordLaunch(h, view, profile) {
+  let out;
+  await spinUpOverlord(view, {
+    profile,
+    spawn: async (req) => {
+      const { labels, prompt: _p, approvalPolicy: _a, sandbox: _s, shareMcp: _m, ...config } = req;
+      out = await h.spawn(config, { labels, env: spawnEnvFor(labels, req.provider) });
+      return { id: "overlord" };
+    },
+  });
+  return out;
+}
+
+test("idea-3109 r14 guard: desktop Start Overlord on a saved Hydrogen Lead - Gemini launches gemini-4-neon", withEnv(async () => {
+  const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+  const view = guardHubView();
+  const profile = overlordProfile(view, await guardState(GUARD_CAPS));
+  assert.equal(profile?.model, "gemini-4-hydrogen-medium", "desktop picks the saved Gemini Lead");
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await overlordLaunch(h, view, profile);
+    assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r14 guard: phone Start Overlord (onSpinUpOverlord(view), shared overlordProfile) on a saved Hydrogen Lead - Gemini launches gemini-4-neon", withEnv(async () => {
+  const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+  const { coordinatorSwitchChoices, selectCoordinator } = await import("../src/coordinatorChoices.ts");
+  const state = await guardState(GUARD_CAPS);
+  const view = guardHubView();
+  // The phone's old Buddy-provider pick (coordinatorChoices) lands on the same saved Hydrogen profile.
+  assert.equal(selectCoordinator(coordinatorSwitchChoices(state, "lead", "vibesquad"), undefined, A)?.profile.model, "gemini-4-hydrogen-medium");
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await overlordLaunch(h, view, overlordProfile(view, state));
+    assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+for (const [name, lane] of [["One Chat successor", "vibesquad"], ["lead handoff", "site-polish"]]) {
+  test(`idea-3109 r14 guard: ${name} from a saved Hydrogen Lead - Gemini launches gemini-4-neon`, withEnv(async ({ profilesPath }) => {
+    const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json") };
+    const oldLead = { provider: A, model: "gemini-4-hydrogen-medium", labels: { profile: "Lead - Gemini", role: "lead", lane } };
+    const { profileName, spawnCfg } = resolveLeadProfile(oldLead, profilesPath, { ...noDisk, cappedProviders: GUARD_CAPS, lane });
+    const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+    try {
+      const env = { VS_ROLE: "lead", VS_PROFILE: profileName };
+      const out = await h.spawn(
+        { provider: spawnCfg.provider, model: spawnCfg.model, modeId: spawnCfg.modeId, thinkingOptionId: spawnCfg.thinkingOptionId, title: "★ Successor" },
+        { env, labels: LABELS(profileName, { role: "lead", lane }) },
+      );
+      assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`);
+    } finally {
+      h.stop();
+    }
+  }, HYDROGEN_PROFILES));
+}
+
+test("idea-3109 r14 guard: Lead with stakes=mechanical on a saved Hydrogen Lead - Gemini launches gemini-4-neon", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const profile of ["Lead - Gemini", "Lead - Claude", "lead"]) {
+      const out = await h.spawn({}, { labels: LABELS(profile, { role: "lead", stakes: "mechanical" }) });
+      assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`, profile);
+    }
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r14 guard: an explicit owner Hydrogen pin on a Lead keeps Hydrogen; Pre-check keeps hydrogen-low", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const pinned = await h.spawn({ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" },
+      { labels: LABELS("Lead - Gemini", { role: "lead", [ROUTE_OVERRIDE_LABEL]: `provider=${A} model=gemini-4-hydrogen-medium` }) });
+    assert.equal(pinned.config.model, "gemini-4-hydrogen-medium");
+    const pre = await h.spawn({}, { labels: LABELS("Pre-check", { stakes: "normal" }) });
+    assert.equal(`${pre.config.provider}/${pre.config.model}`, `${A}/gemini-4-hydrogen-low`);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+// idea-3109 r15 (Review r1 rn-26016496b471): the guard is the last word on every Lead model write.
+const NOTES_ONLY_HYDROGEN_PROFILES = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", notes: "my notes" } : p));
+const ECHO = { provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" };
+
+test("idea-3109 r15 H2: a caller echo of a notes-only saved Hydrogen Lead - Gemini is not an owner pin (launches gemini-4-neon)", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await h.spawn(ECHO, { labels: LABELS("Lead - Gemini", { role: "lead" }) });
+    assert.equal(pm(out), `${A}/gemini-4-neon`);
+    assert.match(String(out.labels?.[ROUTE_LABEL] ?? ""), /model=gemini-4-neon\b/);
+  } finally {
+    h.stop();
+  }
+}, NOTES_ONLY_HYDROGEN_PROFILES));
+
+test("idea-3109 r15 H2: an echo of the saved model on a mode-edited Hydrogen Lead - Gemini resolves like omission (never refused, never Hydrogen)", withEnv(async ({ profilesPath }) => {
+  // Hydrogen medium `off` in Settings (the r1 repro): the echo used to hit the explicit-pin refusal (MODEL_DISABLED).
+  writeFileSync(profilesPath, JSON.stringify({ profiles: HYDROGEN_PROFILES, providers: { modelModes: { "gemini-4-hydrogen-medium": "off" } } }), "utf8");
+  for (const caps of [[], [C], GUARD_CAPS]) {
+    const h = harness({ cappedProviders: capMap(caps) });
+    try {
+      const omitted = await tryPm(h.spawn({}, { labels: LABELS("Lead - Gemini", { role: "lead" }) }));
+      const echoed = await tryPm(h.spawn(ECHO, { labels: LABELS("Lead - Gemini", { role: "lead" }) }));
+      assert.equal(echoed, omitted, `caps=${caps}`);
+      assert.doesNotMatch(echoed, /hydrogen|refused/, `caps=${caps}`);
+    } finally {
+      h.stop();
+    }
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r15 H2: an echo of a saved Astra Lead - Codex resolves like omission at Tier A (Sol off / manual-only / Astra off)", withEnv(async ({ profilesPath }) => {
+  for (const modes of [{ "gpt-6.2-sol": "off" }, { "gpt-6.2-sol": "manual-only" }, { "gpt-6.2-sol": "off", "gpt-6.3-astra": "off" }]) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: SAVED_ASTRA_CODEX, providers: { modelModes: modes } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const labels = LABELS("Lead - Codex", { role: "lead", stakes });
+        const omitted = await tryPm(h.spawn({ provider: "codex" }, { labels }));
+        const echoed = await tryPm(h.spawn({ provider: "codex", model: "gpt-6.3-astra" }, { labels }));
+        assert.equal(echoed, omitted, `${JSON.stringify(modes)} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+test("idea-3109 r15 H3: label-only agent.created never patches an idle Lead on Neon back to a saved Hydrogen model", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const agent = {
+      id: "lead-neon", title: "★ LEAD", cwd: CWD, provider: A, model: "gemini-4-neon", thinkingOptionId: "medium", modeId: "default",
+      status: "idle", labels: LABELS("Lead - Gemini", { role: "lead" }),
+    };
+    const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
+    await h.onCreated({ agent }, { paseo });
+    assert.deepEqual(h.calls.refused, []);
+    assert.deepEqual(h.calls.settings.filter((s) => /hydrogen/.test(String(s.patch.model ?? ""))), []);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r15 M1: an owner route override to hydrogen-low launches exactly hydrogen-low on a named Lead and the lead role", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const profile of ["Lead - Gemini", "lead"]) {
+      for (const config of [{}, { provider: A }, { provider: A, model: "gemini-4-hydrogen-low", thinkingOptionId: "low" }]) {
+        const out = await h.spawn(config,
+          { labels: LABELS(profile, { role: "lead", [ROUTE_OVERRIDE_LABEL]: `provider=${A} model=gemini-4-hydrogen-low` }) });
+        assert.equal(pm(out), `${A}/gemini-4-hydrogen-low`, `${profile} ${JSON.stringify(config)}`);
+      }
+    }
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r15 M2: the route stamp names the model the guard launched", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const profile of ["Lead - Gemini", "Lead - Claude"]) {
+      const out = await h.spawn({}, { labels: LABELS(profile, { role: "lead" }) });
+      assert.equal(pm(out), `${A}/gemini-4-neon`, profile);
+      const stamp = String(out.labels?.[ROUTE_LABEL] ?? "");
+      assert.match(stamp, /model=gemini-4-neon\b/, `${profile}: ${stamp}`);
+      assert.doesNotMatch(stamp, /hydrogen/, `${profile}: ${stamp}`);
+    }
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+// H4: an automatic Start / Resume / successor pick (providers off at the time) is not sticky; an owner pick is.
+const { DEFAULT_PACK_PROFILES } = await import("../server/profiles.mjs");
+const AUTO_PROFILES = [...USER_PROFILES, ...DEFAULT_PACK_PROFILES.filter((p) => p.name === "Lead - Codex")];
+const autoState = async (disabledIds = []) => {
+  const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  return { profiles: AUTO_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: disabledIds.includes(p.id) })) };
+};
+const closedOverlord = (labels, provider) => ({
+  agent: { id: "old-ov", title: "Overlord", status: "closed", provider, updatedAt: "2026-12-21T01:00:00Z", archivedAt: null, labels, createdAt: "2026-12-21T00:00:00Z", cwd: CWD },
+  attention: null, kind: "lead", agentType: "lead", laneId: "vibesquad",
+});
+
+for (const [off, firstName, firstProvider] of [[[C], "Lead - Codex", "codex"], [[C, "codex"], "Lead - Gemini", A]]) {
+  test(`idea-3109 r15 H4: Start Overlord with ${off} off picks ${firstName}; Resume after restoring re-resolves Opus; an owner pick stays`, withEnv(async () => {
+    const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+    const h = harness({ cappedProviders: {} });
+    try {
+      const start = await overlordLaunch(h, guardHubView(), overlordProfile(guardHubView(), await autoState(off)));
+      assert.deepEqual([start.labels.profile, start.config.provider], [firstName, firstProvider]);
+      const resumeView = guardHubView([closedOverlord(start.labels, firstProvider)]);
+      const resumed = await overlordLaunch(h, resumeView, overlordProfile(resumeView, await autoState()));
+      assert.deepEqual([resumed.labels.profile, pm(resumed)], ["Lead - Claude", `${C}/claude-opus-5-5`]);
+      // Owner-chosen profile (explicit override at Start) stays sticky on Resume.
+      const owned = await overlordLaunch(h, guardHubView(), overlordProfile(guardHubView(), await autoState(), firstName));
+      const ownedView = guardHubView([closedOverlord(owned.labels, firstProvider)]);
+      const ownedResume = await overlordLaunch(h, ownedView, overlordProfile(ownedView, await autoState()));
+      assert.equal(ownedResume.labels.profile, firstName);
+    } finally {
+      h.stop();
+    }
+  }, AUTO_PROFILES));
+
+  test(`idea-3109 r15 H4: successor of an automatic ${firstName} Lead (${off} off at Start) re-resolves the default chain once providers are back`, withEnv(async ({ profilesPath }) => {
+    const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+    const h = harness({ cappedProviders: {} });
+    try {
+      const start = await overlordLaunch(h, guardHubView(), overlordProfile(guardHubView(), await autoState(off)));
+      const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json"), cappedProviders: [], lane: "vibesquad" };
+      const auto = resolveLeadProfile({ provider: firstProvider, labels: start.labels }, profilesPath, noDisk);
+      assert.equal(auto.profileName, "Lead - Claude");
+      assert.equal(auto.auto, true);
+      // r18 H2: with the marker gone and no owner marker it is a legacy record: still the default chain.
+      const legacy = resolveLeadProfile({ provider: firstProvider, labels: { ...start.labels, "vs.profile-auto": undefined } }, profilesPath, noDisk);
+      assert.deepEqual([legacy.profileName, legacy.auto], ["Lead - Claude", true]);
+      const owner = resolveLeadProfile({ provider: firstProvider, labels: { ...start.labels, "vs.profile-auto": undefined, "vs.profile-owner": "1" } }, profilesPath, noDisk);
+      assert.equal(owner.profileName, firstName);
+      assert.equal(owner.auto, false);
+    } finally {
+      h.stop();
+    }
+  }, AUTO_PROFILES));
+}
+
+// idea-3109 r16 (Review r2 rn-1dbbe3048c31): one final Lead chokepoint after catalog / registry fallback; trusted pins only.
+const HYDROGEN_OVERRIDE = `provider=${A} model=gemini-4-hydrogen-medium`;
+const stampModel = (out) => String(out.labels?.[ROUTE_LABEL] ?? "").match(/\bmodel=(\S+)/)?.[1];
+const bareModel = (out) => String(out.config.model ?? "").split("/").pop();
+
+test("idea-3109 r16 H1: a Buddy-supplied Hydrogen route override or caller model on a Lead is no owner pin; the owner's and the Overlord's are", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+  const overlord = { kind: "agent", id: "rn-ov", role: "lead", overlord: true, team: "vibesquad", lane: "vibesquad" };
+  try {
+    for (const [config, extra] of [
+      [{}, { [ROUTE_OVERRIDE_LABEL]: HYDROGEN_OVERRIDE }],
+      [{ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" }, {}],
+    ]) {
+      const labels = LABELS("Lead - Gemini", { role: "lead", "vs.override-reason": "x", ...extra });
+      const asBuddy = await h.spawnAs(buddy, config, { labels });
+      assert.doesNotMatch(pm(asBuddy), /hydrogen/, JSON.stringify(config));
+      assert.equal(asBuddy.labels?.["vs.lead-pin"], undefined);
+      const asOverlord = await h.spawnAs(overlord, config, { labels });
+      assert.equal(pm(asOverlord), `${A}/gemini-4-hydrogen-medium`, JSON.stringify(config));
+      assert.equal(asOverlord.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+      const asOwner = await h.spawn(config, { labels });
+      assert.equal(pm(asOwner), `${A}/gemini-4-hydrogen-medium`);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r16 H4: catalog / registry fallback never lands a Lead on Hydrogen after the guard; the stamp names the launch model", withEnv(async () => {
+  // No Helium in the catalog: gemini-helium-medium's registered fallback is gemini-4-hydrogen-low.
+  const noHelium = ["gemini-4-neon-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"].map((id) => ({ id, label: id }));
+  modelProbeCache.set(A, { at: Date.now(), value: { models: noHelium, source: "probe", at: Date.now() } });
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const config of [{ provider: A, model: "gemini-helium-medium" }, { provider: A, model: "gemini-helium", thinkingOptionId: "medium" }]) {
+      for (const profile of ["Lead - Gemini", "lead"]) {
+        const out = await tryPm(h.spawn(config, { labels: LABELS(profile, { role: "lead" }) }));
+        assert.doesNotMatch(out, /hydrogen/, `${profile} ${JSON.stringify(config)}`);
+        if (out.startsWith("refused")) continue;
+        const full = await h.spawn(config, { labels: LABELS(profile, { role: "lead" }) });
+        assert.equal(stampModel(full), bareModel(full), `${profile} stamp`);
+        assert.equal(full.labels?.["vs.model"] ?? bareModel(full), bareModel(full));
+      }
+    }
+  } finally {
+    h.stop();
+    modelProbeCache.delete(A);
+  }
+}));
+
+test("idea-3109 r16 H5: an owner Hydrogen pin launches exactly the pinned model and effort (label-only on shipped Neon Lead - Gemini; conflicting low effort)", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const labelOnly = await h.spawn({}, { labels: LABELS("Lead - Gemini", { role: "lead", [ROUTE_OVERRIDE_LABEL]: HYDROGEN_OVERRIDE }) });
+    assert.deepEqual([pm(labelOnly), labelOnly.config.thinkingOptionId], [`${A}/gemini-4-hydrogen-medium`, "medium"]);
+    const conflicting = await h.spawn({ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "low" },
+      { labels: LABELS("Lead - Gemini", { role: "lead", [ROUTE_OVERRIDE_LABEL]: HYDROGEN_OVERRIDE }) });
+    assert.deepEqual([pm(conflicting), conflicting.config.thinkingOptionId], [`${A}/gemini-4-hydrogen-medium`, "medium"]);
+    assert.equal(stampModel(conflicting), "gemini-4-hydrogen-medium");
+    assert.equal(conflicting.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r16 H3: a live Lead failover records vs.failover-from (the original choice, or an existing value) and vs.profile-auto; a Buddy's forged values are dropped", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap([C]) });
+  const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+  try {
+    const fresh = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead" }) });
+    assert.equal(fresh.labels.profile, "Lead - Codex");
+    assert.equal(fresh.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(fresh.labels["vs.profile-auto"], "1");
+    // A successor that already stands in for an owner choice keeps it.
+    const kept = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini" }) });
+    assert.equal(kept.labels["vs.failover-from"], "Lead - Gemini");
+    // An automatic default-chain pick that fails over stays automatic with no owner choice invented.
+    const auto = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.profile-auto": "1" }) });
+    assert.deepEqual([auto.labels["vs.profile-auto"], auto.labels["vs.failover-from"]], ["1", undefined]);
+    // No failover: an owner-path request keeps its own labels untouched.
+    const h2 = harness({ cappedProviders: {} });
+    try {
+      const none = await h2.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead" }) });
+      assert.deepEqual([none.labels["vs.failover-from"], none.labels["vs.profile-auto"]], [undefined, undefined]);
+      const forgedNoFo = await h2.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini", "vs.profile-auto": "1" }) });
+      assert.deepEqual([forgedNoFo.labels?.["vs.failover-from"], forgedNoFo.labels?.["vs.profile-auto"]], [undefined, undefined]);
+    } finally {
+      h2.stop();
+    }
+    const forged = await h.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini" }) });
+    assert.equal(forged.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(forged.labels["vs.profile-auto"], "1");
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r16 gap 4a: a title-only (MCP create, no labels) Lead with an owner Hydrogen pin gets vs.lead-pin, so the runner keeps the pin", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await h.spawn({ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", title: "★ VibeSquad Lead" });
+    assert.equal(pm(out), `${A}/gemini-4-hydrogen-medium`);
+    assert.equal(out.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+    const { leadLaunchGuard } = await import("../server/lead-model-guard.mjs");
+    assert.equal(leadLaunchGuard({ meta: { role: "lead", labels: out.labels, thinkingOptionId: "medium" }, model: out.config.model }), null);
+  } finally {
+    h.stop();
+  }
+}));
+
+// idea-3109 r16 M1: the stakes ladder judges the echo-filtered caller model. An effort-edited Astra Lead - Codex is NOT
+// migrated to Sol (upgradeLeadCodexDefault skips it), so its echo used to count as an explicit Astra keep at Tier A.
+const EDITED_ASTRA_CODEX = [
+  ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"),
+  { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high", notes: "Pinned to Astra" },
+];
+test("idea-3109 r16 M1: an echo of an effort-edited (unmigrated) Astra Lead - Codex resolves like omission at Tier A (both Sol)", withEnv(async ({ profilesPath }) => {
+  const { upgradeLeadCodexDefault } = await import("../server/profiles.mjs");
+  const copy = structuredClone(EDITED_ASTRA_CODEX);
+  assert.equal(upgradeLeadCodexDefault(copy), false, "fixture is not migration-eligible");
+  for (const modes of [{}, { "gpt-6.3-astra": "manual-only" }]) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: EDITED_ASTRA_CODEX, providers: { modelModes: modes } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const labels = LABELS("Lead - Codex", { role: "lead", stakes });
+        const omitted = await tryPm(h.spawn({ provider: "codex" }, { labels }));
+        const echoed = await tryPm(h.spawn({ provider: "codex", model: "gpt-6.3-astra" }, { labels }));
+        assert.equal(omitted, "codex/gpt-6.2-sol", `omitted ${JSON.stringify(modes)} stakes=${stakes}`);
+        assert.equal(echoed, omitted, `echo ${JSON.stringify(modes)} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));
+
+// idea-3109 r17 H4 (Review r3 rn-193aed36c613): a staged picker choice is an owner pin. The fixture's Lead - Gemini differs
+// from the shipped one in modeId (upgradeLeadGeminiDefault skips it), so only the guard decides the launch.
+const r17HandoffRequest = async (draft) => {
+  const { successorSpawnRequest } = await import("../src/handoffDraft.ts");
+  const { runnerSpawnRequest } = await import("../src/spawn-env.ts");
+  const req = successorSpawnRequest({
+    profile: HYDROGEN_LEAD_GEMINI, defaults: { modeId: "default" }, draft, initialProfileName: "Lead - Gemini",
+    labels: { profile: "Lead - Gemini", role: "lead", team: "vibesquad", lane: "vibesquad", ord: "2" },
+    title: "★ VibeSquad Lead 2", prompt: "take over", cwd: CWD,
+  });
+  const body = runnerSpawnRequest(req);
+  return { config: body.config, extra: { labels: body.labels, env: body.env } };
+};
+test("idea-3109 r17 H4: a staged picker Hydrogen Medium choice through the real handoff request launches exactly that pin; an echo still resolves to Neon", withEnv(async () => {
+  const { upgradeLeadGeminiDefault } = await import("../server/profiles.mjs");
+  assert.equal(upgradeLeadGeminiDefault([structuredClone(HYDROGEN_LEAD_GEMINI)]), false, "fixture is not migration-eligible");
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+  try {
+    const picked = await r17HandoffRequest({ text: "hi", onSpawned() {}, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", ownerPick: true });
+    const owner = await h.spawn(picked.config, picked.extra);
+    assert.deepEqual([pm(owner), owner.config.thinkingOptionId], [`${A}/gemini-4-hydrogen-medium`, "medium"]);
+    assert.equal(owner.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+    // The same request from an agent caller (a Buddy) is no owner pin.
+    const asBuddy = await h.spawnAs(buddy, picked.config, picked.extra);
+    assert.doesNotMatch(pm(asBuddy), /hydrogen/);
+    // Prefilled profile model (no picker choice) stays an ordinary saved-profile echo.
+    const echo = await r17HandoffRequest({ text: "hi", onSpawned() {}, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" });
+    assert.equal(echo.extra.labels["vs.route-override"], undefined);
+    const echoed = await h.spawn(echo.config, echo.extra);
+    assert.equal(pm(echoed), `${A}/gemini-4-neon`);
+    assert.equal(echoed.labels?.["vs.lead-pin"], undefined);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+// idea-3109 r18 H1 (Review r4 rn-83731d320799): the staged picker's owner pin (vs.route-override) is admitted before the
+// failover decision. Hydrogen Medium saved on Lead - Gemini, all providers active: picking that same model launches it when
+// active or manual-only (explicit picks allowed) and refuses MODEL_DISABLED when off, never a silent Opus.
+test("idea-3109 r18 H1: a staged Hydrogen pick survives failover: active + manual-only launch it, off refuses MODEL_DISABLED", withEnv(async ({ profilesPath }) => {
+  for (const [mode, want] of [["active", `${A}/gemini-4-hydrogen-medium`], ["manual-only", `${A}/gemini-4-hydrogen-medium`], ["off", "refused:MODEL_DISABLED"]]) {
+    const modelModes = mode === "active" ? {} : { "gemini-4-hydrogen-medium": mode };
+    writeFileSync(profilesPath, JSON.stringify({ profiles: HYDROGEN_PROFILES, providers: { modelModes } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      const picked = await r17HandoffRequest({ text: "hi", onSpawned() {}, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", ownerPick: true });
+      assert.equal(await tryPm(h.spawn(picked.config, picked.extra)), want, `mode=${mode}`);
+      // A Buddy caller's same request is no owner pin: never Hydrogen.
+      const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+      assert.doesNotMatch(await tryPm(h.spawnAs(buddy, picked.config, picked.extra)), /hydrogen/, `buddy mode=${mode}`);
+    } finally {
+      h.stop();
+    }
+  }
+}, HYDROGEN_PROFILES));
+
+// idea-3109 r17 H2: the final Lead guard's rewrite is re-checked against Settings. Claude + Codex off, saved Lead - Gemini
+// on Helium (absent from the catalog: its registered fallback is Hydrogen), Neon off: never launch the off Neon.
+const HELIUM_LEAD_GEMINI = { ...HYDROGEN_LEAD_GEMINI, model: "gemini-helium-medium" };
+test("idea-3109 r17 H2: a Lead the final guard rewrites onto a model turned off in Settings is refused, never launched", withEnv(async ({ profilesPath }) => {
+  const { upgradeLeadGeminiDefault } = await import("../server/profiles.mjs");
+  assert.equal(upgradeLeadGeminiDefault([structuredClone(HELIUM_LEAD_GEMINI)]), false, "fixture is not migration-eligible");
+  const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), HELIUM_LEAD_GEMINI];
+  writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off", codex: "off" }, modelModes: { "gemini-4-neon": "off" } } }), "utf8");
+  const noHelium = ["gemini-4-neon-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"].map((id) => ({ id, label: id }));
+  modelProbeCache.set(A, { at: Date.now(), value: { models: noHelium, source: "probe", at: Date.now() } });
+  const { effectiveModelMode } = await import("../server/provider-failover.mjs");
+  assert.equal(effectiveModelMode(A, "gemini-4-neon"), "off");
+  const h = harness({ cappedProviders: {} });
+  try {
+    const out = await tryPm(h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead" }) }));
+    assert.doesNotMatch(out, /hydrogen/, out);
+    assert.doesNotMatch(out, /gemini-4-neon/, `never the off Neon: ${out}`);
+  } finally {
+    h.stop();
+    modelProbeCache.delete(A);
+  }
+}));
+
+// idea-3109 r5 H1: an automatic pick (Claude off) of a legacy shipped Lead profile whose only edit is the effort must still
+// re-resolve to the current shipped model (Sol), keeping the edited effort. The saved profile is never migrated (the
+// migration skips an effort-edited record), so the pick itself carries the fix.
+{
+  const { DEFAULT_PACK_PROFILES: PACK } = await import("../server/profiles.mjs");
+  const legacyCodex = (effort, extra = {}) => ({ ...PACK.find((p) => p.name === "Lead - Codex"), model: "gpt-6.3-astra", thinkingOptionId: effort, ...extra });
+  for (const effort of ["medium", "high"]) {
+    test(`idea-3109 r5 H1: Claude off + legacy Lead - Codex (Astra, effort ${effort}) auto-picks Sol and keeps the effort`, withEnv(async () => {
+      const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+      const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+      const state = {
+        profiles: [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex(effort)],
+        providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: p.id === C })),
+      };
+      const profile = overlordProfile(guardHubView(), state);
+      assert.deepEqual([profile.name, profile.auto, profile.model, profile.thinkingOptionId], ["Lead - Codex", true, "gpt-6.2-sol", effort], "client pick");
+      const h = harness({ cappedProviders: {} });
+      try {
+        const out = await overlordLaunch(h, guardHubView(), profile);
+        assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], ["codex", "gpt-6.2-sol", effort], "launch");
+        // Same record straight at the hook: automatic label, no owner marker, the saved profile still carries Astra.
+        const hook = await h.spawn({ provider: "codex" }, { labels: LABELS("Lead - Codex", { role: "lead", "vs.profile-auto": "1" }) });
+        assert.deepEqual([hook.config.provider, hook.config.model, hook.config.thinkingOptionId], ["codex", "gpt-6.2-sol", effort], "hook");
+      } finally {
+        h.stop();
+      }
+    }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex(effort)]));
+  }
+
+  test("idea-3109 r5 H1: the owner's own Astra pick (vs.profile-owner) and a custom-named profile stay on Astra", withEnv(async () => {
+    const h = harness({ cappedProviders: {} });
+    try {
+      const owner = await h.spawn({ provider: "codex" }, { labels: LABELS("Lead - Codex", { role: "lead", "vs.profile-owner": "1" }) });
+      assert.equal(owner.config.model, "gpt-6.3-astra", "owner marker");
+    } finally {
+      h.stop();
+    }
+  }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex("high")]));
+}
+
+// idea-3109 r6 H1: failover eligibility judges the automatic pick as the current shipped model, not the legacy saved one.
+{
+  const { DEFAULT_PACK_PROFILES: PACK6 } = await import("../server/profiles.mjs");
+  const legacyAstra = { ...PACK6.find((p) => p.name === "Lead - Codex"), model: "gpt-6.3-astra", thinkingOptionId: "high" };
+  const legacyHydrogen = { ...PACK6.find((p) => p.name === "Lead - Gemini"), model: "gemini-4-hydrogen-medium", thinkingOptionId: "high" };
+  const run = async (profileName, profile, providers, labels) => {
+    const profilesPath = process.env.VS_PROFILES_PATH ?? "";
+    void profilesPath;
+    const h = harness({ cappedProviders: {} });
+    try {
+      return await tryPm(h.spawn({ provider: profile.provider }, { labels: LABELS(profileName, { role: "lead", ...labels }) }));
+    } finally { h.stop(); }
+  };
+  test("idea-3109 r6 H1: Claude off + effort-edited Astra, Sol off -> Neon (not MODEL_DISABLED); Sol manual-only -> Neon; owner Astra stays", withEnv(async ({ profilesPath }) => {
+    const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyAstra];
+    for (const solMode of ["off", "manual-only"]) {
+      writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off" }, modelModes: { "gpt-6.2-sol": solMode } } }), "utf8");
+      const out = await run("Lead - Codex", legacyAstra, null, { "vs.profile-auto": "1" });
+      assert.match(out, /gemini-4-neon/, `sol ${solMode}: ${out}`);
+      assert.doesNotMatch(out, /MODEL_DISABLED/, out);
+    }
+    writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off" } } }), "utf8");
+    assert.match(await run("Lead - Codex", legacyAstra, null, { "vs.profile-owner": "1" }), /gpt-6.3-astra/, "owner marked Astra stays");
+  }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyAstra]));
+  test("idea-3109 r6 H1: Claude off + legacy Lead - Gemini, Neon off, Sol available -> Sol", withEnv(async ({ profilesPath }) => {
+    const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), legacyHydrogen];
+    writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off" }, modelModes: { "gemini-4-neon": "off" } } }), "utf8");
+    const out = await run("Lead - Gemini", legacyHydrogen, null, { "vs.profile-auto": "1" });
+    assert.match(out, /gpt-6.2-sol/, out);
+  }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), legacyHydrogen]));
+}
+
+test("idea-3109 r5 H1: resolveLeadProfile re-resolves an effort-edited legacy Lead - Codex; the sibling Gemini and Claude records keep their effort", withEnv(async ({ profilesPath }) => {
+  const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json"), cappedProviders: [], lane: "vibesquad" };
+  const auto = resolveLeadProfile({ provider: "codex", labels: { profile: "Lead - Codex", "vs.profile-auto": "1" } }, profilesPath, { ...noDisk, requestedProfile: "" });
+  assert.equal(auto.profileName, "Lead - Claude", "default chain");
+  const { currentShippedLeadModel } = await import("../server/coordinator-profiles.mjs");
+  assert.equal(currentShippedLeadModel({ name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" }), "gpt-6.2-sol");
+  assert.equal(currentShippedLeadModel({ name: "Lead - Gemini", role: "lead", provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "high" }), "gemini-4-neon");
+  for (const p of [
+    { name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" },
+    { name: "Lead - Sonnet", role: "lead", provider: C, model: "claude-sonnet-5-5", thinkingOptionId: "high" },
+    { name: "My Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra" },
+    { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "custom" },
+  ]) assert.equal(currentShippedLeadModel(p), "", p.name);
 }));

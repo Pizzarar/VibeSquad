@@ -12,7 +12,7 @@ export const O = "opencode";
 // (trial)" exists only in the user file.
 export const GOLDEN = [
   ["Lead - Claude", "lead", C, "claude-opus-5-5", "medium", "auto"],
-  ["Lead - Gemini", "lead", A, "gemini-4-hydrogen-medium", "medium", "accept-edits"],
+  ["Lead - Gemini", "lead", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Brainstorm - Claude", "brainstorm", C, "claude-opus-5-5", "medium", "auto"],
   ["Brainstorm - Gemini", "brainstorm", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Implement - Sonnet", "worker", C, "claude-sonnet-5-5", "medium", "auto"],
@@ -50,7 +50,14 @@ const A2_CLAUDE_MECHANICAL_MODEL = "claude-haiku-5-5";
 
 /** Today's route for a profile name (b634cc9a, pinned + the deltas above): the failover walk, then the stakes ladder on the landed profile. */
 export function today(name, caps, stakes) {
-  const alias = { Lead: "Lead - Gemini", Brainstorm: "Brainstorm - Gemini", Buddy: "Brainstorm - Gemini" };
+  const alias = { Lead: "Lead - Claude", Brainstorm: "Brainstorm - Gemini", Buddy: "Brainstorm - Gemini" };
+  // idea-3109 r13 H2 (owner 12-21): Lead names never take the mechanical (cheap) rung; mechanical routes as normal stakes.
+  if (stakes === "mechanical" && LEAD_GEMINI_HOP_NAMES.has(name)) return today(name, caps, "normal");
+  // idea-3109: lead legacy route diagnostic follows Opus -> Sol -> Neon (codex ahead of antigravity-cli).
+  if (((CLAUDE_LEAD_NAMES.has(name) && caps.includes(C)) || (LEAD_GEMINI_HOP_NAMES.has(name) && caps.includes(C) && caps.includes(A)))
+      && !caps.includes("codex") && stakes !== "mechanical") {
+    return { ...CODEX_LEAD };
+  }
   const byCaps = TODAY_FIXTURE.index[alias[name] ?? name];
   if (!byCaps) throw new Error(`no pinned golden row for ${name}`);
   const capKey = [C, A, O].filter((f) => caps.includes(f)).join(",");
@@ -64,12 +71,9 @@ export function today(name, caps, stakes) {
     return today("Implement - Sonnet", [], stakes);
   }
   let model = pinnedModel === "gemini-4-neon-low" ? "gemini-helium-medium" : pinnedModel;
-  // idea-3050 (owner 12-20): Gemini Lead default rung switched from gemini-4-neon to gemini-4-hydrogen-medium (including Tier A);
-  // Pre-check - Flash / Fast default rung switched from gemini-helium-medium to gemini-4-hydrogen-low.
+  // idea-3050 (owner 12-20): Pre-check - Flash / Fast default rung switched from gemini-helium-medium to gemini-4-hydrogen-low.
+  // idea-3109 (owner 12-21): Gemini Lead returned to gemini-4-neon.
   const isTierA = typeof stakes === "string" && stakes.startsWith("tierA-");
-  if (provider === A && model === "gemini-4-neon" && LEAD_GEMINI_HOP_NAMES.has(name)) {
-    model = "gemini-4-hydrogen-medium";
-  }
   if (provider === A && model === "gemini-helium-medium" && PRECHECK_GEMINI_HOP_NAMES.has(name)) {
     model = "gemini-4-hydrogen-low";
   }
@@ -104,9 +108,10 @@ const A2_TOP = {
   [C]: row(C, "claude-opus-5-5", "medium", "auto"),
   [A]: row(A, "gemini-4-neon", "medium", "accept-edits"),
 };
-// medium-all: a legacy coordinator name landing on Codex replays the Lead - Codex pin (coordinator.effort medium), at
-// every stakes value (r2 H2: the old ladder's tierA-* /high is capped to medium for coordinators too).
-const CODEX_COORDINATOR = row("codex", "gpt-6.3-astra", "medium", "default");
+// medium-all: a legacy coordinator name landing on Codex replays the Lead - Codex / Brainstorm - Codex pin
+// (coordinator.effort medium), at every stakes value (idea-3109: Lead - Codex is gpt-6.2-sol, Brainstorm stays gpt-6.3-astra).
+const CODEX_LEAD = row("codex", "gpt-6.2-sol", "medium", "default");
+const CODEX_BRAINSTORM = row("codex", "gpt-6.3-astra", "medium", "default");
 const A2_CHEAP = { [A]: row(A, "gemini-helium-medium", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
 
 /** True when the hook reroutes this old name (opencode capped). */
@@ -117,12 +122,16 @@ const CODEX_COORDINATOR_NAMES = new Set([
   "Brainstorm", "Brainstorm - Claude", "Brainstorm - Gemini", "Brainstorm - Opus", "Buddy", "RiffBot",
 ]);
 
+const CLAUDE_LEAD_NAMES = new Set(["Lead", "Lead - Claude", "Lead - Opus"]);
+
 /** Today's legacy spawn route with the coordinator and A2 fallback deltas. */
 export function todayHook(name, caps, stakes) {
+  if (stakes === "mechanical" && LEAD_GEMINI_HOP_NAMES.has(name)) return todayHook(name, caps, "normal");
   const tierA = typeof stakes === "string" && stakes.startsWith("tierA-");
-  if (CODEX_COORDINATOR_NAMES.has(name) && caps.includes(C) && caps.includes(A)
-      && !caps.includes("codex") && stakes !== "mechanical") {
-    return { ...CODEX_COORDINATOR };
+  const claudeLeadToCodex = CLAUDE_LEAD_NAMES.has(name) && caps.includes(C) && !caps.includes("codex") && stakes !== "mechanical";
+  if ((claudeLeadToCodex || (CODEX_COORDINATOR_NAMES.has(name) && caps.includes(C) && caps.includes(A) && !caps.includes("codex")))
+      && stakes !== "mechanical") {
+    return { ...(LEAD_GEMINI_HOP_NAMES.has(name) ? CODEX_LEAD : CODEX_BRAINSTORM) };
   }
   if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
   // idea-2951: a cheap Gemini writer keeps its rung with Claude capped (its mechanical Review steps up to a mid-tier

@@ -140,7 +140,8 @@ export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefine
 }
 
 /** The provider + model the ladder would pick (the first provider of the stakes' walk order x tier for these stakes). */
-export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): { provider: string; model: string } {
+export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, rawStakes: string, roleKey?: string): { provider: string; model: string } {
+  const stakes = routingStakes(role, rawStakes, roleKey);
   const provider = effectiveWalkOrder(role, ladder, stakes, roleKey)[0] ?? "";
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
@@ -205,8 +206,14 @@ function checkOverride(override: Override, ladder: LadderLike | undefined, stake
 type LandingOpts = { reviewableWriters?: QuotaCaps["reviewableWriters"]; margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string };
 type Landing = { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string };
 
+/** idea-3109 r13 H2 (server/role-route.mjs `rs`): Lead walks mechanical stakes as normal, never the cheap tier. */
+export function routingStakes(role: RoleLike, stakes: string, roleKey?: string): string {
+  const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+  return stakes === "mechanical" && key === "lead" ? "normal" : stakes;
+}
+
 export function landingPick(role: RoleLike, ladder: LadderLike | undefined, stakes: string, opts: LandingOpts = {}): Landing {
-  const pick = landingPickAt(role, ladder, stakes, opts, stakes);
+  const pick = landingPickAt(role, ladder, stakes, opts, routingStakes(role, stakes, opts.roleKey));
   // idea-2951 (server/role-route.mjs resolveRoute): an unpinned mechanical Review with no live cheap route
   // walks the role's own tier (top -> mid) once, so a capped cheap reviewer never parks ordinary work.
   if (stakes !== "mechanical" || opts.override || !isReviewRoleKey(role, opts.roleKey) || (pick.provider && !pick.allCapped)) return pick;

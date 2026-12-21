@@ -1,4 +1,4 @@
-import { automaticCoordinator, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS, inheritedCoordinatorProfile, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
+import { automaticCoordinator, COORDINATOR_PROFILES, currentShippedLeadModel, COORDINATOR_PROVIDERS, inheritedCoordinatorProfile, orderedCoordinatorProviders, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { providerOfRouteName } from "../server/provider-registry.mjs";
 import type { ProfilesState } from "./profiles.ts";
@@ -76,6 +76,26 @@ export function selectCoordinator(
     ?? choices.find(choice => choice.profile.provider === provider)
     ?? choices.find(choice => choice.automatic)
     ?? choices[0];
+}
+
+/** idea-3109 r17 H3: the profile a Lead successor (dialog, Resume Overlord) prefers: the predecessor's owner choice (or the
+ * one an automatic pick stood in for), "" = the default chain. */
+export function successorPreferredProfile(lane: string, labels: Record<string, string | undefined> | undefined): string {
+  const saved = ownerCoordinatorChoice(labels);
+  return saved ? inheritedCoordinatorProfile("lead", lane, saved) : "";
+}
+
+/** idea-3109 r17 H3: the ONE successor pick shared by the Lead successor dialog (HandoffModal) and Resume / Start Overlord
+ * (skyZonesLogic overlordProfile): the preferred profile when available, else the default Lead chain (Opus -> Sol -> Neon).
+ * The predecessor's provider (often a fallback) never steers it. */
+export function successorCoordinatorChoice(state: Pick<ProfilesState, "profiles" | "providers">, lane: string, preferred?: string) {
+  const choices = coordinatorSwitchChoices(state, "lead", lane, preferred ?? "");
+  const picked = selectCoordinator(choices, preferred || undefined)?.profile;
+  // idea-3109 r5 H1: an automatic pick (not the owner's preferred profile) of a legacy shipped Lead model runs the current
+  // shipped model with the saved effort kept, whether or not the saved record was ever migrated.
+  const owned = !!picked && !!preferred && picked.name.toLowerCase() === preferred.toLowerCase();
+  const current = picked && !owned ? currentShippedLeadModel(picked) : "";
+  return { choices, picked: picked && current ? { ...picked, model: current } : picked };
 }
 
 export function nextProviderChoice<T>(choices: readonly T[], currentProvider: string, providerId: (choice: T) => string): T | undefined {
