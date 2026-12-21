@@ -1603,11 +1603,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       }
       step('resumed lost agents', { count: result.resumedAgents.length, failed: result.resumedAgents.filter((x) => !x.ok).length });
       await verifyResumed(det, d, opts, result, step, fail);
+      result.ok = result.errors.length === 0;
+      if (result.ok) writeResult(false);
       await reprimePilotLeads(det, d, result, step, agents, { baseHome: vsHome(env) });
+    } else {
+      result.ok = result.errors.length === 0;
+      if (result.ok) writeResult(false);
     }
-    result.ok = result.errors.length === 0;
     if (result.ok) {
-      writeResult(false);
       await doneBroadcast(d, outDir, result, step);
     }
   } catch (e) {

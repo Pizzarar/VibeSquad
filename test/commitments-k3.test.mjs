@@ -1002,3 +1002,180 @@ test("H1 regression (rn-9d36cd7141d8): restart-request reconciles commitments BE
     "ledger reconciliation must complete strictly before notifiedAt is persisted",
   );
 });
+
+test("H1 regression (rn-783601dec52f): scripts/restart-runtime.mjs writes result file before reprimePilotLeads and doneBroadcast", () => {
+  const src = readFileSync(new URL("../scripts/restart-runtime.mjs", import.meta.url), "utf8");
+  const startIdx = src.indexOf("export async function restartRuntime(");
+  assert.ok(startIdx !== -1, "restartRuntime function must exist");
+  const body = src.slice(startIdx);
+  const writeIdx = body.indexOf("writeResult(false)");
+  const reprimeIdx = body.indexOf("await reprimePilotLeads(");
+  const broadcastIdx = body.indexOf("await doneBroadcast(");
+  assert.ok(writeIdx !== -1 && reprimeIdx !== -1 && broadcastIdx !== -1);
+  assert.ok(writeIdx < reprimeIdx, "writeResult(false) must run before reprimePilotLeads");
+  assert.ok(writeIdx < broadcastIdx, "writeResult(false) must run before doneBroadcast");
+});
+
+test("H1 regression (rn-783601dec52f): restart-request does NOT persist notifiedAt when commitment reconciliation throws, and retries on next tick", async () => {
+  const home = mkdtempSync(join(tmpdir(), "commitments-h1-reconcile-throw-"));
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: home });
+  const { commitment: cReady } = await ledger.add({
+    kind: "bug",
+    title: "Stale item across failed reconcile",
+    sourceMsgId: "msg-h1-throw",
+    sourceIndex: 0,
+  });
+  await ledger.transition(cReady.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(cReady.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  const T0 = Date.parse("2026-12-21T03:00:00.000Z");
+  let now = T0;
+  let currentStamp = { commit: "aaaaaaa1111111" };
+  const TEAMS = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "mod", name: "Mod" }] }];
+  const LEAD = { id: "rn-mod-1", status: "idle", title: "★ MOD ord1", labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1" } };
+
+  createRestartRequest(home, {
+    tip: "ddddddd4444444",
+    requestedBy: "owner",
+    team: "vibesquad",
+    lane: "mod",
+    needs: "server-restart",
+    urgent: true,
+    now: T0,
+    stamp: currentStamp,
+  });
+
+  let shouldThrow = true;
+  let reconcileAttempts = 0;
+  let doneLogs = 0;
+  const loop = createRestartRequestLoop({
+    home,
+    teams: () => TEAMS,
+    now: () => ++now,
+    listAgents: async () => [LEAD],
+    heldList: async () => ({ ids: [], work: {} }),
+    runVs: async (args) => {
+      if (args.some((a) => typeof a === "string" && a.includes("restart-done"))) doneLogs += 1;
+      return { ok: true };
+    },
+    sync: async () => ({ ok: true, commit: "ddddddd4444444", built: false }),
+    fire: async () => ({ ok: true, out: "fired" }),
+    stampOf: () => currentStamp,
+    reconcileCommitments: async (reqScope, opts) => {
+      reconcileAttempts += 1;
+      if (shouldThrow) throw new Error("transient ledger lock error");
+      return reconcileRestartWithCommitments(reqScope, opts);
+    },
+  });
+
+  await loop.tick();
+  assert.equal(readRestartRequest(home).state, "firing");
+
+  now = T0 + 30_000;
+  currentStamp = { commit: "ddddddd4444444" };
+  writeFileSync(
+    join(home, "restart-2026-12-21T03-00-30-000Z.json"),
+    JSON.stringify({ ok: true, startedAt: new Date(T0 + 5000).toISOString(), finishedAt: new Date(now).toISOString() }),
+    "utf8",
+  );
+
+  // Tick 2: reconciliation throws -> notifiedAt must NOT be persisted, state stays firing, restart-done not sent
+  const tick2 = await loop.tick();
+  assert.equal(reconcileAttempts, 1);
+  assert.equal(tick2.reconcileFailed, true);
+  const midReq = readRestartRequest(home);
+  assert.equal(midReq.state, "firing");
+  assert.equal(midReq.notifiedAt, undefined);
+  assert.equal(doneLogs, 0);
+  assert.equal(ledger.get(cReady.id).state, "ready_to_try");
+
+  // Tick 3: reconciliation succeeds -> retries, demotes stale commitment, transitions to done, persists notifiedAt
+  shouldThrow = false;
+  await loop.tick();
+  assert.equal(reconcileAttempts, 2);
+  const finalReq = readRestartRequest(home);
+  assert.equal(finalReq.state, "done");
+  assert.ok(finalReq.notifiedAt, "notifiedAt should be persisted once reconciliation succeeds");
+  assert.equal(doneLogs, 1);
+  assert.equal(ledger.get(cReady.id).state, "building");
+});
+
+test("M1 regression (rn-783601dec52f): reconcileCommitments repairs held row with buildRevision > revision so strict readLedger succeeds", async () => {
+  const { rootDir, scope, opts, ledger } = makeFixture();
+  const file = commitmentLedgerPath(scope, opts);
+  const nowIso = new Date().toISOString();
+  mkdirSync(join(rootDir, "commitments"), { recursive: true });
+  writeFileSync(
+    file,
+    JSON.stringify({
+      schemaVersion: 1,
+      teamId: scope.teamId,
+      laneId: scope.laneId,
+      updatedAt: nowIso,
+      commitments: [
+        {
+          id: "cmt_m1hd_000001",
+          kind: "work",
+          title: "Held row with excess buildRevision",
+          state: "held",
+          revision: 1,
+          buildRevision: 3,
+          sha: "aaaaaaa1111111",
+          waitReason: "waiting on owner",
+          sourceMsgId: "msg-m1-held",
+          sourceIndex: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  assert.throws(
+    () => readLedger(scope, opts),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.CORRUPT,
+  );
+
+  const rec = await reconcileCommitments(scope, {
+    ...opts,
+    currentStampCommit: "aaaaaaa1111111",
+  });
+  assert.equal(rec.held.length, 1);
+  assert.equal(rec.held[0].buildRevision, 0);
+  assert.equal(rec.held[0].sha, undefined);
+
+  // Subsequent strict readLedger() must succeed without throwing COMMITMENT_CORRUPT
+  const strictDoc = readLedger(scope, opts);
+  assert.equal(strictDoc.commitments.length, 1);
+  assert.equal(strictDoc.commitments[0].state, "held");
+  assert.equal(strictDoc.commitments[0].buildRevision, 0);
+  assert.equal(strictDoc.commitments[0].sha, undefined);
+  assert.equal(ledger.get("cmt_m1hd_000001").buildRevision, 0);
+});
+
+test("M2 regression (rn-783601dec52f): context-chips sorts held commitments ahead of building rows before applying 12-row cap", () => {
+  const commitments = [
+    ...Array.from({ length: CHIPS_MAX_COMMITMENTS }, (_, i) => ({
+      id: `cmt_${String(i + 1).padStart(2, "0")}_build`,
+      kind: "work",
+      state: "building",
+      revision: 1,
+      buildRevision: 1,
+      title: `Building item ${i + 1}`,
+    })),
+    {
+      id: "cmt_99_held",
+      kind: "work",
+      state: "held",
+      revision: 1,
+      buildRevision: 0,
+      title: "Held item that would sort last by ID",
+      waitReason: "owner pick",
+    },
+  ];
+  const chips = buildContextChips({ laneId: "mod", commitments });
+  assert.match(chips, /cmt_99_held/, "held commitment must survive the 12-row cap");
+  assert.match(chips, /…and 1 more/);
+});

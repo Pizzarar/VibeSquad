@@ -921,6 +921,12 @@ export async function reconcileCommitments(scope, opts = {}) {
 
     for (const record of doc.commitments) {
       if (record.state === "held") {
+        if (record.buildRevision > record.revision) {
+          record.buildRevision = 0;
+          delete record.sha;
+          record.updatedAt = now;
+          dirty = true;
+        }
         held.push(structuredClone(record));
         continue;
       }

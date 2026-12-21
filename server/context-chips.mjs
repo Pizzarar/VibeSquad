@@ -36,7 +36,11 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
 
   const openCommitments = [...commitments]
     .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")))
-    .sort((a, b) => cmp(String(a?.id), String(b?.id)));
+    .sort((a, b) => {
+      const aHeld = a?.state === "held" ? 0 : 1;
+      const bHeld = b?.state === "held" ? 0 : 1;
+      return (aHeld - bHeld) || cmp(String(a?.id), String(b?.id));
+    });
   const cmtLines = openCommitments.slice(0, CHIPS_MAX_COMMITMENTS).map((c) => {
     const rev = Number.isSafeInteger(c.revision) ? `r${c.revision}${c.buildRevision ? `/b${c.buildRevision}` : ""}` : "r1";
     const line = `${clip(c.id, 40)} [${clip(c.kind, 16)}/${clip(c.state, 16)}] ${rev} ${clip(c.title, 100)}`

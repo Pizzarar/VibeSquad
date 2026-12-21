@@ -1436,6 +1436,7 @@ export function createRestartRequestLoop({
   // idea-1856: does the request's requester have its own `vs watch --restart` (armed, or fired since the request)? Then the
   // watch pings it and the close notice skips it. Fail open to "not watched" (it gets the notice) on an unreadable registry.
   requesterWatch = (req) => requesterHasRestartWatch(req, { home }),
+  reconcileCommitments = reconcileRestartWithCommitments,
 } = {}) {
   let busy = null;
   // The request id this process last set the runner drain for; null once released. `undefined` at start: an earlier server
@@ -1558,6 +1559,7 @@ export function createRestartRequestLoop({
     // K3 (H1): reconcile lane commitment ledgers against the verified post-restart build stamp
     // BEFORE mutateAsync persists notifiedAt (and before reporting restart-done or waking leads),
     // so a crash in that window does not skip recovery on the next tick.
+    let reconcileFailed = false;
     if (cur.state === "firing" && willClose) {
       const scopes = new Map();
       const addScope = (team, lane) => {
@@ -1574,7 +1576,7 @@ export function createRestartRequestLoop({
         try { hasLedger = fs.existsSync(commitmentLedgerPath({ teamId: team, laneId: lane }, { rootDir: vsHome })); } catch {}
         if (!hasLedger) continue;
         try {
-          const rec = await reconcileRestartWithCommitments(
+          const rec = await reconcileCommitments(
             { ...cur, team, lane },
             { homeDir: vsHome, stamp, nowMs: now() },
           );
@@ -1582,9 +1584,13 @@ export function createRestartRequestLoop({
             log(`restart-request ${cur.id}: demoted ${rec.demoted.length} stale commitment(s) in ${team}/${lane}`);
           }
         } catch (e) {
+          reconcileFailed = true;
           log(`restart-request ${cur.id}: commitment reconcile failed for ${team}/${lane}: ${e?.message ?? e}`);
         }
       }
+    }
+    if (reconcileFailed) {
+      return { state: cur.state, actions: [], reconcileFailed: true };
     }
     const { req, actions, successor } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
