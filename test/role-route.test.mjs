@@ -391,7 +391,11 @@ test("tier ladder override: old stakes keys migrate onto top/cheap, tier keys wi
     assert.deepEqual(l.opencode.mid, { effort: "low" });
     // the user's real override shape today (claude tierA-security) lands on top unchanged
     writeFileSync(f, "﻿" + JSON.stringify({ ladder: { claude: { "tierA-security": { model: "claude-opus-5-5", effort: "high" } } } }));
-    assert.deepEqual(loadTierLadder(f), DEFAULT_TIER_LADDER);
+    // A stored model pins the rung and drops its alternatives (stakes-ladder.mjs), so the pinned claude top loses the
+    // idea-3138 Opus 5.6 alternative; everything else (mid, cheap, other families) is the untouched default.
+    const { alternatives: dropped, ...pinnedTop } = DEFAULT_TIER_LADDER.claude.top;
+    assert.deepEqual(dropped?.map(r => r.model), ["claude-opus-5-6"]);
+    assert.deepEqual(loadTierLadder(f), { ...DEFAULT_TIER_LADDER, claude: { ...DEFAULT_TIER_LADDER.claude, top: pinnedTop } });
     writeFileSync(f, "{nope");
     assert.deepEqual(loadTierLadder(f), DEFAULT_TIER_LADDER);
     assert.deepEqual(loadTierLadder(join(dir, "missing.json")), DEFAULT_TIER_LADDER);
