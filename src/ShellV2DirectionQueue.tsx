@@ -93,8 +93,8 @@ export function ShellV2DirectionQueue({ queue, onOpen }: {
   if (!views.length) return <p className="shell-v2-station-empty">Choose a project to open the Direction queue.</p>;
   if (!canDecide) return <p className="shell-v2-station-empty">The Direction queue is available to the owner with editing enabled.</p>;
 
-  return <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded
+  return <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded answerInRail
     attention={<BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow
-      chat={{ offers, render: (offer, agentId) => <DecisionCard agentId={agentId} variant="queue" offer={offer} /> }} />}
+      chat={{ offers, render: (offer, agentId) => <DecisionCard agentId={agentId} variant="queue" offer={offer} answerInRail /> }} />}
   />;
 }

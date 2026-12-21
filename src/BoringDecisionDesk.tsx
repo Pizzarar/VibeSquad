@@ -1,4 +1,5 @@
 import { ContextChip } from "./ContextChip";
+import { openRailNeed } from "./shellV2CockpitNeeds";
 import { openContextAnswer } from "./chatContext";
 import { messageSource } from "./contextChipLogic";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -1715,6 +1716,7 @@ export function BoringDecisionDesk({
   hasQueueAttention = false,
   inWorkspace = false,
   embedded = false,
+  answerInRail = false,
 }: {
   views: TeamView[];
   now: number;
@@ -1726,6 +1728,8 @@ export function BoringDecisionDesk({
   hasQueueAttention?: boolean;
   inWorkspace?: boolean;
   embedded?: boolean;
+  /** Shell v2 Direction: show each decision and its context, but answer it in the right rail (one link instead of buttons). */
+  answerInRail?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
@@ -2171,6 +2175,12 @@ export function BoringDecisionDesk({
                 onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
               />
 
+              {answerInRail ? (
+                <div className="boring-decision-choices">
+                  <a href="#shell-v2-overlord-chat" className="boring-decision-choice boring-decision-rail-link" data-testid={`boring-decision-rail-link-${item.id}`}
+                    onClick={(event) => { event.preventDefault(); openRailNeed(item.id); }}>Answer in the right rail</a>
+                </div>
+              ) : <>
               {hasOptions && (
                 <div className="boring-decision-choices" role="group" aria-label={`Options for ${item.ask}`}>
                   {item.lean && leanAlt < 0 && (
@@ -2244,6 +2254,7 @@ export function BoringDecisionDesk({
                   </button>
                 )}
               </div>
+              </>}
 
               {rowErrors[item.id] && (
                 <div className="boring-decision-row-err" role="alert">

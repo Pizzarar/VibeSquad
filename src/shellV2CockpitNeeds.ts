@@ -11,8 +11,27 @@ export const CockpitNeedsContext = createContext<CockpitNeeds>({ extra: [], onOp
 
 export const isDecisionDeskNeed = (need: BuildNeed) => need.id.startsWith("decision:");
 
+export const RAIL_REVEAL_EVENT = "vs:rail-reveal-need";
+export type RailReveal = { id: string; n: number };
+let revealCount = 0;
+
+/**
+ * Opens the rail at one waiting need: expands the narrow-layout stack and the Needs you list, unfolds that row and scrolls it into view.
+ * `id` is the rail row's id: a Decision Desk item id, a chat decision id, or a need id (`blocked:`, `attention:`, `proposal:`).
+ */
+export function openRailNeed(id: string) {
+  window.dispatchEvent(new CustomEvent<RailReveal>(RAIL_REVEAL_EVENT, { detail: { id, n: ++revealCount } }));
+}
+
+/** The rail row id for a strip/Build need id (decision needs are listed under the bare Decision Desk id). */
+export const railRowId = (needId: string) => needId.replace(/^decision:/, "");
+
 /** Opens the rail's Needs you (expanding the narrow-layout stack and the section if needed) and moves focus to it. */
-export function revealRailNeedsYou() {
+export function revealRailNeedsYou(id?: string) {
+  if (id) {
+    openRailNeed(id);
+    return true;
+  }
   const stack = document.querySelector<HTMLElement>(".shell-v2-right-stack");
   if (!stack) return false;
   const toggle = stack.querySelector<HTMLButtonElement>(".shell-v2-right-toggle");

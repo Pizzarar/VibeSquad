@@ -40,13 +40,12 @@ function BuildOverview({ model, projectId, onOpenLane }: {
 }) {
   return <div className="shell-v2-build-overview" data-testid="shell-v2-build-overview" aria-label="Build overview">
     {model.needs.length > 0 && <section className="shell-v2-build-needs" aria-label="Gating needs you" data-testid="shell-v2-build-needs">
-      <button type="button" className="shell-v2-build-needs-link" title="Open Needs you in the right rail" onClick={revealRailNeedsYou}>
+      <button type="button" className="shell-v2-build-needs-link" title="Open Needs you in the right rail" onClick={() => revealRailNeedsYou()}>
         <BuildStationIcon kind="needs-you" />
         <span className="shell-v2-build-need-copy">
-          <strong>Needs you</strong>
+          <strong><span className="shell-v2-build-count">{model.needs.length}</span> build {model.needs.length === 1 ? "gate" : "gates"}</strong>
           <span>Answer in the right rail</span>
         </span>
-        <span className="shell-v2-build-count" aria-label={`${model.needs.length} open`}>{model.needs.length}</span>
         <span className="shell-v2-build-need-action">Open <span aria-hidden="true">→</span></span>
       </button>
     </section>}

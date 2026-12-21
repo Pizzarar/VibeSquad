@@ -239,7 +239,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const showFooter = owner && !empty && (showSlots || hasTodayData || hasSpendData);
   const titleId = useId();
   const exploringTitle = useId();
-  return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
+  return <aside id="shell-v2-track" className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
     data-read-only={!owner || undefined} data-empty={empty || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
     <div className="shell-v2-track-heading">
       <span className="shell-v2-track-grip" aria-hidden="true" />

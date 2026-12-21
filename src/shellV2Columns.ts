@@ -18,25 +18,32 @@ export type ColumnLayout = {
   chatMin: number; chatMax: number; chatDefault: number;
 };
 
+const valid = (width: number | null | undefined): width is number => typeof width === "number" && Number.isFinite(width) && width > 0;
+
+/**
+ * Resolves the column widths for a grid. Saved widths are untrusted: NaN, zero, negative and non-numbers fall back to the default;
+ * huge ones are clamped. Chat is never under CHAT_MIN and never wider than the center column (nor lets the center fall under CENTER_MIN).
+ */
 export function resolveColumns(gridWidth: number, hasTrack: boolean, prefs: ColumnPrefs): ColumnLayout {
+  const grid = Number.isFinite(gridWidth) && gridWidth > 0 ? gridWidth : 0;
   const fixed = COCKPIT_RAIL + PAD + (hasTrack ? 2 * SPLITTER + 5 * GAP : SPLITTER + 3 * GAP);
-  const room = Math.max(0, gridWidth - fixed - CENTER_MIN); // what the side columns may use while the center keeps CENTER_MIN
-  const trackDefault = Math.min(304, Math.max(TRACK_MIN, Math.round(gridWidth * 0.16)));
-  const chatDefault = Math.max(CHAT_MIN, Math.round(gridWidth * CHAT_FRACTION));
-  let track = hasTrack ? Math.max(TRACK_MIN, Math.round(prefs.track ?? trackDefault)) : 0;
-  let chat = Math.max(CHAT_MIN, Math.round(prefs.chat ?? chatDefault));
-  // A shrunk window takes the overflow from chat first, then from the track, before the center gives anything up.
-  let over = track + chat - room;
-  if (over > 0) {
-    const cut = Math.min(over, chat - CHAT_MIN);
-    chat -= cut;
-    over -= cut;
-    if (over > 0 && hasTrack) track = Math.max(TRACK_MIN, track - over);
-  }
+  const room = Math.max(0, grid - fixed - CENTER_MIN); // what the side columns may use while the center keeps CENTER_MIN
+  const trackDefault = Math.min(304, Math.max(TRACK_MIN, Math.round(grid * 0.16)));
+  const chatDefaultRaw = Math.max(CHAT_MIN, Math.round(grid * CHAT_FRACTION));
+  // The widest chat for a given track: the center keeps CENTER_MIN and is never narrower than the chat (2 * chat <= grid - fixed - track).
+  const chatCeiling = (track: number) => Math.max(CHAT_MIN, Math.min(room - track, Math.floor((grid - fixed - track) / 2)));
+  let track = hasTrack ? Math.min(Math.max(TRACK_MIN, Math.round(valid(prefs.track) ? prefs.track : trackDefault)), Math.max(TRACK_MIN, room - CHAT_MIN)) : 0;
+  let chat = Math.min(Math.max(CHAT_MIN, Math.round(valid(prefs.chat) ? prefs.chat : chatDefaultRaw)), chatCeiling(track));
+  // A shrunk window takes the overflow from chat first (above), then from the track, before the center gives anything up.
+  const over = track + chat - room;
+  if (over > 0 && hasTrack) track = Math.max(TRACK_MIN, track - over);
+  const chatMax = chatCeiling(track);
+  chat = Math.min(chat, chatMax);
+  const trackMax = Math.max(TRACK_MIN, room - chat);
   return {
     track, chat,
-    trackMin: TRACK_MIN, trackMax: Math.max(TRACK_MIN, room - chat), trackDefault: Math.min(trackDefault, Math.max(TRACK_MIN, room - chat)),
-    chatMin: CHAT_MIN, chatMax: Math.max(CHAT_MIN, room - track), chatDefault: Math.min(chatDefault, Math.max(CHAT_MIN, room - track)),
+    trackMin: TRACK_MIN, trackMax, trackDefault: Math.min(trackDefault, trackMax),
+    chatMin: CHAT_MIN, chatMax, chatDefault: Math.min(chatDefaultRaw, chatMax),
   };
 }
 

@@ -3,10 +3,10 @@ import { isCountedAttention } from "./attentionItems";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logic";
-import { rightStackDecisions } from "./shellV2RightStackLogic";
+import { RIGHT_STACK_DECISION_LIMIT, rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
-import { revealRailNeedsYou } from "./shellV2CockpitNeeds";
+import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
@@ -70,7 +70,7 @@ function flowState(work: SchedulerWork): BuildFlowState | "shipped" {
 function makeNode(work: SchedulerWork, laneName: string): BuildFlowNode {
   const state = flowState(work);
   return {
-    id: `work:${work.workId}`,
+    id: `${state === "gated" ? "blocked" : "work"}:${work.workId}`, // a blocked promise has the same id as its entry in the rail's Needs you
     laneId: work.lane,
     laneName,
     title: workTitle(work),
@@ -240,6 +240,22 @@ export function BuildStationIcon({ kind, size = 20 }: { kind: "broken-link" | "n
   </span>;
 }
 
+type FlowTile = { kind: "node"; node: BuildFlowNode } | { kind: "overflow"; count: number };
+/** One tile per node, each linking to its own rail row. Decisions past the rail's list limit have no row to open: they share one "Open Needs you (N)" tile. */
+function flowTiles(nodes: readonly BuildFlowNode[]): FlowTile[] {
+  const tiles: FlowTile[] = [];
+  let decisions = 0;
+  let overflow = 0;
+  for (const node of nodes) {
+    if (node.id.startsWith("decision:") && ++decisions > RIGHT_STACK_DECISION_LIMIT) {
+      if (!overflow++) tiles.push({ kind: "overflow", count: 0 });
+      continue;
+    }
+    tiles.push({ kind: "node", node });
+  }
+  return tiles.map(tile => tile.kind === "overflow" ? { ...tile, count: overflow } : tile);
+}
+
 export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpenDecide }: {
   model: BuildPageModel;
   onRefresh: () => void;
@@ -248,6 +264,7 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
 }) {
   const flowRef = useRef<HTMLOListElement>(null);
   const gatedCount = model.nodes.filter(node => node.state === "gated").length;
+  const tiles = flowTiles(model.nodes);
   useEffect(() => {
     const flow = flowRef.current;
     if (!flow) return;
@@ -285,14 +302,25 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
       </div>
     </header>
     {model.nodes.length ? <ol ref={flowRef} className="shell-v2-build-flow" aria-label="Gated, active and queued slices">
-      {model.nodes.map(node => {
+      {tiles.map(tile => {
+        if (tile.kind === "overflow") {
+          return <li key="needs-overflow" data-state="gated" data-testid="shell-v2-build-node-gated">
+            <button type="button" title={`${tile.count} more waiting decisions are listed in the right rail`}
+              aria-label={`Open Needs you (${tile.count}) in the right rail`} onClick={() => revealRailNeedsYou()}>
+              <BuildStationIcon kind="broken-link" />
+              <span className="shell-v2-build-node-copy"><strong>Open Needs you ({tile.count})</strong></span>
+              <span className="shell-v2-build-node-state">Gated</span>
+            </button>
+          </li>;
+        }
+        const { node } = tile;
         const rail = railOwnsNode(node);
         const title = rail ? "Needs you" : node.title;
         return <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
-        <button type="button" title={rail ? `${node.laneName} · Needs you — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
-          aria-label={rail ? `${node.laneName} · Needs you · Gated — open in the right rail`
+        <button type="button" title={rail ? `${node.laneName} · ${node.title} — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
+          aria-label={rail ? `${node.laneName} · ${node.title} · Gated — open in the right rail`
             : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
-          onClick={() => rail ? revealRailNeedsYou() : node.state === "gated" ? onOpenDecide() : onOpenLane(node.laneId)}>
+          onClick={() => rail ? revealRailNeedsYou(railRowId(node.id)) : node.state === "gated" ? onOpenDecide() : onOpenLane(node.laneId)}>
           {node.state === "gated" ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">
             <span className="shell-v2-build-node-lane">{node.laneName}</span>

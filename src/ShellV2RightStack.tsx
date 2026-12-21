@@ -8,7 +8,8 @@ import {
   leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
-import { CockpitNeedsContext } from "./shellV2CockpitNeeds";
+import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
+import { CockpitNeedsContext, RAIL_REVEAL_EVENT, type RailReveal } from "./shellV2CockpitNeeds";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
@@ -38,8 +39,34 @@ function addOverlordPrompt(agentId: string, prompt: string) {
   setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
 }
 
-function DecisionRow({ item, defaultOpen }: { item: DecisionItem; defaultOpen: boolean }) {
+
+/** Scrolls an opened row's title to the top of the Needs you list, so its first action is in view. */
+function scrollRowIntoList(row: HTMLElement | null) {
+  const list = row?.closest<HTMLElement>(".shell-v2-right-disclosure-body");
+  if (!row || !list) return;
+  list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+}
+
+/** Fold state for one Needs you row: opens on first render when it is the only one, and when the rail reveals it (a Build or Direction link). */
+function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undefined) {
   const [folded, setFolded] = useState(!defaultOpen);
+  const row = useRef<HTMLLIElement>(null);
+  const seen = useRef(0);
+  useLayoutEffect(() => {
+    if (!folded) scrollRowIntoList(row.current);
+  }, [folded]);
+  useEffect(() => {
+    if (!reveal || reveal.id !== id || reveal.n === seen.current) return;
+    seen.current = reveal.n;
+    setFolded(false);
+    scrollRowIntoList(row.current);
+    row.current?.querySelector<HTMLElement>(".shell-v2-right-fold, .shell-v2-right-need-open")?.focus({ preventScroll: true });
+  }, [reveal, id]);
+  return { folded, setFolded, row };
+}
+
+function DecisionRow({ item, defaultOpen, reveal }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal }) {
+  const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
@@ -75,7 +102,7 @@ function DecisionRow({ item, defaultOpen }: { item: DecisionItem; defaultOpen: b
   }
 
   return (
-    <li className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined}>
+    <li ref={row} className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined} data-need-id={item.id}>
       <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} title={item.ask} onClick={() => setFolded(value => !value)}>
         <span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{item.ask}</span></button></h3>
       <p className="shell-v2-right-reason">{item.decides || item.lane || item.squadName || item.squad}</p>
@@ -99,11 +126,22 @@ function DecisionRow({ item, defaultOpen }: { item: DecisionItem; defaultOpen: b
   );
 }
 
+function ExtraNeedRow({ need, reveal, onOpen }: { need: BuildNeed; reveal?: RailReveal; onOpen: () => void }) {
+  const { row } = useRailRow(need.id, false, reveal);
+  return <li ref={row} className="shell-v2-right-decision shell-v2-right-need" data-testid="needs-you-other" data-need-id={need.id}>
+    <button type="button" className="shell-v2-right-need-open" title={`${need.laneName} · ${need.title} — open Decide`} onClick={onOpen}>
+      <strong>{need.title}</strong>
+      <span>{need.laneName} · {need.reason}</span>
+      <span className="shell-v2-right-need-go">Decide <span aria-hidden="true">→</span></span>
+    </button>
+  </li>;
+}
+
 /** A chat decision as a one-line row in Needs you; its card (answer, alternatives, reply, dismiss) opens in place. */
-function RailChatDecision({ offer, defaultOpen, children }: { offer: ChatDecisionState; defaultOpen: boolean; children: ReactNode }) {
-  const [folded, setFolded] = useState(!defaultOpen);
+function RailChatDecision({ offer, defaultOpen, reveal, children }: { offer: ChatDecisionState; defaultOpen: boolean; reveal?: RailReveal; children: ReactNode }) {
+  const { folded, setFolded, row } = useRailRow(offer.id, defaultOpen, reveal);
   const bodyId = useId();
-  return <li className="shell-v2-right-decision shell-v2-right-chat-decision" data-testid="needs-you-chat-decision" data-folded={folded || undefined}>
+  return <li ref={row} className="shell-v2-right-decision shell-v2-right-chat-decision" data-testid="needs-you-chat-decision" data-folded={folded || undefined} data-need-id={offer.id}>
     <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} aria-controls={bodyId} title={offer.summary}
       onClick={() => setFolded(value => !value)}><span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{offer.summary}</span></button></h3>
     <div id={bodyId} className="shell-v2-right-chat-decision-body" hidden={folded}>{children}</div>
@@ -201,7 +239,11 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
     setChatDecisions({ agentId, offers });
   }, []);
   const [needsOpen, setNeedsOpen] = useState<boolean>();
+  const [reveal, setReveal] = useState<RailReveal>();
+  const [below, setBelow] = useState(0);
+  const listBody = useRef<HTMLDivElement>(null);
   const needsId = useId();
+  const toggleCountId = useId();
   const stack = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
@@ -220,6 +262,8 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
   const showNeeds = needsOpen ?? decisionCount > 0;
   const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
+  const rowIds = useRef(new Set<string>());
+  rowIds.current = new Set([...openChatOffers.map(o => o.id), ...decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(d => d.id), ...extraNeeds.map(n => n.id)]);
 
   useLayoutEffect(() => {
     const cockpit = stack.current?.parentElement?.classList.contains("shell-v2-cockpit-grid");
@@ -230,6 +274,45 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
     return () => media.removeEventListener("change", update);
   }, []);
 
+  // A link elsewhere (Build strip, Direction) opens the rail at one decision, also from the collapsed narrow-layout stack.
+  useEffect(() => {
+    const onReveal = (event: Event) => {
+      const detail = (event as CustomEvent<RailReveal>).detail;
+      if (!detail?.id) return;
+      setExpanded(true);
+      setNeedsOpen(true);
+      setReveal(detail);
+      // No row to open (a mirrored or over-the-limit decision): land on the Needs you header instead.
+      if (!rowIds.current.has(detail.id)) requestAnimationFrame(() => {
+        const header = stack.current?.querySelector<HTMLElement>('section[aria-label="Needs you"] .shell-v2-right-disclosure');
+        header?.scrollIntoView({ block: "nearest" });
+        header?.focus({ preventScroll: true });
+      });
+    };
+    window.addEventListener(RAIL_REVEAL_EVENT, onReveal);
+    return () => window.removeEventListener(RAIL_REVEAL_EVENT, onReveal);
+  }, []);
+
+  // "+N more": the rows the list's scroll area cuts off at its lower edge.
+  useEffect(() => {
+    const body = listBody.current;
+    if (!body) return setBelow(0);
+    const count = () => {
+      const edge = body.getBoundingClientRect().bottom + 1;
+      setBelow(body.hidden ? 0 : [...body.querySelectorAll<HTMLElement>(":scope > ul > li")].filter(li => li.getBoundingClientRect().bottom > edge).length);
+    };
+    count();
+    const observer = new ResizeObserver(count);
+    observer.observe(body);
+    const list = body.querySelector("ul");
+    if (list) observer.observe(list);
+    body.addEventListener("scroll", count, { passive: true });
+    return () => {
+      observer.disconnect();
+      body.removeEventListener("scroll", count);
+    };
+  }, [showPanels, showNeeds, decisionCount, canDecide, needsExpanded]);
+
   useEffect(() => {
     let active = true;
     void refreshDecisions().then(() => { if (active) setReady(true); });
@@ -239,7 +322,13 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   return (
     <aside ref={stack} className="shell-v2-right-stack" aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded}
-        onClick={() => setExpanded(value => !value)}>Needs you, Bugs and Overlord</button>
+        aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
+        onClick={() => setExpanded(value => !value)}>
+        <span className="shell-v2-right-toggle-chevron" aria-hidden="true" />
+        <span className="shell-v2-right-toggle-label">Needs you, Bugs and Overlord</span>
+        {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
+          {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
+      </button>
       {showPanels && <div className="shell-v2-right-panels">
         {canDecide && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
           <header>
@@ -252,26 +341,23 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
             <a href="?view=decisions">All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
-          <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
+          <div id={needsId} ref={listBody} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
             {decisionCount > 0 ? <>
               <ul aria-label="Open decisions">
-                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={decisionCount === 1}>
+                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={decisionCount === 1} reveal={reveal}>
                   <ChatDecisionContext.Provider value={{ hasHeader: true }}>
                     <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
                   </ChatDecisionContext.Provider>
                 </RailChatDecision>)}
-                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} />)}
-                {extraNeeds.map(need => <li key={need.id} className="shell-v2-right-decision shell-v2-right-need" data-testid="needs-you-other">
-                  <button type="button" className="shell-v2-right-need-open" title={`${need.laneName} · ${need.title} — open Decide`} onClick={openExtraNeed}>
-                    <strong>{need.title}</strong>
-                    <span>{need.laneName} · {need.reason}</span>
-                    <span className="shell-v2-right-need-go">Decide <span aria-hidden="true">→</span></span>
-                  </button>
-                </li>)}
+                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} />)}
+                {extraNeeds.map(need => <ExtraNeedRow key={need.id} need={need} reveal={reveal} onOpen={openExtraNeed} />)}
               </ul>
               {moreDecisions > 0 && <p><a href="?view=decisions">{moreDecisions} more</a></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
+          {showNeeds && below > 0 && <button type="button" className="shell-v2-right-more-below" data-testid="needs-you-more-below"
+            onClick={() => listBody.current?.scrollBy({ top: Math.max(40, listBody.current.clientHeight - 24), behavior: "smooth" })}>
+            +{below} more <span aria-hidden="true">↓</span></button>}
         </section>}
         <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>

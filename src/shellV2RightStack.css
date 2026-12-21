@@ -14,9 +14,53 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   overflow-wrap: anywhere;
 }
 .shell-v2-right-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-1);
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
 }
+.shell-v2-right-toggle:hover { background: var(--surface-2); }
+.shell-v2-right-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.shell-v2-right-toggle-chevron::before { content: "▸"; }
+.shell-v2-right-toggle[aria-expanded="true"] .shell-v2-right-toggle-chevron::before { content: "▾"; }
+.shell-v2-right-toggle-label { flex: 1 1 auto; min-width: 0; }
+.shell-v2-right-toggle-count {
+  flex: none;
+  order: 2;
+  margin-inline-start: auto;
+  padding: 1px 7px;
+  border-radius: 8px;
+  color: var(--st-attn);
+  background: var(--st-attn-bg);
+  font-size: 13px;
+  font-weight: 700;
+}
+.shell-v2-right-toggle-waiting { font-weight: 400; }
+.shell-v2-right-toggle[aria-expanded="true"] .shell-v2-right-toggle-waiting { display: none; }
+.shell-v2-right-more-below {
+  display: block;
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--st-attn);
+  font: inherit;
+  font-size: 0.9em;
+  font-weight: 700;
+  cursor: pointer;
+}
+.shell-v2-right-more-below:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .shell-v2-right-panels {
   display: grid;
   gap: 6px;
@@ -58,6 +102,9 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   list-style: none;
   padding: 0;
   margin: 0;
+}
+.shell-v2-right-panels > section:has(.shell-v2-right-decision:not([data-folded])) > .shell-v2-right-disclosure-body {
+  max-height: min(48dvh, 420px); /* an open row keeps its answer buttons in reach */
 }
 .shell-v2-right-disclosure-body {
   max-height: min(24dvh, 180px);
@@ -213,7 +260,8 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     flex-direction: column;
     flex: none;
   }
-  /* The list keeps room for two folded rows (about 80px) and scrolls past that; the chat takes what is left. */
+  /* The list keeps room for at least three folded rows and uses more of tall windows, then scrolls ("+N more" says how many are below);
+     an open row switches it to the taller height so its answer buttons are reachable. The chat takes what is left. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > .shell-v2-right-disclosure-body:not([hidden]) {
     flex: none;
     min-height: 0;
@@ -221,7 +269,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     overscroll-behavior: contain;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
-    max-height: max(80px, 9dvh);
+    max-height: max(124px, 22dvh);
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"]:not([data-expanded]):has(.shell-v2-right-decision:not([data-folded])) > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: max(250px, 34dvh);
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;

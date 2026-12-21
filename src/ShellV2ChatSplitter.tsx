@@ -103,7 +103,7 @@ export function useCockpitColumns(grid: React.RefObject<HTMLElement | null>, has
   };
   const preset = (side: "track" | "chat", width: number | null) =>
     setPreview(prev => width === null ? { ...prev, [side]: undefined } : { ...prev, [side]: width });
-  const trackSplitter = hasTrack && <ShellV2Splitter label="Track width" className="shell-v2-track-splitter" direction={1}
+  const trackSplitter = hasTrack && <ShellV2Splitter label="Track width" className="shell-v2-track-splitter" controls="shell-v2-track" direction={1}
     value={layout.track} min={layout.trackMin} max={layout.trackMax}
     onPreview={w => preset("track", w)} onCommit={w => save("track", w)} />;
   const chatSplitter = <ShellV2Splitter label="Overlord chat width" className="shell-v2-chat-splitter" controls="shell-v2-overlord-chat"
