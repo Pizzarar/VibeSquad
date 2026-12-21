@@ -224,7 +224,11 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       <div className="shell-v2-station-order-actions" role="group" aria-label="Station order">
         {reordering && <button type="button" className="shell-v2-station-reset" aria-label="Reset station order" onClick={resetOrder}>Reset</button>}
         <button type="button" className="shell-v2-station-reorder" aria-pressed={reordering}
-          onClick={() => setReordering(value => !value)}>{reordering ? "Done" : "Reorder"}</button>
+          aria-label={reordering ? "Done" : "Reorder"} title={reordering ? "Done" : "Reorder"}
+          onClick={() => setReordering(value => !value)}>
+          <span className="shell-v2-station-reorder-label">{reordering ? "Done" : "Reorder"}</span>
+          <span className="shell-v2-station-reorder-icon" aria-hidden="true">{reordering ? "✓" : "↔"}</span>
+        </button>
         <span className="shell-v2-sr-only" role="status">{orderNotice}</span>
       </div>
     </div>;

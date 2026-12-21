@@ -500,3 +500,24 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-
     display: none;
   }
 }
+
+.shell-v2-station-reorder-icon { display: none; }
+
+@media (max-width: 1520px) {
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip {
+    gap: 1px;
+    padding-inline: 2px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button {
+    gap: 2px;
+    padding-inline: 1px;
+    font-size: 12px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-order-actions .shell-v2-station-reorder {
+    min-width: 36px;
+    padding-inline: 4px;
+    font-size: 18px;
+  }
+  .shell-v2-station-bar .shell-v2-station-reorder-label { display: none; }
+  .shell-v2-station-bar .shell-v2-station-reorder-icon { display: inline; }
+}

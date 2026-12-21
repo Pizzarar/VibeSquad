@@ -163,6 +163,38 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
   });
 });
 
+test("1440px station bar fits the Timeline catalog and Reorder", { timeout: 75_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1440, height: 1080 }, colorScheme: "dark" },
+      initScript: initScript("dark"),
+      routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
+      defaultTimeout: 10_000,
+    });
+    const strip = page.getByTestId("shell-v2-station-strip");
+    await strip.waitFor();
+    await page.getByRole("button", { name: "Reorder", exact: true }).waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    assert.deepEqual(await tabOrder(strip), DEFAULT_ORDER);
+
+    const { headroom, overflow } = await strip.evaluate(node => {
+      const bounds = node.getBoundingClientRect();
+      const tabs = [...node.children].map(tab => tab.getBoundingClientRect());
+      const right = Math.max(...tabs.map(tab => tab.right));
+      return {
+        headroom: bounds.right - right - parseFloat(getComputedStyle(node).paddingRight),
+        overflow: node.scrollWidth - node.clientWidth,
+      };
+    });
+    t.diagnostic(`1440px: ${DEFAULT_ORDER.length} tabs, ${headroom.toFixed(1)}px headroom, ${overflow}px overflow`);
+    assert.ok(overflow <= 0, `1440px: station strip overflows by ${overflow}px`);
+    const requiredHeadroom = DEFAULT_ORDER.includes("timeline") ? 0 : 110;
+    assert.ok(headroom >= requiredHeadroom,
+      `1440px: expected at least ${requiredHeadroom}px headroom, got ${headroom.toFixed(1)}px`);
+  });
+});
+
 test("compact station disclosure supports reorder controls, Reset, keyboard focus, and ordinary selection", { timeout: 75_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
