@@ -300,7 +300,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, canOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onDecide, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, canOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -316,6 +316,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   projectLabel?: (projectId: string) => string;
   owner: boolean;
   openAttention: (row: NeedsYouRow) => void;
+  onDecide?: () => void;
   controllerFlip?: ReactNode;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;
@@ -366,7 +367,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
     awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} canOpenLane={canOpenLane} />;
-  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} onOpenLane={onOpenLane} onSuccessor={onSuccessor} />;
+  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} />;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">
@@ -436,14 +437,14 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station}
-        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} />}
+        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} />}
         status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
     </main>
   </>} />;
 
   return <>{attention.observers}
-    {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} /></div>}
+    {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
     {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} />)}{track}{right}{navigate}</>;
 }

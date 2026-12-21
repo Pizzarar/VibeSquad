@@ -45,7 +45,7 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
-import { usePublishedAttention } from "./shellV2AttentionCounts";
+import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { exploringLanes, hasRecordedSpend, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
@@ -1324,7 +1324,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const portfolioAttention = withoutDecisionAskers(decisionScope.portfolioItems);
   const pendingAttention = portfolioAttention.filter(({ item }) => isCountedAttention(item));
   const publishedAttention = usePublishedAttention();
-  const decideCount = shellV2 && publishedAttention ? publishedAttention.total : pendingAttention.length + decisionScope.portfolioItems.length;
+  const localDecideCount = pendingAttention.length + decisionScope.portfolioItems.length;
+  const decideCount = shellV2 ? decideBadgeCount(publishedAttention, shellProject?.id ?? null, localDecideCount) : localDecideCount;
   // B13b: the living sky reacts to Squad state; an asleep project is always idle.
   // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
   const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
@@ -1434,9 +1435,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           if (currentConv && view) openLane(view, currentConv);
           else if (selectedLaneId === "_bugs") pickBugs();
         }}
-        spend={shellV2 ? (owner ? (schedulerFeed.status && !hasRecordedSpend(schedulerFeed.status, shellProject?.id ?? null) ? undefined : spendSummary(schedulerFeed.status, shellProject?.id ?? null)) : null) : undefined}
+        spend={shellV2 ? (owner ? (hasRecordedSpend(schedulerFeed.status, shellProject?.id ?? null) ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : undefined) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
-      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onDecide={() => { setDecisionProject(null); setMode("decisions"); }} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam

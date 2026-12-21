@@ -526,6 +526,8 @@ html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) > * { flex-shri
 html[data-vibe="boring"] .shell-v2-center { container: shell-v2-center / size; }
 html[data-vibe="boring"] .shell-v2-center .home-columns[data-workspace] { grid-template-columns: minmax(0, 1fr); }
 html[data-vibe="boring"] .shell-v2-center .drawer > .composer { max-height: 40cqh; overflow-y: auto; }
+/* --measure-col (cqw based) resolves to 0 for the size-container composer row in a narrow lane chat; pin it to the footer width so the composer is never clipped. */
+html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-convo-col) > .composer > .boring-composer-row { align-self: stretch; width: 100%; max-width: 100%; box-sizing: border-box; }
 html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack {
   max-height: max(0px, calc(100% - 191px));
 }

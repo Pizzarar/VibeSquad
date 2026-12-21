@@ -136,7 +136,7 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, ch
       {project ? <KeepBuilding key={project.id} projectId={project.id} />
         : <button type="button" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span></button>}
     </div>}
-    {compactMetrics ? <details className="shell-v2-transport-overflow" onKeyDown={event => {
+    {compactMetrics ? (recorded || metrics.dueAt) && <details className="shell-v2-transport-overflow" onKeyDown={event => {
       if (event.key !== "Escape" || !event.currentTarget.open) return;
       event.stopPropagation();
       event.currentTarget.open = false;

@@ -168,9 +168,25 @@ function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; open
   );
 }
 
+/** True while a lane's own chat composer is on screen in the centre, so the drawer does not need to offer a second one. */
+function useCentreComposer() {
+  const [present, setPresent] = useState(false);
+  useEffect(() => {
+    let frame = 0;
+    const check = () => { frame = 0; setPresent(!!document.querySelector(".shell-v2-center footer.composer textarea")); };
+    const observer = new MutationObserver(() => { if (!frame) frame = requestAnimationFrame(check); });
+    observer.observe(document.body, { childList: true, subtree: true });
+    check();
+    return () => { observer.disconnect(); if (frame) cancelAnimationFrame(frame); };
+  }, []);
+  return present;
+}
+
 const readViews = () => derived().views;
-export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
+export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor }: {
   projectId: string | null;
+  /** A lane's own chat fills the centre, so the side column waits for the wider 1600px layout. */
+  laneChat?: boolean;
   onOpenLane: (projectId: string, laneId: string) => void;
   onSuccessor?: OpenSuccessor;
 }) {
@@ -189,6 +205,9 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const stack = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
+  // Collapsed drawer outside a lane: the composer alone stays visible (a lane has its own composer).
+  const centreComposer = useCentreComposer();
+  const compact = !showPanels && !laneChat && !centreComposer;
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
   // No project selected: chat with the hub Overlord so there is always a chat to talk in.
@@ -202,7 +221,9 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const canDecide = role === "owner" && !readOnly;
   const chatOffers = chatDecisions?.agentId === overlord?.id ? chatDecisions?.offers ?? [] : [];
   const openChatOffers = chatOffers.filter(offer => !offer.answered);
-  const decisions = withoutChatDecisionMirrors(rightStackDecisions(items, projectId), projectId, chatOffers);
+  // Chat offers belong to the resolved chat project (the hub on Home), so mirror-suppress against it, not the null route.
+  const chatProjectId = chatView?.team.id ?? projectId;
+  const decisions = withoutChatDecisionMirrors(rightStackDecisions(items, projectId), chatProjectId, chatOffers);
   const decisionCount = openChatOffers.length + decisions.length;
   const showNeeds = needsOpen ?? decisionCount > 0;
   const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
@@ -223,15 +244,15 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   }, []);
 
   return (
-    <aside ref={stack} className="shell-v2-right-stack" aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}>Needs you, Bugs and Overlord</button>
-      {showPanels && <div className="shell-v2-right-panels">
-        {canDecide && <section aria-label="Needs you">
+      {(showPanels || compact) && <div className="shell-v2-right-panels">
+        {showPanels && canDecide && <section aria-label="Needs you">
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you {decisionCount > 0 && <span className="shell-v2-right-count" title="Open asks in this project’s chat and decisions (project-scoped; Decide counts all projects)">{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={projectId ? "Open chat asks and decisions in this project (Decide counts all projects, plus agent alerts)" : "Open chat asks and decisions across all projects (Decide also counts agent alerts)"}>{decisionCount}</span>}
             </button></h2>
             <a href="?view=decisions">All projects</a>
           </header>
@@ -253,9 +274,9 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
         </section>}
-        <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
+        {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
-        )} />
+        )} />}
         <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
             <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>

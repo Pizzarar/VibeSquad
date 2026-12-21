@@ -37,3 +37,22 @@ test("Home header: only live controls, Hold reachable, dead Ship wave removed", 
     await header.getByTestId("shell-v2-back-classic").waitFor();
   });
 });
+
+test("project cockpit transport bar: no Ship wave anywhere, Hold present", { timeout: 120_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      routeHandlers: [
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+      ],
+    });
+    const bar = page.getByTestId("shell-v2-transport-bar");
+    await bar.waitFor();
+    assert.equal(await page.getByTestId("shell-v2-ship-wave").count(), 0);
+    assert.equal(await page.getByText(/ship wave/i).count(), 0);
+    assert.ok(await page.getByRole("button", { name: /^(Hold|Card|Lane cards|All)/ }).count() > 0, "Hold controls present");
+  });
+});

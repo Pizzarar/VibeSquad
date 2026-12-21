@@ -16,6 +16,11 @@ export function attentionBadges(snapshot: AttentionSnapshot | null, projectId: s
   return { decide: snapshot.total, direction: direction === null ? null : Math.min(direction, snapshot.total) };
 }
 
+/** The Decide number every surface shows: the published portfolio total, or the caller's local count while no snapshot exists. */
+export function decideBadgeCount(snapshot: AttentionSnapshot | null, projectId: string | null, fallback: number): number {
+  return attentionBadges(snapshot, projectId)?.decide ?? fallback;
+}
+
 let current: AttentionSnapshot | null = null;
 const listeners = new Set<() => void>();
 

@@ -187,3 +187,11 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 @media (min-width: 1025px) {
   .shell-v2-right-disclosure-body { max-height: min(30dvh, 240px); }
 }
+
+.shell-v2-right-scope { margin-left: 0.4em; font-weight: 400; font-size: 0.85em; opacity: 0.7; }
+
+/* Below the side-column width the stack is a collapsed bottom drawer; keep just the Overlord composer in view so there is always a chat to talk in. */
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat-panel > header,
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat .timeline,
+.shell-v2-right-stack[data-compact] .shell-v2-right-prompts { display: none; }
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat { max-height: none; }
