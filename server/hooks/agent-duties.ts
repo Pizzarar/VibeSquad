@@ -3775,6 +3775,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             // idea-1517 M3: an old review name never fails over (soft or hard) into the writer's family. Past only the soft
             // line it stays on its own non-writer family (soft line = no wait); hard-capped with no other family = waits below.
             const writerFams = reviewSpawn && isReviewRole(matchedProfile.name) ? (reviewWriter?.families ?? []) : [];
+            // idea-3109 r6 H1: an automatic pick of a legacy shipped Lead model is judged as the current shipped model, so
+            // failover eligibility (off / manual-only) sees the model that will launch. Same conditions as applyLeadGuard.
+            if (matchedProfile.role === "lead" && !reviewSpawn && (nextReqLabels ?? reqLabels)[LEAD_PROFILE_AUTO_LABEL] === "1" &&
+                (nextReqLabels ?? reqLabels)[LEAD_PROFILE_OWNER_LABEL] !== "1" && await leadPinTrustedNow()) {
+              const bareSaved = String(matchedProfile.model ?? "").split("/").pop();
+              const pinned = [routeOverride?.model, ownerCallerModel].some((q) => String(q ?? "").split("/").pop() === bareSaved);
+              const curShipped = pinned ? "" : currentShippedLeadModel(matchedProfile);
+              if (curShipped) matchedProfile = { ...matchedProfile, model: String(matchedProfile.model).includes("/") ? `${String(matchedProfile.model).split("/").slice(0, -1).join("/")}/${curShipped}` : curShipped };
+            }
             const fo = resolveProfileWithFailover(matchedProfile, loadStoredProfiles(), usageList, {
               lane: routeLane,
               stakes: stakesRaw,

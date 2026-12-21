@@ -2339,6 +2339,38 @@ test("idea-3109 r17 H2: a Lead the final guard rewrites onto a model turned off 
   }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex("high")]));
 }
 
+// idea-3109 r6 H1: failover eligibility judges the automatic pick as the current shipped model, not the legacy saved one.
+{
+  const { DEFAULT_PACK_PROFILES: PACK6 } = await import("../server/profiles.mjs");
+  const legacyAstra = { ...PACK6.find((p) => p.name === "Lead - Codex"), model: "gpt-6.3-astra", thinkingOptionId: "high" };
+  const legacyHydrogen = { ...PACK6.find((p) => p.name === "Lead - Gemini"), model: "gemini-4-hydrogen-medium", thinkingOptionId: "high" };
+  const run = async (profileName, profile, providers, labels) => {
+    const profilesPath = process.env.VS_PROFILES_PATH ?? "";
+    void profilesPath;
+    const h = harness({ cappedProviders: {} });
+    try {
+      return await tryPm(h.spawn({ provider: profile.provider }, { labels: LABELS(profileName, { role: "lead", ...labels }) }));
+    } finally { h.stop(); }
+  };
+  test("idea-3109 r6 H1: Claude off + effort-edited Astra, Sol off -> Neon (not MODEL_DISABLED); Sol manual-only -> Neon; owner Astra stays", withEnv(async ({ profilesPath }) => {
+    const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyAstra];
+    for (const solMode of ["off", "manual-only"]) {
+      writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off" }, modelModes: { "gpt-6.2-sol": solMode } } }), "utf8");
+      const out = await run("Lead - Codex", legacyAstra, null, { "vs.profile-auto": "1" });
+      assert.match(out, /gemini-4-neon/, `sol ${solMode}: ${out}`);
+      assert.doesNotMatch(out, /MODEL_DISABLED/, out);
+    }
+    writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off" } } }), "utf8");
+    assert.match(await run("Lead - Codex", legacyAstra, null, { "vs.profile-owner": "1" }), /gpt-6.3-astra/, "owner marked Astra stays");
+  }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyAstra]));
+  test("idea-3109 r6 H1: Claude off + legacy Lead - Gemini, Neon off, Sol available -> Sol", withEnv(async ({ profilesPath }) => {
+    const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), legacyHydrogen];
+    writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off" }, modelModes: { "gemini-4-neon": "off" } } }), "utf8");
+    const out = await run("Lead - Gemini", legacyHydrogen, null, { "vs.profile-auto": "1" });
+    assert.match(out, /gpt-6.2-sol/, out);
+  }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), legacyHydrogen]));
+}
+
 test("idea-3109 r5 H1: resolveLeadProfile re-resolves an effort-edited legacy Lead - Codex; the sibling Gemini and Claude records keep their effort", withEnv(async ({ profilesPath }) => {
   const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json"), cappedProviders: [], lane: "vibesquad" };
   const auto = resolveLeadProfile({ provider: "codex", labels: { profile: "Lead - Codex", "vs.profile-auto": "1" } }, profilesPath, { ...noDisk, requestedProfile: "" });
