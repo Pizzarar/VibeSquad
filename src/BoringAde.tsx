@@ -46,6 +46,7 @@ import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
+import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
@@ -1357,6 +1358,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     && (liveTrack || !laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
       explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
       .some(lane => lane.laneId.toLowerCase() === exploration.laneId)));
+  // Same rule as the track row (liveLaneState); the proposal stage rides along when the lane is also in the Exploring list.
+  const selectedLaneState = (() => {
+    if (!exploration) return "";
+    const stage = exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
+      .find(lane => lane.laneId.toLowerCase() === exploration.laneId)?.stage;
+    const live = explorationLaneView ? liveLaneState(explorationLaneView.members) : "Idle";
+    const state = live === "Idle" && !explorationLaneView ? "Exploring" : live;
+    const label = stage && stage !== "unknown" ? explorationStages[stage] : null;
+    return label && label !== state ? `${label} · ${state}` : state;
+  })();
   const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
     work.project.toLowerCase() === shellProject.id.toLowerCase() && (work.state === "blocked" || work.state === "active")) : null;
   const selectedWork = exploration ? null : schedulerFeed.status?.work.find(work => work.workId === shellCardId
@@ -1379,6 +1391,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
     if (projectView) openHomeLane(projectView, laneId, boringSidebarModel(projectView, now));
   };
+  // The Selected card names a lane explicitly: RiffBot/Overlord open their own chat, not the Desk's attention/audit-worker routing.
+  const openSelectedLane = (projectId: string, laneId: string) => {
+    const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
+    if (!projectView) return;
+    const lower = laneId.toLowerCase();
+    const core = boringSidebarModel(projectView, now).core;
+    if (lower === "riffbot" || lower === "_riffbot") return pickCore("_riffbot", core.riffbot.agentId, projectView.team.id);
+    if (lower === "overlord" || lower === "_overlord") return pickCore("_overlord", core.overlord.agentId, projectView.team.id);
+    openShellLane(projectId, laneId);
+  };
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
@@ -1395,12 +1417,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
       selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        laneCard={validExploration ? { state: explorationLiveState ?? "Exploring" } : null}
+        laneCard={validExploration && exploration ? { state: selectedLaneState } : null}
         project={selectedWork ? shellProjectLabel(selectedWork.project) : validExploration && exploration ? shellProjectLabel(exploration.projectId) : ""}
         lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : validExploration && exploration ? shellLaneName(exploration.projectId, exploration.laneId) : ""}
         onOpenLane={() => {
           if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane);
-          else if (validExploration && exploration) openShellLane(exploration.projectId, exploration.laneId);
+          else if (validExploration && exploration) openSelectedLane(exploration.projectId, exploration.laneId);
         }} />}>
       {content}
     </DecisionDesk.DecisionDeskWorkspace>

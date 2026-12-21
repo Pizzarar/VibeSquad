@@ -14,7 +14,7 @@ import { derived, subscribeTree } from "./ui";
 import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
-const explorationStages = { captured: "Captured", exploring: "Exploring", authorized: "Authorized", unknown: "Stage unavailable" };
+export const explorationStages = { captured: "Captured", exploring: "Exploring", authorized: "Authorized", unknown: "Stage unavailable" };
 
 export function usePendingPromises(projectIds: readonly string[]) {
   const scope = projectIds.join("|");
@@ -124,6 +124,17 @@ export function ApprovalDialog({ slot, close, refresh }: { slot: ProposedSlot; c
 
 const laneUrgency = ["Needs you", "Running", "Error", "Idle"] as const;
 
+type LaneMembers = TeamView["lanes"][number]["members"];
+const liveLaneMembers = (members: LaneMembers) =>
+  members.filter(({ kind, agent }) => kind !== "old-lead" && !agent.archivedAt && !agent.archived);
+/** The one live-state rule for a lane: the track row and the Selected card both read it, so they cannot disagree. */
+export function liveLaneState(members: LaneMembers): typeof laneUrgency[number] {
+  const live = liveLaneMembers(members);
+  if (live.some(countsAsNeedsYou)) return "Needs you";
+  if (live.some(({ kind, agent }) => (kind === "worker" || kind === "lead") && agent.status === "running")) return "Running";
+  return live.some(({ agent }) => agent.status === "error") ? "Error" : "Idle";
+}
+
 function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry[]>) {
   return views.flatMap(({ team, lanes }) => {
     if (team.id === UNASSIGNED.id) return [];
@@ -138,13 +149,12 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
     return lanes.flatMap(({ lane, lead, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
       if (lane.id === "_other" || definition.state === "removed" || isHiddenLane(team, definition)) return [];
-      const live = members.filter(({ kind, agent }) => kind !== "old-lead" && !agent.archivedAt && !agent.archived);
+      const live = liveLaneMembers(members);
       const blockers = live.filter(countsAsNeedsYou);
       const workers = live.filter(({ kind, agent }) => kind === "worker" && agent.status === "running");
       const running = workers.length > 0 || live.some(({ kind, agent }) => kind === "lead" && agent.status === "running");
       const errorAgents = live.filter(({ agent }) => agent.status === "error");
-      const state: typeof laneUrgency[number] = blockers.length ? "Needs you" : running ? "Running"
-        : errorAgents.length ? "Error" : "Idle";
+      const state = liveLaneState(members);
       const currentLead = lead && live.includes(lead) && lead.agent.status !== "closed" ? lead.agent : null;
       const job = currentLead?.labels?.job?.trim();
       const name = currentLead && agentDisplayName(currentLead, { hub: isHubLane(team, definition) });

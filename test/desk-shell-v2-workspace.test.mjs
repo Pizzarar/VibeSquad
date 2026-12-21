@@ -182,3 +182,61 @@ test("Shell v2 clicking a lane row on the Promise track fills the Selected card 
     await page.getByText("Select a card on the Promise track.").waitFor();
   });
 });
+
+test("Selected lane card agrees with its track row (idea-3147 W1 M1)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const rows = page.getByTestId("shell-v2-live-lane");
+    await rows.first().waitFor();
+    const count = await rows.count();
+    assert.ok(count > 1);
+    let checked = 0;
+    for (let i = 0; i < count; i++) {
+      const row = rows.nth(i);
+      const chip = (await row.locator(".shell-v2-slot-chip").innerText()).trim();
+      await row.locator(".shell-v2-slot-toggle").click();
+      const state = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
+      assert.ok(state.toLowerCase().includes(chip.toLowerCase()), `row ${i}: track says "${chip}", Selected says "${state}"`);
+      checked++;
+      await row.locator(".shell-v2-slot-toggle").click();
+    }
+    assert.equal(checked, count);
+  });
+});
+
+test("Selected Exploring lane keeps its stage and Open lane opens that lane, not the Desk audit worker (idea-3147 W1 M2/m1)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: { vibesquad: {
+          riffbot: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+        } } } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const riff = page.locator(".shell-v2-exploring-card").filter({ hasText: /riffbot/i }).first();
+    await riff.waitFor();
+    await riff.click();
+    const card = page.getByTestId("shell-v2-selected-lane-card");
+    assert.match(await card.locator(".shell-v2-card-state").innerText(), /Exploring/);
+    await card.getByRole("button", { name: "Open lane" }).click();
+    await page.getByTestId("boring-crumb-lane").waitFor();
+    assert.match(await page.getByTestId("boring-agent-name").innerText(), /^RiffBot/);
+    assert.doesNotMatch(await page.getByTestId("boring-agent-name").innerText(), /Audit/);
+  });
+});
