@@ -643,7 +643,7 @@ export function createConferenceRoom(opts = {}) {
     const riffBot = agents.find(agent => council.riffBotOf(agent, teams)?.teamId === room.squad);
     if (!riffBot) throw new RoomError(404, "no live RiffBot found for this Squad");
     const message = formatGraduateMessage(room);
-    const sendToAgent = opts.sendToAgent ?? ((id, text) => backend.sendAgentPrompt(id, text));
+    const sendToAgent = opts.sendToAgent ?? ((id, text) => backend.sendAgentPrompt(id, text, { serverPing: true }));
     const result = await sendToAgent(riffBot.id, message);
     if (result?.ok === false) throw new RoomError(502, "RiffBot delivery failed");
     return { agentId: riffBot.id, roomId: room.id, message };

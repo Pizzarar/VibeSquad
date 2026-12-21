@@ -584,7 +584,7 @@ export function toTimeline(events) {
   let turnOwner;
   let lostOwner; // owner of a turn cut by status: "lost", inherited by a following resume: true Continue input
   const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
-  const whoOf = (e) => (e.serverPing === true ? "server" : e.resume === true ? (lostOwner ?? "resume") : e.owner === true ? "owner" : e.senderId || e.origin || "owner");
+  const whoOf = (e) => (e.serverPing === true ? "server" : e.resume === true ? (lostOwner ?? "resume") : e.owner === true ? "owner" : e.senderId || e.origin || (e.owner === false ? "server" : "owner"));
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
@@ -1616,6 +1616,7 @@ export class RunnerBackend {
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
     if (opts.owner) body.owner = true;
+    else if (opts.owner === false) body.owner = false;
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.serverPing === true) body.serverPing = true;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;

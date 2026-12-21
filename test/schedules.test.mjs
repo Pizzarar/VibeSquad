@@ -98,7 +98,7 @@ test("agent and self targets send a message", async () => {
   const h = store.create({ prompt: "beat", cadence: every, target: { type: "self", agentId: "rn-b" } });
   await store.runOnce(a.id);
   await store.runOnce(h.id);
-  assert.deepEqual(backend.calls, [["send", "rn-a", "ping", undefined], ["send", "rn-b", "beat", undefined]]);
+  assert.deepEqual(backend.calls, [["send", "rn-a", "ping", { serverPing: true }], ["send", "rn-b", "beat", { serverPing: true }]]);
 });
 
 test("run-once leaves cadence alone and writes a per-schedule log", async () => {

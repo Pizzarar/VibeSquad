@@ -1080,7 +1080,7 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
           pickLiveAgent(agents, { role: "lead", teamId, laneId, teams });
         if (!target) throw new Error(`No live Buddy or lead in lane "${laneId}" to receive card #${cardId}`);
       }
-      await backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }));
+      await backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }), { serverPing: true });
     } finally {
       if (!injectedClient && typeof backend.close === "function") await backend.close().catch(() => {});
     }

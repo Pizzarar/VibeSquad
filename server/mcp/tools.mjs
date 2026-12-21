@@ -930,7 +930,7 @@ async function spawnArtPartner(ctx, args, { partnerName, self, selfProfile, job,
     clean(a.labels?.profile) === partnerName
     && clean(a.labels?.lane).toLowerCase() === laneKey
     && normalizeDuetJob(a.labels?.job) === normJob));
-  const sendOpts = callerAgentId(ctx) ? { senderId: callerAgentId(ctx) } : undefined;
+  const sendOpts = callerAgentId(ctx) ? { senderId: callerAgentId(ctx) } : { serverPing: true };
   if (existing) {
     const msg = painterId
       ? `Your Art Director is agent ${existing.id}. Send it each gallery PNG via \`send\`.`

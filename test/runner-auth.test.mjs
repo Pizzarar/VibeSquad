@@ -210,12 +210,13 @@ test("X1a: input: another Squad's token → 403; same Squad → 202 with senderI
   try {
     const { ids, runner } = s;
     assert.equal((await s.call(s.as(ids.foreign), "POST", `/agents/${ids.worker}/input`, { text: "hi", owner: true })).status, 403);
-    const r = await s.call(s.as(ids.worker), "POST", `/agents/${ids.lead}/input`, { text: "report", owner: true, senderId: ids.overlord });
+    const r = await s.call(s.as(ids.worker), "POST", `/agents/${ids.lead}/input`, { text: "report", owner: true, senderId: ids.overlord, serverPing: true });
     assert.equal(r.status, 202, r.text);
     assert.equal(r.body.senderId, ids.worker);
     const input = runner.timeline(ids.lead).find((e) => e.type === "input");
     assert.equal(input.text, "report");
-    assert.equal(input.owner, undefined, "owner is never taken from an agent's body");
+    assert.equal(input.owner, false, "owner is forced false for agent callers, never taken from the body");
+    assert.equal(input.serverPing, undefined, "serverPing is discarded on agent-authenticated input");
     assert.equal(input.senderId, ids.worker, "senderId is the verified caller, not the body's");
     assert.equal((await s.call(s.as(ids.worker), "POST", "/agents/rn-missing/input", { text: "x" })).status, 404);
   } finally { await s.stop(); }
@@ -786,7 +787,7 @@ test("X1a: runner-backend passes the caller through: an agent caller's spawn is 
     await backend.sendAgentPrompt(s.ids.lead, "hello", { caller: worker, owner: true });
     const input = s.runner.timeline(s.ids.lead).findLast((e) => e.type === "input");
     assert.equal(input.senderId, s.ids.worker);
-    assert.equal(input.owner, undefined);
+    assert.equal(input.owner, false);
     await assert.rejects(() => backend.verifyAgent({ id: s.ids.lead, token: "nope" }), (e) => e.status === 403);
     assert.equal((await backend.verifyAgent(lead)).role, "lead");
     // Revive-on-send of an auto-archived lane worker by its lead: the unarchive is scoped (lead on a lane worker), the marker clear is admin.
@@ -975,11 +976,12 @@ test("idea-1214 #4: bearer + agent headers on meta/cancel/input/archive keep the
     assert.equal((await s.call(s.via(ids.worker), "POST", `/agents/${ids.foreign}/input`, { text: "x" })).status, 403, "input across Squads");
     assert.equal((await s.call(s.via(ids.lead), "POST", `/agents/${ids.worker}/meta`, { labels: { "vs.route": FORGED_ROUTE } })).status, 403, "vs.route patch");
     assert.equal((await s.call(s.via(ids.lead), "POST", `/agents/${ids.worker}/meta`, { role: "lead" })).status, 403, "role patch");
-    const inp = await s.call(s.via(ids.worker), "POST", `/agents/${ids.lead}/input`, { text: "via-hi", owner: true });
+    const inp = await s.call(s.via(ids.worker), "POST", `/agents/${ids.lead}/input`, { text: "via-hi", owner: true, serverPing: true });
     assert.ok(inp.status >= 200 && inp.status < 300, inp.text);
     const ev = runner.timeline(ids.lead).findLast((e) => e.type === "input");
     assert.equal(ev.senderId, ids.worker, "input is still the agent's, never an owner turn");
-    assert.equal(ev.owner, undefined);
+    assert.equal(ev.owner, false);
+    assert.equal(ev.serverPing, undefined, "serverPing is discarded on agent-authenticated input via server");
     assert.equal((await s.call(s.via(ids.lead), "POST", `/agents/${ids.worker}/meta`, { title: "ok" })).status, 202, "in-scope patch still works");
     assert.equal(runner.status(ids.worker).meta.title, "ok");
     assert.equal(runner.status(ids.lead).archivedAt ?? null, null);

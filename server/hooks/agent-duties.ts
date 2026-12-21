@@ -5192,7 +5192,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 if (firstPromptRedelivered.has(aid) || turnSeen.has(aid)) return;
                 firstPromptRedelivered.add(aid);
                 try {
-                  await paseo.agents.ref(aid).send(rememberedPrompt);
+                  await paseo.agents.ref(aid).send(rememberedPrompt, { serverPing: true });
                   const where =
                     teamOf(cur.labels ?? {}, cur.cwd ?? agentCwd) ??
                     (fallbackTeam ? { team: fallbackTeam, lane: fallbackLane || fallbackTeam } : null);
