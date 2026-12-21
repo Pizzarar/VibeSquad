@@ -1,0 +1,164 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildTimelineBoard, NO_REASON_RECORDED } from "../src/timelineBoardLogic.ts";
+import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
+
+const P = "site";
+const agent = (id, over = {}) => ({ id, status: "running", title: `T-${id}`, createdAt: "2026-12-21T10:00:00Z", labels: {}, ...over });
+const member = (a, over = {}) => ({ agent: a, kind: "worker", agentType: "implement", attention: null, ...over });
+const view = (lanes) => ({
+  team: { id: P, lanes: lanes.map(l => l.lane) },
+  lanes: lanes.map(l => ({ lane: l.lane, members: l.members ?? [] })),
+});
+const L = (id, over = {}) => ({ id, name: id, ...over });
+const status = (over = {}) => ({ projects: {}, work: [], ...over });
+const w = (workId, lane, state, over = {}) => ({ workId, project: P, lane, state, ...over });
+const run = (s, views, pending = []) => buildTimelineBoard({ status: s, projectId: P, pending, views, });
+const byLane = (b, id) => b.lanes.find(l => l.laneId === id);
+const sum = (b) => ["active", "blocked", "coming"].map(k => b.lanes.reduce((n, l) => n + l[k].length, 0));
+
+test("works with no optional fields and an empty roster", () => {
+  const b = run(status(), []);
+  assert.deepEqual(b.totals, { active: 0, blocked: 0, coming: 0 });
+  assert.deepEqual(b.lanes, []);
+  assert.deepEqual(run(null, []).totals, { active: 0, blocked: 0, coming: 0 });
+});
+
+test("running agents are active, roles distinguished, quiet flag", () => {
+  const v = view([{ lane: L("a"), members: [
+    member(agent("w1", { labels: { job: "build x" } })),
+    member(agent("r1"), { agentType: "review" }),
+    member(agent("l1"), { kind: "lead", agentType: "lead" }),
+    member(agent("b1"), { kind: "brainstorm", agentType: "brainstorm" }),
+    member(agent("i1", { status: "idle" })),
+  ] }, { lane: L("b") }]);
+  const b = run(status(), [v]);
+  const a = byLane(b, "a");
+  assert.deepEqual(a.active.map(i => [i.agentId, i.role]), [["w1", "building"], ["r1", "review"], ["l1", "lead"], ["b1", "buddy"]]);
+  assert.equal(a.active[0].title, "build x");
+  assert.equal(a.active[0].startedAt, "2026-12-21T10:00:00Z");
+  assert.equal(a.quiet, false);
+  assert.equal(byLane(b, "b").quiet, true);
+  assert.equal(b.totals.active, 4);
+});
+
+test("agent merges with the scheduler card that names it", () => {
+  const v = view([{ lane: L("a"), members: [member(agent("w1"))] }]);
+  const work = w("w-1", "a", "active", { nextAction: "Ship it", dispatch: { attempts: [{ profile: "Implement", agentId: "w1" }] } });
+  const b = run(status({ work: [work] }), [v]);
+  assert.equal(byLane(b, "a").active.length, 1);
+  assert.equal(byLane(b, "a").active[0].workId, "w-1");
+  assert.equal(byLane(b, "a").active[0].agentId, "w1");
+  assert.equal(b.totals.active, 1);
+});
+
+test("active card without a roster agent still shows once", () => {
+  const b = run(status({ work: [w("w-2", "a", "active", { nextAction: "Solo" })] }), [view([{ lane: L("a") }])]);
+  assert.equal(byLane(b, "a").active.length, 1);
+  assert.equal(byLane(b, "a").active[0].source, "work");
+});
+
+test("blocked: reasons, placeholder, waitsOn", () => {
+  const b = run(status({ work: [
+    w("b1", "a", "blocked", { blockReason: "needs API key" }),
+    w("b2", "a", "blocked", { blockReason: "  " }),
+    w("h1", "a", "held"),
+    w("p1", "a", "parked", { blockReason: null }),
+  ] }), [view([{ lane: L("a") }])]);
+  const [b1, b2, h1, p1] = ["b1", "b2", "h1", "p1"].map(id => byLane(b, "a").blocked.find(i => i.workId === id));
+  assert.deepEqual([b1.reason, b1.reasonRecorded, b1.waitsOn], ["needs API key", true, "other"]);
+  assert.deepEqual([b2.reason, b2.reasonRecorded], [NO_REASON_RECORDED, false]);
+  assert.equal(h1.waitsOn, "owner");
+  assert.equal(h1.reason, NO_REASON_RECORDED);
+  assert.equal(p1.waitsOn, "other");
+  assert.equal(b.totals.blocked, 4);
+});
+
+test("needs-you agent and errored lead are blocked, and Blocked beats Active", () => {
+  const needs = member(agent("n1"), { attention: { tone: "needs-you", reason: "Pick a colour" } });
+  const err = member(agent("e1", { status: "error", lastError: "boom" }), { kind: "lead", agentType: "lead", attention: { tone: "error", reason: "boom" } });
+  const silentErr = member(agent("e2", { status: "error" }), { kind: "lead", agentType: "lead" });
+  const v = view([{ lane: L("a"), members: [needs, err, silentErr] }]);
+  const work = w("w-1", "a", "active", { dispatch: { attempts: [{ agentId: "n1" }] } });
+  const b = run(status({ work: [work] }), [v]);
+  const a = byLane(b, "a");
+  assert.equal(a.active.length, 0);
+  const n1 = a.blocked.find(i => i.agentId === "n1");
+  assert.deepEqual([n1.reason, n1.waitsOn, n1.workId], ["Pick a colour", "owner", "w-1"]);
+  assert.equal(a.blocked.find(i => i.agentId === "e1").waitsOn, "other");
+  const e2 = a.blocked.find(i => i.agentId === "e2");
+  assert.deepEqual([e2.reason, e2.reasonRecorded], [NO_REASON_RECORDED, false]);
+  assert.equal(b.totals.blocked, 3);
+});
+
+test("coming order: promises, queued/ready, proposals, laneNext", () => {
+  const pending = [{ teamId: P, laneId: "a", authorizationState: "unauthorized", proposal: { id: "prop-1", title: "Idea", status: "open", promise: {} } }];
+  const s = status({
+    work: [w("q1", "a", "queued", { nextAction: "Queued thing" }), w("r1", "a", "evidence-ready", { nextAction: "Ready thing" })],
+    promises: [{ project: P, lane: "a", proposalId: "pa", title: "Promised", workIds: [] }],
+    laneNext: { [`${P}/a`]: [{ id: "u1", goal: "Unit one", status: "todo" }] },
+  });
+  const b = run(s, [view([{ lane: L("a") }])], pending);
+  const c = byLane(b, "a").coming;
+  assert.deepEqual(c.map(i => i.source), ["promise", "work", "work", "proposal", "laneNext"]);
+  assert.equal(c[3].awaitingOwnerOk, true);
+  assert.equal(b.totals.coming, 5);
+});
+
+test("a promise with a live row appears once, as that row", () => {
+  const s = status({
+    work: [w("w-1", "a", "queued", { promiseRef: "proposal:pa", nextAction: "Row" })],
+    promises: [{ project: P, lane: "a", proposalId: "pa", title: "Promised", workIds: ["w-1"] }],
+  });
+  const b = run(s, [view([{ lane: L("a") }])]);
+  assert.deepEqual(byLane(b, "a").coming.map(i => i.source), ["work"]);
+});
+
+test("laneNext: only the current project's key, case-insensitive, no bare fallback", () => {
+  const s = status({ laneNext: {
+    "SITE/Art": [{ id: "mine", goal: "Mine", status: "todo" }],
+    "other/art": [{ id: "theirs", goal: "Theirs", status: "todo" }],
+    art: [{ id: "bare", goal: "Bare", status: "todo" }],
+  } });
+  const b = run(s, [view([{ lane: L("art") }])]);
+  assert.deepEqual(byLane(b, "art").coming.map(i => i.workId ?? i.title), ["Mine"]);
+  assert.equal(b.totals.coming, 1);
+});
+
+test("hidden and removed lanes are dropped; unknown lanes are kept; totals match lists", () => {
+  const v = view([
+    { lane: L("a"), members: [member(agent("w1"))] },
+    { lane: L("h", { hidden: true }), members: [member(agent("w2"))] },
+    { lane: L("gone", { state: "removed" }), members: [member(agent("w3"))] },
+  ]);
+  const s = status({ work: [w("x1", "ghost", "queued"), w("x2", "ghost", "blocked"), w("x3", "h", "queued")] });
+  const b = run(s, [v]);
+  assert.equal(byLane(b, "h"), undefined);
+  assert.equal(byLane(b, "gone"), undefined);
+  assert.equal(byLane(b, "ghost").coming.length, 1);
+  assert.equal(byLane(b, "ghost").blocked.length, 1);
+  assert.deepEqual([b.totals.active, b.totals.blocked, b.totals.coming], sum(b));
+  assert.deepEqual(sum(b), [1, 1, 1]);
+});
+
+test("recently finished from landed rows, newest first", () => {
+  const s = status({ work: [
+    w("d1", "a", "done", { nextAction: "Old", updatedAt: "2026-12-20T00:00:00Z" }),
+    w("d2", "a", "done", { nextAction: "New", publish: { finishedAt: "2026-12-21T00:00:00Z" } }),
+  ] });
+  const b = run(s, [view([{ lane: L("a") }])]);
+  assert.deepEqual(byLane(b, "a").recentlyFinished.map(f => f.workId), ["d2", "d1"]);
+  assert.equal(byLane(b, "a").quiet, true);
+});
+
+test("parseSchedulerStatus keeps promises and laneNext, tolerates absence", () => {
+  const p = parseSchedulerStatus({ work: [], projects: {},
+    promises: [{ project: P, lane: "a", proposalId: "x" }],
+    laneNext: { "site/a": [{ id: "u", goal: "g", status: "todo" }, { nope: 1 }], "site/b": "bad" } });
+  assert.equal(p.promises.length, 1);
+  assert.deepEqual(p.laneNext, { "site/a": [{ id: "u", goal: "g", status: "todo" }] });
+  const bare = parseSchedulerStatus({ work: [], projects: {} });
+  assert.equal("promises" in bare, false);
+  assert.equal("laneNext" in bare, false);
+});

@@ -75,6 +75,8 @@ export type SchedulerWork = {
   waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[] };
   writerProvenance?: { sha?: string }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
+  /** Free text, often empty. Set when work is blocked. */
+  blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;
 };
 export type SchedulerProject = {
   project?: string; held?: boolean; posture?: string; spendingLimit?: Limit;
@@ -87,7 +89,12 @@ export type SchedulerPromise = {
   project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
   kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
 };
-export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[] };
+/** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
+export type SchedulerLaneNextUnit = { id: string; goal: string; status: string };
+export type SchedulerStatus = {
+  projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
+  laneNext?: Record<string, SchedulerLaneNextUnit[]>;
+};
 /** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
 export const AUTHORIZED_WORK_PREFIX = "promise:";
 
@@ -105,7 +112,20 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const promises = Array.isArray((body as { promises?: unknown }).promises)
     ? ((body as { promises: SchedulerPromise[] }).promises).filter(p => p && typeof p.project === "string"
       && typeof p.lane === "string" && typeof p.proposalId === "string") : undefined;
-  return promises?.length ? { projects, work, promises } : { projects, work };
+  const rawNext = (body as { laneNext?: unknown }).laneNext;
+  const laneNext: Record<string, SchedulerLaneNextUnit[]> = {};
+  if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
+    for (const [lane, units] of Object.entries(rawNext)) {
+      const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
+        && typeof u.goal === "string").map(u => ({ id: u.id, goal: u.goal, status: typeof u.status === "string" ? u.status : "todo" })) : [];
+      if (kept.length) laneNext[lane] = kept;
+    }
+  }
+  return {
+    projects, work,
+    ...(promises?.length ? { promises } : {}),
+    ...(Object.keys(laneNext).length ? { laneNext } : {}),
+  };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>
