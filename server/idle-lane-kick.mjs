@@ -389,9 +389,9 @@ export function createIdleLaneKick({
             openWorkers: findOpenWorkersForLead(agents, current, lane.teamId, lane.laneId),
           });
           const text = "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n";
-          if (!needed) return (await send(target.id, text + chips))?.delivered !== false;
+          if (!needed) return (await send(target.id, text + chips, { serverPing: true }))?.delivered !== false;
           const result = await store.deliver({ kind: "reject", agent: current, reply, chips, text,
-            send: (message, opts) => send(target.id, message, opts) });
+            send: (message, opts) => send(target.id, message, { ...opts, serverPing: true }) });
           return result.ok;
         });
         if (sent === false) continue;

@@ -17,6 +17,11 @@ import { parseArgs, runAgentVerb } from "../cli/vs.mjs";
 import { checkBurnAlerts } from "../server/quota-alert.mjs";
 import { startRunnerLifecycle, stopRunnerLifecycle } from "../server/backend/runner-lifecycle.mjs";
 import { poolIds } from "../server/headroom-spill.mjs";
+import { createSchedulesStore } from "../server/schedules.mjs";
+import { sendInboxCard, writeInboxCards } from "../server/inbox.mjs";
+import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
+import { createCompactor } from "../server/compact-step.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
 
 const tmpDirs = [];
 const runners = [];
@@ -407,5 +412,225 @@ test("idea-3048: retired-lead redirect of agent-to-agent vs send preserves non-o
     await boot.close();
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
     if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
+  }
+});
+
+test("idea-3070: toTimeline() / whoOf() never falls back to owner for explicit owner: false, serverPing, origin, or senderId; preserves genuine owner: true and ambiguous legacy inputs", () => {
+  const ev = [];
+  const add = (type, d = {}) => ev.push({ seq: ev.length, ts: 1700000000000 + ev.length, type, ...d });
+
+  // 1. Explicit owner: false without senderId/origin -> "server" (never "owner")
+  add("input", { text: "explicit non-owner", owner: false });
+  add("output", { text: "non-owner reply" });
+  add("turn_done");
+
+  // 2. Ambiguous legacy input (owner === undefined, no senderId/origin/serverPing) -> "owner"
+  add("input", { text: "legacy unstamped owner" });
+  add("output", { text: "legacy reply" });
+  add("turn_done");
+
+  // 3. Genuine owner: true -> "owner"
+  add("input", { text: "genuine owner", owner: true });
+  add("output", { text: "genuine reply" });
+  add("turn_done");
+
+  // 4. Explicit origin -> origin value
+  add("input", { text: "origin wake", origin: "bg-wake" });
+  add("output", { text: "wake reply" });
+  add("turn_done");
+
+  // 5. Explicit owner: false with senderId -> senderId
+  add("input", { text: "agent msg", owner: false, senderId: "rn-worker7" });
+  add("output", { text: "agent reply" });
+  add("turn_done");
+
+  const rows = toTimeline(ev);
+  const byText = (t) => rows.find((r) => r.item.text === t);
+
+  assert.equal(byText("explicit non-owner").turnOwner, "server");
+  assert.equal(byText("non-owner reply").turnOwner, "server");
+
+  assert.equal(byText("legacy unstamped owner").turnOwner, "owner");
+  assert.equal(byText("legacy reply").turnOwner, "owner");
+
+  assert.equal(byText("genuine owner").turnOwner, "owner");
+  assert.equal(byText("genuine reply").turnOwner, "owner");
+
+  assert.equal(byText("origin wake").turnOwner, "bg-wake");
+  assert.equal(byText("wake reply").turnOwner, "bg-wake");
+
+  assert.equal(byText("agent msg").turnOwner, "rn-worker7");
+  assert.equal(byText("agent reply").turnOwner, "rn-worker7");
+});
+
+test("idea-3070: RunnerBackend.sendAgentPrompt({ owner: false }) persists owner: false and resolves to server across runner restarts", async () => {
+  const { home, root, cwd } = setupHome();
+  const runnerDir = tmp("vs-3070-ownerfalse-");
+  const boot = await bootRunner({ dir: runnerDir, home, root, provider: "antigravity-cli" });
+  const backend = boot.makeBackend();
+
+  try {
+    const targetId = boot.runner.create({
+      provider: "antigravity-cli",
+      cwd,
+      meta: { title: "Bug1", team: "vibesquad", lane: "bug-chaser", role: "lead" },
+    });
+
+    await backend.sendAgentPrompt(targetId, "tester non-owner line", { owner: false });
+    await backend.sendAgentPrompt(targetId, "genuine owner line", { owner: true });
+
+    const verify = async (b, label) => {
+      const { entries } = await b.fetchAgentTimeline(targetId);
+      const nonOwnerIn = entries.find((e) => e.item.type === "user_message" && e.item.text === "tester non-owner line");
+      const nonOwnerOut = entries.find((e) => e.item.type === "assistant_message" && e.item.text.includes("tester non-owner line"));
+      const ownerIn = entries.find((e) => e.item.type === "user_message" && e.item.text === "genuine owner line");
+      const ownerOut = entries.find((e) => e.item.type === "assistant_message" && e.item.text.includes("genuine owner line"));
+      assert.equal(nonOwnerIn?.turnOwner, "server", `${label}: owner:false input`);
+      assert.equal(nonOwnerOut?.turnOwner, "server", `${label}: owner:false output`);
+      assert.equal(ownerIn?.turnOwner, "owner", `${label}: owner:true input`);
+      assert.equal(ownerOut?.turnOwner, "owner", `${label}: owner:true output`);
+    };
+
+    await verify(backend, "before-restart");
+    await boot.close();
+    const boot2 = await bootRunner({ dir: runnerDir, home, root, provider: "antigravity-cli" });
+    try {
+      await verify(boot2.makeBackend(), "after-runner-restart");
+    } finally {
+      await boot2.close();
+    }
+  } finally {
+    await boot.close().catch(() => {});
+  }
+});
+
+test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, compact-step, token-watch, lead-handoff) stamp serverPing and resolve to non-owner turnOwner", async () => {
+  const { home, root, cwd } = setupHome();
+  const prevEnvHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  const runnerDir = tmp("vs-3070-sites-");
+  const boot = await bootRunner({ dir: runnerDir, home, root, provider: "antigravity-cli" });
+  const backend = boot.makeBackend();
+
+  try {
+    const leadId = boot.runner.create({
+      provider: "antigravity-cli",
+      cwd,
+      meta: { title: "Bug1", team: "vibesquad", lane: "bug-chaser", role: "lead" },
+    });
+    const buddyId = boot.runner.create({
+      provider: "antigravity-cli",
+      cwd,
+      meta: { title: "Buddy · bug-chaser", team: "vibesquad", lane: "bug-chaser", role: "brainstorm" },
+    });
+
+    // 1. server/schedules.mjs
+    const schedules = createSchedulesStore({ home, backend });
+    const sch = schedules.create({
+      prompt: "[site:schedules] scheduled ping",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "agent", agentId: leadId },
+    });
+    await schedules.runOnce(sch.id);
+
+    // 2. server/inbox.mjs
+    writeInboxCards([{
+      id: "idea-3070-test",
+      teamId: "vibesquad",
+      laneId: "bug-chaser",
+      title: "[site:inbox] inbox card",
+      text: "[site:inbox] inbox card",
+      status: "parked",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }], home);
+    const inboxRes = await sendInboxCard({
+      cardId: "idea-3070-test",
+      laneId: "bug-chaser",
+      baseHome: home,
+      agentClient: backend,
+      getBackend: () => backend,
+    }, root);
+    assert.equal(inboxRes.ok, true);
+    assert.equal(inboxRes.agentId, buddyId);
+
+    // 3. server/idle-lane-kick.mjs (idle kick)
+    let kickNow = Date.now();
+    const kick = createIdleLaneKick({
+      rootDir: root,
+      baseHome: home,
+      now: () => kickNow,
+      listAgents: () => backend.listAgents(),
+      freshAgent: async (id) => (await backend.fetchAgent(id))?.agent ?? null,
+      send: (id, text, opts) => backend.sendAgentPrompt(id, text, opts),
+      openWork: async () => ["[site:idle-kick] open item"],
+      openNeedsYou: async () => false,
+      armedOwners: async () => new Set(),
+      teams: () => [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "bug-chaser" }] }],
+    });
+    await kick.tick();
+    kickNow += 20 * 60_000;
+    await kick.tick();
+
+    // 4. server/compact-step.mjs
+    const compactor = createCompactor({
+      runner: backend,
+      log: () => {},
+      timeoutMs: 200,
+    });
+    await compactor.run({ id: leadId, provider: "claude", status: "idle", labels: { team: "vibesquad", lane: "bug-chaser" } });
+
+    // 5. server/token-watch.mjs (Buddy warn nudge)
+    const tw = startTokenWatcher({
+      runner: backend,
+      rootDir: root,
+      baseHome: home,
+      pollMs: 60_000,
+    });
+    try {
+      await tw.evaluate({
+        id: buddyId,
+        provider: "claude",
+        status: "idle",
+        cwd,
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "brainstorm", "vs.token-warned": "" },
+        lastUsage: { contextWindowUsedTokens: 100_000, contextWindowTokens: 200_000 },
+      }, { source: "test" });
+
+      // 6. server/lead-handoff.mjs (coordinator evaluateLead -> sendMessage wraps with serverPing: true)
+      await tw.coordinator.evaluateLead({
+        id: leadId,
+        provider: "claude",
+        status: "idle",
+        cwd,
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", "vs.compact-count": "2" },
+        lastUsage: { contextWindowUsedTokens: 260_000, contextWindowTokens: 200_000 },
+      });
+    } finally {
+      tw.stop();
+    }
+
+    // Verify every single internal send site resolved to turnOwner: "server" (never "owner")
+    const leadTimeline = (await backend.fetchAgentTimeline(leadId)).entries;
+    const buddyTimeline = (await backend.fetchAgentTimeline(buddyId)).entries;
+
+    const assertServerTurn = (entries, needle, site) => {
+      const idx = entries.findIndex((e) => e.item.type === "user_message" && e.item.text.includes(needle));
+      assert.ok(idx >= 0, `${site}: missing input containing "${needle}"`);
+      assert.equal(entries[idx].turnOwner, "server", `${site}: input turnOwner should be "server"`);
+      const reply = entries.slice(idx + 1).find((e) => e.item.type === "assistant_message" && e.item.text.includes(needle));
+      if (reply) assert.equal(reply.turnOwner, "server", `${site}: reply turnOwner should be "server"`);
+    };
+
+    assertServerTurn(leadTimeline, "[site:schedules] scheduled ping", "schedules");
+    assertServerTurn(buddyTimeline, "idea-3070-test", "inbox");
+    assertServerTurn(leadTimeline, "[site:idle-kick] open item", "idle-lane-kick");
+    assertServerTurn(leadTimeline, "/compact", "compact-step");
+    assertServerTurn(buddyTimeline, "Context check: you are past the warn threshold.", "token-watch");
+    assertServerTurn(leadTimeline, "handoff", "lead-handoff");
+  } finally {
+    await boot.close().catch(() => {});
+    if (prevEnvHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevEnvHome;
   }
 });
