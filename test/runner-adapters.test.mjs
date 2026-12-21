@@ -1867,3 +1867,224 @@ test('idea-3024 H1: attested codex Tier A Review fails closed before any prompt 
   assert.ok(unconfirmed.tl.some((e) => e.type === 'error' && /did not confirm required reasoning effort "high"/i.test(e.message)));
   unconfirmed.runner.shutdown();
 });
+
+// idea-3116 / idea-3117: opencode-go Review (kimi-k3.1-pro, minimax-m3) starts cleanly on routed effort "default"
+// when opencode advertises its model-specific effort list including "default", while missing/empty/unoffered
+// reasoning_effort options fail closed under strict attested effort (both normal Review and Tier A Review).
+const opencodeReviewRun = async ({ model, thinkingOptionId = 'default', attestedEffort = 'default', tierA = false, handler }) => {
+  const spawnImpl = fakeSpawn(handler);
+  const runner = new Runner({ dir: tmp(), adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') } });
+  const id = runner.create({
+    provider: 'opencode',
+    model,
+    prompt: 'review this branch',
+    cwd: '.',
+    meta: {
+      role: 'worker',
+      profile: 'Review',
+      thinkingOptionId,
+      labels: {
+        'vs.attested-model': model,
+        ...(attestedEffort ? { 'vs.attested-effort': attestedEffort } : {}),
+        'vs.attested-tier-a': tierA ? 'pass' : 'na',
+      },
+    },
+  });
+  await tick(); await tick(); await tick(); await tick(); await tick();
+  const w = spawnImpl.last.written;
+  return {
+    id,
+    written: w,
+    prompts: w.filter((m) => m.method === 'session/prompt'),
+    sets: w.filter((m) => m.method === 'session/set_config_option').map((m) => m.params),
+    tl: runner.timeline(id),
+    runner,
+  };
+};
+
+test('idea-3116/3117: opencode-go kimi-k3.1-pro and minimax-m3 Review start cleanly with routed effort "default"', async () => {
+  const cases = [
+    { model: 'opencode-go/kimi-k3.1-pro', levels: ['low', 'high', 'max', 'default'] },
+    { model: 'opencode-go/minimax-m3', levels: ['none', 'thinking', 'default'] },
+  ];
+  for (const { model, levels } of cases) {
+    // 1. Live opencode shape: models + reasoning_effort configOption offering model-specific levels including default.
+    const offered = await opencodeReviewRun({
+      model,
+      handler(m, child) {
+        if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+        if (m.method === 'session/new') {
+          child.push({
+            jsonrpc: '2.0', id: m.id,
+            result: {
+              sessionId: `S-${model}`,
+              models: { currentModelId: 'opencode-go/deepseek-v4.1-flash', availableModels: [{ modelId: 'opencode-go/deepseek-v4.1-flash' }, { modelId: model }] },
+              configOptions: [
+                { id: 'reasoning_effort', category: 'thought_level', currentValue: 'default', options: levels.map((value) => ({ value })) },
+              ],
+            },
+          });
+        }
+        if (m.method === 'session/set_model') {
+          child.push({
+            jsonrpc: '2.0', id: m.id,
+            result: {
+              configOptions: [
+                { id: 'reasoning_effort', category: 'thought_level', currentValue: 'default', options: levels.map((value) => ({ value })) },
+              ],
+            },
+          });
+        }
+        if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      },
+    });
+    assert.equal(offered.prompts.length, 1, `${model}: prompt delivered`);
+    assert.equal(offered.tl.find((e) => e.type === 'session')?.model, model);
+    assert.equal(offered.tl.find((e) => e.type === 'session')?.effort, 'default');
+    assert.ok(!offered.tl.some((e) => e.type === 'error'), `${model}: no error event`);
+    assert.ok(!offered.tl.some((e) => e.type === 'exit'), `${model}: no exit 143`);
+    // Post-spawn tampering with attested effort is still refused (403).
+    assert.throws(
+      () => offered.runner.setConfig(offered.id, { thinkingOptionId: levels[0], source: 'test' }),
+      (err) => err?.status === 403 && /attested/i.test(String(err?.message ?? '')),
+    );
+    offered.runner.shutdown();
+
+    // 2. Adapter advertises NO reasoning_effort option at all -> strict attested "default" fails closed.
+    const noOpt = await opencodeReviewRun({
+      model,
+      handler(m, child) {
+        if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+        if (m.method === 'session/new') {
+          child.push({
+            jsonrpc: '2.0', id: m.id,
+            result: {
+              sessionId: `S-noopt-${model}`,
+              models: { currentModelId: model, availableModels: [{ modelId: model }] },
+            },
+          });
+        }
+        if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      },
+    });
+    assert.equal(noOpt.prompts.length, 0, `${model} (no effort option): fails closed under strictEffort`);
+    assert.ok(noOpt.tl.some((e) => e.type === 'error' && /no reasoning_effort option/i.test(e.message)), `${model} (no effort option): error logged`);
+    noOpt.runner.shutdown();
+  }
+});
+
+test('idea-3116/3117: Tier A and non-default attested Review efforts still fail closed when effort is absent or unoffered', async () => {
+  // 1. Tier A Review with attested effort "default" and no reasoning_effort option -> fails closed.
+  const tierADefaultAbsent = await opencodeReviewRun({
+    model: 'opencode-go/kimi-k3.1-pro',
+    thinkingOptionId: 'default',
+    attestedEffort: 'default',
+    tierA: true,
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S-ta', models: { currentModelId: 'opencode-go/kimi-k3.1-pro', availableModels: [{ modelId: 'opencode-go/kimi-k3.1-pro' }] } } });
+      }
+    },
+  });
+  assert.equal(tierADefaultAbsent.prompts.length, 0, 'Tier A never bypasses missing reasoning_effort');
+  assert.ok(tierADefaultAbsent.tl.some((e) => e.type === 'error' && /no reasoning_effort option/i.test(e.message)));
+  tierADefaultAbsent.runner.shutdown();
+
+  // 2. Non-Tier-A Review with explicit non-default effort ("medium") not in offered levels -> fails closed.
+  const unofferedMedium = await opencodeReviewRun({
+    model: 'opencode-go/kimi-k3.1-pro',
+    thinkingOptionId: 'medium',
+    attestedEffort: 'medium',
+    tierA: false,
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-med',
+            models: { currentModelId: 'opencode-go/kimi-k3.1-pro', availableModels: [{ modelId: 'opencode-go/kimi-k3.1-pro' }] },
+            configOptions: [
+              { id: 'reasoning_effort', category: 'thought_level', currentValue: 'default', options: ['low', 'high', 'max', 'default'].map((value) => ({ value })) },
+            ],
+          },
+        });
+      }
+    },
+  });
+  assert.equal(unofferedMedium.prompts.length, 0, 'unoffered explicit medium still fails closed');
+  assert.ok(unofferedMedium.tl.some((e) => e.type === 'error' && /effort "medium" not offered/i.test(e.message)));
+  unofferedMedium.runner.shutdown();
+
+  // 3. Non-Tier-A Review with non-default effort ("high") when no reasoning_effort option exists -> fails closed.
+  const highAbsent = await opencodeReviewRun({
+    model: 'opencode-go/kimi-k3.1-pro',
+    thinkingOptionId: 'high',
+    attestedEffort: 'high',
+    tierA: false,
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S-hi', models: { currentModelId: 'opencode-go/kimi-k3.1-pro', availableModels: [{ modelId: 'opencode-go/kimi-k3.1-pro' }] } } });
+      }
+    },
+  });
+  assert.equal(highAbsent.prompts.length, 0, 'non-default effort with absent option fails closed');
+  assert.ok(highAbsent.tl.some((e) => e.type === 'error' && /no reasoning_effort option/i.test(e.message)));
+  highAbsent.runner.shutdown();
+
+  // 4. Adapter offers reasoning_effort WITHOUT "default" -> attested "default" still fails closed.
+  const defaultUnoffered = await opencodeReviewRun({
+    model: 'opencode-go/kimi-k3.1-pro',
+    thinkingOptionId: 'default',
+    attestedEffort: 'default',
+    tierA: false,
+    handler(m, child) {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') {
+        child.push({
+          jsonrpc: '2.0', id: m.id,
+          result: {
+            sessionId: 'S-nodef',
+            models: { currentModelId: 'opencode-go/kimi-k3.1-pro', availableModels: [{ modelId: 'opencode-go/kimi-k3.1-pro' }] },
+            configOptions: [
+              { id: 'reasoning_effort', category: 'thought_level', currentValue: 'high', options: ['low', 'high', 'max'].map((value) => ({ value })) },
+            ],
+          },
+        });
+      }
+    },
+  });
+  assert.equal(defaultUnoffered.prompts.length, 0, 'offered list missing default fails closed');
+  assert.ok(defaultUnoffered.tl.some((e) => e.type === 'error' && /effort "default" not offered/i.test(e.message)));
+  defaultUnoffered.runner.shutdown();
+
+  // 5. Adapter advertises an empty effort list (options: []) -> fails closed for both normal attested Review and Tier A Review.
+  for (const tierA of [false, true]) {
+    const emptyOpts = await opencodeReviewRun({
+      model: 'opencode-go/kimi-k3.1-pro',
+      thinkingOptionId: 'default',
+      attestedEffort: 'default',
+      tierA,
+      handler(m, child) {
+        if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+        if (m.method === 'session/new') {
+          child.push({
+            jsonrpc: '2.0', id: m.id,
+            result: {
+              sessionId: `S-empty-${tierA ? 'ta' : 'std'}`,
+              models: { currentModelId: 'opencode-go/kimi-k3.1-pro', availableModels: [{ modelId: 'opencode-go/kimi-k3.1-pro' }] },
+              configOptions: [
+                { id: 'reasoning_effort', category: 'thought_level', currentValue: 'default', options: [] },
+              ],
+            },
+          });
+        }
+      },
+    });
+    assert.equal(emptyOpts.prompts.length, 0, `empty effort options (tierA=${tierA}) fails closed`);
+    assert.ok(emptyOpts.tl.some((e) => e.type === 'error' && /effort "default" not offered/i.test(e.message)));
+    emptyOpts.runner.shutdown();
+  }
+});

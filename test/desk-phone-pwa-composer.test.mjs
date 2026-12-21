@@ -26,7 +26,7 @@ test("ComposerMore trigger exposes data-testid=composer-more-btn and descriptive
   assert.match(src, /data-testid="composer-more-btn"/);
   assert.doesNotMatch(src, /data-testid="composer-more-tab"/);
   assert.match(src, /aria-label=\{label\}/);
-  assert.match(src, /More composer actions/);
+  assert.match(src, /More composer controls/);
 });
 
 test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, PNG attach, 0 horizontal overflow, and full-width textarea", { timeout: 180_000, skip: unavailable }, async (t) => {
@@ -156,13 +156,90 @@ test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, P
         assert.match(layout.fileAccept, /image\/\*/);
         assert.equal(layout.fileMultiple, true);
 
-        // Verify attaching a PNG image via the hidden file input works and renders a thumbnail preview.
-        const fileInput = page.locator('footer.composer input[type="file"]');
-        await fileInput.setInputFiles({ name: "screenshot.png", mimeType: "image/png", buffer: TINY_PNG });
+        // Verify clicking the visible Attach button opens the file chooser and renders a thumbnail preview.
+        const [fileChooser] = await Promise.all([
+          page.waitForEvent("filechooser"),
+          attachBtn.click(),
+        ]);
+        await fileChooser.setFiles({ name: "screenshot.png", mimeType: "image/png", buffer: TINY_PNG });
         const thumb = page.locator(".composer-thumbs .composer-thumb img");
         await thumb.waitFor({ timeout: 5_000 });
         assert.equal(await thumb.count(), 1, "attached PNG should render in composer-thumbs");
       });
     }
+  });
+});
+
+test("Phone One Chat Shift+Tab sends only one mode-change request", { timeout: 120_000, skip: unavailable }, async (t) => {
+  const agents = [
+    {
+      id: "rn-overlord",
+      title: "★ OVERLORD · VibeSquad hub",
+      status: "idle",
+      cwd: "/home/brimblebean/.vibesquad/worktrees/VibeSquad/desk-phone-pwa-fixes",
+      provider: "claude",
+      model: "claude-opus-4-5",
+      currentModeId: "default",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "acceptEdits", name: "Accept Edits" },
+        { id: "plan", name: "Plan" },
+      ],
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" },
+    },
+  ];
+  const teams = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", name: "Hub", hub: true }] }];
+  const modeRequests = [];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": "dark", "app.vibe": "boring"}));
+        class FixtureEventSource {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+            }, 50);
+          }
+          close() {}
+        }
+        window.EventSource = FixtureEventSource;
+      `,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, (route) => route.fulfill({ json: [] })],
+        ["**/__vibesquad/decisions", (route) => route.fulfill({ json: { ok: true, items: [], count: 0, agentsOk: true } })],
+        ["**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/scheduler/status", (route) => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/first-run/status", (route) => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, lanEnabled: false } })],
+        ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries: [], hasOlder: false } })],
+        [/\/runner\/agents\/[^/]+\/config$/, async (route) => {
+          const body = route.request().postDataJSON();
+          modeRequests.push(body);
+          await route.fulfill({ json: { ok: true, busy: false } });
+        }],
+      ],
+    });
+
+    await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-overlord`);
+    await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
+    const chatTab = page.locator("#shell-v2-phone-tab-chat");
+    if (await chatTab.count()) await chatTab.click();
+    const overlordTab = page.getByRole("tab", { name: "Overlord" });
+    await overlordTab.waitFor({ timeout: 10_000 });
+    await overlordTab.click();
+
+    await page.getByTestId("boring-composer-attach-btn").waitFor({ timeout: 10_000 });
+    await page.keyboard.press("Shift+Tab");
+    await page.waitForTimeout(200);
+    assert.equal(modeRequests.length, 1, `expected 1 mode-change request on Shift+Tab, got ${modeRequests.length}: ${JSON.stringify(modeRequests)}`);
+    assert.equal(modeRequests[0].modeId, "acceptEdits");
   });
 });

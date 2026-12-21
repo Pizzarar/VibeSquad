@@ -733,7 +733,7 @@ export function DrawerHeader({
   chatOnly = false,
   promiseStatus,
 }: DrawerHeaderProps) {
-  const cfg = useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch });
+  const cfg = useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch, enabled: !chatOnly });
   const { staged, effectiveProv, effectiveProvider, providerSelect, providerSwitchBtn, modeSelect, thinkingSelect, modelControl, activeModeLabel, stagedThinking, modelError, reloadError, setReloadError } = cfg;
   const { roles: storedRoles } = useProfiles();
   const labelsOf = (agent.labels ?? {}) as Record<string, string>;
