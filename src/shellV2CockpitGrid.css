@@ -382,6 +382,9 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
 }
 .shell-v2-build-shipped[open] > summary { border-block-end: 1px solid var(--border); }
 .shell-v2-build-shipped li > button:hover { background: color-mix(in srgb, var(--build-shipped) 9%, var(--surface-1)); }
+.shell-v2-cockpit-menu > div { display: grid; gap: 4px; }
+.shell-v2-cockpit-menu button { overflow-wrap: anywhere; }
+.shell-v2-cockpit-menu-settings { display: none; }
 
 /* Build's right column is the chat slot alone. Needs-you lives on the left; Bugs and logs stay in their stations. */
 html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack {
@@ -457,6 +460,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: minmax(0, 1fr); }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: 140px auto auto; }
   .shell-v2-cockpit-grid > .shell-v2-rail-slot { display: none; }
+  .shell-v2-cockpit-menu-settings { display: inline-block; }
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-build-timeline { grid-area: 1 / 1; }
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 1; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack,

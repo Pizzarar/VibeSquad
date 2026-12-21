@@ -103,7 +103,7 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
 
     const { page: reader } = await open("read-only");
     const readerRail = reader.getByRole("navigation", { name: "Projects", exact: true });
-    await reader.getByText("Promise progress is shown to the owner.").waitFor();
+    await reader.locator('[data-rail-project="garden"][draggable="false"]').waitFor();
     const readGarden = readerRail.getByRole("button", { name: /^Garden, / });
     assert.equal(await readGarden.getAttribute("draggable"), "false");
     assert.equal(await readerRail.getByRole("button", { name: /New folder|Move Garden|Manage Lab/ }).count(), 0);

@@ -49,6 +49,10 @@ async function session(t, viewport, work, body, hooks = {}) {
     await page.getByTestId("boring-station-bar").waitFor();
     await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
     await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    const stationsMenu = page.locator(".shell-v2-cockpit-stations > summary");
+    if (await stationsMenu.isVisible()) await stationsMenu.click();
+    await page.locator("#station-tab-usage").click();
     await page.getByTestId("shell-v2-promise-slot").first().waitFor();
     await body({ page, writes, id: name => page.getByTestId(name) });
   });
