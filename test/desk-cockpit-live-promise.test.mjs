@@ -91,6 +91,8 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
       { workId: "landed", state: "done", nextAction: "Preview port", spend: { usd: 2, tokens: 4000 } },
       { workId: "active", state: "active", nextAction: "Phone layout", spend: { usd: 1.9, tokens: 9600 },
         dispatch: { attempts: [{ profile: "Implement", outcome: "written" }, { profile: "Review", agentId: "reviewer-s3" }] } },
+      { workId: "building", state: "active", nextAction: "Build UI", spend: { usd: 0, tokens: 1200 },
+        dispatch: { attempts: [{ profile: "Implement", agentId: "builder-s3" }] } },
       { workId: "blocked", state: "blocked", nextAction: "Undo toast", spend: { usd: 1.9, tokens: 9600 },
         deadlineAt: new Date(Date.now() + 193 * 60_000).toISOString() },
       ...Array.from({ length: 10 }, (_, index) => ({ workId: `queued-${index}`, state: "queued", nextAction: `Queued card ${index + 1}` })),
@@ -100,6 +102,7 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
       promise: { kind: "deliver", direction: "Check rollback after marking a preview good", spendingLimit: { maxUsd: 3.5 } },
     } };
     for (const colorScheme of ["dark", "light"]) {
+      let tokenBoost = 0;
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
         contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme },
@@ -107,10 +110,15 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
         defaultTimeout: 5000,
         routeHandlers: [
           ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
-          ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work, projects: {
-            [project]: { waveNumber: 3, kickoffCount: 3, today: { landed: 14, hitsFixed: 2, decided: 4 },
-              spendingLimit: { maxUsd: 25 }, agentSpend: [{ agent: "Preview worker", usd: 1.9 }] },
-          } } })],
+          ["**/__vibesquad/scheduler/status", route => {
+            const sampledWork = work.map(item => item.workId === "building"
+              ? { ...item, spend: { ...item.spend, tokens: item.spend.tokens + tokenBoost } } : item);
+            tokenBoost += 9000;
+            return route.fulfill({ json: { work: sampledWork, projects: {
+              [project]: { waveNumber: 3, kickoffCount: 3, today: { landed: 14, hitsFixed: 2, decided: 4 },
+                spendingLimit: { maxUsd: 25 }, agentSpend: [{ agent: "Preview worker", usd: 1.9 }] },
+            } } });
+          }],
           ["**/__vibesquad/proposals/**", route => {
             const url = new URL(route.request().url());
             return route.fulfill({ json: url.searchParams.has("pending") ? { ok: true, items: [proposal] } : { ok: true, ...proposal } });
@@ -119,12 +127,16 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
           ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
         ],
       });
+      await page.clock.install();
+      await page.reload();
       const track = page.getByTestId("shell-v2-track");
       const header = page.locator(".shell-v2-header");
       const summary = track.locator(".shell-v2-track-summary");
       await summary.waitFor();
       assert.deepEqual(await summary.locator(".shell-v2-tile > span").allTextContents(), ["Built", "Cards", "Scope", "Live"]);
       assert.equal(await summary.locator(".shell-v2-tile").count(), 4);
+      await page.clock.runFor(30_100);
+      await page.waitForFunction(() => document.querySelectorAll(".shell-v2-transport-vu i[data-lit]").length > 0);
 
       for (const [width, height] of [[1280, 800], [1920, 1080], [2560, 1369]]) {
         await page.setViewportSize({ width, height });
@@ -143,6 +155,11 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
           return {
             documentFits: document.documentElement.scrollWidth <= innerWidth,
             barHeight: bar.getBoundingClientRect().height,
+            controlHeights: [...bar.querySelectorAll("button")].filter(button => button.checkVisibility())
+              .map(button => button.getBoundingClientRect().height),
+            metricFontSizes: [...metrics.children].map(node => parseFloat(getComputedStyle(node).fontSize)),
+            litVuColors: [...bar.querySelectorAll(".shell-v2-transport-vu i[data-lit]")]
+              .map(node => getComputedStyle(node).backgroundColor),
             metricsFit: metrics.scrollWidth <= metrics.clientWidth + 1,
             metricCenters: centers,
             slotsFit: slots.scrollWidth <= slots.clientWidth + 1,
@@ -153,7 +170,14 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
           };
         });
         assert.ok(layout.documentFits, `${width}px ${colorScheme}: document fits`);
-        assert.ok(layout.barHeight <= 40, `${width}px ${colorScheme}: transport stays on one row`);
+        assert.ok(layout.barHeight >= 44 && layout.barHeight <= 54,
+          `${width}px ${colorScheme}: transport is comfortably tall on one row (${layout.barHeight}px)`);
+        assert.ok(layout.controlHeights.every(height => height >= 34),
+          `${width}px ${colorScheme}: transport click targets are at least 34px`);
+        assert.ok(layout.metricFontSizes.every(size => size >= 13),
+          `${width}px ${colorScheme}: metric typography is at least 13px`);
+        assert.ok(layout.litVuColors.length > 0 && new Set(layout.litVuColors).size >= 2,
+          `${width}px ${colorScheme}: live VU uses distinct saturated level colors`);
         assert.ok(layout.metricsFit && layout.rowsFit && layout.slotsFit, `${width}px ${colorScheme}: no horizontal clipping`);
         assert.ok(Math.max(...layout.metricCenters) - Math.min(...layout.metricCenters) <= 1,
           `${width}px ${colorScheme}: spend, rate and due stay aligned`);
@@ -164,12 +188,23 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
       const expanded = track.locator('.shell-v2-slot-segments[data-expanded]');
       await expanded.waitFor();
       assert.equal(Math.round((await expanded.boundingBox()).height), 22);
-      const accents = await track.locator(".shell-v2-track-row").evaluateAll(rows => rows.map(row => ({
-        accent: getComputedStyle(row).getPropertyValue("--sc").trim(),
-        stripe: getComputedStyle(row, "::before").backgroundColor,
-      })));
+      const accents = await track.locator(".shell-v2-track-row").evaluateAll(rows => rows.map(row => {
+        const stripe = getComputedStyle(row, "::before").backgroundColor;
+        const channels = stripe.match(/[\d.]+/g)?.slice(0, 3).map(Number) ?? [];
+        return { state: row.dataset.state, title: row.textContent, stripe,
+          accent: getComputedStyle(row).getPropertyValue("--sc").trim(),
+          saturation: channels.length === 3 ? Math.max(...channels) - Math.min(...channels) : 0 };
+      }));
       assert.ok(accents.length >= work.length + 1);
       assert.ok(accents.every(row => row.accent && row.stripe !== "rgba(0, 0, 0, 0)" && row.stripe !== "transparent"));
+      const queued = accents.find(row => row.state === "queued");
+      const building = accents.find(row => /Build UI/.test(row.title));
+      const keyAccents = ["landed", "blocked", "proposed"].map(state => accents.find(row => row.state === state));
+      assert.ok(building && queued && keyAccents.every(Boolean));
+      assert.ok(new Set([building.stripe, queued.stripe, ...keyAccents.map(row => row.stripe)]).size === 5,
+        `${colorScheme}: building, queued, landed, blocked and proposed accents are distinct`);
+      assert.ok([building, queued, ...keyAccents].every(row => row.saturation >= 40),
+        `${colorScheme}: status accents stay saturated rather than washed out`);
 
       const shots = process.env.VS_TEST_D9_SHOTS;
       if (shots) {
@@ -182,7 +217,27 @@ test("S3 Promise slots and transport readouts fit both themes without horizontal
       const approve = track.getByRole("button", { name: "Approve Promise", exact: true });
       await approve.waitFor();
       assert.equal(await approve.evaluate(button => getComputedStyle(button).backgroundColor),
-        colorScheme === "dark" ? "rgb(94, 224, 200)" : "rgb(20, 122, 116)");
+        accents.find(row => row.state === "landed").stripe);
+      const contrastDetails = await approve.evaluate(button => {
+        const channels = color => {
+          const values = (color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+          return color.startsWith("color(srgb") ? values.map(value => value * 255) : values;
+        };
+        const luminance = color => channels(color).map(value => {
+          const srgb = value / 255;
+          return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+        }).reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0);
+        const contrast = (foreground, background) => {
+          const a = luminance(foreground), b = luminance(background);
+          return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        };
+        const chip = button.closest(".shell-v2-track-row").querySelector(".shell-v2-slot-chip");
+        return [button, chip].map(node => ({ className: node.className,
+          color: getComputedStyle(node).color, background: getComputedStyle(node).backgroundColor,
+          ratio: contrast(getComputedStyle(node).color, getComputedStyle(node).backgroundColor) }));
+      });
+      assert.ok(contrastDetails.every(detail => detail.ratio >= 4.5),
+        `${colorScheme}: approve and proposed-chip text meet WCAG AA (${JSON.stringify(contrastDetails)})`);
       if (shots) await track.screenshot({ path: join(shots, `promise-approval-s3-2560-${colorScheme}.png`), animations: "disabled" });
       await approve.click();
       const dialog = page.getByRole("dialog", { name: "Approve Promise" });
