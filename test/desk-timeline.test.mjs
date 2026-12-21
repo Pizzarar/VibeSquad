@@ -879,22 +879,46 @@ test("Board rework: blocked and needs-you cards wrap whole, long lane names stop
   });
 });
 
-test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 300_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
+test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
   mkdirSync(shotsOut, { recursive: true });
-  const down = boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r);
+  const swap = (routes, fn) => routes.map(r => r[0].includes("scheduler/status") ? [r[0], fn] : r);
+  const down = swap(boardRoutes(), route => route.fulfill({ status: 503 }));
+  let fail = false;
+  const flaky = swap(boardRoutes(), route => fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: boardStatus }));
+  const busy = boardRoutes(busyStatus());
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       for (const [w, h] of [[1440, 900], [2560, 1440], [840, 900]]) {
-        const { page, board } = await openBoard(openPage, baseUrl, { status: boardStatus, viewport: { width: w, height: h }, theme });
-        await board.locator(".tb-lane").first().waitFor();
-        await page.screenshot({ path: join(shotsOut, `board-${w}-${theme}.png`), animations: "disabled" });
+        const viewport = { width: w, height: h };
+        const shot = async (name, page) => page.screenshot({ path: join(shotsOut, `${name}-${w}-${theme}.png`), animations: "disabled" });
+        const n = await openBoard(openPage, baseUrl, { status: boardStatus, viewport, theme });
+        await n.board.locator(".tb-lane").first().waitFor();
+        await shot("normal", n.page);
+        const b = await openBoard(openPage, baseUrl, { routes: busy, viewport, theme });
+        await b.board.locator('.tb-lane[data-lane="crowd"]').waitFor();
+        await shot("busy", b.page);
+        const f = await openBoard(openPage, baseUrl, { routes: down, viewport, theme });
+        await f.board.locator(".tb-notice").waitFor();
+        await shot("failed-first-load", f.page);
+        fail = false;
+        const s = await openBoard(openPage, baseUrl, { routes: flaky, viewport, theme });
+        await s.board.getByText("Dock rework").waitFor();
+        fail = true;
+        await s.page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await s.board.locator(".tb-notice").waitFor();
+        await shot("stale-refresh", s.page);
       }
-      const e = await openBoard(openPage, baseUrl, { status: { projects: {}, work: [] }, theme });
-      await e.board.getByTestId("timeline-coming-empty").waitFor();
-      await e.page.screenshot({ path: join(shotsOut, `board-empty-1920-${theme}.png`), animations: "disabled" });
-      const f = await openBoard(openPage, baseUrl, { routes: down, theme });
-      await f.board.locator(".tb-notice").waitFor();
-      await f.page.screenshot({ path: join(shotsOut, `board-failed-1920-${theme}.png`), animations: "disabled" });
     }
+    const longName = n => `Lane ${n} with an extremely long name that keeps going ${"and going ".repeat(6)}`;
+    const lanes = Array.from({ length: 6 }, (_, i) => ({ id: `l${i}`, name: longName(i) }));
+    const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...lanes] } : tm) };
+    const longStatus = { ...boardStatus, laneBlocked: { ...boardStatus.laneBlocked,
+      "vibesquad/l0": [{ id: "lo1", goal: `Rollout of the long-named thing ${"with a title that needs to wrap ".repeat(6)}`, reason: `Waits on the owner to approve ${"the full condition ".repeat(8)}end.`, needsOwner: true },
+        { id: "lo2", goal: "Review retry", reason: "Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}} https://api.example.test/v1/messages" }] },
+      work: [...boardStatus.work, ...lanes.map((l, i) => ({ project: "vibesquad", workId: `lw${i}`, lane: l.id, state: "active", nextAction: `Long lane job ${i}` }))] };
+    const routes = boardRoutes(longStatus).map(r => r[0].endsWith("/api/teams") ? [r[0], route => route.fulfill({ json: reg })] : r);
+    const l = await openBoard(openPage, baseUrl, { routes, viewport: { width: 1440, height: 900 }, theme: "light" });
+    await l.board.locator('.tb-lane[data-lane="l0"]').waitFor();
+    await l.page.screenshot({ path: join(shotsOut, "long-names-1440-light.png"), animations: "disabled" });
   });
 });
