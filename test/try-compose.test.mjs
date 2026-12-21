@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { listPreviews, stopPreview } from "../server/branch-preview.mjs";
-import { TryComposeError, addTake, composeTakes, journalDecision, listCompositions, readComposition, setTakeStatus, startComposition } from "../server/try-compose.mjs";
+import { TryComposeError, addTake, composeTakes, journalDecision, listCompositions, readComposition, setTakeStatus, startComposition, tryStateDir } from "../server/try-compose.mjs";
 import { tryComposeEnabled } from "../server/try-compose-flag.mjs";
 
-const tmp = process.env.VS_TEST_TMPDIR || join(process.env.HOME, ".cache", "vs-test-tmp", "try-a1");
+// the dir name has a space on purpose: shell hooks/paths in these tests must be quoted
+const tmp = join(process.env.VS_TEST_TMPDIR || join(process.env.HOME, ".cache", "vs-test-tmp"), "try a1");
+const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+const sdir = (f) => tryStateDir("demo", { home: f.home, repoRoot: f.repo });
+const setHook = (f, body) => { const h = join(f.repo, ".git", "hooks", "reference-transaction"); writeFileSync(h, `#!/bin/sh\n${body}\n`); chmodSync(h, 0o755); };
+const clearHook = (f) => rmSync(join(f.repo, ".git", "hooks", "reference-transaction"), { force: true });
 const git = (cwd, ...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd, encoding: "utf8" }).trim();
 // Fixture response is built from the take files in the checkout, so a stale/wrong tip serves different content.
 const fakeBuild = async (cwd) => { mkdirSync(join(cwd, "dist"), { recursive: true }); writeFileSync(join(cwd, "dist", "index.html"), `<h1>${readdirSync(cwd).filter((f) => /^[a-d]\.txt$/.test(f)).sort().join(",")}</h1>`); };
@@ -109,18 +115,18 @@ test("M1: a pre-existing sibling ref is never overwritten; number is skipped; re
   assert.equal(git(f.repo, "rev-parse", "try/demo/1"), t4);
   assert.equal(rec.n, 2);
   assert.equal(git(f.repo, "rev-parse", rec.branch), rec.tipSha);
-  assert.deepEqual(readdirSync(join(f.home, "try-compose", "demo")).filter((x) => x.endsWith(".reserve")), []);
+  assert.deepEqual(readdirSync(sdir(f)).filter((x) => x.endsWith(".reserve")), []);
   const r3 = composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "b", ref: "t2" }], home: f.home, ...on });
   assert.equal(r3.n, 3);
 });
 
 test("M1: a reserved number (concurrent writer mid-build) is not reused", (t) => {
   const f = fixture(t);
-  mkdirSync(join(f.home, "try-compose", "demo"), { recursive: true });
-  writeFileSync(join(f.home, "try-compose", "demo", "1.reserve"), "");
+  mkdirSync(sdir(f), { recursive: true });
+  writeFileSync(join(sdir(f), "1.reserve"), "");
   const rec = composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "a", ref: "t1" }], home: f.home, ...on });
   assert.equal(rec.n, 2);
-  assert.ok(existsSync(join(f.home, "try-compose", "demo", "1.reserve")));
+  assert.ok(existsSync(join(sdir(f), "1.reserve")));
 });
 
 test("M3: take files with spaces, quotes and non-ASCII are recorded unquoted", (t) => {
@@ -156,13 +162,13 @@ test("H1: injected save failure leaves the branch at the record tip (ref rolled 
   const f = fixture(t);
   const rec = composeTakes({ project: "demo", repoRoot: f.repo, takes: ["t1", "t2"].map((r, i) => ({ id: `k${i + 1}`, ref: r })), home: f.home, ...on });
   // a directory squatting on the temp path makes writeFileSync fail with EISDIR
-  mkdirSync(join(f.home, "try-compose", "demo", `1.json.${process.pid}.tmp`));
+  mkdirSync(join(sdir(f), `1.json.${process.pid}.tmp`));
   assert.throws(() => setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on }), /EISDIR/);
   const disk = readComposition("demo", 1, { home: f.home });
   assert.equal(disk.tipSha, rec.tipSha);
   assert.equal(disk.takes[1].status, "included");
   assert.equal(git(f.repo, "rev-parse", rec.branch), disk.tipSha);
-  assert.ok(!existsSync(join(f.home, "try-compose", "demo", "1.lock")), "lock released after failure");
+  assert.ok(!existsSync(join(sdir(f), "1.lock")), "lock released after failure");
 });
 
 test("H2: a journal write racing the ref update (other process) survives", async (t) => {
@@ -172,9 +178,7 @@ test("H2: a journal write racing the ref update (other process) survives", async
   const done = join(dirp, "child.done"), fired = join(dirp, "fired");
   const mod = new URL("../server/try-compose.mjs", import.meta.url).href;
   writeFileSync(join(dirp, "child.mjs"), `import { journalDecision } from ${JSON.stringify(mod)};\nimport { writeFileSync } from "node:fs";\njournalDecision({ project: "demo", n: 1, note: "raced", home: ${JSON.stringify(f.home)}, env: { VS_TRY_COMPOSE: "1" } });\nwriteFileSync(${JSON.stringify(done)}, "ok");\n`);
-  const hook = join(f.repo, ".git", "hooks", "reference-transaction");
-  writeFileSync(hook, `#!/bin/sh\n[ "$1" = prepared ] || exit 0\n[ -e ${fired} ] && exit 0\n: > ${fired}\nnohup ${process.execPath} ${join(dirp, "child.mjs")} >/dev/null 2>&1 </dev/null &\nsleep 0.5\nexit 0\n`);
-  chmodSync(hook, 0o755);
+  setHook(f, `[ "$1" = prepared ] || exit 0\n[ -e ${q(fired)} ] && exit 0\n: > ${q(fired)}\nnohup ${q(process.execPath)} ${q(join(dirp, "child.mjs"))} >/dev/null 2>&1 </dev/null &\nsleep 0.5\nexit 0`);
   setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on });
   assert.ok(existsSync(fired), "hook fired during update-ref");
   for (let i = 0; i < 200 && !existsSync(done); i++) await new Promise((r) => setTimeout(r, 50));
@@ -194,4 +198,109 @@ test("L1: excluded/rejected takes carry no stale mergedSha/files", (t) => {
   const rj = setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "rejected", home: f.home, ...on });
   assert.equal(rj.takes[1].mergedSha, null);
   assert.deepEqual(rj.takes[1].files, []);
+});
+
+const decide = (f) => journalDecision({ project: "demo", n: 1, note: "after", home: f.home, ...on });
+const two = (f) => composeTakes({ project: "demo", repoRoot: f.repo, takes: ["t1", "t2"].map((r, i) => ({ id: `k${i + 1}`, ref: r })), home: f.home, ...on });
+const noRef = (f, ref) => spawnSync("git", ["show-ref", "--verify", "--quiet", ref], { cwd: f.repo }).status === 1;
+const REJECT = '[ "$1" = prepared ] && exit 1\nexit 0';
+
+test("H1: compose, initial record save fails -> no branch, no marker; next compose works", (t) => {
+  const f = fixture(t);
+  mkdirSync(sdir(f), { recursive: true });
+  mkdirSync(join(sdir(f), `1.json.${process.pid}.tmp`));
+  assert.throws(() => two(f), /EISDIR/);
+  assert.ok(noRef(f, "refs/heads/try/demo/1"), "no orphan branch");
+  assert.deepEqual(readdirSync(sdir(f)).filter((x) => x.endsWith(".reserve")), []);
+  rmSync(join(sdir(f), `1.json.${process.pid}.tmp`), { recursive: true });
+  assert.equal(two(f).n, 1);
+});
+
+test("H1: compose, update-ref rejected -> pending record; next operation recreates the ref", (t) => {
+  const f = fixture(t);
+  setHook(f, REJECT);
+  assert.throws(() => two(f), (e) => e.code === "REF_FAILED");
+  const pending = readComposition("demo", 1, { home: f.home });
+  assert.equal(pending.state, "pending");
+  assert.ok(noRef(f, "refs/heads/try/demo/1"));
+  clearHook(f);
+  decide(f);
+  assert.equal(readComposition("demo", 1, { home: f.home }).state, "committed");
+  assert.equal(git(f.repo, "rev-parse", "try/demo/1"), pending.tipSha);
+  assert.deepEqual(readdirSync(sdir(f)).filter((x) => x.endsWith(".reserve")), []);
+});
+
+test("H1: exclude, update-ref rejected -> ref lags, record wins; next operation moves the ref to the record", (t) => {
+  const f = fixture(t);
+  const rec0 = two(f);
+  setHook(f, REJECT);
+  assert.throws(() => setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on }), (e) => e.code === "REF_FAILED");
+  const pending = readComposition("demo", 1, { home: f.home });
+  assert.equal(pending.state, "pending");
+  assert.notEqual(pending.tipSha, rec0.tipSha);
+  assert.equal(git(f.repo, "rev-parse", "try/demo/1"), rec0.tipSha, "ref lags");
+  clearHook(f);
+  decide(f);
+  assert.equal(git(f.repo, "rev-parse", "try/demo/1"), pending.tipSha);
+  assert.equal(readComposition("demo", 1, { home: f.home }).state, "committed");
+});
+
+test("H1: exclude, final save fails after the ref moved -> next operation marks committed; ref stays at record tip", (t) => {
+  const f = fixture(t);
+  two(f);
+  const squat = join(sdir(f), `1.json.${process.pid}.tmp`);
+  // the first save succeeds; the hook (runs inside update-ref) squats the temp path so the second save fails
+  setHook(f, `[ "$1" = prepared ] && mkdir ${q(squat)}\nexit 0`);
+  assert.throws(() => setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on }), /EISDIR/);
+  const pending = readComposition("demo", 1, { home: f.home });
+  assert.equal(pending.state, "pending");
+  assert.equal(git(f.repo, "rev-parse", "try/demo/1"), pending.tipSha, "ref already at the record tip");
+  clearHook(f); rmSync(squat, { recursive: true });
+  decide(f);
+  assert.equal(readComposition("demo", 1, { home: f.home }).state, "committed");
+  assert.equal(git(f.repo, "rev-parse", "try/demo/1"), pending.tipSha);
+});
+
+test("H1: a ref that disagrees with a committed record is reset to the record (no REF_FAILED forever)", (t) => {
+  const f = fixture(t);
+  const rec = two(f);
+  git(f.repo, "update-ref", "refs/heads/try/demo/1", git(f.repo, "rev-parse", "t4"));
+  decide(f);
+  assert.equal(git(f.repo, "rev-parse", "try/demo/1"), rec.tipSha);
+  setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on });
+});
+
+test("H2: an aged lock held by a LIVE pid is not stolen", (t) => {
+  const f = fixture(t);
+  two(f);
+  const lock = join(sdir(f), "1.lock");
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, host: hostname(), start: "2020-01-01T00:00:00Z", token: "live" }));
+  const old = new Date(Date.now() - 3600_000);
+  utimesSync(lock, old, old);
+  assert.throws(() => journalDecision({ project: "demo", n: 1, note: "x", home: f.home, lockWaitMs: 200, ...on }), (e) => e.code === "LOCKED");
+  assert.ok(existsSync(lock), "live owner's lock intact");
+});
+
+test("H2: a lock whose owner pid is dead (same host) is stolen; a foreign-host lock is not", (t) => {
+  const f = fixture(t);
+  two(f);
+  const lock = join(sdir(f), "1.lock");
+  const dead = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout;
+  writeFileSync(lock, JSON.stringify({ pid: Number(dead), host: hostname(), start: "x", token: "dead" }));
+  assert.equal(decide(f).journal.at(-1).note, "after");
+  writeFileSync(lock, JSON.stringify({ pid: Number(dead), host: "some-other-host", start: "x", token: "far" }));
+  assert.throws(() => journalDecision({ project: "demo", n: 1, note: "x", home: f.home, lockWaitMs: 200, ...on }), (e) => e.code === "LOCKED");
+});
+
+test("M1: two repos sharing project + home never share numbers or state", (t) => {
+  const a = fixture(t), b = fixture(t);
+  const ra = composeTakes({ project: "demo", repoRoot: a.repo, takes: [{ id: "a", ref: "t1" }], home: a.home, ...on });
+  const rb = composeTakes({ project: "demo", repoRoot: b.repo, takes: [{ id: "b", ref: "t2" }], home: a.home, ...on });
+  assert.equal(ra.n, 1); assert.equal(rb.n, 1);
+  assert.notEqual(tryStateDir("demo", { home: a.home, repoRoot: a.repo }), tryStateDir("demo", { home: a.home, repoRoot: b.repo }));
+  assert.equal(readComposition("demo", 1, { home: a.home, repoRoot: b.repo }).takes[0].id, "b");
+  assert.equal(readComposition("demo", 1, { home: a.home, repoRoot: a.repo }).takes[0].id, "a");
+  assert.throws(() => readComposition("demo", 1, { home: a.home }), (e) => e.code === "AMBIGUOUS_REPO");
+  assert.equal(setTakeStatus({ project: "demo", n: 1, takeId: "b", status: "excluded", home: a.home, repoRoot: b.repo, ...on }).takes[0].status, "excluded");
+  assert.equal(readComposition("demo", 1, { home: a.home, repoRoot: a.repo }).takes[0].status, "included");
 });
