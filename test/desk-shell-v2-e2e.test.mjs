@@ -111,7 +111,7 @@ for (const theme of ["dark", "light"]) {
         if (viewport.width === 1440) {
           const tiles = id("shell-v2-track").locator(".shell-v2-tile");
           const heights = await tiles.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
-          assert.equal(heights.length, 7);
+          assert.equal(heights.length, 4, "Today tiles are hidden while the feed has no Today numbers");
           assert.ok(heights.every(height => height <= 46), `Track tiles should fit two lines at 1440px: ${heights}`);
         }
         async function checkSpend(label) {

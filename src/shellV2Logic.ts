@@ -83,6 +83,8 @@ export type SchedulerProject = {
   agentSpend?: AgentSpend[];
 };
 export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[] };
+/** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
+export const AUTHORIZED_WORK_PREFIX = "promise:";
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
   typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
@@ -185,7 +187,7 @@ export function promiseTrack(status: SchedulerStatus | null, projectId: string |
 
 type LaneLocation = { projectId: string; laneId: string };
 type LiveLane = LaneLocation & { state: "Needs you" | "Running" };
-type ExploringLane = LaneLocation & { stage: LaneProposalStage | "unknown"; state: LiveLane["state"] | "Exploring" };
+type ExploringLane = LaneLocation & { stage: LaneProposalStage | "unknown"; state: LiveLane["state"] | "Exploring" | "Idle" };
 
 const EXPLORING_PREFIX = "exploring:";
 export const EXPLORING_VISIBLE = 8;
@@ -213,7 +215,8 @@ function isSyntheticLane(projectId: string, laneId: string): boolean {
 
 /** One lane card per exploration, plus live lanes whose activity has no scheduled card. */
 export function exploringLanes(status: SchedulerStatus | null, projectId: string | null,
-  stages: StudioLaneStages | null, live: readonly LiveLane[]): ExploringLane[] {
+  stages: StudioLaneStages | null, live: readonly LiveLane[], keep: LaneLocation | null = null,
+  gone: (lane: LaneLocation) => boolean = () => false): ExploringLane[] {
   const summaries = new Map<string, ExploringLane>();
   const cards = new Map<string, ExploringLane>();
   const scheduled = new Set(workOf(status, projectId).filter(work => work.state !== "done")
@@ -221,7 +224,7 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
   for (const [team, lanes] of Object.entries(stages ?? {})) {
     if (projectId && !same(team, projectId)) continue;
     for (const [laneId, { stage }] of Object.entries(lanes)) {
-      if (isSyntheticLane(team, laneId)) continue;
+      if (isSyntheticLane(team, laneId) || gone({ projectId: team, laneId })) continue;
       const key = exploringLaneKey(team, laneId);
       const lane = { projectId: team, laneId, stage, state: "Exploring" } as const;
       summaries.set(key, lane);
@@ -229,13 +232,18 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
     }
   }
   for (const lane of live) {
-    if (isSyntheticLane(lane.projectId, lane.laneId)) continue;
+    if (isSyntheticLane(lane.projectId, lane.laneId) || gone(lane)) continue;
     if (projectId && !same(lane.projectId, projectId)) continue;
     const key = exploringLaneKey(lane.projectId, lane.laneId);
     const summary = summaries.get(key);
     if (summary?.stage === "exploring" || !scheduled.has(key)) {
       cards.set(key, { ...lane, stage: summary?.stage ?? "unknown" });
     }
+  }
+  // A selected lane that still exists keeps its row (idle) even with no stage and no live activity, so row and card agree.
+  if (keep && !isSyntheticLane(keep.projectId, keep.laneId) && (!projectId || same(keep.projectId, projectId))) {
+    const key = exploringLaneKey(keep.projectId, keep.laneId);
+    if (!cards.has(key)) cards.set(key, { ...keep, stage: summaries.get(key)?.stage ?? "unknown", state: "Idle" });
   }
   return [...cards.values()];
 }
@@ -288,11 +296,37 @@ function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot 
     work, segments, now, commits };
 }
 
+/**
+ * The card the Selected panel shows. An explicit selection resolves to its own scheduler row, or for an Authorized Promise
+ * to that Promise's slot (never a different card). An explicit selection that cannot be resolved gives null.
+ * The first active/blocked card is only a fallback when nothing has been selected (undefined).
+ */
+export function resolveSelectedWork(status: SchedulerStatus | null, projectId: string | null, selectedId: string | null | undefined, fallback: boolean): SchedulerWork | null {
+  const rows = status?.work ?? [];
+  const inProject = (w: { project: string }) => !projectId || same(w.project, projectId);
+  if (typeof selectedId === "string") {
+    const row = rows.find(w => w.workId === selectedId && inProject(w));
+    if (row) return row;
+    if (selectedId.startsWith(AUTHORIZED_WORK_PREFIX)) {
+      const slot = cockpitTrack(status, projectId, []).slots.find(s => s.state !== "proposed" && s.work.workId === selectedId);
+      return slot && slot.state !== "proposed" ? slot.work : null;
+    }
+    return null;
+  }
+  if (!fallback || selectedId === null || !projectId) return null;
+  return rows.find(w => same(w.project, projectId) && (w.state === "blocked" || w.state === "active")) ?? null;
+}
+
 /** The scheduler has card states and recorded spend. Wave and day facts are optional. */
 /** The ONE predicate for which rows the Promise track shows and which are selectable: Promise slots (scheduled or proposed) hide the Live rows; Exploring rows need scheduled work. */
 export function trackMode(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {
   const { slots } = cockpitTrack(status, projectId, proposals);
   return { showSlots: slots.length > 0, hasScheduledWork: slots.some(slot => slot.state !== "proposed") };
+}
+
+/** The state label of one scheduled card as the track row prints it for this scope. The Selected card uses it too, so row and card never disagree. */
+export function slotStateLabel(status: SchedulerStatus | null, scopeProjectId: string | null, workId: string): string | undefined {
+  return cockpitTrack(status, scopeProjectId, []).slots.find(slot => slot.state !== "proposed" && slot.work.workId === workId)?.label;
 }
 
 export function cockpitTrack(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {

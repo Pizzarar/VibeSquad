@@ -45,7 +45,7 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
-import { cockpitTrack, exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
+import { slotStateLabel, exploringLanes, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
 import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
@@ -1352,10 +1352,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const explorationMembers = explorationLaneView?.members ?? [];
   const laneState = liveLaneState(explorationMembers);
   const explorationLiveState = laneState === "Needs you" || laneState === "Running" ? laneState : null;
-  const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
-    explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
-    .some(lane => lane.laneId.toLowerCase() === exploration.laneId));
   const laneVisible = !!explorationLane && explorationLane.state !== "removed" && !!explorationView && !isHiddenLane(explorationView.team, explorationLane);
+  const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+    explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [], laneVisible ? exploration : null)
+    .some(lane => lane.laneId.toLowerCase() === exploration.laneId));
   // A legacy inbox lane has no registry entry but the track still lists it under Exploring, so a listed row is selectable.
   const validExploration = !!(exploration && explorationView && (laneVisible || (!explorationLane && !liveTrack && inExploringList))
     && (liveTrack || !laneStages || inExploringList));
@@ -1363,7 +1363,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const selectedLane = (() => {
     if (!exploration) return null;
     const entry = liveTrack ? undefined : exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
-      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
+      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [], laneVisible ? exploration : null)
       .find(lane => lane.laneId.toLowerCase() === exploration.laneId);
     const state = entry?.state ?? (explorationLaneView ? laneState : "Exploring");
     const known = Object.entries(laneStages ?? {}).find(([team]) => team.toLowerCase() === exploration.projectId)?.[1];
@@ -1371,10 +1371,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     const label = stage && stage !== "unknown" ? explorationStages[stage] : null;
     return { state, stage: label && label !== state ? label : null };
   })();
-  const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
-    work.project.toLowerCase() === shellProject.id.toLowerCase() && (work.state === "blocked" || work.state === "active")) : null;
-  const selectedWork = exploration ? null : schedulerFeed.status?.work.find(work => work.workId === shellCardId
-    && (!shellProject || work.project.toLowerCase() === shellProject.id.toLowerCase())) ?? autoWork ?? null;
+  const selectedWork = exploration ? null
+    : resolveSelectedWork(schedulerFeed.status, shellProject?.id ?? null, shellCardId, cockpit);
   const selectedCard = validExploration ? shellCardId ?? null : selectedWork?.workId ?? null;
   useEffect(() => {
     if (isExploration && !validExploration) {
@@ -1419,8 +1417,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
       selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        stateLabel={selectedWork ? cockpitTrack(schedulerFeed.status, selectedWork.project, []).slots
-          .find(slot => slot.state !== "proposed" && slot.work.workId === selectedWork.workId)?.label : undefined}
+        stateLabel={selectedWork ? slotStateLabel(schedulerFeed.status, shellProject?.id ?? null, selectedWork.workId) : undefined}
         canOpen={selectedWork ? canOpenShellLane(selectedWork.project, selectedWork.lane)
           : exploration ? canOpenShellLane(exploration.projectId, exploration.laneId) : true}
         laneCard={validExploration && selectedLane ? selectedLane : null}
