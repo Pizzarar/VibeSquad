@@ -119,7 +119,7 @@ export const AUTOSWEEP_HEAVY = {
    * (throttledLiveCwds over `readRoster`, the sync runner roster: the worker injects listRunnerAgentsSync); a missing reader
    * or an unreadable roster keeps the dir (live-cwd-unknown).
    */
-  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null }) {
+  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null, forceScratch = false }) {
     const release = apply ? acquireSweepLock(root) : () => {};
     if (!release) return { busy: true, results: [] };
     try {
@@ -157,7 +157,7 @@ export const AUTOSWEEP_HEAVY = {
           results.push({ repo: repo.name, via, refs: moves.map((m) => m.ref).join(","), ...r });
         }
       }
-      if (!scratchRoot || (!scratchFilters.length && !pendingScratch.length)) return { results };
+      if (!scratchRoot || (!scratchFilters.length && !pendingScratch.length && !forceScratch)) return { results };
       const retry = new Set(pendingScratch);
       let scratch;
       try {
@@ -169,7 +169,8 @@ export const AUTOSWEEP_HEAVY = {
           now,
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
-          only: (rec) => (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
+          // forceScratch (disk alarm): inspect every local record; the per-unit judge keeps all .vs-keep / live-cwd / dirty / unmerged guards.
+          only: (rec) => forceScratch || (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
           // TTL inventory walks the whole scratch root. Leave it to the manual sweep to keep merge lock holds scoped.
           reportTtl: false,
           worktreeRoot: root,
@@ -248,7 +249,7 @@ export function createWorktreeAutoSweep({
     } catch {}
   };
 
-  async function tick() {
+  async function tick({ forceScratch = false } = {}) {
     if (now() - repoCache.at > CACHE_TTL_MS) repoCache = { at: now(), repos: await heavy("repos", { root }) };
     const byRepo = new Map(); // repoRoot -> { repo, def, moves }
     // Moved tips are committed only after a sweep ran: a skipped (roster unreadable, lock busy) or failed tick retries the
@@ -283,7 +284,7 @@ export function createWorktreeAutoSweep({
         byRepo.get(repo.repoRoot).moves.push({ ref, prev, tip });
       }
     }
-    if (!byRepo.size && !pendingScratch.size) return { apply, removed: 0, wouldRemove: 0, kept: 0, results: [] };
+    if (!byRepo.size && !pendingScratch.size && !forceScratch) return { apply, removed: 0, wouldRemove: 0, kept: 0, results: [] };
 
     let agents;
     try {
@@ -296,7 +297,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };
@@ -390,25 +391,34 @@ export function createWorktreeAutoSweep({
 }
 
 /**
- * Server wiring: one tick every AUTOSWEEP_TICK_MS against the runner roster, git work in a worker. Returns { stop, tick }.
+ * Server wiring: one tick every AUTOSWEEP_TICK_MS against the runner roster, git work in a worker. Returns { stop, tick, trigger }.
  * The roster includes archived records (idea-1043): a recently archived worker still holds its zero-commit worktree.
  * listAgents() is called only for a default-branch move or pending scratch.
  */
 export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...rest } = {}) {
   const sweep = createWorktreeAutoSweep({ listAgents: () => runner.listAgents({ filter: { includeArchived: true } }), runHeavy: runHeavyInWorker, ...rest });
   let running = false;
-  const run = () => {
-    if (running) return;
+  let queuedForce = false; // an alarm trigger that arrived mid-tick runs once after it, never alongside it
+  const run = (opts = {}) => {
+    if (running) {
+      if (opts.forceScratch) queuedForce = true;
+      return;
+    }
     running = true;
     sweep
-      .tick()
+      .tick(opts)
       .catch((e) => console.warn(`[vibesquad] worktree-autosweep: ${e?.message ?? e}`))
       .finally(() => {
         running = false;
+        if (queuedForce) {
+          queuedForce = false;
+          run({ forceScratch: true });
+        }
       });
   };
   run(); // baseline the tips at start
-  const t = setInterval(run, tickMs);
+  const t = setInterval(() => run(), tickMs);
   t.unref?.();
-  return { stop: () => clearInterval(t), tick: sweep.tick };
+  // `trigger` goes through the same `running` guard as the schedule; `tick` stays for callers that want the raw body.
+  return { stop: () => clearInterval(t), tick: sweep.tick, trigger: (opts = {}) => run({ forceScratch: Boolean(opts.forceScratch) }) };
 }

@@ -183,6 +183,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         for (const id of decisionRefsOf(e)) failedActions.add(id);
       }
       if (!isNeedsYouType(e.type) || tsOf(e.ts) < cutoff) continue;
+      if (e.agent === "vibesquad-server" && /^(?:Scratch budget exceeded|Disk low on)\b/.test(String(e.text ?? ""))) continue; // idea-3134: retired cards; the autosweep handles it
       const text = norm(e.text);
       if (!text) continue;
       const structured = typeof e.summary === "string" && norm(e.summary) !== "";

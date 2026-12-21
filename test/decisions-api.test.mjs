@@ -55,7 +55,7 @@ const ALPHA = [
   ny("rn-artgone", "art", 3, "Palette A or B?"), // A3: dead asker, no art lead -> art Buddy
   ny("rn-artbuddy", "art", 2, "Already answered"), // A5: closed by a decision ref below
   { ts: iso(1.5), agent: "rn-overlord", lane: "alpha", type: "metric", text: "noise", refs: [] },
-  ny("vibesquad-server", "alpha", 1, "Disk low on dev: free space"), // A6: non-agent asker -> Overlord
+  ny("vibesquad-server", "alpha", 1, "Credit low on dev: top up"), // A6: non-agent asker -> Overlord
   { ts: iso(0.5), agent: "rn-uilead", lane: "alpha", type: "you", text: "an agent-written you entry (pre-X1c) never closes", refs: [] },
   ny("rn-uilead", "ui", 24 * 15, "too old"), // A7: outside the lookback
 ];
@@ -137,7 +137,7 @@ test("GET: the open set across 2 Squads, oldest first, with D1 fields and close 
     "alpha/ui:Which env file for staging?", // 4h
     "alpha/art:Palette A or B?", // 3h
     "beta/core:Ship the beta?", // 2h
-    "alpha/alpha:Disk low on dev: free space", // 1h (an agent-written `you` after it does not close it)
+    "alpha/alpha:Credit low on dev: top up", // 1h (an agent-written `you` after it does not close it)
     "beta/beta:Rename the repo?",
     "beta/beta:Second hub ask",
   ]);
@@ -235,12 +235,12 @@ test("POST batch: live asker gets the prompt, dead asker falls back to the lead,
   // Closed now; the rest stay open (the `you` entries above do not close their lane-mates).
   dec.resetDecisionStateForTest(); // closed by the log alone, not by process memory
   const after = (await list()).map((i) => i.ask);
-  assert.deepEqual(after, ["Ship the beta?", "Disk low on dev: free space", "Rename the repo?", "Second hub ask"]);
+  assert.deepEqual(after, ["Ship the beta?", "Credit low on dev: top up", "Rename the repo?", "Second hub ask"]);
 });
 
 test("partial failure: an undelivered item stays open (no `you` entry), its delivered lane-mate closes", async () => {
   const items = await list();
-  const a6 = byAsk(items, "Disk low on dev: free space"); // -> Overlord (fails)
+  const a6 = byAsk(items, "Credit low on dev: top up"); // -> Overlord (fails)
   const b3 = byAsk(items, "Rename the repo?"); // beta hub, asker rn-betalead (fails)
   const b4 = byAsk(items, "Second hub ask"); // beta hub, dead asker -> rn-betalead too
   const b2 = byAsk(items, "Ship the beta?"); // core lead (ok)
@@ -255,7 +255,7 @@ test("partial failure: an undelivered item stays open (no `you` entry), its deli
   assert.equal(r.body.results.find((x) => x.id === a6.id).error, "delivery failed; see the server log");
   assert.equal(readLog("alpha").length + readLog("beta").length, before + 1);
   const open = (await list()).map((i) => i.ask);
-  assert.deepEqual(open, ["Disk low on dev: free space", "Rename the repo?", "Second hub ask"]);
+  assert.deepEqual(open, ["Credit low on dev: top up", "Rename the repo?", "Second hub ask"]);
   // A retry once the target is back delivers it (not stuck in flight).
   failSendTo = new Set();
   const again = await answer([{ id: a6.id, choice: "reply", text: "freed" }]);
@@ -444,4 +444,12 @@ test("B8: typed cardType + payload on a needs-you entry reach the Desk feed; inv
   assert.deepEqual(by("Confirm ship").payload, { question: "Ship build 123?" });
   assert.equal("cardType" in by("bogus type"), false);
   assert.equal("cardType" in by("plain ask"), false);
+});
+
+test("idea-3134: old daemon Disk low / Scratch budget needs-you entries never open a decision", () => {
+  const mk = (text, who = "vibesquad-server") => ({ ...ny(who, "ui", 2, text), agent: who });
+  const keep = mk("Merge it?", "rn-lead");
+  const entries = [mk("Disk low on C: 1.0 GB free (3%). Biggest: x 1G"), mk("Scratch budget exceeded (Alpha): a 9G"), keep];
+  const items = dec.openDecisions({ squads: [{ id: "alpha", entries }], teams: TEAMS, now: NOW });
+  assert.deepEqual(items.map((i) => i.ask), ["Merge it?"]);
 });

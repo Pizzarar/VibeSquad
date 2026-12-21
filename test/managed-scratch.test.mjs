@@ -34,7 +34,7 @@ import {
 } from "../server/managed-scratch.mjs";
 import { buildPsWrapper, buildScratchPrunePsScript, buildShCommand, parseRemoteArgs, scratchNameOf } from "../cli/remote.mjs";
 import { sweepAllRepos } from "../server/team-worktrees.mjs";
-import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
+import { createWorktreeAutoSweep, startWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
 
 const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 }).trim();
 
@@ -607,6 +607,60 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     assert.equal(s["local/u-other"], undefined);
     assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-auto"));
     assert.ok(logs.some((t) => /^scratch-autosweep removed host=mediapp unit=repo\/u-auto branch=u-auto bytes=7$/.test(t)), logs.join("\n"));
+  }));
+
+test("auto-sweep forceScratch (disk alarm): a steady branch skips scratch normally, an alarm tick inspects it and keeps .vs-keep", () =>
+  withTmp(async (tmp) => {
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    const done = unitBranch(repo, join(sanct, "repo"), "done", { merge: true, keepWt: false });
+    const pinned = unitBranch(repo, join(sanct, "repo"), "pinned", { merge: true, keepWt: false });
+    const mk = (unit) => createLocalScratch({ root, project: "repo", unit, branch: unit, repoRoot: repo, now: OLD }).path;
+    const dir = mk("done");
+    const pinDir = mk("pinned");
+    writeFileSync(join(pinDir, SCRATCH_KEEP_MARKER), "");
+    const agents = [{ id: "w", cwd: tmp, status: "idle" }];
+    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => Date.now() + 49 * HOUR_MS });
+    await sweep.tick(); // baseline: no tip moves afterwards
+    const steady = await sweep.tick();
+    assert.equal(steady.scratch, undefined, "no tip moved, nothing queued: scratch is not inspected");
+    const forced = await sweep.tick({ forceScratch: true });
+    const byUnit = Object.fromEntries((forced.scratch ?? []).map((r) => [r.unit, r]));
+    assert.equal(byUnit.done?.action, "would-remove", JSON.stringify(forced.scratch));
+    assert.equal(byUnit.pinned?.action, "kept");
+    assert.ok(existsSync(dir) && existsSync(pinDir), "report mode removes nothing");
+    void done; void pinned;
+  }));
+
+test("auto-sweep scheduler: an alarm trigger never overlaps a running tick and runs once after it", () =>
+  withTmp(async (tmp) => {
+    let active = 0, maxActive = 0, calls = 0;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const runner = { listAgents: async () => { calls++; active++; maxActive = Math.max(maxActive, active); await gate; active--; return []; } };
+    const sanct = join(tmp, "sanct");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    unitBranch(repo, join(sanct, "repo"), "u", { merge: false, keepWt: true });
+    const ws = startWorktreeAutoSweep({ runner, tickMs: 3_600_000, root: sanct, scratchRoot: join(tmp, "scratch"), runHeavy: async (name) => (name === "repos" ? [] : { results: [] }), log: () => {} });
+    try {
+      // Hold the first (scheduled) tick open: forceScratch forces it past the early return into listAgents().
+      ws.trigger({ forceScratch: true }); // coalesces behind the start-up tick, then runs and blocks on the gate
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(calls, 1, "one forced tick in flight");
+      ws.trigger({ forceScratch: true });
+      ws.trigger({ forceScratch: true });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(calls, 1, "triggers during a live tick are queued, not overlapped");
+      release();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(calls, 2, "the queued trigger ran once after the first finished");
+      assert.equal(maxActive, 1, "ticks never overlapped");
+    } finally {
+      ws.stop();
+    }
   }));
 
 test("auto-sweep retries merged scratch without a ref move and drops removed, gone, pinned and dry-run results", () =>

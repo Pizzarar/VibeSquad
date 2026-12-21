@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createDiskAlarm, defaultTargets, defaultVolumeKey } from "../server/disk-alarm.mjs";
 
+const isAlarm = (l) => l.type === "metric" && /^(Disk low on|scratch-budget exceeded)/.test(l.text);
 const GB = 1024 ** 3;
 const DEV = { "/home/u": 10, "/home/u/projects": 10, "/srv/wt": 20 };
 const devProbe = async (p) => {
@@ -56,5 +57,5 @@ test("posix: low-disk alarm names the dev key", async () => {
     log: async (type, text) => logs.push({ type, text }),
   });
   await alarm.tick();
-  assert.ok(logs.some((l) => l.type === "needs-you" && l.text.startsWith("Disk low on dev:20")));
+  assert.ok(logs.some((l) => isAlarm(l) && l.text.startsWith("Disk low on dev:20")));
 });

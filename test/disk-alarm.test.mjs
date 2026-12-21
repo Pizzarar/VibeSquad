@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { openScratchCardFromLog, createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX, scratchCardMatches } from "../server/disk-alarm.mjs";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX } from "../server/disk-alarm.mjs";
 import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
 
+const isAlarm = (l) => l.type === "metric" && /^(Disk low on|scratch-budget exceeded)/.test(l.text);
 const MIN = 60_000;
 // Volume labels: win32 keys a volume by drive letter; elsewhere by device id (dev:<id>), so the fixture maps C:/D: to two fake devices.
 const WIN = process.platform === "win32";
@@ -50,7 +51,7 @@ test("logs a metric per drive, then at most hourly unless pct moves >2", async (
 test("crossing below 20% raises one needs-you; none repeat in the episode; re-arms above 25%", async () => {
   const p = { c: 30, d: 50 };
   const { alarm, logs, advance } = setup(p);
-  const needs = () => logs.filter((l) => l.type === "needs-you");
+  const needs = () => logs.filter((l) => isAlarm(l));
   await alarm.tick();
   assert.equal(needs().length, 0);
   p.c = 19; advance(10); await alarm.tick();
@@ -68,7 +69,7 @@ test("crossing below 20% raises one needs-you; none repeat in the episode; re-ar
 test("exactly 20% is not low", async () => {
   const { alarm, logs } = setup({ c: 20, d: 20 });
   await alarm.tick();
-  assert.equal(logs.filter((l) => l.type === "needs-you").length, 0);
+  assert.equal(logs.filter((l) => isAlarm(l)).length, 0);
 });
 
 test("VS_DISK_ALARM=0 opts out", async () => {
@@ -107,14 +108,14 @@ test("a failed needs-you write is retried next tick (alarmed only set after succ
     stat: async () => ({ total: 1000, free: 100 }),
     now: () => 1,
     log: async (type, text) => {
-      if (type === "needs-you" && fail) throw new Error("disk full");
+      if ((type === "needs-you" || type === "metric") && fail) throw new Error("disk full");
       logs.push({ type, text });
     },
   });
   await assert.rejects(alarm.tick(), /disk full/);
   fail = false;
   await alarm.tick();
-  assert.equal(logs.filter((l) => l.type === "needs-you").length, 1);
+  assert.equal(logs.filter((l) => isAlarm(l)).length, 1);
 });
 
 test("enabled startDiskAlarm ticks at start and stop() clears the interval", async () => {
@@ -186,14 +187,14 @@ test("inodes below 20% alarm with blocks healthy; re-arm needs both above 25%", 
     now: () => t,
     log: async (type, text) => logs.push({ type, text }),
   });
-  const needs = () => logs.filter((l) => l.type === "needs-you");
+  const needs = () => logs.filter((l) => isAlarm(l));
   const tick = async () => { t += 10 * MIN; await alarm.tick(); };
   await tick();
   assert.equal(logs[0].text, "disk-free drive=dev:9 free=800.0 pct=80 inodes=50");
   p.inodes = 5; await tick();
   assert.equal(needs().length, 1);
   assert.match(needs()[0].text, /^Disk low on dev:9: 800\.0 GB free \(80%\), 5% inodes\./);
-  assert.equal(logs.filter((l) => l.type === "metric").length, 2); // the inode drop alone logs a new metric
+  assert.equal(logs.filter((l) => l.type === "metric").length, 3); // the inode drop logs a disk-free metric plus the alarm metric
   p.inodes = 22; await tick(); p.inodes = 19; await tick();
   assert.equal(needs().length, 1); // not re-armed at 22
   p.inodes = 60; await tick(); p.blocks = 10; await tick();
@@ -230,12 +231,12 @@ test("formatTop keeps five long names within 240 chars, marks partial sizes, dro
 test("the needs-you names the biggest dirs; a failing walk still alarms", async () => {
   for (const [top, want] of [
     [async () => [{ name: "drat-build", bytes: 300 * G }], /\(10%\)\. Biggest: drat-build 300G$/],
-    [async () => { throw new Error("EACCES"); }, /\(10%\)\. Free space or move/],
+    [async () => { throw new Error("EACCES"); }, /\(10%\)\.$/],
   ]) {
     const logs = [];
     const alarm = createDiskAlarm({ targets: ["C:\\data"], top, stat: async () => ({ total: 1000 * G, free: 100 * G }), log: async (type, text) => logs.push({ type, text }) });
     await alarm.tick();
-    assert.match(logs.find((l) => l.type === "needs-you").text, want);
+    assert.match(logs.find((l) => isAlarm(l)).text, want);
   }
 });
 
@@ -314,7 +315,7 @@ test("a flagged remote host is probed at most every 30 min, alarms once with its
   assert.equal(logs.length, 0);
   free = 100; t += 30 * MIN; await tick();
   t += 30 * MIN; await tick();
-  const needs = logs.filter((l) => l.type === "needs-you");
+  const needs = logs.filter((l) => isAlarm(l));
   assert.equal(needs.length, 1);
   assert.equal(needs[0].text, "Disk low on winbox C: 100.0 GB free (10%). Biggest: drat-build 300G");
   assert.deepEqual(wants.slice(-2), [true, false]); // no walk while the episode is already raised
@@ -332,7 +333,7 @@ test("two volumes crossing in one tick walk the dirs once", async () => {
     log: async (type, text) => logs.push({ type, text }),
   });
   await alarm.tick();
-  assert.equal(logs.filter((l) => l.type === "needs-you" && l.text.endsWith("Biggest: drat-build 300G")).length, 2);
+  assert.equal(logs.filter((l) => isAlarm(l) && l.text.endsWith("Biggest: drat-build 300G")).length, 2);
   assert.equal(walks, 1);
 });
 
@@ -375,7 +376,7 @@ test("H1: a host with \"diskAlarm\": true in remote-hosts.json is still probed t
     assert.equal(spawns.length, 1);
     assert.deepEqual(spawns[0].slice(1, 4), ["remote", "winbox", "--ps"]);
     assert.equal(res[0].drive, "winbox C:");
-    assert.ok(logs.some((l) => l.type === "needs-you" && l.text.startsWith("Disk low on winbox C: 100.0 GB free (10%)")), JSON.stringify(logs));
+    assert.ok(logs.some((l) => isAlarm(l) && l.text.startsWith("Disk low on winbox C: 100.0 GB free (10%)")), JSON.stringify(logs));
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -391,19 +392,17 @@ test("scratch budgets sum all units, warn with ample disk free, and re-arm below
     targets: ["C:\\data"], platform: "win32",
     stat: async () => ({ total: 100 * G, free: 29 * G }),
     scanScratch: async () => { scans++; return dirs; },
-    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "5" }, realertMs: 0,
+    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "5" },
     log: (type, text, fields) => logs.push({ type, text, ...fields }),
   });
-  const warnings = () => logs.filter((l) => l.type === "needs-you");
+  const warnings = () => logs.filter((l) => isAlarm(l));
   await alarm.tick();
   assert.equal(scans, 1);
   assert.ok(logs.some((l) => l.text === `scratch-size project=Alpha bytes=${24 * G}`));
-  assert.deepEqual(warnings().map(({ kind, action }) => [kind, action]), [
-    ["action", { verb: "sweep-apply", args: { project: "Alpha" } }],
-    ["action", { verb: "sweep-apply", args: { project: "Beta" } }],
-  ]);
-  assert.match(warnings()[0].text, /project=Alpha 24G/);
-  assert.match(warnings()[1].text, /unit=Beta\/large 6\.0G/);
+  assert.deepEqual(warnings().map(({ type, kind, action }) => [type, kind, action]), [["metric", undefined, undefined], ["metric", undefined, undefined]]);
+  assert.match(warnings()[0].text, /^scratch-budget exceeded \(Alpha\)/);
+  assert.match(warnings()[0].text, /project=Alpha bytes=/);
+  assert.match(warnings()[1].text, /unit=Beta\/large bytes=/);
   dirs = [unit("Beta", "large", 4.5)];
   await alarm.tick();
   dirs = [unit("Beta", "large", 1, true)];
@@ -423,8 +422,8 @@ test("scratch budget episodes are independent and vanished keys re-arm after a c
   const logs = [];
   let dirs = [unit("Alpha", 12)];
   const alarm = createDiskAlarm({
-    targets: [], scanScratch: async () => dirs, projectWarnBytes: 10 * G, unitWarnBytes: 5 * G, realertMs: 0,
-    log: (type, text) => { if (type === "needs-you") logs.push(text); },
+    targets: [], scanScratch: async () => dirs, projectWarnBytes: 10 * G, unitWarnBytes: 5 * G,
+    log: (type, text) => { if (type === "metric" && /^(Disk low on|scratch-budget exceeded)/.test(text)) logs.push(text); },
   });
   await alarm.tick();
   assert.match(logs[0], /project=Alpha .*unit=Alpha\/large/);
@@ -442,20 +441,6 @@ test("scratch budget episodes are independent and vanished keys re-arm after a c
   await alarm.tick();
   assert.equal(logs.length, 4);
   assert.match(logs[3], /project=Alpha .*unit=Alpha\/large/);
-});
-
-test("scratch budget alarms for projects without a sweep action keep manual guidance", async () => {
-  const warnings = [];
-  const alarm = createDiskAlarm({
-    targets: [], projectWarnBytes: 10 * G, unitWarnBytes: 5 * G,
-    scanScratch: async () => [{ project: "Alpha.", name: "long".repeat(90), unit: true, bytes: 12 * G }],
-    log: (type, text, fields) => { if (type === "needs-you") warnings.push({ text, fields }); },
-  });
-  await alarm.tick();
-  assert.equal(warnings.length, 1);
-  assert.equal(warnings[0].fields, undefined);
-  assert.match(warnings[0].text, /vs scratch list.*\.vs-keep/);
-  assert.ok(warnings[0].text.length <= NEEDS_YOU_MAX);
 });
 
 test("scratch size metrics are throttled per project unless size changes significantly", async () => {
@@ -509,112 +494,34 @@ test("scratch scan uses the configured root and includes empty units but exclude
   ]);
 });
 
-// idea-2844: one scratch-budget card per project; growth updates, a close plus the floor refiles.
-test("scratch budget upserts: an open card is updated by a metric, never duplicated, even as the numbers grow", async () => {
+test("idea-3134: disk-low and scratch-budget alarms never file needs-you; they metric and kick the existing autosweep (throttled)", async () => {
   const logs = [];
-  let gib = 23;
-  let open = false;
+  let kicks = 0, t = 1_000_000;
   const alarm = createDiskAlarm({
-    targets: [], projectWarnBytes: 20 * G, unitWarnBytes: 50 * G, realertMs: 0,
-    scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: gib * G, partial: false }],
-    openScratchCard: async (p) => { assert.equal(p, "Alpha"); return open; },
-    log: (type, text, fields) => logs.push({ type, text, ...fields }),
+    targets: ["C:\\data"], platform: "win32", now: () => t,
+    stat: async () => ({ total: 100 * G, free: 5 * G }),
+    scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: 30 * G, partial: false }],
+    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "50" },
+    log: async (type, text, fields) => logs.push({ type, text, ...fields }),
+    autosweep: async () => { kicks++; },
   });
-  const cards = () => logs.filter((l) => l.type === "needs-you");
   await alarm.tick();
-  assert.equal(cards().length, 1);
-  open = true; // owner has not answered; a restart-like state loss must not matter
-  for (gib of [24, 25]) {
-    const fresh = createDiskAlarm({
-      targets: [], projectWarnBytes: 20 * G, unitWarnBytes: 50 * G, realertMs: 0,
-      scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: gib * G, partial: false }],
-      openScratchCard: async () => open, log: (type, text, fields) => logs.push({ type, text, ...fields }),
-    });
-    await fresh.tick();
-  }
-  assert.equal(cards().length, 1);
-  const updates = logs.filter((l) => l.type === "metric" && /scratch-budget card open, updated/.test(l.text));
-  assert.equal(updates.length, 2);
-  assert.match(updates[1].text, new RegExp(`project=Alpha bytes=${25 * G}`));
+  assert.equal(logs.filter((l) => l.type === "needs-you").length, 0, JSON.stringify(logs));
+  assert.ok(logs.some((l) => l.type === "metric" && /^Disk low on/.test(l.text)));
+  assert.ok(logs.some((l) => l.type === "metric" && /^scratch-budget exceeded \(Alpha\)/.test(l.text)));
+  assert.equal(kicks, 1); // disk + scratch in one tick share one throttled kick
+  t += 11 * MIN; await alarm.tick();
+  assert.equal(logs.filter((l) => l.type === "needs-you").length, 0);
 });
 
-test("scratch budget refiles after the card closes only past the re-alert floor, and fails closed on a lookup error", async () => {
-  const logs = [];
-  let t = 1_000_000;
-  let gib = 12;
-  let fail = false;
-  const alarm = createDiskAlarm({
-    targets: [], projectWarnBytes: 10 * G, unitWarnBytes: 50 * G, now: () => t,
-    scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: gib * G, partial: false }],
-    openScratchCard: async () => { if (fail) throw new Error("log unreadable"); return false; }, // owner closed it
-    log: (type, text) => logs.push({ type, text }),
-  });
-  const cards = () => logs.filter((l) => l.type === "needs-you").length;
-  await alarm.tick();
-  assert.equal(cards(), 1);
-  gib = 5; await alarm.tick(); // re-arms
-  t += 60 * 60_000; gib = 12; await alarm.tick();
-  assert.equal(cards(), 1, "inside the 24h floor: no new card");
-  assert.ok(logs.some((l) => l.type === "metric" && /card recent, updated/.test(l.text)));
-  t += 24 * 60 * 60_000; fail = true; gib = 5; await alarm.tick(); gib = 12; await alarm.tick();
-  assert.equal(cards(), 1, "a lookup failure files nothing");
-  fail = false; await alarm.tick();
-  assert.equal(cards(), 2, "closed + still over + past the floor = refile");
-});
-
-test("scratchCardMatches pairs a card with its project from the action or the text", () => {
-  assert.equal(scratchCardMatches({ action: { verb: "sweep-apply", args: { project: "A" } } }, "A"), true);
-  assert.equal(scratchCardMatches({ action: { verb: "sweep-apply", args: { project: "B" } } }, "A"), false);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded: project=A 25G" }, "A"), true);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded: project=AB 25G" }, "A"), false);
-  assert.equal(scratchCardMatches({ ask: "Disk low" }, "A"), false);
-});
-
-// idea-2844 review: real Squad log, a restart (fresh alarm) must still see the open card, including unit-only and non-sweep projects.
-test("restart safety: a fresh alarm finds the open card in a real log for sweep, non-sweep unit-only and long-name projects", async () => {
-  const home = join(process.env.TMPDIR ?? tmpdir(), `da-2844-${process.pid}-${Date.now()}`);
-  await mkdir(home, { recursive: true });
-  try {
-    const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
-    const mk = () => createDiskAlarm({
-      targets: [], projectWarnBytes: 100 * G, unitWarnBytes: 5 * G, realertMs: 0,
-      scanScratch: async () => [
-        { project: "Alpha.", name: "Alpha./a-very-long-unit-name-that-gets-truncated-in-the-card", unit: true, bytes: 9 * G, partial: false },
-        { project: "Alpha.x", name: "Alpha.x/u", unit: true, bytes: 9 * G, partial: false },
-      ],
-      openScratchCard: (p) => openScratchCardFromLog(p, { homeDir: home }),
-      log: (type, text, fields) => appendVsLogEntry({ teamId: "vibesquad", laneId: "desk", agent: "vibesquad-server", type, text, ...fields }, { homeDir: home }),
-    });
-    const count = async () => (await (await import("../server/decisions.mjs")).collectOpenDecisions({ teams: [{ id: "vibesquad" }], agents: [], maxItems: Infinity, homeDir: home })).length;
-    await mk().tick();
-    assert.equal(await count(), 2);
-    await mk().tick(); // "restart"
-    await mk().tick();
-    assert.equal(await count(), 2, "no duplicate cards after restarts");
-    assert.equal(await openScratchCardFromLog("Alpha", { homeDir: home }), false);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test("scratch lookup: a hung lookup times out, fails closed, then files after repeated failures (never silent)", async () => {
+test("idea-3134: a throwing autosweep never breaks the alarm", async () => {
   const logs = [];
   const alarm = createDiskAlarm({
-    targets: [], projectWarnBytes: 10 * G, unitWarnBytes: 50 * G, realertMs: 0, lookupTimeoutMs: 5,
-    scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: 12 * G, partial: false }],
-    openScratchCard: () => new Promise(() => {}),
-    log: (type, text) => logs.push({ type, text }),
+    targets: ["C:\\data"], platform: "win32",
+    stat: async () => ({ total: 100 * G, free: 5 * G }),
+    log: async (type, text) => logs.push({ type, text }),
+    autosweep: async () => { throw new Error("boom"); },
   });
-  const cards = () => logs.filter((l) => l.type === "needs-you").length;
-  await alarm.tick(); await alarm.tick();
-  assert.equal(cards(), 0, "fails closed for the first failures");
-  await alarm.tick();
-  assert.equal(cards(), 1, "third consecutive failure files the card");
-});
-
-test("scratchCardMatches: leading (project) tag is exact and survives truncated rows", () => {
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded (A): Alp 9G" }, "A"), true);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded (AB): A 9G" }, "A"), false);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded (A)" }, "A"), true);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded: unit=A/u 9G" }, "A"), true);
+  const r = await alarm.tick();
+  assert.equal(r[0].raised, true);
 });
