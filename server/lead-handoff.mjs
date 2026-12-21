@@ -3,6 +3,7 @@ import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
 import { liveReplyLead, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
 import { buildContextChips, usesContextChips, withSavedReply } from "./context-chips.mjs";
 import { commitmentLedgerPath, listCommitments, reconcileCommitments } from "./commitments.mjs";
+import { readPreview } from "./branch-preview.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
@@ -1525,7 +1526,21 @@ export function createLeadHandoffCoordinator(deps = {}) {
         currentStamp = null;
       }
       try {
-        await reconcileCommitments({ teamId, laneId }, { rootDir: ledgerRoot, currentStampCommit: currentStamp });
+        await reconcileCommitments(
+          { teamId, laneId },
+          {
+            rootDir: ledgerRoot,
+            currentStampCommit: currentStamp,
+            getPreviewStampCommit: (record) => {
+              if (!record?.previewRef) return null;
+              try {
+                return readPreview(teamId, record.previewRef, { home: ledgerRoot, forCommitmentSha: record.sha })?.pinnedSha ?? null;
+              } catch {
+                return null;
+              }
+            },
+          },
+        );
       } catch (e) {
         console.warn(`[vibesquad] lead-handoff commitment reconcile failed for ${teamId}/${laneId}: ${e?.message ?? e}`);
       }

@@ -51,6 +51,7 @@ import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
 import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
+import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
@@ -1578,7 +1579,19 @@ export function createRestartRequestLoop({
         try {
           const rec = await reconcileCommitments(
             { ...cur, team, lane },
-            { homeDir: vsHome, stamp, nowMs: now() },
+            {
+              homeDir: vsHome,
+              stamp,
+              nowMs: now(),
+              getPreviewStampCommit: (record) => {
+                if (!record?.previewRef) return null;
+                try {
+                  return readPreview(team, record.previewRef, { home: vsHome, forCommitmentSha: record.sha })?.pinnedSha ?? null;
+                } catch {
+                  return null;
+                }
+              },
+            },
           );
           if (rec?.demoted?.length) {
             log(`restart-request ${cur.id}: demoted ${rec.demoted.length} stale commitment(s) in ${team}/${lane}`);

@@ -27,6 +27,8 @@ export type RegisterVersionInput = Pick<PlayableVersion, "project" | "commit" | 
 export interface JudgingSession {
   pinnedVersionId: string | null;
   pinnedAt: string | null;
+  pinnedTryOpId?: string | null;
+  previousPinnedVersionId?: string | null;
   lastPlayedVersionId: string | null;
   lastPlayedAt: string | null;
   incomingVersionIds: string[];
@@ -85,6 +87,26 @@ export function listVersions(project: string, opts?: StoreOptions): PlayableVers
 export function getVersion(project: string, versionId: string, opts?: StoreOptions): PlayableVersion | null;
 export function getJudgingSession(project: string, opts?: StoreOptions): JudgingSession;
 export function pinJudgingSession(project: string, versionId: string, opts?: StoreOptions): Promise<JudgingSession>;
+export function pinJudgingSessionGuarded(
+  project: string,
+  versionId: string,
+  opts?: StoreOptions & {
+    guard?: (version: PlayableVersion) => void | Promise<void>;
+    wrap?: <T>(run: () => Promise<T>) => Promise<T>;
+    tryOpId?: string | null;
+  },
+): Promise<{ session: JudgingSession; previousPinnedVersionId: string | null; version: PlayableVersion; tryOpId: string }>;
+export function restoreJudgingPinIfMatch(
+  project: string,
+  input?: {
+    previousVersionId?: string | null;
+    expectedVersionId?: string | null;
+    expectedTryOpId?: string | null;
+    matchVersion?: (version: PlayableVersion) => boolean;
+    guard?: (session: JudgingSession) => boolean;
+  },
+  opts?: StoreOptions,
+): Promise<{ session: JudgingSession; pinRestored: boolean; restoredVersionId: string | null }>;
 export function unpinJudgingSession(project: string, opts?: StoreOptions): Promise<JudgingSession>;
 export function markVersionPlayed(project: string, versionId: string, opts?: StoreOptions): Promise<JudgingSession>;
 export function protectVersion(project: string, versionId: string, ref: string, opts?: StoreOptions): Promise<PlayableVersion>;

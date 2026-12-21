@@ -2,14 +2,16 @@
 // Single source of truth for owner commitments, revision CAS, idempotent intake, holds,
 // supersession, and guarded ready_to_try transitions. Corrupt ledgers fail closed.
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { withFileLock } from "./file-lock.mjs";
 import { readReplyReceipt } from "./owner-replies.mjs";
+import { readPreview } from "./branch-preview.mjs";
 
 export const COMMITMENT_SCHEMA_VERSION = 1;
 export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work"]);
+export const BUILD_SOURCES = Object.freeze(["runtime", "preview"]);
 export const COMMITMENT_STATES = Object.freeze([
   "noted",
   "claimed",
@@ -195,6 +197,9 @@ function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   if (record.ref !== undefined) normalizeOptionalString(record.ref, "ref", MAX_REF_LENGTH);
   if (record.sha !== undefined) normalizeSha(record.sha);
   if (record.previewRef !== undefined) normalizeOptionalString(record.previewRef, "previewRef", MAX_REF_LENGTH);
+  if (record.buildSource !== undefined && !BUILD_SOURCES.includes(record.buildSource)) {
+    fail(`Invalid commitment buildSource: ${record.buildSource}`);
+  }
 
   if (record.state === "superseded") {
     checkId(record.supersededBy, "supersededBy");
@@ -529,6 +534,7 @@ export async function transitionCommitment(scope, id, nextState, patch = {}, opt
     record.state = nextState;
     if (nextState === "building") {
       record.buildRevision = record.revision;
+      delete record.buildSource;
     }
     applyOptionalMeta(record, patch, { allowSha: nextState !== "held" && nextState !== "adopted" });
     record.updatedAt = now;
@@ -558,6 +564,7 @@ export async function reviseCommitment(scope, id, patch = {}, opts = {}) {
     }
     applyOptionalMeta(record, patch, { allowSha: false });
     delete record.sha;
+    delete record.buildSource;
     record.revision += 1;
     if (record.state === "ready_to_try") {
       record.state = "building";
@@ -621,6 +628,7 @@ export async function setCommitment(scope, id, patch = {}, opts = {}) {
     });
     if (bumpsRevision) {
       delete record.sha;
+      delete record.buildSource;
       record.revision += 1;
       if (record.state === "ready_to_try") {
         record.state = "building";
@@ -637,6 +645,7 @@ export async function setCommitment(scope, id, patch = {}, opts = {}) {
       }
       if (nextState === "building") {
         record.buildRevision = record.revision;
+        delete record.buildSource;
       }
     }
     record.updatedAt = now;
@@ -700,6 +709,7 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
     record.state = target;
     if (target === "building") {
       record.buildRevision = record.revision;
+      delete record.buildSource;
     }
     applyOptionalMeta(record, patch, { allowSha: false });
     record.updatedAt = now;
@@ -751,9 +761,13 @@ export async function markReady(scope, id, input, opts = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     fail("Invalid markReady input");
   }
-  const { buildRevision, currentStampCommit, sha, previewRef } = input;
+  const { buildRevision, currentStampCommit, sha, previewRef, buildSource } = input;
   if (!Number.isSafeInteger(buildRevision) || buildRevision < 0) {
     fail("buildRevision must be a non-negative integer");
+  }
+  const normalizedBuildSource = buildSource === undefined ? "runtime" : buildSource;
+  if (!BUILD_SOURCES.includes(normalizedBuildSource)) {
+    fail(`Invalid commitment buildSource: ${normalizedBuildSource}`);
   }
   const normalizedSha = sha !== undefined ? normalizeSha(sha) : undefined;
   const normalizedPreviewRef = previewRef !== undefined
@@ -772,8 +786,19 @@ export async function markReady(scope, id, input, opts = {}) {
         { id: record.id, state: record.state },
       );
     }
-    if (buildRevision !== record.revision || record.buildRevision !== record.revision) {
+    if (buildRevision !== record.revision) {
       return { ready: false, reason: "stale_revision", commitment: structuredClone(record), dirty: false };
+    }
+    if (buildRevision !== record.buildRevision) {
+      return { ready: false, reason: "stale_build_revision", commitment: structuredClone(record), dirty: false };
+    }
+    const boundRef = record.previewRef ?? record.ref;
+    if (boundRef && normalizedPreviewRef && boundRef !== normalizedPreviewRef) {
+      return { ready: false, reason: "preview_ref_mismatch", commitment: structuredClone(record), dirty: false };
+    }
+    const effectivePreviewRef = normalizedPreviewRef === null ? undefined : (normalizedPreviewRef ?? boundRef);
+    if (normalizedBuildSource === "preview" && !effectivePreviewRef) {
+      return { ready: false, reason: "missing_preview_ref", commitment: structuredClone(record), dirty: false };
     }
     const targetSha = normalizedSha ?? record.sha;
     if (record.sha && normalizedSha && !shasMatch(record.sha, normalizedSha)) {
@@ -787,6 +812,7 @@ export async function markReady(scope, id, input, opts = {}) {
     }
     record.state = "ready_to_try";
     record.buildRevision = buildRevision;
+    record.buildSource = normalizedBuildSource;
     record.sha = targetSha;
     if (normalizedPreviewRef !== undefined) {
       if (normalizedPreviewRef === null) delete record.previewRef;
@@ -804,6 +830,96 @@ export async function adoptCommitment(scope, id, opts = {}) {
   return transitionCommitment(scope, id, "adopted", {}, opts);
 }
 
+/**
+ * Wire a TS7b hit `resolved` event into the commitment ledger, transitioning linked `building`
+ * commitment(s) to `ready_to_try` via markReady(). Fail-closed on missing SHA, missing previewRef,
+ * missing scope, or stale buildRevision.
+ */
+export async function syncResolvedHitToCommitments(event, opts = {}) {
+  const resolvedSha = typeof event?.resolvedSha === "string" ? event.resolvedSha.trim() : "";
+  if (!SHA_RE.test(resolvedSha)) {
+    return { updated: [], skipped: [{ reason: "missing_sha" }] };
+  }
+  const rawPreviewRef = opts?.previewRef ?? event?.previewRef ?? event?.ref;
+  const previewRef = typeof rawPreviewRef === "string" ? rawPreviewRef.trim() : "";
+  if (!previewRef || previewRef.length > MAX_REF_LENGTH) {
+    return { updated: [], skipped: [{ reason: "missing_preview_ref" }] };
+  }
+  const teamId = lower(opts?.teamId ?? event?.project);
+  const laneId = lower(opts?.laneId ?? opts?.lane ?? event?.laneId ?? event?.lane ?? event?.meta?.laneId ?? event?.meta?.lane);
+  if (!LANE_PART_RE.test(teamId) || !LANE_PART_RE.test(laneId)) {
+    return { updated: [], skipped: [{ reason: "missing_scope" }] };
+  }
+  const explicitBuildRev = opts?.buildRevision ?? event?.buildRevision ?? event?.meta?.buildRevision;
+  if (!Number.isSafeInteger(explicitBuildRev) || explicitBuildRev <= 0) {
+    return { updated: [], skipped: [{ reason: "missing_build_revision" }] };
+  }
+  const scope = { teamId, laneId };
+  const ledgerOpts = opts?.rootDir || opts?.baseHome || opts?.home
+    ? { ...opts, rootDir: opts.rootDir ?? opts.baseHome ?? opts.home }
+    : opts;
+  if (opts?.requireExistingLedger !== false && !existsSync(commitmentLedgerPath(scope, ledgerOpts))) {
+    return { updated: [], skipped: [{ reason: "no_ledger" }] };
+  }
+
+  const explicitId = opts?.commitmentId ?? event?.commitmentId ?? event?.meta?.commitmentId;
+  let candidates = [];
+  if (explicitId !== undefined && explicitId !== null && String(explicitId).trim() !== "") {
+    const cleanId = String(explicitId).trim();
+    if (!COMMITMENT_ID_RE.test(cleanId)) {
+      return { updated: [], skipped: [{ id: cleanId, reason: "invalid_commitment_id" }] };
+    }
+    const found = getCommitment(scope, cleanId, ledgerOpts);
+    if (!found) {
+      return { updated: [], skipped: [{ id: cleanId, reason: "not_found" }] };
+    }
+    candidates = [found];
+  } else {
+    candidates = listCommitments(scope, { state: "building" }, ledgerOpts).filter(
+      (c) => c.previewRef === previewRef || (!c.previewRef && c.ref === previewRef),
+    );
+  }
+
+  const hasExplicitStamp = Object.hasOwn(opts ?? {}, "currentStampCommit") && opts.currentStampCommit !== undefined;
+  const getCurrentStampCommit = typeof opts?.getCurrentStampCommit === "function"
+    ? opts.getCurrentStampCommit
+    : () => readPreview(teamId, previewRef, { home: ledgerOpts?.rootDir })?.pinnedSha ?? null;
+  const markReadyOpts = hasExplicitStamp ? ledgerOpts : { ...ledgerOpts, getCurrentStampCommit };
+  const allowedIds = Array.isArray(opts?.allowedCommitmentIds) ? new Set(opts.allowedCommitmentIds) : null;
+
+  const updated = [];
+  const skipped = [];
+  for (const c of candidates) {
+    if (allowedIds && !allowedIds.has(c.id)) {
+      skipped.push({ id: c.id, reason: "stale_build_revision", commitment: c });
+      continue;
+    }
+    if (c.state === "ready_to_try") {
+      skipped.push({ id: c.id, reason: "already_ready" });
+      continue;
+    }
+    if (c.state !== "building") {
+      skipped.push({ id: c.id, reason: "not_building", state: c.state });
+      continue;
+    }
+    const res = await markReady(
+      scope,
+      c.id,
+      {
+        buildRevision: explicitBuildRev,
+        ...(hasExplicitStamp ? { currentStampCommit: opts.currentStampCommit } : {}),
+        sha: resolvedSha,
+        previewRef,
+        buildSource: "preview",
+      },
+      markReadyOpts,
+    );
+    if (res.ready) updated.push(res.commitment);
+    else skipped.push({ id: c.id, reason: res.reason, commitment: res.commitment });
+  }
+  return { updated, skipped };
+}
+
 function resolveStampCommit(opts) {
   if (typeof opts?.getCurrentStampCommit === "function") return opts.getCurrentStampCommit();
   if (Object.hasOwn(opts ?? {}, "currentStampCommit")) return opts.currentStampCommit;
@@ -811,6 +927,139 @@ function resolveStampCommit(opts) {
     return typeof opts.stamp === "string" ? opts.stamp : (opts.stamp?.commit ?? null);
   }
   return undefined;
+}
+
+/** A successful preview refresh invalidates only preview-built readiness bound to the old SHA, across every lane ledger. */
+export async function demoteStalePreviewCommitments({ teamId, previewRef, previewSha }, opts = {}) {
+  const cleanRef = normalizeText(previewRef, "previewRef", MAX_REF_LENGTH);
+  const cleanSha = normalizeSha(previewSha);
+  const { teamId: cleanTeamId, dir } = resolveScope({ teamId, laneId: "preview" }, opts);
+  if (!existsSync(dir)) return { demoted: [] };
+  const prefix = `${cleanTeamId}.`;
+  const laneIds = readdirSync(dir)
+    .filter((file) => file.startsWith(prefix) && file.endsWith(".json"))
+    .map((file) => file.slice(prefix.length, -".json".length))
+    .filter((laneId) => LANE_PART_RE.test(laneId))
+    .sort();
+  const demoted = [];
+  const errors = [];
+  for (const laneId of laneIds) {
+    try {
+      const res = await mutateLedger({ teamId: cleanTeamId, laneId }, { ...opts, allowRecoverableReady: true }, (doc, { now }) => {
+        const laneDemoted = [];
+        for (const record of doc.commitments) {
+          if (
+            record.state === "ready_to_try"
+            && record.buildSource === "preview"
+            && record.previewRef === cleanRef
+            && (!record.sha || !shasMatch(record.sha, cleanSha))
+          ) {
+            const previous = structuredClone(record);
+            record.state = "building";
+            delete record.buildSource;
+            delete record.sha;
+            record.updatedAt = now;
+            laneDemoted.push({
+              id: record.id,
+              from: "ready_to_try",
+              to: "building",
+              reason: "stamp_mismatch",
+              demotedAt: now,
+              previous,
+            });
+          }
+        }
+        return { dirty: laneDemoted.length > 0, demoted: laneDemoted };
+      });
+      const laneEntries = res.demoted.map((entry) => ({ laneId, ...entry }));
+      demoted.push(...laneEntries);
+      opts?.onLaneDemoted?.(laneEntries);
+    } catch (err) {
+      errors.push({ laneId, err });
+    }
+  }
+  if (errors.length > 0) throw errors[0].err;
+  return { demoted };
+}
+
+/** Roll back a failed refresh without stranding readiness demoted from the still-pinned original SHA. */
+export async function rollbackPreviewRefreshCommitments(
+  { teamId, previewRef, failedSha, restoredSha, demoted = [] },
+  opts = {},
+) {
+  const cleanRef = normalizeText(previewRef, "previewRef", MAX_REF_LENGTH);
+  const cleanFailedSha = normalizeSha(failedSha);
+  const cleanRestoredSha = normalizeSha(restoredSha, { allowNull: true });
+  const sameShaRollback = cleanRestoredSha !== null && cleanRestoredSha !== undefined
+    && shasMatch(cleanFailedSha, cleanRestoredSha);
+  const { teamId: cleanTeamId, dir } = resolveScope({ teamId, laneId: "preview" }, opts);
+  if (!existsSync(dir)) return { restored: [], demoted: [] };
+  const originals = new Map();
+  for (const entry of demoted) {
+    const previous = entry?.previous;
+    if (
+      entry?.laneId && entry?.id && previous?.state === "ready_to_try"
+      && previous.buildSource === "preview" && previous.previewRef === cleanRef
+      && previous.sha && shasMatch(previous.sha, cleanRestoredSha)
+    ) {
+      originals.set(`${entry.laneId}\0${entry.id}`, entry);
+    }
+  }
+  const prefix = `${cleanTeamId}.`;
+  const laneIds = readdirSync(dir)
+    .filter((file) => file.startsWith(prefix) && file.endsWith(".json"))
+    .map((file) => file.slice(prefix.length, -".json".length))
+    .filter((laneId) => LANE_PART_RE.test(laneId))
+    .sort();
+  const restored = [];
+  const rolledBackPromotions = [];
+  const errors = [];
+  for (const laneId of laneIds) {
+    try {
+      const res = await mutateLedger({ teamId: cleanTeamId, laneId }, { ...opts, allowRecoverableReady: true }, (doc, { now }) => {
+        const laneRestored = [];
+        const laneDemoted = [];
+        for (const record of doc.commitments) {
+          const original = originals.get(`${laneId}\0${record.id}`);
+          const previous = original?.previous;
+          let didRestore = false;
+          if (original && record.revision === previous.revision && record.buildRevision === previous.buildRevision) {
+            const unchangedDemotion = record.state === "building"
+              && record.sha === undefined && record.buildSource === undefined
+              && record.updatedAt === original.demotedAt;
+            const promotedFailedSha = record.state === "ready_to_try"
+              && record.buildSource === "preview" && record.previewRef === cleanRef
+              && record.sha && shasMatch(record.sha, cleanFailedSha);
+            if (unchangedDemotion || promotedFailedSha) {
+              record.state = previous.state;
+              record.sha = previous.sha;
+              record.buildSource = previous.buildSource;
+              record.updatedAt = now;
+              laneRestored.push({ id: record.id, from: "building", to: "ready_to_try" });
+              didRestore = true;
+            }
+          }
+          if (
+            !sameShaRollback && !didRestore && record.state === "ready_to_try" && record.buildSource === "preview"
+            && record.previewRef === cleanRef && record.sha && shasMatch(record.sha, cleanFailedSha)
+          ) {
+            record.state = "building";
+            delete record.buildSource;
+            delete record.sha;
+            record.updatedAt = now;
+            laneDemoted.push({ id: record.id, from: "ready_to_try", to: "building", reason: "refresh_rollback" });
+          }
+        }
+        return { dirty: laneRestored.length > 0 || laneDemoted.length > 0, restored: laneRestored, demoted: laneDemoted };
+      });
+      restored.push(...res.restored.map((entry) => ({ laneId, ...entry })));
+      rolledBackPromotions.push(...res.demoted.map((entry) => ({ laneId, ...entry })));
+    } catch (err) {
+      errors.push({ laneId, err });
+    }
+  }
+  if (errors.length > 0) throw errors[0].err;
+  return { restored, demoted: rolledBackPromotions };
 }
 
 /**
@@ -866,6 +1115,17 @@ export async function reconcileCommitments(scope, opts = {}) {
   if (pendingSourceMsgId) {
     acceptedIds.delete(pendingSourceMsgId);
   }
+
+  const previewStampResolver = typeof opts.getPreviewStampCommit === "function"
+    ? opts.getPreviewStampCommit
+    : (rec) => {
+        if (!rec?.previewRef) return null;
+        try {
+          return readPreview(teamId, rec.previewRef, { home: rootDir, forCommitmentSha: rec.sha })?.pinnedSha ?? null;
+        } catch {
+          return null;
+        }
+      };
 
   const res = await mutateLedger(scope, { ...opts, allowRecoverableReady: true }, (doc, { now, nowMs }) => {
     let dirty = false;
@@ -936,6 +1196,14 @@ export async function reconcileCommitments(scope, opts = {}) {
           reason = "build_incomplete";
         } else if (record.buildRevision !== record.revision) {
           reason = "stale_revision";
+        } else if (record.buildSource === "preview") {
+          // Preview-verified commitments must match a live/pinned preview build stamp.
+          const previewStamp = record.previewRef ? previewStampResolver(structuredClone(record)) : null;
+          if (!previewStamp) {
+            reason = "missing_stamp";
+          } else if (!shasMatch(record.sha, previewStamp)) {
+            reason = "stamp_mismatch";
+          }
         } else if (!stampCommit) {
           reason = "missing_stamp";
         } else if (!shasMatch(record.sha, stampCommit)) {
@@ -943,9 +1211,8 @@ export async function reconcileCommitments(scope, opts = {}) {
         }
         if (reason) {
           record.state = "building";
-          if (reason === "stale_revision" || reason === "build_incomplete") {
-            delete record.sha;
-          }
+          delete record.buildSource;
+          delete record.sha;
           if (record.buildRevision > record.revision) {
             record.buildRevision = 0;
           }
