@@ -1,4 +1,4 @@
-import { automaticCoordinator, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS, inheritedCoordinatorProfile, orderedCoordinatorProviders, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
+import { automaticCoordinator, COORDINATOR_PROFILES, currentShippedLeadModel, COORDINATOR_PROVIDERS, inheritedCoordinatorProfile, orderedCoordinatorProviders, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { providerOfRouteName } from "../server/provider-registry.mjs";
 import type { ProfilesState } from "./profiles.ts";
@@ -90,7 +90,12 @@ export function successorPreferredProfile(lane: string, labels: Record<string, s
  * The predecessor's provider (often a fallback) never steers it. */
 export function successorCoordinatorChoice(state: Pick<ProfilesState, "profiles" | "providers">, lane: string, preferred?: string) {
   const choices = coordinatorSwitchChoices(state, "lead", lane, preferred ?? "");
-  return { choices, picked: selectCoordinator(choices, preferred || undefined)?.profile };
+  const picked = selectCoordinator(choices, preferred || undefined)?.profile;
+  // idea-3109 r5 H1: an automatic pick (not the owner's preferred profile) of a legacy shipped Lead model runs the current
+  // shipped model with the saved effort kept, whether or not the saved record was ever migrated.
+  const owned = !!picked && !!preferred && picked.name.toLowerCase() === preferred.toLowerCase();
+  const current = picked && !owned ? currentShippedLeadModel(picked) : "";
+  return { choices, picked: picked && current ? { ...picked, model: current } : picked };
 }
 
 export function nextProviderChoice<T>(choices: readonly T[], currentProvider: string, providerId: (choice: T) => string): T | undefined {

@@ -42,6 +42,24 @@ export function automaticPickLabels(picked, preferred) {
   return { [LEAD_PROFILE_AUTO_LABEL]: "1", ...(want ? { [LEAD_FAILOVER_FROM_LABEL]: want } : {}) };
 }
 
+/** idea-3109 r5 H1: models the shipped Lead profiles used to launch (by profile name). A saved copy still on one of them is a
+ * legacy shipped record; migration only rewrites an unedited one, so an effort-only edit survives it. */
+const LEGACY_LEAD_MODELS = Object.freeze({ "lead - codex": ["gpt-6.3-astra"], "lead - gemini": ["gemini-4-hydrogen-medium"] });
+
+/** idea-3109 r5 H1: the shipped model an AUTOMATIC pick runs for a legacy shipped Lead profile (any effort), else "".
+ * The caller keeps the saved effort and every other field; owner picks / custom profiles never call this.
+ * @param {{ name?: string, role?: string, provider?: string, model?: string, modeId?: string } | undefined} profile */
+export function currentShippedLeadModel(profile) {
+  const name = String(profile?.name ?? "").trim().toLowerCase();
+  const legacy = LEGACY_LEAD_MODELS[name];
+  const model = String(profile?.model ?? "").trim().split("/").pop();
+  if (!legacy?.includes(model) || (profile?.role && profile.role !== "lead")) return "";
+  const def = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.name.toLowerCase() === name);
+  if (!def || (profile?.provider && profile.provider !== def.provider)) return "";
+  if (profile?.modeId && def.modeId && profile.modeId !== def.modeId) return "";
+  return def.model === model ? "" : def.model;
+}
+
 export const OPUS_COORDINATOR_LANES = Object.freeze(["vibesquad", "bug-chaser", "release-desk"]);
 
 export function isOpusCoordinatorLane(lane) {

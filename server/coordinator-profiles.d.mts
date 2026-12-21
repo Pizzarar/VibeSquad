@@ -20,3 +20,4 @@ export const COORDINATOR_PROFILES: {
 }[];
 export function coordinatorBody(profile: typeof COORDINATOR_PROFILES[number], lead: string, brainstorm: string): string;
 export function registryLabel(key: string, familyFirst?: boolean): string | undefined;
+export function currentShippedLeadModel(profile: { name?: string; role?: string; provider?: string; model?: string; modeId?: string } | undefined): string;

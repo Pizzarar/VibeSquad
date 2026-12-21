@@ -2298,3 +2298,58 @@ test("idea-3109 r17 H2: a Lead the final guard rewrites onto a model turned off 
     modelProbeCache.delete(A);
   }
 }));
+
+// idea-3109 r5 H1: an automatic pick (Claude off) of a legacy shipped Lead profile whose only edit is the effort must still
+// re-resolve to the current shipped model (Sol), keeping the edited effort. The saved profile is never migrated (the
+// migration skips an effort-edited record), so the pick itself carries the fix.
+{
+  const { DEFAULT_PACK_PROFILES: PACK } = await import("../server/profiles.mjs");
+  const legacyCodex = (effort, extra = {}) => ({ ...PACK.find((p) => p.name === "Lead - Codex"), model: "gpt-6.3-astra", thinkingOptionId: effort, ...extra });
+  for (const effort of ["medium", "high"]) {
+    test(`idea-3109 r5 H1: Claude off + legacy Lead - Codex (Astra, effort ${effort}) auto-picks Sol and keeps the effort`, withEnv(async () => {
+      const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+      const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+      const state = {
+        profiles: [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex(effort)],
+        providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: p.id === C })),
+      };
+      const profile = overlordProfile(guardHubView(), state);
+      assert.deepEqual([profile.name, profile.auto, profile.model, profile.thinkingOptionId], ["Lead - Codex", true, "gpt-6.2-sol", effort], "client pick");
+      const h = harness({ cappedProviders: {} });
+      try {
+        const out = await overlordLaunch(h, guardHubView(), profile);
+        assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], ["codex", "gpt-6.2-sol", effort], "launch");
+        // Same record straight at the hook: automatic label, no owner marker, the saved profile still carries Astra.
+        const hook = await h.spawn({ provider: "codex" }, { labels: LABELS("Lead - Codex", { role: "lead", "vs.profile-auto": "1" }) });
+        assert.deepEqual([hook.config.provider, hook.config.model, hook.config.thinkingOptionId], ["codex", "gpt-6.2-sol", effort], "hook");
+      } finally {
+        h.stop();
+      }
+    }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex(effort)]));
+  }
+
+  test("idea-3109 r5 H1: the owner's own Astra pick (vs.profile-owner) and a custom-named profile stay on Astra", withEnv(async () => {
+    const h = harness({ cappedProviders: {} });
+    try {
+      const owner = await h.spawn({ provider: "codex" }, { labels: LABELS("Lead - Codex", { role: "lead", "vs.profile-owner": "1" }) });
+      assert.equal(owner.config.model, "gpt-6.3-astra", "owner marker");
+    } finally {
+      h.stop();
+    }
+  }, [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex("high")]));
+}
+
+test("idea-3109 r5 H1: resolveLeadProfile re-resolves an effort-edited legacy Lead - Codex; the sibling Gemini and Claude records keep their effort", withEnv(async ({ profilesPath }) => {
+  const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json"), cappedProviders: [], lane: "vibesquad" };
+  const auto = resolveLeadProfile({ provider: "codex", labels: { profile: "Lead - Codex", "vs.profile-auto": "1" } }, profilesPath, { ...noDisk, requestedProfile: "" });
+  assert.equal(auto.profileName, "Lead - Claude", "default chain");
+  const { currentShippedLeadModel } = await import("../server/coordinator-profiles.mjs");
+  assert.equal(currentShippedLeadModel({ name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" }), "gpt-6.2-sol");
+  assert.equal(currentShippedLeadModel({ name: "Lead - Gemini", role: "lead", provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "high" }), "gemini-4-neon");
+  for (const p of [
+    { name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" },
+    { name: "Lead - Sonnet", role: "lead", provider: C, model: "claude-sonnet-5-5", thinkingOptionId: "high" },
+    { name: "My Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra" },
+    { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "custom" },
+  ]) assert.equal(currentShippedLeadModel(p), "", p.name);
+}));

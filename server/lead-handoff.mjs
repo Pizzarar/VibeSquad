@@ -6,7 +6,7 @@ import { commitmentLedgerPath, listCommitments, reconcileCommitments } from "./c
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
-import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -1047,6 +1047,9 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
+  // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
+  const currentModel = auto || failover ? currentShippedLeadModel(profile) : "";
+  if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
   return {

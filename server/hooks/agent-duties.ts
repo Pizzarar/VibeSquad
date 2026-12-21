@@ -2,7 +2,7 @@ import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
-import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { leadContextNote } from "../lead-thresholds.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
@@ -4152,6 +4152,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const leadOwnerPins = leadPinTrusted ? [routeOverride?.model, ownerCallerModel] : [];
         const leadPinEffort = leadPinTrusted && !derivedFields.includes("thinking") ? String(config.thinkingOptionId ?? "").trim() : "";
         const applyLeadGuard = () => {
+          // idea-3109 r5 H1: an automatic pick (trusted vs.profile-auto, no owner marker, no owner pin on the model) of a
+          // legacy shipped Lead model runs the current shipped model; the saved effort stays. Migration never reaches an
+          // effort-edited record, so the pick resolves it.
+          if (leadGuardOn && leadPinTrusted && next.model) {
+            const l = nextReqLabels ?? reqLabels;
+            const bare = String(next.model).split("/").pop();
+            if ((l[LEAD_PROFILE_AUTO_LABEL] === "1" || failoverOriginName) && l[LEAD_PROFILE_OWNER_LABEL] !== "1" && !leadOwnerPins.some((p) => String(p ?? "").split("/").pop() === bare)) {
+              const cur = currentShippedLeadModel({ ...(matchedProfile ?? {}), name: String(matchedProfile?.name ?? l.profile ?? ""), model: bare });
+              if (cur) { next.model = String(next.model).includes("/") ? `${String(next.model).split("/").slice(0, -1).join("/")}/${cur}` : cur; changed = true; }
+            }
+          }
           const fix = leadHydrogenGuard({
             lead: leadGuardOn, model: next.model, effort: next.thinkingOptionId, ownerPins: leadOwnerPins, pinEffort: leadPinEffort,
           });
