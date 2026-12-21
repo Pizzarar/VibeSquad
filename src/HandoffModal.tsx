@@ -1,4 +1,4 @@
-import { createSuccessorSpawn, handoffSpawnOverrides, type HandoffDraft } from "./handoffDraft";
+import { createSuccessorSpawn, handoffSpawnOverrides, successorSpawnRequest, type HandoffDraft } from "./handoffDraft";
 import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
 import { automaticPickLabels, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -150,21 +150,10 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
         throw new Error("The selected Lead provider is unavailable.");
       }
       setStep("Spawning successor…");
-      const r = await spawnOnce((prompt) => spawnTeamAgent({
-        provider: profile.provider,
-        model: effectiveSpawn?.model,
-        modeId: effectiveSpawn?.modeId,
-        thinkingOptionId: effectiveSpawn?.thinkingOptionId,
-        featureValues: profile.featureValues,
-        notes: profile.notes,
-        approvalPolicy: defaults.approvalPolicy,
-        sandbox: defaults.sandbox,
-        shareMcp: defaults.shareMcp,
-        title,
+      const r = await spawnOnce((prompt) => spawnTeamAgent(successorSpawnRequest({
+        profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd,
         labels: { ...next.labels, ...pickLabels },
-        prompt,
-        cwd: lead.agent.cwd,
-      }), prompt, draft);
+      })), prompt, draft);
       setStep("Retiring old lead…");
       await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord) } });
       setStep(`Re-parenting ${workers.length} worker(s)…`);

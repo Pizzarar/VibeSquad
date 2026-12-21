@@ -2215,3 +2215,40 @@ test("idea-3109 r16 M1: an echo of an effort-edited (unmigrated) Astra Lead - Co
     }
   }
 }));
+
+// idea-3109 r17 H4 (Review r3 rn-193aed36c613): a staged picker choice is an owner pin. The fixture's Lead - Gemini differs
+// from the shipped one in modeId (upgradeLeadGeminiDefault skips it), so only the guard decides the launch.
+const r17HandoffRequest = async (draft) => {
+  const { successorSpawnRequest } = await import("../src/handoffDraft.ts");
+  const { runnerSpawnRequest } = await import("../src/spawn-env.ts");
+  const req = successorSpawnRequest({
+    profile: HYDROGEN_LEAD_GEMINI, defaults: { modeId: "default" }, draft, initialProfileName: "Lead - Gemini",
+    labels: { profile: "Lead - Gemini", role: "lead", team: "vibesquad", lane: "vibesquad", ord: "2" },
+    title: "★ VibeSquad Lead 2", prompt: "take over", cwd: CWD,
+  });
+  const body = runnerSpawnRequest(req);
+  return { config: body.config, extra: { labels: body.labels, env: body.env } };
+};
+test("idea-3109 r17 H4: a staged picker Hydrogen Medium choice through the real handoff request launches exactly that pin; an echo still resolves to Neon", withEnv(async () => {
+  const { upgradeLeadGeminiDefault } = await import("../server/profiles.mjs");
+  assert.equal(upgradeLeadGeminiDefault([structuredClone(HYDROGEN_LEAD_GEMINI)]), false, "fixture is not migration-eligible");
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+  try {
+    const picked = await r17HandoffRequest({ text: "hi", onSpawned() {}, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", ownerPick: true });
+    const owner = await h.spawn(picked.config, picked.extra);
+    assert.deepEqual([pm(owner), owner.config.thinkingOptionId], [`${A}/gemini-4-hydrogen-medium`, "medium"]);
+    assert.equal(owner.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+    // The same request from an agent caller (a Buddy) is no owner pin.
+    const asBuddy = await h.spawnAs(buddy, picked.config, picked.extra);
+    assert.doesNotMatch(pm(asBuddy), /hydrogen/);
+    // Prefilled profile model (no picker choice) stays an ordinary saved-profile echo.
+    const echo = await r17HandoffRequest({ text: "hi", onSpawned() {}, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" });
+    assert.equal(echo.extra.labels["vs.route-override"], undefined);
+    const echoed = await h.spawn(echo.config, echo.extra);
+    assert.equal(pm(echoed), `${A}/gemini-4-neon`);
+    assert.equal(echoed.labels?.["vs.lead-pin"], undefined);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));

@@ -26,3 +26,25 @@ export function spawnEnvFor(
   }
   return Object.keys(env).length ? env : undefined;
 }
+
+/** The runner spawn body for a team spawn (spawnTeamAgent in src/paseo.ts). Pure: test/spawn-route-hook.test.mjs feeds the
+ * real Lead successor request to the spawn hook through it (idea-3109 r17 H4). */
+export function runnerSpawnRequest(req: {
+  provider: string; model?: string; cwd?: string; title?: string; modeId?: string; thinkingOptionId?: string | null;
+  systemPrompt?: string; prompt?: string; labels?: Record<string, string>;
+}) {
+  return {
+    config: {
+      provider: req.provider,
+      model: req.model,
+      cwd: req.cwd,
+      title: req.title,
+      modeId: req.modeId,
+      ...(req.thinkingOptionId ? { thinkingOptionId: req.thinkingOptionId } : {}),
+      ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}),
+    },
+    initialPrompt: req.prompt || undefined,
+    labels: req.labels,
+    env: spawnEnvFor(req.labels), // role/profile/stakes/route-override twins: the spawn hook may see only {config, env}
+  };
+}
