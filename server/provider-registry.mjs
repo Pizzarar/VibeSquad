@@ -487,6 +487,12 @@ const providerEntries = {
       { id: "claude-opus-5-5", spillLast: true, key: "CLAUDE_OPUS_MODEL", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
         ...prior(82, "2026-09-22", opusScores),
         bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
+      // idea-3138 (owner 12-21): Opus 5.6. First rung for the spatial roles (SPATIAL_ROLE_MODEL_KEYS: spawn-route pins it on the
+      // claude route); beside Opus 5.5 on the top/tierA rungs as a trial line (a rung alternative: 5.5 stays the first/default rung,
+      // the Lead chain Opus->Sol->Neon is untouched). CLI id verified 12-21: `claude --model claude-opus-5-6 -p` answers (unknown window warning only).
+      { id: "claude-opus-5-6", key: "CLAUDE_OPUS_56_MODEL", label: "Opus 5.6", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
+        ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L31", "2026-12-21", { implement: opusScores.implement, lead: opusScores.lead, "ux-review": opusScores["ux-review"], "art-director": opusScores["art-director"], "art-painter": opusScores["art-painter"] }), // 5.5 priors carried over until 5.6 has runs
+        bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "idea-3138 owner: spatial-role first rung + tierA Implement/Lead trial line beside opus-5-5" },
       { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
         ...prior(83, "2026-09-28", sonnetScores, 22, { "implement|normal|mid": measured1216(82, 277) }),
         bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
@@ -1327,6 +1333,7 @@ export function isWeakestReviewLine(pool, model) {
   return modelLineOf(family, m) === weakest;
 }
 
+const OPUS_56_RE = /(?:^|\/)claude-opus-5-6(?=$|-|\[)/i;
 const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
 
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
@@ -1334,6 +1341,8 @@ const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
 export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
   // Automatic subscription routes require a registered model and a supported role.
   if (pool === GROK_SUB_POOL && (!row || !Object.hasOwn(PROVIDERS.grok.roleModes, role))) return false;
+  // idea-3138 r1 M2: Opus 5.6 is an explicit-pick / spatial-pin model (spawn-route), never an automatic rung, Lead or Implement default.
+  if (OPUS_56_RE.test(String(model ?? "").trim())) return false;
   if (role === "review" && (isExplicitOnlyModel(model) || ASTRA_REVIEW_MODEL.test(String(model ?? "").trim()))) return false;
   if (role === "review" && (tier === "top" || requestedTier === "top") && !topReviewAllowed(pool, model)) return false;
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;
@@ -1888,6 +1897,11 @@ export function modelRowByKey(key) {
 }
 /** The model id behind a model-ids.mjs constant key. */
 export const modelIdByKey = (key) => routeId(modelRowByKey(key));
+
+/** idea-3138: roles whose first claude rung is Opus 5.6 (spawn-route pins it; the ladder itself stays role-agnostic). */
+export const SPATIAL_ROLE_MODELS = Object.freeze({
+  "ux-review": modelIdByKey("CLAUDE_OPUS_56_MODEL"), "art-director": modelIdByKey("CLAUDE_OPUS_56_MODEL"), "art-painter": modelIdByKey("CLAUDE_OPUS_56_MODEL"),
+});
 
 // Historical snapshots, independent of current routing and pack ordering.
 export const LEGACY_COORDINATOR_DEFAULTS = deepFreeze([
