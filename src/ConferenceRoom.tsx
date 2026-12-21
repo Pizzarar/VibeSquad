@@ -680,12 +680,12 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     void addImages(Array.from(event.dataTransfer.files));
   }
 
-  async function markInterrupted() {
+  async function markInterrupted(roundId: string) {
     if (!window.confirm(MARK_INTERRUPTED_CONFIRM)) return;
     setStopping(true);
     setError("");
     try {
-      const { room } = await conference.markInterrupted(id);
+      const { room } = await conference.markInterrupted(id, roundId);
       roomGen.current += 1;
       setRoom(room);
     } catch (error) { setError(errorText(error)); }
@@ -866,7 +866,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
                     : pending.length ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Paste or drop images here` : "Paste or drop images here"}</span>}
                 <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch</button>
                 {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
-                {running && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="Only if the server restarted; a live round will stop" onClick={() => void markInterrupted()}>Mark interrupted</button>}
+                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="This round has no live relay (the server restarted)" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
               </div>
             </form>
           </section>

@@ -56,6 +56,8 @@ type RoomFields = {
   finalizerPinned?: boolean;
   slate: string;
   slateFlagged: boolean;
+  /** Server-computed on GET: this process holds a live relay for the running round. False after a restart orphaned it. */
+  relayActive?: boolean;
   archived: boolean;
 };
 export type Room = RoomFields & { rounds: Round[]; pendingImages?: RoomImage[] };
@@ -196,7 +198,7 @@ export const conference = {
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
-  markInterrupted: (id: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST"),
+  markInterrupted: (id: string, roundId: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST", { roundId }),
   stop: (id: string) => request<{ room: Room }>(`${roomPath(id)}/stop`, "POST"),
 };
 
@@ -204,4 +206,4 @@ export const conference = {
 export const ROUND_STATUS_LABELS: Record<Round["status"], string> = {
   running: "Running", done: "Complete", stopped: "Stopped", interrupted: "Interrupted by restart",
 };
-export const MARK_INTERRUPTED_CONFIRM = "Only if the server restarted; a live round will stop. Mark this round interrupted?";
+export const MARK_INTERRUPTED_CONFIRM = "This round has no live relay (the server restarted). Mark it interrupted so you can pitch again?";

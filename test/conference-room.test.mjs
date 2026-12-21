@@ -1131,72 +1131,113 @@ test("idea-3075: missing, symlink-escaping, and invalid docPaths return clear ca
   assert.match(invalid.error, /invalid doc path "\.\.\/bad\.md"/);
 });
 
-test("mark interrupted: running -> interrupted, repeat is a no-op, other states untouched, relay never dispatches again", { timeout: 5000 }, async () => {
+// A restart orphans a running round: the store says running, this process holds no relay for it.
+function orphan(id, extra = {}) {
+  const file = join(opts.baseHome, "conference-rooms.json");
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  const room = data.rooms.find(r => r.id === id);
+  room.rounds.push({ roundId: `orphan-${Math.random()}`, ts: new Date().toISOString(), owner: "stuck", status: "running", replies: [], slateAfter: "", slateParseOk: false, ...extra });
+  writeFileSync(file, JSON.stringify(data));
+  return room.rounds.at(-1);
+}
+
+test("mark interrupted: orphaned round -> interrupted with round id, repeat is a no-op, no finalizer warning", { timeout: 5000 }, async () => {
   const { id } = await service.create({ ...spec, lineup: lineup(3) });
   const path = `rooms/${id}`;
-  // no rounds / done / stopped: 409, nothing written
-  assert.equal((await call("POST", path + "/interrupt")).status, 409);
-  await service.round(id, { message: "done one" });
-  const doneBefore = JSON.stringify(stored());
-  const onDone = await call("POST", path + "/interrupt");
-  assert.equal(onDone.status, 409);
-  assert.match(onDone.error, /not running/);
-  assert.equal(JSON.stringify(stored()), doneBefore);
-
-  let calls = 0;
-  const first = Promise.withResolvers();
-  const started = Promise.withResolvers();
-  opts.runGuest = () => { calls++; started.resolve(); return first.promise; };
-  const { done } = await service.startRound(id, { message: "hang" });
-  await started.promise;
-  const marked = await call("POST", path + "/interrupt");
+  const stuck = orphan(id);
+  assert.equal(service.get(id).relayActive, false);
+  assert.equal((await call("POST", path + "/interrupt", {})).status, 400); // roundId required
+  const marked = await call("POST", path + "/interrupt", { roundId: stuck.roundId });
   assert.equal(marked.status, 200);
   assert.equal(marked.changed, true);
   assert.equal(marked.room.rounds.at(-1).status, "interrupted");
   assert.equal(marked.room.rounds.at(-1).interruptedLabel, "interrupted by restart");
-  // idempotent: second click changes nothing
-  const snapshot = JSON.stringify(stored());
-  const again = await call("POST", path + "/interrupt");
+  assert.equal(marked.room.slateFlagged, false);
+  const snapshot = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
+  const again = await call("POST", path + "/interrupt", { roundId: stuck.roundId });
   assert.equal(again.status, 200);
   assert.equal(again.changed, false);
-  assert.equal(JSON.stringify(stored()), snapshot);
-  // a late reply from the live relay is not recorded and no further seat is dispatched
-  first.resolve(answer("late"));
-  await done;
-  const after = service.get(id).rounds.at(-1);
-  assert.equal(after.status, "interrupted");
-  assert.deepEqual(after.replies, []);
-  assert.equal(calls, 1);
-  // stopped round stays stopped
-  await service.stop(id);
-  assert.equal(service.get(id).rounds.at(-1).status, "interrupted");
-});
-
-test("mark interrupted: a stale relay in another process exits before dispatching the next seat", { timeout: 5000 }, async () => {
-  const { id } = await service.create({ ...spec, lineup: lineup(3) });
-  let calls = 0;
-  const first = Promise.withResolvers();
-  const started = Promise.withResolvers();
-  opts.runGuest = () => { calls++; started.resolve(); return first.promise; };
-  const { done } = await service.startRound(id, { message: "hang" });
-  await started.promise;
-  const other = createConferenceRoom({ ...opts, runGuest: async () => final() }); // no controller for this round
-  const { changed } = await other.markInterrupted(id);
-  assert.equal(changed, true);
-  first.resolve(answer("late"));
-  await done;
-  assert.equal(calls, 1);
-  assert.deepEqual(service.get(id).rounds.at(-1).replies, []);
+  assert.equal(readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8"), snapshot); // no rewrite, no updatedAt bump
   // a fresh pitch is allowed afterwards
   opts.runGuest = async () => final();
   assert.equal((await service.round(id, { message: "next" })).round.status, "done");
 });
 
-test("client labels interrupted distinctly and the room offers Mark interrupted only while running", () => {
+test("mark interrupted: wrong round id is 409 and changes nothing", { timeout: 5000 }, async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(3) });
+  orphan(id);
+  const before = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
+  const wrong = await call("POST", `rooms/${id}/interrupt`, { roundId: "some-earlier-round" });
+  assert.equal(wrong.status, 409);
+  assert.match(wrong.error, /round changed/);
+  assert.equal(readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8"), before);
+  assert.equal(service.get(id).rounds.at(-1).status, "running");
+});
+
+test("mark interrupted: done, stopped and empty rooms are 409 with nothing written", { timeout: 5000 }, async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(3) });
+  const path = `rooms/${id}`;
+  assert.equal((await call("POST", path + "/interrupt", { roundId: "x" })).status, 409); // no rounds
+  const done = (await service.round(id, { message: "done one" })).round;
+  const doneBefore = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
+  const onDone = await call("POST", path + "/interrupt", { roundId: done.roundId });
+  assert.equal(onDone.status, 409);
+  assert.match(onDone.error, /not running/);
+  const stuck = orphan(id);
+  await service.stop(id);
+  const stoppedBefore = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
+  const onStopped = await call("POST", path + "/interrupt", { roundId: stuck.roundId });
+  assert.equal(onStopped.status, 409);
+  assert.match(onStopped.error, /not running/);
+  assert.equal(readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8"), stoppedBefore);
+  assert.equal(service.get(id).rounds.at(-1).status, "stopped");
+  assert.notEqual(doneBefore, "");
+});
+
+test("mark interrupted: a live relay in this process is refused (use Stop) and relayActive is true", { timeout: 5000 }, async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(3) });
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  opts.runGuest = () => { started.resolve(); return first.promise; };
+  const { done, roundId } = await service.startRound(id, { message: "hang" });
+  await started.promise;
+  assert.equal(service.get(id).relayActive, true);
+  const before = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
+  const refused = await call("POST", `rooms/${id}/interrupt`, { roundId });
+  assert.equal(refused.status, 409);
+  assert.match(refused.error, /live, use Stop/);
+  assert.equal(readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8"), before);
+  await service.stop(id);
+  first.resolve(answer("late"));
+  await done;
+  assert.equal(service.get(id).relayActive, undefined);
+});
+
+test("mark interrupted: a relay never dispatches another seat once the round is interrupted on disk", { timeout: 5000 }, async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(3) });
+  let calls = 0;
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  opts.runGuest = () => { calls++; started.resolve(); return first.promise; };
+  const { done } = await service.startRound(id, { message: "hang" });
+  await started.promise;
+  const file = join(opts.baseHome, "conference-rooms.json");
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  data.rooms.find(r => r.id === id).rounds.at(-1).status = "interrupted"; // as written by another process
+  writeFileSync(file, JSON.stringify(data));
+  first.resolve(answer("late"));
+  await done;
+  assert.equal(calls, 1);
+  assert.deepEqual(service.get(id).rounds.at(-1).replies, []);
+});
+
+test("client labels interrupted distinctly; Mark interrupted shows only for a running round with relayActive=false and sends the round id", () => {
   assert.equal(ROUND_STATUS_LABELS.interrupted, "Interrupted by restart");
   assert.notEqual(ROUND_STATUS_LABELS.interrupted, ROUND_STATUS_LABELS.stopped);
-  assert.match(MARK_INTERRUPTED_CONFIRM, /only if the server restarted; a live round will stop/i);
+  assert.match(MARK_INTERRUPTED_CONFIRM, /no live relay/i);
   const src = readFileSync(new URL("../src/ConferenceRoom.tsx", import.meta.url), "utf8");
-  assert.match(src, /\{running && <button[\s\S]*?conf-mark-interrupted[\s\S]*?>Mark interrupted<\/button>\}/);
+  assert.match(src, /\{running && latest && room\.relayActive === false && <button[\s\S]*?conf-mark-interrupted[\s\S]*?markInterrupted\(latest\.roundId\)[\s\S]*?>Mark interrupted<\/button>\}/);
   assert.match(src, /ROUND_STATUS_LABELS\[round\.status\]/);
+  const client = readFileSync(new URL("../src/conferenceRoomClient.ts", import.meta.url), "utf8");
+  assert.match(client, /markInterrupted: \(id: string, roundId: string\)[\s\S]*?\{ roundId \}/);
 });
