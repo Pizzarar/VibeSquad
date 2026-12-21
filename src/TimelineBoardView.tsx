@@ -33,7 +33,8 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
     note = item.reasonRecorded ? item.reason ?? null : "No reason recorded";
   } else {
     kind = "com";
-    note = item.awaitingOwnerOk ? "awaiting your OK" : null;
+    // A lane unit marked "running" in a task file does not prove an agent is working: it stays Coming and says so.
+    note = item.awaitingOwnerOk ? "awaiting your OK" : item.source === "laneNext" && item.state === "running" ? "marked running, no agent confirmed" : null;
     tag = item.source === "promise" ? "PROMISE" : item.source === "proposal" ? "PROPOSAL" : null;
   }
   const full = [item.title, tag, note, item.waitsOn === "owner" ? "needs you" : null].filter(Boolean).join(" · ");
@@ -100,7 +101,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     { bucket: "active", note: dash ? "unknown" : [notes.building && `${notes.building} building`, notes.review && `${notes.review} review`, notes.working && `${notes.working} lead/buddy`,
       notes.noAgent && `${notes.noAgent} no agent running`].filter(Boolean).join(" · ") || "nothing running" },
     { bucket: "blocked", note: dash ? "unknown" : `${notes.needYou} wait on you${notes.moreBlocked ? ` · ${notes.moreBlocked} more not listed` : ""}` },
-    { bucket: "coming", note: dash ? "unknown" : `${notes.awaitingOk} awaiting your OK${feed.proposalsFailed ? " · proposals may be missing" : ""}` },
+    { bucket: "coming", note: dash ? "unknown" : board.totals.coming === 0 ? "nothing queued in the feed yet" : `${notes.awaitingOk} awaiting your OK${feed.proposalsFailed ? " · proposals may be missing" : ""}` },
   ];
   const failed = feed.progressFailed || feed.proposalsFailed;
   const asOf = feed.loadedAt ? agoText(new Date(feed.loadedAt).toISOString(), now) : null;
@@ -123,12 +124,14 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     {!failed && feed.loading && dash && <p className="tb-note" role="status">Loading the board…</p>}
     {filter && <p className="tb-note" role="status">Showing only {BUCKET_LABEL[filter]} · {layout.hiddenByFilter} lanes have none.{" "}
       <button type="button" onClick={() => onFilter(null)}>Show everything</button></p>}
+    {!dash && board.totals.coming === 0 && !filter && <p className="tb-note" role="status" data-testid="timeline-coming-empty">
+      Coming is empty: the feed lists no promises, proposals or next-up lane units yet, so only work from the agent roster is shown. It fills in as soon as the server lists them.</p>}
     {!dash && <>
       <div className="tb-axis" aria-hidden="true"><span>Finished, newest nearest NOW</span><span>Blocked now, then up next in order</span></div>
       <div className="tb-lanes">
         <div className="tb-now" aria-hidden="true"><span>NOW</span></div>
         {layout.lanes.map(lane => <Lane key={lane.laneId} lane={lane} filter={filter} now={now} selectedKey={selection?.item.key ?? null} onSelect={onSelect} />)}
-        {!layout.lanes.length && <p className="tb-empty">{filter ? `Nothing ${BUCKET_LABEL[filter].toLowerCase()} right now.` : "Nothing active, blocked or coming in this project right now."}</p>}
+        {!layout.lanes.length && <p className="tb-empty">{filter ? filter === "coming" ? "Nothing is listed as coming yet. Upcoming work appears once the feed lists promises or next-up lane units." : `Nothing ${BUCKET_LABEL[filter].toLowerCase()} right now.` : "Nothing active, blocked or coming in this project right now."}</p>}
       </div>
       {layout.quiet.length > 0 && <div className="tb-quiet" data-open={quietOpen || undefined}>
         <button type="button" aria-expanded={quietOpen} onClick={onQuietToggle}>
