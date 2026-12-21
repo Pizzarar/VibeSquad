@@ -299,7 +299,10 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
     if (!body) return setBelow(0);
     const count = () => {
       const edge = body.getBoundingClientRect().bottom + 1;
-      setBelow(body.hidden ? 0 : [...body.querySelectorAll<HTMLElement>(":scope > ul > li")].filter(li => li.getBoundingClientRect().bottom > edge).length);
+      // Rows cut off by the list edge, plus the decisions past the list limit (their "N more" link sits at the bottom).
+      const cut = [...body.querySelectorAll<HTMLElement>(":scope > ul > li")].filter(li => li.getBoundingClientRect().bottom > edge).length;
+      const tail = body.querySelector<HTMLElement>(":scope > p:last-child");
+      setBelow(body.hidden ? 0 : cut + (cut > 0 || (tail && tail.getBoundingClientRect().bottom > edge) ? Math.max(0, moreDecisions) : 0));
     };
     count();
     const observer = new ResizeObserver(count);
@@ -311,7 +314,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
       observer.disconnect();
       body.removeEventListener("scroll", count);
     };
-  }, [showPanels, showNeeds, decisionCount, canDecide, needsExpanded]);
+  }, [showPanels, showNeeds, decisionCount, canDecide, needsExpanded, moreDecisions]);
 
   useEffect(() => {
     let active = true;

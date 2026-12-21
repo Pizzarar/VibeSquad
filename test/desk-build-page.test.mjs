@@ -227,7 +227,16 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
     }
     await page.setViewportSize({ width: 1280, height: 800 });
     await needs.getByRole("button").click();
-    await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).waitFor();
+    const railNeeds = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
+    await railNeeds.waitFor();
+    // Every gated row the Build page counts can be reached in the rail's Needs you list (scrolling it if needed).
+    const reached = await railNeeds.locator("[data-need-id]").evaluateAll(rows => rows.map(row => row.getAttribute("data-need-id")));
+    assert.equal(reached.length, needCount, `rail lists all ${needCount} gated rows: ${reached}`);
+    assert.equal(new Set(reached).size, needCount, "each gated row once");
+    for (let index = 0; index < needCount; index++) {
+      await railNeeds.locator("[data-need-id]").nth(index).scrollIntoViewIfNeeded();
+      assert.ok(await railNeeds.locator("[data-need-id]").nth(index).isVisible(), `gated row ${index} is reachable`);
+    }
     await timeline.locator(".shell-v2-build-flow[data-more-after]").waitFor();
     await flow.evaluate(node => { node.scrollLeft = node.scrollWidth; });
     await timeline.locator(".shell-v2-build-flow[data-more-before]:not([data-more-after])").waitFor();
