@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_TIER_LADDER, OPENCODE_GO_POOL, PROVIDER_IDS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, PROVIDER_IDS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { createSchedulesStore, nextCronRun, handleSchedulesApi } from "../server/schedules.mjs";
 
 const tmpDirs = [];
@@ -365,8 +365,7 @@ test("seedAuditSchedules: one daily new-agent entry in the audit lane, resolved 
   assert.equal(s.prompt, "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.");
   assert.equal(s.target.type, "new-agent");
   assert.equal(path.resolve(s.target.config.cwd), path.resolve(repoDir));
-  const { provider } = s.target.config;
-  assert.equal(s.target.config.model, DEFAULT_TIER_LADDER[provider].mid.model);
+  assert.equal(s.target.config.model, "gemini-4-hydrogen-medium");
   assert.equal(s.cadence.type, "cron");
   assert.equal(s.lane, "perfection");
   assert.equal(s.team, "vs");
@@ -379,7 +378,7 @@ test("audits seed with Claude disabled and re-resolve the mid-tier route on each
   const [id] = store.seedAuditSchedules(auditTeams, rootDir);
   const seeded = store.get(id).target.config;
   assert.equal(seeded.provider, "antigravity-cli");
-  assert.equal(seeded.model, DEFAULT_TIER_LADDER["antigravity-cli"].mid.model);
+  assert.equal(seeded.model, "gemini-4-hydrogen-medium");
 
   await store.runOnce(id);
   assert.equal(backend.calls[0][1].config.provider, "antigravity-cli");

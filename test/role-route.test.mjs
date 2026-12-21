@@ -182,7 +182,7 @@ test("done check: capped claude + Lead -> antigravity top rung", () => {
 
 test("role failover only walks providers with an active rung for that role and tier", () => {
   const normal = resolveRoute({ role: "Implement" });
-  assert.deepEqual(pick(normal), NEON_AE);
+  assert.deepEqual(pick(normal), HYD_AE);
   assert.deepEqual(normal.walk, [A, OPENCODE_GO_POOL, C, "codex"]);
   for (const role of ["lead", "Review", "Art Director", "Art Painter", "Planner"]) {
     const r = resolveRoute({ role, caps: [AGY, A, C, "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });

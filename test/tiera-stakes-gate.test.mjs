@@ -164,7 +164,7 @@ test(
       const req = creates[i];
       assert.equal(req.labels.stakes, "normal", JSON.stringify(extra));
       assert.equal(req.labels.stakesReason, undefined, JSON.stringify(extra));
-      assert.equal(req.config.model, "gemini-4-neon", JSON.stringify(extra));
+      assert.equal(req.config.model, "gemini-4-hydrogen-medium", JSON.stringify(extra));
     }
   }),
 );

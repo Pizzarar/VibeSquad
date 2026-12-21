@@ -207,7 +207,7 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
   const h = harness();
   try {
     const role = await h.spawnEnvOnly(send("implement"));
-    assert.deepEqual([role.config.provider, role.config.model], ["antigravity-cli", "gemini-4-neon"]);
+    assert.deepEqual([role.config.provider, role.config.model], ["antigravity-cli", "gemini-4-hydrogen-medium"]);
 
     const top = await h.spawnEnvOnly(send("implement", { stakes: "tierA-invariant" }));
     assert.deepEqual([top.config.provider, top.config.model], ["antigravity-cli", "gemini-4-neon"]);

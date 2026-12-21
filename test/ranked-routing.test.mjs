@@ -47,14 +47,16 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
     if (role !== "implement") assert.notEqual(shipped.ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     assert.equal(ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     const label = roleProfileLabel(role);
-    const expected = role === "lead" ? astra : role === "pre-check" ? hydrogenLow : sol;
+    const preferred = { lead: astra, "pre-check": hydrogenLow, implement: "gemini-4-hydrogen-medium" };
+    const expected = preferred[role] ?? sol;
     assert.equal(resolveRoute({ role, now }).model, expected, role);
     assert.equal(roleSpawnProfile(label, { now }).profile.model, expected, label);
     assert.equal(roleSpawnConfig(label, { now }).spawnCfg.model, expected, label);
     assert.equal(roleLandingPick(role, ROLE_TABLE[role], DEFAULT_TIER_LADDER, "normal", null).model, expected, role);
   }
-  // Pre-check uses the preferred Gemini cheap rung while that pool is available.
+  // Both roles use their preferred Gemini rung while that pool is available.
   const caps = [gemini];
+  assert.equal(resolveRoute({ role: "implement", now, caps }).model, sol);
   assert.equal(resolveRoute({ role: "pre-check", now, caps }).model, sol);
   assert.equal(roleSpawnProfile("Pre-check", { now, caps }).profile.model, sol);
   assert.equal(roleLandingPick("pre-check", ROLE_TABLE["pre-check"], DEFAULT_TIER_LADDER, "normal", null, { capped: caps }).model, sol);
