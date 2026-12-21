@@ -350,7 +350,8 @@ test("an explicit selection never resolves to a different card; the first active
   // Unknown, stale or other-project selections do not become another card, even in the cockpit.
   for (const id of ["promise:gone", "missing", "elsewhere"]) assert.equal(resolveSelectedWork(status, "studio", id, true), null, id);
   // A promise that now has a live row resolves to that row's id only if selected by that id.
-  const started = { ...status, work: [...status.work, { workId: "w9", project: "Studio", lane: "art", state: "queued", promiseRef: "proposal:p1" }] };
+  const started = { ...status, work: [...status.work, { workId: "w9", project: "Studio", lane: "art", state: "queued", promiseRef: "proposal:p1" }],
+    promises: [{ ...status.promises[0], workIds: ["w9"] }] };
   assert.equal(resolveSelectedWork(started, "studio", "promise:p1", true), null);
   assert.equal(resolveSelectedWork(started, "studio", "w9", true)?.lane, "art");
   // Fallback only when nothing is selected (undefined) and the cockpit asks for it. null means the user deselected.
