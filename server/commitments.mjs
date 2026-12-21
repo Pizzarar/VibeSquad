@@ -6,6 +6,7 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { withFileLock } from "./file-lock.mjs";
+import { readReplyReceipt } from "./owner-replies.mjs";
 
 export const COMMITMENT_SCHEMA_VERSION = 1;
 export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work"]);
@@ -23,7 +24,7 @@ export const RELEASE_TARGET_STATES = Object.freeze(["noted", "claimed", "buildin
 export const ALLOWED_TRANSITIONS = Object.freeze({
   noted: Object.freeze(["claimed", "building", "held", "superseded"]),
   claimed: Object.freeze(["building", "held", "superseded"]),
-  building: Object.freeze(["ready_to_try", "held", "superseded"]),
+  building: Object.freeze(["building", "ready_to_try", "held", "superseded"]),
   ready_to_try: Object.freeze(["building", "held", "adopted", "superseded"]),
   held: Object.freeze(["noted", "claimed", "building", "ready_to_try", "superseded"]),
   adopted: Object.freeze([]),
@@ -549,6 +550,7 @@ export async function reviseCommitment(scope, id, patch = {}, opts = {}) {
       if (!COMMITMENT_KINDS.includes(patch.kind)) fail(`Invalid commitment kind: ${patch.kind}`);
       record.kind = patch.kind;
     }
+    delete record.sha;
     applyOptionalMeta(record, patch);
     record.revision += 1;
     if (record.state === "ready_to_try") {
@@ -607,6 +609,9 @@ export async function setCommitment(scope, id, patch = {}, opts = {}) {
       if (!COMMITMENT_KINDS.includes(patch.kind)) fail(`Invalid commitment kind: ${patch.kind}`);
       record.kind = patch.kind;
     }
+    if (hasRevisionFields || nextState === undefined) {
+      delete record.sha;
+    }
     applyOptionalMeta(record, patch, { allowSha: nextState !== "held" && nextState !== "adopted" });
 
     if (hasRevisionFields || nextState === undefined) {
@@ -615,13 +620,15 @@ export async function setCommitment(scope, id, patch = {}, opts = {}) {
         record.state = "building";
       }
     }
-    if (nextState !== undefined && nextState !== record.state) {
-      if (nextState === "held") {
-        record.heldFrom = record.state;
-      } else if (record.state === "held") {
-        delete record.heldFrom;
+    if (nextState !== undefined) {
+      if (nextState !== record.state) {
+        if (nextState === "held") {
+          record.heldFrom = record.state;
+        } else if (record.state === "held") {
+          delete record.heldFrom;
+        }
+        record.state = nextState;
       }
-      record.state = nextState;
       if (nextState === "building") {
         record.buildRevision = record.revision;
       }
@@ -759,7 +766,7 @@ export async function markReady(scope, id, input, opts = {}) {
         { id: record.id, state: record.state },
       );
     }
-    if (buildRevision !== record.revision) {
+    if (buildRevision !== record.revision || record.buildRevision !== record.revision) {
       return { ready: false, reason: "stale_revision", commitment: structuredClone(record), dirty: false };
     }
     const targetSha = normalizedSha ?? record.sha;
@@ -791,6 +798,164 @@ export async function adoptCommitment(scope, id, opts = {}) {
   return transitionCommitment(scope, id, "adopted", {}, opts);
 }
 
+function resolveStampCommit(opts) {
+  if (typeof opts?.getCurrentStampCommit === "function") return opts.getCurrentStampCommit();
+  if (Object.hasOwn(opts ?? {}, "currentStampCommit")) return opts.currentStampCommit;
+  if (Object.hasOwn(opts ?? {}, "stamp")) {
+    return typeof opts.stamp === "string" ? opts.stamp : (opts.stamp?.commit ?? null);
+  }
+  return undefined;
+}
+
+/**
+ * K3: Reconcile the commitment ledger against W1 owner-reply receipts and the runtime build stamp
+ * on restart or lead handoff:
+ * - Unsent drafts (and unsettled pending deliveries) stay untouched and never create commitments.
+ * - Accepted messages are deduped by sourceMsgId (replayed messages never create a second commitment).
+ * - Held commitments remain held across restart/handoff.
+ * - ready_to_try commitments stay ready_to_try only when build finished, revision is current, and
+ *   the runtime build stamp matches; otherwise they demote back to building.
+ */
+export async function reconcileCommitments(scope, opts = {}) {
+  const { teamId, laneId, rootDir } = resolveScope(scope, opts);
+  const receipt = opts.receipt !== undefined
+    ? opts.receipt
+    : readReplyReceipt({ teamId, laneId, baseHome: rootDir });
+  const resolvedStamp = resolveStampCommit(opts);
+  const stampCommit = typeof resolvedStamp === "string" && resolvedStamp.trim()
+    ? resolvedStamp.trim()
+    : null;
+
+  const replayedItems = opts.replayedItems ?? [];
+  if (!Array.isArray(replayedItems)) fail("replayedItems must be an array");
+  const normalizedReplay = replayedItems.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) fail("Invalid replayed commitment item");
+    if (!COMMITMENT_KINDS.includes(item.kind)) fail(`Invalid commitment kind: ${item.kind}`);
+    const title = normalizeText(item.title, "title", MAX_TITLE_LENGTH, { required: true });
+    const sourceMsgId = normalizeText(item.sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
+    if (!Number.isSafeInteger(item.sourceIndex) || item.sourceIndex < 0) {
+      fail("sourceIndex must be a non-negative integer");
+    }
+    return { ...item, title, sourceMsgId };
+  });
+
+  const acceptedIds = new Set();
+  if (typeof receipt?.reply?.sourceMsgId === "string" && receipt.reply.sourceMsgId.trim()) {
+    acceptedIds.add(receipt.reply.sourceMsgId.trim());
+  }
+  if (Array.isArray(opts.acceptedMessages)) {
+    for (const msg of opts.acceptedMessages) {
+      const id = typeof msg === "string" ? msg.trim() : String(msg?.sourceMsgId ?? "").trim();
+      if (id) acceptedIds.add(id);
+    }
+  }
+
+  const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
+    let dirty = false;
+    const preExistingSourceMsgIds = new Set(doc.commitments.map((c) => c.sourceMsgId));
+    const dedupedSourceMsgIds = new Set();
+    const unrecordedSourceMsgIds = new Set();
+    const added = [];
+
+    for (const sourceMsgId of acceptedIds) {
+      if (preExistingSourceMsgIds.has(sourceMsgId)) dedupedSourceMsgIds.add(sourceMsgId);
+      else unrecordedSourceMsgIds.add(sourceMsgId);
+    }
+
+    const existingIds = new Set(doc.commitments.map((c) => c.id));
+    for (const item of normalizedReplay) {
+      if (preExistingSourceMsgIds.has(item.sourceMsgId)) {
+        dedupedSourceMsgIds.add(item.sourceMsgId);
+        continue;
+      }
+      const dupInBatch = doc.commitments.some(
+        (c) => c.sourceMsgId === item.sourceMsgId && c.sourceIndex === item.sourceIndex,
+      );
+      if (dupInBatch) {
+        dedupedSourceMsgIds.add(item.sourceMsgId);
+        continue;
+      }
+      const record = {
+        id: generateId(existingIds, nowMs),
+        kind: item.kind,
+        title: item.title,
+        state: "noted",
+        revision: 1,
+        sourceMsgId: item.sourceMsgId,
+        sourceIndex: item.sourceIndex,
+        buildRevision: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      applyOptionalMeta(record, item);
+      existingIds.add(record.id);
+      doc.commitments.push(record);
+      added.push(structuredClone(record));
+      unrecordedSourceMsgIds.delete(item.sourceMsgId);
+      dirty = true;
+    }
+
+    const held = [];
+    const ready = [];
+    const demoted = [];
+
+    for (const record of doc.commitments) {
+      if (record.state === "held") {
+        held.push(structuredClone(record));
+        continue;
+      }
+      if (record.state === "ready_to_try") {
+        let reason = null;
+        if (!record.sha || record.buildRevision < 1) {
+          reason = "build_incomplete";
+        } else if (record.buildRevision !== record.revision) {
+          reason = "stale_revision";
+        } else if (!stampCommit) {
+          reason = "missing_stamp";
+        } else if (!shasMatch(record.sha, stampCommit)) {
+          reason = "stamp_mismatch";
+        }
+        if (reason) {
+          record.state = "building";
+          record.updatedAt = now;
+          dirty = true;
+          demoted.push({ id: record.id, from: "ready_to_try", to: "building", reason });
+        } else {
+          ready.push(structuredClone(record));
+        }
+      }
+    }
+
+    return {
+      dirty,
+      summary: {
+        teamId,
+        laneId,
+        stampCommit,
+        receipt: receipt
+          ? {
+              gen: receipt.gen ?? null,
+              seq: receipt.seq ?? 0,
+              reply: receipt.reply ? structuredClone(receipt.reply) : null,
+              hasPending: Boolean(receipt.pending),
+            }
+          : null,
+        ...(opts.draft !== undefined ? { draft: structuredClone(opts.draft) } : {}),
+        draftUntouched: true,
+        added,
+        dedupedSourceMsgIds: [...dedupedSourceMsgIds],
+        unrecordedSourceMsgIds: [...unrecordedSourceMsgIds],
+        held,
+        ready,
+        demoted,
+        open: structuredClone(doc.commitments.filter((c) => !TERMINAL_STATES.includes(c.state))),
+      },
+    };
+  });
+
+  return res.summary;
+}
+
 /** Convenience bound handle for a single (teamId, laneId) ledger. */
 export function openCommitmentLedger(scope, defaultOpts = {}) {
   const merged = (opts) => (opts ? { ...defaultOpts, ...opts } : defaultOpts);
@@ -808,5 +973,6 @@ export function openCommitmentLedger(scope, defaultOpts = {}) {
     supersede: (id, byId, opts) => supersedeCommitment(scope, id, byId, merged(opts)),
     markReady: (id, input, opts) => markReady(scope, id, input, merged(opts)),
     adopt: (id, opts) => adoptCommitment(scope, id, merged(opts)),
+    reconcile: (opts) => reconcileCommitments(scope, merged(opts)),
   };
 }

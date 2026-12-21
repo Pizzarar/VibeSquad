@@ -244,6 +244,17 @@ test("HTTP GET/POST /api/commitments supports full lifecycle, filters, and Tier 
   }, agentHeaders("rn-lead-mod"))).json();
   assert.equal(revised.commitment.revision, 2);
   assert.equal(revised.commitment.title, "Only fix Reorder");
+  assert.equal(revised.commitment.sha, undefined);
+
+  // Restart build for revision 2 via building -> building transition with fresh sha
+  const rebuilt = await (await post({
+    action: "transition",
+    id: added1.commitment.id,
+    state: "building",
+    sha: "deadbeef1234567",
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(rebuilt.commitment.buildRevision, 2);
+  assert.equal(rebuilt.commitment.sha, "deadbeef1234567");
 
   // H1: spoofed currentStampCommit in POST body must be ignored when server has no build-stamp.json
   const spoofNoStamp = await (await post({

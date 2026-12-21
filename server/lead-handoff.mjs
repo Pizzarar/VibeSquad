@@ -2,6 +2,7 @@ import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } f
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
 import { liveReplyLead, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
 import { buildContextChips, usesContextChips, withSavedReply } from "./context-chips.mjs";
+import { listCommitments } from "./commitments.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -513,9 +514,18 @@ function pilotLaneScope(lead, rootDir = REPO_ROOT) {
   return scope && usesContextChips(scope.teamId, scope.laneId, { teams }) ? scope : null;
 }
 
-export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [] }) {
+function openLaneCommitments(teamId, laneId, baseHome) {
+  try {
+    return listCommitments({ teamId, laneId }, { open: true }, { rootDir: getBaseHome(baseHome) });
+  } catch {
+    return [];
+  }
+}
+
+export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [], commitments }) {
+  const openCommitments = commitments !== undefined ? commitments : openLaneCommitments(teamId, laneId, baseHome);
   return buildContextChips({
-    laneId, work, openWorkers, decisions,
+    laneId, work, openWorkers, decisions, commitments: openCommitments,
     logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: lead?.createdAt, baseHome, ownLaneHandoffOnly: true }),
   });
 }
