@@ -786,3 +786,80 @@ export function formatVerdictOverrides(result, { action = "push", logged = [] } 
   for (const m of ov) lines.push(`  ${m.sha ? `${m.sha.slice(0, 8)} ` : ""}${String(m.subject ?? "").slice(0, 80)}  tip ${m.tip.slice(0, 8)}: no recorded PASS required (vs.verdictOverride)`);
   return `${lines.join("\n")}\n`;
 }
+
+// ---- C1 (docs/PLAN_TRY_FIRST_1221.md): typed verdict bound to {commit, artifactHash} ----
+// Additive: parseVerdictLine / reviewVerdict / evaluateVerdictGate / evaluateMergeVerdicts are unchanged. Only "pass" clears.
+
+/** The five typed outcomes, in display order. */
+export const VERDICT_STATUS = Object.freeze(["pass", "fail", "unreadable", "stale", "unchecked"]);
+
+const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
+const FULL_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const DIGEST_RE = /^[0-9a-f]{64}$/;
+const lowerOrNull = (v) => (v == null || String(v).trim() === "" ? null : String(v).trim().toLowerCase());
+
+/** C1 H2: a full commit id for `sha`, or null when it cannot be proven (no resolver, resolver error/garbage).
+ * Review M2: a 40-hex id is only an abbreviation in a SHA-256 repo, so every id goes through the resolver (rev-parse). */
+function fullCommit(sha, resolve, base = "") {
+  if (!sha || !HEX_COMMIT_RE.test(sha)) return null;
+  if (typeof resolve !== "function") return null;
+  let full;
+  try { full = lowerOrNull(resolve(sha, base)); } catch { return null; }
+  return full && FULL_COMMIT_RE.test(full) && full.startsWith(sha) ? full : null;
+}
+
+/**
+ * Classify a reviewer's message for the build being cleared. `reviewed`: the {commit, artifactHash} the review ran against
+ * (recorded at review spawn). `current`: the {commit, artifactHash, kind?} to clear (e.g. a playable version).
+ * `resolve(sha, base)`: git rev-parse to a full id; abbreviations never clear without it.
+ * Fail closed (only "pass" clears):
+ * - unchecked: no current commit, no review message, no recorded review commit, an abbreviation that cannot be resolved to a
+ *   full id, a malformed current digest, or a hashless current (no artifact identity: never clears, Hub49 H1);
+ * - unreadable: a message with no typed verdict line (incl. a malformed FAIL attempt): a reviewer fault, never a FAIL round;
+ * - stale: the verdict, recorded and current commits (all resolved to full ids) are not one commit, a plan verdict, or the
+ *   reviewed digest is missing/malformed/different from the current artifact's (a review never bound to it cannot clear it);
+ * - fail / pass: the typed verdict, bound to the current commit and artifact.
+ * Returns { status, commit, artifactHash, line, reason, review }: commit/artifactHash are the binding the verdict speaks for.
+ */
+export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
+  const cur = { commit: lowerOrNull(current?.commit), artifactHash: lowerOrNull(current?.artifactHash) };
+  const rev = { commit: lowerOrNull(reviewed?.commit), artifactHash: lowerOrNull(reviewed?.artifactHash) };
+  const out = (status, reason, review = null, commit = rev.commit) => ({
+    status, commit: commit ?? null, artifactHash: rev.artifactHash, line: review?.line ?? "", reason, review,
+  });
+  if (!cur.commit || !HEX_COMMIT_RE.test(cur.commit)) return out("unchecked", "no current commit to check against");
+  if (!String(text ?? "").trim()) return out("unchecked", "no review on record");
+  const review = reviewVerdict(text);
+  if (!review) {
+    return out("unreadable", failureVerdictLine(text)
+      ? "malformed FAIL attempt: no typed verdict line"
+      : "no verdict line: expected one PASS|FAIL H/M/L <tip|base..tip>");
+  }
+  if (review.kind !== "code") return out("stale", "stale: plan verdict cannot clear a commit", review);
+  const sha = review.sha.toLowerCase();
+  // H2: compare full ids only. A prefix that already disagrees is stale; an agreeing abbreviation must resolve to full.
+  const prefixClash = (a, b) => !(a.startsWith(b) || b.startsWith(a));
+  if (prefixClash(cur.commit, sha)) return out("stale", `stale commit: reviewed ${sha.slice(0, 12)}, current ${cur.commit.slice(0, 12)}`, review, sha);
+  if (rev.commit && (prefixClash(rev.commit, sha) || prefixClash(rev.commit, cur.commit))) {
+    return out("stale", `stale commit: recorded binding ${rev.commit.slice(0, 12)} differs from verdict ${sha.slice(0, 12)}`, review);
+  }
+  const curFull = fullCommit(cur.commit, resolve);
+  if (!curFull) return out("unchecked", `unchecked: current commit ${cur.commit.slice(0, 12)} does not resolve to a full id`, review);
+  const shaFull = fullCommit(sha, resolve, review.base ?? "");
+  if (!shaFull) return out("unchecked", `unchecked: verdict commit ${sha.slice(0, 12)} does not resolve to a full id`, review, sha);
+  if (shaFull !== curFull) return out("stale", `stale commit: reviewed ${shaFull.slice(0, 12)}, current ${curFull.slice(0, 12)}`, review, shaFull);
+  if (!rev.commit) return out("unchecked", "unchecked: no recorded review commit binding", review);
+  const revFull = fullCommit(rev.commit, resolve);
+  if (!revFull) return out("unchecked", `unchecked: recorded commit ${rev.commit.slice(0, 12)} does not resolve to a full id`, review);
+  if (revFull !== curFull) {
+    return out("stale", `stale commit: recorded binding ${revFull.slice(0, 12)} differs from verdict ${shaFull.slice(0, 12)}`, review, revFull);
+  }
+  // H1 (Hub49): pass only when both sides carry matching valid SHA-256 hex digests; a hashless current never clears.
+  if (cur.artifactHash == null) return out("unchecked", "unchecked: no artifact identity", review, curFull);
+  if (!DIGEST_RE.test(cur.artifactHash)) return out("unchecked", "unchecked: current artifact digest is malformed", review, curFull);
+  if (!rev.artifactHash || !DIGEST_RE.test(rev.artifactHash) || rev.artifactHash !== cur.artifactHash) {
+    return out("stale", `stale artifact: reviewed ${rev.artifactHash?.slice(0, 12) ?? "none"}, current ${cur.artifactHash.slice(0, 12)}`, review, curFull);
+  }
+  const status = review.verdict === "FAIL" ? "fail" : "pass";
+  return out(status, `${review.verdict} on ${curFull.slice(0, 12)} artifact ${cur.artifactHash.slice(0, 12)}`, review, curFull);
+}
