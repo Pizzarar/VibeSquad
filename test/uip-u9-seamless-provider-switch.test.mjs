@@ -125,6 +125,11 @@ test("Overlord honors the Acme override and dormant lead, and falls back to acti
   const emptyHub = { team: { id: "sq1", lanes: [] }, lanes: [], members: [] };
   const dormantHub = {
     ...emptyHub,
+    members: [{ kind: "lead", laneId: "sq1", agent: { id: "old", status: "closed", provider: "acme", labels: { profile: "Lead - Acme" } } }],
+  };
+  // idea-3109 r14 H2: a dormant lead with no saved profile label resumes on the default Lead chain; its provider never steers.
+  const unlabelledDormantHub = {
+    ...emptyHub,
     members: [{ kind: "lead", laneId: "sq1", agent: { id: "old", status: "closed", provider: "acme" } }],
   };
   const state = stateWithDisabled(() => false);
@@ -132,6 +137,7 @@ test("Overlord honors the Acme override and dormant lead, and falls back to acti
 
   assert.equal(overlordProfile(emptyHub, state, "Lead - Acme")?.name, "Lead - Acme");
   assert.equal(overlordProfile(dormantHub, state)?.name, "Lead - Acme");
+  assert.equal(overlordProfile(unlabelledDormantHub, state), defaultProfile);
   const acmeDisabled = stateWithDisabled(id => id === "acme");
   assert.equal(overlordProfile(dormantHub, acmeDisabled), defaultProfile);
   assert.equal(overlordProfile(emptyHub, acmeDisabled, "Lead - Acme"), defaultProfile);

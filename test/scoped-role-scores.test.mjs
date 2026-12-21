@@ -30,7 +30,8 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
   const anchors = lines.slice(276, 291).map(cells);
   const agyAllowed = new Set(["review", "ux-review", "planner"]);
   const agyModels = new Set(["claude-opus-5-5-high", "claude-sonnet-5-5-medium"]);
-  const archived = ([id, role]) => (id === "gpt-6.3-astra" && role === "review")
+  // idea-3109: Astra is no longer a Codex Lead rung (Sol is), so its 1216 lead cell is archived like its review cell.
+  const archived = ([id, role]) => (id === "gpt-6.3-astra" && (role === "review" || role === "lead"))
     || (agyModels.has(id) && !agyAllowed.has(role));
   assert.deepEqual(proposals.filter(([id, role]) => id === "gpt-6.3-astra" && role === "review"), [["gpt-6.3-astra", "review", "73", "web", "0", "2026-12-11"]]);
   const activeProposals = proposals.filter(proposal => !archived(proposal));
@@ -43,7 +44,7 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
     assert.deepEqual(Object.keys(row.roleScores ?? {}).sort(), supported.sort(), row.id);
     return supported.map(key => row.id + "/" + key);
   });
-  assert.equal(pairs.length, 82);
+  assert.equal(pairs.length, 81);
   assert.deepEqual(activeProposals.map(([id, key]) => id + "/" + key).sort(), pairs.sort());
   for (const [id, key, score, basis, n, asOf] of activeProposals) {
     const row = registryRow(id);

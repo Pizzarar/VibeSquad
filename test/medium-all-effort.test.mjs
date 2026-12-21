@@ -83,10 +83,11 @@ test("launch: Neon with every variant advertised launches the variant of the rou
       assert.equal(r.model, "gemini-4-neon");
       assert.equal(pickModel(r.model, adv, r.effort), `gemini-4-neon-${r.effort}`, `${role}/${stakes}`);
     }
+    // idea-3109: Lead on Gemini is Neon at medium (hydrogen only via an explicit owner pin).
     const leadRoute = route("lead", stakes, "antigravity-cli");
-    assert.equal(leadRoute.model, "gemini-4-hydrogen-medium");
+    assert.equal(leadRoute.model, "gemini-4-neon");
     assert.equal(leadRoute.effort, "medium");
-    assert.equal(pickModel(leadRoute.model, ids("gemini-4-hydrogen"), leadRoute.effort), "gemini-4-hydrogen-medium");
+    assert.equal(pickModel(leadRoute.model, adv, leadRoute.effort), "gemini-4-neon-medium");
   }
   // No effort keeps the old medium-first pick; an effort the catalog lacks is unavailable, never another effort (r2 H1).
   assert.equal(pickModel("gemini-4-neon", adv), "gemini-4-neon-medium");
@@ -134,7 +135,8 @@ test("saved v2 modes: the retired Codex { default, high } coordinator mode yield
     assert.equal(roles[role].modes.codex.effort, "medium", role);
     for (const stakes of ["normal", "tierA-security"]) {
       const r = route(role, stakes, "codex", { roles });
-      assert.deepEqual([r.model, r.effort], ["gpt-6.3-astra", "medium"], `${role}/${stakes}`);
+      // idea-3109: Codex Lead runs Sol; Codex Brainstorm keeps Astra.
+      assert.deepEqual([r.model, r.effort], [role === "lead" ? "gpt-6.2-sol" : "gpt-6.3-astra", "medium"], `${role}/${stakes}`);
     }
   }
 });

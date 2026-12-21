@@ -168,7 +168,8 @@ test("baked notes describe the review rule and point to the live order", () => {
   }
   assert.ok(notes("Review - Sonnet").includes(reviewerDutyText("claude")));
   assert.ok(notes("Review - Gemini").includes(reviewerDutyText("gemini")));
-  assert.ok(findProfile("Lead", DEFAULT_PACK_PROFILES).notes.includes(planningDocsReviewText("gemini")));
+  assert.ok(findProfile("Lead", DEFAULT_PACK_PROFILES).notes.includes(planningDocsReviewText("claude")));
+  assert.ok(findProfile("Lead - Gemini", DEFAULT_PACK_PROFILES).notes.includes(planningDocsReviewText("gemini")));
   assert.match(rule, /no own ladder rung can review its own work only through an eligible model pin/);
   assert.match(rule, /pin into the writer's family is refused while another eligible family is up/);
 });
