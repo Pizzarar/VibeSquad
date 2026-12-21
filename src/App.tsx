@@ -2410,6 +2410,7 @@ export function App() {
         onSpinUpPin={onSpinUpPin}
         onSpinUpOverlord={onSpinUpOverlord}
         overlordBusy={overlordBusy}
+        overlordError={overlordErr?.message ?? null}
         onAddBuddy={openAddBuddy}
         onNewSquad={openNewSquad}
         onSettings={openSettings}

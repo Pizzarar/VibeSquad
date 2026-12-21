@@ -191,12 +191,24 @@ function useCentreComposer() {
   return present;
 }
 
+/** No-recipient recovery: Start Overlord, and after a failed start the reason, a CLI hint and Retry. Pure so tests can drive it. */
+export function StartOverlordRecovery({ error, busy, onStart }: { error?: string | null; busy?: boolean; onStart?: () => void }) {
+  return <>
+    {error && !busy && <p role="alert" className="shell-v2-right-chat-error" data-testid="shell-v2-start-overlord-error">
+      Could not start the Overlord: {error}. Retry, or start it from a terminal with <code>vs spawn overlord</code> (it needs a hub working directory).
+    </p>}
+    {onStart && <button type="button" disabled={busy} onClick={onStart}>{busy ? "Starting…" : error ? "Retry" : "Start Overlord"}</button>}
+  </>;
+}
+
 const readViews = () => derived().views;
-export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy }: {
+export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError }: {
   projectId: string | null;
   /** Start the hub Overlord (for the selected project when there is one); the visible way out of the no-agent state. */
   onStartOverlord?: (view: TeamView) => void | Promise<unknown>;
   overlordBusy?: boolean;
+  /** Why the last Overlord start failed (null when none); shown with a Retry in the no-recipient state. */
+  overlordError?: string | null;
   /** A lane's own chat fills the centre, so the side column waits for the wider 1600px layout. */
   laneChat?: boolean;
   onOpenLane: (projectId: string, laneId: string) => void;
@@ -240,6 +252,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const noteFallback = target.kind !== "project-overlord" && target.note !== null;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
+  const chatLabel = !overlord ? "Chat" : target.kind === "project-overlord" ? "Overlord chat" : `${target.label.split(" · ")[0]} chat`;
   const bugs = quickBugsPinForSquad(view);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -271,7 +284,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
 
   return (
     <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
-      <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded}
+      <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
         onClick={() => setExpanded(value => !value)}>Decisions, Bugs and Overlord</button>
       {(showPanels || compact) && <div className="shell-v2-right-panels">
         {showPanels && canDecide && <section aria-label="Decisions">
@@ -332,7 +345,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               </div></>
             : <div role="status" className="shell-v2-right-chat-none" data-testid="shell-v2-right-chat-none">
               <p>To: <strong>nobody</strong> — hub Overlord isn't running and no lead is live, so there is no one to message.</p>
-              {onStartOverlord && startView && <button type="button" disabled={overlordBusy} onClick={() => void onStartOverlord(startView)}>{overlordBusy ? "Starting…" : "Start Overlord"}</button>}
+              <StartOverlordRecovery error={overlordError} busy={overlordBusy} onStart={onStartOverlord && startView ? () => void onStartOverlord(startView) : undefined} />
             </div>}
         </section>
       </div>}

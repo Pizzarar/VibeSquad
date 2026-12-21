@@ -797,4 +797,5 @@ html[data-vibe="boring"] .shell-v2-open-lane {
 }
 
 /* Desk shellv2 r4 m2: the Direction/Needs-you column is scrollable, so a reason shows the whole ask (5 lines) before any Show more. */
-html[data-vibe="boring"] .shell-v2-center .boring-needs-reason:not(.expanded) { -webkit-line-clamp: 5; line-clamp: 5; }
+html[data-vibe="boring"] .shell-v2-center .boring-needs-reason:not(.expanded),
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-reason:not(.expanded) { -webkit-line-clamp: 5; line-clamp: 5; }
