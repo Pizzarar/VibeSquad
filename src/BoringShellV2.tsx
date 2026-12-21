@@ -367,7 +367,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
     awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} canOpenLane={canOpenLane} />;
-  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} />;
+  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} />;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">

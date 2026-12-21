@@ -183,12 +183,14 @@ function useCentreComposer() {
 }
 
 const readViews = () => derived().views;
-export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor }: {
+export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide }: {
   projectId: string | null;
   /** A lane's own chat fills the centre, so the side column waits for the wider 1600px layout. */
   laneChat?: boolean;
   onOpenLane: (projectId: string, laneId: string) => void;
   onSuccessor?: OpenSuccessor;
+  /** In-app route to the Decide screen; without it the link reloads the page. */
+  onDecide?: () => void;
 }) {
   const items = useOpenDecisions();
   const refreshError = useDecisionRefreshError();
@@ -207,11 +209,13 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const showPanels = wide || expanded;
   // Collapsed drawer outside a lane: the composer alone stays visible (a lane has its own composer).
   const centreComposer = useCentreComposer();
-  const compact = !showPanels && !laneChat && !centreComposer;
+  const compact = !showPanels && !centreComposer;
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
   // No project selected: chat with the hub Overlord so there is always a chat to talk in.
-  const chatView = projectId === null ? hubOverlordView(views) : view;
+  const projectOverlord = skyZonesFor(view).overlord.member?.agent;
+  const hubFallback = projectId !== null && !projectOverlord;
+  const chatView = projectId === null || hubFallback ? hubOverlordView(views) : view;
   const overlord = skyZonesFor(chatView).overlord.member?.agent;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
@@ -246,15 +250,19 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   return (
     <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded}
-        onClick={() => setExpanded(value => !value)}>Needs you, Bugs and Overlord</button>
+        onClick={() => setExpanded(value => !value)}>Decisions, Bugs and Overlord</button>
       {(showPanels || compact) && <div className="shell-v2-right-panels">
-        {showPanels && canDecide && <section aria-label="Needs you">
+        {showPanels && canDecide && <section aria-label="Decisions">
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={projectId ? "Open chat asks and decisions in this project (Decide counts all projects, plus agent alerts)" : "Open chat asks and decisions across all projects (Decide also counts agent alerts)"}>{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Decisions <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project. The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects. The Decide screen also counts agent alerts."}>{decisionCount}</span>}
             </button></h2>
-            <a href="?view=decisions">All projects</a>
+            <a href="?view=decisions" onClick={onDecide ? event => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+              event.preventDefault();
+              onDecide();
+            } : undefined}>All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
           <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
@@ -280,7 +288,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label="Overlord chat">
           <header>
             <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />Overlord</h2>
-            {overlord && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
+            {hubFallback && overlord && <span className="shell-v2-right-chat-lanes" title="This project has no running Overlord, so you are talking to the hub Overlord.">hub chat · no Overlord in this project</span>}
+            {overlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
             {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
               {chatClosed ? "Open chat" : "Hide chat"}
             </button>}
@@ -300,7 +309,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                   )}
                 />
               </div>
-            : <p>{projectId ? "No Overlord is running for this project." : "No Overlord is running yet. Start a project to chat."}</p>}
+            : <p>{projectId ? "No Overlord is running for this project, and no hub Overlord is available. Open a lane to chat with its lead." : "No Overlord is running yet. Start a project to chat."}</p>}
         </section>
       </div>}
     </aside>

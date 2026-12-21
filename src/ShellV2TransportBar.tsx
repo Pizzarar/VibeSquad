@@ -123,11 +123,11 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, ch
         {metrics.spendFraction !== null && <progress aria-label="Spend against cap" aria-valuetext={metrics.spendLabel}
           value={metrics.spendFraction} max={1} />}
       </span>}
-      <span className="shell-v2-transport-due" title={metrics.dueTitle}>
+      {metrics.dueAt && <span className="shell-v2-transport-due" title={metrics.dueTitle}>
         <span className="shell-v2-transport-due-value"><span>{cockpit ? "Due" : "Next due"}</span>{" "}{metrics.dueAt
           ? <time dateTime={metrics.dueAt}>{metrics.dueLabel}</time> : "—"}</span>
-        {cockpit && metrics.dueAt && <DueTimeLeft dueAt={metrics.dueAt} />}
-      </span>
+        {cockpit && <DueTimeLeft dueAt={metrics.dueAt} />}
+      </span>}
     </div>
   );
   return <div className="shell-v2-transport-bar" data-testid="shell-v2-transport-bar">

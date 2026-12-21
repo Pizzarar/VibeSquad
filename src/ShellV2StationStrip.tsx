@@ -233,7 +233,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       </div>
     </div>;
   const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
-    <summary>Stations{direction.count > 0 && <span className="shell-v2-decide-count" title={`${direction.count} open in Direction queue`}>{direction.count}</span>}</summary>{controls}
+    <summary>Stations{direction.count > 0 && <span className="shell-v2-decide-count" title={`${direction.count} open in this project's Direction queue (part of Decide)`}>{direction.count} in Direction</span>}</summary>{controls}
   </details> : controls;
   const panel = tab.id === "direction" ? (
     <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" aria-labelledby="station-tab-direction">

@@ -113,7 +113,7 @@ export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: C
   const gridRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
-    toggle?.setAttribute("aria-label", build ? "Overlord chat" : "Needs you, Bugs and Overlord");
+    toggle?.setAttribute("aria-label", build ? "Overlord chat" : "Decisions, Bugs and Overlord");
   }, [build, center.projectId]);
   const onOpenDecide = openDirectionQueue;
   return <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
