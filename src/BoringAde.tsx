@@ -45,7 +45,8 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
-import { exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
+import { cockpitTrack, exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
+import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
@@ -1349,14 +1350,27 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const registeredExplorationLane = explorationView?.team.lanes.find(lane => lane.id.toLowerCase() === exploration?.laneId);
   const explorationLane = registeredExplorationLane ?? explorationLaneView?.lane;
   const explorationMembers = explorationLaneView?.members ?? [];
-  const explorationLiveState = explorationMembers.some(countsAsNeedsYou) ? "Needs you"
-    : explorationMembers.some(({ kind, agent }) => kind !== "old-lead" && agent.status === "running" && !agent.archivedAt)
-      ? "Running" : null;
-  const validExploration = !!(exploration && explorationView && explorationLane && explorationLane.state !== "removed"
-    && !isHiddenLane(explorationView.team, explorationLane)
-    && (liveTrack || !laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+  const laneState = liveLaneState(explorationMembers);
+  const explorationLiveState = laneState === "Needs you" || laneState === "Running" ? laneState : null;
+  const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+    explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
+    .some(lane => lane.laneId.toLowerCase() === exploration.laneId));
+  const laneVisible = !!explorationLane && explorationLane.state !== "removed" && !!explorationView && !isHiddenLane(explorationView.team, explorationLane);
+  // A legacy inbox lane has no registry entry but the track still lists it under Exploring, so a listed row is selectable.
+  const validExploration = !!(exploration && explorationView && (laneVisible || (!explorationLane && !liveTrack && inExploringList))
+    && (liveTrack || !laneStages || inExploringList));
+  // The card prints the row's own state string (Exploring rows: the row's state; Live rows: liveLaneState). The proposal stage is separate.
+  const selectedLane = (() => {
+    if (!exploration) return null;
+    const entry = liveTrack ? undefined : exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
       explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
-      .some(lane => lane.laneId.toLowerCase() === exploration.laneId)));
+      .find(lane => lane.laneId.toLowerCase() === exploration.laneId);
+    const state = entry?.state ?? (explorationLaneView ? laneState : "Exploring");
+    const known = Object.entries(laneStages ?? {}).find(([team]) => team.toLowerCase() === exploration.projectId)?.[1];
+    const stage = entry?.stage ?? Object.entries(known ?? {}).find(([lane]) => lane.toLowerCase() === exploration.laneId)?.[1]?.stage;
+    const label = stage && stage !== "unknown" ? explorationStages[stage] : null;
+    return { state, stage: label && label !== state ? label : null };
+  })();
   const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
     work.project.toLowerCase() === shellProject.id.toLowerCase() && (work.state === "blocked" || work.state === "active")) : null;
   const selectedWork = exploration ? null : schedulerFeed.status?.work.find(work => work.workId === shellCardId
@@ -1379,6 +1393,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
     if (projectView) openHomeLane(projectView, laneId, boringSidebarModel(projectView, now));
   };
+  // The Selected card names a lane explicitly: RiffBot/Overlord open their own chat, not the Desk's attention/audit-worker routing.
+  const openSelectedLane = (projectId: string, laneId: string) => {
+    const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
+    if (!projectView) return;
+    const lower = laneId.toLowerCase();
+    const core = boringSidebarModel(projectView, now).core;
+    if (lower === "riffbot" || lower === "_riffbot") return pickCore("_riffbot", core.riffbot.agentId, projectView.team.id);
+    if (lower === "overlord" || lower === "_overlord") return pickCore("_overlord", core.overlord.agentId, projectView.team.id);
+    openShellLane(projectId, laneId);
+  };
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
@@ -1395,9 +1419,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
       selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        project={selectedWork ? shellProjectLabel(selectedWork.project) : ""}
-        lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : ""}
-        onOpenLane={() => { if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane); }} />}>
+        stateLabel={selectedWork ? cockpitTrack(schedulerFeed.status, selectedWork.project, []).slots
+          .find(slot => slot.state !== "proposed" && slot.work.workId === selectedWork.workId)?.label : undefined}
+        canOpen={selectedWork ? canOpenShellLane(selectedWork.project, selectedWork.lane)
+          : exploration ? canOpenShellLane(exploration.projectId, exploration.laneId) : true}
+        laneCard={validExploration && selectedLane ? selectedLane : null}
+        project={selectedWork ? shellProjectLabel(selectedWork.project) : validExploration && exploration ? shellProjectLabel(exploration.projectId) : ""}
+        lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : validExploration && exploration ? shellLaneName(exploration.projectId, exploration.laneId) : ""}
+        onOpenLane={() => {
+          if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane);
+          else if (validExploration && exploration) openSelectedLane(exploration.projectId, exploration.laneId);
+        }} />}>
       {content}
     </DecisionDesk.DecisionDeskWorkspace>
   );

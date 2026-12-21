@@ -16,7 +16,7 @@ import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import {
-  applyPlain, cockpitTrack, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
@@ -360,6 +360,11 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   const exploring = parseExploringLaneKey(selected);
+  // Selection follows what the track shows (same trackMode as the track): once Promise slots replace the Live rows without any
+  // scheduled work (a proposal arrived), a selected lane row no longer exists, so its card is dropped.
+  const mode = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
+  const laneRowGone = !!exploring && mode.showSlots && !mode.hasScheduledWork;
+  useEffect(() => { if (laneRowGone) setSelected(null); }, [laneRowGone, setSelected]);
   const selectedLaneId = exploring && exploring.projectId === project?.id.toLowerCase() ? exploring.laneId : null;
   const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}

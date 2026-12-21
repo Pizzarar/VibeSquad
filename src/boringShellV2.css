@@ -635,6 +635,8 @@ html[data-vibe="boring"] .shell-v2-inspector-guidance p { margin-block: 4px 0; c
 }
 html[data-vibe="boring"] .shell-v2-selected-card p { margin: 0 0 8px; color: var(--text-2); }
 html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-state { padding-inline-end: 76px; text-transform: capitalize; }
+html[data-vibe="boring"] .shell-v2-selected-lane-card .shell-v2-card-state { text-transform: none; } /* lane states are display strings ("Needs you"), same as the track row */
+html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-stage { margin: 0 0 4px; color: var(--text-3, var(--text-2)); font-size: var(--t-small, 12px); }
 html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-reference { font-family: var(--mono); }
 html[data-vibe="boring"] .shell-v2-card-actions,
 html[data-vibe="boring"] .shell-v2-taste-actions { display: flex; gap: 6px; flex-wrap: wrap; }
