@@ -3257,6 +3257,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
+        // idea-3109 r16 H1 / r18 H1: request-supplied Lead routing intent is an owner pin only on the owner path (no agent
+        // caller) or from the Squad's Overlord. Resolved once, shared by the pre-failover pin check and the final guard.
+        let leadPinTrustedMemo: Promise<boolean> | null = null;
+        const leadPinTrustedNow = () => (leadPinTrustedMemo ??= (async () => {
+          const c: any = reviewCaller ? await reviewCaller().catch(() => null) : { kind: "owner" };
+          return Boolean(c) && (c.kind !== "agent" || c.overlord === true);
+        })());
         const spawnRoles = requestedProfileName && !profileMatch?.explicit ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
         // (role-route, stakes ladder, failover cheapOnly) would land on gemini-helium / gemini-4-hydrogen-low or Haiku.
@@ -3719,9 +3726,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const fuzzyOnCallerProvider = !callerPm.provider || callerPm.provider === matchedPm.provider;
           // idea-3109 r10b M1: caller model pins on a named profile apply to Lead profiles only; any other named
           // profile (e.g. Worker - Opus) keeps the profile's own model and the field=model override audit.
-          const callerModelOnMatched = matchedProfile.role === "lead" && ownerCallerModel && callerPm.provider === matchedPm.provider &&
-            spawnFamily(matchedProfile.provider, ownerCallerModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
-            !isForeignModel(matchedProfile.provider, ownerCallerModel) ? ownerCallerModel : "";
+          // idea-3109 r18 H1: a staged picker choice (vs.route-override from the handoff drawer) is the owner's Lead pin even
+          // when it equals the saved model; admit it here (owner / Overlord caller only, as the final guard) so failover
+          // judges it by explicit eligibility (manual-only allowed, off refused) instead of dropping it for another family.
+          const overridePm = routeOverride?.model ? splitProviderModel(routeOverride.provider || callerPm.provider, routeOverride.model) : null;
+          const overrideOnMatched = matchedProfile.role === "lead" && !reviewSpawn && overridePm?.model &&
+            (!overridePm.provider || overridePm.provider === matchedPm.provider) && await leadPinTrustedNow()
+            ? migrateProviderModelId(matchedPm.provider, overridePm.model) : "";
+          const leadPinModel = ownerCallerModel || overrideOnMatched;
+          const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (callerPm.provider === matchedPm.provider || overrideOnMatched) &&
+            spawnFamily(matchedProfile.provider, leadPinModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
+            !isForeignModel(matchedProfile.provider, leadPinModel) ? leadPinModel : "";
           // idea-3109 r7/r8 M1: an explicit pin on an `off` model is refused before catalog availability and before
           // failover, never swapped to another family even when the catalog omits that model.
           if (callerModelOnMatched && !legacyReviewPinned && (wasExplicit || fuzzyOnCallerProvider)) {
@@ -3734,7 +3749,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           // idea-3109 r6 M1: an explicit, available model pin on the matched profile's own provider is judged by
           // explicit eligibility, so the automatic stakes-ladder rung cannot fail it over to another family.
-          if (callerModelOnMatched && !unavailableCallerModel) explicitModelPin = callerModelOnMatched;
+          if (callerModelOnMatched && (overrideOnMatched === callerModelOnMatched
+            ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, config.thinkingOptionId) !== null
+            : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
@@ -4131,9 +4148,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-3109 r16 H1: request-supplied routing intent (route override, caller model) counts as an owner pin only on the
         // owner path (no agent caller) or the Squad's Overlord. A Buddy-spawned Lead resolves like an unpinned one.
         const leadGuardOn = (leadSpawn || roleRoute?.route?.role === "lead") && !reviewSpawn;
-        let leadPinCaller: any = { kind: "owner" };
-        if (leadGuardOn && reviewCaller) leadPinCaller = await reviewCaller().catch(() => null);
-        const leadPinTrusted = Boolean(leadPinCaller) && (leadPinCaller.kind !== "agent" || leadPinCaller.overlord === true);
+        const leadPinTrusted = leadGuardOn ? await leadPinTrustedNow() : true;
         const leadOwnerPins = leadPinTrusted ? [routeOverride?.model, ownerCallerModel] : [];
         const leadPinEffort = leadPinTrusted && !derivedFields.includes("thinking") ? String(config.thinkingOptionId ?? "").trim() : "";
         const applyLeadGuard = () => {

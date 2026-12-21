@@ -2253,6 +2253,26 @@ test("idea-3109 r17 H4: a staged picker Hydrogen Medium choice through the real 
   }
 }, HYDROGEN_PROFILES));
 
+// idea-3109 r18 H1 (Review r4 rn-83731d320799): the staged picker's owner pin (vs.route-override) is admitted before the
+// failover decision. Hydrogen Medium saved on Lead - Gemini, all providers active: picking that same model launches it when
+// active or manual-only (explicit picks allowed) and refuses MODEL_DISABLED when off, never a silent Opus.
+test("idea-3109 r18 H1: a staged Hydrogen pick survives failover: active + manual-only launch it, off refuses MODEL_DISABLED", withEnv(async ({ profilesPath }) => {
+  for (const [mode, want] of [["active", `${A}/gemini-4-hydrogen-medium`], ["manual-only", `${A}/gemini-4-hydrogen-medium`], ["off", "refused:MODEL_DISABLED"]]) {
+    const modelModes = mode === "active" ? {} : { "gemini-4-hydrogen-medium": mode };
+    writeFileSync(profilesPath, JSON.stringify({ profiles: HYDROGEN_PROFILES, providers: { modelModes } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      const picked = await r17HandoffRequest({ text: "hi", onSpawned() {}, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", ownerPick: true });
+      assert.equal(await tryPm(h.spawn(picked.config, picked.extra)), want, `mode=${mode}`);
+      // A Buddy caller's same request is no owner pin: never Hydrogen.
+      const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+      assert.doesNotMatch(await tryPm(h.spawnAs(buddy, picked.config, picked.extra)), /hydrogen/, `buddy mode=${mode}`);
+    } finally {
+      h.stop();
+    }
+  }
+}, HYDROGEN_PROFILES));
+
 // idea-3109 r17 H2: the final Lead guard's rewrite is re-checked against Settings. Claude + Codex off, saved Lead - Gemini
 // on Helium (absent from the catalog: its registered fallback is Hydrogen), Neon off: never launch the off Neon.
 const HELIUM_LEAD_GEMINI = { ...HYDROGEN_LEAD_GEMINI, model: "gemini-helium-medium" };
