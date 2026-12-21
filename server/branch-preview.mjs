@@ -550,7 +550,7 @@ export async function useCommitmentForMe(opts = {}) {
         if (current.previewRef !== lockedRef) {
           return { retry: true };
         }
-        return { retry: false, result: await _useCommitmentForMe(opts) };
+        return { retry: false, result: await _useCommitmentForMe(opts, current) };
       }),
     );
     if (!outcome.retry) return outcome.result;
@@ -575,8 +575,8 @@ async function _useCommitmentForMe({
   buildHooks,
   startPreviewFn,
   versionId,
-} = {}) {
-  const commitment = requireReadyCommitment({ teamId, laneId, commitmentId, home });
+} = {}, checkedCommitment = null) {
+  const commitment = checkedCommitment ?? requireReadyCommitment({ teamId, laneId, commitmentId, home });
   const proj = project ?? teamId;
   const playOpts = home ? { homeDir: home } : {};
 

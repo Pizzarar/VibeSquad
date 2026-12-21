@@ -5860,3 +5860,176 @@ test("s2 M1 regression (idea-3109): refresh pruning the currently pinned version
   assert.equal(flipped.pinRestored, true);
   assert.equal(flipped.restoredVersionId, null);
 });
+
+test("s2 R2 H1 regression (idea-3109): Try uses checked snapshot for preview selection and rejects mid-lock ref swap at pin time", async (t) => {
+  const f = makeRepoFixture(t);
+  git(f.repo, "checkout", "-q", "-b", "feat/k5-b");
+  const branchBSha = commit(f.repo, "b2.txt", "branch-b", "branch b");
+  git(f.repo, "checkout", "-q", "feat/k5-try");
+
+  const previewA = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  const previewB = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-b",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-try", repoRoot: f.repo, root: f.scratch, home: f.home }));
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-b", repoRoot: f.repo, root: f.scratch, home: f.home }));
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Ref swap between lock check and selection",
+    sourceMsgId: "msg-s2-r2-h1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  // Simulate a concurrent revision changing previewRef A -> B right after the lock-time check
+  // and before _useCommitmentForMe runs.
+  const ledgerFile = commitmentLedgerPath({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  let teamIdReads = 0;
+  const opts = {
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  };
+  Object.defineProperty(opts, "teamId", {
+    enumerable: true,
+    get() {
+      teamIdReads += 1;
+      // 1: project fallback, 2: outer requireReadyCommitment, 3: inner requireReadyCommitment under ref A lock,
+      // 4: _useCommitmentForMe destructuring (between lock check and preview selection).
+      if (teamIdReads === 4) {
+        const doc = JSON.parse(readFileSync(ledgerFile, "utf8"));
+        const rec = doc.commitments.find((x) => x.id === c.id);
+        rec.revision = 2;
+        rec.buildRevision = 2;
+        rec.previewRef = "feat/k5-b";
+        rec.sha = branchBSha;
+        writeFileSync(ledgerFile, JSON.stringify(doc, null, 2));
+      }
+      return "vibesquad";
+    },
+  });
+
+  await assert.rejects(
+    () => useCommitmentForMe(opts),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.REVISION_MISMATCH,
+  );
+  assert.notEqual(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, previewB.versionId);
+  assert.notEqual(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, previewA.versionId);
+});
+
+test("s2 R2 M1 regression (idea-3109): Flip back unpins when caller saved previousVersionId was pruned after Try", async (t) => {
+  const f = makeRepoFixture(t);
+  git(f.repo, "checkout", "-q", "-b", "feat/k5-b");
+  const branchBSha = commit(f.repo, "b3.txt", "branch-b", "branch b");
+  git(f.repo, "checkout", "-q", "feat/k5-try");
+
+  const previewA = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  const previewB = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-b",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-try", repoRoot: f.repo, root: f.scratch, home: f.home }));
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-b", repoRoot: f.repo, root: f.scratch, home: f.home }));
+
+  // Pin previewA as ordinary pin before Try on previewB.
+  await pinJudgingSession("vibesquad", previewA.versionId, { homeDir: f.home });
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Undo target pruned after Try",
+    sourceMsgId: "msg-s2-r2-m1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-b",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-b" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: branchBSha,
+    sha: branchBSha,
+    previewRef: "feat/k5-b",
+    buildSource: "preview",
+  });
+
+  const tried = await useCommitmentForMe({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  });
+  assert.equal(tried.versionId, previewB.versionId);
+  assert.equal(tried.previousPinnedVersionId, previewA.versionId);
+
+  // Refresh previewA on a new commit -> prunes previewA.versionId.
+  commit(f.repo, "a2.txt", "next", "advance previewA");
+  await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    refresh: true,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+
+  // Flip back passing the caller's saved (now pruned) previousPinnedVersionId must unpin cleanly instead of failing VERSION_NOT_READY.
+  const flipped = await flipBackCommitment({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    previousVersionId: tried.previousPinnedVersionId,
+    expectedVersionId: tried.versionId,
+    expectedTryOpId: tried.tryOpId,
+    expectedPreviewId: tried.previewId,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+  });
+  assert.equal(flipped.pinRestored, true);
+  assert.equal(flipped.restoredVersionId, null);
+  assert.equal(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, null);
+});

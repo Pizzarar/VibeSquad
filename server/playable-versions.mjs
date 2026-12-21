@@ -348,7 +348,15 @@ export function restoreJudgingPinIfMatch(
         cleanPrevious = null;
       }
     }
-    const target = cleanPrevious ? readyVersion(store, cleanPrevious).versionId : null;
+    let target = null;
+    if (cleanPrevious) {
+      const prevVer = findVersion(store, cleanPrevious);
+      if (prevVer?.status === "ready") {
+        target = prevVer.versionId;
+      } else if (prevVer && prevVer.status !== "pruned") {
+        target = readyVersion(store, cleanPrevious).versionId;
+      }
+    }
     const session = setPin(store, target);
     if (target && target === currentPinned) {
       session.pinnedTryOpId = null;
