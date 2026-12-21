@@ -112,8 +112,20 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
           transcript: document.querySelector(".shell-v2-right-stack .timeline").getBoundingClientRect().height }));
         assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail`);
         assert.equal(await page.getByTestId("decision-sticky-stack").count(), 0);
+        // The Needs you list has visible rows (at least two folded rows, about 80px), not just a header.
+        const list = await rail.getByRole("list", { name: "Open decisions" }).evaluate(ul => { const body = ul.parentElement.getBoundingClientRect();
+          return { body: body.height, rows: [...ul.children].filter(li => { const r = li.getBoundingClientRect(), b = ul.parentElement.getBoundingClientRect();
+            return r.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; }).length }; });
+        assert.ok(list.body >= 80, `${name}: Needs you list is ${list.body}px tall`);
+        assert.ok(list.rows >= 2, `${name}: ${list.rows} Needs you rows fully visible`);
+        if (name === "build") {
+          const strip = page.getByTestId("shell-v2-build-timeline");
+          await strip.waitFor();
+          assert.equal(await strip.getByText("Needs you", { exact: true }).count(), 3, "strip shows a generic Needs you label per gated decision");
+          assert.equal(await strip.getByText(chatAsk).count() + await strip.getByText(items[0].ask).count(), 0, "strip does not repeat the asks");
+        }
         for (const ask of [chatAsk, items[0].ask, items[1].ask]) {
-          const n = await page.getByText(ask, { exact: true }).evaluateAll(els => els.filter(e => e.getClientRects().length && !e.closest(".shell-v2-build-timeline")).length);
+          const n = await page.getByText(ask, { exact: true }).evaluateAll(els => els.filter(e => e.getClientRects().length).length);
           assert.equal(n, 1, `${name}: "${ask}" shown ${n} times`);
         }
         if (name === "build") assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);

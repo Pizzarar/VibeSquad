@@ -209,17 +209,23 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] {
     display: flex;
     flex-direction: column;
-    flex: 0 1 auto;
-    min-height: 0;
-    max-height: 22%;
+    flex: none;
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] { flex: none; max-height: 26%; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] { max-height: 62%; }
+  /* The list keeps room for two folded rows (about 80px) and scrolls past that; the chat takes what is left. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > .shell-v2-right-disclosure-body:not([hidden]) {
-    flex: 1 1 auto;
+    flex: none;
     min-height: 0;
-    max-height: none;
     overflow: auto;
+    overscroll-behavior: contain;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: max(88px, 17dvh);
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: 52dvh;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: 72px;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel {
     display: flex;

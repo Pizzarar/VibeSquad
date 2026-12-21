@@ -6,9 +6,12 @@ import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logi
 import { rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
+import { revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
+/** Gated nodes the rail's Needs you already lists (decisions, blocked promises, proposals): the strip says "Needs you", never the ask. */
+const railOwnsNode = (node: BuildFlowNode) => /^(decision|blocked|proposal):/.test(node.id);
 
 export type BuildFlowState = "active" | "queued" | "gated";
 export type BuildFlowNode = {
@@ -282,18 +285,23 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
       </div>
     </header>
     {model.nodes.length ? <ol ref={flowRef} className="shell-v2-build-flow" aria-label="Gated, active and queued slices">
-      {model.nodes.map(node => <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
-        <button type="button" title={`${node.laneName} · ${node.title} · ${node.label}`}
-          aria-label={node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
-          onClick={() => node.state === "gated" ? onOpenDecide() : onOpenLane(node.laneId)}>
+      {model.nodes.map(node => {
+        const rail = railOwnsNode(node);
+        const title = rail ? "Needs you" : node.title;
+        return <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
+        <button type="button" title={rail ? `${node.laneName} · Needs you — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
+          aria-label={rail ? `${node.laneName} · Needs you · Gated — open in the right rail`
+            : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+          onClick={() => rail ? revealRailNeedsYou() : node.state === "gated" ? onOpenDecide() : onOpenLane(node.laneId)}>
           {node.state === "gated" ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">
             <span className="shell-v2-build-node-lane">{node.laneName}</span>
-            <strong>{node.title}</strong>
+            <strong>{title}</strong>
           </span>
           <span className="shell-v2-build-node-state">{node.label}</span>
         </button>
-      </li>)}
+      </li>;
+      })}
     </ol> : <div className="shell-v2-build-flow-empty">
       <span>{model.loading ? "No scheduler snapshot yet." : "No active, queued, or gated slices."}</span>
     </div>}
