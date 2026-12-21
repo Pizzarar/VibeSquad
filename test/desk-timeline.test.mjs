@@ -14,6 +14,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const browserSkip = browserSkipReason({ pw, exe });
 const shotsDir = process.env.TIMELINE_SHOTS_DIR;
+const shotsOut = process.env.T2B_SHOTS_DIR;
 const mockPath = process.env.TIMELINE_MOCK_PATH;
 
 async function loadTimelineModule() {
@@ -566,4 +567,163 @@ test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMor
   assert.equal(runner.active.length, 0, "marked running in a task file is not Active");
   assert.equal(runner.coming.find(i => i.title === "Agy split reply").state, "running");
   assert.equal(board.totals.active, 0);
+});
+
+// ---- T2b board, in a real browser ----
+const boardInit = (extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");${extra}`;
+const boardStatus = {
+  projects: { vibesquad: { waveNumber: 3, kickoffCount: 3 } },
+  work: [
+    ...work.filter(w => w.workId !== "timeline"),
+    { project: "vibesquad", workId: "ghost-run", state: "active", lane: "track", nextAction: "Open attempt only",
+      dispatch: { attempts: [{ agentId: "nobody", profile: "Implement", ts: new Date(Date.now() - 6 * 60_000).toISOString() }] } },
+  ],
+  promises: [{ project: "vibesquad", lane: "vibesquad", proposalId: "prop-a906b5d9", title: "Honor manual model picks with quota left", revision: 2,
+    authorizedAt: "2026-12-17T11:49:51.915Z", kind: "deliver", spendingLimit: { maxUnits: 2 }, deadlineAt: null, state: "awaiting-start", workIds: [] }],
+  laneNext: {
+    "vibesquad/own-daemon": [{ id: "own-1-seam", goal: "AgentBackend seam + PaseoBackend, no behaviour change", status: "todo" }],
+    "vibesquad/runner-pilot": [{ id: "unit-run-agy-split-reply", goal: "Agy split reply", status: "running" }],
+  },
+  laneBlocked: { "vibesquad/shell": [{ id: "sh1", goal: "Dock rework", reason: "waits on owner budget", needsOwner: true }, { id: "sh2", goal: "Splitters" }] },
+  laneBlockedTotal: { "vibesquad/shell": 6 },
+};
+const boardRoutes = (status = boardStatus) => [
+  ["**/api/teams", route => route.fulfill({ json: registry })],
+  ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: status })],
+  ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+  ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } })],
+];
+async function openBoard(openPage, baseUrl, { status, viewport = { width: 1920, height: 1080 }, theme = "dark", init = "", routes } = {}) {
+  const { page } = await openPage({
+    url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
+    contextOptions: { viewport, colorScheme: theme }, initScript: boardInit(init), routeHandlers: routes ?? boardRoutes(status), defaultTimeout: 10_000,
+  });
+  const board = page.getByTestId("timeline-board");
+  await board.waitFor();
+  return { page, board };
+}
+const inView = async (page, locator) => locator.evaluate(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; });
+
+test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, quiet fold, Ask about this", { timeout: 120_000, skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page, board } = await openBoard(openPage, baseUrl);
+    const tile = name => board.locator(`.tb-tile[data-bucket="${name}"]`);
+    // Roster running agents count as Active; the open dispatch attempt with nobody running is shown as such and never makes an agent.
+    assert.ok(Number(await tile("active").locator("b").innerText()) >= 1);
+    const ghost = board.locator('[data-item^="work:"]', { hasText: "Open attempt only" });
+    assert.match(await ghost.innerText(), /no agent running/);
+    assert.equal(await ghost.getAttribute("data-kind"), "noagent");
+    assert.match(await ghost.innerText(), /^(BUILD|REVIEW)/, "role tag still shows");
+    // Coming comes from promises and laneNext, and a unit marked running stays there.
+    assert.ok(await board.getByText("Honor manual model picks with quota left").first().isVisible());
+    const marked = board.locator(".tb-it", { hasText: "Agy split reply" });
+    assert.equal(await marked.getAttribute("data-bucket"), "coming");
+    assert.match(await marked.innerText(), /marked running, no agent confirmed/);
+    assert.equal(await board.getByTestId("timeline-coming-empty").count(), 0);
+    // Blocked: reason in words, needs-you tag, and "+N more blocked" is on screen.
+    assert.match(await board.locator(".tb-it", { hasText: "Dock rework" }).innerText(), /waits on owner budget[\s\S]*needs you/);
+    const more = board.locator(".tb-more", { hasText: "+4 more blocked" });
+    await more.scrollIntoViewIfNeeded();
+    assert.ok(await inView(page, more), "+N more blocked is visible on screen");
+    assert.match(await tile("blocked").innerText(), /4 more not listed/);
+    // Count tile filter on, then off.
+    const lanesBefore = await board.locator(".tb-lane").count();
+    await tile("blocked").click();
+    assert.equal(await tile("blocked").getAttribute("aria-pressed"), "true");
+    assert.equal(await board.locator('.tb-it[data-bucket="active"], .tb-it[data-bucket="coming"]').count(), 0);
+    assert.ok(await board.locator(".tb-lane").count() < lanesBefore);
+    await tile("blocked").click();
+    assert.equal(await tile("blocked").getAttribute("aria-pressed"), "false");
+    assert.equal(await board.locator(".tb-lane").count(), lanesBefore);
+    // Quiet fold: closed by default, remembered after a reload.
+    const fold = board.locator(".tb-quiet > button");
+    assert.equal(await fold.getAttribute("aria-expanded"), "false");
+    await fold.click();
+    assert.equal(await board.locator(".tb-quiet ul").isVisible(), true);
+    await page.reload();
+    await board.waitFor();
+    assert.equal(await board.locator(".tb-quiet > button").getAttribute("aria-expanded"), "true");
+    // Board / Waves toggle is remembered.
+    const station = page.getByTestId("shell-v2-timeline");
+    await station.getByRole("button", { name: "Waves", exact: true }).click();
+    await station.locator(".tl-top").waitFor();
+    assert.equal(await board.count(), 0);
+    await page.reload();
+    await station.locator(".tl-top").waitFor();
+    await station.getByRole("button", { name: "Board", exact: true }).click();
+    await board.waitFor();
+    await page.reload();
+    await board.waitFor();
+    // Ask about this prefills the Overlord draft, focuses it, and never sends.
+    await board.locator(".tb-it", { hasText: "Dock rework" }).click();
+    let sent = 0;
+    page.on("websocket", ws => ws.on("framesent", f => { if (/send_agent_message|sendMessage/i.test(String(f.payload))) sent++; }));
+    await board.getByRole("button", { name: "Ask about this", exact: true }).click();
+    await page.getByText("Added to the Overlord chat draft. Nothing was sent.").waitFor();
+    const draft = page.getByPlaceholder("Steer Overlord");
+    assert.match(await draft.inputValue(), /Dock rework \(lane .*Blocked · reason: waits on owner budget/);
+    assert.equal(await draft.evaluate(el => el === document.activeElement), true, "cursor is in the draft");
+    assert.equal(sent, 0, "nothing was sent");
+  });
+});
+
+test("Board: empty feed, failed feed keeping the last good data, no data yet, Coming with no data says so", { timeout: 120_000, skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    // Empty feed: roster work only, and Coming says plainly why it is empty.
+    const empty = await openBoard(openPage, baseUrl, { status: { projects: {}, work: [] } });
+    await empty.board.getByTestId("timeline-coming-empty").waitFor();
+    assert.match(await empty.board.getByTestId("timeline-coming-empty").innerText(), /feed lists no promises/);
+    assert.match(await empty.board.locator('.tb-tile[data-bucket="coming"]').innerText(), /nothing queued in the feed yet/);
+    assert.equal(await empty.board.locator(".tb-notice").count(), 0);
+    await empty.board.locator('.tb-tile[data-bucket="coming"]').click();
+    assert.match(await empty.board.locator(".tb-empty").innerText(), /Nothing is listed as coming yet/);
+    // Failed first load: dashes and a clear statement, never zeros.
+    const down = await openBoard(openPage, baseUrl, { routes: boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r) });
+    await down.board.locator(".tb-notice").waitFor();
+    assert.equal(await down.board.locator('.tb-tile[data-bucket="active"] b').innerText(), "—");
+    assert.match(await down.board.locator(".tb-notice").innerText(), /not an empty project/);
+    assert.equal(await down.board.locator(".tb-lane").count(), 0);
+    // Failed refresh after a good load: the last good data stays, with a notice and Retry.
+    let fail = false;
+    const flaky = boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: boardStatus })] : r);
+    const good = await openBoard(openPage, baseUrl, { routes: flaky });
+    await good.board.getByText("Dock rework").waitFor();
+    fail = true;
+    await good.page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await good.board.locator(".tb-notice").waitFor();
+    assert.match(await good.board.locator(".tb-notice").innerText(), /Showing the last good data, loaded/);
+    assert.ok(await good.board.getByText("Dock rework").isVisible(), "last good data stays on screen");
+    assert.notEqual(await good.board.locator('.tb-tile[data-bucket="blocked"] b').innerText(), "—");
+    fail = false;
+    await good.board.locator(".tb-notice").getByRole("button", { name: "Retry" }).click();
+    await good.board.locator(".tb-notice").waitFor({ state: "detached" });
+  });
+});
+
+test("Board: 40 lanes with very long names stay inside the page at 1440 and 840 wide (the shell hides the station below that; 320 is checked on the bare component), light and dark", { timeout: 150_000, skip: browserSkip }, async t => {
+  const longName = n => `Lane ${n} with an extremely long name that keeps going ${"and going ".repeat(6)}`;
+  const lanes = Array.from({ length: 40 }, (_, i) => ({ id: `l${i}`, name: longName(i) }));
+  const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...lanes] } : tm) };
+  const status = { projects: {}, work: lanes.map((l, i) => ({ project: "vibesquad", workId: `w${i}`, lane: l.id, state: i % 3 ? "queued" : "blocked", waveNumber: 1,
+    nextAction: `A very long unit title ${i} ${"that must clip with an ellipsis ".repeat(4)}`, blockReason: i % 3 ? undefined : "x".repeat(300) })) };
+  const routes = boardRoutes(status).map(r => r[0].endsWith("/api/teams") ? [r[0], route => route.fulfill({ json: reg })] : r);
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const [width, height, theme] of [[1440, 900, "dark"], [840, 900, "light"]]) {
+      const { page, board } = await openBoard(openPage, baseUrl, { routes, viewport: { width, height }, theme });
+      await board.locator(".tb-lane").first().waitFor();
+      assert.ok(await board.locator(".tb-lane").count() >= 40, `${width}: every lane is listed`);
+      const over = await page.evaluate(() => {
+        const bad = [];
+        for (const el of document.querySelectorAll(".tb-lane, .tb-it, .tb-tile, .tb-name")) {
+          const r = el.getBoundingClientRect(), p = el.closest(".tb").getBoundingClientRect();
+          if (r.right > p.right + 1 || r.left < p.left - 1) bad.push(`${el.className}:${Math.round(r.left)}-${Math.round(r.right)} vs ${Math.round(p.left)}-${Math.round(p.right)}`);
+        }
+        return bad.slice(0, 5);
+      });
+      assert.deepEqual(over, [], `${width}px ${theme}: nothing leaves the board`);
+      const docOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      assert.ok(docOverflow <= 1, `${width}px: no sideways page scroll (${docOverflow})`);
+      if (shotsOut) await page.screenshot({ path: join(shotsOut, `board-40lanes-${width}-${theme}.png`) });
+    }
+  });
 });

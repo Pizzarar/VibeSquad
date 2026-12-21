@@ -638,7 +638,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
     setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
     const started = Date.now();
     const tick = () => {
-      const box = document.querySelector<HTMLTextAreaElement>(`.pane-slot[data-agent="${CSS.escape(overlord.id)}"] .composer textarea`);
+      // The docked right-hand chat (where the Overlord draft lives), or the agent's own pane when it is open.
+      const box = document.querySelector<HTMLTextAreaElement>(`.pane-slot[data-agent="${CSS.escape(overlord.id)}"] .composer textarea`)
+        ?? document.querySelector<HTMLTextAreaElement>(".shell-v2-right-chat-panel .composer textarea");
       if (box && box.offsetParent !== null) { box.focus({ preventScroll: true }); return; }
       if (Date.now() - started < 1500) window.setTimeout(tick, 50);
     };
