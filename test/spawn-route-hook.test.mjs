@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import { probeModelLists, clearModelProbeCache } from "../server/providers-catalog.mjs";
 import { modelProbeCache } from "../server/model-advertisements.mjs";
 import { inspectSpawn, routingFixture } from "./fixtures/inspect-spawn.mjs";

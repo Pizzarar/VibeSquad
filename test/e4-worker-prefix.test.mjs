@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "6301b7122f05edd5ede950e9730c5d3309375fae9bea4d33d142f8bcd7a936a2");
+  assert.equal(hash.digest("hex"), "d24d36047881813f9fb3c720c4db8c2c000390d6a030db9981ea893d825eb392"); // idea-3109: pack order only (Lead - Claude/Opus now first); per-profile prompts byte-identical to 94202ef7
 });
 
 const eligible = {
