@@ -152,6 +152,7 @@ import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } 
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
+import { leadHydrogenGuard } from "../lead-model-guard.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, reportsFailure, reviewTurnText, reviewVerdict, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
@@ -3201,6 +3202,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let routeLane = callerLane || env?.VS_LANE || "";
         let profileMatch = matchStoredProfile(profileHint, provider, title, explicitRole || titleRole || "worker", undefined, routeLane);
         let matchedProfile = profileMatch?.profile ?? null;
+        /** The saved profile model before failover / stakes rewrites (idea-3109 r14: never an owner pin by itself). */
+        const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, matchedProfile?.model ?? "");
 
         st.mark("match-profile");
         slots.refresh();
@@ -4281,6 +4284,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // idea-3109 r14 H1: the one resolver check for Lead / One Chat (every entry point lands here: Start Overlord desktop
+        // and phone, handoff and One Chat successors, role names, stakes=mechanical). gemini-4-hydrogen-* launches only on an
+        // explicit owner pin: a route override, or a caller model that is not just the saved profile's own model.
+        const leadSpawn = [explicitRole, titleRole, role, matchedProfile?.role, roleRoute?.route?.role, legacyProfileRole(requestedProfileName)?.role]
+          .includes("lead");
+        const hydrogenFix = leadHydrogenGuard({
+          lead: leadSpawn && !reviewSpawn,
+          model: next.model,
+          ownerPins: [routeOverride?.model, rawCallerModel && rawCallerModel !== savedProfileModel ? rawCallerModel : ""],
+        });
+        if (hydrogenFix) {
+          next.model = hydrogenFix.model;
+          next.thinkingOptionId = hydrogenFix.effort;
+          changed = true;
+        }
         const launch = splitProviderModel(next.provider ?? provider, next.model);
         const launchModel = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model
           ? availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: Object.keys(readCappedProviderMap()), routingModes: readRoutingModes() })

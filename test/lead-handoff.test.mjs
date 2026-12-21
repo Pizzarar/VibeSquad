@@ -107,7 +107,7 @@ function makeTempEnv() {
   };
 }
 
-test("Lead handoff uses Codex Astra medium (medium-all) for named and role profiles when Gemini and Claude are blocked", (t) => {
+test("Lead handoff uses Codex Sol medium (medium-all, idea-3109) for named and role profiles when Gemini and Claude are blocked", (t) => {
   const { profilesPath, cleanup } = makeTempEnv();
   t.after(cleanup);
   const stored = JSON.parse(readFileSync(profilesPath, "utf8"));
@@ -129,6 +129,18 @@ test("Lead handoff uses Codex Astra medium (medium-all) for named and role profi
       });
       assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "medium"]);
     }
+  }
+});
+
+// idea-3109 r14 H2: a successor with no profile label (or the bare role name) takes the default chain Opus -> Sol -> Neon
+// with every provider enabled, whatever provider the predecessor ran on.
+test("idea-3109 r14 H2: successor handoff from a Gemini or Codex predecessor with no profile label lands on Lead - Claude", (t) => {
+  const { profilesPath, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const noDisk = { cappedProviders: [], cappedProvidersPath: join(dirname(profilesPath), "no-caps.json") };
+  for (const [provider, model] of [["antigravity-cli", "gemini-4-neon"], ["antigravity-cli", "gemini-4-hydrogen-medium"], ["codex", "gpt-6.2-sol"]]) {
+    const { profileName, spawnCfg } = resolveLeadProfile({ provider, model, labels: { role: "lead", lane: "site-polish" } }, profilesPath, noDisk);
+    assert.deepEqual([profileName, spawnCfg.provider, spawnCfg.model], ["Lead - Claude", "claude", "claude-opus-5-5"], `${provider}/${model}`);
   }
 });
 

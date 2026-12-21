@@ -1,7 +1,7 @@
 import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): the pure zone→agent mapping. RiffBot is the hub Buddy (left),
 // the Overlord is the hub lead (right). No React here so it is unit-testable under node.
-import { coordinatorProviderId, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices.ts";
+import { coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices.ts";
 import type { ProfilesState } from "./profiles.ts";
 import { dormantBuddyId, hubPinForSquad, type Pin } from "./pins.ts";
 import { isCssColor, poseFor, type FaceBot, type FaceMode, type FacesModel, type Pose } from "./squadFloorLogic.ts";
@@ -89,7 +89,9 @@ export function overlordProfile(view: TeamView, state: Pick<ProfilesState, "prof
   const saved = (prev?.agent.labels as Record<string, string> | undefined)?.profile;
   const preferred = override ?? inheritedCoordinatorProfile("lead", lane, saved ?? "");
   const choices = coordinatorSwitchChoices(state, "lead", lane, preferred);
-  return selectCoordinator(choices, preferred, prev ? coordinatorProviderId(prev.agent.provider) : undefined)?.profile;
+  // idea-3109 r14 H2: Resume takes the predecessor's saved profile label, else the default Lead chain (Opus -> Sol -> Neon),
+  // same as a fresh Start Overlord; the predecessor's provider never steers it.
+  return selectCoordinator(choices, preferred)?.profile;
 }
 
 const spinning = new Map<string, Promise<string>>();

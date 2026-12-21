@@ -988,7 +988,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   if (requested) validateLeadProfile(requested, profilesPath);
   const oldLabels = oldLead?.labels ?? {};
   const profileOpts = { profilesPath, lane };
-  const fallback = defaultCoordinatorProfile("lead", oldLead?.provider, profileOpts);
+  // idea-3109 r14 H2: an unlabelled successor takes the default Lead chain (Opus -> Sol -> Neon), never the predecessor's provider.
+  const fallback = defaultCoordinatorProfile("lead", undefined, profileOpts);
   const fallbackProfileName = (fallback?.custom ? fallback.id : fallback?.name) ?? "lead";
   // G2 r1 (L2): a failed-over lead carries the profile it was meant to run (FAILOVER_FROM_LABEL); the next handoff asks
   // for that one again, so the lane returns to it once its quota is back instead of staying on the counterpart.

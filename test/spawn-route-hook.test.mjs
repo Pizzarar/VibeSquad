@@ -1815,3 +1815,108 @@ test("idea-3109 r13 H2: Lead with stakes=mechanical and no pin never lands on ge
     clearModelProbeCache();
   }
 }));
+
+// idea-3109 r14 H1: one resolver guard keeps Lead / One Chat off gemini-4-hydrogen-* whatever the saved profile carries.
+// The saved Lead - Gemini below differs from the shipped one in modeId, so the cosmetic profile migration skips it
+// (r12/r13/r14 leaks: notes, mode, name case); only the resolver guard keeps the launch on Neon.
+const HYDROGEN_LEAD_GEMINI = { name: "Lead - Gemini", role: "lead", provider: A, model: "gemini-4-hydrogen-medium", modeId: "default", thinkingOptionId: "medium", notes: "my notes" };
+const HYDROGEN_PROFILES = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), HYDROGEN_LEAD_GEMINI];
+const GUARD_CAPS = [C, "codex"];
+const guardHubView = (members = []) => ({
+  team: { id: "vibesquad", name: "VibeSquad", color: "#fff", lanes: [] },
+  lanes: [],
+  members: [{
+    agent: { id: "buddy", title: "buddy", status: "idle", updatedAt: "2026-12-21T00:00:00Z", archivedAt: null, labels: { lane: "vibesquad" }, createdAt: "2026-12-21T00:00:00Z", cwd: CWD },
+    attention: null, kind: "brainstorm", agentType: "brainstorm", laneId: "vibesquad",
+  }, ...members],
+});
+const guardState = async (disabledIds = []) => {
+  const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  return { profiles: HYDROGEN_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: disabledIds.includes(p.id) })) };
+};
+async function overlordLaunch(h, view, profile) {
+  let out;
+  await spinUpOverlord(view, {
+    profile,
+    spawn: async (req) => {
+      const { labels, prompt: _p, approvalPolicy: _a, sandbox: _s, shareMcp: _m, ...config } = req;
+      out = await h.spawn(config, { labels, env: spawnEnvFor(labels, req.provider) });
+      return { id: "overlord" };
+    },
+  });
+  return out;
+}
+
+test("idea-3109 r14 guard: desktop Start Overlord on a saved Hydrogen Lead - Gemini launches gemini-4-neon", withEnv(async () => {
+  const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+  const view = guardHubView();
+  const profile = overlordProfile(view, await guardState(GUARD_CAPS));
+  assert.equal(profile?.model, "gemini-4-hydrogen-medium", "desktop picks the saved Gemini Lead");
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await overlordLaunch(h, view, profile);
+    assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r14 guard: phone Start Overlord (onSpinUpOverlord(view), shared overlordProfile) on a saved Hydrogen Lead - Gemini launches gemini-4-neon", withEnv(async () => {
+  const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+  const { coordinatorSwitchChoices, selectCoordinator } = await import("../src/coordinatorChoices.ts");
+  const state = await guardState(GUARD_CAPS);
+  const view = guardHubView();
+  // The phone's old Buddy-provider pick (coordinatorChoices) lands on the same saved Hydrogen profile.
+  assert.equal(selectCoordinator(coordinatorSwitchChoices(state, "lead", "vibesquad"), undefined, A)?.profile.model, "gemini-4-hydrogen-medium");
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await overlordLaunch(h, view, overlordProfile(view, state));
+    assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+for (const [name, lane] of [["One Chat successor", "vibesquad"], ["lead handoff", "site-polish"]]) {
+  test(`idea-3109 r14 guard: ${name} from a saved Hydrogen Lead - Gemini launches gemini-4-neon`, withEnv(async ({ profilesPath }) => {
+    const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json") };
+    const oldLead = { provider: A, model: "gemini-4-hydrogen-medium", labels: { profile: "Lead - Gemini", role: "lead", lane } };
+    const { profileName, spawnCfg } = resolveLeadProfile(oldLead, profilesPath, { ...noDisk, cappedProviders: GUARD_CAPS, lane });
+    const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+    try {
+      const env = { VS_ROLE: "lead", VS_PROFILE: profileName };
+      const out = await h.spawn(
+        { provider: spawnCfg.provider, model: spawnCfg.model, modeId: spawnCfg.modeId, thinkingOptionId: spawnCfg.thinkingOptionId, title: "★ Successor" },
+        { env, labels: LABELS(profileName, { role: "lead", lane }) },
+      );
+      assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`);
+    } finally {
+      h.stop();
+    }
+  }, HYDROGEN_PROFILES));
+}
+
+test("idea-3109 r14 guard: Lead with stakes=mechanical on a saved Hydrogen Lead - Gemini launches gemini-4-neon", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const profile of ["Lead - Gemini", "Lead - Claude", "lead"]) {
+      const out = await h.spawn({}, { labels: LABELS(profile, { role: "lead", stakes: "mechanical" }) });
+      assert.equal(`${out.config.provider}/${out.config.model}`, `${A}/gemini-4-neon`, profile);
+    }
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r14 guard: an explicit owner Hydrogen pin on a Lead keeps Hydrogen; Pre-check keeps hydrogen-low", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const pinned = await h.spawn({ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" },
+      { labels: LABELS("Lead - Gemini", { role: "lead", [ROUTE_OVERRIDE_LABEL]: `provider=${A} model=gemini-4-hydrogen-medium` }) });
+    assert.equal(pinned.config.model, "gemini-4-hydrogen-medium");
+    const pre = await h.spawn({}, { labels: LABELS("Pre-check", { stakes: "normal" }) });
+    assert.equal(`${pre.config.provider}/${pre.config.model}`, `${A}/gemini-4-hydrogen-low`);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));

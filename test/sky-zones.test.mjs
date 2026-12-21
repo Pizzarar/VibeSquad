@@ -340,9 +340,13 @@ test("O3-fix: cwd comes only from the hub lane; never a feature-lane member", as
   assert.equal(req.cwd, "C:/hub-wt");
 });
 
-test("O3-fix: profile falls back on the previous lead's provider like HandoffModal", () => {
+test("idea-3109 r14 H2: Resume Overlord with no profile label takes the default chain (Opus -> Sol -> Neon), not the predecessor's provider", () => {
   const prev = (provider) => ({ ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", provider, labels: { lane: "sq1" } } });
-  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("antigravity-cli")])), "Lead - Gemini");
+  const all = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: false })) };
+  for (const provider of ["antigravity-cli", "codex", "claude"]) {
+    assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev(provider)])), "Lead - Claude", provider);
+    assert.equal(overlordProfile(view([member("buddy", "brainstorm"), prev(provider)]), all)?.name, "Lead - Claude", `${provider} all enabled`);
+  }
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("claude")])), "Lead - Claude");
   // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord picks Lead - Claude (claude-opus-5-5), never Sonnet.
   const fresh = overlordProfile(view([member("buddy", "brainstorm")]), profileState);
