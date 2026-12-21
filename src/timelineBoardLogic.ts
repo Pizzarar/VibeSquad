@@ -8,7 +8,7 @@ import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./te
 export type BoardBucket = "active" | "blocked" | "coming";
 /** building / review are workers; lead and buddy are chat agents and must not be shown as "building". */
 export type BoardRole = "building" | "review" | "lead" | "buddy";
-export type BoardSource = "agent" | "work" | "promise" | "proposal" | "laneNext";
+export type BoardSource = "agent" | "work" | "promise" | "proposal" | "laneNext" | "laneBlocked";
 export type BoardWaitsOn = "owner" | "other";
 export const NO_REASON_RECORDED = "No reason recorded";
 /** Group for work whose lane is empty, so totals do not understate real work. */
@@ -24,6 +24,8 @@ export type BoardItem = {
   agentId?: string;
   /** When the agent's current turn started, only when the roster has it. */
   startedAt?: string;
+  /** When the server dispatched the open attempt (dispatch attempt ts). Not a turn start; absent when the feed has no ts. */
+  dispatchedAt?: string;
   /** Roster agent creation time. Not a "running for" time: never show it as one. */
   createdAt?: string;
   workId?: string;
@@ -48,6 +50,8 @@ export type BoardLane = {
   blocked: BoardItem[];
   coming: BoardItem[];
   recentlyFinished: BoardFinished[];
+  /** Blocked units the feed counted (laneBlockedTotal) but did not list because its list is capped. */
+  blockedMore: number;
   /** All three lists empty. */
   quiet: boolean;
 };
@@ -82,6 +86,14 @@ function holdReason(w: SchedulerWork, state: "held" | "parked"): string {
   return summary === "hold" || summary === "park" ? "" : summary;
 }
 
+/** The last dispatch attempt that has no outcome yet. */
+function openAttempt(work: SchedulerWork) {
+  const attempts = Array.isArray(work.dispatch?.attempts) ? work.dispatch!.attempts!.filter(Boolean) : [];
+  const last = attempts.at(-1);
+  return last && !last.outcome ? last : null;
+}
+const stamp = (w: SchedulerWork) => clean(openAttempt(w)?.ts) || undefined;
+
 /** The agent a scheduler card names: the last dispatch attempt that has no outcome yet. */
 function namedAgent(work: SchedulerWork): string | null {
   const attempts = Array.isArray(work.dispatch?.attempts) ? work.dispatch!.attempts!.filter(Boolean) : [];
@@ -101,7 +113,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     const key = id.toLowerCase();
     let found = lanes.get(key);
     if (!found) {
-      found = { laneId: id, name: name || id, inRoster, active: [], blocked: [], coming: [], recentlyFinished: [], quiet: true };
+      found = { laneId: id, name: name || id, inRoster, active: [], blocked: [], coming: [], recentlyFinished: [], blockedMore: 0, quiet: true };
       lanes.set(key, found);
     }
     return found;
@@ -169,13 +181,14 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
         mine.workId = w.workId;
         mine.title = slot.title;
         mine.state = w.state;
+        mine.dispatchedAt = stamp(w);
       } else if (mine && mine.bucket === "active") {
         // A further row naming the same running agent keeps its own entry. No agentId, so the agent still counts once.
-        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, startedAt: mine.startedAt });
+        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, startedAt: mine.startedAt, dispatchedAt: stamp(w) });
       } else {
         // An open dispatch attempt never makes an agent count: no agentId here, so no pulse tally picks it up.
         // An agent that is not running (idle with a Needs-you flag stays in Blocked) does not confirm the row either.
-        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, noConfirmedAgent: true });
+        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, noConfirmedAgent: true, dispatchedAt: stamp(w) });
       }
     } else if (slotState === "blocked" || slotState === "held" || slotState === "parked") {
       // Held waits on the owner to resume. Blocked and parked wait on the scheduler or something else.
@@ -206,6 +219,19 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
         title: clean(unit.goal) || unit.id, state: unit.status, rank: comingRank.laneNext });
     }
   }
+  // laneBlocked: blocked units the feed lists per lane (capped). Only this project's keys, case-insensitive, no bare-lane fallback.
+  const blockedListed = new Map<string, number>();
+  for (const [blockedKey, units] of Object.entries(status?.laneBlocked ?? {})) {
+    if (!blockedKey.toLowerCase().startsWith(prefix) || blockedKey.length === prefix.length) continue;
+    const laneId = blockedKey.slice(prefix.length);
+    for (const unit of units ?? []) {
+      if (!unit?.id) continue;
+      blockedListed.set(laneId.toLowerCase(), (blockedListed.get(laneId.toLowerCase()) ?? 0) + 1);
+      if (known.has(unit.id.toLowerCase())) continue;
+      items.push({ key: `blocked:${laneId.toLowerCase()}:${unit.id}`, bucket: "blocked", source: "laneBlocked", lane: laneId,
+        title: clean(unit.goal) || unit.id, ...reasonOf(unit.reason), waitsOn: unit.needsOwner ? "owner" : "other" });
+    }
+  }
   coming.sort((a, b) => a.rank - b.rank);
   for (const { rank: _rank, ...item } of coming) items.push(item);
 
@@ -225,10 +251,18 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     entry.quiet = !entry.active.length && !entry.blocked.length && !entry.coming.length;
     entry.recentlyFinished.sort((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""));
   }
+  // The feed's uncapped total per lane: items it counted but did not list. Each listed unit is counted once (never twice).
+  for (const [totalKey, total] of Object.entries(status?.laneBlockedTotal ?? {})) {
+    if (!totalKey.toLowerCase().startsWith(prefix) || totalKey.length === prefix.length) continue;
+    const id = totalKey.slice(prefix.length).toLowerCase();
+    const more = Math.max(0, Math.floor(total) - (blockedListed.get(id) ?? 0));
+    const target = more ? lanes.get(id) ?? (visible(id) ? lane(totalKey.slice(prefix.length)) : undefined) : undefined;
+    if (target && more) { target.blockedMore = more; target.quiet = false; }
+  }
   const list = [...lanes.values()];
   return { lanes: list, totals: {
     active: list.reduce((n, l) => n + l.active.length, 0),
-    blocked: list.reduce((n, l) => n + l.blocked.length, 0),
+    blocked: list.reduce((n, l) => n + l.blocked.length + l.blockedMore, 0),
     coming: list.reduce((n, l) => n + l.coming.length, 0),
   } };
 }
