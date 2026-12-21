@@ -1,5 +1,5 @@
 /* Timeline board (idea-3147 T2b). Uses the --tl-* tokens of .shell-v2-timeline, dark and light. Body text is 13px or more. */
-.tb { display: flex; flex-direction: column; flex: 1 1 0; gap: 8px; min-width: 0; min-height: 0; overflow: auto; padding: 4px 2px; font-size: 13px; }
+.tb { --tb-name: 170px; display: flex; flex-direction: column; flex: 1 1 0; gap: 8px; min-width: 0; min-height: 0; overflow: auto; padding: 4px 2px; font-size: 13px; }
 .tb button { min-height: 32px; }
 .tb-counts { display: flex; flex: none; flex-wrap: wrap; align-items: stretch; gap: 8px; }
 .tb-tile {
@@ -27,9 +27,9 @@
 .tb-note { border: 1px dashed var(--border-strong); color: var(--text-2); }
 .tb-note button { margin-inline-start: 0; border-color: var(--border-strong); }
 .tb-axis { display: grid; flex: none; grid-template-columns: 1fr 1fr; padding-inline-start: var(--tb-name, 170px); color: var(--text-3); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
-.tb-axis span:first-child { text-align: right; padding-inline-end: 56px; }
-.tb-axis span:last-child { padding-inline-start: 56px; }
-.tb-lanes { position: relative; display: flex; flex: none; flex-direction: column; gap: 3px; --tb-name: 170px; }
+.tb-axis span:first-child { text-align: right; padding-inline-end: 44px; }
+.tb-axis span:last-child { padding-inline-start: 44px; }
+.tb-lanes { position: relative; display: flex; flex: none; flex-direction: column; gap: 3px; }
 .tb-now { position: absolute; z-index: 3; top: -4px; bottom: -2px; left: calc(var(--tb-name) + (100% - var(--tb-name)) / 2); width: 3px; margin-left: -1px; border-radius: 2px; background: var(--accent); pointer-events: none; }
 .tb-now span { position: absolute; top: -2px; left: 50%; transform: translate(-50%, -100%); padding: 1px 8px; border-radius: 10px; background: var(--accent); color: var(--tl-on-accent); font-size: 12px; font-weight: 800; }
 .tb-lane { display: grid; grid-template-columns: var(--tb-name) 1fr 1fr; min-width: 0; border: 1px solid var(--border); border-radius: 4px; background: color-mix(in srgb, var(--surface-1) 92%, transparent); }
@@ -88,15 +88,31 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-head > strong { font-size: 16px; }
 .tb-head small { color: var(--text-2); font-size: 13px; }
 @container (max-width: 980px) {
-  .tb-lanes { --tb-name: 120px; }
+  .tb { --tb-name: 120px; }
   .tb-tile b { font-size: 32px; }
 }
 @container (max-width: 620px) {
-  .tb-lanes { --tb-name: 86px; }
+  .tb { --tb-name: 96px; }
   .tb-name code { display: none; }
-  .tb-tile { flex-basis: 100%; max-width: none; }
+  .tb-name b { font-size: 13px; overflow-wrap: break-word; }
+  .tb-counts { gap: 6px; }
+  .tb-tile { flex: 1 1 30%; min-width: 0; max-width: none; padding: 5px 8px; column-gap: 6px; }
+  .tb-tile b { font-size: 26px; }
+  .tb-tile span { font-size: 14px; }
+  .tb-tile i { font-size: 12.5px; }
+  .tb-legend { margin: 0; }
   .tb-axis span { font-size: 11px; }
-  .tb-axis span:first-child { padding-inline-end: 8px; }
-  .tb-axis span:last-child { padding-inline-start: 8px; }
+  .tb-axis span:first-child { padding-inline-end: 38px; }
+  .tb-axis span:last-child { padding-inline-start: 38px; }
+}
+/* Phone width: no room for two halves around a NOW line. Each lane stacks: name, running/finished, then blocked/coming. */
+@container (max-width: 420px) {
+  .tb-tile { flex-basis: 100%; }
+  .tb-axis, .tb-now { display: none; }
+  .tb-lane { grid-template-columns: 1fr; }
+  .tb-name { flex-direction: row; align-items: baseline; gap: 8px; border-inline-end: 0; border-bottom: 1px solid var(--border); }
+  .tb-name code { display: inline; }
+  .tb-left, .tb-right { align-items: flex-start; }
+  .tb-left:empty { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { .tb *, .tb *::before { transition: none !important; animation: none !important; } }

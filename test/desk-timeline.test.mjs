@@ -727,3 +727,23 @@ test("Board: 40 lanes with very long names stay inside the page at 1440 and 840 
     }
   });
 });
+
+test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 300_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
+  mkdirSync(shotsOut, { recursive: true });
+  const down = boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r);
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) {
+      for (const [w, h] of [[1440, 900], [2560, 1440], [840, 900]]) {
+        const { page, board } = await openBoard(openPage, baseUrl, { viewport: { width: w, height: h }, theme });
+        await board.locator(".tb-lane").first().waitFor();
+        await page.screenshot({ path: join(shotsOut, `board-${w}-${theme}.png`), animations: "disabled" });
+      }
+      const e = await openBoard(openPage, baseUrl, { status: { projects: {}, work: [] }, theme });
+      await e.board.getByTestId("timeline-coming-empty").waitFor();
+      await e.page.screenshot({ path: join(shotsOut, `board-empty-1920-${theme}.png`), animations: "disabled" });
+      const f = await openBoard(openPage, baseUrl, { routes: down, theme });
+      await f.board.locator(".tb-notice").waitFor();
+      await f.page.screenshot({ path: join(shotsOut, `board-failed-1920-${theme}.png`), animations: "disabled" });
+    }
+  });
+});
