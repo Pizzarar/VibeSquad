@@ -583,6 +583,7 @@ export async function reconcileRestartWithCommitments(req, {
     {
       rootDir: homeDir,
       currentStampCommit: verifiedStampCommit,
+      ...(stampMismatch ? { runtimeStampMismatch: true } : {}),
       getPreviewStampCommit: (record) => {
         if (!record?.previewRef) return null;
         try {

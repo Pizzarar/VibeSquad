@@ -1235,6 +1235,8 @@ export async function reconcileCommitments(scope, opts = {}) {
           } else if (!shasMatch(record.sha, previewStamp)) {
             reason = "stamp_mismatch";
           }
+        } else if (opts?.runtimeStampMismatch) {
+          reason = "stamp_mismatch";
         } else if (!stampCommit) {
           reason = "missing_stamp";
         } else if (!shasMatch(record.sha, stampCommit)) {
