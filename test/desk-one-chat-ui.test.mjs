@@ -844,3 +844,78 @@ test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable
     }
   });
 });
+
+// ── 6. One Chat UX polish: backstage preamble/unowned leaks + provider switcher ──
+
+test("backstage folds thinking/tool_call preamble in owner-callout turns and unowned steps between non-owner turns", () => {
+  const hasVsFence = (text) => /```[ \t]*vs:/i.test(text);
+  const isFailedTool = (item) => item?.type === "tool_call" && item?.status === "error";
+
+  const entries = [
+    // Owner turn stays completely visible
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", text: "Status?" } },
+    { seqStart: 1, turnOwner: "owner", item: { type: "reasoning", text: "Checking..." } },
+    { seqStart: 2, turnOwner: "owner", item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "git status" } } },
+    { seqStart: 3, turnOwner: "owner", turnEnd: true, item: { type: "assistant_message", text: "All good." } },
+
+    // Non-owner routine turn followed by unowned reasoning/tool_call steps (missing turnOwner)
+    { seqStart: 4, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Lane 1 ping" } },
+    { seqStart: 5, item: { type: "reasoning", text: "Internal thinking without turnOwner" } },
+    { seqStart: 6, item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "cd /home/user && ls" } } },
+    { seqStart: 7, turnEnd: true, item: { type: "assistant_message", text: "Routine ack" } },
+
+    // Orphan unowned reasoning + tool_call between non-owner turns
+    { seqStart: 8, item: { type: "reasoning", text: "Between-turn thought" } },
+    { seqStart: 9, turnEnd: true, item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "cd /home/user && pwd" } } },
+
+    // Non-owner turn with thinking/tool_call preamble + owner-facing callout card
+    { seqStart: 10, turnOwner: "rn-lane-2", item: { type: "user_message", senderId: "rn-lane-2", text: "Lane 2 needs decision" } },
+    { seqStart: 11, turnOwner: "rn-lane-2", item: { type: "reasoning", text: "Evaluating decision" } },
+    { seqStart: 12, turnOwner: "rn-lane-2", item: { type: "tool_call", name: "Bash", status: "completed", detail: { type: "shell", command: "cd /home/user && git diff" } } },
+    { seqStart: 13, turnOwner: "rn-lane-2", item: { type: "tool_call", name: "Bash", status: "error", detail: { type: "shell", command: "failing cmd" } } },
+    {
+      seqStart: 14,
+      turnOwner: "rn-lane-2",
+      turnEnd: true,
+      item: { type: "assistant_message", text: "Need approval\n```vs:decision\nsummary: Ship it?\ndo: Ship\n```" },
+    },
+  ];
+
+  const runs = computeBackstageRuns(entries, true, { hasVsFence, isFailedTool });
+
+  // Owner turn (0..3) stays visible
+  for (const idx of [0, 1, 2, 3]) {
+    assert.equal(runs.has(entries[idx]), false, `owner entry ${idx} must stay visible`);
+  }
+
+  // Non-owner routine turn + unowned steps (4..9) + preamble (11..12) fold into backstage
+  for (const idx of [4, 5, 6, 7, 8, 9, 11, 12]) {
+    assert.ok(runs.has(entries[idx]), `internal/non-owner entry ${idx} must fold into backstage`);
+  }
+
+  // Failed tool (13) and owner callout (14) stay visible
+  assert.equal(runs.has(entries[13]), false, "failed tool in compactOverlordChat must stay visible");
+  assert.equal(runs.has(entries[14]), false, "owner callout must stay visible");
+});
+
+test("One Chat composer exposes Provider switcher, handoff-to-provider button, and onSuccessor wiring", () => {
+  const composerSrc = readSrc("Composer.tsx");
+  const composerMoreSrc = readSrc("ComposerMore.tsx");
+  const rightStackSrc = readSrc("ShellV2RightStack.tsx");
+  const shellV2Src = readSrc("BoringShellV2.tsx");
+  const boringAdeSrc = readSrc("BoringAde.tsx");
+
+  // Composer passes providerSelect, modeSelect, providerSwitchBtn, and staged hint into compactOverlordChat config
+  assert.match(composerSrc, /provider:\s*boringConfig\.staged\s*\?\s*`→ \$\{boringConfig\.effectiveProv\.name\}`\s*:\s*boringConfig\.effectiveProv\.name/);
+  assert.match(composerSrc, /<span>Provider<\/span>\{boringConfig\.providerSelect\}/);
+  assert.match(composerSrc, /boringConfig\.providerSwitchBtn/);
+  assert.match(composerSrc, /Switching to \{boringConfig\.effectiveProv\.name\} on your next message/);
+
+  // ComposerMore renders provider on the config toggle button
+  assert.match(composerMoreSrc, /config\.provider && <span className="shell-v2-chat-config-provider">\{config\.provider\}<\/span>/);
+
+  // BoringAde -> BoringShellV2 -> ShellV2RightStack -> AgentDrawer wires onSuccessor for Overlord One Chat
+  assert.match(boringAdeSrc, /<BoringShellV2[\s\S]*?onSuccessor=\{onSuccessor\}/);
+  assert.match(shellV2Src, /<ShellV2RightStack[\s\S]*?onSuccessor=\{onSuccessor\}/);
+  assert.match(rightStackSrc, /<AgentDrawer[\s\S]*?compactOverlordChat[\s\S]*?onSuccessor=/);
+});

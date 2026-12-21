@@ -14,7 +14,7 @@ export type ComposerMoreItem = {
   onSelect: () => void;
 };
 
-type ComposerMoreConfig = { model: string; thinking?: string; fields: ReactNode };
+type ComposerMoreConfig = { provider?: string; model: string; thinking?: string; fields: ReactNode };
 
 export function ComposerMore({ items, compact, config }: { items: ComposerMoreItem[]; compact?: boolean; config?: ComposerMoreConfig }) {
   const hasConfig = !!config;
@@ -94,7 +94,7 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
   };
 
   const label = config
-    ? `More composer controls. Model: ${config.model}${config.thinking ? `. Thinking: ${config.thinking}` : ""}`
+    ? `More composer controls.${config.provider ? ` Provider: ${config.provider}.` : ""} Model: ${config.model}${config.thinking ? `. Thinking: ${config.thinking}` : ""}`
     : "More composer controls";
 
   return (
@@ -112,6 +112,7 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
       >
         {config ? (
           <>
+            {config.provider && <span className="shell-v2-chat-config-provider">{config.provider}</span>}
             <span>{config.model}</span>
             {config.thinking && <span>Think · {config.thinking}</span>}
           </>
