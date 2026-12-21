@@ -7,7 +7,7 @@ import { ProposalApplyCard } from "./ProposalApplyCard";
 import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import { resolveQuickBugsLane } from "./pins";
 import type { WaitingRow } from "./proposalsWaiting";
-import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
+import { cockpitTrack, trackMode, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
@@ -213,7 +213,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
-  const hasScheduledWork = track.slots.some(slot => slot.state !== "proposed");
+  const { hasScheduledWork, showSlots } = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const activeExplorations = hasScheduledWork ? views.flatMap(({ team, lanes }) => {
     if (project && project.id.toLowerCase() !== team.id.toLowerCase()) return [];
@@ -225,7 +225,6 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     });
   }) : [];
   const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations) : [];
-  const showSlots = track.slots.length > 0;
   const liveLanes = owner && !showSlots ? liveLaneRows(project
     ? views.filter(({ team }) => team.id.toLowerCase() === project.id.toLowerCase())
     : awakeViews, projectLogs) : [];

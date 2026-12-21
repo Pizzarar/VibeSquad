@@ -260,3 +260,63 @@ test("Selected Exploring lane keeps its stage and Open lane opens that lane, not
     assert.doesNotMatch(await page.getByTestId("boring-agent-name").innerText(), /Audit/);
   });
 });
+
+test("Exploring row for a legacy inbox lane (no registry entry) is selectable and fills the card (idea-3147 W1 code-review M1)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: { vibesquad: {
+          "legacy-inbox-lane": { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+        } } } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const row = page.locator(".shell-v2-exploring-card").filter({ hasText: /legacy-inbox-lane/ });
+    await row.waitFor();
+    await row.click();
+    assert.equal(await row.getAttribute("aria-pressed"), "true");
+    const card = page.getByTestId("shell-v2-selected-lane-card");
+    await card.waitFor();
+    assert.equal(await page.getByText("Select a card on the Promise track.").count(), 0);
+  });
+});
+
+test("a pending proposal replacing the Live rows drops the selected lane card (idea-3147 W1 code-review M2)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let calls = 0;
+    const pending = { laneId: "desk", authorizationState: "none", proposal: {
+      id: "prop-w1m2", title: "Preview build", status: "open", revision: 1,
+      promise: { kind: "deliver", direction: "Deploy to Preview", spendingLimit: { maxUsd: 12 } },
+    } };
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => {
+          // First load fails (shows "Retry proposals"); the retry returns a pending proposal for every project.
+          if (++calls <= 12 && !route.request().url().includes("__retry")) return route.fulfill({ status: 503, json: { ok: false } });
+          return route.fulfill({ json: { ok: true, items: [pending] } });
+        }],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      defaultTimeout: 8_000,
+    });
+    const rows = page.getByTestId("shell-v2-live-lane");
+    await rows.first().waitFor();
+    await rows.first().locator(".shell-v2-slot-toggle").click();
+    await page.getByTestId("shell-v2-selected-lane-card").waitFor();
+    calls = 100; // later loads succeed
+    await page.getByRole("button", { name: "Retry proposals" }).click();
+    await page.getByTestId("shell-v2-promise-slot").first().waitFor();
+    assert.equal(await rows.count(), 0);
+    assert.equal(await page.getByTestId("shell-v2-selected-lane-card").count(), 0);
+    await page.getByText("Select a card on the Promise track.").waitFor();
+  });
+});

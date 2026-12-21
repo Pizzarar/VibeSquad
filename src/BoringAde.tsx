@@ -1352,11 +1352,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const explorationMembers = explorationLaneView?.members ?? [];
   const laneState = liveLaneState(explorationMembers);
   const explorationLiveState = laneState === "Needs you" || laneState === "Running" ? laneState : null;
-  const validExploration = !!(exploration && explorationView && explorationLane && explorationLane.state !== "removed"
-    && !isHiddenLane(explorationView.team, explorationLane)
-    && (liveTrack || !laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
-      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
-      .some(lane => lane.laneId.toLowerCase() === exploration.laneId)));
+  const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+    explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
+    .some(lane => lane.laneId.toLowerCase() === exploration.laneId));
+  const laneVisible = !!explorationLane && explorationLane.state !== "removed" && !!explorationView && !isHiddenLane(explorationView.team, explorationLane);
+  // A legacy inbox lane has no registry entry but the track still lists it under Exploring, so a listed row is selectable.
+  const validExploration = !!(exploration && explorationView && (laneVisible || (!explorationLane && !liveTrack && inExploringList))
+    && (liveTrack || !laneStages || inExploringList));
   // The card prints the row's own state string (Exploring rows: the row's state; Live rows: liveLaneState). The proposal stage is separate.
   const selectedLane = (() => {
     if (!exploration) return null;
