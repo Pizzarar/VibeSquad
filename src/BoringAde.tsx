@@ -228,6 +228,14 @@ export function boringLandingFromUrl(
   return null;
 }
 
+/** Resolve a lane the same way Open lane does, including a done or hidden pin explicitly selected as the destination. */
+function boringPinForLane(view: TeamView | null | undefined, laneId: string | null | undefined): Pin | null {
+  if (!view || !laneId) return null;
+  const idLower = laneId.toLowerCase();
+  const allPins = pinsForSquad(view, { includeHidden: true });
+  return [...allPins.pinned, ...allPins.done].find(p => p.lane.id.toLowerCase() === idLower && !isHubPin(p)) ?? null;
+}
+
 /** P3 (idea-1000): is `laneId` one of `view`'s feature lanes (the ones `?lane=` can name)? Same filter as the project
  * conversations: pinned, not the hub, not the Desk's own lane (id = team id), not the Bugs lane (that one is `?slot=bugs`). */
 export function boringLaneKnown(view: TeamView, laneId: string): boolean {
@@ -703,7 +711,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const rightCardName = (t: CardTarget) => (t.key === "_bugs" ? "Bugs" : t.key === "_overlord" ? "Overlord" : t.key === "_riffbot" ? "RiffBot" : conversations.find((x) => x.laneId === t.key)?.name ?? "Lane");
 
   const currentConv = conversations.find((c) => c.laneId === selectedLaneId) ?? null;
-  const currentPin: Pin | null = selectedLaneId === "_bugs" ? core.bugs.pin : currentConv?.pin ?? null;
+  const currentPin: Pin | null = selectedLaneId === "_bugs" ? core.bugs.pin : currentConv?.pin ?? boringPinForLane(view, selectedLaneId);
   const inLane = Boolean(currentPin);
   // idea-468: Desk selections (_overlord/_riffbot/_desk) have no lane pin of their own; their workers live on the hub pin.
   const panelPin: Pin | null = currentPin ?? (selectedLaneId === "_overlord" || selectedLaneId === "_riffbot" || selectedLaneId === "_desk" ? hubPin : null);
@@ -766,8 +774,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     const bugsId = m.core.bugs.pin?.lane.id.toLowerCase();
     if (idLower === "_bugs" || (bugsId && idLower === bugsId)) return true;
     if (m.conversations.some(c => c.laneId.toLowerCase() === idLower)) return true;
-    const allPins = pinsForSquad(v, { includeHidden: true });
-    if ([...allPins.pinned, ...allPins.done].some(p => p.lane.id.toLowerCase() === idLower && !isHubPin(p))) return true;
+    if (boringPinForLane(v, laneId)) return true;
     return v.lanes?.some(l => l.lane.id.toLowerCase() === idLower && l.lane.state !== "removed") ?? false;
   };
   const openHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
@@ -792,8 +799,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     }
     const lane = m.conversations.find(c => c.laneId.toLowerCase() === idLower);
     if (lane) return openLane(v, lane);
-    const allPins = pinsForSquad(v, { includeHidden: true });
-    const pin = [...allPins.pinned, ...allPins.done].find(p => p.lane.id.toLowerCase() === idLower && !isHubPin(p));
+    const pin = boringPinForLane(v, laneId);
     if (pin) return openLane(v, { pin, laneId: pin.lane.id });
     if (idLower === "_riffbot" || idLower === "riffbot" || idLower === "brainstorm") {
       return pickCore("_riffbot", m.core.riffbot.agentId, v.team.id);
@@ -1007,8 +1013,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     };
   }, [logScope, liveTrack]);
   const selModel = selView === view ? model : boringSidebarModel(selView, now);
+  const selectedLanePin = selView === view ? currentPin : boringPinForLane(selView, sel.laneId);
   const laneLabel =
-    sel.laneId === "_overlord" || sel.laneId === "_riffbot" || sel.laneId === "_desk" ? "Desk" : sel.laneId === "_bugs" ? "Bugs" : selModel.conversations.find((c) => c.laneId === sel.laneId)?.name ?? null;
+    sel.laneId === "_overlord" || sel.laneId === "_riffbot" || sel.laneId === "_desk" ? "Desk" : sel.laneId === "_bugs" ? "Bugs" : selModel.conversations.find((c) => c.laneId === sel.laneId)?.name
+      ?? (selView && sel.laneId && selectedLanePin ? laneDisplayName(selView.team, selectedLanePin.lane.id, [selectedLanePin.lane]) : null);
   // R7-1: a deep link waiting on the roster shows a bare breadcrumb + "Opening agent…", never the default project's Overview.
   const opening = !homeView && boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
   const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });

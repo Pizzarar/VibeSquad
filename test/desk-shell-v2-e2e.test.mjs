@@ -202,7 +202,9 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await emptyTrack.getByTestId("shell-v2-promise-slot").count(), 0);
         assert.equal(await emptyTrack.locator(".shell-v2-track-spend").count(), 0);
         assert.equal(await emptyTrack.getByText("Per-agent spend unavailable").count(), 0);
-        const idleLane = emptyTrack.locator('[data-testid="shell-v2-live-lane"][data-state="Idle"]').first();
+        const idleLane = emptyTrack.locator('[data-testid="shell-v2-live-lane"][data-state="Idle"]')
+          .filter({ has: page.locator('.shell-v2-slot-toggle[title="wiki"]') });
+        const idleLaneName = await idleLane.getByRole("button").getAttribute("title");
         await idleLane.getByRole("button").click();
         await idleLane.getByTestId("shell-v2-live-lane-inspector").waitFor();
         await idleLane.getByTestId("shell-v2-live-lane-open").waitFor();
@@ -211,6 +213,7 @@ for (const theme of ["dark", "light"]) {
         await idleLane.getByTestId("shell-v2-live-lane-open").click();
         await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
         await id("boring-crumb-lane").waitFor();
+        assert.equal(await id("boring-crumb-lane").innerText(), idleLaneName);
         await station.getByRole("button", { name: "Projects", exact: true }).click();
         await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
 
@@ -239,6 +242,46 @@ for (const theme of ["dark", "light"]) {
     });
   }
 }
+
+test("Shell v2 Open lane resolves a completed lane with no live agent", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const completedLane = { id: "completed-lane", name: "Completed Lane", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
+    const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
+      ? { ...team, lanes: [...team.lanes, completedLane] } : team) };
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1");',
+      defaultTimeout: 8_000,
+    });
+    const station = page.getByTestId("boring-station-bar");
+    await station.waitFor();
+    await station.getByRole("button", { name: "Projects", exact: true }).click();
+    await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
+    const more = station.getByRole("button", { name: "More stations", exact: true });
+    if (await more.isVisible()) await more.click();
+    await page.getByTestId("boring-shell-v2-btn").click();
+    const frame = page.getByTestId("shell-v2-frame");
+    await frame.waitFor();
+    const stationsMenu = frame.locator(".shell-v2-cockpit-stations > summary");
+    if (await stationsMenu.isVisible()) await stationsMenu.click();
+    await page.locator("#station-tab-usage").click();
+    const track = page.getByTestId("shell-v2-track");
+    const completed = track.getByTestId("shell-v2-live-lane")
+      .filter({ has: page.locator('.shell-v2-slot-toggle[title="Completed Lane"]') });
+    await completed.getByRole("button").click();
+    await completed.getByTestId("shell-v2-live-lane-open").click();
+    await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Completed Lane");
+    assert.match(await page.getByTestId("boring-lane-no-agent-head").innerText(), /Completed Lane · no Lead or Brainstorm running/);
+  });
+});
 
 // Phone widths (600px and under) mount the phone cockpit, not the desktop shell. Shell v2 does not draw there
 // (the phone layout is U6), and a stored vs.shell=v2 must not break it or send a scheduler request.
