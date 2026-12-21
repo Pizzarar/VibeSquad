@@ -91,6 +91,8 @@ writeFileSync(
   join(hdrDir, "boringLocation.mjs"),
   transformSync("boringLocation.ts", readSrc("boringLocation.ts"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"),
 );
+writeFileSync(join(hdrDir, "utilityIconsLogic.mjs"), transformSync("utilityIconsLogic.ts", readSrc("utilityIconsLogic.ts"), { lang: "ts" }).code);
+writeFileSync(join(hdrDir, "utilityIcons.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("utilityIcons.tsx", readSrc("utilityIcons.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 stub("pixel.mjs", "export const providerSpec = () => ({ name: 'Test' });");
 stub("BoringAde.mjs", "export const boringStateGlyph = () => 'idle';");
 stub("DrawerHeader.mjs", "export const AttachFiles = () => null;\nexport const HardeningBar = () => null;\nexport const NeedsYouControls = () => null;\nexport const SessionActions = () => null;\nexport const formatCostUsd = (n) => `$${n}`;");

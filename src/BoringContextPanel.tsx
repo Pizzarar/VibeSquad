@@ -250,7 +250,9 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
     <aside className="boring-context-panel" data-testid="boring-context-panel" data-open="true" data-tab={tab} style={{ width: CONTEXT_PANEL_WIDTH }}>
       <div className="boring-ctx-tabs" role="tablist">
         {CONTEXT_TABS.map((t) => (
-          <button key={t} type="button" role="tab" aria-selected={tab === t} className={`boring-ctx-tab${tab === t ? " on" : ""}`} data-testid={`boring-context-tab-${t.toLowerCase()}`} onClick={() => setTab(t)}>{t}</button>
+          <button key={t} type="button" role="tab" aria-selected={tab === t} className={`boring-ctx-tab${tab === t ? " on" : ""}`} data-testid={`boring-context-tab-${t.toLowerCase()}`} onClick={() => setTab(t)}>
+            {t}
+          </button>
         ))}
         <button type="button" className="boring-ctx-collapse" data-testid="boring-context-toggle" aria-expanded title="Collapse context panel" onClick={toggle}>▶</button>
       </div>

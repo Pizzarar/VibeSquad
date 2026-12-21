@@ -27,6 +27,7 @@ import type { Entry } from "./Timeline";
 import { BORING_CTX_WARN_PCT, boringHeaderStrip, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip";
 import { openToolOf } from "./attentionItems";
 import { roleNameFor, shortModel, useProfiles } from "./profiles";
+import { UtilityIcon } from "./utilityIcons";
 
 export type BoringAgentHeaderProps = {
   promiseStatus?: React.ReactNode;
@@ -229,7 +230,8 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
             title="Stop the current turn (keeps the agent)"
             onClick={() => void stopAgent(agent.id).catch(() => {})}
           >
-            Interrupt
+            <UtilityIcon kind="interrupt" />
+            <span>Interrupt</span>
           </button>
         )}
         {!p.chatOnly && (
