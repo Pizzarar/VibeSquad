@@ -1920,3 +1920,130 @@ test("idea-3109 r14 guard: an explicit owner Hydrogen pin on a Lead keeps Hydrog
     h.stop();
   }
 }, HYDROGEN_PROFILES));
+
+// idea-3109 r15 (Review r1 rn-26016496b471): the guard is the last word on every Lead model write.
+const NOTES_ONLY_HYDROGEN_PROFILES = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", notes: "my notes" } : p));
+const ECHO = { provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" };
+const pm = (out) => `${out.config.provider}/${out.config.model}`;
+const tryPm = (p) => p.then(pm, (e) => `refused:${e.code ?? e.message}`);
+
+test("idea-3109 r15 H2: a caller echo of a notes-only saved Hydrogen Lead - Gemini is not an owner pin (launches gemini-4-neon)", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await h.spawn(ECHO, { labels: LABELS("Lead - Gemini", { role: "lead" }) });
+    assert.equal(pm(out), `${A}/gemini-4-neon`);
+    assert.match(String(out.labels?.[ROUTE_LABEL] ?? ""), /model=gemini-4-neon\b/);
+  } finally {
+    h.stop();
+  }
+}, NOTES_ONLY_HYDROGEN_PROFILES));
+
+test("idea-3109 r15 H2: an echo of the saved model on a mode-edited Hydrogen Lead - Gemini resolves like omission (never refused, never Hydrogen)", withEnv(async ({ profilesPath }) => {
+  // Hydrogen medium `off` in Settings (the r1 repro): the echo used to hit the explicit-pin refusal (MODEL_DISABLED).
+  writeFileSync(profilesPath, JSON.stringify({ profiles: HYDROGEN_PROFILES, providers: { modelModes: { "gemini-4-hydrogen-medium": "off" } } }), "utf8");
+  for (const caps of [[], [C], GUARD_CAPS]) {
+    const h = harness({ cappedProviders: capMap(caps) });
+    try {
+      const omitted = await tryPm(h.spawn({}, { labels: LABELS("Lead - Gemini", { role: "lead" }) }));
+      const echoed = await tryPm(h.spawn(ECHO, { labels: LABELS("Lead - Gemini", { role: "lead" }) }));
+      assert.equal(echoed, omitted, `caps=${caps}`);
+      assert.doesNotMatch(echoed, /hydrogen|refused/, `caps=${caps}`);
+    } finally {
+      h.stop();
+    }
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r15 H3: label-only agent.created never patches an idle Lead on Neon back to a saved Hydrogen model", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const agent = {
+      id: "lead-neon", title: "★ LEAD", cwd: CWD, provider: A, model: "gemini-4-neon", thinkingOptionId: "medium", modeId: "default",
+      status: "idle", labels: LABELS("Lead - Gemini", { role: "lead" }),
+    };
+    const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
+    await h.onCreated({ agent }, { paseo });
+    assert.deepEqual(h.calls.refused, []);
+    assert.deepEqual(h.calls.settings.filter((s) => /hydrogen/.test(String(s.patch.model ?? ""))), []);
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r15 M1: an owner route override to hydrogen-low launches exactly hydrogen-low on a named Lead and the lead role", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const profile of ["Lead - Gemini", "lead"]) {
+      for (const config of [{}, { provider: A }, { provider: A, model: "gemini-4-hydrogen-low", thinkingOptionId: "low" }]) {
+        const out = await h.spawn(config,
+          { labels: LABELS(profile, { role: "lead", [ROUTE_OVERRIDE_LABEL]: `provider=${A} model=gemini-4-hydrogen-low` }) });
+        assert.equal(pm(out), `${A}/gemini-4-hydrogen-low`, `${profile} ${JSON.stringify(config)}`);
+      }
+    }
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+test("idea-3109 r15 M2: the route stamp names the model the guard launched", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    for (const profile of ["Lead - Gemini", "Lead - Claude"]) {
+      const out = await h.spawn({}, { labels: LABELS(profile, { role: "lead" }) });
+      assert.equal(pm(out), `${A}/gemini-4-neon`, profile);
+      const stamp = String(out.labels?.[ROUTE_LABEL] ?? "");
+      assert.match(stamp, /model=gemini-4-neon\b/, `${profile}: ${stamp}`);
+      assert.doesNotMatch(stamp, /hydrogen/, `${profile}: ${stamp}`);
+    }
+  } finally {
+    h.stop();
+  }
+}, HYDROGEN_PROFILES));
+
+// H4: an automatic Start / Resume / successor pick (providers off at the time) is not sticky; an owner pick is.
+const autoState = async (disabledIds = []) => {
+  const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  return { profiles: USER_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: disabledIds.includes(p.id) })) };
+};
+const closedOverlord = (labels, provider) => ({
+  agent: { id: "old-ov", title: "Overlord", status: "closed", provider, updatedAt: "2026-12-21T01:00:00Z", archivedAt: null, labels, createdAt: "2026-12-21T00:00:00Z", cwd: CWD },
+  attention: null, kind: "lead", agentType: "lead", laneId: "vibesquad",
+});
+
+for (const [off, firstName, firstProvider] of [[[C], "Lead - Codex", "codex"], [[C, "codex"], "Lead - Gemini", A]]) {
+  test(`idea-3109 r15 H4: Start Overlord with ${off} off picks ${firstName}; Resume after restoring re-resolves Opus; an owner pick stays`, withEnv(async () => {
+    const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+    const h = harness({ cappedProviders: {} });
+    try {
+      const start = await overlordLaunch(h, guardHubView(), overlordProfile(guardHubView(), await autoState(off)));
+      assert.deepEqual([start.labels.profile, start.config.provider], [firstName, firstProvider]);
+      const resumeView = guardHubView([closedOverlord(start.labels, firstProvider)]);
+      const resumed = await overlordLaunch(h, resumeView, overlordProfile(resumeView, await autoState()));
+      assert.deepEqual([resumed.labels.profile, pm(resumed)], ["Lead - Claude", `${C}/claude-opus-5-5`]);
+      // Owner-chosen profile (explicit override at Start) stays sticky on Resume.
+      const owned = await overlordLaunch(h, guardHubView(), overlordProfile(guardHubView(), await autoState(), firstName));
+      const ownedView = guardHubView([closedOverlord(owned.labels, firstProvider)]);
+      const ownedResume = await overlordLaunch(h, ownedView, overlordProfile(ownedView, await autoState()));
+      assert.equal(ownedResume.labels.profile, firstName);
+    } finally {
+      h.stop();
+    }
+  }));
+
+  test(`idea-3109 r15 H4: successor of an automatic ${firstName} Lead (${off} off at Start) re-resolves the default chain once providers are back`, withEnv(async ({ profilesPath }) => {
+    const { overlordProfile } = await import("../src/skyZonesLogic.ts");
+    const h = harness({ cappedProviders: {} });
+    try {
+      const start = await overlordLaunch(h, guardHubView(), overlordProfile(guardHubView(), await autoState(off)));
+      const noDisk = { cappedProvidersPath: join(profilesPath, "..", "no-caps.json"), cappedProviders: [], lane: "vibesquad" };
+      const auto = resolveLeadProfile({ provider: firstProvider, labels: start.labels }, profilesPath, noDisk);
+      assert.equal(auto.profileName, "Lead - Claude");
+      assert.equal(auto.auto, true);
+      const owner = resolveLeadProfile({ provider: firstProvider, labels: { ...start.labels, "vs.profile-auto": undefined } }, profilesPath, noDisk);
+      assert.equal(owner.profileName, firstName);
+      assert.equal(owner.auto, false);
+    } finally {
+      h.stop();
+    }
+  }));
+}
