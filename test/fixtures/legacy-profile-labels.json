@@ -12,6 +12,13 @@
       "Art Director - Gemini": 2
     }
   },
+  "server/coordinator-profiles.mjs": {
+    "reason": "idea-3109: names the stored legacy shipped Lead profiles (Codex Astra, Gemini Hydrogen) so a saved copy migrates to the Opus -> Sol -> Neon default.",
+    "counts": {
+      "lead - codex": 1,
+      "lead - gemini": 1
+    }
+  },
   "server/exp6-arm.mjs": {
     "reason": "Recognizes the stored legacy profile names of both trial arms.",
     "counts": {

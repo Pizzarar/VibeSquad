@@ -50,7 +50,7 @@ async function runHandoff({ dir, vsHome, profilesPath, capFile }, over = {}) {
     cwd: dir,
     status: "idle",
     createdAt: "2026-11-01T00:00:00.000Z",
-    labels: { team: "site", lane: "site-polish", role: "lead", ord: "5", profile: "Lead - Claude", ...over.labels },
+    labels: { team: "site", lane: "site-polish", role: "lead", ord: "5", profile: "Lead - Claude", "vs.profile-owner": "1", ...over.labels },
   };
   const agents = new Map([[oldLead.id, oldLead]]);
   const payloads = [];
