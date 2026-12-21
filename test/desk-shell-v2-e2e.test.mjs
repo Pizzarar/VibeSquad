@@ -280,6 +280,50 @@ test("Shell v2 Open lane resolves a completed lane with no live agent", { timeou
     await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
     assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Completed Lane");
     assert.match(await page.getByTestId("boring-lane-no-agent-head").innerText(), /Completed Lane · no Lead or Brainstorm running/);
+    await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&lane=completed-lane");
+    await page.getByTestId("boring-crumb-lane").waitFor();
+    assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Completed Lane");
+    assert.match(await page.getByTestId("boring-lane-no-agent-head").innerText(), /Completed Lane · no Lead or Brainstorm running/);
+  });
+});
+
+test("Shell v2 Open lane opens a registered feature lane with id 'desk' instead of the hub", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const deskFeatureLane = { id: "desk", name: "Desk Feature", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
+    const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
+      ? { ...team, lanes: [...team.lanes, deskFeatureLane] } : team) };
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1");',
+      defaultTimeout: 8_000,
+    });
+    const station = page.getByTestId("boring-station-bar");
+    await station.waitFor();
+    await station.getByRole("button", { name: "Projects", exact: true }).click();
+    await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
+    const more = station.getByRole("button", { name: "More stations", exact: true });
+    if (await more.isVisible()) await more.click();
+    await page.getByTestId("boring-shell-v2-btn").click();
+    const frame = page.getByTestId("shell-v2-frame");
+    await frame.waitFor();
+    const stationsMenu = frame.locator(".shell-v2-cockpit-stations > summary");
+    if (await stationsMenu.isVisible()) await stationsMenu.click();
+    await page.locator("#station-tab-usage").click();
+    const track = page.getByTestId("shell-v2-track");
+    const deskRow = track.getByTestId("shell-v2-live-lane")
+      .filter({ has: page.locator('.shell-v2-slot-toggle[title="Desk Feature"]') });
+    await deskRow.getByRole("button").click();
+    await deskRow.getByTestId("shell-v2-live-lane-open").click();
+    await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Desk Feature");
+    assert.match(await page.getByTestId("boring-lane-no-agent-head").innerText(), /Desk Feature · no Lead or Brainstorm running/);
   });
 });
 

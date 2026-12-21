@@ -251,7 +251,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           const workerSummary = workers.length ? `${workers.length} ${workers.length === 1 ? "worker" : "workers"} in flight` : "";
           const workerTitles = workers.map(({ agent }) => agentDisplayName(agent)).filter(Boolean).join(" · ");
           const detail = [leadLabel, workerSummary].filter(Boolean).join(" · ");
-          const uniqueReasons = reasons.filter(reason => !errors.includes(reason));
+          const uniqueReasons = reasons.filter(reason => !errors.some(err => err === reason || err.endsWith(`: ${reason}`)));
           const hasSummary = Boolean(detail || uniqueReasons.length > 0 || errors.length > 0 || event);
           return <li key={key} className="shell-v2-track-row" data-state={state} data-open={pressed || undefined}
             data-testid="shell-v2-live-lane">

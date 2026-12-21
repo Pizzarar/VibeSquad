@@ -263,7 +263,7 @@ async function loadPromiseTrack() {
     "./proposalApplyLogic": moduleUrl("export const capsText = () => '';"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./stations/StationConceptCard": moduleUrl("export const StationConceptCard = () => null;"),
-    "./teams": moduleUrl("export const countsAsNeedsYou = () => false, isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = () => false, UNASSIGNED = { id: \"_unassigned\" };"),
+    "./teams": moduleUrl("export const countsAsNeedsYou = member => Boolean(member.attention && member.attention.tone !== \"finished\" && member.kind !== \"old-lead\"), isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = () => false, UNASSIGNED = { id: \"_unassigned\" };"),
     "./ui": moduleUrl("export const derived = () => ({ views: [] }), subscribeTree = () => {};"),
   };
   const { ShellV2PromiseTrack } = await import(moduleUrl(code.replace(/from "([^"]+)"/g,
@@ -408,20 +408,27 @@ test("live lane deduplicates identical blocker reason and error lines", async ()
   const ShellV2PromiseTrack = await loadPromiseTrack();
   const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
   const key = exploringLaneKey("studio", "bk-a-t2");
-  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
-    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
-    laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
-    awakeViews: [{
-      team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
-      lanes: [{
-        lane: { id: "bk-a-t2" },
-        members: [{ kind: "worker", agent: { title: "Worker 7", status: "error", lastError: "Timed out" }, attention: { tone: "error", reason: "Worker 7: Timed out" } }],
+  for (const reason of ["Timed out", "Worker 7: Timed out"]) {
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+      owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+      laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+      awakeViews: [{
+        team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
+        lanes: [{
+          lane: { id: "bk-a-t2" },
+          members: [
+            { kind: "worker", agent: { title: "Worker 7", status: "error", lastError: "Timed out" }, attention: { tone: "error", reason } },
+            { kind: "lead", agent: { title: "Lead 1", status: "idle" }, attention: { tone: "needs-you", reason: "Approve deploy" } },
+          ],
+        }],
       }],
-    }],
-    projectLogs: {},
-  }));
-  assert.equal((markup.match(/Worker 7: Timed out/g) ?? []).length, 2); // 1 in title attr + 1 in text of .shell-v2-live-lane-error
-  assert.match(markup, /class="shell-v2-live-lane-error"/);
+      projectLogs: {},
+    }));
+    assert.equal((markup.match(/Worker 7: Timed out/g) ?? []).length, 2, `reason=${reason}: 1 in title attr + 1 in text`);
+    assert.equal((markup.match(/<p title="Timed out">/g) ?? []).length, 0, `reason=${reason}: unprefixed reason not duplicated`);
+    assert.match(markup, /<p title="Approve deploy">Approve deploy<\/p>/);
+    assert.match(markup, /class="shell-v2-live-lane-error"/);
+  }
 });
 
 test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/Spend data exists", async () => {

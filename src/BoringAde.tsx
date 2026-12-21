@@ -240,7 +240,8 @@ function boringPinForLane(view: TeamView | null | undefined, laneId: string | nu
  * conversations: pinned, not the hub, not the Desk's own lane (id = team id), not the Bugs lane (that one is `?slot=bugs`). */
 export function boringLaneKnown(view: TeamView, laneId: string): boolean {
   const bugsLane = quickBugsChipState(view).pin?.lane.id;
-  return pinsForSquad(view).pinned.some((p) => p.lane.id === laneId && !isHubPin(p) && p.lane.id !== view.team.id && p.lane.id !== bugsLane);
+  const pin = boringPinForLane(view, laneId);
+  return Boolean(pin && pin.lane.id !== view.team.id && pin.lane.id !== bugsLane);
 }
 
 /** P3 R43 m2: `?slot=bugs&role=lead` names the Bugs Lead card only when the project has a Bugs lane. With none, the card is the "start
@@ -762,10 +763,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const openNeedsYou = (row: NeedsYouRow) => openAgentIn(row.view, row.item.id);
   const isHubLaneIdFor = (v: TeamView, laneId: string) => {
     const idLower = laneId.toLowerCase();
-    if (idLower === "_desk" || idLower === "desk" || idLower === v.team.id.toLowerCase()) return true;
     const laneDef = v.team.lanes?.find(l => l.id.toLowerCase() === idLower)
       ?? v.lanes?.find(l => l.lane.id.toLowerCase() === idLower)?.lane;
-    return laneDef ? isHubLane(v.team, laneDef) : false;
+    if (laneDef) return isHubLane(v.team, laneDef);
+    return idLower === "_desk" || idLower === "desk" || idLower === v.team.id.toLowerCase();
   };
   const canOpenHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
     const idLower = laneId.toLowerCase();
@@ -923,7 +924,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const urlSlot = mode === "chat" && !agent && selectedLaneId ? LANE_SLOT[selectedLaneId] ?? null : null;
   // P3 (idea-1000): a feature lane's empty card (?lane=) and whose card it is (?role=lead, also for the Bugs slot). Derived from the main
   // selection only: the split's right-pane card (rightCard) is transient pane state and never gets a key (agreed with @bor, Bor3).
-  const urlLane = mode === "chat" && !agent && currentConv ? currentConv.laneId : null;
+  const urlLane = mode === "chat" && !agent && !urlSlot ? (currentConv?.laneId ?? currentPin?.lane.id ?? null) : null;
   const urlRole = (urlLane || urlSlot === "bugs") && currentPin && selectedRole === "lead" ? "lead" : null;
   const urlTab = mode === "project" ? TAB_TO_URL[overviewTab] : null;
   const returnView = mode === "return" && owner;
