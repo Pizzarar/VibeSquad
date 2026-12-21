@@ -136,6 +136,42 @@ html[data-vibe="boring"] .one-chat-ack-wait {
   color: var(--text-2);
 }
 
+html[data-vibe="boring"] .one-chat-ack-row-superseded {
+  background: var(--surface-2);
+  border-style: dashed;
+  border-color: var(--border);
+}
+
+html[data-vibe="boring"] .one-chat-ack-row-superseded .one-chat-ack-title {
+  color: var(--text-2);
+  text-decoration: line-through;
+}
+
+html[data-vibe="boring"] .one-chat-ack-superseded-by {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .one-chat-ack-superseded-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+html[data-vibe="boring"] .one-chat-ack-superseded-link:hover {
+  color: var(--accent);
+}
+
+html[data-vibe="boring"] .one-chat-ack-superseded-id {
+  font-family: var(--mono);
+  color: var(--text-2);
+}
+
 html[data-vibe="boring"] .one-chat-ack-meta {
   display: flex;
   align-items: center;
@@ -253,6 +289,12 @@ html[data-vibe="boring"] .one-chat-state-adopted {
   background: #272242;
 }
 
+html[data-vibe="boring"] .one-chat-state-superseded {
+  color: var(--text-2);
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
 /* State pills (light theme, >= 4.5:1 contrast) */
 html[data-vibe="boring"][data-theme="light"] .one-chat-state-noted {
   background: var(--surface-2);
@@ -287,6 +329,12 @@ html[data-vibe="boring"][data-theme="light"] .one-chat-state-adopted {
   background: #efeafd;
   color: #4b2d99;
   border-color: #c8b8f5;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-superseded {
+  background: var(--surface-2);
+  color: var(--text-2);
+  border-color: var(--border);
 }
 
 html[data-vibe="boring"] .one-chat-ack-try {

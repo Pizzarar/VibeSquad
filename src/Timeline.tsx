@@ -52,7 +52,7 @@ import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parseProm
 import { decisionCardId, parseDecision } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock, etDateTime } from "./etTime";
-import { extractEntryOneChatAck, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, type OneChatAck } from "./oneChatAck";
+import { extractEntryOneChatAck, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck } from "./oneChatAck";
 import { computeBackstageRuns, formatBackstageSummary, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
 import "./oneChat.css";
 
@@ -94,13 +94,18 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
         {ack.summary && <span className="one-chat-ack-summary">{ack.summary}</span>}
       </div>
       <ul className="one-chat-ack-list">
-        {ack.commitments.map((c, idx) => (
+        {ack.commitments.map((c, idx) => {
+          const superseded = c.state === "superseded";
+          const replacedBy = resolveSupersededBy(ack, c.supersededBy);
+          return (
           <li
             key={c.id ?? `${c.kind}-${idx}-${c.title}`}
-            className="one-chat-ack-row"
+            className={superseded ? "one-chat-ack-row one-chat-ack-row-superseded" : "one-chat-ack-row"}
             data-testid="one-chat-ack-row"
             data-kind={c.kind}
             data-state={c.state}
+            data-commitment-id={c.id}
+            data-superseded-by={c.supersededBy}
           >
             <div className="one-chat-ack-left">
               <span className={`one-chat-ack-kind one-chat-kind-${c.kind}`}>
@@ -114,6 +119,33 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
                 {c.waitReason && (
                   <span className="one-chat-ack-wait" data-testid="one-chat-ack-wait">
                     {c.waitReason}
+                  </span>
+                )}
+                {replacedBy && (
+                  <span
+                    className="one-chat-ack-superseded-by"
+                    data-testid="one-chat-ack-superseded-by"
+                    data-superseded-by={replacedBy.id}
+                  >
+                    Replaced by{" "}
+                    {replacedBy.foundInAck ? (
+                      <button
+                        type="button"
+                        className="one-chat-ack-superseded-link"
+                        data-testid="one-chat-ack-superseded-link"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          const card = ev.currentTarget.closest('[data-testid="one-chat-ack"]');
+                          const rows = card?.querySelectorAll<HTMLElement>("[data-commitment-id]");
+                          const target = rows ? Array.from(rows).find((el) => el.dataset.commitmentId === replacedBy.id) : undefined;
+                          target?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                        }}
+                      >
+                        {replacedBy.label}
+                      </button>
+                    ) : (
+                      <span className="one-chat-ack-superseded-id">{replacedBy.label}</span>
+                    )}
                   </span>
                 )}
               </div>
@@ -137,7 +169,8 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
               )}
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
     </section>
   );

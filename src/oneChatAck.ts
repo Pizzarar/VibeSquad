@@ -9,7 +9,8 @@ export type OneChatCommitmentState =
   | "building"
   | "ready_to_try"
   | "held"
-  | "adopted";
+  | "adopted"
+  | "superseded";
 
 export type OneChatCommitment = {
   id?: string;
@@ -17,7 +18,13 @@ export type OneChatCommitment = {
   title: string;
   state: OneChatCommitmentState;
   waitReason?: string;
+  waitNext?: string;
   revision?: string;
+  supersededBy?: string;
+  workId?: string;
+  previewRef?: string;
+  sha?: string;
+  buildRevision?: string;
 };
 
 export type OneChatAck = {
@@ -39,6 +46,7 @@ export const ONE_CHAT_STATE_LABEL: Record<OneChatCommitmentState, string> = {
   ready_to_try: "Ready to try",
   held: "Held",
   adopted: "Adopted",
+  superseded: "Superseded",
 };
 
 const KIND_ALIASES: Record<string, OneChatCommitmentKind> = {
@@ -60,6 +68,7 @@ const STATE_ALIASES: Record<string, OneChatCommitmentState> = {
   "ready to try": "ready_to_try",
   held: "held",
   adopted: "adopted",
+  superseded: "superseded",
 };
 
 function cleanStr(v: unknown): string | undefined {
@@ -83,7 +92,13 @@ function normalizeCommitment(raw: unknown): OneChatCommitment | null {
 
   const id = cleanStr(obj.id);
   const waitReason = cleanStr(obj.waitReason);
+  const waitNext = cleanStr(obj.waitNext);
   const revision = cleanStr(obj.revision);
+  const supersededBy = cleanStr(obj.supersededBy);
+  const workId = cleanStr(obj.workId);
+  const previewRef = cleanStr(obj.previewRef);
+  const sha = cleanStr(obj.sha);
+  const buildRevision = cleanStr(obj.buildRevision);
 
   return {
     ...(id ? { id } : {}),
@@ -91,7 +106,34 @@ function normalizeCommitment(raw: unknown): OneChatCommitment | null {
     title,
     state,
     ...(waitReason ? { waitReason } : {}),
+    ...(waitNext ? { waitNext } : {}),
     ...(revision ? { revision } : {}),
+    ...(supersededBy ? { supersededBy } : {}),
+    ...(workId ? { workId } : {}),
+    ...(previewRef ? { previewRef } : {}),
+    ...(sha ? { sha } : {}),
+    ...(buildRevision ? { buildRevision } : {}),
+  };
+}
+
+export type ResolvedSupersededBy = {
+  id: string;
+  label: string;
+  foundInAck: boolean;
+};
+
+/** Resolve `supersededBy` to the replacing commitment's title if present in the same ack, else its id. */
+export function resolveSupersededBy(
+  ack: OneChatAck,
+  supersededBy: string | undefined,
+): ResolvedSupersededBy | null {
+  const id = cleanStr(supersededBy);
+  if (!id) return null;
+  const replacement = ack.commitments.find((item) => item.id === id);
+  return {
+    id,
+    label: replacement ? replacement.title : id,
+    foundInAck: Boolean(replacement),
   };
 }
 

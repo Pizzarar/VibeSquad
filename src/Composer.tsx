@@ -67,6 +67,7 @@ export type QueuedTurnItem = {
   waitReason?: string;
   waitNext?: string;
   steerEffect?: string;
+  deliveryBlocked?: boolean;
 };
 
 export function shouldQueueOnSend(agentStatus: string | undefined, forceImmediate = false): boolean {

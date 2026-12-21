@@ -12,12 +12,23 @@ export type QueueWaitAgent = {
   disconnected?: boolean;
 };
 
-export type QueueWaitItem = {
+export type OneChatSteerEffect = "interrupt" | "note" | "new";
+
+export const ONE_CHAT_STEER_EFFECT_COPY: Record<OneChatSteerEffect, string> = {
+  interrupt: "Interrupts the current turn/build and steers right now",
+  note: "Adds a note to the current turn without stopping it",
+  new: "Starts a separate new commitment immediately",
+};
+
+export type OneChatQueuedItem = {
   text: string;
   waitReason?: string | null;
   waitNext?: string | null;
-  steerEffect?: string | null;
+  steerEffect?: OneChatSteerEffect | string | null;
+  deliveryBlocked?: boolean;
 };
+
+export type QueueWaitItem = OneChatQueuedItem;
 
 export type QueueWaitOptions = {
   targetName?: string | null;
@@ -34,6 +45,16 @@ export type QueueWaitExplanation = {
 
 function clean(value: string | null | undefined): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+/** Translate locked server steerEffect enum values into owner-language copy; preserve custom free text. */
+export function formatSteerEffect(value: string | null | undefined): string {
+  const cleaned = clean(value);
+  if (!cleaned) return "";
+  if (cleaned === "interrupt" || cleaned === "note" || cleaned === "new") {
+    return ONE_CHAT_STEER_EFFECT_COPY[cleaned];
+  }
+  return cleaned;
 }
 
 function resolveTarget(agent: QueueWaitAgent, opts?: QueueWaitOptions): string {
@@ -61,6 +82,10 @@ export function describeQueueWait(
   const ahead = typeof agent.queued?.ahead === "number" && agent.queued.ahead > 0 ? agent.queued.ahead : 0;
   const openTool = clean(agent.openToolName);
   const running = agent.status === "running" || Boolean(agent.activeTurn);
+
+  const allExplicitlyUnblocked = queuedItems.every((q) => q.deliveryBlocked === false);
+  const hasBlockingState = restarting || disconnected || ahead > 0 || Boolean(openTool) || running;
+  if (allExplicitlyUnblocked && !hasBlockingState) return null;
 
   let why: string;
   if (serverReason) {
@@ -99,7 +124,7 @@ export function describeQueueWait(
   const canSteerNow = !restarting && !disconnected;
   let steerEffect: string;
   if (serverSteer) {
-    steerEffect = serverSteer;
+    steerEffect = formatSteerEffect(serverSteer);
   } else if (restarting || disconnected) {
     steerEffect = "Waits until the session is back online before steering";
   } else if (openTool) {

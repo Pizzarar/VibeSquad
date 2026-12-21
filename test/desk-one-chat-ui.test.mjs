@@ -5,6 +5,8 @@ import { test } from "node:test";
 import {
   composerSendTitle,
   describeQueueWait,
+  formatSteerEffect,
+  ONE_CHAT_STEER_EFFECT_COPY,
 } from "../src/oneChatQueueReason.ts";
 import {
   extractEntryOneChatAck,
@@ -13,6 +15,7 @@ import {
   ONE_CHAT_KIND_LABEL,
   ONE_CHAT_STATE_LABEL,
   parseOneChatAckFence,
+  resolveSupersededBy,
 } from "../src/oneChatAck.ts";
 import {
   computeBackstageRuns,
@@ -91,6 +94,74 @@ test("Timeline wires OneChatAckCard for vs:ack and structured ack, with existing
   assert.match(src, /onOpenTry=\{\(\) => openAgent\("station:try"\)\}/);
   assert.match(src, /c\.state === "ready_to_try" && onOpenTry/);
   assert.match(src, /data-testid="one-chat-ack"/);
+  assert.match(src, /one-chat-ack-row-superseded/);
+  assert.match(src, /data-testid="one-chat-ack-superseded-by"/);
+  assert.match(src, /data-superseded-by=\{replacedBy\.id\}/);
+});
+
+test("mixed-intent ack supports superseded state, supersededBy resolution, and locked commitment fields", () => {
+  const ack = parseOneChatAckFence(
+    JSON.stringify({
+      commitments: [
+        {
+          id: "c-old",
+          kind: "work",
+          title: "Initial layout pass",
+          state: "superseded",
+          supersededBy: "c-new",
+          waitReason: "replaced after owner feedback",
+          waitNext: "No further work on c-old",
+          workId: "work-101",
+          previewRef: "preview/c-old",
+          sha: "abc1234",
+          buildRevision: "b-42",
+        },
+        {
+          id: "c-new",
+          kind: "work",
+          title: "Compact header layout pass",
+          state: "building",
+          workId: "work-102",
+        },
+        {
+          id: "c-orphan",
+          kind: "bug",
+          title: "Legacy scroll glitch",
+          state: "superseded",
+          supersededBy: "c-external-9",
+        },
+      ],
+    }),
+  );
+
+  assert.ok(ack);
+  assert.equal(ack.commitments.length, 3);
+
+  const [oldItem, , orphanItem] = ack.commitments;
+  assert.equal(oldItem.state, "superseded");
+  assert.equal(ONE_CHAT_STATE_LABEL[oldItem.state], "Superseded");
+  assert.equal(oldItem.waitNext, "No further work on c-old");
+  assert.equal(oldItem.supersededBy, "c-new");
+  assert.equal(oldItem.workId, "work-101");
+  assert.equal(oldItem.previewRef, "preview/c-old");
+  assert.equal(oldItem.sha, "abc1234");
+  assert.equal(oldItem.buildRevision, "b-42");
+
+  // Resolves title when replacing commitment is in the same ack list
+  assert.deepEqual(resolveSupersededBy(ack, oldItem.supersededBy), {
+    id: "c-new",
+    label: "Compact header layout pass",
+    foundInAck: true,
+  });
+
+  // Falls back to id when replacing commitment is outside this ack list
+  assert.deepEqual(resolveSupersededBy(ack, orphanItem.supersededBy), {
+    id: "c-external-9",
+    label: "c-external-9",
+    foundInAck: false,
+  });
+
+  assert.equal(resolveSupersededBy(ack, undefined), null);
 });
 
 // ── 2. Concrete delivery-wait reason in Composer (idea-3072) ──────────────────
@@ -151,6 +222,63 @@ test("describeQueueWait explains active tool, running turn, restart, provider qu
   assert.ok(fallbackWait);
   assert.equal(fallbackWait.why, "Waiting for the current turn to finish");
   assert.equal(fallbackWait.next, "Sends automatically when this turn finishes");
+});
+
+test("describeQueueWait translates locked steerEffect enums and honors explicit deliveryBlocked === false", () => {
+  assert.equal(
+    formatSteerEffect("interrupt"),
+    "Interrupts the current turn/build and steers right now",
+  );
+  assert.equal(
+    formatSteerEffect("note"),
+    "Adds a note to the current turn without stopping it",
+  );
+  assert.equal(
+    formatSteerEffect("new"),
+    "Starts a separate new commitment immediately",
+  );
+  assert.equal(formatSteerEffect("Custom steer message"), "Custom steer message");
+
+  for (const effect of ["interrupt", "note", "new"]) {
+    const wait = describeQueueWait(
+      { status: "running", title: "Overlord" },
+      [{ text: "Steer now", steerEffect: effect }],
+    );
+    assert.ok(wait);
+    assert.equal(wait.steerEffect, ONE_CHAT_STEER_EFFECT_COPY[effect]);
+  }
+
+  // Explicit deliveryBlocked === false on all items + no blocking state => not delivery-blocked (hide banner)
+  assert.equal(
+    describeQueueWait(
+      { status: "idle" },
+      [
+        { text: "Item 1", deliveryBlocked: false },
+        { text: "Item 2", deliveryBlocked: false },
+      ],
+    ),
+    null,
+  );
+  assert.equal(
+    composerSendTitle({ status: "idle" }, [{ text: "Item 1", deliveryBlocked: false }]),
+    undefined,
+  );
+
+  // Explicit deliveryBlocked === false still shows wait when a blocking state exists (e.g. running)
+  const runningUnblocked = describeQueueWait(
+    { status: "running", title: "Overlord" },
+    [{ text: "Item 1", deliveryBlocked: false }],
+  );
+  assert.ok(runningUnblocked);
+  assert.match(runningUnblocked.why, /Overlord's current turn/);
+
+  // Explicit deliveryBlocked === true shows wait even when agent status is idle
+  const explicitBlocked = describeQueueWait(
+    { status: "idle" },
+    [{ text: "Item 1", deliveryBlocked: true, waitReason: "Waiting on server delivery lock" }],
+  );
+  assert.ok(explicitBlocked);
+  assert.equal(explicitBlocked.why, "Waiting on server delivery lock");
 });
 
 test("composerSendTitle reflects truthful wait/steer state and Composer renders wait details + steer tooltip", () => {
