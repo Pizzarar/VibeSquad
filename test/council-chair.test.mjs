@@ -85,7 +85,7 @@ test("ok: exactly one fenced, labelled chair message; guest text acts on nothing
   assert.equal(r.body.ask.status, "ok");
   assert.equal(sent.length, 1, "exactly one chair message");
   assert.equal(sent[0].id, "rn-riffbot");
-  assert.equal(sent[0].opts, undefined, "plain send: no owner flag, no queue jump");
+  assert.deepEqual(sent[0].opts, { serverPing: true }, "server ping only: no owner flag, no queue jump");
   const m = sent[0].text;
   assert.match(m, /Opus 5\.5/);
   assert.match(m, /status: ok/);
