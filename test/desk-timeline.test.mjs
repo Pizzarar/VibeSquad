@@ -839,6 +839,46 @@ test("Board: 40 lanes with very long names stay inside the page at 1440 and 840 
   });
 });
 
+test("Board rework: blocked and needs-you cards wrap whole, long lane names stop at 3 lines, a hiding filter clears the selection, Close returns focus (UX 2, 3, 9)", { timeout: 150_000, skip: browserSkip }, async t => {
+  const longName = "Lane with an extremely long name that keeps going and going and going and going and going and going and going and going";
+  const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, { id: "longone", name: longName }] } : tm) };
+  const goal = `Rollout of the long-named thing ${"with a title that needs to wrap ".repeat(6)}`, reason = `Waits on the owner to approve ${"the full condition ".repeat(8)}end.`;
+  const status = { ...boardStatus, laneBlocked: { ...boardStatus.laneBlocked, "vibesquad/longone": [{ id: "lo1", goal, reason, needsOwner: true }] } };
+  const routes = boardRoutes(status).map(r => r[0].endsWith("/api/teams") ? [r[0], route => route.fulfill({ json: reg })] : r);
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const [width, height] of [[1440, 900], [840, 900]]) {
+      const { page, board } = await openBoard(openPage, baseUrl, { routes, viewport: { width, height } });
+      const card = board.locator(".tb-it", { hasText: "Rollout of the long-named thing" });
+      await card.scrollIntoViewIfNeeded();
+      const geo = await card.evaluate((el, width) => { const b = el.querySelector("b"), sm = el.querySelector("small"), u = el.querySelector("u");
+        return { titleCut: b.scrollWidth > b.clientWidth + 1 || b.scrollHeight > b.clientHeight + 1, reasonCut: sm.scrollHeight > sm.clientHeight + 1,
+          badgeBelow: width < 900 ? u.getBoundingClientRect().top >= b.getBoundingClientRect().bottom - 1 : true, reasonText: sm.textContent }; }, width);
+      assert.equal(geo.titleCut, false, `${width}: the whole title is on the card`);
+      assert.equal(geo.reasonCut, false, `${width}: the whole reason is on the card`);
+      assert.equal(geo.badgeBelow, true, `${width}: the needs-you badge sits below the title at narrow widths`);
+      assert.equal(geo.reasonText, reason);
+      const name = board.locator('.tb-lane[data-lane="longone"] .tb-name');
+      const lines = await name.locator("b").evaluate(el => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+      assert.ok(lines <= 3, `${width}: lane name takes ${lines} lines`);
+      assert.match(await name.getAttribute("title"), new RegExp(longName));
+      // Selecting a card, then a filter that hides it: details close and nothing else opens.
+      const dock = board.locator(".tb-it", { hasText: "Dock rework" });
+      await dock.click();
+      await board.locator(".tb-detail").waitFor();
+      await board.locator('.tb-tile[data-bucket="active"]').click();
+      assert.equal(await board.locator(".tb-detail").count(), 0, `${width}: the hidden card's details are gone`);
+      await board.locator('.tb-tile[data-bucket="active"]').click();
+      // Close by keyboard returns focus to the card.
+      await dock.click();
+      const close = board.getByRole("button", { name: "Close details" });
+      await close.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-item")?.includes("sh1"));
+      assert.equal(await board.locator(".tb-detail").count(), 0);
+    }
+  });
+});
+
 test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 300_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
   mkdirSync(shotsOut, { recursive: true });
   const down = boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r);
