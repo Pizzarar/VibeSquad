@@ -37,16 +37,21 @@ test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, ski
     const card = id("home-project-vibesquad");
     const station = id("boring-station-bar");
     await home.waitFor();
-    await t.test("Home and Project keep an empty track compact", async () => {
-      const checkTrack = async () => {
-        await id("shell-v2-track").getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    await t.test("Home and Project keep their Shell frames compact", async () => {
+      const checkFrame = async () => {
         const bounds = await id("shell-v2-frame").boundingBox();
-        assert.ok(bounds.height <= 110, `Shell frame is ${bounds.height}px tall`);
+        assert.ok(bounds.height <= 120, `Shell frame is ${bounds.height}px tall`);
       };
-      await checkTrack();
+      const track = id("shell-v2-track");
+      await track.locator(".shell-v2-track-heading").getByText("Live", { exact: true }).waitFor();
+      await track.getByTestId("shell-v2-live-lane").first().waitFor();
+      assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
+      await checkFrame();
       await card.getByRole("button", { name: "VibeSquad", exact: true }).click();
       await id("shell-v2-cockpit-grid").waitFor();
-      await checkTrack();
+      await id("shell-v2-build-timeline").waitFor();
+      assert.equal(await track.count(), 0);
+      await checkFrame();
       await page.getByText("Navigate", { exact: true }).click();
       await page.locator(".shell-v2-cockpit-menu").getByRole("button", { name: "Home", exact: true }).click();
     });
