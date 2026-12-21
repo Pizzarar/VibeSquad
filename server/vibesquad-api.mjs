@@ -2544,7 +2544,8 @@ async function handleVersions(req, res, path, caller, rootDir, opts) {
       if (route === "/session") return ok({ session: playable.getJudgingSession(project, opts) });
     } else {
       if (!route) {
-        const input = { kind: "ref", ...body, project };
+        const { artifactHash: _callerHash, ...fields } = body; // C1 H3: the digest is derived from artifact bytes, never taken from a request
+        const input = { kind: "ref", ...fields, project };
         if (agent) input.createdBy = agent.id;
         return ok({ version: await playable.registerVersion(input, opts) });
       }

@@ -192,3 +192,10 @@ test("CLI uses the verified caller and keeps incoming builds separate through pr
   await assert.rejects(vs(["pin", versionId, "--project", "game"], { VS_AGENT_ID: "lead", VS_AGENT_TOKEN: "token-lead" }), /403/);
   await assert.rejects(vs(["prune", "--keep", "0", "--apply=false"]), /without a value/);
 });
+
+test("C1 H3: a request-supplied artifactHash is dropped; the digest is derived from artifact bytes", async () => {
+  const { version } = await request(owner, "", { project: "forged", commit, kind: "artifact", artifactHash: "1".repeat(64) });
+  assert.equal(version.artifactHash, null);
+  const ref = await request(owner, "", { project: "forged", commit, artifactHash: "2".repeat(64) });
+  assert.equal(ref.version.artifactHash, null);
+});

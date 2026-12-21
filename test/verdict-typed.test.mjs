@@ -1,6 +1,6 @@
 // C1 (docs/PLAN_TRY_FIRST_1221.md): typed verdict bound to {commit, artifactHash}, and the artifact hash recorded at registerVersion.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -24,7 +24,7 @@ test("PASS / FAIL bound to the same commit and artifact", () => {
   const p = classifyVerdict({ text: pass(X), reviewed: b, current: b });
   assert.equal(p.status, "pass");
   assert.deepEqual({ commit: p.commit, artifactHash: p.artifactHash }, { commit: X, artifactHash: ART });
-  assert.equal(classifyVerdict({ text: failMsg(X.slice(0, 8)), reviewed: b, current: b }).status, "fail");
+  assert.equal(classifyVerdict({ text: failMsg(X.slice(0, 8)), reviewed: b, current: b, resolve: () => X }).status, "fail");
 });
 
 test("a verdict for commit X does not clear a later commit Y (stale)", () => {
@@ -46,7 +46,7 @@ test("a rebuilt artifact on the same commit is stale", () => {
 });
 
 test("recorded binding commit that disagrees with the verdict line is stale", () => {
-  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: Y }, current: { commit: X } }).status, "stale");
+  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: Y }, current: { commit: X, commitOnly: true } }).status, "stale");
 });
 
 test("a message with no verdict line is unreadable, not fail; the old gate still says noVerdict", () => {
@@ -68,8 +68,51 @@ test("no review on record is unchecked; a plan verdict is stale for a commit", (
 
 test("resolve() decides abbreviations like the gate", () => {
   const short = X.slice(0, 7);
-  assert.equal(classifyVerdict({ text: pass(short), current: { commit: X }, resolve: () => Y }).status, "stale");
-  assert.equal(classifyVerdict({ text: pass(short), current: { commit: X }, resolve: () => X }).status, "pass");
+  const cur = { commit: X, commitOnly: true };
+  // A resolver answer that is not an extension of the abbreviation proves nothing: unchecked.
+  assert.equal(classifyVerdict({ text: pass(short), reviewed: { commit: X }, current: cur, resolve: () => Y }).status, "unchecked");
+  assert.equal(classifyVerdict({ text: pass(short), reviewed: { commit: X }, current: cur, resolve: () => X }).status, "pass");
+});
+
+test("H1: missing or malformed digests never pass; hashless current passes only when typed commit-only", () => {
+  const bad = "zz".repeat(32);
+  // Both hashes missing, current not typed commit-only (worktree/ref or untyped): unchecked, not pass.
+  for (const current of [{ commit: X }, { commit: X, kind: "worktree" }, { commit: X, kind: "ref" }]) {
+    assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current }).status, "unchecked");
+  }
+  // Both malformed and equal: never pass.
+  assert.notEqual(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: bad }, current: { commit: X, artifactHash: bad } }).status, "pass");
+  assert.notEqual(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: "abc" }, current: { commit: X, artifactHash: "abc" } }).status, "pass");
+  // Malformed reviewed digest against a valid current: stale.
+  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X, artifactHash: bad }, current: { commit: X, artifactHash: ART } }).status, "stale");
+  // An artifact build with no digest can never be cleared, even if it claims commit-only.
+  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current: { commit: X, kind: "artifact", commitOnly: true } }).status, "unchecked");
+  // Explicit commit-only on a hashless worktree passes; commitOnly must be literally true.
+  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current: { commit: X, kind: "worktree", commitOnly: true } }).status, "pass");
+  assert.equal(classifyVerdict({ text: pass(X), reviewed: { commit: X }, current: { commit: X, commitOnly: "yes" } }).status, "unchecked");
+});
+
+test("H2: abbreviations are resolved to full ids; verdict, recorded and current must be one commit", () => {
+  const P = "abcdef1" + "0".repeat(33); // shares the 7-char prefix with Q
+  const Q = "abcdef1" + "f".repeat(33);
+  const b = (c) => ({ commit: c, artifactHash: ART });
+  // Recorded binding is a different full commit that only shares the verdict's short prefix: stale, never pass.
+  assert.equal(classifyVerdict({ text: pass(P.slice(0, 7)), reviewed: b(Q), current: b(P), resolve: () => P }).status, "stale");
+  assert.equal(classifyVerdict({ text: pass(P), reviewed: b(Q), current: b(P) }).status, "stale");
+  // Short verdict with no resolver: unchecked (cannot prove it names this commit).
+  assert.equal(classifyVerdict({ text: pass(P.slice(0, 7)), reviewed: b(P), current: b(P) }).status, "unchecked");
+  // Resolver throws / returns garbage / returns a non-matching full id.
+  assert.equal(classifyVerdict({ text: pass(P.slice(0, 7)), reviewed: b(P), current: b(P), resolve: () => { throw new Error("x"); } }).status, "unchecked");
+  assert.equal(classifyVerdict({ text: pass(P.slice(0, 7)), reviewed: b(P), current: b(P), resolve: () => "abcdef1" }).status, "unchecked");
+  assert.equal(classifyVerdict({ text: pass(P.slice(0, 7)), reviewed: b(P), current: b(P), resolve: () => Q }).status, "stale");
+  // Short recorded commit and short current commit also need resolution.
+  assert.equal(classifyVerdict({ text: pass(P), reviewed: b(P.slice(0, 8)), current: b(P) }).status, "unchecked");
+  assert.equal(classifyVerdict({ text: pass(P), reviewed: b(P), current: b(P.slice(0, 8)) }).status, "unchecked");
+  assert.equal(classifyVerdict({ text: pass(P), reviewed: b(P.slice(0, 8)), current: b(P.slice(0, 9)), resolve: () => P }).status, "pass");
+  // No recorded review commit: unchecked.
+  assert.equal(classifyVerdict({ text: pass(P), reviewed: { artifactHash: ART }, current: b(P) }).status, "unchecked");
+  // Full ids everywhere and matching: pass.
+  assert.equal(classifyVerdict({ text: pass(P), reviewed: b(P), current: b(P) }).status, "pass");
 });
 
 function home(t) {
@@ -82,7 +125,7 @@ function home(t) {
 
 test("registerVersion records the built artifact hash; a rebuild changes it", async (t) => {
   const dir = home(t);
-  const opts = { homeDir: path.join(dir, "home") };
+  const opts = { homeDir: path.join(dir, "home"), artifactRoots: [dir] };
   const out = path.join(dir, "dist");
   mkdirSync(path.join(out, "assets"), { recursive: true });
   writeFileSync(path.join(out, "index.html"), "<p>v1</p>");
@@ -90,7 +133,7 @@ test("registerVersion records the built artifact hash; a rebuild changes it", as
   const v1 = await registerVersion({ project: "demo", commit: X, kind: "artifact", runnablePath: out }, opts);
   assert.match(v1.artifactHash, /^[0-9a-f]{64}$/);
   assert.equal(getVersion("demo", v1.versionId, opts).artifactHash, v1.artifactHash);
-  assert.equal(hashArtifact(out), v1.artifactHash);
+  assert.equal(hashArtifact(out, { roots: [dir] }), v1.artifactHash);
   writeFileSync(path.join(out, "assets", "a.js"), "2");
   const v2 = await registerVersion({ project: "demo", commit: X, kind: "artifact", runnablePath: out }, opts);
   assert.notEqual(v2.artifactHash, v1.artifactHash);
@@ -99,18 +142,80 @@ test("registerVersion records the built artifact hash; a rebuild changes it", as
   // A single-file artifact hashes its bytes.
   const file = path.join(dir, "game.apk");
   writeFileSync(file, "bytes");
-  assert.match(hashArtifact(file), /^[0-9a-f]{64}$/);
+  assert.match(hashArtifact(file, { roots: [dir] }), /^[0-9a-f]{64}$/);
 });
 
-test("artifactHash: explicit value kept, missing path / worktree kind -> null, bad value refused", async (t) => {
+test("artifactHash: missing path / worktree kind -> null, bad value refused", async (t) => {
   const dir = home(t);
-  const opts = { homeDir: path.join(dir, "home") };
-  const explicit = await registerVersion({ project: "demo", commit: X, kind: "ref", artifactHash: ART.toUpperCase() }, opts);
-  assert.equal(explicit.artifactHash, ART);
+  const opts = { homeDir: path.join(dir, "home"), artifactRoots: [dir] };
   const missing = await registerVersion({ project: "demo", commit: X, kind: "artifact", runnablePath: path.join(dir, "nope") }, opts);
   assert.equal(missing.artifactHash, null);
   const wt = await registerVersion({ project: "demo", commit: X, kind: "worktree", runnablePath: dir }, opts);
   assert.equal(wt.artifactHash, null);
   await assert.rejects(registerVersion({ project: "demo", commit: X, kind: "ref", artifactHash: "xyz" }, opts), /artifactHash/);
-  assert.equal(hashArtifact(path.join(dir, "nope")), null);
+  assert.equal(hashArtifact(path.join(dir, "nope"), { roots: [dir] }), null);
+});
+
+test("H3: a caller-supplied digest is never trusted; it must match the derived bytes", async (t) => {
+  const dir = home(t);
+  const opts = { homeDir: path.join(dir, "home"), artifactRoots: [dir] };
+  // A ref/worktree has no bytes to derive from: a supplied digest is refused, not recorded.
+  await assert.rejects(registerVersion({ project: "demo", commit: X, kind: "ref", artifactHash: ART }, opts), /artifactHash/);
+  await assert.rejects(registerVersion({ project: "demo", commit: X, kind: "worktree", runnablePath: dir, artifactHash: ART }, opts), /artifactHash/);
+  const out = path.join(dir, "dist");
+  mkdirSync(out);
+  writeFileSync(path.join(out, "index.html"), "v1");
+  // An artifact build with a forged digest is refused; the matching digest (any case) is accepted and equals the derived one.
+  await assert.rejects(registerVersion({ project: "demo", commit: X, kind: "artifact", runnablePath: out, artifactHash: ART }, opts), /artifactHash/);
+  const real = hashArtifact(out, { roots: [dir] });
+  const ok = await registerVersion({ project: "demo", commit: X, kind: "artifact", runnablePath: out, artifactHash: real.toUpperCase() }, opts);
+  assert.equal(ok.artifactHash, real);
+  // An unreadable artifact path cannot be vouched for by a supplied digest either.
+  await assert.rejects(registerVersion({ project: "demo", commit: X, kind: "artifact", runnablePath: path.join(dir, "nope"), artifactHash: ART }, opts), /artifactHash/);
+});
+
+test("H4: hashing is confined to the artifact roots and never follows links", { skip: process.platform === "win32" && "symlinks need privilege" }, (t) => {
+  const dir = home(t);
+  const root = path.join(dir, "root");
+  const outside = path.join(dir, "outside");
+  mkdirSync(path.join(root, "dist"), { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(path.join(root, "dist", "index.html"), "in");
+  writeFileSync(path.join(outside, "secret.txt"), "secret");
+  const roots = [root];
+  assert.match(hashArtifact(path.join(root, "dist"), { roots }), /^[0-9a-f]{64}$/);
+  // Outside every root (file or dir), relative paths, and `..` escapes: refused.
+  assert.equal(hashArtifact(path.join(outside, "secret.txt"), { roots }), null);
+  assert.equal(hashArtifact(outside, { roots }), null);
+  assert.equal(hashArtifact(path.join(root, "..", "outside"), { roots }), null);
+  assert.equal(hashArtifact("dist", { roots }), null);
+  assert.equal(hashArtifact(root, { roots }), null); // the root itself is not an artifact
+  assert.equal(hashArtifact(path.join(root, "dist"), { roots: [] }), null);
+  // A parent symlink inside the root pointing outside: the real location is outside, refused.
+  symlinkSync(outside, path.join(root, "link"));
+  assert.equal(hashArtifact(path.join(root, "link", "secret.txt"), { roots }), null);
+  assert.equal(hashArtifact(path.join(root, "link"), { roots }), null);
+  // A top-level symlink to a file inside the root is refused too (never followed).
+  symlinkSync(path.join(root, "dist", "index.html"), path.join(root, "f-link"));
+  assert.equal(hashArtifact(path.join(root, "f-link"), { roots }), null);
+  // A link inside the tree is hashed as its target string, not followed: moving the outside file's bytes changes nothing.
+  symlinkSync(path.join(outside, "secret.txt"), path.join(root, "dist", "leak"));
+  const before = hashArtifact(path.join(root, "dist"), { roots });
+  writeFileSync(path.join(outside, "secret.txt"), "changed");
+  assert.equal(hashArtifact(path.join(root, "dist"), { roots }), before);
+  // A root that is itself reached through a symlink is realpath'd: the same tree hashes the same way.
+  symlinkSync(root, path.join(dir, "root-alias"));
+  assert.equal(hashArtifact(path.join(root, "dist"), { roots: [path.join(dir, "root-alias")] }), before);
+  renameSync(path.join(root, "dist", "leak"), path.join(root, "dist", "leak2"));
+  assert.notEqual(hashArtifact(path.join(root, "dist"), { roots }), before);
+});
+
+test("H4: registerVersion refuses to hash outside its artifact roots", async (t) => {
+  const dir = home(t);
+  const out = path.join(dir, "dist");
+  mkdirSync(out);
+  writeFileSync(path.join(out, "index.html"), "x");
+  const v = await registerVersion({ project: "demo", commit: X, kind: "artifact", runnablePath: out },
+    { homeDir: path.join(dir, "home"), artifactRoots: [path.join(dir, "elsewhere")] });
+  assert.equal(v.artifactHash, null);
 });

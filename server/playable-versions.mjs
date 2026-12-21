@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
+import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 import { fail, isPlainObject, isValidEvidenceId, isValidObjectRef, storePath } from "./playable-store.mjs";
 
 export { isValidProjectSlug } from "./playable-store.mjs";
@@ -93,26 +94,64 @@ export function getJudgingSession(project, opts) {
   return readStore(project, opts).session;
 }
 
-/** C1: SHA-256 of a built artifact: a file's bytes, or a directory tree (sorted relative paths, file bytes and symlink targets,
- * symlinks never followed). null when the path is missing or unreadable. */
-export function hashArtifact(target) {
-  if (typeof target !== "string" || !target) return null;
+/** C1 H4: roots an artifact may be hashed under (managed scratch + worktree sanctuary); opts.artifactRoots overrides. */
+export function defaultArtifactRoots() {
+  return [resolveManagedScratchRoot(), resolveManagedWorktreeRoot()];
+}
+
+const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const inside = (root, p) => {
+  const rel = path.relative(root, p);
+  return rel === "" || (!!rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+};
+const sameNode = (a, b) => a.dev === b.dev && a.ino === b.ino;
+
+// Read a regular file without following a link: O_NOFOLLOW where the OS has it, and the opened fd must be the lstat'd node.
+function readNoFollow(abs, expect) {
+  const fd = openSync(abs, fsConstants.O_RDONLY | NOFOLLOW);
   try {
-    const top = lstatSync(target);
-    if (top.isFile()) return createHash("sha256").update(readFileSync(target)).digest("hex");
+    const st = fstatSync(fd);
+    if (!st.isFile() || !sameNode(st, expect)) throw new Error("artifact entry changed during hashing");
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** C1: SHA-256 of a built artifact: a file's bytes, or a directory tree (sorted relative paths, file bytes and symlink targets,
+ * symlinks never followed). H4: the target must be an absolute path whose real location sits under one of `roots` (each
+ * realpath'd); the target itself may not be a symlink; every directory is re-checked to be its own real path before it is
+ * listed, and files are opened no-follow and matched to their lstat node. null when missing, unreadable, or outside the roots. */
+export function hashArtifact(target, { roots = defaultArtifactRoots() } = {}) {
+  if (typeof target !== "string" || !target || !path.isAbsolute(target)) return null;
+  try {
+    const realRoots = [];
+    for (const r of Array.isArray(roots) ? roots : []) {
+      if (typeof r !== "string" || !path.isAbsolute(r)) continue;
+      try { realRoots.push(realpathSync(r)); } catch { /* a missing root allows nothing */ }
+    }
+    const lexical = path.resolve(target);
+    const top = lstatSync(lexical);
+    if (top.isSymbolicLink()) return null;
+    const real = realpathSync(lexical);
+    if (!realRoots.some(root => inside(root, real) && real !== root)) return null;
+    if (!sameNode(lstatSync(real), top)) return null;
+    if (top.isFile()) return createHash("sha256").update(readNoFollow(real, top)).digest("hex");
     if (!top.isDirectory()) return null;
     const h = createHash("sha256");
-    const walk = (dir, rel) => {
+    const walk = (dir, rel, expect) => {
+      // A directory swapped for a link (here or above) after its lstat changes its real path or node: refuse.
+      if (realpathSync(dir) !== dir || !sameNode(lstatSync(dir), expect)) throw new Error("artifact directory changed during hashing");
       for (const name of readdirSync(dir).sort()) {
         const abs = path.join(dir, name);
         const r = rel ? `${rel}/${name}` : name;
         const st = lstatSync(abs);
-        if (st.isDirectory()) { h.update(`d\0${r}\0`); walk(abs, r); }
+        if (st.isDirectory()) { h.update(`d\0${r}\0`); walk(abs, r, st); }
         else if (st.isSymbolicLink()) h.update(`l\0${r}\0${readlinkSync(abs)}\0`);
-        else if (st.isFile()) h.update(`f\0${r}\0${createHash("sha256").update(readFileSync(abs)).digest("hex")}\0`);
+        else if (st.isFile()) h.update(`f\0${r}\0${createHash("sha256").update(readNoFollow(abs, st)).digest("hex")}\0`);
       }
     };
-    walk(target, "");
+    walk(real, "", top);
     return h.digest("hex");
   } catch {
     return null;
@@ -133,7 +172,11 @@ export async function registerVersion(input, opts) {
     fail("INVALID_ARTIFACT_HASH", "artifactHash must be a 64-character hex SHA-256 or null");
   }
   // C1: bind verdicts to the built bytes. Only an artifact build is hashed (a worktree is a live checkout, not a build).
-  const artifactHash = givenHash ? givenHash.toLowerCase() : kind === "artifact" ? hashArtifact(runnablePath) : null;
+  // H3: the digest is always derived from the registered bytes; a supplied one is only a check and must match exactly.
+  const artifactHash = kind === "artifact" ? hashArtifact(runnablePath, { roots: opts?.artifactRoots ?? defaultArtifactRoots() }) : null;
+  if (givenHash && givenHash.toLowerCase() !== artifactHash) {
+    fail("ARTIFACT_HASH_MISMATCH", "artifactHash does not match the registered artifact bytes");
+  }
 
   return changeStore(project, opts, (store) => {
     const now = Date.now();

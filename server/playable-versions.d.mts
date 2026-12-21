@@ -2,6 +2,8 @@ export interface StoreOptions {
   /** Both options designate the VIBESQUAD_HOME root. homeDir takes precedence. */
   homeDir?: string;
   baseDir?: string;
+  /** C1 H4: roots registerVersion may hash an artifact under (default: managed scratch + worktree sanctuary). */
+  artifactRoots?: string[];
 }
 
 export interface PlayableVersion {
@@ -96,4 +98,5 @@ export function updateReviewPosition(project: string, input?: ReviewUpdate, opts
 export function parkJudgingSession(project: string, input?: ReviewUpdate & { extraVersionIds?: string[] }, opts?: StoreOptions): Promise<JudgingSession>;
 export function resumeJudgingSession(project: string, opts?: StoreOptions): Promise<Omit<JudgingSession, "pinnedAt" | "lastPlayedAt">>;
 
-export function hashArtifact(target: string | null | undefined): string | null;
+export function defaultArtifactRoots(): string[];
+export function hashArtifact(target: string | null | undefined, opts?: { roots?: string[] }): string | null;

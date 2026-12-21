@@ -64,7 +64,8 @@ export type VerdictBinding = { commit?: string | null; artifactHash?: string | n
 export function classifyVerdict(args?: {
   text?: unknown;
   reviewed?: VerdictBinding | null;
-  current?: VerdictBinding | null;
+  /** commitOnly: a hashless (worktree/ref) version may pass on its commit alone; ignored for kind "artifact". */
+  current?: (VerdictBinding & { kind?: string | null; commitOnly?: boolean }) | null;
   resolve?: (sha: string, base: string) => string | null | undefined;
 }): {
   status: VerdictStatus;

@@ -794,22 +794,38 @@ export function formatVerdictOverrides(result, { action = "push", logged = [] } 
 export const VERDICT_STATUS = Object.freeze(["pass", "fail", "unreadable", "stale", "unchecked"]);
 
 const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
+const FULL_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const DIGEST_RE = /^[0-9a-f]{64}$/;
 const lowerOrNull = (v) => (v == null || String(v).trim() === "" ? null : String(v).trim().toLowerCase());
+
+/** C1 H2: a full commit id for `sha`, or null when it cannot be proven (short sha with no resolver, resolver error/garbage). */
+function fullCommit(sha, resolve, base = "") {
+  if (!sha || !HEX_COMMIT_RE.test(sha)) return null;
+  if (FULL_COMMIT_RE.test(sha)) return sha;
+  if (typeof resolve !== "function") return null;
+  let full;
+  try { full = lowerOrNull(resolve(sha, base)); } catch { return null; }
+  return full && FULL_COMMIT_RE.test(full) && full.startsWith(sha) ? full : null;
+}
 
 /**
  * Classify a reviewer's message for the build being cleared. `reviewed`: the {commit, artifactHash} the review ran against
- * (recorded at review spawn; both optional). `current`: the {commit, artifactHash} to clear (e.g. a playable version).
- * `resolve(sha)`: optional git rev-parse, so an abbreviation only names the commit it resolves to (as latestRecordedVerdict).
- * - unchecked: no current commit, or no review message on record;
+ * (recorded at review spawn). `current`: the {commit, artifactHash, kind?, commitOnly?} to clear (e.g. a playable version).
+ * `resolve(sha, base)`: git rev-parse to a full id; abbreviations never clear without it.
+ * Fail closed (only "pass" clears):
+ * - unchecked: no current commit, no review message, no recorded review commit, an abbreviation that cannot be resolved to a
+ *   full id, a malformed current digest, or a hashless current version not explicitly typed commit-only;
  * - unreadable: a message with no typed verdict line (incl. a malformed FAIL attempt): a reviewer fault, never a FAIL round;
- * - stale: the verdict names another commit (or a plan), the recorded binding commit disagrees with the line, or the
- *   artifact hash differs from the current one (rebuilt artifact; a review never bound to an artifact cannot clear one);
+ * - stale: the verdict, recorded and current commits (all resolved to full ids) are not one commit, a plan verdict, or the
+ *   reviewed digest is missing/malformed/different from the current artifact's (a review never bound to it cannot clear it);
  * - fail / pass: the typed verdict, bound to the current commit and artifact.
  * Returns { status, commit, artifactHash, line, reason, review }: commit/artifactHash are the binding the verdict speaks for.
  */
 export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
   const cur = { commit: lowerOrNull(current?.commit), artifactHash: lowerOrNull(current?.artifactHash) };
   const rev = { commit: lowerOrNull(reviewed?.commit), artifactHash: lowerOrNull(reviewed?.artifactHash) };
+  // H1: a hashless current may only be cleared on its commit when the caller says so; an artifact build never is.
+  const commitOnly = current?.commitOnly === true && current?.kind !== "artifact" && cur.artifactHash == null;
   const out = (status, reason, review = null, commit = rev.commit) => ({
     status, commit: commit ?? null, artifactHash: rev.artifactHash, line: review?.line ?? "", reason, review,
   });
@@ -823,15 +839,34 @@ export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
   }
   if (review.kind !== "code") return out("stale", "stale: plan verdict cannot clear a commit", review);
   const sha = review.sha.toLowerCase();
-  const names = cur.commit.startsWith(sha)
-    && (typeof resolve !== "function" || lowerOrNull(resolve(sha, review.base ?? "")) === cur.commit);
-  if (!names) return out("stale", `stale commit: reviewed ${sha.slice(0, 12)}, current ${cur.commit.slice(0, 12)}`, review, sha);
-  if (rev.commit && !(rev.commit.startsWith(sha) || sha.startsWith(rev.commit))) {
+  // H2: compare full ids only. A prefix that already disagrees is stale; an agreeing abbreviation must resolve to full.
+  const prefixClash = (a, b) => !(a.startsWith(b) || b.startsWith(a));
+  if (prefixClash(cur.commit, sha)) return out("stale", `stale commit: reviewed ${sha.slice(0, 12)}, current ${cur.commit.slice(0, 12)}`, review, sha);
+  if (rev.commit && (prefixClash(rev.commit, sha) || prefixClash(rev.commit, cur.commit))) {
     return out("stale", `stale commit: recorded binding ${rev.commit.slice(0, 12)} differs from verdict ${sha.slice(0, 12)}`, review);
   }
-  if (rev.artifactHash !== cur.artifactHash) {
-    return out("stale", `stale artifact: reviewed ${rev.artifactHash?.slice(0, 12) ?? "none"}, current ${cur.artifactHash?.slice(0, 12) ?? "none"}`, review, cur.commit);
+  const curFull = fullCommit(cur.commit, resolve);
+  if (!curFull) return out("unchecked", `unchecked: current commit ${cur.commit.slice(0, 12)} does not resolve to a full id`, review);
+  const shaFull = fullCommit(sha, resolve, review.base ?? "");
+  if (!shaFull) return out("unchecked", `unchecked: verdict commit ${sha.slice(0, 12)} does not resolve to a full id`, review, sha);
+  if (shaFull !== curFull) return out("stale", `stale commit: reviewed ${shaFull.slice(0, 12)}, current ${curFull.slice(0, 12)}`, review, shaFull);
+  if (!rev.commit) return out("unchecked", "unchecked: no recorded review commit binding", review);
+  const revFull = fullCommit(rev.commit, resolve);
+  if (!revFull) return out("unchecked", `unchecked: recorded commit ${rev.commit.slice(0, 12)} does not resolve to a full id`, review);
+  if (revFull !== curFull) {
+    return out("stale", `stale commit: recorded binding ${revFull.slice(0, 12)} differs from verdict ${shaFull.slice(0, 12)}`, review, revFull);
+  }
+  // H1: digests must be valid SHA-256 hex on both sides; missing/malformed never pass.
+  if (cur.artifactHash != null) {
+    if (!DIGEST_RE.test(cur.artifactHash)) return out("unchecked", "unchecked: current artifact digest is malformed", review, curFull);
+    if (!rev.artifactHash || !DIGEST_RE.test(rev.artifactHash) || rev.artifactHash !== cur.artifactHash) {
+      return out("stale", `stale artifact: reviewed ${rev.artifactHash?.slice(0, 12) ?? "none"}, current ${cur.artifactHash.slice(0, 12)}`, review, curFull);
+    }
+  } else if (!commitOnly) {
+    return out("unchecked", current?.kind === "artifact"
+      ? "unchecked: artifact build has no recorded digest"
+      : "unchecked: current has no artifact digest and is not typed commit-only", review, curFull);
   }
   const status = review.verdict === "FAIL" ? "fail" : "pass";
-  return out(status, `${review.verdict} on ${cur.commit.slice(0, 12)}${cur.artifactHash ? ` artifact ${cur.artifactHash.slice(0, 12)}` : ""}`, review, cur.commit);
+  return out(status, `${review.verdict} on ${curFull.slice(0, 12)}${cur.artifactHash ? ` artifact ${cur.artifactHash.slice(0, 12)}` : " (commit-only)"}`, review, curFull);
 }
