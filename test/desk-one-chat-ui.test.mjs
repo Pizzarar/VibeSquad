@@ -950,13 +950,12 @@ test("backstage folds thinking/tool_call preamble in owner-callout turns and uno
     assert.equal(runs.has(entries[idx]), false, `owner entry ${idx} must stay visible`);
   }
 
-  // Non-owner routine turn + unowned internal steps (4..6, 8..9) + preamble (11..12) fold into backstage
-  for (const idx of [4, 5, 6, 8, 9, 11, 12]) {
+  // Non-owner routine turn + unowned work and reply (4..7), orphan steps (8..9), and preamble (11..12) fold
+  for (const idx of [4, 5, 6, 7, 8, 9, 11, 12]) {
     assert.ok(runs.has(entries[idx]), `internal/non-owner entry ${idx} must fold into backstage`);
   }
 
-  // Unowned assistant reply (7), failed tool (13), and owner callout (14) stay visible
-  assert.equal(runs.has(entries[7]), false, "unowned assistant reply must stay visible");
+  // Failed tool (13) and owner callout (14) stay visible
   assert.equal(runs.has(entries[13]), false, "failed tool in compactOverlordChat must stay visible");
   assert.equal(runs.has(entries[14]), false, "owner callout must stay visible");
 });
@@ -974,6 +973,77 @@ test("backstage keeps an unowned assistant reply visible directly after non-owne
 
   assert.ok(runs.has(entries[0]), "non-owner input must fold into backstage");
   assert.equal(runs.has(entries[1]), false, "unowned assistant reply must stay visible");
+});
+
+test("backstage folds unowned assistant replies to agent work into the same check-in run", () => {
+  const entries = [
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", text: "Owner prompt" } },
+    { seqStart: 1, item: { type: "reasoning", text: "Owner-turn thinking without turnOwner" } },
+    { seqStart: 2, item: { type: "tool_call", name: "Bash", status: "completed" } },
+    { seqStart: 3, turnEnd: true, item: { type: "assistant_message", text: "Owner reply without turnOwner" } },
+  ];
+  const addAgentWork = (lane, reply) => {
+    const seqStart = entries.length;
+    entries.push(
+      { seqStart, turnOwner: lane, item: { type: "user_message", senderId: lane, text: `${lane} check-in` } },
+      { seqStart: seqStart + 1, item: { type: "reasoning", text: "Unowned agent thinking" } },
+      { seqStart: seqStart + 2, item: { type: "tool_call", name: "Bash", status: "completed" } },
+      { seqStart: seqStart + 3, turnEnd: true, item: { type: "assistant_message", text: reply } },
+    );
+  };
+  addAgentWork("rn-lane-1", "Logged review-override-auth decision.");
+  addAgentWork("rn-lane-2", "Verified bug-3121 fix.");
+
+  for (const compactOverlordChat of [true, false]) {
+    const runs = computeBackstageRuns(entries, compactOverlordChat, {
+      hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+      isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+    });
+
+    for (const idx of [0, 1, 2, 3]) {
+      assert.equal(runs.has(entries[idx]), false, `owner-context entry ${idx} must stay visible`);
+    }
+    const run = runs.get(entries[4]);
+    assert.ok(run);
+    for (const idx of [5, 6, 7, 8, 9, 10, 11]) {
+      assert.equal(runs.get(entries[idx]), run, `agent work and unowned reply ${idx} must share one backstage run`);
+    }
+    assert.equal(run.count, 2);
+  }
+});
+
+test("backstage keeps unowned agent replies with callouts, vs fences, or errors visible", () => {
+  const opts = {
+    hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+    isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+  };
+  const replies = [
+    { type: "assistant_message", text: "Material blocker", materialBlocker: true },
+    { type: "assistant_message", text: "Need approval\n```vs:decision\nsummary: Ship it?\n```" },
+    { type: "assistant_message", text: "Failed to verify", error: "command failed" },
+  ];
+
+  for (const reply of replies) {
+    const entries = [
+      { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Agent check-in" } },
+      { seqStart: 1, item: { type: "tool_call", name: "Bash", status: "completed" } },
+      { seqStart: 2, turnEnd: true, item: reply },
+    ];
+    const runs = computeBackstageRuns(entries, true, opts);
+    assert.ok(runs.has(entries[0]));
+    assert.ok(runs.has(entries[1]));
+    assert.equal(runs.has(entries[2]), false, `${reply.text} must stay visible`);
+  }
+
+  const failedToolReply = { seqStart: 2, turnEnd: true, item: { type: "assistant_message", text: "Tool failed" } };
+  const failedToolEntries = [
+    { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Agent check-in" } },
+    { seqStart: 1, turnOwner: "rn-lane-1", item: { type: "tool_call", name: "Bash", status: "error" } },
+    failedToolReply,
+  ];
+  const failedToolRuns = computeBackstageRuns(failedToolEntries, true, opts);
+  assert.equal(failedToolRuns.has(failedToolEntries[1]), false, "failed tool must stay visible");
+  assert.equal(failedToolRuns.has(failedToolReply), false, "reply after a failed tool must stay visible");
 });
 
 test("One Chat composer exposes Provider switcher, handoff-to-provider button, and onSuccessor wiring", () => {
