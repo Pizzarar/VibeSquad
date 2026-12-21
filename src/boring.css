@@ -3465,24 +3465,17 @@ html[data-vibe="boring"] .utility-icon-img {
   width: 16px;
   height: 16px;
   object-fit: contain;
-  image-rendering: pixelated;
   pointer-events: none;
 }
 html[data-vibe="boring"] .utility-icon-light { display: none; }
 html[data-vibe="boring"][data-theme="light"] .utility-icon-dark { display: none; }
 html[data-vibe="boring"][data-theme="light"] .utility-icon-light { display: block; }
 html[data-vibe="boring"] .boring-hdr-btn,
-html[data-vibe="boring"] .boring-agent-menu > button,
 html[data-vibe="boring"] .boring-composer-send .composer-stop-btn,
 html[data-vibe="boring"] .boring-composer-send .composer-interrupt-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-html[data-vibe="boring"] .boring-ctx-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
 }
 
 /* Phone Decide confirmation uses the cockpit's existing viewport gate. */

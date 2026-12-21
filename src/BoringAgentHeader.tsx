@@ -273,8 +273,7 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
                 {flagOpen ? "Hide flag bar" : "Flag needs you…"}
               </button>
               <button type="button" role="menuitem" data-testid="drawer-search-btn" title="Search transcript, jump between prompts, filter the timeline" onClick={() => { window.dispatchEvent(new CustomEvent("vs:timeline-search", { detail: { agentId: agent.id } })); close(); }}>
-                <UtilityIcon kind="search-chats" />
-                <span>Search transcript</span>
+                Search transcript
               </button>
               <button
                 type="button"
@@ -340,12 +339,10 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
               {(attachBlocked || menuOpen) ? <AttachFiles agent={agent} entries={p.entries} /> : null}
               <div className="boring-agent-menu-sep" role="separator" />
               <button type="button" role="menuitem" data-testid="drawer-copy-id-btn" onClick={() => copy("id", agent.id)}>
-                <UtilityIcon kind="copy" />
-                <span>{copied === "id" ? "✓ ID copied" : `Copy ID (${agent.id.slice(0, 8)})`}</span>
+                {copied === "id" ? "✓ ID copied" : `Copy ID (${agent.id.slice(0, 8)})`}
               </button>
               <button type="button" role="menuitem" data-testid="drawer-copy-cwd-btn" title={agent.cwd} onClick={() => copy("cwd", agent.cwd)}>
-                <UtilityIcon kind="copy" />
-                <span>{copied === "cwd" ? "✓ Path copied" : `Copy path (${shortPath(agent.cwd)})`}</span>
+                {copied === "cwd" ? "✓ Path copied" : `Copy path (${shortPath(agent.cwd)})`}
               </button>
               <div className="boring-agent-menu-meta muted">{prov.name}{agent.model ? ` · ${agent.model}` : ""} · {ago(agent.updatedAt)}</div>
               {!running && !agent.archivedAt && (

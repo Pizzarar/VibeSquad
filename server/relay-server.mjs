@@ -38,7 +38,7 @@ const SECURITY_HEADERS = {
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HOST_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
-const SEGMENT_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/;
+const SEGMENT_RE = /^[A-Za-z0-9_-][A-Za-z0-9.@_-]{0,199}$/;
 const MIME = {
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",

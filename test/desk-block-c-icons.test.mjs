@@ -1,7 +1,9 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { resolveStaticTarget } from "../server/relay-server.mjs";
 import { BLOCK_C_ICON_KEYS, blockCIconSrc } from "../src/utilityIconsLogic.ts";
 
 const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
@@ -25,13 +27,36 @@ test("every key in public/ui/station-icons-c/keys.json maps to existing dark/lig
   }
 });
 
-test("UtilityIcon renders dark/light 16x16 img elements with srcSet and aria-hidden", () => {
+test("UtilityIcon renders dark/light 16x16 img elements with srcSet, aria-hidden, and onError fallback", () => {
   const tsx = read("src/utilityIcons.tsx");
   assert.match(tsx, /aria-hidden="true"/);
   assert.match(tsx, /width=\{16\}/);
   assert.match(tsx, /height=\{16\}/);
   assert.match(tsx, /srcSet=\{`\$\{src\} 1x, \$\{src2x\} 2x`\}/);
   assert.match(tsx, /utility-icon-\$\{theme\}/);
+  assert.match(tsx, /onError=/);
+  assert.match(tsx, /removeAttribute\("srcset"\)/);
+  assert.match(tsx, /img\.style\.display\s*=\s*"none"/);
+});
+
+test("blockCIconSrc resolves against configured base URL", () => {
+  assert.equal(blockCIconSrc("attach", "dark", 1, "/desk/"), "/desk/ui/station-icons-c/attach-16-dark.png");
+  assert.equal(blockCIconSrc("attach", "dark", 2, "/desk"), "/desk/ui/station-icons-c/attach-16-dark@2x.png");
+  const logic = read("src/utilityIconsLogic.ts");
+  assert.match(logic, /BASE_URL/);
+});
+
+test("relay resolveStaticTarget serves both 1x and 2x Block C icon filenames", () => {
+  const STATIC = "/tmp/relay-static-test";
+  for (const key of BLOCK_C_ICON_KEYS) {
+    for (const theme of ["dark", "light"]) {
+      const r1 = resolveStaticTarget(blockCIconSrc(key, theme, 1), STATIC);
+      assert.equal(r1.file, join(STATIC, "ui", "station-icons-c", `${key}-16-${theme}.png`));
+      const r2 = resolveStaticTarget(blockCIconSrc(key, theme, 2), STATIC);
+      assert.equal(r2.file, join(STATIC, "ui", "station-icons-c", `${key}-16-${theme}@2x.png`));
+    }
+  }
+  assert.equal(resolveStaticTarget("/ui/station-icons-c/@bad.png", STATIC).status, 404);
 });
 
 test("Normal-mode controls wire Block C UtilityIcon without touching Timeline or oneChat", () => {
@@ -40,13 +65,10 @@ test("Normal-mode controls wire Block C UtilityIcon without touching Timeline or
     assert.match(bar, new RegExp(`<UtilityIcon kind="${kind}"`), `BoringComposerBar missing ${kind}`);
   }
   const header = read("src/BoringAgentHeader.tsx");
-  for (const kind of ["interrupt", "search-chats", "copy"]) {
-    assert.match(header, new RegExp(`<UtilityIcon kind="${kind}"`), `BoringAgentHeader missing ${kind}`);
-  }
+  assert.match(header, /<UtilityIcon kind="interrupt"/, "BoringAgentHeader missing interrupt");
+  assert.doesNotMatch(header, /<UtilityIcon kind="(?:search-chats|copy)"/, "BoringAgentHeader menu rows should not render partial icons");
   const panel = read("src/BoringContextPanel.tsx");
-  for (const kind of ["plan", "file"]) {
-    assert.match(panel, new RegExp(`<UtilityIcon kind="${kind}"`), `BoringContextPanel missing ${kind}`);
-  }
+  assert.doesNotMatch(panel, /<UtilityIcon/, "BoringContextPanel tabs should not render partial icons");
   const ade = read("src/BoringAde.tsx");
   assert.match(ade, /<UtilityIcon kind="search-chats"/);
 });

@@ -19,7 +19,6 @@ import { glyphStatusOf } from "./attentionItems";
 import { useNowTick } from "./useNowTick";
 import { isLive } from "./pins";
 import type { OpenRightDockDetail } from "./RightDock";
-import { UtilityIcon } from "./utilityIcons";
 
 /** Normal-mode single right panel (UX_REVIEW 2.8, PLAN refinement 3): replaces AgentDrawer's inner RightDock. */
 export type ContextTab = "Workers" | "Changes" | "Plan" | "Feed" | "Files" | "Terminal";
@@ -252,9 +251,7 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
       <div className="boring-ctx-tabs" role="tablist">
         {CONTEXT_TABS.map((t) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t} className={`boring-ctx-tab${tab === t ? " on" : ""}`} data-testid={`boring-context-tab-${t.toLowerCase()}`} onClick={() => setTab(t)}>
-            {t === "Plan" && <UtilityIcon kind="plan" />}
-            {t === "Files" && <UtilityIcon kind="file" />}
-            <span>{t}</span>
+            {t}
           </button>
         ))}
         <button type="button" className="boring-ctx-collapse" data-testid="boring-context-toggle" aria-expanded title="Collapse context panel" onClick={toggle}>▶</button>

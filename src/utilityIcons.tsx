@@ -19,6 +19,15 @@ export function UtilityIcon({ kind, className }: { kind: BlockCIconKey; classNam
             width={16}
             height={16}
             draggable={false}
+            onError={(e) => {
+              const img = e.currentTarget;
+              if (img.hasAttribute("srcset")) {
+                img.removeAttribute("srcset");
+                img.src = src;
+              } else {
+                img.style.display = "none";
+              }
+            }}
           />
         );
       })}
