@@ -16,7 +16,7 @@ import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
-import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
+import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
 import { isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -318,6 +318,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
       // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
       const isExplicitLead = explicitLeadAllowed
+        && (!grok || !model || registryRow(grokBuildModelId(model))?.status === 'active')
         && !isWorkerAgent(meta, env)
         && String(meta.role ?? meta.labels?.role ?? '').trim().toLowerCase() === 'lead'
         && !isReviewProfile(meta.profile ?? meta.labels?.profile);
@@ -563,16 +564,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
             // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
-            // Every ACP session under the Review policy (not only readOnlyWorker providers) answers only requests for its
-            // own session, grants at most allow_once (never allow_always), and validates fetch calls strictly; non-readOnly
-            // Review/UX Review workers keep workerToolRefusal for non-fetch calls (so `vs` and docs/UX_REVIEW_*.md work).
-            const why = reviewPolicy && (!sessionId || m.params?.sessionId !== sessionId) ? 'Read-only worker refused a permission request for another session'
+            // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
+            // its own session and grants at most allow_once (never allow_always). Review validates fetch calls strictly;
+            // non-readOnly Review/UX Review workers keep workerToolRefusal for non-fetch calls (so `vs` and docs/UX_REVIEW_*.md work).
+            const sessionBound = reviewPolicy || isExplicitLead;
+            const why = sessionBound && (!sessionId || m.params?.sessionId !== sessionId)
+              ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
               : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
               : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
               : worker || reviewPolicy ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
-            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: reviewPolicy, why });
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });
             const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
             emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
           }
@@ -1061,8 +1064,8 @@ export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not
 // (docs/lanes/model-agnostic-ops/SPEC.md, Workarounds).
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
 // (e.g. "default") never denies, it is the provider's ACP mode.
-// onceOnly (a read-only worker, 1219C-G sol M1): only allow_once. allow_always would let the provider run later calls
-// of that kind without asking, past reviewToolRefusal; a request with no allow_once option is refused like a deny.
+// onceOnly (a read-only worker or explicit Grok Lead): only allow_once. allow_always would let the provider run later
+// calls of that kind without asking, past these checks; a request with no allow_once option is refused like a deny.
 // idea-2913: a deny picks the request's reject_once option. ACP "cancelled" means the prompt turn was cancelled, so Grok
 // ended the whole Review turn (stopReason cancelled, NO-VERDICT) on one off-allowlist command; reject_once refuses only
 // this call and the turn goes on. reject_always is never picked (Grok saves it as a project rule); a request with no
@@ -1084,5 +1087,5 @@ function permissionOutcome(params, mode, { onceOnly = false, why } = {}) {
   const opt = options.find((o) => o?.kind === 'allow_once' && isUniqueOptionId(options, o))
     ?? (onceOnly ? null : options.find((o) => String(o?.kind).startsWith('allow')));
   if (opt) return { outcome: { outcome: 'selected', optionId: opt.optionId } };
-  return onceOnly ? refuse('Read-only worker grants only allow_once, and this request offered none') : { outcome: { outcome: 'cancelled' } };
+  return onceOnly ? refuse('Permission policy grants only allow_once, and this request offered none') : { outcome: { outcome: 'cancelled' } };
 }

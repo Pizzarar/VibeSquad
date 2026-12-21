@@ -298,6 +298,38 @@ test('idea-2976: explicit-pin Grok Lead strips creds without mutating env, passe
   assert.equal(events.length, 0);
 });
 
+test('idea-2976 M1: Grok Lead permissions are session-bound and granted once only', async t => {
+  const toolCall = { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'vs who lead' } };
+  const tools = [
+    { __request: { sessionId: undefined, toolCall, options: GROK_OPTIONS } },
+    { __request: { sessionId: 'another', toolCall, options: GROK_OPTIONS } },
+    { __request: { toolCall, options: [GROK_OPTIONS[0], GROK_OPTIONS[2]] } },
+    { __request: { toolCall, options: GROK_OPTIONS } },
+  ];
+  const { start, calls, messages, events } = fixture(t, { roleModes: null, tools });
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.deepEqual(replies.map(m => m.result.outcome), [
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ro' },
+    { outcome: 'selected', optionId: 'ao' },
+  ]);
+  assert.equal(events.filter(e => e.type === 'warning' && /Grok Lead refused.*another session/.test(e.message)).length, 2);
+  assert.match(replies[2].result._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/);
+  assert.ok(!replies.some(m => m.result.outcome.optionId === 'aa'));
+
+  // A direct adapter start cannot promote a trial model to Lead either.
+  for (const model of ['grok-4.6', 'grok-4.5']) {
+    assert.throws(() => start({ role: 'lead', profile: 'Lead' }, model), /Review or Pre-check/);
+  }
+  assert.equal(calls.length, 1);
+});
+
 test('idea-2976: explicit Grok Lead resolves cleanly while default Lead never selects grok', () => {
   // Default Lead never selects grok or grok-sub, even when every other lead provider is capped.
   const def = resolveRoute({ role: 'lead' });
@@ -309,9 +341,10 @@ test('idea-2976: explicit Grok Lead resolves cleanly while default Lead never se
   assert.notEqual(allCapped.provider, GROK_SUB_POOL);
   assert.notEqual(allCapped.provider, 'grok');
 
-  // Explicit pins resolve cleanly for both "Lead" and "lead", and for "grok" and "grok-sub".
+  // Active-model explicit pins resolve cleanly for both "Lead" and "lead", and for "grok" and "grok-sub".
   for (const role of ['Lead', 'lead']) {
     for (const explicit of [
+      { provider: 'grok' },
       { provider: 'grok', model: 'grok-4.7' },
       { provider: 'grok-sub', model: 'grok-4.7' },
       { provider: 'grok-sub', model: 'grok-sub/grok-4.7' },
@@ -322,6 +355,11 @@ test('idea-2976: explicit Grok Lead resolves cleanly while default Lead never se
       assert.equal(r.role, 'lead');
       assert.ok(r.model?.includes('grok-4.7'));
     }
+  }
+  for (const model of ['grok-4.6', 'grok-4.5']) {
+    const r = resolveRoute({ role: 'lead', explicit: { provider: 'grok', model } });
+    assert.equal(r.reason, 'inactive-or-role-tier', model);
+    assert.equal(r.provider, undefined, model);
   }
   const spawned = roleSpawnProfile('lead', { override: { provider: 'grok', model: 'grok-4.7' } });
   assert.equal(spawned.profile?.provider, 'grok');

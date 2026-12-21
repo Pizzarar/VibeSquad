@@ -1333,7 +1333,10 @@ export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_
   if (pool === GROK_SUB_POOL) {
     if (!grokBuildModelId(model)) return false;
     // idea-2976: explicit-pin Lead evaluation only (automaticRung still rejects lead, so default Lead routing never picks grok).
-    if (role === "lead" && PROVIDERS.grok.allowExplicitLead) return true;
+    if (role === "lead" && PROVIDERS.grok.allowExplicitLead) {
+      const row = routingRow(pool, model);
+      return row?.pool === pool && row.status === "active";
+    }
     if (!Object.hasOwn(PROVIDERS.grok.roleModes, role)) return false;
     // Shadow picks are normal-stakes only. A pin cannot grant a Tier A rung.
     if (tier === "top") return automaticRung(pool, tier, role, model);
