@@ -1,0 +1,155 @@
+// One Chat backstage folding & summary helpers (idea-3077).
+// Folds routine handoffs, restarts, routing/failover notices, and routine check-ins into one
+// collapsed expandable summary row while keeping decisions, mixed-intent acks, changed outcomes,
+// and material blockers visible in the main One Chat thread.
+
+import { hasOneChatAck } from "./oneChatAck.ts";
+
+export type BackstageCategory = "handoffs" | "restarts" | "routing" | "status";
+
+export type BackstageRun = {
+  key: string;
+  count: number;
+  categories: BackstageCategory[];
+};
+
+export type BackstageEntryLike = {
+  item?: any;
+  seqStart?: number;
+  turnOwner?: string;
+  turnEnd?: boolean;
+  oneChatAck?: unknown;
+  commitments?: unknown;
+};
+
+const OWNER_CALLOUT_TYPES = new Set([
+  "needs-you",
+  "needs_you",
+  "decision",
+  "blocker",
+  "outcome_changed",
+]);
+
+const ROUTINE_BACKSTAGE_TYPES = new Set([
+  "handoff",
+  "restart",
+  "failover",
+  "routing",
+  "status_checkin",
+]);
+
+const CATEGORY_ORDER: BackstageCategory[] = ["handoffs", "restarts", "routing", "status"];
+
+export function isRoutineBackstageEntry(entry: BackstageEntryLike): boolean {
+  if (!entry) return false;
+  if (entry.turnOwner && entry.turnOwner !== "owner") return true;
+  const it = entry.item;
+  if (!it || typeof it !== "object") return false;
+  if (it.backstage === true) return true;
+  if (typeof it.type === "string" && ROUTINE_BACKSTAGE_TYPES.has(it.type)) return true;
+  return false;
+}
+
+export function isOwnerCalloutEntry(
+  entry: BackstageEntryLike,
+  hasVsFence: (text: string) => boolean,
+): boolean {
+  if (!entry) return false;
+  if (hasOneChatAck(entry)) return true;
+  const it = entry.item;
+  if (it && typeof it === "object") {
+    if (typeof it.type === "string" && OWNER_CALLOUT_TYPES.has(it.type)) return true;
+    if (it.materialBlocker === true || it.outcomeChanged === true) return true;
+    if (typeof it.text === "string" && hasVsFence(it.text)) return true;
+  }
+  return false;
+}
+
+export function classifyBackstageTurn(turn: readonly BackstageEntryLike[]): BackstageCategory[] {
+  const found = new Set<BackstageCategory>();
+  for (const entry of turn) {
+    const type = typeof entry.item?.type === "string" ? entry.item.type.toLowerCase() : "";
+    const owner = typeof entry.turnOwner === "string" ? entry.turnOwner.toLowerCase() : "";
+    const text = typeof entry.item?.text === "string" ? entry.item.text : "";
+
+    if (type === "handoff" || owner === "handoff" || /\bhandoff\b|\bhanded off\b|\bhanding off\b/i.test(text)) {
+      found.add("handoffs");
+    }
+    if (type === "restart" || owner === "restart" || /\brestart(?:ed|ing)?\b|\brespawn(?:ed)?\b|\bsuccessor\b/i.test(text)) {
+      found.add("restarts");
+    }
+    if (type === "failover" || type === "routing" || owner === "failover" || owner === "routing" || /\bfailover\b|\brerout(?:ed|ing)\b|\brouting\b/i.test(text)) {
+      found.add("routing");
+    }
+  }
+  if (found.size === 0) found.add("status");
+  return CATEGORY_ORDER.filter((c) => found.has(c));
+}
+
+function mergeCategories(existing: BackstageCategory[], incoming: BackstageCategory[]): BackstageCategory[] {
+  const set = new Set<BackstageCategory>([...existing, ...incoming]);
+  return CATEGORY_ORDER.filter((c) => set.has(c));
+}
+
+export function computeBackstageRuns<T extends BackstageEntryLike>(
+  entries: readonly T[],
+  compactOverlordChat: boolean,
+  opts: {
+    hasVsFence: (text: string) => boolean;
+    isFailedTool: (item: any) => boolean;
+  },
+): Map<T, BackstageRun> {
+  const runs = new Map<T, BackstageRun>();
+  let run: BackstageRun | undefined;
+  const providerSwitch = entries.findIndex((entry) => entry.item?.type === "provider_switch");
+
+  for (let start = 0; start < entries.length;) {
+    const first = entries[start];
+    let end = start + 1;
+    while (
+      end < entries.length &&
+      !entries[end - 1].turnEnd &&
+      entries[end].item?.type !== "user_message" &&
+      entries[end].turnOwner === first.turnOwner &&
+      isRoutineBackstageEntry(entries[end]) === isRoutineBackstageEntry(first)
+    ) {
+      end++;
+    }
+
+    if (!isRoutineBackstageEntry(first)) {
+      run = undefined;
+    } else {
+      const turn = entries.slice(start, end);
+      const keepVisible = turn.some(
+        (entry) =>
+          isOwnerCalloutEntry(entry, opts.hasVsFence) ||
+          (compactOverlordChat && (entry.item?.type === "error" || opts.isFailedTool(entry.item))),
+      );
+      if (keepVisible) {
+        run = undefined;
+      } else {
+        const categories = classifyBackstageTurn(turn);
+        if (!run) {
+          run = {
+            key: `${start < providerSwitch ? "previous" : "current"}:${first.seqStart ?? start}`,
+            count: 0,
+            categories: [],
+          };
+        }
+        run.count++;
+        run.categories = mergeCategories(run.categories, categories);
+        for (const entry of turn) runs.set(entry, run);
+      }
+    }
+    start = end;
+  }
+  return runs;
+}
+
+export function formatBackstageSummary(run: BackstageRun, expanded: boolean): string {
+  const noun = run.count === 1 ? "check-in" : "check-ins";
+  const nonStatus = run.categories.filter((c) => c !== "status");
+  const detail = nonStatus.length > 0 ? ` (${run.categories.join(", ")})` : "";
+  const action = expanded ? "Collapse" : "Expand";
+  return `⚙ ${run.count} backstage ${noun} handled${detail} · ${action}`;
+}

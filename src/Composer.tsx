@@ -28,6 +28,8 @@ import {
   type MentionEntry,
 } from "./projectContext";
 import { readableLeadTitle } from "./BoringAgentHeader";
+import { composerSendTitle, describeQueueWait } from "./oneChatQueueReason";
+import "./oneChat.css";
 
 /** R4-7: in Normal mode the placeholder names the agent as the header does ("Main Game · Lead 75"), not the raw title. */
 const composerTargetName = (agent: PaseoAgent): string =>
@@ -62,6 +64,10 @@ export type QueuedTurnItem = {
   text: string;
   createdAt: number;
   images?: Array<{ name: string; mimeType: string; blob: Blob }>;
+  waitReason?: string;
+  waitNext?: string;
+  steerEffect?: string;
+  deliveryBlocked?: boolean;
 };
 
 export function shouldQueueOnSend(agentStatus: string | undefined, forceImmediate = false): boolean {
@@ -448,6 +454,9 @@ export function Composer({
   };
 
   const running = agent.status === "running";
+  const targetName = composerTargetName(agent);
+  const queueWait = describeQueueWait(agent, queuedItems, { targetName });
+  const sendTitle = composerSendTitle(agent, queuedItems, { targetName });
   const draftEmpty = !draft.trim() && !imgs.images.length && !atts.items.length && !ctx.items.length;
   const interruptTitle = `Interrupt current turn and send (${sendKey === "ctrl-enter" ? "Ctrl+Shift+Enter" : "Ctrl+Enter"})`;
   const stop = () => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`));
@@ -485,33 +494,48 @@ export function Composer({
           ))}
         </div>
       )}
-      {queuedItems && queuedItems.length > 0 && (
+      {queuedItems && queuedItems.length > 0 && queueWait && (
         <div className="chip composer-queued-banner" data-testid="composer-queued-banner">
-          <span className="composer-queued-text">
-            Queued ({queuedItems.length}): {queuedItems[0].text.slice(0, 80)}{queuedItems[0].text.length > 80 ? "…" : ""}
-          </span>
-          {onSendQueuedNow && (
-            <button
-              type="button"
-              className="btn small ok composer-send-now-btn"
-              data-testid="composer-send-now-btn"
-              title="Steer the active turn with this message right now instead of waiting for the turn to finish"
-              onClick={onSendQueuedNow}
-            >
-              Send this now
-            </button>
-          )}
-          {onCancelQueued && (
-            <button
-              type="button"
-              className="btn ghost small composer-queued-cancel-btn"
-              data-testid="composer-queued-cancel-btn"
-              title="Remove queued message and restore to draft"
-              onClick={() => onCancelQueued()}
-            >
-              ✕
-            </button>
-          )}
+          <div className="one-chat-queue-top">
+            <span className="composer-queued-text">
+              Queued ({queuedItems.length}): {queuedItems[0].text.slice(0, 80)}{queuedItems[0].text.length > 80 ? "…" : ""}
+            </span>
+            {(onSendQueuedNow || onCancelQueued) && (
+              <div className="one-chat-queue-actions">
+                {onSendQueuedNow && (
+                  <button
+                    type="button"
+                    className="btn small ok composer-send-now-btn"
+                    data-testid="composer-send-now-btn"
+                    title={queueWait.steerEffect}
+                    onClick={onSendQueuedNow}
+                  >
+                    Send this now
+                  </button>
+                )}
+                {onCancelQueued && (
+                  <button
+                    type="button"
+                    className="btn ghost small composer-queued-cancel-btn"
+                    data-testid="composer-queued-cancel-btn"
+                    title="Remove queued message and restore to draft"
+                    onClick={() => onCancelQueued()}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="one-chat-queue-meta" data-testid="composer-queue-wait">
+            <span className="one-chat-queue-why" data-testid="composer-queue-why">{queueWait.why}</span>
+            <span className="one-chat-queue-next" data-testid="composer-queue-next">{queueWait.next}</span>
+            {onSendQueuedNow && (
+              <span className="one-chat-queue-steer" data-testid="composer-queue-steer">
+                Send this now: {queueWait.steerEffect}
+              </span>
+            )}
+          </div>
         </div>
       )}
       {lastSteered && (
@@ -726,7 +750,7 @@ export function Composer({
             sendDisabled={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}
             interruptDisabled={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}
             interruptTitle={`Interrupt current turn and send (${sendKey === "ctrl-enter" ? "Ctrl+Shift+Enter" : "Ctrl+Enter"})`}
-            sendTitle={agent.status === "running" ? "Queue for after current turn (or click Send this now to steer)" : undefined}
+            sendTitle={sendTitle}
             onAttach={() => fileInput.current?.click()}
             onSecret={() => setSecretOpen((v) => !v)}
             onPark={() => (draft.trim() ? onParkToInbox(draft, true) : onToggleInboxPopover())}

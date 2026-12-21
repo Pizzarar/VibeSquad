@@ -1,0 +1,568 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import {
+  composerSendTitle,
+  describeQueueWait,
+  formatSteerEffect,
+  ONE_CHAT_STEER_EFFECT_COPY,
+} from "../src/oneChatQueueReason.ts";
+import {
+  extractEntryOneChatAck,
+  hasOneChatAck,
+  normalizeOneChatAck,
+  ONE_CHAT_KIND_LABEL,
+  ONE_CHAT_STATE_LABEL,
+  parseOneChatAckFence,
+  resolveSupersededBy,
+} from "../src/oneChatAck.ts";
+import {
+  computeBackstageRuns,
+  formatBackstageSummary,
+} from "../src/oneChatBackstage.ts";
+import { toTimeline } from "../server/backend/runner-backend.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const readSrc = (file) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+
+// ── 1. Mixed-intent acknowledgment card (idea-3077) ───────────────────────────
+
+test("mixed-intent ack parses fenced vs:ack with feedback, bug, and idea in separate states + waitReason", () => {
+  const fence = JSON.stringify({
+    summary: "Split your message into 3 tracked items",
+    commitments: [
+      { id: "c1", kind: "feedback", title: "Tighten header spacing on narrow screens", state: "noted" },
+      {
+        id: "c2",
+        kind: "bug",
+        title: "Fix drag reorder snap-back",
+        state: "building",
+        waitReason: "queued because Reorder is building",
+        revision: "rev-12",
+      },
+      { id: "c3", kind: "idea", title: "Add quick keyboard filter for Try builds", state: "ready_to_try" },
+    ],
+  });
+
+  const ack = parseOneChatAckFence(fence);
+  assert.ok(ack);
+  assert.equal(ack.summary, "Split your message into 3 tracked items");
+  assert.equal(ack.commitments.length, 3);
+  assert.deepEqual(
+    ack.commitments.map((c) => [c.kind, ONE_CHAT_KIND_LABEL[c.kind], c.state, ONE_CHAT_STATE_LABEL[c.state]]),
+    [
+      ["feedback", "Feedback", "noted", "Noted"],
+      ["bug", "Bug", "building", "Building"],
+      ["idea", "Idea", "ready_to_try", "Ready to try"],
+    ],
+  );
+  assert.equal(ack.commitments[1].waitReason, "queued because Reorder is building");
+  assert.equal(ack.commitments[1].revision, "rev-12");
+});
+
+test("mixed-intent ack parses structured entry.oneChatAck and entry.commitments + authorized work alias", () => {
+  const fromAck = extractEntryOneChatAck({
+    oneChatAck: {
+      commitments: [
+        { kind: "work", title: "Ship One Chat composer banner", state: "claimed" },
+        { kind: "authorized work", title: "Wire backstage fold", state: "held", waitReason: "waiting for owner GO" },
+      ],
+    },
+  });
+  assert.ok(fromAck);
+  assert.equal(fromAck.commitments.length, 2);
+  assert.equal(ONE_CHAT_KIND_LABEL[fromAck.commitments[0].kind], "Authorized work");
+  assert.equal(ONE_CHAT_STATE_LABEL[fromAck.commitments[0].state], "Claimed");
+  assert.equal(fromAck.commitments[1].kind, "work");
+  assert.equal(fromAck.commitments[1].state, "held");
+  assert.equal(fromAck.commitments[1].waitReason, "waiting for owner GO");
+
+  const fromCommitments = extractEntryOneChatAck({
+    commitments: [{ kind: "idea", title: "Save Try filters", state: "adopted" }],
+  });
+  assert.ok(fromCommitments);
+  assert.equal(fromCommitments.commitments[0].state, "adopted");
+  assert.equal(ONE_CHAT_STATE_LABEL[fromCommitments.commitments[0].state], "Adopted");
+
+  assert.equal(parseOneChatAckFence("{not json"), null);
+  assert.equal(normalizeOneChatAck({ commitments: [{ kind: "bug", title: "   ", state: "noted" }] }), null);
+});
+
+test("Timeline wires OneChatAckCard for vs:ack and structured ack, with existing station:try hook", () => {
+  const src = readSrc("Timeline.tsx");
+  assert.match(src, /if \(lang === "vs:ack"\)/);
+  assert.match(src, /const structuredAck = extractEntryOneChatAck\(e\)/);
+  assert.match(src, /onOpenTry=\{\(\) => openAgent\("station:try"\)\}/);
+  assert.match(src, /c\.state === "ready_to_try" && onOpenTry/);
+  assert.match(src, /data-testid="one-chat-ack"/);
+  assert.match(src, /one-chat-ack-row-superseded/);
+  assert.match(src, /data-testid="one-chat-ack-superseded-by"/);
+  assert.match(src, /data-superseded-by=\{replacedBy\.id\}/);
+});
+
+test("mixed-intent ack supports superseded state, supersededBy resolution, and locked commitment fields", () => {
+  const ack = parseOneChatAckFence(
+    JSON.stringify({
+      commitments: [
+        {
+          id: "c-old",
+          kind: "work",
+          title: "Initial layout pass",
+          state: "superseded",
+          supersededBy: "c-new",
+          waitReason: "replaced after owner feedback",
+          waitNext: "No further work on c-old",
+          workId: "work-101",
+          previewRef: "preview/c-old",
+          sha: "abc1234",
+          buildRevision: "b-42",
+        },
+        {
+          id: "c-new",
+          kind: "work",
+          title: "Compact header layout pass",
+          state: "building",
+          workId: "work-102",
+        },
+        {
+          id: "c-orphan",
+          kind: "bug",
+          title: "Legacy scroll glitch",
+          state: "superseded",
+          supersededBy: "c-external-9",
+        },
+      ],
+    }),
+  );
+
+  assert.ok(ack);
+  assert.equal(ack.commitments.length, 3);
+
+  const [oldItem, , orphanItem] = ack.commitments;
+  assert.equal(oldItem.state, "superseded");
+  assert.equal(ONE_CHAT_STATE_LABEL[oldItem.state], "Superseded");
+  assert.equal(oldItem.waitNext, "No further work on c-old");
+  assert.equal(oldItem.supersededBy, "c-new");
+  assert.equal(oldItem.workId, "work-101");
+  assert.equal(oldItem.previewRef, "preview/c-old");
+  assert.equal(oldItem.sha, "abc1234");
+  assert.equal(oldItem.buildRevision, "b-42");
+
+  // Resolves title when replacing commitment is in the same ack list
+  assert.deepEqual(resolveSupersededBy(ack, oldItem.supersededBy), {
+    id: "c-new",
+    label: "Compact header layout pass",
+    foundInAck: true,
+  });
+
+  // Falls back to id when replacing commitment is outside this ack list
+  assert.deepEqual(resolveSupersededBy(ack, orphanItem.supersededBy), {
+    id: "c-external-9",
+    label: "c-external-9",
+    foundInAck: false,
+  });
+
+  assert.equal(resolveSupersededBy(ack, undefined), null);
+});
+
+// ── 2. Concrete delivery-wait reason in Composer (idea-3072) ──────────────────
+
+test("describeQueueWait returns null when nothing is queued (hidden when not waiting)", () => {
+  assert.equal(describeQueueWait({ status: "running", openToolName: "Bash" }, []), null);
+  assert.equal(describeQueueWait({ status: "running", openToolName: "Bash" }, undefined), null);
+});
+
+test("describeQueueWait explains active tool, running turn, restart, provider queue, server waitReason, and fallback", () => {
+  const item = [{ text: "Please check mobile padding next" }];
+
+  // Active tool in flight
+  const toolWait = describeQueueWait({ status: "running", title: "Overlord", openToolName: "Bash" }, item);
+  assert.ok(toolWait);
+  assert.match(toolWait.why, /Bash/);
+  assert.match(toolWait.why, /Overlord/);
+  assert.match(toolWait.next, /Sends automatically when this turn finishes/);
+  assert.match(toolWait.steerEffect, /Interrupts Bash/);
+  assert.equal(toolWait.canSteerNow, true);
+
+  // Running turn without active tool
+  const turnWait = describeQueueWait({ status: "running", title: "Overlord" }, item);
+  assert.ok(turnWait);
+  assert.match(turnWait.why, /Overlord's current turn to finish/);
+  assert.match(turnWait.steerEffect, /Interrupts and steers the current turn right now/);
+
+  // Restarting
+  const restartWait = describeQueueWait({ status: "initializing", title: "Overlord" }, item);
+  assert.ok(restartWait);
+  assert.match(restartWait.why, /finish restarting/);
+  assert.match(restartWait.next, /back online/);
+  assert.equal(restartWait.canSteerNow, false);
+
+  // Provider queue
+  const slotWait = describeQueueWait({ status: "running", queued: { ahead: 2 } }, item);
+  assert.ok(slotWait);
+  assert.match(slotWait.why, /2 earlier turns/);
+  assert.match(slotWait.next, /turn slot opens/);
+
+  // Server-provided waitReason / waitNext / steerEffect
+  const serverWait = describeQueueWait(
+    { status: "running", openToolName: "Bash" },
+    [{
+      text: "Hold on",
+      waitReason: "Waiting for CI verification step to finish",
+      waitNext: "Sends right after CI reports back",
+      steerEffect: "Pauses CI wait and steers Overlord immediately",
+    }],
+  );
+  assert.ok(serverWait);
+  assert.equal(serverWait.why, "Waiting for CI verification step to finish");
+  assert.equal(serverWait.next, "Sends right after CI reports back");
+  assert.equal(serverWait.steerEffect, "Pauses CI wait and steers Overlord immediately");
+
+  // Truthful fallback when idle/unknown status still has a queued item
+  const fallbackWait = describeQueueWait({ status: "idle" }, item);
+  assert.ok(fallbackWait);
+  assert.equal(fallbackWait.why, "Waiting for the current turn to finish");
+  assert.equal(fallbackWait.next, "Sends automatically when this turn finishes");
+});
+
+test("describeQueueWait translates locked steerEffect enums and honors explicit deliveryBlocked === false", () => {
+  assert.equal(
+    formatSteerEffect("interrupt"),
+    "Interrupts the current turn/build and steers right now",
+  );
+  assert.equal(
+    formatSteerEffect("note"),
+    "Adds a note to the current turn without stopping it",
+  );
+  assert.equal(
+    formatSteerEffect("new"),
+    "Starts a separate new commitment immediately",
+  );
+  assert.equal(formatSteerEffect("Custom steer message"), "Custom steer message");
+
+  for (const effect of ["interrupt", "note", "new"]) {
+    const wait = describeQueueWait(
+      { status: "running", title: "Overlord" },
+      [{ text: "Steer now", steerEffect: effect }],
+    );
+    assert.ok(wait);
+    assert.equal(wait.steerEffect, ONE_CHAT_STEER_EFFECT_COPY[effect]);
+  }
+
+  // Explicit deliveryBlocked === false on all items + no blocking state => not delivery-blocked (hide banner)
+  assert.equal(
+    describeQueueWait(
+      { status: "idle" },
+      [
+        { text: "Item 1", deliveryBlocked: false },
+        { text: "Item 2", deliveryBlocked: false },
+      ],
+    ),
+    null,
+  );
+  assert.equal(
+    composerSendTitle({ status: "idle" }, [{ text: "Item 1", deliveryBlocked: false }]),
+    undefined,
+  );
+
+  // Explicit deliveryBlocked === false still shows wait when a blocking state exists (e.g. running)
+  const runningUnblocked = describeQueueWait(
+    { status: "running", title: "Overlord" },
+    [{ text: "Item 1", deliveryBlocked: false }],
+  );
+  assert.ok(runningUnblocked);
+  assert.match(runningUnblocked.why, /Overlord's current turn/);
+
+  // Explicit deliveryBlocked === true shows wait even when agent status is idle
+  const explicitBlocked = describeQueueWait(
+    { status: "idle" },
+    [{ text: "Item 1", deliveryBlocked: true, waitReason: "Waiting on server delivery lock" }],
+  );
+  assert.ok(explicitBlocked);
+  assert.equal(explicitBlocked.why, "Waiting on server delivery lock");
+});
+
+test("composerSendTitle reflects truthful wait/steer state and Composer renders wait details + steer tooltip", () => {
+  assert.equal(composerSendTitle({ status: "idle" }, []), undefined);
+
+  const busyTitle = composerSendTitle({ status: "running", openToolName: "Bash" }, []);
+  assert.ok(busyTitle);
+  assert.match(busyTitle, /Bash/);
+  assert.match(busyTitle, /Send this now/);
+
+  const queuedTitle = composerSendTitle(
+    { status: "running", title: "Overlord" },
+    [{ text: "Next task", waitReason: "Waiting for build check" }],
+  );
+  assert.ok(queuedTitle);
+  assert.match(queuedTitle, /Waiting for build check/);
+  assert.match(queuedTitle, /Send this now:/);
+
+  const composerSrc = readSrc("Composer.tsx");
+  assert.match(composerSrc, /queuedItems && queuedItems\.length > 0 && queueWait/);
+  assert.match(composerSrc, /data-testid="composer-queue-wait"/);
+  assert.match(composerSrc, /title=\{queueWait\.steerEffect\}/);
+  assert.match(composerSrc, /sendTitle=\{sendTitle\}/);
+});
+
+// ── 3. Expandable backstage summary (src/Timeline.tsx + oneChatBackstage.ts) ──
+
+test("backstage folds routine handoffs, restarts, routing, and check-ins while keeping decisions & mixed-intent acks visible", () => {
+  const hasVsFence = (text) => /```[ \t]*vs:/i.test(text);
+  const isFailedTool = (item) => item?.type === "tool_call" && item?.status === "error";
+
+  const entries = [
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", text: "Fix bug, note feedback, log idea" } },
+    {
+      seqStart: 1,
+      turnOwner: "agent",
+      turnEnd: true,
+      item: {
+        type: "assistant_message",
+        text: "Got it.\n```vs:ack\n{\"commitments\":[{\"kind\":\"bug\",\"title\":\"Fix snap-back\",\"state\":\"building\"}]}\n```",
+      },
+    },
+    { seqStart: 2, turnOwner: "agent", turnEnd: true, item: { type: "handoff", text: "Handoff to @desk worker" } },
+    { seqStart: 3, turnOwner: "agent", turnEnd: true, item: { type: "restart", text: "Restarted worker after context cap" } },
+    { seqStart: 4, turnOwner: "agent", turnEnd: true, item: { type: "failover", text: "Routing failover to backup provider" } },
+    { seqStart: 5, turnOwner: "agent", turnEnd: true, item: { type: "assistant_message", text: "Routine status check-in: all green" } },
+    {
+      seqStart: 6,
+      turnOwner: "agent",
+      turnEnd: true,
+      oneChatAck: { commitments: [{ kind: "feedback", title: "Compact header", state: "noted" }] },
+      item: { type: "assistant_message", text: "Tracked your feedback." },
+    },
+    { seqStart: 7, turnOwner: "agent", turnEnd: true, item: { type: "decision", text: "Need approval on scope" } },
+    { seqStart: 8, turnOwner: "agent", turnEnd: true, item: { type: "blocker", text: "Material blocker: missing API key" } },
+    { seqStart: 9, turnOwner: "agent", turnEnd: true, item: { type: "assistant_message", text: "Changed outcome", outcomeChanged: true } },
+    { seqStart: 10, turnOwner: "agent", turnEnd: true, item: { type: "assistant_message", text: "Second routine check-in" } },
+  ];
+
+  assert.equal(hasOneChatAck(entries[1]), true);
+  assert.equal(hasOneChatAck(entries[6]), true);
+
+  const runs = computeBackstageRuns(entries, false, { hasVsFence, isFailedTool });
+
+  // Owner message + mixed-intent acks + decision + blocker + changed outcome stay visible (not in runs)
+  for (const idx of [0, 1, 6, 7, 8, 9]) {
+    assert.equal(runs.has(entries[idx]), false, `entry ${idx} must stay visible in main thread`);
+  }
+
+  // Routine handoff + restart + failover + status check-in fold into one backstage run
+  const firstRun = runs.get(entries[2]);
+  assert.ok(firstRun);
+  assert.equal(runs.get(entries[3]), firstRun);
+  assert.equal(runs.get(entries[4]), firstRun);
+  assert.equal(runs.get(entries[5]), firstRun);
+  assert.equal(firstRun.count, 4);
+  assert.deepEqual(firstRun.categories, ["handoffs", "restarts", "routing", "status"]);
+  assert.equal(
+    formatBackstageSummary(firstRun, false),
+    "⚙ 4 backstage check-ins handled (handoffs, restarts, routing, status) · Expand",
+  );
+  assert.equal(
+    formatBackstageSummary(firstRun, true),
+    "⚙ 4 backstage check-ins handled (handoffs, restarts, routing, status) · Collapse",
+  );
+
+  // Plain routine check-in preserves concise label compatible with desk-backstage-e2e
+  const secondRun = runs.get(entries[10]);
+  assert.ok(secondRun);
+  assert.notEqual(secondRun, firstRun);
+  assert.equal(secondRun.count, 1);
+  assert.equal(formatBackstageSummary(secondRun, false), "⚙ 1 backstage check-in handled · Expand");
+  assert.equal(formatBackstageSummary(secondRun, true), "⚙ 1 backstage check-in handled · Collapse");
+});
+
+// ── 4. Scoped CSS contract for src/oneChat.css ────────────────────────────────
+
+test("src/oneChat.css scopes every selector under html[data-vibe=\"boring\"] with dark & light tokens", () => {
+  const css = readSrc("oneChat.css").replace(/\/\*[\s\S]*?\*\//g, "");
+  const selectors = css
+    .split("}")
+    .map((b) => b.replace(/@(?:media|container)[^{]*\{/g, "").split("{")[0])
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  assert.ok(selectors.length >= 20);
+  for (const s of selectors) {
+    assert.ok(s.startsWith('html[data-vibe="boring"]'), `unscoped selector in oneChat.css: ${s}`);
+  }
+  assert.match(css, /html\[data-vibe="boring"\]\[data-theme="light"\]/);
+});
+
+// ── 5. Phone layout (390x844 & 320x568, dark & light) Playwright regression ───
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skipBrowser = browserSkipReason({ pw, exe });
+
+test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable and queued wait banner within viewport", { timeout: 180_000, skip: skipBrowser }, async (t) => {
+  const agents = [
+    {
+      id: "rn-overlord",
+      title: "Overlord",
+      status: "running",
+      openToolName: "Bash",
+      cwd: "/workspace/project",
+      provider: "codex",
+      labels: { team: "project", lane: "hub", role: "lead" },
+    },
+  ];
+  const teams = [{ id: "project", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
+  const ackFence = JSON.stringify({
+    summary: "Split your message into 3 tracked items",
+    commitments: [
+      { id: "c1", kind: "feedback", title: "Tighten header spacing on narrow screens", state: "noted" },
+      {
+        id: "c2",
+        kind: "work",
+        title: "Ship One Chat composer delivery-wait banner",
+        state: "building",
+        waitReason: "queued because Reorder is building",
+        revision: "rev-12",
+      },
+      { id: "c3", kind: "idea", title: "Add quick keyboard filter for Try builds", state: "ready_to_try" },
+    ],
+  });
+  const events = [
+    { type: "input", seq: 0, ts: 1700000000000, owner: true, text: "Tighten header, ship banner, add filter" },
+    { type: "output", seq: 1, ts: 1700000000001, text: `Got it.\n\`\`\`vs:ack\n${ackFence}\n\`\`\`` },
+    { type: "turn_done", seq: 2, ts: 1700000000002 },
+  ];
+  const entries = toTimeline(events);
+  const queuedStorage = {
+    "rn-overlord": [
+      {
+        id: "q-1",
+        text: "Please check mobile padding next and make sure the queued wait banner wraps cleanly without clipping",
+        createdAt: 1700000000100,
+      },
+    ],
+  };
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    for (const [width, height] of [[390, 844], [320, 568]]) {
+      for (const theme of ["dark", "light"]) {
+        await t.test(`${width}x${height} (${theme})`, async () => {
+          const { page } = await openPage({
+            url: null,
+            contextOptions: { viewport: { width, height }, colorScheme: theme },
+            initScript: `
+              localStorage.setItem("vs.vibePicked", "1");
+              localStorage.setItem("vs.firstRunDone", "1");
+              localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": ${JSON.stringify(theme)}, "app.vibe": "boring"}));
+              localStorage.setItem("vs.composer-queue", ${JSON.stringify(JSON.stringify(queuedStorage))});
+              class FixtureEventSource {
+                constructor() {
+                  setTimeout(() => {
+                    this.onopen?.();
+                    this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+                  }, 50);
+                }
+                close() {}
+              }
+              window.EventSource = FixtureEventSource;
+            `,
+            routeHandlers: [
+              ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+              [/\/__vibesquad\/log(?:\?|$)/, (route) => route.fulfill({ json: [] })],
+              ["**/__vibesquad/decisions", (route) => route.fulfill({ json: { ok: true, items: [], count: 0, agentsOk: true } })],
+              ["**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } })],
+              ["**/__vibesquad/scheduler/status", (route) => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
+              ["**/__vibesquad/first-run/status", (route) => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+              ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, lanEnabled: false } })],
+              ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
+              [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries, hasOlder: false } })],
+            ],
+          });
+
+          await page.goto(`${baseUrl}/?team=project&agent=rn-overlord`);
+          await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
+          const chatTab = page.locator("#shell-v2-phone-tab-chat");
+          if (await chatTab.count()) await chatTab.click();
+          const overlordTab = page.getByRole("tab", { name: "Overlord" });
+          if (await overlordTab.count()) await overlordTab.click();
+          const ackCard = page.getByTestId("one-chat-ack");
+          const banner = page.getByTestId("composer-queued-banner");
+          await ackCard.waitFor({ timeout: 10_000 });
+          await banner.waitFor({ timeout: 10_000 });
+
+          const measured = await page.evaluate(() => {
+            const rectOf = (el) => {
+              const r = el.getBoundingClientRect();
+              return {
+                left: Math.round(r.left * 10) / 10,
+                right: Math.round(r.right * 10) / 10,
+                width: Math.round(r.width * 10) / 10,
+                height: Math.round(r.height * 10) / 10,
+                scrollWidth: el.scrollWidth,
+                clientWidth: el.clientWidth,
+              };
+            };
+            const titles = Array.from(document.querySelectorAll(".one-chat-ack-title")).map((el) => ({
+              text: el.textContent?.trim(),
+              ...rectOf(el),
+            }));
+            const ack = rectOf(document.querySelector('[data-testid="one-chat-ack"]'));
+            const bannerEl = document.querySelector('[data-testid="composer-queued-banner"]');
+            const sendNowEl = document.querySelector('[data-testid="composer-send-now-btn"]');
+            const cancelEl = document.querySelector('[data-testid="composer-queued-cancel-btn"]');
+            const steerEl = document.querySelector('[data-testid="composer-queue-steer"]');
+            return {
+              ack,
+              titles,
+              banner: rectOf(bannerEl),
+              sendNow: rectOf(sendNowEl),
+              cancel: rectOf(cancelEl),
+              steer: rectOf(steerEl),
+            };
+          });
+
+          const minTitleWidth = width >= 390 ? 150 : 110;
+          t.diagnostic(
+            `${width}x${height} ${theme}: ack.right=${measured.ack.right} titles=[${measured.titles.map((x) => `${x.width}px(r=${x.right})`).join(", ")}] banner=${measured.banner.scrollWidth}/${measured.banner.clientWidth}(r=${measured.banner.right}) sendNow.r=${measured.sendNow.right} cancel.r=${measured.cancel.right} steer.r=${measured.steer.right}`,
+          );
+          assert.equal(measured.titles.length, 3);
+          for (const title of measured.titles) {
+            assert.ok(
+              title.width > minTitleWidth,
+              `${width}x${height} ${theme}: title "${title.text}" width=${title.width}px <= ${minTitleWidth}px`,
+            );
+            assert.ok(
+              title.right <= width + 0.5,
+              `${width}x${height} ${theme}: title "${title.text}" right=${title.right}px > ${width}px`,
+            );
+          }
+          assert.ok(
+            measured.ack.right <= width + 0.5,
+            `${width}x${height} ${theme}: ack right=${measured.ack.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.banner.scrollWidth <= measured.banner.clientWidth + 1,
+            `${width}x${height} ${theme}: banner scrollWidth=${measured.banner.scrollWidth} > clientWidth=${measured.banner.clientWidth}`,
+          );
+          assert.ok(
+            measured.banner.right <= width + 0.5,
+            `${width}x${height} ${theme}: banner right=${measured.banner.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.sendNow.right <= width + 0.5,
+            `${width}x${height} ${theme}: sendNow right=${measured.sendNow.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.cancel.right <= width + 0.5,
+            `${width}x${height} ${theme}: cancel right=${measured.cancel.right}px > ${width}px`,
+          );
+          assert.ok(
+            measured.steer.right <= width + 0.5,
+            `${width}x${height} ${theme}: steer right=${measured.steer.right}px > ${width}px`,
+          );
+          await page.close();
+        });
+      }
+    }
+  });
+});
