@@ -169,11 +169,12 @@ CLI check: `claude --model claude-opus-5-6 -p "reply ok" --max-turns 1` answers 
 | Role | claude rung order |
 | --- | --- |
 | Art Director, Art Painter | opus-5-6 (high; `SPATIAL_ROLE_MODELS` pin in `spawn-route.mjs`, claude route only, no explicit model/override) |
+| UI-phase normal Implement | opus-5-6 (high) ONLY when the spawn carries the explicit opt-in label `vs.ui-phase=1` (`UI_PHASE_LABEL`, read by `roleSpawnProfile` `uiPhase`; fu2). No prompt-text guessing. Normal stakes, claude route, no explicit model/override, not capped, 5-6 advertised; tierA Implement unchanged (fu3) |
 | UX Review | opus-5-6 first ONLY at Tier A (r2 L1); normal UX Review keeps sonnet-5-5, and hosted agy-claude keeps its own ids (pin = follow-up) |
 | Lead, Brainstorm, tierA Implement / Planner (top, tierA-security, tierA-invariant rungs) | opus-5-5 first; opus-5-6 = rung `alternatives` (trial line). Lead chain Opus -> Sol -> Neon and `lead-model-guard.mjs` unchanged |
 | Review / normal Implement / mid / cheap | unchanged (sonnet-5-5 / haiku-5-5) |
 
-Not done: UI-phase normal Implement has no UI signal in the route, so it is not pinned to 5-6 (needs a lane/phase label; follow-up). agy-claude keeps its own `claude-opus-5-5-high` ids.
+Not done: agy-claude keeps its own `claude-opus-5-5-high` ids.
 
 First-try PASS per model (5-6 vs 5-5): no new infra. Every spawn is stamped `vs.model` (and `vs.route` `role=`). Run `python3 -I docs/lanes/model-agnostic-ops/scripts/model_scorecard.py` and read the "writer model" table rows `claude:claude-opus-5-6` vs `claude:claude-opus-5-5` (first-try PASS column); the "reviewer model" table gives review PASS rate per model. Raw: `runner/agents/*.jsonl` line 1 `model`.
 

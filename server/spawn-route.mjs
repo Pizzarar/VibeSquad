@@ -37,7 +37,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isWeakestReviewLine, SPATIAL_ROLE_MODELS } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isWeakestReviewLine, SPATIAL_ROLE_MODELS, UI_PHASE_ROLE_MODELS, isUiPhaseLabel } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -224,9 +224,9 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{action?: string, targetBranch?: string, advertisedModels?: any, callerTeam?: string, callerRole?: string, callerLane?: string, callerIsHub?: boolean, baseDir?: string, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], usageList?: any[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, callerModel?: {provider: string, model: string, effort?: string}, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean, allowSameFamily?: boolean}} [opts]
+ * @param {{action?: string, targetBranch?: string, advertisedModels?: any, callerTeam?: string, callerRole?: string, callerLane?: string, callerIsHub?: boolean, baseDir?: string, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], usageList?: any[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, callerModel?: {provider: string, model: string, effort?: string}, prefer?: string, tier?: string, armModel?: string, uiPhase?: boolean, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean, allowSameFamily?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], usageList, softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowSameFamily = false, profilesPath, now, lookup, advertisedModels } = {}) {
+export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], usageList, softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, uiPhase = false, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowSameFamily = false, profilesPath, now, lookup, advertisedModels } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   // Check owner limits before any provider walk, including a capped override.
@@ -481,6 +481,13 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     && !(isReviewRole(found.key) && reviewModelRequiresTierA(spatialModel, stakes)) // r1 M1: a Review that 5.6 would refuse (Tier A-only line) keeps its eligible route
     && registryRow(spatialModel)?.status === "active" && !isModelAutoDisabled(route.provider, spatialModel, base) && availableSpawnModel(route.provider, spatialModel, "high", advertisedModels) !== null) {
     route = { ...route, model: spatialModel, effort: "high", spatialPin: true };
+  }
+  // idea-3138 fu2: a UI-phase normal Implement (explicit opt-in label vs.ui-phase=1, never guessed from the prompt) takes the same 5-6
+  // pin. Normal stakes only (tierA Implement is the fu3 trial arm), claude route, no caller model/override, not capped.
+  const uiModel = UI_PHASE_ROLE_MODELS[found.key];
+  if (uiModel && uiPhase === true && normalizeStakes(stakes) === "normal" && !applied && !explicit && !explicitModel && route.provider === routeProviderFamily(uiModel) && !route.capped && route.model !== uiModel
+    && registryRow(uiModel)?.status === "active" && !isModelAutoDisabled(route.provider, uiModel, base) && availableSpawnModel(route.provider, uiModel, "high", advertisedModels) !== null) {
+    route = { ...route, model: uiModel, effort: "high", spatialPin: true };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
   if (REVIEWABLE_ROLES.has(found.key)) {
@@ -744,7 +751,7 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-export function roleSpawnConfig(name, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, now = Date.now() } = {}) {
+export function roleSpawnConfig(name, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, uiPhase, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, now = Date.now() } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   const found = roleNameHit(name, roles);
   if (!found) return null;
@@ -754,7 +761,7 @@ export function roleSpawnConfig(name, { action, targetBranch, callerTeam, caller
   const hit = roleSpawnProfile(name, {
     action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef,
     homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, ...snapshot, usageList, now, slots, modality,
-    roles, prefer, tier, armModel, override, writerFamilies, writersUnresolved, profilesPath,
+    roles, prefer, tier, armModel, uiPhase, override, writerFamilies, writersUnresolved, profilesPath,
     ...(!independent && { claudeCross, crossLines }),
   });
   if (hit?.refusal) throw hit.refusal;

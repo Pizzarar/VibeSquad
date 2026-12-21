@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 // idea-3138: claude-opus-5-6 catalog row, spatial-role first rung, trial line beside opus-5-5 on the top/tierA rungs.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, modelIdByKey, registryRow, automaticRung } from "../server/provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, isUiPhaseLabel, modelIdByKey, registryRow, automaticRung } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 
 const O56 = "claude-opus-5-6";
@@ -75,4 +75,31 @@ test("automaticRung rejects 5-6 for every role; explicit and spatial pins stay a
   const art = R("Art Director", { stakes: "normal", prefer: "claude", advertisedModels: adv([O56, "claude-sonnet-5-5"]) });
   assert.equal(art?.route?.provider, "claude");
   assert.equal(art.route.model, O56);
+});
+
+// idea-3138 fu2: UI-phase normal Implement. Signal = explicit opt-in label vs.ui-phase=1 (uiPhase), never prompt text.
+test("fu2: uiPhase normal Implement on claude pins opus-5-6 high; no signal stays Sonnet", () => {
+  const ui = R("Implement", { stakes: "normal", prefer: "claude", uiPhase: true, advertisedModels: adv([O56, "claude-sonnet-5-5"]) });
+  assert.equal(ui?.route?.provider, "claude");
+  assert.equal(ui.route.model, O56);
+  assert.equal(ui.route.effort, "high");
+  const plain = R("Implement", { stakes: "normal", prefer: "claude", advertisedModels: adv([O56, "claude-sonnet-5-5"]) });
+  assert.equal(plain.route.model, "claude-sonnet-5-5");
+  assert.equal(isUiPhaseLabel("1"), true);
+  assert.equal(isUiPhaseLabel("0"), false);
+  assert.equal(isUiPhaseLabel(undefined), false);
+});
+
+test("fu2: uiPhase never pins explicit model, override, tierA, a capped claude, or a missing 5-6; Lead untouched", () => {
+  const a = adv([O56, "claude-sonnet-5-5"]);
+  assert.notEqual(R("Implement", { stakes: "normal", prefer: "claude", uiPhase: true, explicitModel: "claude-sonnet-5-5", advertisedModels: a })?.route?.model, O56, "explicit");
+  assert.notEqual(R("Implement", { stakes: "normal", prefer: "claude", uiPhase: true, override: { provider: "claude", model: "claude-sonnet-5-5" }, advertisedModels: a })?.route?.model, O56, "override");
+  for (const stakes of ["tierA-invariant", "tierA-security"]) {
+    assert.notEqual(R("Implement", { stakes, prefer: "claude", uiPhase: true, advertisedModels: a })?.route?.model, O56, stakes);
+  }
+  assert.notEqual(R("Implement", { stakes: "normal", prefer: "claude", uiPhase: true, advertisedModels: adv(["claude-sonnet-5-5"]) })?.route?.model, O56, "5-6 not advertised");
+  const capped = R("Implement", { stakes: "normal", prefer: "claude", uiPhase: true, caps: ["claude"], advertisedModels: a });
+  assert.notEqual(capped?.route?.model, O56, "capped");
+  assert.notEqual(R("lead", { stakes: "normal", prefer: "claude", uiPhase: true, advertisedModels: a })?.route?.model, O56, "lead");
+  assert.notEqual(R("Review", { stakes: "normal", uiPhase: true, advertisedModels: a })?.route?.model, O56, "review");
 });
