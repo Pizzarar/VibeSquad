@@ -9,6 +9,18 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
+function contrastRatio(a, b) {
+  const luminance = color => {
+    const [r, g, blue] = color.match(/[\d.]+/g).map(Number).map(value => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * blue;
+  };
+  const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (high + 0.05) / (low + 0.05);
+}
+
 test("Normal-mode project creation uses the owner edit guard on both surfaces", () => {
   const source = name => readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8");
   assert.match(source("App"), /ownerCanEdit=\{deviceRole === "owner" && !localReadOnly\}/);
@@ -281,7 +293,11 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     const initial = rail.locator('[data-rail-project="escape"] .shell-v2-rail-initial');
     assert.equal(await initial.textContent(), "E");
     assert.match(await initial.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
-    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(95, 227, 192\).*inset|inset.*rgb\(95, 227, 192\)/);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(95, 255, 208\).*inset|inset.*rgb\(95, 255, 208\)/);
+    assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(42, 47, 78)");
+    const activeIcon = active.locator(".shell-v2-rail-icon");
+    assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");
+    assert.equal(await rail.locator('[data-rail-project="slimedrift"] .shell-v2-rail-icon').evaluate(el => getComputedStyle(el).borderTopColor), "rgb(123, 224, 106)");
     assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).filter), "saturate(0.25)");
     assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");
     assert.equal(await rail.locator(".shell-v2-rail-folder[data-asleep]").evaluate(el => getComputedStyle(el).borderTopStyle), "dashed");
@@ -291,10 +307,12 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     assert.equal(await create.getAttribute("aria-haspopup"), "dialog");
     const badge = active.locator(".shell-v2-rail-badge");
     assert.ok(Number(await badge.textContent()) >= 1);
-    assert.deepEqual(await badge.evaluate(el => {
+    const darkBadge = await badge.evaluate(el => {
       const style = getComputedStyle(el);
       return [style.backgroundColor, style.color, style.borderTopColor, style.borderTopWidth];
-    }), ["rgb(245, 215, 110)", "rgb(14, 15, 29)", "rgb(14, 15, 29)", "2px"]);
+    });
+    assert.deepEqual(darkBadge, ["rgb(251, 191, 36)", "rgb(33, 21, 0)", "rgb(14, 15, 29)", "2px"]);
+    assert.ok(contrastRatio(darkBadge[0], darkBadge[1]) >= 4.5);
     assert.deepEqual(await create.evaluate(el => {
       const style = getComputedStyle(el);
       return [style.backgroundColor, style.borderTopColor, style.color, style.fontWeight];
@@ -314,15 +332,19 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     await rail.getByRole("button", { name: "Light", exact: true }).click();
     await rail.getByRole("button", { name: "Dark", exact: true }).waitFor();
     assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
-    assert.deepEqual(await badge.evaluate(el => {
+    const lightBadge = await badge.evaluate(el => {
       const style = getComputedStyle(el);
       return [style.backgroundColor, style.color, style.borderTopColor, style.borderTopWidth];
-    }), ["rgb(138, 90, 0)", "rgb(255, 255, 255)", "rgb(228, 225, 241)", "2px"]);
+    });
+    assert.deepEqual(lightBadge, ["rgb(180, 83, 9)", "rgb(255, 255, 255)", "rgb(228, 225, 241)", "2px"]);
+    assert.ok(contrastRatio(lightBadge[0], lightBadge[1]) >= 4.5);
     assert.deepEqual(await create.evaluate(el => {
       const style = getComputedStyle(el);
       return [style.backgroundColor, style.borderTopColor, style.color, style.fontWeight];
     }), ["rgb(230, 222, 252)", "rgb(91, 63, 196)", "rgb(91, 63, 196)", "700"]);
-    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(10, 122, 99\)/);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(0, 138, 104\)/);
+    assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(227, 223, 244)");
+    assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");
     assert.deepEqual(await logoPaths.evaluateAll(nodes => nodes.slice(0, 2).map(node => getComputedStyle(node).fill)),
       ["rgb(91, 63, 196)", "rgb(18, 16, 31)"]);
     assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");

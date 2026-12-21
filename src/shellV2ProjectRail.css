@@ -5,13 +5,13 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   --rail-text: #eceafa;
   --rail-label: #b6bad8;
   --rail-muted: #a6add2;
-  --rail-mint: #5fe3c0;
+  --rail-mint: #5fffd0;
   --rail-accent: #b9a2ff;
   --rail-accent-bg: #2a2350;
   --rail-on-accent: #0e0f1d;
-  --rail-amber: #f5d76e;
+  --rail-amber: #fbbf24;
   --rail-canvas: #0e0f1d;
-  --rail-on-amber: #0e0f1d;
+  --rail-on-amber: #211500;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -30,11 +30,11 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
   --rail-text: #17152b;
   --rail-label: #3d3a5c;
   --rail-muted: #57547c;
-  --rail-mint: #0a7a63;
+  --rail-mint: #008a68;
   --rail-accent: #5b3fc4;
   --rail-accent-bg: #e6defc;
   --rail-on-accent: #fff;
-  --rail-amber: #8a5a00;
+  --rail-amber: #b45309;
   --rail-canvas: #e4e1f1;
   --rail-on-amber: #fff;
 }
@@ -94,8 +94,8 @@ html[data-vibe="boring"] .shell-v2-rail-projects button {
 }
 html[data-vibe="boring"] .shell-v2-rail-projects button:hover { background: var(--rail-hover); }
 html[data-vibe="boring"] .shell-v2-rail-projects button[aria-current="true"] {
-  background: var(--rail-selected);
-  border-color: var(--rail-line);
+  background: color-mix(in srgb, var(--rail-mint) 10%, var(--rail-selected));
+  border-color: color-mix(in srgb, var(--rail-mint) 45%, var(--rail-line));
   color: var(--rail-text);
   box-shadow: inset 3px 0 0 var(--rail-mint);
 }
@@ -109,9 +109,9 @@ html[data-vibe="boring"] .shell-v2-rail-icon {
   place-items: center;
   width: 36px;
   height: 36px;
-  border: 1px solid var(--rail-line);
+  border: 1px solid currentColor;
   border-radius: 7px;
-  background: #12101f;
+  background: color-mix(in srgb, currentColor 16%, #12101f);
 }
 .shell-v2-project-rail button[data-state="asleep"] .shell-v2-rail-icon { filter: saturate(.25); }
 .shell-v2-rail-initial {

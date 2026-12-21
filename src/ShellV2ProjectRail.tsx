@@ -244,7 +244,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
             list.current?.querySelectorAll<HTMLButtonElement>("[data-rail-project]")[next]?.focus();
           }}>
           <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
-            <span className="shell-v2-rail-icon">
+            <span className="shell-v2-rail-icon" style={{ color }}>
               {mark ? <RailMark rows={mark} color={color} size={26} /> :
                 <span className="shell-v2-rail-initial" style={{ backgroundColor: color, color: inkFor(color) }}>
                   {initials(name)}
