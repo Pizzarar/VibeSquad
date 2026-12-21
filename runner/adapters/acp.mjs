@@ -16,8 +16,8 @@ import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
-import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
-import { isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
+import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -317,11 +317,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       if (resume) model = migrateProviderModelId(id, model);
       // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
       // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
-      const isExplicitLead = explicitLeadAllowed
-        && (!grok || !model || registryRow(grokBuildModelId(model))?.status === 'active')
-        && !isWorkerAgent(meta, env)
+      const lead = !isWorkerAgent(meta, env)
         && String(meta.role ?? meta.labels?.role ?? '').trim().toLowerCase() === 'lead'
         && !isReviewProfile(meta.profile ?? meta.labels?.profile);
+      if (grok && lead && explicitLeadAllowed && !model) {
+        model = PROVIDERS.grok.models.find(row => row.status === 'active')?.routeId;
+        if (!model) throw new Error('Grok Lead requires an active Grok subscription model');
+      }
+      const isExplicitLead = explicitLeadAllowed
+        && (!grok || registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(model)}`)?.status === 'active')
+        && lead;
       const readOnly = providerReadOnly && !isExplicitLead;
       // strictMode: a readOnlyModes mode (grok ask) is confirmed before any prompt and denies every ACP permission
       // except a validated HTTP(S) GET/HEAD `fetch` for its own session.
@@ -573,6 +578,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
               : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
+              : grok && isExplicitLead ? (grokLeadToolRefusal(m.params?.toolCall) ?? sourceToolRefusal(m.params?.toolCall, cwd, env))
               : worker || reviewPolicy ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });
@@ -816,6 +822,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         }
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;
+        if (grok && isExplicitLead && registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(activeModel)}`)?.status !== 'active') {
+          throw new Error('Grok Lead requires an active Grok subscription model');
+        }
         sessionReady = true;
         emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds });
       })();

@@ -108,7 +108,7 @@ test('unified Grok login discovery checks presence without decoding the CLI sess
 // Scripted ACP peer using a private fake home, without CLI resolution or network access.
 // runLog (idea-2913): the peer acts like Grok and runs an execute request's command (sh -c in its cwd, with the env the
 // adapter spawned it with) only when the answer selects an allow_* option, appending the command to runLog first.
-function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {}, platform = 'linux', runLog } = {}) {
+function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', available = ['grok-4.7', 'grok-4.6', 'grok-4.5', 'auto', 'claude-opus-5-5', 'gpt-6', 'composer-2.5'], roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {}, platform = 'linux', runLog } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'vs-grok-peer-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = writeGrokLogin(home);
@@ -139,8 +139,7 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
       const { id } = m;
       if (m.method === 'session/new') {
         const modes = mode && { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: mode }] };
-        const models = { currentModelId: current, availableModels:
-          ['grok-4.7', 'grok-4.6', 'grok-4.5', 'auto', 'claude-opus-5-5', 'gpt-6', 'composer-2.5'].map(modelId => ({ modelId })) };
+        const models = { currentModelId: current, availableModels: available.map(modelId => ({ modelId })) };
         return reply({ id, result: { sessionId: 'fixture', modes, models } });
       }
       if (m.method === 'session/set_mode') {
@@ -328,6 +327,53 @@ test('idea-2976 M1: Grok Lead permissions are session-bound and granted once onl
     assert.throws(() => start({ role: 'lead', profile: 'Lead' }, model), /Review or Pre-check/);
   }
   assert.equal(calls.length, 1);
+});
+
+test('idea-2976 r2 M1: an omitted Grok Lead model selects the active subscription model, never a trial or unknown default', async t => {
+  const selected = fixture(t, { roleModes: null, current: 'grok-4.6' });
+  const handle = selected.start({ role: 'lead', profile: 'Lead' });
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  assert.equal(selected.messages.find(m => m.method === 'session/set_model')?.params.modelId, 'grok-4.7');
+  assert.equal(selected.messages.find(m => m.method === 'session/prompt') !== undefined, true);
+
+  const unknown = fixture(t, { roleModes: null, current: 'grok-9.9', available: ['grok-9.9'] });
+  const rejected = unknown.start({ role: 'lead', profile: 'Lead' });
+  t.after(() => rejected.kill());
+  rejected.send('must not run');
+  await assert.rejects(rejected.ready, /Grok.*model/);
+  assert.equal(unknown.messages.some(m => m.method === 'session/prompt'), false);
+});
+
+test('idea-2976 r2 M2: Grok Lead fails closed on incomplete write permissions but allows reads and valid worktree writes', async t => {
+  const request = toolCall => ({ __request: { toolCall, options: GROK_OPTIONS } });
+  const tools = [
+    request({ kind: 'execute', title: 'run_terminal_command', rawInput: {} }),
+    request({ kind: 'execute', title: 'run_terminal_command', rawInput: { command: '   ' } }),
+    request({ kind: 'edit', title: 'write_file', rawInput: {} }),
+    request({ kind: 'write', title: 'write_file', rawInput: { path: '   ' } }),
+    request({ kind: 'delete', title: 'delete_file', rawInput: { path: null } }),
+    request({ kind: 'move', title: 'move_file', locations: [] }),
+    request({ kind: 'future_write', title: 'mystery', rawInput: {} }),
+    request({ title: 'mystery' }),
+    request({ kind: 'read', title: 'read_file', rawInput: { path: 'README.md' } }),
+    request({ kind: 'search', title: 'grep', rawInput: { query: 'needle' } }),
+    request({ kind: 'think', title: 'think' }),
+    request({ kind: 'edit', title: 'write_file', locations: [{ path: 'src/ok.js' }] }),
+    request({ kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'git status --short' } }),
+  ];
+  const { start, home, messages, events } = fixture(t, { roleModes: null, tools });
+  writeFileSync(join(home, '.git'), 'gitdir: ../main/.git/worktrees/unit\n'); // repoKind: linked worktree
+  const handle = start({ role: 'lead', profile: 'Lead' }, 'grok-4.7');
+  t.after(() => handle.kill());
+  handle.send('lead turn');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const replies = messages.filter(m => !m.method && m.result?.outcome);
+  assert.deepEqual(replies.map(m => m.result.outcome.optionId), [...Array(8).fill('ro'), ...Array(5).fill('ao')]);
+  assert.equal(events.filter(e => e.type === 'warning' && /no readable command/.test(e.message)).length, 2);
+  assert.equal(events.filter(e => e.type === 'warning' && /no usable destination/.test(e.message)).length, 6);
 });
 
 test('idea-2976: explicit Grok Lead resolves cleanly while default Lead never selects grok', () => {

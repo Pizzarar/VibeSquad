@@ -804,17 +804,30 @@ export function toolCommandText(tool) {
   return typeof raw === 'string' && raw.trim() ? raw : null;
 }
 
-export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
+export function toolPaths(tool) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
+  return [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
+    ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
+    ...(Array.isArray(tool?.locations) ? tool.locations.map(l => l?.path) : []),
+    ...(Array.isArray(tool?.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])];
+}
+
+export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
   const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
   if (name === 'Bash' || name === 'PowerShell' || name === 'execute') {
     return sourceCommandRefusal(toolCommandText(tool), { cwd, env, powershell: name === 'PowerShell', check });
   }
   if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
-  return check(cwd, [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
-    ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
-    ...(Array.isArray(tool.locations) ? tool.locations.map(l => l?.path) : []),
-    ...(Array.isArray(tool.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])]);
+  return check(cwd, toolPaths(tool));
+}
+
+// An explicit Grok Lead may write only a request whose command or destination is visible to the R17 checker.
+export function grokLeadToolRefusal(tool) {
+  const kind = reviewToolKind(tool);
+  if (kind === 'execute') return toolCommandText(tool) ? null : 'Grok Lead refused an execute request with no readable command';
+  if (['read', 'search', 'think', 'fetch'].includes(kind)) return null;
+  return toolPaths(tool).some(p => typeof p === 'string' && p.trim()) ? null
+    : 'Grok Lead refused a write-capable or unknown request with no usable destination path';
 }
 
 /** idea-2832: a Review / UX Review worker (any family) or a read-only worker (Grok Review/Pre-check): VS_GIT_READ_ONLY=1
