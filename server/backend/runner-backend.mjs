@@ -349,7 +349,12 @@ export function feedFoldLine(st, line) {
   if (e.type === "input" || e.type === "created") st.lastPromptTs = e.ts;
   if (isTurnProgressEvent(e)) st.lastProgressTs = e.ts;
   if (e.type === "created") { st.created = { provider: e.provider, model: e.model, cwd: e.cwd, ts: e.ts }; Object.assign(st.meta, e.meta); }
-  else if (e.type === "meta") Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
+  else if (e.type === "meta") {
+    if (st.offered?.efforts?.length && e.patch?.model !== undefined && e.patch.model !== (st.meta.model ?? st.created?.model)) {
+      st.offered = { ...st.offered, efforts: [] };
+    }
+    Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
+  }
   else if (e.type === "session") {
     if (e.sessionId) st.sessionId = e.sessionId;
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };

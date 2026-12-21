@@ -206,7 +206,7 @@ test("5. M1: filters and dash-suffixed effort resolver are scoped to Gemini; Ope
   );
 });
 
-test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select and submits concrete suffixed ids", async (t) => {
+test("6. useAgentConfig submits Gemini model suffixes and Codex effort selections", async (t) => {
   const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor } = await loadDrawerHelpers();
   const dir = mkdtempSync(join(tmpdir(), "bug2995-hook-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -219,6 +219,7 @@ test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select 
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
   const submittedModels = [];
+  const submittedEfforts = [];
   const stagedCalls = [];
   const liveCache = new Map([["antigravity-cli", REAL_AGY_IDS.map((id) => ({ id }))]]);
 
@@ -234,7 +235,10 @@ test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select 
     pinActions: { setLastBrainstormProfile() {} },
   };
   globalThis.__dh2995 = {
-    providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    providerSwitchOptions: () => [
+      { provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" },
+      { provider: "codex", label: "Codex", model: "gpt-6.2-sol", thinkingOptionId: "medium" },
+    ],
     buildProviderModelOptions,
     configNote: () => "",
     effectiveStagedSwitch: (s) => s,
@@ -249,7 +253,7 @@ test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select 
     resolveSuffixedModelId,
     setModeHelper: async () => {},
     setModelHelper: async (_agent, m) => { submittedModels.push(m); },
-    setThinkingHelper: async () => { throw new Error("Gemini effort must update model id, not setThinkingHelper"); },
+    setThinkingHelper: async (agent, effort) => { submittedEfforts.push([agent.id, effort]); },
     splitThinkingSuffix,
     thinkingLevelsFor,
   };
@@ -295,6 +299,25 @@ test("6. REAL useAgentConfig renders 4 Gemini base lines + single effort select 
   stagedCfg.thinkingSelect.props.onChange({ target: { value: "xhigh" } });
   assert.equal(stagedCalls.at(-1).model, "gemini-4-neon-xhigh");
   assert.equal(stagedCalls.at(-1).thinkingOptionId, "xhigh");
+
+  assert.deepEqual(submittedEfforts, []);
+  const codex = { id: "rn-sol", provider: "codex", model: "gpt-6.2-sol", labels: {}, thinkingOptionId: "high",
+    thinkingOptions: [{ id: "medium" }, { id: "high" }, { id: "max" }] };
+  const liveCodex = useAgentConfig({ agent: codex, active: true, isBs: false, doRestart: async () => {} });
+  assert.equal(liveCodex.modelControl.props.value, "gpt-6.2-sol");
+  assert.equal(liveCodex.thinkingSelect.props.value, "high");
+  liveCodex.thinkingSelect.props.onChange({ target: { value: "max" } });
+  assert.deepEqual(submittedEfforts, [["rn-sol", "max"]]);
+
+  const target = { provider: "codex", model: "gpt-6.2-sol", thinkingOptionId: "medium" };
+  const stagedCodex = useAgentConfig({
+    agent: { ...codex, provider: "opencode", thinkingOptions: [] }, active: true, isBs: false, doRestart: async () => {},
+    stagedSwitch: target, onStageSwitch: (next) => stagedCalls.push(next),
+  });
+  assert.equal(stagedCodex.thinkingSelect.props.value, "medium");
+  stagedCodex.thinkingSelect.props.onChange({ target: { value: "low" } });
+  assert.deepEqual(stagedCalls.at(-1), { ...target, thinkingOptionId: "low" });
+  assert.deepEqual(submittedEfforts, [["rn-sol", "max"]]);
 });
 
 test("7. M2: live Think prefers session offered models over cached CLI list", async (t) => {

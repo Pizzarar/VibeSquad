@@ -215,6 +215,37 @@ for (const mechanism of ['config option', 'bracketed model']) {
   });
 }
 
+test('ACP accepts a parked agent’s advertised effort and applies it on resume', async (t) => {
+  const session = {
+    sessionId: 'S1',
+    models: { currentModelId: 'm[medium]', availableModels: ['m[medium]', 'm[low]', 'other'].map((modelId) => ({ modelId })) },
+  };
+  const spawnImpl = acpSpawn({ session });
+  const adapter = createAcpAdapter({ spawnImpl, provider: 'acme', command: 'acme', args: [], mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  const runner = new Runner({ dir: tmp(), adapters: { acme: adapter }, parkGraceMs: 60_000 });
+  const id = runner.create({ provider: 'acme', model: 'm', cwd: '.', prompt: 'first' });
+  t.after(() => runner.kill(id));
+  for (let i = 0; i < 8 && runner.status(id).status !== 'idle'; i++) await tick();
+  runner.park(id);
+  assert.equal(runner.status(id).status, 'parked');
+  assert.throws(() => runner.setConfig(id, { thinkingOptionId: 'max' }), /reasoning effort "max" is not offered/);
+  assert.deepEqual(runner.setConfig(id, { thinkingOptionId: 'low' }), { appliesFrom: 'next-turn', busy: false });
+  assert.equal(runner.status(id).meta.thinkingOptionId, 'low');
+
+  runner.send(id, 'next');
+  for (let i = 0; i < 8 && runner.status(id).status !== 'idle'; i++) await tick();
+  assert.equal(runner.status(id).status, 'idle');
+  const calls = spawnImpl.state.procs[1].calls;
+  assert.deepEqual(calls.slice(-2).map((call) => call.method), ['session/set_model', 'session/prompt']);
+  assert.equal(calls.at(-2).params.modelId, 'm[low]');
+  assert.equal(runner.status(id).meta.thinkingOptionId, 'low');
+
+  runner.park(id);
+  runner.setConfig(id, { model: 'other' });
+  assert.deepEqual(runner.status(id).offered.efforts, []);
+  assert.throws(() => runner.setConfig(id, { thinkingOptionId: 'medium' }), /without a live session advertising effort/);
+});
+
 test('ACP applies a combined model and effort patch using the target model’s config options on restart', async (t) => {
   const modelConfigOptions = (model) => [
     { id: 'model', currentValue: model, options: [{ value: 'm' }, { value: 'other' }] },

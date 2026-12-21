@@ -1447,11 +1447,12 @@ test('stderr tail reaches the agent error event on an RPC error without data', a
 
 // astra-a0: codex receives the spawn's effort via codex-acp's reasoning_effort (thought_level) configOption, set after the model.
 const effortSpawn = (efforts, current = 'medium') => fakeSpawn((m, child) => {
-  if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
-  if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-6.2-sol', options: [{ value: 'gpt-6.2-sol' }, { value: 'gpt-6.3-astra' }] }] } });
+  if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+  if (m.method === 'session/new' || m.method === 'session/resume') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-6.2-sol', options: [{ value: 'gpt-6.2-sol' }, { value: 'gpt-6.3-astra' }] }] } });
+  if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
   if (m.method === 'session/set_config_option') {
     const configOptions = [{ id: 'model', category: 'model', currentValue: 'gpt-6.3-astra', options: [{ value: 'gpt-6.2-sol' }, { value: 'gpt-6.3-astra' }] },
-      { id: 'reasoning_effort', category: 'thought_level', currentValue: current, options: efforts.map((value) => ({ value })) }];
+      { id: 'reasoning_effort', category: 'thought_level', currentValue: m.params.configId === 'reasoning_effort' ? m.params.value : current, options: efforts.map((value) => ({ value })) }];
     child.push({ jsonrpc: '2.0', id: m.id, result: { configOptions } });
   }
 });
@@ -1469,6 +1470,32 @@ test('codex effort: gpt-6.3-astra + medium sets model then reasoning_effort=medi
   assert.deepEqual(tl.find((e) => e.type === 'session').efforts, ['low', 'medium', 'high', 'max']);
   assert.deepEqual(toAgent(record).thinkingOptions, ['low', 'medium', 'high', 'max'].map((id) => ({ id, label: id })));
   assert.deepEqual(sets, [{ sessionId: 'S', configId: 'model', value: 'gpt-6.3-astra' }, { sessionId: 'S', configId: 'reasoning_effort', value: 'medium' }]);
+});
+
+test('Codex applies a picker effort live and retains it across a process restart', async (t) => {
+  const spawnImpl = effortSpawn(['low', 'medium', 'high']);
+  const adapter = createAcpAdapter({ spawnImpl, provider: 'codex', mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  const runner = new Runner({ dir: tmp(), adapters: { codex: adapter }, parkGraceMs: 60_000 });
+  const id = runner.create({ provider: 'codex', model: 'gpt-6.3-astra', cwd: '.', prompt: 'first' });
+  t.after(() => runner.kill(id));
+  for (let i = 0; i < 10 && runner.status(id).status !== 'idle'; i++) await tick();
+  assert.equal(runner.status(id).status, 'idle');
+
+  const firstChild = spawnImpl.last;
+  assert.deepEqual(runner.setConfig(id, { thinkingOptionId: 'high', source: 'ui-picker' }), { appliesFrom: 'next-turn', busy: false });
+  for (let i = 0; i < 10 && runner.status(id).meta.thinkingOptionId !== 'high'; i++) await tick();
+  assert.equal(runner.status(id).meta.thinkingOptionId, 'high');
+  assert.deepEqual(firstChild.written.at(-1).params, { sessionId: 'S', configId: 'reasoning_effort', value: 'high' });
+
+  runner.park(id);
+  runner.send(id, 'next');
+  for (let i = 0; i < 10 && runner.status(id).status !== 'idle'; i++) await tick();
+  assert.equal(runner.status(id).status, 'idle');
+  assert.notEqual(spawnImpl.last, firstChild);
+  const calls = spawnImpl.last.written;
+  assert.equal(calls.at(-1).method, 'session/prompt');
+  assert.deepEqual(calls.at(-2).params, { sessionId: 'S', configId: 'reasoning_effort', value: 'high' });
+  assert.equal(runner.status(id).meta.thinkingOptionId, 'high');
 });
 
 test('codex effort: already at the asked level -> no extra call; max reachable; unsupported level named, not swapped; no effort -> untouched', async () => {
