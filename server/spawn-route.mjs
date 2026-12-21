@@ -37,7 +37,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isWeakestReviewLine } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isWeakestReviewLine, SPATIAL_ROLE_MODELS } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -472,6 +472,13 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   const armModelId = String(armModel ?? "").trim();
   if (found.key === "implement" && armModelId && !isModelAutoDisabled(fam, armModelId, base) && availableSpawnModel(fam, armModelId, route.effort, advertisedModels) !== null && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
     route = { ...route, model: armModelId };
+  }
+  // idea-3138: spatial roles (UX Review, Art Director, Art Painter) take Opus 5.6 as their first claude rung. Only when the
+  // route landed on claude without a caller override or model pin; the model is registry-active, advertised, and not auto-disabled.
+  const spatialModel = SPATIAL_ROLE_MODELS[found.key];
+  if (spatialModel && !applied && !explicit && !explicitModel && route.provider === routeProviderFamily(spatialModel) && !route.capped && route.model !== spatialModel
+    && registryRow(spatialModel)?.status === "active" && !isModelAutoDisabled(route.provider, spatialModel, base) && availableSpawnModel(route.provider, spatialModel, "high", advertisedModels) !== null) {
+    route = { ...route, model: spatialModel, effort: "high", spatialPin: true };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
   if (REVIEWABLE_ROLES.has(found.key)) {
