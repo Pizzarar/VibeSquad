@@ -162,6 +162,7 @@ export const cockpitTrack = () => ({ slots: [] });
 export const slotStateLabel = () => undefined;
 export const exploringLanes = () => [];
 export const parseExploringLaneKey = () => null;
+export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");

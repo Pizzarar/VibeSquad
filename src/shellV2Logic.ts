@@ -83,6 +83,8 @@ export type SchedulerProject = {
   agentSpend?: AgentSpend[];
 };
 export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[] };
+/** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
+export const AUTHORIZED_WORK_PREFIX = "promise:";
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
   typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
@@ -213,7 +215,8 @@ function isSyntheticLane(projectId: string, laneId: string): boolean {
 
 /** One lane card per exploration, plus live lanes whose activity has no scheduled card. */
 export function exploringLanes(status: SchedulerStatus | null, projectId: string | null,
-  stages: StudioLaneStages | null, live: readonly LiveLane[], keep: LaneLocation | null = null): ExploringLane[] {
+  stages: StudioLaneStages | null, live: readonly LiveLane[], keep: LaneLocation | null = null,
+  gone: (lane: LaneLocation) => boolean = () => false): ExploringLane[] {
   const summaries = new Map<string, ExploringLane>();
   const cards = new Map<string, ExploringLane>();
   const scheduled = new Set(workOf(status, projectId).filter(work => work.state !== "done")
@@ -221,7 +224,7 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
   for (const [team, lanes] of Object.entries(stages ?? {})) {
     if (projectId && !same(team, projectId)) continue;
     for (const [laneId, { stage }] of Object.entries(lanes)) {
-      if (isSyntheticLane(team, laneId)) continue;
+      if (isSyntheticLane(team, laneId) || gone({ projectId: team, laneId })) continue;
       const key = exploringLaneKey(team, laneId);
       const lane = { projectId: team, laneId, stage, state: "Exploring" } as const;
       summaries.set(key, lane);
@@ -229,7 +232,7 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
     }
   }
   for (const lane of live) {
-    if (isSyntheticLane(lane.projectId, lane.laneId)) continue;
+    if (isSyntheticLane(lane.projectId, lane.laneId) || gone(lane)) continue;
     if (projectId && !same(lane.projectId, projectId)) continue;
     const key = exploringLaneKey(lane.projectId, lane.laneId);
     const summary = summaries.get(key);
@@ -291,6 +294,27 @@ function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot 
     ? new Set(work.writerProvenance.flatMap(writer => writer?.sha ? [writer.sha] : [])).size : null;
   return { key: `work:${work.workId}`, state, label, title: work.nextAction?.trim() || work.promiseRef || work.workId,
     work, segments, now, commits };
+}
+
+/**
+ * The card the Selected panel shows. An explicit selection resolves to its own scheduler row, or for an Authorized Promise
+ * to that Promise's slot (never a different card). An explicit selection that cannot be resolved gives null.
+ * The first active/blocked card is only a fallback when nothing has been selected (undefined).
+ */
+export function resolveSelectedWork(status: SchedulerStatus | null, projectId: string | null, selectedId: string | null | undefined, fallback: boolean): SchedulerWork | null {
+  const rows = status?.work ?? [];
+  const inProject = (w: { project: string }) => !projectId || same(w.project, projectId);
+  if (typeof selectedId === "string") {
+    const row = rows.find(w => w.workId === selectedId && inProject(w));
+    if (row) return row;
+    if (selectedId.startsWith(AUTHORIZED_WORK_PREFIX)) {
+      const slot = cockpitTrack(status, projectId, []).slots.find(s => s.state !== "proposed" && s.work.workId === selectedId);
+      return slot && slot.state !== "proposed" ? slot.work : null;
+    }
+    return null;
+  }
+  if (!fallback || selectedId === null || !projectId) return null;
+  return rows.find(w => same(w.project, projectId) && (w.state === "blocked" || w.state === "active")) ?? null;
 }
 
 /** The scheduler has card states and recorded spend. Wave and day facts are optional. */

@@ -256,7 +256,7 @@ async function loadPromiseTrack() {
     react: moduleUrl(`
       export { Fragment } from ${JSON.stringify(import.meta.resolve("react"))};
       export const useEffect = () => {}, useId = () => "id", useRef = () => ({}),
-        useState = value => [value, () => {}], useSyncExternalStore = () => [];
+        useState = value => [value, () => {}], useSyncExternalStore = () => globalThis.__trackViews ?? [];
     `),
     "./identity": moduleUrl("export const agentDisplayName = agent => agent.title;"),
     "./pins": moduleUrl(`export const resolveQuickBugsLane = team => {
@@ -606,4 +606,81 @@ test("a selected existing lane keeps its Exploring row (idle) when stages are un
   const present = renderToStaticMarkup(ShellV2PromiseTrack(props(key)));
   // The component reads its lanes from the shared tree store; with none registered the lane is not known to exist.
   assert.doesNotMatch(present, /shell-v2-exploring-card/, "a lane the tree does not know gets no row");
+});
+
+test("original fix 2 in the browser: a selected Exploring lane whose stage goes missing keeps its row and its Selected card", { skip, timeout: 90_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const lane = { id: "explore-0", name: "Explore lane 0" };
+    const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
+      ? { ...team, lanes: [...team.lanes, lane] } : team) };
+    let stages = { "explore-0": { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false } };
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      defaultTimeout: 5000,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {},
+          work: [{ workId: "w1", project: "vibesquad", lane: "build", state: "queued" }] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { stages: { vibesquad: stages } } })],
+        ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+      ],
+    });
+    const card = page.getByTestId("shell-v2-track").locator(".shell-v2-exploring-card", { hasText: "Explore lane 0" });
+    await card.click();
+    assert.equal(await card.getAttribute("aria-pressed"), "true");
+    stages = {};
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.getByTestId("shell-v2-track").locator(".shell-v2-exploring-card[data-state='Idle']", { hasText: "Explore lane 0" }).waitFor();
+    assert.equal(await card.getAttribute("aria-pressed"), "true", "the row stays selected");
+    const selected = page.getByTestId("shell-v2-selected-lane-card");
+    await selected.waitFor();
+    assert.equal(await selected.getAttribute("data-lane"), "Explore lane 0", "the Selected card stays on the lane");
+    assert.equal((await selected.locator(".shell-v2-card-state").innerText()).trim(), "Idle");
+  });
+});
+
+const trackViews = ids => [{ team: { id: "studio", lanes: ids.map(id => ({ id })) }, lanes: ids.map(id => ({ lane: { id }, members: [] })) }];
+const trackProps = (selected, stages, status) => ({
+  owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] }, stages, laneLabel: (_p, l) => l, projectLabel: id => id,
+  selected, setSelected: () => {}, awakeViews: [], projectLogs: {},
+  feed: { status: status ?? { projects: {}, work: [{ workId: "w1", project: "studio", lane: "build", state: "queued" }] } },
+});
+
+test("M2: a selected idle lane kept by keep gets a visible row even when eight other rows fill the list", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const ids = Array.from({ length: 9 }, (_, i) => `lane${i}`);
+  globalThis.__trackViews = trackViews([...ids, "wiki"]);
+  try {
+    const stages = { studio: Object.fromEntries(ids.map(id => [id, { stage: "exploring" }])) };
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack(trackProps(exploringLaneKey("studio", "wiki"), stages)));
+    assert.match(markup, /<b>wiki<\/b>/, "the selected idle lane is visible");
+    assert.equal((markup.match(/shell-v2-exploring-card/g) ?? []).length, 8, "still eight rows");
+    assert.match(markup, /\+2 more/);
+  } finally { delete globalThis.__trackViews; }
+});
+
+test("M3: a lane the registry marks removed or hidden gets no stage-derived row; a lane the registry doesn't know keeps its row", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  globalThis.__trackViews = [{ team: { id: "studio", lanes: [{ id: "gone", state: "removed" }, { id: "shy", hidden: true }, { id: "ok" }] }, lanes: [] }];
+  try {
+    const stages = { studio: { gone: { stage: "exploring" }, shy: { stage: "exploring" }, ok: { stage: "exploring" }, legacy: { stage: "exploring" } } };
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack(trackProps(null, stages)));
+    assert.doesNotMatch(markup, /<b>gone<\/b>/);
+    assert.doesNotMatch(markup, /<b>shy<\/b>/);
+    assert.match(markup, /<b>ok<\/b>/);
+    assert.match(markup, /<b>legacy<\/b>/, "a legacy inbox lane the registry doesn't know stays");
+  } finally { delete globalThis.__trackViews; }
+});
+
+test("L1: known footer numbers (a zero, a cap) show even when the track has no rows", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ ...trackProps(null, null, { projects: { studio: { today: { landed: 0 }, spendingLimit: { maxUsd: 25 } } }, work: [] }) }));
+  const footer = markup.slice(markup.indexOf("shell-v2-track-spend"));
+  assert.ok(markup.includes("shell-v2-track-spend"), "footer present with no rows");
+  assert.match(footer, /data-metric="Landed"[^>]*><span>Landed<\/span><b>0<\/b>/);
+  assert.match(footer, /\$25/);
 });

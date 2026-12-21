@@ -333,3 +333,19 @@ test("exploration selection keys round-trip punctuation and empty IDs", () => {
   }
   assert.equal(parseExploringLaneKey(null), null);
 });
+
+test("M1: an explicit selection never resolves to a different card; the first active card is only the nothing-selected fallback", async () => {
+  const { resolveSelectedWork } = await import("../src/shellV2Logic.ts");
+  const status = {
+    projects: {},
+    work: [
+      { workId: "live", project: "Studio", lane: "code", state: "active", nextAction: "Other lane's work" },
+      { workId: "elsewhere", project: "Other", lane: "x", state: "active" },
+    ],
+  };
+  for (const id of ["missing", "elsewhere"]) assert.equal(resolveSelectedWork(status, "studio", id, true), null, id);
+  assert.equal(resolveSelectedWork(status, "studio", "live", true)?.workId, "live");
+  assert.equal(resolveSelectedWork(status, "studio", undefined, true)?.workId, "live");
+  assert.equal(resolveSelectedWork(status, "studio", undefined, false), null);
+  assert.equal(resolveSelectedWork(status, "studio", null, true), null);
+});
