@@ -213,3 +213,15 @@ test("idea-493 R2: hung tool past its ceiling = stalled glyph; in-ceiling tool =
   assert.equal(isInNeedsYou(w("running", 30, {}, { tone: "finished", reason: "done" }), now), false);
   assert.equal(isInNeedsYou(w("running", 2400), now), true);
 });
+
+test("vs pin hide: an errored lead in a hidden lane never lists or counts; a visible lane's still does; hub stays", () => {
+  resetAttentionLocal();
+  const team = { id: "p", name: "P", lanes: [{ id: "bk-a", hidden: true }, { id: "vis" }, { id: "hubx", hub: true, hidden: true }] };
+  const err = (id, laneId) => ({ ...member(agent(id, { status: "error", labels: {} })), kind: "lead", team, laneId });
+  const hidden = err("h", "bk-a");
+  const visible = err("v", "vis");
+  assert.equal(attentionOf(hidden.agent) !== null, true);
+  assert.deepEqual(attentionItems([hidden, visible], NOW).map((i) => i.id), ["v"]);
+  assert.equal(needsYouCount([hidden, visible], NOW), 1);
+  assert.deepEqual(attentionItems([err("hub", "hubx")], NOW).map((i) => i.id), ["hub"]);
+});

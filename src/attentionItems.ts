@@ -98,11 +98,20 @@ export function stalledReason(a: PaseoAgent, now: number): string | null {
  * Everything that needs the owner. Pass `now` to also list running agents that went quiet as `stalled`
  * (opt-in: badges and the other queues keep counting only what Paseo/labels flag).
  */
+/** `vs pin hide` sets lane.hidden === true: such a lane's agents never produce rows (standing bug/audit lanes hide by default but still list, so only the explicit flag counts). */
+const inExplicitlyHiddenLane = (m: Member): boolean => {
+  const id = m.laneId?.toLowerCase();
+  if (!id || !m.team?.lanes) return false;
+  const lane = m.team.lanes.find((l) => l.id.toLowerCase() === id || l.aliases?.some((a) => a.toLowerCase() === id));
+  return lane?.hidden === true && !lane.hub;
+};
+
 export function attentionItems(members: Member[], now?: number): AttentionItem[] {
   const out: AttentionItem[] = [];
   for (const m of members) {
     // Retired leads and archived/closed agents never need you (same rule as the badge counts).
     if (m.kind === "old-lead" || m.agent.archivedAt || m.agent.archived || m.agent.status === "closed") continue;
+    if (inExplicitlyHiddenLane(m)) continue;
     let kind = kindOfAttention(m);
     let reason = m.attention?.reason ?? "";
     if (STALLED_IN_NEEDS_YOU && !kind && now !== undefined && !m.attention && !isLocallyHidden(m.agent.id, stalledSignature(m.agent), now)) {
