@@ -51,6 +51,19 @@ import { vsHome } from "./schedules.mjs";
 import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import * as allocator from "./studio-allocator.mjs";
+import {
+  CommitmentError,
+  addCommitment,
+  adoptCommitment,
+  holdCommitment,
+  listCommitments,
+  markReady,
+  releaseCommitment,
+  reviseCommitment,
+  setCommitment,
+  supersedeCommitment,
+  transitionCommitment,
+} from "./commitments.mjs";
 import { buildReturnDigest } from "./return-digest.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { briefRootFor, primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
@@ -443,6 +456,8 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   // idea-1395 B4: a verified agent asks for / polls / consumes / cancels its own `vs remote --gui` card. Never an answer:
   // only the owner's Decision Desk answer (decisions/answer, not in this list) approves it.
   /^\/__vibesquad\/remote-gui\/(request|poll|consume|cancel)$/,
+  // One Chat K2: coordinator/lead commitment ledger writes (handler enforces owner or lane lead/brainstorm/overlord).
+  "/api/commitments",
 ]);
 // ---- E6a: what a bug-tester device may reach (deny-by-default; docs/PLAN_E6_TESTER_ROLES.md) ----
 // A tester is never the owner and never gets the read-only all-GET view: only these method + path pairs, on a canonical
@@ -675,6 +690,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   }
   if (path === "/__vibesquad/preferences" || path === "/__vibesquad/proposals/stages") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
+  if (path === "/api/commitments") return true; // One Chat K2 H2: commitment ledgers require owner or verified lane agent
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/mock-artifacts" || String(path).startsWith("/__vibesquad/mock-artifacts/")) return true; // @Dra M3b fix L1: owner-only mock HTML
   if (path === "/__vibesquad/wireframes" || String(path).startsWith("/__vibesquad/wireframes/")) return true; // @Dra wireframe-store: owner-only wireframe grids
@@ -2046,6 +2062,220 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP"].includes(e?.code)) body.code = e.code;
   if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
+}
+
+const COMMITMENT_WRITER_ROLES = Object.freeze(["lead", "brainstorm"]);
+
+function pickCommitmentPatch(body, { includeRevisionFields = false } = {}) {
+  const patch = {};
+  const fields = includeRevisionFields
+    ? ["title", "kind", "waitReason", "waitNext", "workId", "ref", "sha", "previewRef", "expectedRevision"]
+    : ["waitReason", "waitNext", "workId", "ref", "sha", "previewRef", "expectedRevision"];
+  for (const field of fields) {
+    if (Object.hasOwn(body, field) && body[field] !== undefined) patch[field] = body[field];
+  }
+  return patch;
+}
+
+function canonicalCommitmentLane(teamId, laneId, rootDir) {
+  const teams = loadTeamsRegistry(rootDir);
+  const hit = findLaneInRegistry(String(laneId ?? ""), teams, String(teamId ?? "")) ?? null;
+  if (hit && sameId(hit.team.id, teamId)) return hit.lane.id;
+  return String(laneId ?? "").trim();
+}
+
+function parseListFilterValues(params, key) {
+  const raw = params.getAll(key)
+    .flatMap((v) => String(v).split(","))
+    .map((v) => v.trim())
+    .filter(Boolean);
+  if (!raw.length) return undefined;
+  return raw.length === 1 ? raw[0] : raw;
+}
+
+async function handleCommitments(req, res, caller, rootDir, opts) {
+  const agent = caller?.kind === "agent" ? caller : null;
+  // Never accept rootDir or baseHome from the HTTP request; ledger root always comes from server opts.homeDir.
+  const ledgerOpts = opts?.homeDir ? { rootDir: opts.homeDir } : {};
+  // Tier A H1: runtime build stamp is always server-verified, never trusted from HTTP request body.
+  const resolveCurrentStampCommit = () => (
+    typeof opts?.getCurrentStampCommit === "function"
+      ? opts.getCurrentStampCommit()
+      : (readBuildStamp(rootDir)?.commit ?? null)
+  );
+  try {
+    if (req.method === "GET") {
+      if (caller?.kind !== "owner" && !agent) {
+        return sendJson(res, 403, { ok: false, error: "commitments read requires owner or verified agent" });
+      }
+      const params = new URL(req.url, "http://x").searchParams;
+      let teamId = (params.get("teamId") ?? params.get("team") ?? "").trim();
+      let laneId = (params.get("laneId") ?? params.get("lane") ?? "").trim();
+      if (agent) {
+        teamId = bindAgentTeam(agent, teamId, "commitments");
+        laneId = laneId || String(agent.lane ?? "").trim();
+        if (!laneId) throw forbidden("commitments: lane is required");
+        assertAgentOnLane(agent, { teamId, lane: laneId }, rootDir, ["lead", "brainstorm", "worker"], "commitments");
+      }
+      laneId = canonicalCommitmentLane(teamId, laneId, rootDir);
+      const filter = {};
+      const state = parseListFilterValues(params, "state");
+      if (state !== undefined) filter.state = state;
+      const kind = parseListFilterValues(params, "kind");
+      if (kind !== undefined) filter.kind = kind;
+      const sourceMsgId = params.get("sourceMsgId");
+      if (sourceMsgId !== null && sourceMsgId !== "") filter.sourceMsgId = sourceMsgId;
+      const workId = params.get("workId");
+      if (workId !== null && workId !== "") filter.workId = workId;
+      const openParam = params.get("open");
+      if (openParam !== null && openParam !== "") {
+        if (openParam === "true" || openParam === "1") filter.open = true;
+        else if (openParam === "false" || openParam === "0") filter.open = false;
+        else return sendJson(res, 400, { ok: false, code: "COMMITMENT_INVALID", error: "Invalid open filter (use true or false)" });
+      }
+      const limitParam = params.get("limit");
+      if (limitParam !== null && limitParam !== "") {
+        const limit = Number(limitParam);
+        if (!/^\d+$/.test(limitParam) || !Number.isSafeInteger(limit)) {
+          return sendJson(res, 400, { ok: false, code: "COMMITMENT_INVALID", error: "Invalid list limit" });
+        }
+        filter.limit = limit;
+      }
+      const commitments = listCommitments({ teamId, laneId }, filter, ledgerOpts);
+      return sendJson(res, 200, { ok: true, teamId: teamId.toLowerCase(), laneId: laneId.toLowerCase(), commitments });
+    }
+
+    if (req.method === "POST") {
+      // Tier A fail-closed role gate BEFORE parsing body so workers/non-coordinators always get 403.
+      if (caller?.kind !== "owner") {
+        if (!agent) return sendJson(res, 403, { ok: false, error: "commitments write requires owner or lane coordinator" });
+        if (!agent.overlord && !COMMITMENT_WRITER_ROLES.includes(agent.role)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error: `commitments: ${agent.id} (${agent.role ?? "worker"}) may not write commitments; coordinator/lead or owner only`,
+          });
+        }
+      }
+
+      const body = await readBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendJson(res, 400, { ok: false, code: "COMMITMENT_INVALID", error: "Expected JSON object body" });
+      }
+
+      let teamId = String(body.teamId ?? body.team ?? (agent ? agent.team : "") ?? "").trim();
+      let laneId = String(body.laneId ?? body.lane ?? (agent ? agent.lane : "") ?? "").trim();
+      if (agent) {
+        teamId = bindAgentTeam(agent, teamId, "commitments");
+        if (!laneId) throw forbidden("commitments: lane is required");
+        assertAgentOnLane(agent, { teamId, lane: laneId }, rootDir, COMMITMENT_WRITER_ROLES, "commitments");
+      }
+      laneId = canonicalCommitmentLane(teamId, laneId, rootDir);
+      const scope = { teamId, laneId };
+      const action = String(body.action ?? "").trim();
+
+      if (action === "add") {
+        const input = {
+          kind: body.kind,
+          title: body.title,
+          sourceMsgId: body.sourceMsgId,
+          sourceIndex: body.sourceIndex,
+          ...pickCommitmentPatch(body),
+        };
+        const result = await addCommitment(scope, input, ledgerOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "revise") {
+        const result = await reviseCommitment(scope, body.id, pickCommitmentPatch(body, { includeRevisionFields: true }), ledgerOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "transition") {
+        const nextState = body.state ?? body.nextState;
+        const result = await transitionCommitment(scope, body.id, nextState, pickCommitmentPatch(body), ledgerOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "set") {
+        const nextState = body.state ?? body.nextState;
+        if (nextState === "ready_to_try") {
+          const readyOpts = body.expectedRevision !== undefined
+            ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
+            : ledgerOpts;
+          const result = await markReady(scope, body.id, {
+            buildRevision: body.buildRevision,
+            currentStampCommit: resolveCurrentStampCommit(),
+            sha: body.sha,
+            previewRef: body.previewRef,
+          }, readyOpts);
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+        if (nextState === "superseded") {
+          const supOpts = body.expectedRevision !== undefined
+            ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
+            : ledgerOpts;
+          const result = await supersedeCommitment(scope, body.id, body.supersededBy ?? body.byId, supOpts);
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+        const patch = pickCommitmentPatch(body, { includeRevisionFields: true });
+        if (nextState !== undefined) patch.state = nextState;
+        const result = await setCommitment(scope, body.id, patch, ledgerOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "hold") {
+        const result = await holdCommitment(scope, body.id, pickCommitmentPatch(body), ledgerOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "release") {
+        const patch = pickCommitmentPatch(body);
+        if (body.state !== undefined) patch.state = body.state;
+        const result = await releaseCommitment(scope, body.id, patch, {
+          ...ledgerOpts,
+          currentStampCommit: resolveCurrentStampCommit(),
+        });
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "supersede") {
+        const supOpts = body.expectedRevision !== undefined
+          ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
+          : ledgerOpts;
+        const result = await supersedeCommitment(scope, body.id, body.byId ?? body.supersededBy, supOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "markReady" || action === "mark-ready" || action === "mark_ready") {
+        const readyOpts = body.expectedRevision !== undefined
+          ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
+          : ledgerOpts;
+        const result = await markReady(scope, body.id, {
+          buildRevision: body.buildRevision,
+          currentStampCommit: resolveCurrentStampCommit(),
+          sha: body.sha,
+          previewRef: body.previewRef,
+        }, readyOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "adopt") {
+        const adoptOpts = body.expectedRevision !== undefined
+          ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
+          : ledgerOpts;
+        const result = await adoptCommitment(scope, body.id, adoptOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      return sendJson(res, 400, { ok: false, code: "COMMITMENT_INVALID", error: `Unknown commitment action: ${action || "(missing)"}` });
+    }
+
+    return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  } catch (e) {
+    if (e instanceof CommitmentError) {
+      return sendJson(res, e.statusCode || 400, {
+        ok: false,
+        code: e.code,
+        error: e.message,
+        ...(e.details !== undefined ? { details: e.details } : {}),
+      });
+    }
+    if (e?.status === 403 || e?.status === 400 || e?.status === 404 || e?.status === 409 || e?.status === 413) {
+      return sendJson(res, e.status, { ok: false, error: String(e.message ?? e) });
+    }
+    return sendCaughtError(req, res, e, "commitments", { rootDir });
+  }
 }
 
 async function handleScheduler(req, res, path, caller, rootDir, opts) {
@@ -3906,6 +4136,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (caller.kind !== "agent") return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true });
       if (req.method === "GET" && path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
+      if (req.method === "GET" && path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
@@ -3993,6 +4224,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res, owner);
+    if (path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/reconcile") return handleProviderReconciliation(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/budget") return handleProviderSetting(req, res, caller, rootDir, saveProviderBudget);

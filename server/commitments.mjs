@@ -2,11 +2,10 @@
 // Single source of truth for owner commitments, revision CAS, idempotent intake, holds,
 // supersession, and guarded ready_to_try transitions. Corrupt ledgers fail closed.
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { withFileLock } from "./file-lock.mjs";
-import { writeFileAtomic } from "./brief-write.mjs";
 
 export const COMMITMENT_SCHEMA_VERSION = 1;
 export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work"]);
@@ -284,6 +283,33 @@ export function readLedger(scope, opts) {
   return doc;
 }
 
+/**
+ * Strictly atomic ledger write: write exclusive .tmp, rename into place, and on any failure
+ * unlink .tmp and rethrow. Never falls back to in-place writeFileSync on the target ledger.
+ */
+export function writeLedgerAtomic(file, text, { rename = renameSync } = {}) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.${randomBytes(3).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
+    for (let i = 0; i < 5; i++) {
+      try {
+        rename(tmp, file);
+        return;
+      } catch (err) {
+        if (!["EPERM", "EBUSY", "EACCES"].includes(err?.code) || i === 4) {
+          throw err;
+        }
+        const until = Date.now() + 20 * (i + 1);
+        while (Date.now() < until);
+      }
+    }
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 async function mutateLedger(scope, opts, edit) {
   const { teamId, laneId, file } = resolveScope(scope, opts);
   checkLedgerPath(file);
@@ -315,7 +341,7 @@ async function mutateLedger(scope, opts, edit) {
       doc.updatedAt = now;
       validateDocument(doc, teamId, laneId);
       lock.assertOwned();
-      writeFileAtomic(file, JSON.stringify(doc, null, 2) + "\n");
+      writeLedgerAtomic(file, JSON.stringify(doc, null, 2) + "\n");
     }
     return result;
   }, lockOpts);
@@ -534,6 +560,78 @@ export async function reviseCommitment(scope, id, patch = {}, opts = {}) {
   return { commitment: res.commitment };
 }
 
+/**
+ * Atomically apply optional field edits (title/kind/meta) and/or a non-guarded state transition
+ * under a single ledger lock so a rejected transition never commits a partial edit.
+ */
+export async function setCommitment(scope, id, patch = {}, opts = {}) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    fail("Invalid commitment patch");
+  }
+  const nextState = patch.state ?? patch.nextState;
+  if (nextState !== undefined) {
+    if (!COMMITMENT_STATES.includes(nextState)) fail(`Invalid target state: ${nextState}`);
+    if (nextState === "ready_to_try") {
+      fail("Use markReady() to transition to ready_to_try", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+    }
+    if (nextState === "superseded") {
+      fail("Use supersedeCommitment() to transition to superseded", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+    }
+  }
+  const hasRevisionFields = patch.title !== undefined || patch.kind !== undefined;
+
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    assertMutable(record);
+    assertExpectedRevision(record, patch.expectedRevision ?? opts.expectedRevision);
+
+    const stateAfterRevise = (hasRevisionFields && record.state === "ready_to_try")
+      ? "building"
+      : record.state;
+    if (nextState !== undefined && (!hasRevisionFields || nextState !== stateAfterRevise)) {
+      const allowed = ALLOWED_TRANSITIONS[stateAfterRevise] ?? [];
+      if (!allowed.includes(nextState)) {
+        fail(
+          `Invalid transition from ${stateAfterRevise} to ${nextState}`,
+          COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+          409,
+          { id: record.id, from: stateAfterRevise, to: nextState },
+        );
+      }
+    }
+
+    if (patch.title !== undefined) {
+      record.title = normalizeText(patch.title, "title", MAX_TITLE_LENGTH, { required: true });
+    }
+    if (patch.kind !== undefined) {
+      if (!COMMITMENT_KINDS.includes(patch.kind)) fail(`Invalid commitment kind: ${patch.kind}`);
+      record.kind = patch.kind;
+    }
+    applyOptionalMeta(record, patch, { allowSha: nextState !== "held" && nextState !== "adopted" });
+
+    if (hasRevisionFields || nextState === undefined) {
+      record.revision += 1;
+      if (record.state === "ready_to_try") {
+        record.state = "building";
+      }
+    }
+    if (nextState !== undefined && nextState !== record.state) {
+      if (nextState === "held") {
+        record.heldFrom = record.state;
+      } else if (record.state === "held") {
+        delete record.heldFrom;
+      }
+      record.state = nextState;
+      if (nextState === "building") {
+        record.buildRevision = record.revision;
+      }
+    }
+    record.updatedAt = now;
+    return { commitment: structuredClone(record) };
+  });
+  return { commitment: res.commitment };
+}
+
 export async function holdCommitment(scope, id, patch = {}, opts = {}) {
   return transitionCommitment(scope, id, "held", patch, opts);
 }
@@ -551,10 +649,19 @@ export async function releaseCommitment(scope, id, patch = {}, opts = {}) {
         { id: record.id, state: record.state },
       );
     }
+    const hasStampCheck =
+      typeof opts?.getCurrentStampCommit === "function"
+      || Object.hasOwn(opts ?? {}, "currentStampCommit");
+    const stampCommit = typeof opts?.getCurrentStampCommit === "function"
+      ? opts.getCurrentStampCommit()
+      : opts?.currentStampCommit;
+    const stampVerified = !hasStampCheck
+      || (typeof stampCommit === "string" && record.sha !== undefined && shasMatch(record.sha, stampCommit));
     const canRestoreReady =
       record.heldFrom === "ready_to_try"
       && record.buildRevision === record.revision
-      && record.sha !== undefined;
+      && record.sha !== undefined
+      && stampVerified;
     if (patch.state === "ready_to_try" && !canRestoreReady) {
       fail(
         "Use markReady() to transition to ready_to_try",
@@ -659,7 +766,10 @@ export async function markReady(scope, id, input, opts = {}) {
     if (record.sha && normalizedSha && !shasMatch(record.sha, normalizedSha)) {
       return { ready: false, reason: "stamp_mismatch", commitment: structuredClone(record), dirty: false };
     }
-    if (!targetSha || typeof currentStampCommit !== "string" || !shasMatch(targetSha, currentStampCommit)) {
+    const resolvedStampCommit = currentStampCommit !== undefined
+      ? currentStampCommit
+      : (typeof opts?.getCurrentStampCommit === "function" ? opts.getCurrentStampCommit() : undefined);
+    if (!targetSha || typeof resolvedStampCommit !== "string" || !shasMatch(targetSha, resolvedStampCommit)) {
       return { ready: false, reason: "stamp_mismatch", commitment: structuredClone(record), dirty: false };
     }
     record.state = "ready_to_try";
@@ -692,6 +802,7 @@ export function openCommitmentLedger(scope, defaultOpts = {}) {
     list: (filter, opts) => listCommitments(scope, filter, merged(opts)),
     transition: (id, nextState, patch, opts) => transitionCommitment(scope, id, nextState, patch, merged(opts)),
     revise: (id, patch, opts) => reviseCommitment(scope, id, patch, merged(opts)),
+    set: (id, patch, opts) => setCommitment(scope, id, patch, merged(opts)),
     hold: (id, patch, opts) => holdCommitment(scope, id, patch, merged(opts)),
     release: (id, patch, opts) => releaseCommitment(scope, id, patch, merged(opts)),
     supersede: (id, byId, opts) => supersedeCommitment(scope, id, byId, merged(opts)),
