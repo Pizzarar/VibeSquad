@@ -1,4 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
+import { UtilityIcon } from "./utilityIcons";
 
 /**
  * B16 (Normal mode only): the composer's bottom toolbar row. Left = attach / secure input / park in inbox, middle = the shared
@@ -38,19 +39,19 @@ export function BoringComposerBar(p: BoringComposerBarProps) {
     <div className="boring-composer-bar" data-testid="boring-composer-bar" role="toolbar" aria-label="Composer controls">
       <div className="boring-composer-actions">
         <button type="button" className="boring-composer-icon" data-testid="boring-composer-attach-btn" title="Attach file or image" aria-label="Attach file or image" onClick={p.onAttach}>
-          <span aria-hidden="true">📎</span>
+          <UtilityIcon kind="attach" />
         </button>
         <button type="button" className="boring-composer-icon" data-testid="boring-composer-secret-btn" title="Insert sealed secret (written to 0600 temp file, never shown in chat)" aria-label="Secure Input" onClick={p.onSecret}>
-          <span aria-hidden="true">🔒</span>
+          <UtilityIcon kind="secret" />
         </button>
         {p.onAskSecondModel && (
           <button type="button" className="boring-composer-icon boring-composer-ask-guest" data-testid="boring-composer-ask-guest-btn" title="Ask a second model: one read-only guest answer in this thread" aria-label="Ask a second model" onClick={p.onAskSecondModel}>
-            <span aria-hidden="true">🧑‍⚖️</span>
+            <UtilityIcon kind="guest" />
           </button>
         )}
         {p.isBs && (
           <button type="button" className="boring-composer-icon" data-testid="boring-composer-park-btn" title="Park draft into Idea Inbox (0 tokens)" aria-label="Park in Inbox" disabled={p.inboxParking} onClick={p.onPark}>
-            <span aria-hidden="true">📥</span>
+            <UtilityIcon kind="park" />
           </button>
         )}
       </div>
@@ -71,12 +72,13 @@ export function BoringComposerBar(p: BoringComposerBarProps) {
       <div className="boring-composer-send">
         {p.running && (
           <button type="button" className="btn ghost composer-stop-btn" title="Stop the current turn (keeps the agent)" aria-label="Stop" data-testid="composer-stop-btn" onClick={p.onStop}>
-            ■
+            <UtilityIcon kind="stop" />
           </button>
         )}
         {p.running && (
           <button type="button" className="btn warn composer-interrupt-btn" disabled={p.interruptDisabled} title={p.interruptTitle} data-testid="composer-interrupt-btn" onClick={p.onInterrupt}>
-            <span className="emoji-glyph">⚡ </span>Interrupt &amp; send
+            <UtilityIcon kind="interrupt" />
+            <span>Interrupt &amp; send</span>
           </button>
         )}
         <button type="button" className="btn boring-composer-send-btn" data-testid="boring-composer-send-btn" disabled={p.sendDisabled} title={p.sendTitle} onClick={p.onSend}>

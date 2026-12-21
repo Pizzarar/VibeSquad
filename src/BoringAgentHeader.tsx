@@ -27,6 +27,7 @@ import type { Entry } from "./Timeline";
 import { BORING_CTX_WARN_PCT, boringHeaderStrip, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip";
 import { openToolOf } from "./attentionItems";
 import { roleNameFor, shortModel, useProfiles } from "./profiles";
+import { UtilityIcon } from "./utilityIcons";
 
 export type BoringAgentHeaderProps = {
   promiseStatus?: React.ReactNode;
@@ -229,7 +230,8 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
             title="Stop the current turn (keeps the agent)"
             onClick={() => void stopAgent(agent.id).catch(() => {})}
           >
-            Interrupt
+            <UtilityIcon kind="interrupt" />
+            <span>Interrupt</span>
           </button>
         )}
         {!p.chatOnly && (
@@ -271,7 +273,8 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
                 {flagOpen ? "Hide flag bar" : "Flag needs you…"}
               </button>
               <button type="button" role="menuitem" data-testid="drawer-search-btn" title="Search transcript, jump between prompts, filter the timeline" onClick={() => { window.dispatchEvent(new CustomEvent("vs:timeline-search", { detail: { agentId: agent.id } })); close(); }}>
-                Search transcript
+                <UtilityIcon kind="search-chats" />
+                <span>Search transcript</span>
               </button>
               <button
                 type="button"
@@ -337,10 +340,12 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
               {(attachBlocked || menuOpen) ? <AttachFiles agent={agent} entries={p.entries} /> : null}
               <div className="boring-agent-menu-sep" role="separator" />
               <button type="button" role="menuitem" data-testid="drawer-copy-id-btn" onClick={() => copy("id", agent.id)}>
-                {copied === "id" ? "✓ ID copied" : `Copy ID (${agent.id.slice(0, 8)})`}
+                <UtilityIcon kind="copy" />
+                <span>{copied === "id" ? "✓ ID copied" : `Copy ID (${agent.id.slice(0, 8)})`}</span>
               </button>
               <button type="button" role="menuitem" data-testid="drawer-copy-cwd-btn" title={agent.cwd} onClick={() => copy("cwd", agent.cwd)}>
-                {copied === "cwd" ? "✓ Path copied" : `Copy path (${shortPath(agent.cwd)})`}
+                <UtilityIcon kind="copy" />
+                <span>{copied === "cwd" ? "✓ Path copied" : `Copy path (${shortPath(agent.cwd)})`}</span>
               </button>
               <div className="boring-agent-menu-meta muted">{prov.name}{agent.model ? ` · ${agent.model}` : ""} · {ago(agent.updatedAt)}</div>
               {!running && !agent.archivedAt && (
