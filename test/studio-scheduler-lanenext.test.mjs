@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { openTaskUnits } from "../server/idle-lane-kick.mjs";
 import * as scheduler from "../server/studio-scheduler.mjs";
 import { readOpenUnitsSync } from "../server/lane-open-units.mjs";
 
@@ -166,4 +167,19 @@ test("M2: a FIFO TASKS.json never blocks (child process with a timeout) and yiel
     console.log(JSON.stringify([a, s.laneNext]));`;
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", code], { timeout: 8000, encoding: "utf8" });
   assert.equal(out.trim(), "[[],{}]");
+});
+
+test("M1/M2: laneNext skips a lane whose own checkout is missing and a removed lane; the team checkout serves only lanes naming no path", () => {
+  const o = setup({ art: { units: [u("a", "todo")] }, web: { units: [u("w", "todo")] }, old: { units: [u("o", "todo")] }, shy: { units: [u("s", "todo")] } });
+  const teamsConfig = { teams: [{ id: "site", paths: [o.site], lanes: [
+    { id: "art", paths: [join(o.site, "gone")] }, { id: "web" }, { id: "old", state: "removed" }, { id: "shy", hidden: true }] }] };
+  assert.deepEqual(Object.keys(scheduler.schedulerStatus({ ...o, teamsConfig }).laneNext).sort(), ["site/shy", "site/web"]);
+});
+
+test("L1: queued/pending legacy units never take one of the five slots; idle kick selection is unchanged", async () => {
+  const units = [u("q1", "queued"), u("p1", "pending"), ...Array.from({ length: 5 }, (_, i) => u(`t${i}`, "todo")), u("r", "running")];
+  const o = setup({ art: { units } });
+  assert.deepEqual(scheduler.schedulerStatus({ ...o, project: "site", lane: "art" }).laneNext["site/art"].map(x => x.id), ["t0", "t1", "t2", "t3", "t4"]);
+  const items = await openTaskUnits(tasksFile(o.site, "art"));
+  assert.deepEqual(items.map(x => x.split(":")[0]), ["q1", "p1", "t0", "t1", "t2", "t3", "t4", "r"]);
 });

@@ -4,6 +4,8 @@ import { sep } from "node:path";
 
 // Allowlist: a unit is open work only in a live state. done/superseded/dropped/blocked/deferred/anything unknown is not.
 export const OPEN_UNIT = new Set(["todo", "running", "ready", "open", "pending", "queued", "in-progress", "in_progress", "inprogress"]);
+// What the desk Timeline shows as next: only the live states, so legacy queued/pending units never take a slot.
+export const NEXT_UNIT = new Set(["todo", "running", "ready"]);
 export const GOAL_MAX = 100;
 export const TASKS_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -12,13 +14,16 @@ export const isOpenUnit = (u) => OPEN_UNIT.has(String(u?.status ?? "todo").toLow
 /** Open units of a parsed TASKS.json doc, in file order. */
 export const openUnitsOf = (doc) => (Array.isArray(doc?.units) ? doc.units : []).filter(u => u && typeof u === "object" && isOpenUnit(u));
 
+/** Next-up units of a parsed TASKS.json doc (todo/running/ready), in file order. */
+export const nextUnitsOf = (doc) => openUnitsOf(doc).filter(u => NEXT_UNIT.has(String(u.status ?? "todo").toLowerCase()));
+
 /**
  * Sync read of open units from `tasksPath`, which must be a regular file inside `boundary` (the selected checkout).
  * Missing/unreadable/malformed/non-regular/escaping -> []. Never throws, never blocks (a FIFO is opened O_NONBLOCK and refused).
  * The check is tied to the opened descriptor: open once, fstat it, resolve the real path, require it inside the
  * boundary's real path with the same dev+ino as the descriptor, then read from that descriptor.
  */
-export function readOpenUnitsSync(tasksPath, boundary) {
+export function readOpenUnitsSync(tasksPath, boundary, pick = openUnitsOf) {
   let fd = null;
   try {
     if (!boundary) return [];
@@ -31,7 +36,7 @@ export function readOpenUnitsSync(tasksPath, boundary) {
     if (!real.startsWith(root.endsWith(sep) ? root : root + sep)) return [];
     const at = statSync(real, { bigint: true });
     if (at.dev !== opened.dev || at.ino !== opened.ino) return [];
-    return openUnitsOf(JSON.parse(readFileSync(fd, "utf8").replace(/^﻿/, "")));
+    return pick(JSON.parse(readFileSync(fd, "utf8").replace(/^﻿/, "")));
   } catch {
     return [];
   } finally {

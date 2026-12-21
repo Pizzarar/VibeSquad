@@ -11,12 +11,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { assertAuthorizedPromise, isTargetSha, readLaneProposals } from "./proposals.mjs";
-import { readOpenUnitsSync, GOAL_MAX } from "./lane-open-units.mjs";
+import { readOpenUnitsSync, nextUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
 import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
-import { effectiveAgentRole, isLiveAgent } from "./identity.mjs";
+import { effectiveAgentRole, isLiveAgent, isRemovedLane } from "./identity.mjs";
 import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
@@ -218,10 +218,13 @@ export function projectPause(state, reg, project) {
 // ONE resolver for both: requested alias -> lane row (registry resolver) -> that row's checkout, carried forward with no
 // second lookup by lane name. A lane with no usable checkout, or malformed registry rows/paths, is skipped.
 const rows = v => (Array.isArray(v) ? v : []);
+// A lane that names its own checkout uses only that one (missing/invalid -> no checkout, lane skipped); the team's
+// paths serve only lanes that name none.
 function checkoutOf(team, lane, opts) {
   if (opts.baseDir) return opts.baseDir;
   if ((lane.paths != null && !Array.isArray(lane.paths)) || (team.paths != null && !Array.isArray(team.paths))) return null;
-  for (const p of [...rows(lane.paths), ...(typeof lane.path === "string" ? [lane.path] : []), ...rows(team.paths)]) {
+  const own = [...rows(lane.paths), ...(lane.path != null ? [lane.path] : [])];
+  for (const p of own.length ? own : rows(team.paths)) {
     try {
       const full = typeof p === "string" && opts.rootDir ? resolveProjectPath(p, opts.rootDir) : null;
       if (full) return full;
@@ -237,7 +240,7 @@ function resolveScoped(cfg, opts) {
       const laneRows = opts.lane ? [resolveLane(cfg, t.id, opts.lane)].filter(r => r.kind === "found").map(r => r.lane) : rows(t.lanes);
       for (const l of laneRows) {
         try {
-          const base = l && typeof l === "object" && checkoutOf(t, l, opts);
+          const base = l && typeof l === "object" && !isRemovedLane(l) && checkoutOf(t, l, opts);
           if (base) out.push({ team: t, lane: l, base });
         } catch { /* skip this lane */ }
       }
@@ -259,14 +262,17 @@ function listPromises(cfg, work, opts) {
         if (!proposal?.promise) continue;
         const r = check(t.id, l.id, proposal.id, opts.rootDir, base);
         if (!r?.authorized) continue;
+        // One snapshot: every field comes from the read that was authorized, never from the earlier listing read.
+        const p = r.proposal;
+        if (!p || p.id !== proposal.id || !p.promise) continue;
         const workIds = work
-          .filter(w => w.state !== "done" && w.promiseRef === `proposal:${proposal.id}` && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
+          .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
           .map(w => w.workId);
         out.push({
-          project: t.id, lane: l.id, proposalId: proposal.id, title: proposal.title ?? null,
-          revision: r.revision ?? proposal.revision, authorizedAt: proposal.buildAuthorization?.authorizedAt ?? null,
-          kind: r.kind ?? proposal.promise.kind ?? null, spendingLimit: r.spendingLimit ?? proposal.promise.spendingLimit ?? null,
-          deadlineAt: r.deadlineAt ?? proposal.promise.deadlineAt ?? null,
+          project: t.id, lane: l.id, proposalId: p.id, title: p.title ?? null,
+          revision: r.revision ?? p.revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
+          kind: r.kind ?? p.promise.kind ?? null, spendingLimit: r.spendingLimit ?? p.promise.spendingLimit ?? null,
+          deadlineAt: r.deadlineAt ?? p.promise.deadlineAt ?? null,
           state: workIds.length ? "in-progress" : "awaiting-start", workIds,
         });
       }
@@ -282,7 +288,7 @@ function listLaneNext(cfg, opts) {
   for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
     try {
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
-      const units = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base).slice(0, LANE_NEXT_CAP)
+      const units = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, nextUnitsOf).slice(0, LANE_NEXT_CAP)
         .map(u => ({ id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo") }));
       if (units.length) out[`${t.id}/${l.id}`] = units;
     } catch { /* bad lane path: omitted */ }

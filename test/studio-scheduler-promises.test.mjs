@@ -26,7 +26,7 @@ function setup(extra = {}, work = {}) {
     { id: "other", paths: [dir], lanes: [{ id: "art" }] },
   ] };
   return { homeDir: dir, rootDir: dir, teamsConfig, readProposalsFn: read,
-    authorizePromiseFn: () => ({ authorized: true, revision: 2, kind: "deliver", spendingLimit: { maxTokens: 5 }, deadlineAt: proposal.promise.deadlineAt }), ...extra };
+    authorizePromiseFn: (t, l, id) => ({ authorized: true, revision: 2, kind: "deliver", spendingLimit: { maxTokens: 5 }, deadlineAt: proposal.promise.deadlineAt, proposal: { ...proposal, id } }), ...extra };
 }
 
 test("authorized promise with no work row is awaiting-start; no promise block, no entry", () => {
@@ -111,4 +111,30 @@ test("M4: status over a BOM teams.json (VIBESQUAD_TEAMS_FILE, real loader) leave
     env: { ...process.env, VIBESQUAD_TEAMS_FILE: file, VIBESQUAD_HOME: join(dir, "home") } });
   assert.deepEqual(readFileSync(file), bytes);
   assert.deepEqual(Object.keys(JSON.parse(out.trim().split("\n").pop())), ["site/art"]);
+});
+
+test("M3: one snapshot per entry; fields come from the authorized read even if the store changed between the reads", () => {
+  const o = setup({
+    readProposalsFn: (t, l) => ({ proposals: t === "site" && l === "art" ? [proposal] : [] }), // listing read: revision 2, "Ship it"
+    authorizePromiseFn: () => ({ authorized: true, revision: 3, kind: "deliver", spendingLimit: { maxTokens: 9 }, deadlineAt: "2027-01-01T00:00:00Z",
+      proposal: { ...proposal, title: "Revised", revision: 3, promise: { ...proposal.promise, spendingLimit: { maxTokens: 9 }, deadlineAt: "2027-01-01T00:00:00Z" },
+        buildAuthorization: { authorizedAt: "2026-12-21T00:00:00Z" } } }),
+  });
+  const p = scheduler.schedulerStatus(o).promises[0];
+  assert.deepEqual([p.title, p.revision, p.authorizedAt, p.spendingLimit, p.deadlineAt],
+    ["Revised", 3, "2026-12-21T00:00:00Z", { maxTokens: 9 }, "2027-01-01T00:00:00Z"]);
+  // The authorized read no longer has the proposal: dropped for this poll.
+  assert.deepEqual(scheduler.schedulerStatus({ ...o, authorizePromiseFn: () => ({ authorized: true, revision: 3 }) }).promises, []);
+});
+
+test("M1/M2: a lane naming a missing own checkout is skipped (no team fallback); a removed lane is skipped; hidden stays", () => {
+  const o = setup();
+  const seen = [];
+  const teamsConfig = { teams: [{ id: "site", paths: [o.rootDir], lanes: [
+    { id: "art", paths: [join(o.rootDir, "gone")] }, { id: "web", path: join(o.rootDir, "gone2") },
+    { id: "old", state: "removed" }, { id: "old2", removedAt: "2026-12-01T00:00:00Z" },
+    { id: "shy", hidden: true }, { id: "plain" }] }] };
+  const st = scheduler.schedulerStatus({ ...o, teamsConfig, readProposalsFn: (t, l) => { seen.push(l); return { proposals: [{ ...proposal, id: `p-${l}` }] }; } });
+  assert.deepEqual(seen.sort(), ["plain", "shy"]);
+  assert.deepEqual(st.promises.map(p => p.lane).sort(), ["plain", "shy"]);
 });
