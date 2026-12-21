@@ -213,3 +213,30 @@ test("idea-493 R2: hung tool past its ceiling = stalled glyph; in-ceiling tool =
   assert.equal(isInNeedsYou(w("running", 30, {}, { tone: "finished", reason: "done" }), now), false);
   assert.equal(isInNeedsYou(w("running", 2400), now), true);
 });
+
+test("vs pin hide: an errored lead in a hidden lane never lists or counts; a visible lane's still does; hub stays", () => {
+  resetAttentionLocal();
+  const team = { id: "p", name: "P", lanes: [{ id: "bk-a", hidden: true }, { id: "vis" }, { id: "hubx", hub: true, hidden: true }, { id: "bug-runner", hidden: true, standing: true, kind: "bug" }, { id: "aud", hidden: true, kind: "audit" }, { id: "st", hidden: true, standing: true }] };
+  const err = (id, laneId) => ({ ...member(agent(id, { status: "error", labels: {} })), kind: "lead", team, laneId });
+  const hidden = err("h", "bk-a");
+  const visible = err("v", "vis");
+  assert.equal(attentionOf(hidden.agent) !== null, true);
+  assert.deepEqual(attentionItems([hidden, visible], NOW).map((i) => i.id), ["v"]);
+  assert.equal(needsYouCount([hidden, visible], NOW), 1);
+  assert.deepEqual(attentionItems([err("hub", "hubx")], NOW).map((i) => i.id), ["hub"]);
+  assert.deepEqual(attentionItems([err("b", "bug-runner"), err("a", "aud"), err("s", "st")], NOW).map((i) => i.id).sort(), ["a", "b", "s"]);
+});
+
+test("vs pin hide: legacy hub / bug / audit lanes (role by fallback id, no flags) keep errored leads in Needs you", () => {
+  resetAttentionLocal();
+  const mk = (id, laneId, team) => ({ ...member(agent(id, { status: "error", labels: {} })), kind: "lead", team, laneId });
+  const legacyHub = { id: "p", name: "P", lanes: [{ id: "p", hidden: true }, { id: "x" }] };
+  const legacyBug = { id: "p", name: "P", lanes: [{ id: "bug-chaser", hidden: true }, { id: "x" }] };
+  const legacyBug2 = { id: "p", name: "P", lanes: [{ id: "bug-runner", hidden: true }, { id: "x" }] };
+  const legacyAudit = { id: "p", name: "P", lanes: [{ id: "perfection", hidden: true }, { id: "x" }] };
+  for (const [t, lane] of [[legacyHub, "p"], [legacyBug, "bug-chaser"], [legacyBug2, "bug-runner"], [legacyAudit, "perfection"]]) {
+    const m = mk("m", lane, t);
+    assert.deepEqual(attentionItems([m], NOW).map((i) => i.id), ["m"], lane);
+    assert.equal(needsYouCount([m], NOW), 1, lane);
+  }
+});
