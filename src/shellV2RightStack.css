@@ -47,17 +47,20 @@ html[data-vibe="boring"] .shell-v2-right-stack {
 .shell-v2-right-toggle-waiting { font-weight: 400; }
 .shell-v2-right-toggle[aria-expanded="true"] .shell-v2-right-toggle-waiting { display: none; }
 .shell-v2-right-more-below {
-  display: block;
-  width: 100%;
-  min-height: 24px;
-  padding: 2px 8px;
-  border: 0;
-  border-top: 1px solid var(--border);
+  /* A pill over the list's lower edge: it takes no height from the chat. */
+  position: absolute;
+  inset-inline-end: 10px;
+  inset-block-end: 6px;
+  min-height: 22px;
+  padding: 1px 9px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
   background: var(--surface-2);
   color: var(--st-attn);
   font: inherit;
   font-size: 0.9em;
   font-weight: 700;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 35%);
   cursor: pointer;
 }
 .shell-v2-right-more-below:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
@@ -67,6 +70,7 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   padding-block: 8px;
 }
 .shell-v2-right-panels > section {
+  position: relative;
   min-width: 0;
   background: var(--surface-1);
   border: 1px solid var(--border);
@@ -269,10 +273,12 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     overscroll-behavior: contain;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
-    max-height: max(124px, 22dvh);
+    max-height: max(92px, calc(20dvh - 88px)); /* three folded rows at 1440x900, more as the window grows */
   }
+  .shell-v2-cockpit-grid .shell-v2-right-decision[data-folded]:not(.shell-v2-right-chat-decision) { padding-block: 4px; }
+  .shell-v2-cockpit-grid .shell-v2-right-chat-decision[data-folded] > h3 { padding-block: 4px; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"]:not([data-expanded]):has(.shell-v2-right-decision:not([data-folded])) > .shell-v2-right-disclosure-body:not([hidden]) {
-    max-height: max(250px, 34dvh);
+    max-height: max(128px, 16dvh);
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;

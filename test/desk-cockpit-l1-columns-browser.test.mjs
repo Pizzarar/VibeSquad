@@ -110,7 +110,7 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
         const { rail: railH, transcript } = await page.evaluate(() => ({
           rail: document.querySelector(".shell-v2-right-stack").getBoundingClientRect().height,
           transcript: document.querySelector(".shell-v2-right-stack .timeline").getBoundingClientRect().height }));
-        assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail`);
+        assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail; list ${await rail.getByRole("list", { name: "Open decisions" }).evaluate(u => u.parentElement.getBoundingClientRect().height)}`);
         assert.equal(await page.getByTestId("decision-sticky-stack").count(), 0);
         // The Needs you list has visible rows (at least two folded rows, about 80px), not just a header.
         const list = await rail.getByRole("list", { name: "Open decisions" }).evaluate(ul => { const body = ul.parentElement.getBoundingClientRect();
