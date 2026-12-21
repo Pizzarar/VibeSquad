@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { listPreviews, stopPreview } from "../server/branch-preview.mjs";
@@ -9,7 +9,8 @@ import { tryComposeEnabled } from "../server/try-compose-flag.mjs";
 
 const tmp = process.env.VS_TEST_TMPDIR || join(process.env.HOME, ".cache", "vs-test-tmp", "try-a1");
 const git = (cwd, ...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd, encoding: "utf8" }).trim();
-const fakeBuild = async (cwd) => { mkdirSync(join(cwd, "dist"), { recursive: true }); writeFileSync(join(cwd, "dist", "index.html"), "<h1>c</h1>"); };
+// Fixture response is built from the take files in the checkout, so a stale/wrong tip serves different content.
+const fakeBuild = async (cwd) => { mkdirSync(join(cwd, "dist"), { recursive: true }); writeFileSync(join(cwd, "dist", "index.html"), `<h1>${readdirSync(cwd).filter((f) => /^[a-d]\.txt$/.test(f)).sort().join(",")}</h1>`); };
 
 function fixture(t) {
   mkdirSync(tmp, { recursive: true });
@@ -52,6 +53,7 @@ test("compose 3 takes: forked branch, ordered takes, master untouched, preview o
   const s1 = await startComposition({ project: "demo", n: 1, repoRoot: f.repo, home: f.home, root: f.root, build: fakeBuild, ...on });
   assert.match(s1.preview.url, /^http:\/\/127\.0\.0.1:\d+\/$/);
   assert.equal((await fetch(s1.preview.url)).status, 200);
+  assert.match(await (await fetch(s1.preview.url)).text(), /a\.txt,b\.txt,c\.txt<\/h1>/);
 
   const rec2 = addTake({ project: "demo", n: 1, take: { id: "k4", ref: "t4" }, home: f.home, ...on });
   assert.equal(rec2.n, 2);
@@ -59,7 +61,8 @@ test("compose 3 takes: forked branch, ordered takes, master untouched, preview o
   const s2 = await startComposition({ project: "demo", n: 2, repoRoot: f.repo, home: f.home, root: f.root, build: fakeBuild, ...on });
   assert.notEqual(s2.preview.port, s1.preview.port);
   // running Try 1 unchanged and still serving; record 1 not mutated
-  assert.equal((await fetch(s1.preview.url)).status, 200);
+  assert.match(await (await fetch(s1.preview.url)).text(), /a\.txt,b\.txt,c\.txt<\/h1>/); // URL1 still serves 3 takes
+  assert.match(await (await fetch(s2.preview.url)).text(), /a\.txt,b\.txt,c\.txt,d\.txt<\/h1>/); // URL2 serves 4
   const again = readComposition("demo", 1, { home: f.home });
   assert.equal(again.takes.length, 3);
   assert.equal(again.preview.pinnedSha, s1.preview.pinnedSha);
@@ -80,4 +83,50 @@ test("conflicting take is left out and journaled; exclude rebuilds tip; decision
   assert.throws(() => composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "q", ref: "nope" }], home: f.home, ...on }));
   assert.throws(() => composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "q", ref: "t1" }, { id: "q", ref: "t2" }], home: f.home, ...on }), (e) => e.code === "BAD_TAKE");
   assert.throws(() => setTakeStatus({ project: "demo", n: 1, takeId: "x", status: "weird", home: f.home, ...on }), (e) => e.code === "BAD_STATUS");
+});
+
+test("H1: exclude + decision during the preview build are not lost; ref agrees with tipSha", async (t) => {
+  const f = fixture(t);
+  composeTakes({ project: "demo", repoRoot: f.repo, takes: ["t1", "t2"].map((r, i) => ({ id: `k${i + 1}`, ref: r })), home: f.home, ...on });
+  const build = async (cwd) => {
+    await fakeBuild(cwd);
+    setTakeStatus({ project: "demo", n: 1, takeId: "k2", status: "excluded", home: f.home, ...on });
+    journalDecision({ project: "demo", n: 1, note: "mid-build", home: f.home, ...on });
+  };
+  const s = await startComposition({ project: "demo", n: 1, repoRoot: f.repo, home: f.home, root: f.root, build, ...on });
+  assert.equal(s.takes[1].status, "excluded");
+  assert.ok(s.journal.some((j) => j.kind === "decision" && j.note === "mid-build"));
+  assert.ok(s.preview && s.journal.some((j) => j.kind === "preview"));
+  assert.equal(git(f.repo, "rev-parse", s.branch), s.tipSha);
+  assert.deepEqual(readComposition("demo", 1, { home: f.home }), s);
+});
+
+test("M1: a pre-existing sibling ref is never overwritten; number is skipped; reservation markers cleaned", (t) => {
+  const f = fixture(t);
+  git(f.repo, "branch", "try/demo/1", "t4");
+  const t4 = git(f.repo, "rev-parse", "t4");
+  const rec = composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "a", ref: "t1" }], home: f.home, ...on });
+  assert.equal(git(f.repo, "rev-parse", "try/demo/1"), t4);
+  assert.equal(rec.n, 2);
+  assert.equal(git(f.repo, "rev-parse", rec.branch), rec.tipSha);
+  assert.deepEqual(readdirSync(join(f.home, "try-compose", "demo")).filter((x) => x.endsWith(".reserve")), []);
+  const r3 = composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "b", ref: "t2" }], home: f.home, ...on });
+  assert.equal(r3.n, 3);
+});
+
+test("M1: a reserved number (concurrent writer mid-build) is not reused", (t) => {
+  const f = fixture(t);
+  mkdirSync(join(f.home, "try-compose", "demo"), { recursive: true });
+  writeFileSync(join(f.home, "try-compose", "demo", "1.reserve"), "");
+  const rec = composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "a", ref: "t1" }], home: f.home, ...on });
+  assert.equal(rec.n, 2);
+  assert.ok(existsSync(join(f.home, "try-compose", "demo", "1.reserve")));
+});
+
+test("M3: take files with spaces, quotes and non-ASCII are recorded unquoted", (t) => {
+  const f = fixture(t);
+  const odd = 'sp ace "q" ünï.txt';
+  git(f.repo, "checkout", "-q", "-b", "todd", "master"); writeFileSync(join(f.repo, odd), "x\n"); git(f.repo, "add", "."); git(f.repo, "commit", "-q", "-m", "odd"); git(f.repo, "checkout", "-q", "master");
+  const rec = composeTakes({ project: "demo", repoRoot: f.repo, takes: [{ id: "o", ref: "todd" }], home: f.home, ...on });
+  assert.deepEqual(rec.takes[0].files, [odd]);
 });

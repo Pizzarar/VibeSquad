@@ -33,7 +33,7 @@
  *   readComposition(project,n,{home}) / listCompositions(project,{home}) -> Record | null / Record[]   (readers; no flag needed)
  */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { checkRef, startPreview } from "./branch-preview.mjs";
 import { scratchNameOf } from "./managed-scratch.mjs";
@@ -46,7 +46,7 @@ export class TryComposeError extends Error {
 
 const STATUSES = new Set(["included", "conflict", "excluded", "rejected"]);
 const SHA = /^[0-9a-f]{7,64}$/i;
-const git = (cwd, args, o = {}) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...o }).trim();
+const git = (cwd, args, { trim = true, ...o } = {}) => { const out = execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...o }); return trim ? out.trim() : out; };
 const now = () => new Date().toISOString();
 const proj = (p) => scratchNameOf(p, "project");
 const dir = (project, home) => join(home ?? vibesquadHome(), "try-compose", proj(project));
@@ -98,7 +98,8 @@ function mergeOnto(repoRoot, tip, take) {
     if (e.status === 1) return { ok: false };
     throw e;
   }
-  const files = git(repoRoot, ["diff-tree", "-r", "--name-only", "--no-commit-id", tip, tree]).split("\n").filter(Boolean);
+  // -z: NUL-delimited, so paths with spaces/quotes/non-ASCII are never C-quoted.
+  const files = git(repoRoot, ["diff-tree", "-r", "-z", "--name-only", "--no-commit-id", tip, tree], { trim: false }).split("\0").filter(Boolean);
   const commit = git(repoRoot, ["-c", "user.name=vs-try", "-c", "user.email=try@vibesquad.local", "commit-tree", tree, "-p", tip, "-p", take.sha, "-m", `try-compose: take ${take.id}`]);
   return { ok: true, commit, files };
 }
@@ -119,15 +120,35 @@ function replay(rec, takes, journal) {
   return tip;
 }
 
+const ZERO = "0".repeat(40);
+const maxN = (project, home) => {
+  let m = listCompositions(project, { home }).reduce((a, r) => Math.max(a, r.n), 0);
+  try { for (const f of readdirSync(dir(project, home))) { const x = /^(\d+)\.reserve$/.exec(f); if (x) m = Math.max(m, Number(x[1])); } } catch {}
+  return m;
+};
+
+/** Reserve the next composition number (create-only marker file) and create its branch ref create-only. Returns {n, branch, release}. */
+function reserve(project, repoRoot, tip, home) {
+  mkdirSync(dir(project, home), { recursive: true });
+  for (let n = maxN(project, home) + 1; ; n++) {
+    const marker = join(dir(project, home), `${n}.reserve`);
+    try { closeSync(openSync(marker, "wx")); } catch (e) { if (e.code === "EEXIST") continue; throw e; }
+    const branch = `try/${proj(project)}/${n}`;
+    checkRef(branch);
+    try { git(repoRoot, ["update-ref", `refs/heads/${branch}`, tip, ZERO]); } catch { try { unlinkSync(marker); } catch {} continue; } // ref already exists (sibling): never overwrite, take the next number
+    return { n, branch, marker };
+  }
+}
+
 function build({ project, repoRoot, baseRef, baseSha, takes, journal, home }) {
-  const n = (listCompositions(project, { home }).reduce((m, r) => Math.max(m, r.n), 0)) + 1;
-  const branch = `try/${proj(project)}/${n}`;
-  checkRef(branch);
-  const rec = { v: 1, project, n, branch, repoRoot, baseSha, baseRef, tipSha: baseSha, takes: takes.map((t) => ({ ...t, status: "included", mergedSha: null, files: [] })), journal: [...journal], preview: null, createdAt: now(), updatedAt: now() };
-  rec.journal.push({ at: now(), kind: "fork", note: `${branch} from ${baseRef}@${baseSha.slice(0, 8)}` });
+  const rec = { v: 1, project, n: 0, branch: "", repoRoot, baseSha, baseRef, tipSha: baseSha, takes: takes.map((t) => ({ ...t, status: "included", mergedSha: null, files: [] })), journal: [...journal], preview: null, createdAt: now(), updatedAt: now() };
   rec.tipSha = replay(rec, rec.takes, rec.journal);
-  git(repoRoot, ["update-ref", `refs/heads/${branch}`, rec.tipSha]);
-  return save(rec, home);
+  const r = reserve(project, repoRoot, rec.tipSha, home);
+  rec.n = r.n; rec.branch = r.branch;
+  rec.journal.splice(journal.length, 0, { at: now(), kind: "fork", note: `${r.branch} from ${baseRef}@${baseSha.slice(0, 8)}` });
+  save(rec, home);
+  try { unlinkSync(r.marker); } catch {}
+  return rec;
 }
 
 /** Open a new composition: fork try/<project>/<n> from baseRef (default master) and merge the takes in order. */
@@ -197,7 +218,10 @@ export async function startComposition({ project, n, repoRoot, home, force, env,
   const rec = readComposition(project, n, { home });
   if (!rec) throw new TryComposeError("NOT_FOUND", `no composition ${project}/${n}`);
   const p = await startPreview({ project, ref: rec.branch, repoRoot: repoRoot ?? rec.repoRoot, home, ...previewOpts });
-  rec.preview = { ref: rec.branch, url: p.url, port: p.port, pinnedSha: p.pinnedSha, versionId: p.versionId };
-  rec.journal.push({ at: now(), kind: "preview", data: rec.preview });
-  return save(rec, home);
+  // The build awaited: re-read the CURRENT record (exclude/decisions may have landed meanwhile) and apply only the preview metadata.
+  // Read-modify-write below is fully synchronous, so it is serialized against every other mutation in this process.
+  const cur = readComposition(project, n, { home }) ?? rec;
+  cur.preview = { ref: cur.branch, url: p.url, port: p.port, pinnedSha: p.pinnedSha, versionId: p.versionId };
+  cur.journal.push({ at: now(), kind: "preview", data: cur.preview });
+  return save(cur, home);
 }
