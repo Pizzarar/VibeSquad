@@ -10,12 +10,16 @@ const agent = { id: "rn-overlord", title: "Overlord", status: "idle", provider: 
 const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
 const timestamp = index => new Date(1700000000000 + index * 1000).toISOString();
 const longAlt = "Override: one review each on the three disputed slices before the merge window closes tonight";
+const longToken = "release/2026-12-21/hotfix-with-an-unbroken-branch-name-that-never-offers-a-wrap-point-0123456789";
 const decision = "```vs:decision\nsummary: Pick how to land the stalled slices\ndo: Approve the whole stack\nalt: " + longAlt +
-  "\nalt: Re-slice s0 into smaller reviewable pieces\nalt: Hold\n```";
+  "\nalt: Re-slice s0 into smaller reviewable pieces\nalt: Hold\nalt: " + longToken + "\n```";
 const needsYou = { id: "ny-w4a", squad: "vibesquad", lane: "hub", ask: "Reviews are split; how do we land s0?", ts: Date.now(),
   source: "log", structured: true, kind: "answer", decides: "What lands tonight",
   lean: "Override: one review each on the three disputed slices before the merge window closes tonight",
-  alts: [longAlt, "", "Re-slice s0 into smaller reviewable pieces and re-run the whole suite", "Hold"] };
+  alts: [longAlt, "", "Re-slice s0 into smaller reviewable pieces and re-run the whole suite", "Hold", longToken] };
+const lettered = { ...needsYou, id: "ny-w4b", ask: "Lettered lean: which release train?", lean: "C",
+  alts: ["A: Ship it now", "", "B: Wait a day", "C: Cancel the release"] };
+const answers = [];
 const row = (text, index, type = "assistant_message") => ({
   item: { type, text, ...(type === "user_message" && { owner: true }) }, timestamp: timestamp(index), seqStart: index + 1,
 });
@@ -48,7 +52,8 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
         ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
         ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
-        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [needsYou] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [needsYou, lettered] } })],
+        ["**/__vibesquad/decisions/answer", route => { answers.push(route.request().postDataJSON()); return route.fulfill({ status: 500, json: { error: "test: keep row" } }); }],
         ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
       ],
@@ -99,7 +104,31 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       }
     });
 
-    for (const width of [315, 480, 560, 840]) {
+    await t.test("3b: chat DecisionCard buttons wrap, never clip or leave the card (long label, narrow pane, big font)", async () => {
+      for (const [width, font] of [[200, 14], [240, 20], [315, 14], [560, 14]]) {
+        await page.getByTestId("shell-v2-right-stack").evaluate((el, [w, f]) => {
+          el.style.cssText += `;width:${w}px;max-width:${w}px;min-width:0;font-size:${f}px`;
+          for (const panel of el.querySelectorAll(".shell-v2-right-panels")) panel.style.cssText += `;width:${w}px;max-width:${w}px`;
+        }, [width, font]);
+        const card = chat.getByTestId("decision-card-pin").first();
+        await card.waitFor();
+        if (!(await card.getByTestId("decision-alts").count())) await card.getByTestId("decision-more").click();
+        const bad = await card.evaluate(c => {
+          const box = c.getBoundingClientRect();
+          const buttons = [...c.querySelectorAll(".dc-actions .btn, .dc-alts .btn")];
+          return { count: buttons.length, bad: buttons.map(b => {
+            const r = b.getBoundingClientRect();
+            return { text: (b.textContent || "").trim().slice(0, 30),
+              clipped: b.scrollHeight > b.clientHeight + 1 || b.scrollWidth > b.clientWidth + 1,
+              outside: r.right > box.right + 1 || r.left < box.left - 1 };
+          }).filter(b => b.clipped || b.outside) };
+        });
+        assert.ok(bad.count >= 5, "card renders its options");
+        assert.deepEqual(bad.bad, [], `card buttons at ${width}px/${font}px`);
+      }
+    });
+
+    for (const width of [200, 240, 315, 480, 560, 840]) {
       await t.test(`3: decision buttons wrap, are never blank or clipped at ${width}px`, async () => {
         await page.getByTestId("shell-v2-right-stack").evaluate((el, w) => {
           el.style.cssText += `;width:${w}px;max-width:${w}px;min-width:0`;
@@ -126,5 +155,38 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
         assert.deepEqual(bad.bad, []);
       });
     }
+
+    await t.test("4: hiding a blank option keeps every button's ORIGINAL answer index and lean highlight", async () => {
+      await page.getByTestId("shell-v2-right-stack").evaluate(el => { el.style.cssText += ";width:560px;max-width:560px;min-width:0"; });
+      const click = async (askText, label) => {
+        answers.length = 0;
+        const row = page.locator(".shell-v2-right-decision").filter({ hasText: askText }).first();
+        await row.getByRole("button", { name: label, exact: true }).click();
+        await page.waitForTimeout(150);
+        assert.equal(answers.length, 1, `one answer posted for ${label}`);
+        return JSON.stringify(answers[0]);
+      };
+      // fixture alts: [0 long override, 1 blank, 2 Re-slice, 3 Hold]
+      assert.match(await click("how do we land s0", "Re-slice s0 into smaller reviewable pieces and re-run the whole suite"), /"alt:2"/);
+      assert.match(await click("how do we land s0", "Hold"), /"alt:3"/);
+      assert.match(await click("how do we land s0", longAlt), /"alt:0"/);
+      // lettered lean "C" -> original index 3, not the filtered index 2
+      assert.match(await click("which release train", "A: Ship it now"), /"alt:0"/);
+      assert.match(await click("which release train", "B: Wait a day"), /"alt:2"/);
+      assert.match(await click("which release train", "C: Cancel the release"), /"alt:3"/);
+      const lean = await page.locator(".shell-v2-right-decision").filter({ hasText: "which release train" }).first()
+        .locator(".boring-decision-choice.is-lean").allTextContents();
+      assert.deepEqual(lean.map(x => x.trim()), ["C: Cancel the release"]);
+      const textLean = await page.locator(".shell-v2-right-decision").filter({ hasText: "how do we land s0" }).first()
+        .locator(".boring-decision-choice.is-lean").allTextContents();
+      assert.deepEqual(textLean.map(x => x.trim()), [longAlt]);
+    });
+
+    await t.test("5: Follow output in the rail is short and out of the transcript's way", async () => {
+      await timeline.evaluate(el => { el.scrollTop = 0; });
+      const m = await chat.getByTestId("tl-jump-bottom").evaluate(b => ({ h: b.getBoundingClientRect().height, inside: Boolean(b.closest(".timeline")) }));
+      assert.equal(m.inside, false);
+      assert.ok(m.h <= 28, `Follow output is ${m.h}px tall`);
+    });
   });
 });

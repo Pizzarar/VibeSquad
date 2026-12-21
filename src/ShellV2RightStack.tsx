@@ -44,10 +44,11 @@ function DecisionRow({ item, defaultOpen }: { item: DecisionItem; defaultOpen: b
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
   const hasChoices = hasDecisionOptions(item);
-  const alts = hasChoices ? (item.alts ?? []).filter(alt => alt.trim()) : [];
+  // Hide blank options but keep each one's ORIGINAL index: the server resolves `alt:N` against the unfiltered array.
+  const alts = hasChoices ? (item.alts ?? []).map((alt, index) => ({ alt, index })).filter(o => o.alt.trim()) : [];
   const letteredLean = resolveLeanAlt(item);
   const trimmedLean = item.lean?.trim();
-  const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : alts.findIndex(alt => alt.trim() === trimmedLean);
+  const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : (alts.find(o => o.alt.trim() === trimmedLean)?.index ?? -1);
   const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? trimmedLean : undefined;
   const lean = leanAlt < 0 ? explicitLean : undefined;
 
@@ -81,13 +82,13 @@ function DecisionRow({ item, defaultOpen }: { item: DecisionItem; defaultOpen: b
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
         {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending} title={lean}
           onClick={() => void choose(leanStage(item), lean)}>{lean}</button>}
-        {alts.map((alt, index) => (
+        {alts.map(({ alt, index }) => (
           <button key={index} type="button" className={index === leanAlt ? "boring-decision-choice is-lean suggested" : "boring-decision-choice"}
             disabled={sending} title={alt} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
         ))}
         {explicitLean && classifyDecisionRow(item) === "yesno" && (
           <button type="button" className="boring-decision-choice is-not" disabled={sending}
-            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts })}</button>
+            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts: alts.map(o => o.alt) })}</button>
         )}
         {!lean && alts.length === 0 && <a href="?view=decisions">Open Decision Desk</a>}
       </div>

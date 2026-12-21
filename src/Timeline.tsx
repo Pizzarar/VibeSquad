@@ -2128,6 +2128,21 @@ export function Timeline({
     );
   };
 
+  // Shell v2 rail: the button sits in flow below the scroller so it never covers the last message. Elsewhere it stays sticky inside it.
+  const jumpBottom = !isPinned && (
+    <button
+      className={compactOverlordChat ? "tl-jump-bottom tl-jump-rail" : "tl-jump-bottom"}
+      data-testid="tl-jump-bottom"
+      onClick={() => {
+        const el = timelineRef.current;
+        pinned.current = true;
+        setIsPinned(true);
+        if (el) el.scrollTop = el.scrollHeight;
+      }}
+    >
+      ↓ Follow output
+    </button>
+  );
   return (
     <LiveCommitmentsContext.Provider value={liveCommitments}>
     <div className="timeline-col" ref={colRef}>
@@ -2269,21 +2284,9 @@ export function Timeline({
           </div>
         ))}
       <div />
+      {!compactOverlordChat && jumpBottom}
       </div>
-      {!isPinned && (
-        <button
-          className="tl-jump-bottom"
-          data-testid="tl-jump-bottom"
-          onClick={() => {
-            const el = timelineRef.current;
-            pinned.current = true;
-            setIsPinned(true);
-            if (el) el.scrollTop = el.scrollHeight;
-          }}
-        >
-          ↓ Follow output
-        </button>
-      )}
+      {compactOverlordChat && jumpBottom}
     </div>
     </LiveCommitmentsContext.Provider>
   );
