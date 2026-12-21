@@ -476,6 +476,19 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-
   }
 }
 
+/* Leave more room for chat when stations are in the compact disclosure. */
+@media (max-width: 1280px) and (max-height: 800px) {
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar:has(> .shell-v2-cockpit-stations) {
+    min-height: 36px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar > .shell-v2-cockpit-stations {
+    padding-block: 2px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar > .shell-v2-cockpit-stations > summary {
+    min-height: 30px;
+  }
+}
+
 /* Keep every normal-mode label reachable without scrolling at the existing desktop checkpoint. */
 @media (min-width: 1400px) and (max-width: 2000px) {
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip {
