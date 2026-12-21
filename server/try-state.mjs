@@ -19,7 +19,7 @@ import {
   readFileSync, readdirSync, readlinkSync, realpathSync as realpathSyncFs, renameSync, rmSync, rmdirSync,
   statSync, unlinkSync, writeSync, fsyncSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 export const TRY_STATE_VERSION = 1;
 const MANIFEST = "try-state-manifest.json";
@@ -55,10 +55,13 @@ const lexists = (p) => { try { lstatSync(p); return true; } catch { return false
 export function canonical(p) {
   if (typeof p !== "string" || !p || p.includes("\0")) throw new TryStateError("BAD_PATH", `bad path: ${JSON.stringify(p)}`);
   const raw = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
-  const parts = raw.split(process.platform === "win32" ? /[\\/]+/ : "/");
-  let cur = realpathSync(parts[0] === "" ? sep : `${parts[0]}${sep}`);
+  // path.parse gives the whole root: `/`, `C:\\`, or a UNC share `\\\\server\\share\\` (splitting on
+  // separators would read a UNC path's empty first part as the current drive root; rn-caefca1c339a).
+  const { root } = parse(raw);
+  const parts = raw.slice(root.length).split(process.platform === "win32" ? /[\\/]+/ : "/");
+  let cur = realpathSync(root);
   const tail = [];
-  for (const c of parts.slice(1)) {
+  for (const c of parts) {
     if (c === "" || c === ".") continue;
     if (tail.length) {
       if (c === "..") throw new TryStateError("BAD_PATH", `\`..\` after a missing component in ${p}`);
@@ -82,15 +85,70 @@ export function isAtOrUnder(child, parent) {
   return rel.split(sep)[0] !== "..";
 }
 
-/** Throws WRITE_INTO_ORIGINAL if `target` is the save dir, inside it, or contains it. */
-export function assertOutsideSaveDir(saveDir, target) {
-  const s = canonical(saveDir);
-  const t = canonical(target);
-  if (isAtOrUnder(t, s)) {
-    throw new TryStateError("WRITE_INTO_ORIGINAL", `refusing to write into original save dir: ${t} is under ${s}`);
+// ---- Containment by file identity, not path strings (review rn-caefca1c339a: 8.3 aliases, case,
+// UNC and symlink/bind spellings all defeated string compares in r2..r4). The save root is pinned
+// once as (dev, ino); a target is "in" the root if it or any existing ancestor *is* that inode, and
+// "around" it if the target is the root or one of the root's ancestor inodes.
+// Win32 fallback: when the fs reports ino 0 (some FAT/network volumes) identity is meaningless, so
+// both sides go through native realpath (GetFinalPathNameByHandle: long names, true case, UNC) and
+// compare case-insensitively as whole components.
+const WIN = process.platform === "win32";
+const bstat = (p) => { try { return statSync(p, { bigint: true }); } catch { return null; } };
+const fold = (p) => (WIN ? p.toLowerCase() : p);
+
+/** Pin the save root's identity (and its ancestors') once, at entry. */
+export function rootIdentity(saveDir) {
+  const real = canonical(saveDir);
+  const st = bstat(real);
+  const byPath = !st || st.ino === 0n;
+  const ancestors = [];
+  for (let cur = dirname(real), prev = real; cur !== prev; prev = cur, cur = dirname(cur)) {
+    const a = bstat(cur);
+    if (a && a.ino !== 0n) ancestors.push({ dev: a.dev, ino: a.ino });
   }
-  if (isAtOrUnder(s, t)) {
-    throw new TryStateError("WRITE_INTO_ORIGINAL", `refusing target that contains the original save dir: ${s} is under ${t}`);
+  return { real, id: byPath ? null : { dev: st.dev, ino: st.ino }, ancestors, byPath };
+}
+const same = (st, id) => !!st && !!id && st.dev === id.dev && st.ino === id.ino;
+const realOrSelf = (p) => { try { return realpathSync(p); } catch { return p; } };
+/** Nearest existing ancestor through native realpath, missing tail re-appended (win32 fallback). */
+function realLoose(p) {
+  const tail = [];
+  let cur = resolve(p);
+  for (;;) {
+    if (lexists(cur)) return join(realOrSelf(cur), ...tail);
+    const up = dirname(cur);
+    if (up === cur) return join(cur, ...tail);
+    tail.unshift(basename(cur));
+    cur = up;
+  }
+}
+
+/** True if `target` is the save root or would land inside it, however it is spelled. */
+export function refersIntoRoot(R, target) {
+  if (R.byPath) return isAtOrUnder(fold(realLoose(target)), fold(R.real));
+  for (let cur = resolve(target), prev = null; cur !== prev; prev = cur, cur = dirname(cur)) {
+    const st = bstat(cur); // follows symlinks: an aliasing link resolves to the inode the kernel walks
+    if (same(st, R.id)) return true;
+  }
+  return false;
+}
+
+/** True if `target` is the save root or an ancestor of it (renaming/removing it would move the save). */
+export function containsRoot(R, target) {
+  if (R.byPath) return isAtOrUnder(fold(R.real), fold(realLoose(target)));
+  const st = bstat(target);
+  if (!st) return false;
+  return same(st, R.id) || R.ancestors.some((a) => same(st, a));
+}
+
+/** Throws WRITE_INTO_ORIGINAL if `target` is the save dir, inside it, or contains it. */
+export function assertOutsideSaveDir(saveDir, target, R = rootIdentity(saveDir)) {
+  const t = canonical(target);
+  if (refersIntoRoot(R, t)) {
+    throw new TryStateError("WRITE_INTO_ORIGINAL", `refusing to write into original save dir: ${t} is ${R.real} or under it`);
+  }
+  if (containsRoot(R, t)) {
+    throw new TryStateError("WRITE_INTO_ORIGINAL", `refusing target that contains the original save dir: ${R.real} is under ${t}`);
   }
 }
 
@@ -103,11 +161,12 @@ const sameIdent = (st, id) => !!id && st.dev === id.dev && st.ino === id.ino;
  * `hooks.beforeMutate(op, path)` runs after verification, right before the mutation (test seam).
  */
 function makeGuard(saveDir, hooks = {}) {
-  const s = canonical(saveDir); // once, at entry; callers pass canonical roots too
+  const R = rootIdentity(saveDir); // once, at entry; identity, not spelling
   const refuse = (msg) => { throw new TryStateError("WRITE_INTO_ORIGINAL", msg); };
   const verify = (real, { around = false, within } = {}) => {
-    if (isAtOrUnder(real, s)) refuse(`blocked write into original save dir: ${real}`);
-    if (around && isAtOrUnder(s, real)) refuse(`blocked mutation of a dir containing the original save dir: ${real}`);
+    if (refersIntoRoot(R, real)) refuse(`blocked write into original save dir: ${real}`);
+    if (around && containsRoot(R, real)) refuse(`blocked mutation of a dir containing the original save dir: ${real}`);
+    // `within` is our own staging dir, spelled by the same resolver as `real`; a mismatch can only refuse.
     if (within && !isAtOrUnder(real, within)) refuse(`blocked write outside this operation's staging dir: ${real}`);
   };
   const leaf = (p) => {

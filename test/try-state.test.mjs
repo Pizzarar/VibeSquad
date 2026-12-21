@@ -7,8 +7,8 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  TryStateError, assertOutsideSaveDir, canonical, forkState, hashStateDir, listSnapshots,
-  restoreState, snapshotState, verifySnapshot, verifyUnchanged,
+  TryStateError, assertOutsideSaveDir, canonical, containsRoot, forkState, hashStateDir, isAtOrUnder, listSnapshots,
+  refersIntoRoot, restoreState, rootIdentity, snapshotState, verifySnapshot, verifyUnchanged,
 } from "../server/try-state.mjs";
 
 const MOD = fileURLToPath(new URL("../server/try-state.mjs", import.meta.url));
@@ -482,4 +482,67 @@ test("H1 (rn-85b): a stored link target with a nested symlink then `..` is canon
     assert.ok(!existsSync(join(snap.dir, "data", "decoy.json")));
     assert.equal(hashStateDir(f.save).digest, h0);
   } finally { f.cleanup(); }
+});
+
+// ---- Tier A review rn-caefca1c339a: containment by (dev, ino), not path spelling ----
+
+test("identity (rn-cae): a symlink alias of the save root is caught without any path canonicalization", { skip: process.platform === "win32" ? "dir symlinks need SeCreateSymbolicLinkPrivilege on win32" : false }, () => {
+  const f = fixture();
+  try {
+    const R = rootIdentity(f.save);
+    assert.equal(R.byPath, false, "posix fs reports real inodes");
+    const alias = join(f.root, "alias");
+    symlinkSync(f.save, alias);
+    const parentAlias = join(f.root, "palias");
+    symlinkSync(join(f.root, "project"), parentAlias);
+    // A string compare on the raw spelling misses all of these; identity does not.
+    assert.equal(isAtOrUnder(join(alias, "x", "y"), f.save), false, "fixture: string compare is fooled");
+    assert.equal(refersIntoRoot(R, join(alias, "x", "y")), true);
+    assert.equal(refersIntoRoot(R, alias), true);
+    assert.equal(refersIntoRoot(R, join(parentAlias, "saves", "slots")), true);
+    assert.equal(containsRoot(R, parentAlias), true, "alias of an ancestor contains the root");
+    assert.equal(refersIntoRoot(R, join(f.root, "project", "other")), false);
+    assert.equal(refersIntoRoot(R, `${f.save}..x`), false);
+    assert.equal(containsRoot(R, join(f.root, "try")), false);
+  } finally { f.cleanup(); }
+});
+
+const canBind = process.platform === "linux" && spawnSync("unshare", ["-rm", "true"]).status === 0;
+test("identity (rn-cae): a bind-mount alias of the save root is refused (no symlink to resolve)", { skip: canBind ? false : "needs unprivileged user+mount namespaces (unshare -rm)" }, () => {
+  const f = fixture();
+  try {
+    const h0 = hashStateDir(f.save).digest;
+    const alias = join(f.root, "bind");
+    mkdirSync(alias);
+    const code = `
+      const m = await import(${JSON.stringify(MOD)});
+      const { realpathSync } = await import("node:fs");
+      if (realpathSync.native(${JSON.stringify(alias)}) !== ${JSON.stringify(alias)}) throw new Error("fixture: bind is not a symlink");
+      try { m.snapshotState({ saveDir: ${JSON.stringify(f.save)}, snapshotRoot: ${JSON.stringify(join(alias, "snaps"))} }); console.log("WROTE"); }
+      catch (e) { console.log(e.code); }`;
+    const r = spawnSync("unshare", ["-rm", "sh", "-c", `mount --bind "$1" "$2" && exec "$3" --input-type=module -e "$4"`, "sh", f.save, alias, process.execPath, code], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "WRITE_INTO_ORIGINAL");
+    assert.equal(hashStateDir(f.save).digest, h0);
+    assert.deepEqual(readdirSync(f.save).sort(), ["profile.json", "settings.bin", "slots"]);
+  } finally { f.cleanup(); }
+});
+
+test("identity (rn-cae): ino-0 fallback compares native-realpath'd paths as whole components", () => {
+  const f = fixture();
+  try {
+    const R = { ...rootIdentity(f.save), id: null, byPath: true };
+    assert.equal(refersIntoRoot(R, join(f.save, "new", "deep")), true, "missing tail under the root");
+    assert.equal(refersIntoRoot(R, join(f.save, "..snaps")), true);
+    assert.equal(refersIntoRoot(R, `${f.save}..x`), false);
+    assert.equal(containsRoot(R, join(f.root, "project")), true);
+    assert.equal(containsRoot(R, join(f.root, "try")), false);
+    assert.equal(rootIdentity(join(f.root, "nope")).byPath, true, "missing root falls back to paths");
+  } finally { f.cleanup(); }
+});
+
+test("UNC (rn-cae): canonical keeps a share root instead of reading it as the drive root", { skip: process.platform !== "win32" ? "UNC paths are win32-only" : false }, () => {
+  const share = `\\\\localhost\\${process.env.SystemDrive?.[0] ?? "C"}$\\Windows`;
+  assert.match(canonical(share).toLowerCase(), /windows$/);
+  assert.ok(canonical(share).startsWith("\\\\"), "stays a UNC path");
 });
