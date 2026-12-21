@@ -114,7 +114,7 @@ describe("R1: review fixes", () => {
     assert.ok(stored, "the hit must exist before the meta check");
     const h = all.find((x) => x.meta?.reportId === r.json().cardId);
     if (!h) return t.skip("PENDING TS7b (@sch): preview-hits addHit does not persist meta yet; the injected-addHit test pins the exact shape");
-    assert.deepEqual(h.meta, { origin: "tester-report", reportId: r.json().cardId, versionId: VID, scene: "s-m1", bucket: "keep", bookmark: { scene: "s-m1" } });
+    assert.deepEqual(h.meta, { origin: "tester-report", reportId: r.json().cardId, versionId: VID, scene: "s-m1", intent: "apply", bucket: "keep", bookmark: { scene: "s-m1" } });
   });
 
   test("M2: a submitted versionId of a non-ready version supplies no sha", async () => {
