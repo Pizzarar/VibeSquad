@@ -38,7 +38,8 @@ function addOverlordPrompt(agentId: string, prompt: string) {
   setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
 }
 
-function DecisionRow({ item }: { item: DecisionItem }) {
+function DecisionRow({ item, defaultOpen }: { item: DecisionItem; defaultOpen: boolean }) {
+  const [folded, setFolded] = useState(!defaultOpen);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
@@ -73,8 +74,9 @@ function DecisionRow({ item }: { item: DecisionItem }) {
   }
 
   return (
-    <li className="shell-v2-right-decision" aria-busy={sending}>
-      <h3>{item.ask}</h3>
+    <li className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined}>
+      <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} onClick={() => setFolded(value => !value)}>
+        <span className="shell-v2-right-chevron" aria-hidden="true" />{item.ask}</button></h3>
       <p className="shell-v2-right-reason">{item.decides || item.lane || item.squadName || item.squad}</p>
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
         {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending} title={lean}
@@ -94,6 +96,17 @@ function DecisionRow({ item }: { item: DecisionItem }) {
       {error && <p role="alert" className="shell-v2-right-error">{error}</p>}
     </li>
   );
+}
+
+/** A chat decision as a one-line row in Needs you; its card (answer, alternatives, reply, dismiss) opens in place. */
+function RailChatDecision({ offer, defaultOpen, children }: { offer: ChatDecisionState; defaultOpen: boolean; children: ReactNode }) {
+  const [folded, setFolded] = useState(!defaultOpen);
+  const bodyId = useId();
+  return <li className="shell-v2-right-decision shell-v2-right-chat-decision" data-testid="needs-you-chat-decision" data-folded={folded || undefined}>
+    <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} aria-controls={bodyId}
+      onClick={() => setFolded(value => !value)}><span className="shell-v2-right-chevron" aria-hidden="true" />{offer.summary}</button></h3>
+    <div id={bodyId} className="shell-v2-right-chat-decision-body" hidden={folded}>{children}</div>
+  </li>;
 }
 
 function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; openBugs: ReactNode }) {
@@ -241,12 +254,12 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
           <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
             {decisionCount > 0 ? <>
               <ul aria-label="Open decisions">
-                {overlord && openChatOffers.map(offer => <li key={offer.id} className="shell-v2-right-decision shell-v2-right-chat-decision" data-testid="needs-you-chat-decision">
+                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={decisionCount === 1}>
                   <ChatDecisionContext.Provider value={{ hasHeader: true }}>
                     <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
                   </ChatDecisionContext.Provider>
-                </li>)}
-                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
+                </RailChatDecision>)}
+                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} />)}
                 {extraNeeds.map(need => <li key={need.id} className="shell-v2-right-decision shell-v2-right-need" data-testid="needs-you-other">
                   <button type="button" className="shell-v2-right-need-open" title={`${need.laneName} · ${need.title} — open Decide`} onClick={openExtraNeed}>
                     <strong>{need.title}</strong>
