@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ShellV2ChatSplitter } from "./ShellV2ChatSplitter";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useCockpitColumns } from "./ShellV2ChatSplitter";
+import { CockpitNeedsContext, isDecisionDeskNeed, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import {
   BuildStationIcon,
   ShellV2BuildTimelineStrip,
@@ -32,40 +33,22 @@ function openDirectionQueue() {
   else window.location.assign("?view=decisions");
 }
 
-function BuildOverview({ model, projectId, onOpenLane, onOpenDecide }: {
+function BuildOverview({ model, projectId, onOpenLane }: {
   model: BuildPageModel;
   projectId: string;
   onOpenLane: (projectId: string, laneId: string) => void;
-  onOpenDecide: () => void;
 }) {
-  const [needsExpanded, setNeedsExpanded] = useState(false);
-  const needsLimit = 3;
-  const hiddenNeeds = model.needs.length - needsLimit;
-  const visibleNeeds = needsExpanded ? model.needs : model.needs.slice(0, needsLimit);
   return <div className="shell-v2-build-overview" data-testid="shell-v2-build-overview" aria-label="Build overview">
     {model.needs.length > 0 && <section className="shell-v2-build-needs" aria-label="Gating needs you" data-testid="shell-v2-build-needs">
-      <header>
+      <button type="button" className="shell-v2-build-needs-link" title="Open Needs you in the right rail" onClick={revealRailNeedsYou}>
         <BuildStationIcon kind="needs-you" />
-        <h2>Needs you</h2>
-        <span className="shell-v2-build-section-label">Gating</span>
+        <span className="shell-v2-build-need-copy">
+          <strong>Needs you</strong>
+          <span>Answer in the right rail</span>
+        </span>
         <span className="shell-v2-build-count" aria-label={`${model.needs.length} open`}>{model.needs.length}</span>
-      </header>
-      <ul id="shell-v2-build-needs-list">
-        {visibleNeeds.map(need => <li key={need.id}>
-          <button type="button" title={`${need.laneName} · ${need.title} — open Decide`} onClick={onOpenDecide}>
-            <span className="shell-v2-build-need-copy">
-              <strong>{need.title}</strong>
-              <span>{need.laneName} · {need.reason}</span>
-            </span>
-            <span className="shell-v2-build-need-action">Decide <span aria-hidden="true">→</span></span>
-          </button>
-        </li>)}
-      </ul>
-      {hiddenNeeds > 0 && <button type="button" className="shell-v2-build-needs-toggle"
-        aria-expanded={needsExpanded} aria-controls="shell-v2-build-needs-list"
-        onClick={() => setNeedsExpanded(expanded => !expanded)}>
-        {needsExpanded ? "Show less" : `Show ${hiddenNeeds} more`}
-      </button>}
+        <span className="shell-v2-build-need-action">Open <span aria-hidden="true">→</span></span>
+      </button>
     </section>}
 
     <section className="shell-v2-build-slices" aria-labelledby="shell-v2-build-slices-title">
@@ -113,18 +96,22 @@ export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: C
   const gridRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
-    toggle?.setAttribute("aria-label", build ? "Overlord chat" : "Needs you, Bugs and Overlord");
+    toggle?.setAttribute("aria-label", build ? "Needs you and Overlord chat" : "Needs you, Bugs and Overlord");
   }, [build, center.projectId]);
   const onOpenDecide = openDirectionQueue;
-  return <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
+  const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, !build);
+  const needs = useMemo(() => ({ extra: model.needs.filter(need => !isDecisionDeskNeed(need)), onOpen: onOpenDecide }), [model.needs]);
+  return <CockpitNeedsContext.Provider value={needs}>
+  <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
-    {station ? track : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
+    {station ? <>{track}{trackSplitter}</> : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
       onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
     <div className="shell-v2-cockpit-center">
       {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}
-        onOpenLane={center.onOpenLane} onOpenDecide={onOpenDecide} />}
+        onOpenLane={center.onOpenLane} />}
     </div>
-    {station && <ShellV2ChatSplitter />}
+    {chatSplitter}
     {right}
-  </div>;
+  </div>
+  </CockpitNeedsContext.Provider>;
 }

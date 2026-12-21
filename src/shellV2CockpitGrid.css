@@ -26,12 +26,14 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-cockpit-grid {
   --build-quiet: #a13b28;
   --build-shipped: #167349;
 }
-.shell-v2-cockpit-grid:not([data-build]) {
-  grid-template-columns: 66px clamp(218px, 16vw, 304px) minmax(0, 1fr) 12px var(--cockpit-chat-width, 260px);
+/* Track and chat widths come from useCockpitColumns (--cockpit-*-width); the fallbacks only cover the frame before it measures.
+   The html[data-vibe] prefix outranks the older fixed 304px track rule in boringShellV2.css. */
+html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) {
+  grid-template-columns: 66px var(--cockpit-track-width, clamp(218px, 16vw, 304px)) 12px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 22vw));
   grid-template-rows: minmax(0, 1fr);
 }
 html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] {
-  grid-template-columns: 66px minmax(0, 42fr) minmax(0, 58fr);
+  grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 22vw));
   grid-template-rows: 140px minmax(0, 1fr);
 }
 .shell-v2-rail-slot {
@@ -61,11 +63,12 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
 }
 .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 2; }
 .shell-v2-cockpit-center > .shell-v2-station-panel { flex: 1; margin: 0; }
-.shell-v2-chat-splitter { display: none; }
+.shell-v2-splitter { display: none; }
+.shell-v2-cockpit-grid[data-build="true"] > .shell-v2-splitter { grid-area: 2 / 3; }
 
 /* The top strip is a flow, not the old full Promise backlog. */
 .shell-v2-build-timeline {
-  grid-area: 1 / 2 / 2 / 4;
+  grid-area: 1 / 2 / 2 / 5;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -298,6 +301,23 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
 .shell-v2-build-needs > header { background: color-mix(in srgb, var(--build-gated) 11%, var(--surface-1)); }
 .shell-v2-build-needs > header h2 { color: var(--build-gated); }
 .shell-v2-build-needs > header .shell-v2-build-count { background: var(--build-gated); color: var(--surface-0); }
+.shell-v2-build-needs > .shell-v2-build-needs-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  background: color-mix(in srgb, var(--build-gated) 11%, var(--surface-1));
+  color: var(--text-1);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.shell-v2-build-needs > .shell-v2-build-needs-link .shell-v2-build-need-copy { flex: 1; min-width: 0; }
+.shell-v2-build-needs > .shell-v2-build-needs-link:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--build-gated) 18%, var(--surface-1)); }
 .shell-v2-build-needs li > button {
   display: flex;
   align-items: center;
@@ -386,9 +406,9 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
 .shell-v2-cockpit-menu button { overflow-wrap: anywhere; }
 .shell-v2-cockpit-menu-settings { display: none; }
 
-/* Build's right column is the chat slot alone. Needs-you lives on the left; Bugs and logs stay in their stations. */
+/* Build's right column is Needs you (the one Needs-you surface) over the chat; Bugs and logs stay in their stations. */
 html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack {
-  grid-area: 2 / 3;
+  grid-area: 2 / 4;
   min-width: 0;
   min-height: 0;
   max-height: none;
@@ -399,7 +419,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 }
 .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: none; }
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels { height: 100%; padding: 0; }
-.shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > section:not(.shell-v2-right-chat-panel) { display: none; }
+.shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > section[aria-label="Bugs hits"] { display: none; }
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel,
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
   --cockpit-chat-type: 14px;
@@ -422,21 +442,21 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-chat > .drawer > .composer { padding: 10px 12px 12px; }
 
 @media (min-width: 1091px) {
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter {
+  .shell-v2-cockpit-grid .shell-v2-splitter {
     display: grid;
     place-items: stretch center;
     margin-inline: -6px;
     cursor: col-resize;
     touch-action: none;
   }
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter::after {
+  .shell-v2-cockpit-grid .shell-v2-splitter::after {
     content: "";
     width: 2px;
     border-radius: 2px;
     background: var(--border);
   }
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter:is(:hover, :focus-visible, [data-dragging])::after { background: var(--focus); }
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+  .shell-v2-cockpit-grid .shell-v2-splitter:is(:hover, :focus-visible, [data-dragging])::after { background: var(--focus); }
+  .shell-v2-cockpit-grid .shell-v2-splitter:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
 }
 
 @media (max-width: 1090px) {
@@ -451,7 +471,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 2; overflow: visible; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack { grid-area: 3 / 2; overflow: auto; }
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: block; font-size: 0; }
-  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle::after { content: "Overlord chat"; font-size: 13px; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle::after { content: "Needs you and Overlord chat"; font-size: 13px; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-right-stack { grid-column: 2 / -1; }
   .shell-v2-cockpit-center > .shell-v2-station-panel { min-height: 55dvh; }
 }

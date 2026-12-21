@@ -153,12 +153,12 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; phoneChat?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode; decisionFocus?: { id: string }; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; phoneChat?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode; decisionFocus?: { id: string }; /** The host lists this chat's open decisions elsewhere (the cockpit rail's Needs you): no Decisions block in the chat. */ decisionsInRail?: boolean; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
 
-export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts, decisionFocus, onChatDecisions }: DrawerProps) {
+export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts, decisionFocus, decisionsInRail = false, onChatDecisions }: DrawerProps) {
   useTeams();
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const prov = providerSpec(agent.provider);
@@ -745,7 +745,7 @@ ${draft}`);
 
       {!boringChat && permCards}
 
-      {stickyDecisions && <DecisionStickyStack agentId={agent.id} offers={chatDecisions.filter(offer => !offer.answered)} focus={decisionFocus} />}
+      {stickyDecisions && !decisionsInRail && <DecisionStickyStack agentId={agent.id} offers={chatDecisions.filter(offer => !offer.answered)} focus={decisionFocus} />}
       {pinnedDecision && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
       {boringChat && <BoringWorkingNow agent={agent} members={working} subs={extraSubs} attention={att} />}
       <div className="drawer-shell">

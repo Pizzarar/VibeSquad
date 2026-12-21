@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { withoutChatDecisionMirrors } from "./attentionItems";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -8,6 +8,8 @@ import {
   leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
+import { CockpitNeedsContext } from "./shellV2CockpitNeeds";
+import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
 import type { OpenSuccessor } from "./handoffDraft";
@@ -179,7 +181,8 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
   const [chatDecisions, setChatDecisions] = useState<{ agentId: string; offers: ChatDecisionState[] }>();
-  const [decisionFocus, setDecisionFocus] = useState<{ agentId: string; id: string }>();
+  const { extra: extraNeeds, onOpen: openExtraNeed } = useContext(CockpitNeedsContext);
+  const [needsExpanded, setNeedsExpanded] = useState(false);
   const noteChatDecisions = useCallback((agentId: string, offers: ChatDecisionState[]) => {
     setChatDecisions({ agentId, offers });
   }, []);
@@ -200,7 +203,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const chatOffers = chatDecisions?.agentId === overlord?.id ? chatDecisions?.offers ?? [] : [];
   const openChatOffers = chatOffers.filter(offer => !offer.answered);
   const decisions = withoutChatDecisionMirrors(rightStackDecisions(items, projectId), projectId, chatOffers);
-  const decisionCount = openChatOffers.length + decisions.length;
+  const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
   const showNeeds = needsOpen ?? decisionCount > 0;
   const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
 
@@ -224,27 +227,33 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}>Needs you, Bugs and Overlord</button>
       {showPanels && <div className="shell-v2-right-panels">
-        {canDecide && <section aria-label="Needs you">
+        {canDecide && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
               <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you {decisionCount > 0 && <span className="shell-v2-right-count">{decisionCount}</span>}
             </button></h2>
+            {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
+              onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}
             <a href="?view=decisions">All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
           <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
             {decisionCount > 0 ? <>
               <ul aria-label="Open decisions">
-                {openChatOffers.map(offer => <li key={offer.id} className="shell-v2-right-decision">
-                  <button type="button" className="boring-decision-choice" data-testid="needs-you-chat-decision"
-                    onClick={() => {
-                      if (!overlord) return;
-                      setChatClosed(false);
-                      setDecisionFocus({ agentId: overlord.id, id: offer.id });
-                    }}>{offer.summary}</button>
+                {overlord && openChatOffers.map(offer => <li key={offer.id} className="shell-v2-right-decision shell-v2-right-chat-decision" data-testid="needs-you-chat-decision">
+                  <ChatDecisionContext.Provider value={{ hasHeader: true }}>
+                    <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
+                  </ChatDecisionContext.Provider>
                 </li>)}
                 {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} />)}
+                {extraNeeds.map(need => <li key={need.id} className="shell-v2-right-decision shell-v2-right-need" data-testid="needs-you-other">
+                  <button type="button" className="shell-v2-right-need-open" title={`${need.laneName} · ${need.title} — open Decide`} onClick={openExtraNeed}>
+                    <strong>{need.title}</strong>
+                    <span>{need.laneName} · {need.reason}</span>
+                    <span className="shell-v2-right-need-go">Decide <span aria-hidden="true">→</span></span>
+                  </button>
+                </li>)}
               </ul>
               {moreDecisions > 0 && <p><a href="?view=decisions">{moreDecisions} more</a></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
@@ -264,10 +273,9 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
           {overlord
             ? <div className="shell-v2-right-chat" hidden={chatClosed}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
-                  chatOnly pinDecisions compactOverlordChat
+                  chatOnly pinDecisions compactOverlordChat decisionsInRail
                   onSuccessor={onSuccessor ? (profileName, draft) => onSuccessor(overlord.id, profileName, draft) : undefined}
                   onChatDecisions={noteChatDecisions}
-                  decisionFocus={decisionFocus?.agentId === overlord.id ? decisionFocus : undefined}
                   composerPrompts={canDecide && (
                     <div className="shell-v2-right-prompts" role="group" aria-label="Overlord prompts">
                       {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
