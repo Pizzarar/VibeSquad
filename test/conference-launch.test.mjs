@@ -122,21 +122,21 @@ test("idea-3075: context alias and docs/context in any field order including aft
   });
 });
 
-test("idea-3075: real emitted Hub46 One Chat vs:conference fence parses multiline pitch cleanly", () => {
+test("idea-3075: emitted One Chat vs:conference fence structure parses multiline pitch cleanly", () => {
   const emittedFence = [
     "```vs:conference",
     "title: One Chat — riff, report, build",
     "seats: Grok → Fable → Sol",
     "pitch: |",
-    "  Design the one ongoing conversation Aub uses to build VibeSquad. Aub should be able to riff, report a bug, say what feels off, and ask for work in the same breath. The chat should stay available while work happens, remember the thread and its commitments, and bring back results and decisions worth Aub’s attention.",
+    "  Design the one ongoing conversation Pat uses to build the app. Pat should be able to riff, report a bug, say what feels off, and ask for work in the same breath. The chat should stay available while work happens, remember the thread and its commitments, and bring back results and decisions worth Pat’s attention.",
     "",
     "  CURRENT UI",
-    "  Aub’s screenshot shows a timeline with a collapsed “2 backstage check-ins handled” row and an “Agent traffic (4)” control. Above the composer, “Queued (1)” shows a preview of Aub’s message, “Send this now,” and a cancel control. Below it are Status, Cut scope, What’s blocked?, and Focus on hits, then the “Steer Overlord” input, model picker, and Send. The queued row gives no visible reason for the wait. The current tooltip says “Send this now” steers the active turn immediately, and cancel restores the queued message to the draft. Treat the layout and the coordinator architecture as open design choices.",
+    "  Pat’s screenshot shows a timeline with a collapsed “2 backstage check-ins handled” row and an “Agent traffic (4)” control. Above the composer, “Queued (1)” shows a preview of Pat’s message, “Send this now,” and a cancel control. Below it are Status, Cut scope, What’s blocked?, and Focus on hits, then the “Steer Overlord” input, model picker, and Send. The queued row gives no visible reason for the wait. The current tooltip says “Send this now” steers the active turn immediately, and cancel restores the queued message to the draft. Treat the layout and the coordinator architecture as open design choices.",
     "",
     "  WALK THROUGH THESE CASES",
-    "  1. Aub says, “This layout feels cramped, Reorder didn’t work, and what if Timeline lived beside Build?” Show the immediate reply, what becomes work, what stays open for riffing, and what comes back later.",
-    "  2. Aub sends a follow-up during backstage work. Show how the conversation can keep going. Then show a case where delivery genuinely must wait, including the actual reason beside the message, what happens next, and what any immediate action would do.",
-    "  3. A handoff or routine restart happens, then a build is ready to try. Show what Aub sees by default and what’s available if they open the activity view.",
+    "  1. Pat says, “This layout feels cramped, Reorder didn’t work, and what if Timeline lived beside Build?” Show the immediate reply, what becomes work, what stays open for riffing, and what comes back later.",
+    "  2. Pat sends a follow-up during backstage work. Show how the conversation can keep going. Then show a case where delivery genuinely must wait, including the actual reason beside the message, what happens next, and what any immediate action would do.",
+    "  3. A handoff or routine restart happens, then a build is ready to try. Show what Pat sees by default and what’s available if they open the activity view.",
     "",
     "  RETURN",
     "  Pick one design. Include a small chat-and-composer sketch, the sample conversations, and clear rules for acknowledging messages, showing queue reasons, and deciding when chat should speak up.",
@@ -147,9 +147,9 @@ test("idea-3075: real emitted Hub46 One Chat vs:conference fence parses multilin
   assert.equal(parsed.title, "One Chat — riff, report, build");
   assert.deepEqual(parsed.seats, ["Grok", "Fable", "Sol"]);
   assert.deepEqual(parsed.docs, []);
-  assert.match(parsed.pitch, /^Design the one ongoing conversation Aub uses to build VibeSquad\./);
-  assert.match(parsed.pitch, /\n\nCURRENT UI\nAub’s screenshot/);
-  assert.match(parsed.pitch, /\n\nWALK THROUGH THESE CASES\n1\. Aub says/);
+  assert.match(parsed.pitch, /^Design the one ongoing conversation Pat uses to build the app\./);
+  assert.match(parsed.pitch, /\n\nCURRENT UI\nPat’s screenshot/);
+  assert.match(parsed.pitch, /\n\nWALK THROUGH THESE CASES\n1\. Pat says/);
   assert.match(parsed.pitch, /\n\nRETURN\nPick one design\./);
 });
 
