@@ -67,7 +67,8 @@ export function writePlain(on: boolean) {
 
 type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };
 type Limit = { maxUsd?: number; maxTokens?: number } | null;
-type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string };
+/** `ts` is written by the server on each dispatch attempt (server/studio-scheduler.mjs): when it was dispatched, not when work began. */
+export type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string; ts?: string };
 type AgentSpend = { agent: string; usd: number };
 
 export type SchedulerWork = {
@@ -93,9 +94,13 @@ export type SchedulerPromise = {
 };
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
 export type SchedulerLaneNextUnit = { id: string; goal: string; status: string };
+/** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
+export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
+  laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
+  laneBlockedTotal?: Record<string, number>;
 };
 /** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
 export const AUTHORIZED_WORK_PREFIX = "promise:";
@@ -123,10 +128,27 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
       if (kept.length) laneNext[lane] = kept;
     }
   }
+  const rawBlocked = (body as { laneBlocked?: unknown }).laneBlocked;
+  const laneBlocked: Record<string, SchedulerLaneBlockedUnit[]> = {};
+  if (rawBlocked && typeof rawBlocked === "object" && !Array.isArray(rawBlocked)) {
+    for (const [lane, units] of Object.entries(rawBlocked)) {
+      const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneBlockedUnit => !!u && typeof u.id === "string" && !!u.id
+        && typeof u.goal === "string").slice(0, 10).map(u => ({ id: u.id, goal: u.goal, reason: typeof u.reason === "string" ? u.reason : "",
+        ...(u.needsOwner === true ? { needsOwner: true } : {}) })) : [];
+      if (kept.length) laneBlocked[lane] = kept;
+    }
+  }
+  const rawTotal = (body as { laneBlockedTotal?: unknown }).laneBlockedTotal;
+  const laneBlockedTotal: Record<string, number> = {};
+  if (rawTotal && typeof rawTotal === "object" && !Array.isArray(rawTotal)) {
+    for (const [lane, n] of Object.entries(rawTotal)) if (typeof n === "number" && Number.isFinite(n) && n >= 0) laneBlockedTotal[lane] = Math.floor(n);
+  }
   return {
     projects, work,
     ...(promises?.length ? { promises } : {}),
     ...(Object.keys(laneNext).length ? { laneNext } : {}),
+    ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
+    ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
   };
 }
 
