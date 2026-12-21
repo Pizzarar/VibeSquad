@@ -1,0 +1,753 @@
+import {
+  useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type DragEvent, type FormEvent, type RefObject,
+} from "react";
+import { bustUrl } from "./boringBusts";
+import { DEMO } from "./demoFlag";
+import { getDraft, setDraft } from "./drafts";
+import { openAgent } from "./panes";
+import { sendMessage } from "./paseo";
+import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
+import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
+import {
+  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, SCHEDULER_STATUS_PATH,
+  type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
+} from "./shellV2Logic";
+import { skyZonesFor } from "./skyZonesLogic";
+import { useStationProject } from "./stations/project";
+import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
+import "./shellV2Timeline.css";
+
+export const TIMELINE_UNDO_MS = 8000;
+export const TIMELINE_WAVES = ["now", "next", "later"] as const;
+export const TIMELINE_COLUMNS = ["shipped", ...TIMELINE_WAVES] as const;
+export const TIMELINE_LENSES = ["all", "shipped", "building", "issues", "blocked", "needs", "planned"] as const;
+
+export type TimelineWave = (typeof TIMELINE_WAVES)[number];
+export type TimelineColumn = (typeof TIMELINE_COLUMNS)[number];
+export type TimelineLens = (typeof TIMELINE_LENSES)[number];
+export type TimelineOverrides = Readonly<Record<string, TimelineWave>>;
+export type TimelineSelection = { kind: "project" } | { kind: "space"; id: string } | { kind: "card"; id: string };
+export type TimelineHit = BugsHits["hits"][number];
+export type TimelineStatus = "shipped" | "building" | "review" | "queued" | "planned" | "proposed" | "blocked" | "held" | "ready" | "unknown";
+export type TimelineSegment = { label: string; tone: "done" | "review" | "run" | "wait" | "blocked" };
+
+type TimelineWork = SchedulerWork & { dependencies?: unknown; deadlineAt?: string; blockReason?: string | null };
+
+export type TimelineCard = {
+  id: string;
+  title: string;
+  spaceId: string;
+  spaceName: string;
+  wave: TimelineColumn;
+  status: TimelineStatus;
+  statusLabel: string;
+  progress: number | null;
+  segments: TimelineSegment[];
+  agents: string[];
+  needsYou: string[];
+  hits: TimelineHit[];
+  dependencies: string[];
+  blocked: boolean;
+  cost: number | null;
+  tokens: number | null;
+  commits: number | null;
+  slot: CockpitSlot;
+};
+
+export type TimelineSpace = {
+  id: string;
+  name: string;
+  cards: TimelineCard[];
+  needsYou: string[];
+  needsCount: number;
+  running: number;
+  lead: string | null;
+};
+
+export type TimelineModel = {
+  spaces: TimelineSpace[];
+  cards: TimelineCard[];
+  unassignedHits: TimelineHit[];
+  waveNumber: number | null;
+};
+
+const same = (a: string | null | undefined, b: string | null | undefined) =>
+  !!a && !!b && a.toLowerCase() === b.toLowerCase();
+const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+const waveRank: Record<TimelineColumn, number> = { shipped: 0, now: 1, next: 2, later: 3 };
+const statusOrder: Record<TimelineStatus, number> = {
+  blocked: 0, building: 1, review: 2, ready: 3, queued: 4, proposed: 5, planned: 6, held: 7, unknown: 8, shipped: 9,
+};
+
+export function timelineWaveStorageKey(projectId: string) {
+  return `vs.timeline.waves.v1:${projectId.toLowerCase()}`;
+}
+
+export function readTimelineWaveOverrides(storage: Pick<Storage, "getItem"> | null, projectId: string): TimelineOverrides {
+  if (!storage || !projectId) return {};
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(timelineWaveStorageKey(projectId)) ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).flatMap(([id, wave]) =>
+      typeof wave === "string" && (TIMELINE_WAVES as readonly string[]).includes(wave) ? [[id, wave as TimelineWave]] : []));
+  } catch {
+    return {};
+  }
+}
+
+function writeTimelineWaveOverrides(storage: Pick<Storage, "setItem"> | null, projectId: string, overrides: TimelineOverrides) {
+  if (!storage || !projectId) return false;
+  try {
+    storage.setItem(timelineWaveStorageKey(projectId), JSON.stringify(overrides));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function localStorageOrNull() {
+  try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; }
+}
+
+function scheduledWave(slot: Exclude<CockpitSlot, ProposedSlot>, currentWave: number | null): TimelineColumn {
+  if (slot.state === "landed") return "shipped";
+  if (["active", "blocked", "held", "ready"].includes(slot.state)) return "now";
+  const target = finite(slot.work.waveNumber) && Number.isSafeInteger(slot.work.waveNumber) ? slot.work.waveNumber : null;
+  if (slot.state === "later") {
+    if (target !== null && currentWave !== null) return target <= currentWave + 1 ? "next" : "later";
+    return "next";
+  }
+  if (target !== null && currentWave !== null && target > currentWave) return target === currentWave + 1 ? "next" : "later";
+  return "now";
+}
+
+function cardStatus(slot: CockpitSlot): { status: TimelineStatus; label: string } {
+  if (slot.state === "proposed") return { status: "proposed", label: "Proposed" };
+  const status: TimelineStatus = slot.state === "landed" ? "shipped"
+    : slot.state === "active" ? slot.label === "In review" ? "review" : "building"
+    : slot.state === "later" ? "planned"
+    : slot.state === "queued" ? "queued"
+    : slot.state === "blocked" ? "blocked"
+    : slot.state === "held" ? "held"
+    : slot.state === "ready" ? "ready"
+    : "unknown";
+  return { status, label: status === "shipped" ? "Shipped" : status === "building" ? "Building" : slot.label };
+}
+
+function cardProgress(slot: CockpitSlot): number | null {
+  if (slot.state === "proposed") return null;
+  if (slot.state === "landed") return 100;
+  if (slot.state !== "active" || !slot.segments.length) return null;
+  const weights = { done: 1, review: 0.85, run: 0.45, wait: 0, blocked: 0.2 };
+  return Math.round(slot.segments.reduce((sum, segment) => sum + weights[segment.tone], 0) / slot.segments.length * 100);
+}
+
+function dependencyIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()))];
+}
+
+function proposalDependencies(slot: ProposedSlot): string[] {
+  const promise = slot.row.proposal.promise;
+  return dependencyIds(promise?.dependencies ?? promise?.dependsOn ?? slot.row.proposal.dependsOn);
+}
+
+function normalized(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/** Derive the whole page from the scheduler, the roster and pending proposals. No demo cards live here. */
+export function buildTimelineModel({ status, projectId, pending, views, hits = [], overrides = {} }: {
+  status: SchedulerStatus | null;
+  projectId: string;
+  pending: readonly Parameters<typeof cockpitTrack>[2][number][];
+  views: readonly TeamView[];
+  hits?: readonly TimelineHit[];
+  overrides?: TimelineOverrides;
+}): TimelineModel {
+  const track = cockpitTrack(status, projectId, pending);
+  const view = views.find(item => same(item.team.id, projectId));
+  const laneRows = (view?.lanes ?? []).filter(({ lane }) => lane.id !== "_other" && lane.state !== "removed" && !isHiddenLane(view!.team, lane));
+  const spaces = new Map<string, TimelineSpace>();
+  for (const { lane, members, lead } of laneRows) {
+    const live = members.filter(member => member.kind !== "old-lead" && !member.agent.archivedAt && !member.agent.archived && member.agent.status !== "closed");
+    const needs = live.filter(countsAsNeedsYou);
+    spaces.set(lane.id.toLowerCase(), {
+      id: lane.id,
+      name: lane.name || lane.id,
+      cards: [],
+      needsYou: [...new Set(needs.flatMap(member => text(member.attention?.reason) || ["Needs you"]))],
+      needsCount: needs.length,
+      running: live.filter(member => member.agent.status === "running").length,
+      lead: lead && live.includes(lead) ? lead.agent.title ?? null : null,
+    });
+  }
+  const cards: TimelineCard[] = [];
+  for (const slot of track.slots) {
+    const proposed = slot.state === "proposed";
+    const work = proposed ? null : slot.work as TimelineWork;
+    const spaceId = proposed ? slot.row.laneId : slot.work.lane;
+    const key = spaceId.toLowerCase();
+    if (!spaces.has(key)) spaces.set(key, { id: spaceId, name: spaceId, cards: [], needsYou: [], needsCount: 0, running: 0, lead: null });
+    const space = spaces.get(key)!;
+    const baseWave = proposed ? "next" : scheduledWave(slot, track.wave);
+    const state = cardStatus(slot);
+    const wave = baseWave !== "shipped" && (proposed || slot.state !== "active") && overrides[slot.key] ? overrides[slot.key] : baseWave;
+    const rawDependencies = proposed ? proposalDependencies(slot) : dependencyIds(work?.dependencies);
+    const cost = proposed ? slot.cost : finite(work?.spend?.usd) ? work!.spend!.usd! : null;
+    const tokens = !proposed && finite(work?.spend?.tokens) ? work!.spend!.tokens! : null;
+    const card: TimelineCard = {
+      id: slot.key,
+      title: slot.title,
+      spaceId: space.id,
+      spaceName: space.name,
+      wave,
+      status: state.status,
+      statusLabel: state.label,
+      progress: cardProgress(slot),
+      segments: proposed ? [] : slot.segments,
+      agents: proposed ? [] : slot.now.map(row => row.agent),
+      needsYou: [...space.needsYou, ...(proposed ? ["Needs your OK"] : [])],
+      hits: [],
+      dependencies: rawDependencies,
+      blocked: state.status === "blocked",
+      cost,
+      tokens,
+      commits: proposed ? null : slot.commits,
+      slot,
+    };
+    space.cards.push(card);
+    cards.push(card);
+  }
+
+  const aliases = new Map<string, string>();
+  for (const card of cards) {
+    aliases.set(card.id.toLowerCase(), card.id);
+    if (card.slot.state === "proposed") {
+      aliases.set(card.slot.row.proposal.id.toLowerCase(), card.id);
+      aliases.set(`proposal:${card.slot.row.proposal.id}`.toLowerCase(), card.id);
+    } else {
+      aliases.set(card.slot.work.workId.toLowerCase(), card.id);
+      if (card.slot.work.promiseRef) aliases.set(card.slot.work.promiseRef.toLowerCase(), card.id);
+    }
+  }
+  const byId = new Map(cards.map(card => [card.id, card]));
+  for (const card of cards) {
+    card.dependencies = card.dependencies.map(id => aliases.get(id.toLowerCase()) ?? id).filter(id => id !== card.id);
+    card.blocked ||= card.dependencies.some(id => {
+      const dependency = byId.get(id);
+      return !!dependency && dependency.wave !== "shipped" && (card.wave === "now" || waveRank[dependency.wave] > waveRank[card.wave]);
+    });
+  }
+
+  const usedHits = new Set<string>();
+  for (const card of cards) {
+    const title = normalized(card.title);
+    const workId = card.slot.state === "proposed" ? card.slot.row.proposal.id : card.slot.work.workId;
+    card.hits = hits.filter(hit => {
+      if (usedHits.has(hit.id)) return false;
+      const haystack = normalized(`${hit.title} ${hit.buildTag}`);
+      const match = (!!title && title.length >= 4 && haystack.includes(title)) || (!!workId && haystack.includes(normalized(workId)));
+      if (match) usedHits.add(hit.id);
+      return match;
+    });
+  }
+
+  for (const space of spaces.values()) {
+    space.cards.sort((a, b) => statusOrder[a.status] - statusOrder[b.status] || waveRank[a.wave] - waveRank[b.wave] || a.title.localeCompare(b.title));
+  }
+  return {
+    spaces: [...spaces.values()],
+    cards,
+    unassignedHits: hits.filter(hit => !usedHits.has(hit.id)),
+    waveNumber: track.wave,
+  };
+}
+
+export function timelineDependencies(card: TimelineCard, cards: readonly TimelineCard[]) {
+  const byId = new Map(cards.map(item => [item.id, item]));
+  return card.dependencies.map(id => byId.get(id)).filter((item): item is TimelineCard => !!item);
+}
+
+export function timelineUnblocks(card: TimelineCard, cards: readonly TimelineCard[]) {
+  return cards.filter(item => item.dependencies.includes(card.id));
+}
+
+export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boolean {
+  if (lens === "all") return true;
+  if (lens === "shipped") return card.wave === "shipped";
+  if (lens === "building") return card.status === "building" || card.status === "review";
+  if (lens === "issues") return card.hits.length > 0;
+  if (lens === "blocked") return card.blocked;
+  if (lens === "needs") return card.wave !== "shipped" && card.needsYou.length > 0;
+  return !card.blocked && ["queued", "planned"].includes(card.status);
+}
+
+function useTimelineScheduler(projectId: string) {
+  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean }>({ status: null, error: false });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let current = true;
+    let revision = 0;
+    const load = async () => {
+      const at = ++revision;
+      try {
+        const response = await fetch(SCHEDULER_STATUS_PATH, { cache: "no-store" });
+        const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
+        if (!status) throw new Error("Could not load scheduler status");
+        if (current && at === revision) setState({ status, error: false });
+      } catch {
+        if (current && at === revision) setState(previous => ({ status: previous.status, error: true }));
+      }
+    };
+    void load();
+    const timer = window.setInterval(load, 30_000);
+    window.addEventListener("focus", load);
+    return () => { current = false; window.clearInterval(timer); window.removeEventListener("focus", load); };
+  }, [projectId, attempt]);
+  return { ...state, refresh: () => setAttempt(value => value + 1) };
+}
+
+function useTimelineHits(projectId: string) {
+  const [state, setState] = useState<{ hits: TimelineHit[]; more: number; error: boolean }>({ hits: [], more: 0, error: false });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let controller: AbortController | undefined;
+    const load = () => {
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      void fetchBugsHits(projectId, current.signal).then(result => {
+        if (!current.signal.aborted) setState({ hits: result.hits, more: result.more, error: false });
+      }).catch(() => {
+        if (!current.signal.aborted) setState(previous => ({ ...previous, error: true }));
+      });
+    };
+    const unsubscribe = subscribeBugsHits(projectId, load);
+    load();
+    return () => { unsubscribe(); controller?.abort(); };
+  }, [projectId, attempt]);
+  return { ...state, refresh: () => setAttempt(value => value + 1) };
+}
+
+function AvatarStack({ agents, lead = false }: { agents: readonly string[]; lead?: boolean }) {
+  if (!agents.length) return null;
+  return <span className="tl-avatars">
+    {agents.slice(0, 3).map(agent => <span className="tl-avatar" key={agent} title={agent}>
+      <img src={bustUrl(lead ? "lead" : "worker")} alt="" width={16} height={16} />
+      <i aria-hidden="true" />
+    </span>)}
+    {agents.length > 3 && <span className="tl-more">+{agents.length - 3}</span>}
+  </span>;
+}
+
+function Segments({ segments, large = false }: { segments: readonly TimelineSegment[]; large?: boolean }) {
+  if (!segments.length) return null;
+  return <span className={large ? "tl-segments tl-segments-large" : "tl-segments"} role="img"
+    aria-label={segments.map(segment => segment.label).join(", ")}>
+    {segments.map((segment, index) => <i key={`${segment.label}:${index}`} data-tone={segment.tone} title={segment.label} />)}
+  </span>;
+}
+
+function dependencyReason(card: TimelineCard, cards: readonly TimelineCard[]) {
+  if (card.slot.state !== "proposed" && card.status === "blocked") {
+    const reason = text((card.slot.work as TimelineWork).blockReason);
+    if (reason) return reason;
+  }
+  const waiting = timelineDependencies(card, cards).filter(item => item.wave !== "shipped");
+  if (waiting.length) return `Waits on ${waiting[0].title}${waiting.length > 1 ? ` +${waiting.length - 1}` : ""}`;
+  if (card.needsYou.length) return card.needsYou[0];
+  if (card.hits.length) return card.hits[0].title;
+  return card.statusLabel;
+}
+
+function TimelineCardButton({ card, cards, density, selected, match, onSelect, onDragStart }: {
+  card: TimelineCard;
+  cards: readonly TimelineCard[];
+  density: "tick" | "chip" | "block";
+  selected: boolean;
+  match: boolean;
+  onSelect: () => void;
+  onDragStart: (event: DragEvent<HTMLButtonElement>) => void;
+}) {
+  const label = `${card.title}, ${card.blocked ? "Blocked" : card.statusLabel}${card.progress === null ? "" : `, ${card.progress}%`}`;
+  const reason = dependencyReason(card, cards);
+  const draggable = card.wave !== "shipped" && !["building", "review"].includes(card.status);
+  return <button type="button" className="tl-card" data-timeline-card={card.id} data-density={density}
+    data-status={card.status} data-blocked={card.blocked || undefined} data-selected={selected || undefined}
+    data-lens-match={match} aria-pressed={selected} aria-label={label} title={`${card.spaceName} · ${label}`}
+    draggable={draggable} onDragStart={onDragStart} onClick={onSelect}>
+    {density === "tick" ? <span className="tl-tick-label">{card.title}</span> : <>
+      <span className="tl-card-line tl-card-title"><span>{card.title}</span>
+        {card.hits.length > 0 && <b className="tl-hit-count" aria-label={`${card.hits.length} open hits`}>{card.hits.length}</b>}
+        {card.wave === "shipped" && <small>W{card.slot.state !== "proposed" && finite(card.slot.work.waveNumber) ? card.slot.work.waveNumber : "—"}</small>}
+        {card.status === "proposed" && card.cost !== null && <small>{formatUsd(card.cost)}</small>}
+        {card.progress !== null && card.wave !== "shipped" && <small>{card.progress}%</small>}
+      </span>
+      {density === "block" && <span className="tl-card-line tl-card-meta">
+        <Segments segments={card.segments} />
+        <AvatarStack agents={card.agents} />
+        <span className={card.blocked ? "tl-block-reason" : ""}>{card.blocked ? "▧ " : ""}{reason}</span>
+      </span>}
+    </>}
+  </button>;
+}
+
+type LinkPath = { key: string; d: string; tone: "wait" | "unblocks" | "met" | "dim" };
+
+function DependencyOverlay({ bodyRef, cards, selection, mode, revision }: {
+  bodyRef: RefObject<HTMLDivElement | null>;
+  cards: readonly TimelineCard[];
+  selection: TimelineSelection;
+  mode: "selected" | "all";
+  revision: string;
+}) {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const [drawing, setDrawing] = useState<{ width: number; height: number; paths: LinkPath[] }>({ width: 0, height: 0, paths: [] });
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    let frame = 0;
+    let timer = 0;
+    const draw = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const rect = body.getBoundingClientRect();
+        const positions = new Map<string, { left: number; right: number; cx: number; top: number; bottom: number; y: number }>();
+        body.querySelectorAll<HTMLElement>("[data-timeline-card]").forEach(node => {
+          const id = node.dataset.timelineCard;
+          if (!id || positions.has(id)) return;
+          const box = node.getBoundingClientRect();
+          const left = box.left - rect.left + body.scrollLeft;
+          const top = box.top - rect.top + body.scrollTop;
+          positions.set(id, { left, right: left + box.width, cx: left + box.width / 2, top, bottom: top + box.height, y: top + box.height / 2 });
+        });
+        const hot = new Set<string>();
+        if (selection.kind === "card") hot.add(selection.id);
+        if (selection.kind === "space") cards.filter(card => same(card.spaceId, selection.id)).forEach(card => hot.add(card.id));
+        const paths: LinkPath[] = [];
+        for (const card of cards) for (const dependency of timelineDependencies(card, cards)) {
+          const on = hot.has(card.id) || hot.has(dependency.id);
+          if (mode === "selected" && !on) continue;
+          const a = positions.get(dependency.id);
+          const b = positions.get(card.id);
+          if (!a || !b) continue;
+          let d: string;
+          if (Math.abs(a.y - b.y) < 8) d = b.left >= a.right
+            ? `M${a.right} ${a.y}L${b.left - 1} ${b.y}`
+            : `M${a.left} ${a.y}L${b.right + 1} ${b.y}`;
+          else if (Math.abs(b.left - a.right) > 30 || Math.abs(a.left - b.right) > 30) {
+            const forward = b.left > a.right;
+            const x1 = forward ? a.right : a.left;
+            const x2 = forward ? b.left - 1 : b.right + 1;
+            const bend = (x2 - x1) / 2;
+            d = `M${x1} ${a.y}C${x1 + bend} ${a.y},${x2 - bend} ${b.y},${x2} ${b.y}`;
+          } else {
+            const down = b.y > a.y;
+            const y1 = down ? a.bottom : a.top;
+            const y2 = down ? b.top - 1 : b.bottom + 1;
+            const bend = (y2 - y1) / 2;
+            d = `M${a.cx} ${y1}C${a.cx} ${y1 + bend},${b.cx} ${y2 - bend},${b.cx} ${y2}`;
+          }
+          paths.push({ key: `${dependency.id}->${card.id}`, d, tone: !on ? "dim" : dependency.wave === "shipped" ? "met" : hot.has(card.id) ? "wait" : "unblocks" });
+        }
+        const next = { width: body.scrollWidth, height: body.scrollHeight, paths };
+        setDrawing(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      });
+    };
+    draw();
+    timer = window.setTimeout(draw, 280);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(draw);
+    observer?.observe(body);
+    body.querySelectorAll("[data-timeline-card]").forEach(node => observer?.observe(node));
+    window.addEventListener("resize", draw);
+    body.addEventListener("scroll", draw);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+      observer?.disconnect();
+      window.removeEventListener("resize", draw);
+      body.removeEventListener("scroll", draw);
+    };
+  }, [bodyRef, cards, selection, mode, revision]);
+  return <svg ref={svgRef} className="tl-links" width={drawing.width} height={drawing.height} aria-hidden="true">
+    <defs>
+      {(["wait", "unblocks", "met", "dim"] as const).map(tone => <marker key={tone} id={`tl-arrow-${tone}`} viewBox="0 0 8 8"
+        refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8z" className={`tl-arrow-${tone}`} /></marker>)}
+    </defs>
+    {drawing.paths.map(path => <path key={path.key} className={`tl-link-${path.tone}`} d={path.d} markerEnd={`url(#tl-arrow-${path.tone})`} />)}
+  </svg>;
+}
+
+function FactTiles({ facts }: { facts: readonly [string, string | number][] }) {
+  return <div className="tl-facts">{facts.slice(0, 4).map(([label, value]) => <div className="tl-fact" key={label}><span>{label}</span><b>{value}</b></div>)}</div>;
+}
+
+function RelatedCards({ title, cards, onSelect, empty }: {
+  title: string;
+  cards: readonly TimelineCard[];
+  onSelect: (id: string) => void;
+  empty: string;
+}) {
+  return <section className="tl-related"><h3>{title} · {cards.length}</h3>
+    {cards.length ? cards.map(card => <button type="button" key={card.id} onClick={() => onSelect(card.id)}>
+      <i data-status={card.status} /><span>{card.title}</span><small>{card.statusLabel}</small>
+    </button>) : <p>{empty}</p>}
+  </section>;
+}
+
+const columnTemplates: Record<TimelineColumn, string> = {
+  now: "172px 138px minmax(0,1.9fr) minmax(0,1fr) minmax(0,.8fr)",
+  shipped: "172px minmax(0,1.7fr) minmax(0,1.1fr) minmax(0,.75fr) minmax(0,.65fr)",
+  next: "172px 138px minmax(0,1.1fr) minmax(0,1.7fr) minmax(0,.8fr)",
+  later: "172px 138px minmax(0,1.1fr) minmax(0,.9fr) minmax(0,1.6fr)",
+};
+
+export function ShellV2Timeline({ project }: { project: string }) {
+  const view = useStationProject(project);
+  const scheduler = useTimelineScheduler(project);
+  const pending = usePendingPromises(project ? [project] : []);
+  const previewHits = useTimelineHits(project);
+  const [overrides, setOverrides] = useState<TimelineOverrides>(() => readTimelineWaveOverrides(localStorageOrNull(), project));
+  const overridesRef = useRef(overrides);
+  const [lens, setLens] = useState<TimelineLens>("all");
+  const [focus, setFocus] = useState<TimelineColumn>("now");
+  const [links, setLinks] = useState<"selected" | "all">("selected");
+  const [selection, setSelection] = useState<TimelineSelection>({ kind: "project" });
+  const [showComplete, setShowComplete] = useState(false);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; previous: TimelineOverrides } | null>(null);
+  const [approval, setApproval] = useState<ProposedSlot | null>(null);
+  const [ask, setAsk] = useState("");
+  const [askNote, setAskNote] = useState<{ text: string; error?: boolean } | null>(null);
+  const [asking, setAsking] = useState(false);
+  const askPending = useRef(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const model = useMemo(() => buildTimelineModel({
+    status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], hits: previewHits.hits, overrides,
+  }), [scheduler.status, project, pending.rows, view, previewHits.hits, overrides]);
+  const overlord = skyZonesFor(view).overlord.member?.agent;
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const canEdit = role === "owner" && !readOnly;
+
+  useEffect(() => {
+    overridesRef.current = overrides;
+    writeTimelineWaveOverrides(localStorageOrNull(), project, overrides);
+  }, [project, overrides]);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), TIMELINE_UNDO_MS);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
+  const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
+    : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;
+  const effectiveSelection: TimelineSelection = selection.kind === "card" && !selectedCard || selection.kind === "space" && !selectedSpace
+    ? { kind: "project" } : selection;
+  const complete = model.spaces.filter(space => space.cards.length > 0 && space.cards.every(card => card.wave === "shipped"));
+  const open = model.spaces.filter(space => !complete.includes(space));
+  const done = model.cards.filter(card => card.wave === "shipped").length;
+  const building = model.cards.filter(card => card.status === "building" || card.status === "review").length;
+  const blocked = model.cards.filter(card => card.blocked).length;
+  const issueCount = model.cards.reduce((sum, card) => sum + card.hits.length, 0) + model.unassignedHits.length + previewHits.more;
+  const built = model.cards.length ? Math.round(model.cards.reduce((sum, card) => sum + (card.progress ?? (card.wave === "shipped" ? 100 : 0)), 0) / model.cards.length) : 0;
+
+  const applyOverrides = (next: TimelineOverrides) => {
+    overridesRef.current = next;
+    setOverrides(next);
+  };
+  const replan = (card: TimelineCard, wave: TimelineWave) => {
+    if (card.wave === "shipped" || card.wave === wave || ["building", "review"].includes(card.status)) return;
+    const previous = overridesRef.current;
+    applyOverrides({ ...previous, [card.id]: wave });
+    setSelection({ kind: "card", id: card.id });
+    setToast({ text: `${card.title} moved to ${wave === "now" ? "Now" : wave === "next" ? "Next" : "Later"}. Local plan only.`, previous });
+  };
+  const move = (card: TimelineCard, direction: -1 | 1) => {
+    const index = TIMELINE_WAVES.indexOf(card.wave as TimelineWave);
+    const target = TIMELINE_WAVES[index + direction];
+    if (target) replan(card, target);
+  };
+  const selectSpace = (id: string) => setSelection(current => current.kind === "space" && same(current.id, id) ? { kind: "project" } : { kind: "space", id });
+  const contextName = selectedCard?.title ?? selectedSpace?.name ?? view?.team.name ?? project;
+  const contextPrompt = (question: string) => `${question}\n\nTimeline context: ${contextName} (${view?.team.name ?? project}).`;
+  const prefill = (question: string) => {
+    if (!overlord) return;
+    const key = `${overlord.id}:draft`;
+    const prompt = contextPrompt(question);
+    const draft = getDraft(key);
+    setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
+    setAskNote({ text: "Prefilled Overlord chat with this Timeline selection." });
+  };
+  const sendAsk = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!ask.trim() || !overlord || !canEdit || DEMO || askPending.current) return;
+    askPending.current = true;
+    setAsking(true);
+    setAskNote(null);
+    try {
+      await sendMessage(overlord.id, contextPrompt(ask.trim()));
+      setAsk("");
+      setAskNote({ text: "Asked Overlord." });
+    } catch (error) {
+      setAskNote({ text: error instanceof Error ? error.message : "Could not ask Overlord.", error: true });
+    } finally {
+      askPending.current = false;
+      setAsking(false);
+    }
+  };
+
+  const renderRow = (space: TimelineSpace, compact = false) => <div className="tl-row" data-selected={effectiveSelection.kind === "space" && same(effectiveSelection.id, space.id) || undefined}
+    data-complete={compact || undefined} data-space-row={space.id} key={space.id}>
+    <button type="button" className="tl-space" aria-pressed={effectiveSelection.kind === "space" && same(effectiveSelection.id, space.id)}
+      onClick={() => selectSpace(space.id)} title={`${space.name} · ${space.cards.filter(card => card.wave === "shipped").length}/${space.cards.length} shipped`}>
+      <span className="tl-space-title"><AvatarStack agents={space.lead ? [space.lead] : []} lead /><b>{space.name}</b>
+        {space.needsCount > 0 && <span className="tl-needs-count" title={space.needsYou.join("; ")}>{space.needsCount}</span>}</span>
+      {!compact && <span className="tl-space-meta"><span className="tl-health">{space.cards.map(card => <i key={card.id} data-status={card.blocked ? "blocked" : card.status} />)}</span>
+        <small>{space.cards.filter(card => card.wave === "shipped").length}/{space.cards.length}</small></span>}
+    </button>
+    {compact ? <div className="tl-cell tl-complete-cards">{space.cards.map(card => <TimelineCardButton key={card.id} card={card} cards={model.cards}
+      density="chip" selected={effectiveSelection.kind === "card" && effectiveSelection.id === card.id} match={timelineLensMatch(lens, card)}
+      onSelect={() => setSelection({ kind: "card", id: card.id })} onDragStart={() => {}} />)}</div>
+      : TIMELINE_COLUMNS.map(column => <div className="tl-cell" data-column={column} data-space={space.id} key={column}
+        onDragOver={event => { if (column !== "shipped" && dragId) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
+        onDrop={(event: DragEvent<HTMLDivElement>) => {
+          event.preventDefault();
+          const card = model.cards.find(item => item.id === dragId);
+          if (card && same(card.spaceId, space.id) && column !== "shipped") replan(card, column);
+          setDragId(null);
+        }}>
+        {space.cards.filter(card => card.wave === column).map(card => {
+          const density = column === "shipped" ? focus === "shipped" ? "chip" : "tick" : focus === column ? "block" : "chip";
+          return <TimelineCardButton key={card.id} card={card} cards={model.cards} density={density}
+            selected={effectiveSelection.kind === "card" && effectiveSelection.id === card.id} match={timelineLensMatch(lens, card)}
+            onSelect={() => setSelection({ kind: "card", id: card.id })}
+            onDragStart={event => { event.dataTransfer.setData("text/plain", card.id); event.dataTransfer.effectAllowed = "move"; setDragId(card.id); }} />;
+        })}
+        {column === "shipped" && !space.cards.some(card => card.wave === "shipped") && <span className="tl-none">nothing yet</span>}
+      </div>)}
+  </div>;
+
+  const projectFacts: [string, string | number][] = [["Cards", model.cards.length], ["Shipped", done], ["Building", building], ["Built", `${built}%`]];
+  const spaceCards = selectedSpace?.cards ?? [];
+  const cardWaits = selectedCard ? timelineDependencies(selectedCard, model.cards) : [];
+  const cardOuts = selectedCard ? timelineUnblocks(selectedCard, model.cards) : [];
+  const spaceWaits = selectedSpace ? model.cards.filter(card => spaceCards.some(own => own.dependencies.includes(card.id)) && !spaceCards.includes(card)) : [];
+  const spaceOuts = selectedSpace ? model.cards.filter(card => card.dependencies.some(id => spaceCards.some(own => own.id === id)) && !spaceCards.includes(card)) : [];
+  const blockers = model.cards.filter(card => card.blocked).sort((a, b) => timelineUnblocks(b, model.cards).length - timelineUnblocks(a, model.cards).length);
+  const summary = selectedCard
+    ? `${selectedCard.title} is ${selectedCard.blocked ? "blocked" : selectedCard.statusLabel.toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
+    : selectedSpace
+      ? `${selectedSpace.name}: ${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
+      : model.cards.length
+        ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${building} in flight, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
+        : "No Promise cards yet. Scheduled work and pending proposals will appear here as they are added.";
+
+  return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
+    onDragEnd={() => setDragId(null)}
+    style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
+    <header className="tl-top">
+      <strong>Timeline</strong>
+      <div className="tl-lenses" role="group" aria-label="Timeline filters">
+        {TIMELINE_LENSES.map(item => {
+          const label = item === "needs" ? "Needs you" : item[0].toUpperCase() + item.slice(1);
+          const count = item === "all" ? model.cards.length : item === "issues" ? issueCount : model.cards.filter(card => timelineLensMatch(item, card)).length;
+          return <button type="button" key={item} className="tl-lens" data-lens={item} aria-pressed={lens === item}
+            onClick={() => setLens(current => current === item ? "all" : item)}><span>{label}</span><b>{count}</b></button>;
+        })}
+      </div>
+      <span className="tl-links-label">Links</span>
+      <div className="tl-link-toggle" role="group" aria-label="Dependency links">
+        {(["selected", "all"] as const).map(mode => <button type="button" key={mode} aria-pressed={links === mode}
+          onClick={() => setLinks(mode)}>{mode === "selected" ? "Selected" : "All"}</button>)}
+      </div>
+    </header>
+
+    {(scheduler.error || pending.error || previewHits.error) && <div className="tl-notice" role="alert">
+      {scheduler.error && <span>Promise progress could not refresh.</span>}{pending.error && <span>Proposals could not refresh.</span>}{previewHits.error && <span>Preview hits could not refresh.</span>}
+      <button type="button" onClick={() => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); }}>Retry</button>
+    </div>}
+
+    <div className="tl-work">
+      <section className="tl-map" aria-label="Spaces and waves">
+        <div className="tl-map-body" ref={bodyRef}>
+          <DependencyOverlay bodyRef={bodyRef} cards={model.cards} selection={effectiveSelection} mode={links}
+            revision={`${focus}:${lens}:${showComplete}:${overridesRef.current ? Object.keys(overrides).join(",") : ""}`} />
+          <div className="tl-map-head">
+            <div><span className="tl-grip" aria-hidden="true" /><b>Spaces</b><small>{model.spaces.length}</small></div>
+            {TIMELINE_COLUMNS.map(column => <button type="button" key={column} className="tl-column-head" aria-pressed={focus === column}
+              title="Stretch this column" onClick={() => setFocus(current => current === column ? "now" : column)}>
+              <b>{column === "shipped" ? "Shipped" : column === "now" ? `Now${model.waveNumber ? ` · Wave ${model.waveNumber}` : ""}` : column === "next" ? "Next" : "Later"}</b>
+              <small>{model.cards.filter(card => card.wave === column).length}</small><span>{focus === column ? "◂▸" : "▸◂"}</span>
+            </button>)}
+          </div>
+          <div className="tl-rows">
+            {!model.cards.length && <p className="tl-empty">No live Promise cards in this project.</p>}
+            {open.map(space => renderRow(space))}
+            {complete.length > 0 && <div className="tl-complete-band"><button type="button" aria-expanded={showComplete}
+              onClick={() => setShowComplete(value => !value)}>{showComplete ? "▾" : "▸"} Complete · {complete.length} {complete.length === 1 ? "space" : "spaces"}</button><span /></div>}
+            {showComplete && complete.map(space => renderRow(space, true))}
+          </div>
+        </div>
+        <footer className="tl-map-foot"><span><i data-status="shipped" />Shipped</span><span><i data-status="review" />In review</span><span><i data-status="building" />Building</span><span><i data-status="blocked" />Blocked</span>
+          <span className="tl-foot-hint">Drag a card to replan locally · click a wave to stretch it</span></footer>
+      </section>
+
+      <aside className="tl-inspector" aria-label="Timeline inspector">
+        <header className="tl-inspector-head"><strong>{selectedCard ? selectedCard.title : selectedSpace ? selectedSpace.name : "Whole project"}</strong>
+          <span>{selectedCard ? selectedCard.blocked ? "Blocked" : selectedCard.statusLabel : selectedSpace ? `${spaceCards.filter(card => card.wave === "shipped").length}/${spaceCards.length} shipped` : "Project"}</span>
+          {effectiveSelection.kind !== "project" && <button type="button" aria-label="Clear Timeline selection" onClick={() => setSelection({ kind: "project" })}>×</button>}
+        </header>
+        <div className="tl-inspector-body">
+          <p className="tl-summary">{summary}</p>
+          {selectedCard ? <>
+            <div className="tl-card-location"><button type="button" onClick={() => selectSpace(selectedCard.spaceId)}>{selectedCard.spaceName}</button><span>{selectedCard.wave}</span><AvatarStack agents={selectedCard.agents} /></div>
+            <Segments segments={selectedCard.segments} large />
+            <FactTiles facts={[["Wave", selectedCard.wave], ["Progress", selectedCard.progress === null ? "—" : `${selectedCard.progress}%`],
+              ["Spend", selectedCard.cost === null ? "—" : formatUsd(selectedCard.cost)], ["Tokens", selectedCard.tokens === null ? "—" : formatTokens(selectedCard.tokens)]]} />
+            {selectedCard.hits.length > 0 && <section className="tl-related"><h3>Issues · {selectedCard.hits.length}</h3>{selectedCard.hits.map(hit => <p className="tl-issue" key={hit.id}>{hit.title}</p>)}</section>}
+            <RelatedCards title="Waits on" cards={cardWaits} onSelect={id => setSelection({ kind: "card", id })} empty="Nothing. It can be built on its own." />
+            <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} empty="Nothing is waiting on this." />
+          </> : selectedSpace ? <>
+            <FactTiles facts={[["Cards", spaceCards.length], ["Shipped", spaceCards.filter(card => card.wave === "shipped").length],
+              ["In flight", spaceCards.filter(card => ["building", "review"].includes(card.status)).length], ["Needs you", selectedSpace.needsCount]]} />
+            <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} empty="No cross-space prerequisites." />
+            <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} empty="No other space is waiting on this one." />
+          </> : <>
+            <FactTiles facts={projectFacts} />
+            <RelatedCards title="Holding up the most" cards={blockers.slice(0, 5)} onSelect={id => setSelection({ kind: "card", id })} empty="Nothing is blocked." />
+            {model.unassignedHits.length > 0 && <section className="tl-related"><h3>Project issues · {model.unassignedHits.length}</h3>{model.unassignedHits.map(hit => <p className="tl-issue" key={hit.id}>{hit.title}</p>)}</section>}
+          </>}
+        </div>
+        {selectedCard && <div className="tl-inspector-actions">
+          {selectedCard.slot.state === "proposed" && <button type="button" className="tl-primary" disabled={!canEdit}
+            onClick={() => setApproval(selectedCard.slot as ProposedSlot)}>Approve Promise</button>}
+          <button type="button" disabled={selectedCard.wave === "shipped" || selectedCard.wave === "now" || ["building", "review"].includes(selectedCard.status)}
+            onClick={() => move(selectedCard, -1)}>◂ Pull earlier</button>
+          <button type="button" disabled={selectedCard.wave === "shipped" || selectedCard.wave === "later" || ["building", "review"].includes(selectedCard.status)}
+            onClick={() => move(selectedCard, 1)}>Push later ▸</button>
+          <button type="button" onClick={() => openAgent("station:try")}>Open in Try</button>
+        </div>}
+        <section className="tl-ask" aria-label="Ask Overlord about Timeline">
+          <div className="tl-quick"><img src={bustUrl("overlord")} alt="" width={20} height={20} />
+            {["Where are we?", "What's blocking it?", "What's next?"].map(question => <button type="button" key={question} disabled={!overlord}
+              onClick={() => prefill(question)}>{question}</button>)}</div>
+          <form onSubmit={sendAsk}><input value={ask} onChange={event => setAsk(event.target.value)} aria-label={`Ask Overlord about ${contextName}`}
+            placeholder={`Ask about ${contextName}`} /><button type="submit" className="tl-primary" disabled={!ask.trim() || !overlord || !canEdit || DEMO || asking}>{asking ? "Asking…" : "Ask"}</button></form>
+          {askNote && <p role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
+        </section>
+      </aside>
+    </div>
+
+    {toast && <div className="tl-toast" role="status" aria-live="polite"><div><span>{toast.text}</span><button type="button" onClick={() => {
+      applyOverrides(toast.previous);
+      setToast(null);
+    }}>Undo</button></div><i /></div>}
+    {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
+  </section>;
+}
