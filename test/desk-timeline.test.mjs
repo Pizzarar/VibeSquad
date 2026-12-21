@@ -487,3 +487,83 @@ test("Board and Timeline building counts share one roster source; no active work
   assert.equal(timelineSpaceActivity(model.spaces.find(sp => sp.id === "a")).label, "Needs you");
   assert.equal(timelineSpaceActivity(model.spaces.find(sp => sp.id === "a")).building, 1);
 });
+
+// ---- T2b data-in, screen-rules-out tests (pure) ----
+const emptyLane = (laneId, over = {}) => ({ laneId, name: laneId, inRoster: true, active: [], blocked: [], coming: [], recentlyFinished: [], blockedMore: 0, quiet: true, ...over });
+const item = (key, bucket, over = {}) => ({ key, bucket, source: "work", lane: "x", title: key, ...over });
+
+test("dispatch attempt ts survives parseSchedulerStatus and reaches the board", async () => {
+  const { parseSchedulerStatus } = await import("../src/shellV2Logic.ts");
+  const { buildTimelineBoard } = await import("../src/timelineBoardLogic.ts");
+  const body = { projects: {}, work: [{ workId: "w", project: "vibesquad", lane: "a", state: "active", nextAction: "W",
+    dispatch: { attempts: [{ agentId: "ag", profile: "Implement", ts: "2026-12-21T10:00:00Z" }] } }] };
+  const parsed = parseSchedulerStatus(body);
+  assert.equal(parsed.work[0].dispatch.attempts[0].ts, "2026-12-21T10:00:00Z");
+  const board = buildTimelineBoard({ status: parsed, projectId: "vibesquad", pending: [], views: [] });
+  assert.equal(board.lanes.find(l => l.laneId === "a").active[0].dispatchedAt, "2026-12-21T10:00:00Z");
+  // No ts: no time is invented.
+  const noTs = parseSchedulerStatus({ ...body, work: [{ ...body.work[0], dispatch: { attempts: [{ agentId: "ag" }] } }] });
+  assert.equal(buildTimelineBoard({ status: noTs, projectId: "vibesquad", pending: [], views: [] }).lanes[0].active[0].dispatchedAt, undefined);
+});
+
+test("agoText: minutes, hours, days, and nothing for missing or bad input", async () => {
+  const { agoText } = await import("../src/timelineBoardLayout.ts");
+  const now = Date.parse("2026-12-21T12:00:00Z");
+  assert.equal(agoText(undefined, now), null);
+  assert.equal(agoText("", now), null);
+  assert.equal(agoText("not a date", now), null);
+  assert.equal(agoText("2026-12-21T11:59:40Z", now), "just now");
+  assert.equal(agoText("2026-12-21T12:30:00Z", now), "just now", "a future time never goes negative");
+  assert.equal(agoText("2026-12-21T11:54:00Z", now), "6m ago");
+  assert.equal(agoText("2026-12-21T09:00:00Z", now), "3h ago");
+  assert.equal(agoText("2026-12-21T07:13:00Z", now), "4h 47m ago");
+  assert.equal(agoText("2026-12-18T12:00:00Z", now), "3d ago");
+});
+
+test("layoutBoard: running lanes first, owner waits first, ties by name, quiet folded, filter drops lanes with no match", async () => {
+  const { layoutBoard } = await import("../src/timelineBoardLayout.ts");
+  const lanes = [
+    emptyLane("quiet-b"), emptyLane("coming-only", { coming: [item("c", "coming")] }),
+    emptyLane("blocked-other", { blocked: [item("b1", "blocked", { waitsOn: "other" })] }),
+    emptyLane("blocked-owner", { blocked: [item("b2", "blocked", { waitsOn: "owner" })] }),
+    emptyLane("run-b", { active: [item("r1", "active")] }), emptyLane("run-a", { active: [item("r2", "active")] }),
+    emptyLane("run-owner", { active: [item("r3", "active")], blocked: [item("b3", "blocked", { waitsOn: "owner" })] }),
+    emptyLane("more-only", { blockedMore: 3 }), emptyLane("quiet-a"),
+  ].map(l => ({ ...l, quiet: !l.active.length && !l.blocked.length && !l.coming.length && !l.blockedMore }));
+  const board = { lanes, totals: { active: 3, blocked: 3, coming: 1 } };
+  const all = layoutBoard(board, null);
+  assert.deepEqual(all.lanes.map(l => l.laneId), ["run-owner", "run-a", "run-b", "blocked-owner", "blocked-other", "more-only", "coming-only"]);
+  assert.deepEqual(all.quiet.map(l => l.laneId), ["quiet-a", "quiet-b"]);
+  const again = layoutBoard({ ...board, lanes: [...lanes].reverse() }, null);
+  assert.deepEqual(again.lanes.map(l => l.laneId), all.lanes.map(l => l.laneId), "input order never changes the layout");
+  const blocked = layoutBoard(board, "blocked");
+  assert.deepEqual(blocked.lanes.map(l => l.laneId), ["run-owner", "blocked-owner", "blocked-other", "more-only"], "a lane with only unlisted blocked units still matches");
+  assert.equal(blocked.quiet.length, 0);
+  assert.equal(blocked.hiddenByFilter, lanes.length - 4);
+  assert.deepEqual(layoutBoard(board, "coming").lanes.map(l => l.laneId), ["coming-only"]);
+  assert.deepEqual(layoutBoard({ lanes: [], totals: { active: 0, blocked: 0, coming: 0 } }, null), { lanes: [], quiet: [], hiddenByFilter: 0 });
+});
+
+test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMore, other projects ignored, laneNext running stays Coming", async () => {
+  const { buildTimelineBoard } = await import("../src/timelineBoardLogic.ts");
+  const status = { projects: {}, work: [],
+    laneBlocked: {
+      "vibesquad/usage": [{ id: "u1", goal: "Ledger repair", reason: "waiting on X", needsOwner: true }, { id: "u2", goal: "Burn accuracy" }],
+      "VibeSquad/Desk": [{ id: "d1", goal: "Case test" }], "other/usage": [{ id: "o1", goal: "Not mine" }], usage: [{ id: "bare", goal: "Bare key" }] },
+    laneBlockedTotal: { "vibesquad/usage": 5, "vibesquad/desk": 1, "vibesquad/ghost": 2, "other/usage": 9 },
+    laneNext: { "vibesquad/runner-pilot": [{ id: "unit-run-agy", goal: "Agy split reply", status: "running" }, { id: "u2", goal: "dup of a blocked unit", status: "todo" }] } };
+  const board = buildTimelineBoard({ status, projectId: "vibesquad", pending: [], views: [] });
+  const usage = board.lanes.find(l => l.laneId === "usage");
+  assert.deepEqual(usage.blocked.map(i => i.title), ["Ledger repair", "Burn accuracy"]);
+  assert.equal(usage.blocked[0].waitsOn, "owner");
+  assert.equal(usage.blocked[1].reason, "No reason recorded");
+  assert.equal(usage.blockedMore, 3, "5 counted, 2 listed");
+  assert.equal(board.lanes.find(l => l.laneId === "Desk").blockedMore, 0, "1 counted, 1 listed: nothing more");
+  assert.equal(board.lanes.find(l => l.laneId === "ghost")?.blockedMore, 2, "a lane known only by its total still shows the count");
+  assert.equal(board.lanes.some(l => l.items?.length || l.laneId === "bare" || l.laneId === "o1"), false);
+  assert.equal(board.totals.blocked, 2 + 3 + 1 + 2, "listed once plus the unlisted rest, never twice");
+  const runner = board.lanes.find(l => l.laneId === "runner-pilot");
+  assert.equal(runner.active.length, 0, "marked running in a task file is not Active");
+  assert.equal(runner.coming.find(i => i.title === "Agy split reply").state, "running");
+  assert.equal(board.totals.active, 0);
+});
