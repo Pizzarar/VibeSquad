@@ -649,8 +649,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const askAboutBoard = (pick: NonNullable<BoardSelection>) => askAbout(itemContext(pick.item, pick.laneName, view?.team.name ?? project, Date.now()));
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
   const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
-  const feedUnavailable = !scheduler.status;
-  const boardFeed = { unavailable: feedUnavailable, loading: scheduler.loading, progressFailed: scheduler.error, proposalsFailed: pending.error, loadedAt: scheduler.loadedAt };
+  const boardFeed = {
+    scheduler: { loadedAt: scheduler.status ? scheduler.loadedAt : null, failed: scheduler.error, loading: scheduler.loading },
+    proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error },
+  };
   const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); };
   const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
     <button type="button" aria-pressed={viewMode === "board"} onClick={() => chooseView("board")}>Board</button>

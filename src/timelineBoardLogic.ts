@@ -33,8 +33,12 @@ export type BoardItem = {
   state?: string;
   /** Blocked only: plain-language reason and whether it was actually recorded (false = the placeholder). */
   reason?: string;
+  /** Blocked only: the original text when `reason` is a plain-language summary of a raw error. */
+  rawReason?: string;
   reasonRecorded?: boolean;
   waitsOn?: BoardWaitsOn;
+  /** A further work row naming an agent another row already counts: shown, never counted again. */
+  sameAgentRow?: boolean;
   /** Active scheduler work only: true when the roster does not confirm anyone running on it (open dispatch attempt alone is not proof). */
   noConfirmedAgent?: boolean;
   /** Coming only: a proposal waiting for the owner's OK. */
@@ -46,6 +50,8 @@ export type BoardLane = {
   name: string;
   /** False for a lane that has work but is not in the roster (or is hidden/removed there). */
   inRoster: boolean;
+  /** The lane is hidden or removed in the roster: only its blocked work, owner asks and active scheduler work show. */
+  hidden: boolean;
   active: BoardItem[];
   blocked: BoardItem[];
   coming: BoardItem[];
@@ -56,10 +62,12 @@ export type BoardLane = {
   quiet: boolean;
 };
 export type BoardTotals = { active: number; blocked: number; coming: number };
-export type TimelineBoard = { lanes: BoardLane[]; totals: BoardTotals };
+/** hiddenActiveAgents: running agents in hidden lanes. They are not listed, but the board never claims "nothing active" past them. */
+export type TimelineBoard = { lanes: BoardLane[]; totals: BoardTotals; hiddenActiveAgents: number };
 
 const same = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const clean = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+const needsOwnerItem = (i: BoardItem) => i.waitsOn === "owner" || i.awaitingOwnerOk === true;
 const isLive = (m: Member) => m.kind !== "old-lead" && !m.agent.archivedAt && !m.agent.archived && m.agent.status !== "closed";
 
 function roleOf(m: Member): BoardRole {
@@ -71,9 +79,13 @@ function jobName(m: Member): string {
   const l = (m.agent.labels ?? {}) as Record<string, string>;
   return clean(l.job) || clean(l.unit) || clean(l.task) || clean(m.agent.title) || m.agent.id;
 }
+/** Raw provider or transport errors: URLs, JSON bodies, status codes. They are not a reason a person can act on. */
+const RAW_ERROR = /https?:\/\/|[{[]\s*"|\b(?:ECONN\w+|ETIMEDOUT|ENOTFOUND)\b|\b(?:status|error|http|code)\W{0,3}[45]\d\d\b|\b[45]\d\d\s+(?:error|bad|internal|too many|service|overloaded)|overloaded_error|rate_limit|invalid_request|api[_ ]error/i;
+export const PROVIDER_ERROR_TEXT = "The model provider returned an error";
 const reasonOf = (raw: unknown) => {
   const text = clean(raw);
-  return text ? { reason: text, reasonRecorded: true } : { reason: NO_REASON_RECORDED, reasonRecorded: false };
+  if (!text) return { reason: NO_REASON_RECORDED, reasonRecorded: false };
+  return RAW_ERROR.test(text) ? { reason: PROVIDER_ERROR_TEXT, reasonRecorded: true, rawReason: text } : { reason: text, reasonRecorded: true };
 };
 
 /** The reason a hold or park recorded: the summary of the scheduler checkpoint written at that moment, never another one. */
@@ -113,25 +125,26 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     const key = id.toLowerCase();
     let found = lanes.get(key);
     if (!found) {
-      found = { laneId: id, name: name || id, inRoster, active: [], blocked: [], coming: [], recentlyFinished: [], blockedMore: 0, quiet: true };
+      found = { laneId: id, name: name || id, inRoster, hidden: false, active: [], blocked: [], coming: [], recentlyFinished: [], blockedMore: 0, quiet: true };
       lanes.set(key, found);
     }
     return found;
   };
   const rosterMembers: Member[] = [];
   const hiddenLanes = new Set<string>();
+  const hiddenNames = new Map<string, string>();
+  const laneOfMember = new Map<string, string>();
   for (const row of view?.lanes ?? []) {
-    if (row.lane.id === "_other") continue;
-    if (row.lane.state === "removed" || isHiddenLane(view!.team, row.lane)) { hiddenLanes.add(row.lane.id.toLowerCase()); continue; }
-    lane(row.lane.id, row.lane.name, true);
-    for (const m of row.members) if (isLive(m)) rosterMembers.push(m);
+    // Members in _other have no lane of their own: they go to the No lane group (lane "").
+    if (row.lane.id === "_other") { for (const m of row.members) { laneOfMember.set(m.agent.id, ""); if (isLive(m)) rosterMembers.push(m); } continue; }
+    const hidden = row.lane.state === "removed" || isHiddenLane(view!.team, row.lane);
+    if (hidden) { hiddenLanes.add(row.lane.id.toLowerCase()); hiddenNames.set(row.lane.id.toLowerCase(), row.lane.name); } else lane(row.lane.id, row.lane.name, true);
+    for (const m of row.members) { laneOfMember.set(m.agent.id, row.lane.id); if (isLive(m)) rosterMembers.push(m); }
   }
   const visible = (laneId: string) => !hiddenLanes.has(laneId.toLowerCase());
 
   // One item per agent that is running or needs the owner. Blocked wins over Active.
   const agentItems = new Map<string, BoardItem>();
-  const laneOfMember = new Map<string, string>();
-  for (const row of view?.lanes ?? []) for (const m of row.members) laneOfMember.set(m.agent.id, row.lane.id);
   for (const m of rosterMembers) {
     const laneId = laneOfMember.get(m.agent.id) ?? "";
     const needs = countsAsNeedsYou(m);
@@ -183,8 +196,8 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
         mine.state = w.state;
         mine.dispatchedAt = stamp(w);
       } else if (mine && mine.bucket === "active") {
-        // A further row naming the same running agent keeps its own entry. No agentId, so the agent still counts once.
-        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, startedAt: mine.startedAt, dispatchedAt: stamp(w) });
+        // A further row naming the same running agent keeps its own entry, but the agent still counts once.
+        items.push({ ...base, key: slot.key, bucket: "active", source: "work", role, agentId: agent!, sameAgentRow: true, startedAt: mine.startedAt, dispatchedAt: stamp(w) });
       } else {
         // An open dispatch attempt never makes an agent count: no agentId here, so no pulse tally picks it up.
         // An agent that is not running (idle with a Needs-you flag stays in Blocked) does not confirm the row either.
@@ -235,19 +248,23 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   coming.sort((a, b) => a.rank - b.rank);
   for (const { rank: _rank, ...item } of coming) items.push(item);
 
-  // Items in a hidden or removed lane are dropped. Anything else lands in its lane, created on the fly if not in the roster.
+  // Items in a hidden or removed lane: blocked work, owner asks and active scheduler work stay (the lane is tagged hidden); the rest is dropped.
   // Items with no lane go to a "No lane" group.
   const seen = new Set<string>();
+  const hiddenActive = new Set<string>();
   for (const item of items) {
-    // Active scheduler work stays visible even in a hidden or removed lane; everything else there is dropped.
-    const keepHidden = item.bucket === "active" && item.source === "work";
-    if (item.lane && !visible(item.lane) && !keepHidden || seen.has(item.key)) continue;
+    if (seen.has(item.key)) continue;
+    if (item.lane && !visible(item.lane)) {
+      const keep = item.bucket === "blocked" || needsOwnerItem(item) || (item.bucket === "active" && item.source === "work");
+      if (!keep) { if (item.bucket === "active" && item.agentId) hiddenActive.add(item.agentId); continue; }
+    }
     seen.add(item.key);
     if (item.lane) lane(item.lane)[item.bucket].push(item);
     else lane(NO_LANE_ID, "No lane")[item.bucket].push({ ...item, lane: NO_LANE_ID });
   }
   for (const [id, entry] of lanes) {
-    if (!visible(id) && !(entry.active.length && !entry.inRoster)) { lanes.delete(id); continue; }
+    if (!visible(id) && !entry.active.length && !entry.blocked.length && !entry.coming.length) { lanes.delete(id); continue; }
+    if (!visible(id)) { entry.hidden = true; entry.name = hiddenNames.get(id) ?? entry.name; }
     entry.quiet = !entry.active.length && !entry.blocked.length && !entry.coming.length;
     entry.recentlyFinished.sort((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""));
   }
@@ -256,13 +273,14 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     if (!totalKey.toLowerCase().startsWith(prefix) || totalKey.length === prefix.length) continue;
     const id = totalKey.slice(prefix.length).toLowerCase();
     const more = Math.max(0, Math.floor(total) - (blockedListed.get(id) ?? 0));
-    const target = more ? lanes.get(id) ?? (visible(id) ? lane(totalKey.slice(prefix.length)) : undefined) : undefined;
-    if (target && more) { target.blockedMore = more; target.quiet = false; }
+    const target = more ? lanes.get(id) ?? lane(totalKey.slice(prefix.length)) : undefined;
+    if (target && more) { target.blockedMore = more; target.quiet = false; if (!visible(id)) { target.hidden = true; target.name = hiddenNames.get(id) ?? target.name; } }
   }
   const list = [...lanes.values()];
   return { lanes: list, totals: {
-    active: list.reduce((n, l) => n + l.active.length, 0),
+    // One per running agent: a second row naming the same agent adds nothing.
+    active: list.reduce((n, l) => n + l.active.filter(i => !i.sameAgentRow).length, 0),
     blocked: list.reduce((n, l) => n + l.blocked.length + l.blockedMore, 0),
     coming: list.reduce((n, l) => n + l.coming.length, 0),
-  } };
+  }, hiddenActiveAgents: hiddenActive.size };
 }

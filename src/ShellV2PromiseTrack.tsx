@@ -18,7 +18,7 @@ export const explorationStages = { captured: "Captured", exploring: "Exploring",
 
 export function usePendingPromises(projectIds: readonly string[]) {
   const scope = projectIds.join("|");
-  const [result, setResult] = useState({ scope, rows: [] as WaitingRow[], error: false });
+  const [result, setResult] = useState({ scope, rows: [] as WaitingRow[], error: false, loadedAt: null as number | null });
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const ids = scope ? scope.split("|") : [];
@@ -40,6 +40,8 @@ export function usePendingPromises(projectIds: readonly string[]) {
         rows: results.flatMap((entry, index) => entry.status === "fulfilled" ? entry.value
           : previous.scope === scope ? previous.rows.filter(row => row.teamId === ids[index]) : []),
         error: results.some(entry => entry.status === "rejected"),
+        // Time of the last load where every project answered: the board says how old its proposals are from this.
+        loadedAt: results.every(entry => entry.status === "fulfilled") ? Date.now() : previous.scope === scope ? previous.loadedAt : null,
       }));
     }
     void load();
@@ -50,6 +52,7 @@ export function usePendingPromises(projectIds: readonly string[]) {
   return {
     rows: result.scope === scope ? result.rows : [],
     error: result.scope === scope && result.error,
+    loadedAt: result.scope === scope ? result.loadedAt : null,
     refresh: () => setTick(value => value + 1),
   };
 }

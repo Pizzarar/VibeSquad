@@ -109,6 +109,30 @@ const same = (a: string | null | undefined, b: string | null | undefined) =>
   typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : 0);
 
+const str = (x: unknown) => (typeof x === "string" ? x : undefined);
+/** Read the optional promises[] list one entry at a time: a wrong-typed optional field is dropped, never kept to crash a reader later. */
+function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: SchedulerPromise[] = [];
+  for (const p of raw as Record<string, unknown>[]) {
+    if (!p || typeof p !== "object" || typeof p.project !== "string" || typeof p.lane !== "string" || typeof p.proposalId !== "string") continue;
+    const title = str(p.title)?.trim();
+    const limit = p.spendingLimit && typeof p.spendingLimit === "object" && !Array.isArray(p.spendingLimit) ? p.spendingLimit as Limit : undefined;
+    out.push({
+      project: p.project, lane: p.lane, proposalId: p.proposalId,
+      ...(title ? { title } : {}),
+      ...(typeof p.revision === "number" && Number.isFinite(p.revision) ? { revision: p.revision } : {}),
+      ...(str(p.authorizedAt) ? { authorizedAt: str(p.authorizedAt) } : {}),
+      ...(str(p.kind) ? { kind: str(p.kind) } : {}),
+      ...(limit ? { spendingLimit: limit } : {}),
+      ...(p.deadlineAt === null || typeof p.deadlineAt === "string" ? { deadlineAt: p.deadlineAt as string | null } : {}),
+      ...(str(p.state) ? { state: str(p.state) } : {}),
+      ...(Array.isArray(p.workIds) ? { workIds: p.workIds.filter((id): id is string => typeof id === "string") } : {}),
+    });
+  }
+  return out;
+}
+
 /** Tolerant read of a /scheduler/status body; null when it is not one. */
 export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const b = body as { projects?: unknown; work?: unknown } | null;
@@ -116,15 +140,13 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const projects = b.projects && typeof b.projects === "object" ? b.projects as Record<string, SchedulerProject> : {};
   const work = (b.work as SchedulerWork[]).filter(w => w && typeof w.workId === "string" && typeof w.project === "string"
     && typeof w.lane === "string" && typeof w.state === "string");
-  const promises = Array.isArray((body as { promises?: unknown }).promises)
-    ? ((body as { promises: SchedulerPromise[] }).promises).filter(p => p && typeof p.project === "string"
-      && typeof p.lane === "string" && typeof p.proposalId === "string") : undefined;
+  const promises = parsePromises((body as { promises?: unknown }).promises);
   const rawNext = (body as { laneNext?: unknown }).laneNext;
   const laneNext: Record<string, SchedulerLaneNextUnit[]> = {};
   if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
     for (const [lane, units] of Object.entries(rawNext)) {
       const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
-        && typeof u.goal === "string").map(u => ({ id: u.id, goal: u.goal, status: typeof u.status === "string" ? u.status : "todo" })) : [];
+        && typeof u.goal === "string").map(u => ({ id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo" })) : [];
       if (kept.length) laneNext[lane] = kept;
     }
   }
@@ -377,14 +399,20 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
   const accepted = scheduled.filter(slot => slot.state !== "later");
   const slots: CockpitSlot[] = [...scheduled];
   // Only a live row replaces the Authorized slot. A finished row must not hide a newly authorized revision.
-  const claimed = new Set(workOf(status, projectId).filter(w => w.state !== "done").map(w => w.promiseRef?.toLowerCase()).filter(Boolean));
+  const live = workOf(status, projectId).filter(w => w.state !== "done");
+  const claimed = new Set(live.map(w => w.promiseRef?.toLowerCase()).filter(Boolean));
   for (const entry of status?.promises ?? []) {
     if (projectId && !same(entry.project, projectId)) continue;
     const ref = `proposal:${entry.proposalId}`;
-    if (claimed.has(ref.toLowerCase()) || claimed.has(entry.proposalId.toLowerCase())) continue;
-    const ids = Array.isArray(entry.workIds) ? entry.workIds : [];
-    if (ids.some(id => workOf(status, projectId).some(w => w.workId === id && w.state !== "done"))) continue;
-    if (slots.some(slot => slot.state === "queued" && slot.work.promiseRef === ref)) continue;
+    if (Array.isArray(entry.workIds)) {
+      // The server scopes workIds to this revision: an empty list means no work started on it, whatever older rows say.
+      if (entry.workIds.some(id => live.some(w => w.workId === id))) continue;
+    } else {
+      // Older servers send no workIds: match a live row by reference.
+      if (claimed.has(ref.toLowerCase()) || claimed.has(entry.proposalId.toLowerCase())) continue;
+      if (slots.some(slot => slot.state === "queued" && slot.work.promiseRef === ref)) continue;
+    }
+    if (slots.some(slot => slot.state !== "proposed" && slot.work.workId === `${AUTHORIZED_WORK_PREFIX}${entry.proposalId}`)) continue;
     const work: SchedulerWork = {
       workId: `${AUTHORIZED_WORK_PREFIX}${entry.proposalId}`, project: entry.project, lane: entry.lane, state: "queued",
       kind: entry.kind, promiseRef: ref, nextAction: entry.title?.trim() || entry.proposalId,

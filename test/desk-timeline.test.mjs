@@ -433,14 +433,16 @@ test("Authorized Promises with no live row become a queued Authorized slot (idea
   const hold = holdTargets(parsed, { projectId: "studio", laneId: "art", workId: slots[0].work.workId }).card;
   assert.equal(hold.disabled, "No work started yet");
   assert.deepEqual(hold.place, []);
-  // A live row for the same promiseRef replaces the Authorized slot.
+  // A live row for the same promiseRef replaces the Authorized slot when the server sends no workIds (older servers).
+  const legacy = parseSchedulerStatus({ work: [], promises: [{ ...entry, workIds: undefined }] });
+  assert.equal(legacy.promises[0].workIds, undefined);
   for (const state of ["queued", "active", "blocked", "held", "parked"]) {
-    const real = { ...parsed, work: [{ workId: "w1", project: "Studio", lane: "art", state, promiseRef: "proposal:p1" }] };
+    const real = { ...legacy, work: [{ workId: "w1", project: "Studio", lane: "art", state, promiseRef: "proposal:p1" }] };
     const track = cockpitTrack(real, "studio", []);
     assert.deepEqual(track.slots.map(slot => slot.key), ["work:w1"], state);
   }
   // A finished row must not hide a newly authorized revision (same proposal, new authorization).
-  const finished = { ...parsed, work: [{ workId: "w1", project: "Studio", lane: "art", state: "done", promiseRef: "proposal:p1" }] };
+  const finished = { ...legacy, work: [{ workId: "w1", project: "Studio", lane: "art", state: "done", promiseRef: "proposal:p1" }] };
   assert.deepEqual(cockpitTrack(finished, "studio", []).slots.map(slot => slot.key), ["work:w1", "work:promise:p1"]);
   const finishedModel = buildTimelineModel({ status: finished, projectId: "studio", pending: [], views: [] });
   assert.deepEqual(finishedModel.cards.map(card => card.statusLabel).sort(), ["Authorized", "Shipped"]);
@@ -472,7 +474,7 @@ test("Board and Timeline building counts share one roster source; no active work
   const a = board.lanes.find(l => l.laneId === "a");
   // M2a: both rows naming w1 survive; w1 counts once.
   assert.deepEqual(a.active.map(i => i.title).sort(), ["K1", "K2", "K3"]);
-  assert.equal(a.active.filter(i => i.agentId === "w1").length, 1);
+  assert.equal(a.active.filter(i => i.agentId === "w1" && !i.sameAgentRow).length, 1);
   // M2b: idle w2 with a Needs-you flag stays Blocked, and its row keeps its own Active entry with no confirmed agent.
   assert.equal(a.blocked.filter(i => i.agentId === "w2").length, 1);
   assert.equal(a.active.find(i => i.title === "K3").noConfirmedAgent, true);
@@ -664,10 +666,10 @@ test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, q
     assert.equal(await board.getByTestId("timeline-coming-empty").count(), 0);
     // Blocked: reason in words, needs-you tag, and "+N more blocked" is on screen.
     assert.match(await board.locator(".tb-it", { hasText: "Dock rework" }).innerText(), /needs you[\s\S]*waits on owner budget/);
-    const more = board.locator(".tb-more", { hasText: "+4 not listed" });
+    const more = board.locator(".tb-plain", { hasText: "4 blocked items without details" });
     await more.scrollIntoViewIfNeeded();
-    assert.ok(await inView(page, more), "+N not listed is visible on screen");
-    assert.match(await tile("blocked").innerText(), /4 not listed/);
+    assert.ok(await inView(page, more), "the without-details line is visible on screen");
+    assert.match(await tile("blocked").innerText(), /4 without details/);
     // Count tile filter on, then off.
     const lanesBefore = await board.locator(".tb-lane").count();
     await tile("blocked").click();
@@ -784,12 +786,14 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     assert.equal(await empty.board.locator(".tb-notice").count(), 0);
     await empty.board.locator('.tb-tile[data-bucket="coming"]').click();
     assert.match(await empty.board.locator(".tb-empty").innerText(), /Nothing is listed as coming yet/);
-    // Failed first load: dashes and a clear statement, never zeros.
+    // Failed first load: the roster's rows still show, counts are marked partial, and the notice says what is missing.
     const down = await openBoard(openPage, baseUrl, { routes: boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r) });
     await down.board.locator(".tb-notice").waitFor();
-    assert.equal(await down.board.locator('.tb-tile[data-bucket="active"] b').innerText(), "—");
-    assert.match(await down.board.locator(".tb-notice").innerText(), /not an empty project/);
-    assert.equal(await down.board.locator(".tb-lane").count(), 0);
+    assert.match(await down.board.locator(".tb-notice").innerText(), /counts are partial/);
+    assert.match(await down.board.locator(".tb-tile[data-bucket=\"active\"]").innerText(), /partial/);
+    assert.equal(await down.board.locator('.tb-tile[data-bucket="coming"] b').innerText(), "—", "Coming has nothing to show and its feed is down: a dash, not 0");
+    assert.ok(await down.board.locator(".tb-lane").count() > 0, "the roster's rows still show");
+    assert.equal(await down.board.getByTestId("timeline-coming-empty").count(), 0);
     // Failed refresh after a good load: the last good data stays, with a notice and Retry.
     let fail = false;
     const flaky = boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: boardStatus })] : r);
@@ -798,7 +802,7 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     fail = true;
     await good.page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await good.board.locator(".tb-notice").waitFor();
-    assert.match(await good.board.locator(".tb-notice").innerText(), /Showing the last good data, loaded/);
+    assert.match(await good.board.locator(".tb-notice").innerText(), /Showing the last good board/);
     assert.ok(await good.board.getByText("Dock rework").isVisible(), "last good data stays on screen");
     assert.notEqual(await good.board.locator('.tb-tile[data-bucket="blocked"] b').innerText(), "—");
     fail = false;
