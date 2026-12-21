@@ -45,7 +45,7 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
-import { exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
+import { exploringLanes, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
@@ -1357,10 +1357,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     && (liveTrack || !laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
       explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
       .some(lane => lane.laneId.toLowerCase() === exploration.laneId)));
-  const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
-    work.project.toLowerCase() === shellProject.id.toLowerCase() && (work.state === "blocked" || work.state === "active")) : null;
-  const selectedWork = exploration ? null : schedulerFeed.status?.work.find(work => work.workId === shellCardId
-    && (!shellProject || work.project.toLowerCase() === shellProject.id.toLowerCase())) ?? autoWork ?? null;
+  const selectedWork = exploration ? null
+    : resolveSelectedWork(schedulerFeed.status, shellProject?.id ?? null, shellCardId, cockpit);
   const selectedCard = validExploration ? shellCardId ?? null : selectedWork?.workId ?? null;
   useEffect(() => {
     if (isExploration && !validExploration) {

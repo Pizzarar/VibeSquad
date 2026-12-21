@@ -32,6 +32,7 @@ async function loadTimelineModule() {
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./timelineBoardLogic": new URL("../src/timelineBoardLogic.ts", import.meta.url).href,
     "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
     "./stations/project": moduleUrl("export const useStationProject = () => undefined;"),
     "./teams": moduleUrl("export const countsAsNeedsYou = member => !!member.attention, isHiddenLane = (_team, lane) => lane.hidden === true;"),
@@ -98,7 +99,7 @@ async function openTimeline(openPage, baseUrl, options = {}) {
 
 test("Timeline derives waves, dependencies, lenses and empty/error-safe storage from live shapes", async () => {
   const {
-    buildTimelineModel, readTimelineWaveOverrides, timelineBuildingAgents, timelineDependencies, timelineLensMatch,
+    buildTimelineModel, readTimelineWaveOverrides, timelineBuildingAgents, timelineLiveAgents, timelineDependencies, timelineLensMatch,
     timelineSpaceActivity, timelineUnblocks,
   } = await loadTimelineModule();
   const model = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [{ ...proposal, teamId: "vibesquad" }], views: [], hits: [{
@@ -121,7 +122,8 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
   assert.equal(timelineLensMatch("planned", links), true);
   assert.equal(timelineLensMatch("needs", model.cards.find(card => card.slot.state === "proposed")), true);
   assert.equal(timelineBuildingAgents(model.cards), 1);
-  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "shell")).label, "1 building");
+  // worker-1 has an open dispatch attempt but no roster (this model has no views): nobody is confirmed running, so the lane is not building.
+  assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "shell")).label, "Idle");
   assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "track")).state, "needs");
   assert.equal(timelineSpaceActivity(model.spaces.find(space => space.id === "try")).state, "blocked");
 
@@ -134,6 +136,39 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
   assert.equal(quiet.cards.find(card => card.id === "work:timeline").status, "building", "Scheduler state stays active");
   assert.equal(timelineBuildingAgents(quiet.cards), 0, "No live dispatch means no active building pulse");
   assert.equal(timelineSpaceActivity(quiet.spaces.find(space => space.id === "shell")).state, "idle");
+
+  // Pulse counts distinct agent ids by role: workers build, a running lead or Buddy is only "working" (idea-3147).
+  const sp = (id, over = {}) => ({ id, name: id, cards: [], needsYou: [], needsCount: 0, lead: null, ...over });
+  const cardless = { pulse: { building: 2, working: 1 }, spaces: [sp("desk", { buildingAgents: ["w1", "w2"] }),
+    sp("lead-only", { workingAgents: ["l1"] }), sp("idle")] };
+  assert.equal(timelineSpaceActivity(cardless.spaces[0]).state, "building");
+  assert.equal(timelineSpaceActivity(cardless.spaces[0]).label, "2 building");
+  assert.deepEqual([timelineSpaceActivity(cardless.spaces[1]).state, timelineSpaceActivity(cardless.spaces[1]).label], ["working", "Working"]);
+  assert.equal(timelineSpaceActivity(cardless.spaces[1]).building, 0);
+  assert.equal(timelineSpaceActivity(cardless.spaces[2]).state, "idle");
+  assert.equal(timelineLiveAgents(cardless), 2);
+
+  // From a roster: lead-only lane is working, a worker lane builds, one agent named by a card and listed in the roster counts once.
+  const ag = (id, over = {}) => ({ id, status: "running", title: id, labels: {}, ...over });
+  const mem = (a, over = {}) => ({ agent: a, kind: "worker", agentType: "implement", attention: null, ...over });
+  const rosterView = { team: { id: "vibesquad", lanes: [{ id: "a" }, { id: "b" }, { id: "c" }] }, lanes: [
+    { lane: { id: "a", name: "a" }, members: [mem(ag("lead-a"), { kind: "lead", agentType: "lead" })] },
+    { lane: { id: "b", name: "b" }, members: [mem(ag("w-b")), mem(ag("buddy-b"), { kind: "brainstorm" })] },
+    { lane: { id: "c", name: "c" }, members: [mem(ag("w-c"))] }] };
+  const rosterStatus = { projects: {}, work: [
+    { workId: "k1", project: "vibesquad", lane: "b", state: "active", nextAction: "K1", dispatch: { attempts: [{ agentId: "w-b", profile: "Implement" }] } },
+    { workId: "k2", project: "vibesquad", lane: "c", state: "active", nextAction: "K2", dispatch: { attempts: [{ agentId: "w-b", profile: "Implement" }] } },
+    { workId: "k3", project: "vibesquad", lane: "c", state: "active", nextAction: "K3", dispatch: { attempts: [{ agentId: "ghost", profile: "Implement" }] } }] };
+  const live = buildTimelineModel({ status: rosterStatus, projectId: "vibesquad", pending: [], views: [rosterView] });
+  const act = id => timelineSpaceActivity(live.spaces.find(space => space.id === id));
+  assert.deepEqual([act("a").state, act("a").label], ["working", "Working"], "a running lead alone is not building");
+  assert.equal(live.pulse.building, 2, "roster w-b (named by two cards) and w-c; the card-named ghost is not in the roster, so not counted");
+  assert.equal(live.pulse.working, 2, "lead and Buddy are working, not building");
+  assert.equal(timelineLiveAgents(live), 2);
+  // A card that names one agent while the roster shows another in that lane: both count.
+  const split = buildTimelineModel({ status: { projects: {}, work: [{ workId: "k9", project: "vibesquad", lane: "c", state: "active", nextAction: "K9",
+    dispatch: { attempts: [{ agentId: "elsewhere", profile: "Implement" }] } }] }, projectId: "vibesquad", pending: [], views: [rosterView] });
+  assert.equal(split.pulse.building, 2, "roster w-b and w-c; the agent only named by a card is not counted");
 
   const replanned = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [], views: [], overrides: { "work:links": "now", "work:timeline": "later" } });
   assert.equal(replanned.cards.find(card => card.id === "work:links").wave, "now");
@@ -169,13 +204,18 @@ test("Timeline lenses, elastic focus, inspector selection, local replan and Undo
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, station } = await openTimeline(openPage, baseUrl);
     assert.equal(await station.locator(".tl-lens").count(), 7);
-    assert.equal(await station.locator(".tl-build-pulse").innerText(), "1 building");
+    // Demo roster: 10 running workers (9 in vibesquad + 1 in ui-bois). worker-1 is only in the dispatch fixture with no running roster entry, so it is not counted.
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "10 building");
     assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
-    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "1 building");
-    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Idle");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle", "worker-1 is only named by an open attempt, not running in the roster");
+    // riffbot has only a running Buddy and lead: working, not building.
+    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Working");
+    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').getAttribute("data-activity"), "working");
+    assert.equal(await station.locator('[data-space-row="ui-bois"] .tl-space-activity').innerText(), "1 building");
+    for (const idle of ["art-direction", "runner-pilot", "wiki"]) assert.equal(await station.locator(`[data-space-row="${idle}"] .tl-space-activity`).innerText(), "Idle", idle);
     assert.equal(await station.locator('[data-space-row="track"] .tl-space-activity').innerText(), "Needs you");
     assert.equal(await station.locator('[data-space-row="try"] .tl-space-activity').innerText(), "Blocked");
-    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^1 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
+    assert.equal(await station.locator(".tl-project-summary > strong").innerText(), "10 building · 5 idle spaces · 4 blocked/needs-you");
     assert.equal(await page.getByText("Fake data", { exact: true }).count(), 0);
     await station.locator('.tl-lens[data-lens="building"]').click();
     assert.deepEqual(await station.locator('.tl-card[data-lens-match="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.timelineCard)), ["work:timeline"]);
@@ -284,18 +324,44 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     assert.equal(await station.locator(".tl-card").count(), 0);
     assert.equal(await station.locator(".tl-links > path").count(), 0);
     assert.equal(await station.locator(".tl-inspector-head strong").innerText(), "Whole project");
-    assert.equal(await station.locator(".tl-build-pulse").innerText(), "0 building · quiet");
-    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "false");
-    assert.equal(await station.locator(".tl-build-pulse").getAttribute("aria-label"), "Nothing building · lanes idle");
-    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^0 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
+    // No cards, but the demo roster's 10 running workers still pulse the header.
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "10 building");
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
+    assert.equal(await station.locator(".tl-project-summary > strong").innerText(), "10 building · 7 idle spaces · 2 blocked/needs-you");
     const spaceRows = station.locator("[data-space-row]");
     assert.equal(await station.locator("[data-space-row] .tl-space-activity").count(), await spaceRows.count(), "Every visible Space row has an activity badge");
     assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle");
     assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').getAttribute("data-activity"), "idle");
+    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Working");
     await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ status: 503 }));
     await page.reload();
     await station.getByText("Promise progress could not refresh.").waitFor();
     await station.getByRole("button", { name: "Retry", exact: true }).waitFor();
+  });
+});
+
+test("Timeline header reads quiet when the whole roster is idle and there are no cards", { timeout: 90_000, skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&idle=1&team=vibesquad&focus=1&agent=station%3Atimeline",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } })],
+      ],
+    });
+    const station = page.getByTestId("shell-v2-timeline");
+    await station.getByText("No live Promise cards in this project.").waitFor();
+    const pulse = station.locator(".tl-build-pulse");
+    assert.equal(await pulse.innerText(), "0 building · quiet");
+    assert.equal(await pulse.getAttribute("data-active"), "false");
+    assert.equal(await pulse.getAttribute("aria-label"), "Nothing building · lanes idle");
+    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Idle");
+    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle");
+    assert.equal(await station.locator(".tl-space-activity[data-activity='building'], .tl-space-activity[data-activity='working']").count(), 0);
   });
 });
 
@@ -343,4 +409,48 @@ test("Capture 2560px Timeline dark/light and side-by-side mock comparisons", {
       t.diagnostic(`${theme}: ${livePath}; ${mockShot}; ${comparisonPath}`);
     }
   });
+});
+
+test("Authorized Promises with no live row become a queued Authorized slot (idea-3147 T2)", async () => {
+  const { cockpitTrack, holdTargets, parseSchedulerStatus } = await import("../src/shellV2Logic.ts");
+  const { buildTimelineModel } = await loadTimelineModule();
+  const entry = { project: "Studio", lane: "art", proposalId: "p1", title: "Ship the logo", workIds: [] };
+  const base = { projects: {}, work: [] };
+  // Absent-safe: no promises -> no change.
+  assert.equal(cockpitTrack(base, "studio", []).slots.length, 0);
+  assert.equal(parseSchedulerStatus({ work: [], promises: "bad" }).promises, undefined);
+  const parsed = parseSchedulerStatus({ work: [], promises: [entry, { nope: 1 }] });
+  assert.equal(parsed.promises.length, 1);
+  const slots = cockpitTrack(parsed, "studio", []).slots;
+  assert.equal(slots.length, 1);
+  assert.equal(slots[0].state, "queued");
+  assert.equal(slots[0].label, "Authorized");
+  assert.equal(slots[0].title, "Ship the logo");
+  assert.equal(slots[0].work.promiseRef, "proposal:p1");
+  assert.equal(cockpitTrack(parsed, "other", []).slots.length, 0, "other project unaffected");
+  const hold = holdTargets(parsed, { projectId: "studio", laneId: "art", workId: slots[0].work.workId }).card;
+  assert.equal(hold.disabled, "No work started yet");
+  assert.deepEqual(hold.place, []);
+  // A live row for the same promiseRef replaces the Authorized slot.
+  for (const state of ["queued", "active", "blocked", "held", "parked"]) {
+    const real = { ...parsed, work: [{ workId: "w1", project: "Studio", lane: "art", state, promiseRef: "proposal:p1" }] };
+    const track = cockpitTrack(real, "studio", []);
+    assert.deepEqual(track.slots.map(slot => slot.key), ["work:w1"], state);
+  }
+  // A finished row must not hide a newly authorized revision (same proposal, new authorization).
+  const finished = { ...parsed, work: [{ workId: "w1", project: "Studio", lane: "art", state: "done", promiseRef: "proposal:p1" }] };
+  assert.deepEqual(cockpitTrack(finished, "studio", []).slots.map(slot => slot.key), ["work:w1", "work:promise:p1"]);
+  const finishedModel = buildTimelineModel({ status: finished, projectId: "studio", pending: [], views: [] });
+  assert.deepEqual(finishedModel.cards.map(card => card.statusLabel).sort(), ["Authorized", "Shipped"]);
+  const { buildTimelineBoard } = await import("../src/timelineBoardLogic.ts");
+  const board = buildTimelineBoard({ status: finished, projectId: "studio", pending: [], views: [] });
+  assert.equal(board.lanes.find(l => l.laneId === "art").coming.length, 1, "board shows the new revision as Coming");
+  assert.equal(board.lanes.find(l => l.laneId === "art").recentlyFinished.length, 1);
+  // Duplicate entries collapse to one card.
+  assert.equal(cockpitTrack({ ...parsed, promises: [entry, entry] }, "studio", []).slots.length, 1);
+  // Shows on the Timeline model in its lane, queued, not building.
+  const model = buildTimelineModel({ status: parsed, projectId: "studio", pending: [], views: [] });
+  assert.equal(model.cards.length, 1);
+  assert.equal(model.cards[0].statusLabel, "Authorized");
+  assert.equal(model.cards[0].spaceId, "art");
 });

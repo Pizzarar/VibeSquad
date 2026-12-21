@@ -2,6 +2,7 @@ import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type DragEvent, type FormEvent, type RefObject,
 } from "react";
+import { buildTimelineBoard } from "./timelineBoardLogic";
 import { bustUrl } from "./boringBusts";
 import { DEMO } from "./demoFlag";
 import { getDraft, setDraft } from "./drafts";
@@ -62,7 +63,10 @@ export type TimelineSpace = {
   cards: TimelineCard[];
   needsYou: string[];
   needsCount: number;
-  running: number;
+  /** Distinct ids of agents doing building or review work here (from the board model). */
+  buildingAgents?: string[];
+  /** Distinct ids of running leads and Buddies here. They are working, not building. */
+  workingAgents?: string[];
   lead: string | null;
 };
 
@@ -71,10 +75,12 @@ export type TimelineModel = {
   cards: TimelineCard[];
   unassignedHits: TimelineHit[];
   waveNumber: number | null;
+  /** Project-wide distinct agents by id, so one agent is never counted twice. */
+  pulse: { building: number; working: number };
 };
 
 export type TimelineSpaceActivity = {
-  state: "building" | "idle" | "blocked" | "needs";
+  state: "building" | "working" | "idle" | "blocked" | "needs";
   label: string;
   building: number;
 };
@@ -85,14 +91,22 @@ export function timelineBuildingAgents(cards: readonly TimelineCard[]) {
     .flatMap(card => card.agents).filter(agent => !!agent.trim())).size;
 }
 
-export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount">): TimelineSpaceActivity {
-  const building = timelineBuildingAgents(space.cards);
+export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount"> & Partial<Pick<TimelineSpace, "buildingAgents" | "workingAgents">>): TimelineSpaceActivity {
+  const building = (space.buildingAgents ?? [...new Set(space.cards.filter(card => card.status === "building" || card.status === "review").flatMap(card => card.agents).filter(agent => !!agent.trim()))]).length;
+  const working = space.workingAgents?.length ?? 0;
   if (space.needsCount > 0 || space.needsYou.length > 0 || space.cards.some(card => card.wave !== "shipped" && card.needsYou.length > 0)) {
     return { state: "needs", label: "Needs you", building };
   }
   if (space.cards.some(card => card.blocked)) return { state: "blocked", label: "Blocked", building };
   if (building > 0) return { state: "building", label: `${building} building`, building };
+  // Only a running lead or Buddy: busy, but nothing is being built.
+  if (working > 0) return { state: "working", label: "Working", building };
   return { state: "idle", label: "Idle", building };
+}
+
+/** Project-wide distinct agents actually building or reviewing. Leads and Buddies are not counted here. */
+export function timelineLiveAgents(model: Pick<TimelineModel, "pulse">) {
+  return model.pulse.building;
 }
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
@@ -203,7 +217,6 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
       cards: [],
       needsYou: [...new Set(needs.flatMap(member => text(member.attention?.reason) || ["Needs you"]))],
       needsCount: needs.length,
-      running: live.filter(member => member.agent.status === "running").length,
       lead: lead && live.includes(lead) ? lead.agent.title ?? null : null,
     });
   }
@@ -213,7 +226,7 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
     const work = proposed ? null : slot.work as TimelineWork;
     const spaceId = proposed ? slot.row.laneId : slot.work.lane;
     const key = spaceId.toLowerCase();
-    if (!spaces.has(key)) spaces.set(key, { id: spaceId, name: spaceId, cards: [], needsYou: [], needsCount: 0, running: 0, lead: null });
+    if (!spaces.has(key)) spaces.set(key, { id: spaceId, name: spaceId, cards: [], needsYou: [], needsCount: 0, lead: null });
     const space = spaces.get(key)!;
     const baseWave = proposed ? "next" : scheduledWave(slot, track.wave);
     const state = cardStatus(slot);
@@ -281,11 +294,28 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
   for (const space of spaces.values()) {
     space.cards.sort((a, b) => statusOrder[a.status] - statusOrder[b.status] || waveRank[a.wave] - waveRank[b.wave] || a.title.localeCompare(b.title));
   }
+  // The pulse comes from the board model, which already assigns each agent one role: building/review vs lead/Buddy.
+  const board = buildTimelineBoard({ status, projectId, pending, views });
+  const allBuilding = new Set<string>();
+  const allWorking = new Set<string>();
+  for (const boardLane of board.lanes) {
+    const space = spaces.get(boardLane.laneId.toLowerCase());
+    const mine = { building: new Set<string>(), working: new Set<string>() };
+    for (const item of boardLane.active) {
+      if (!item.agentId) continue;
+      if (item.role === "building" || item.role === "review") { mine.building.add(item.agentId); allBuilding.add(item.agentId); }
+      else if (item.role === "lead" || item.role === "buddy") { mine.working.add(item.agentId); allWorking.add(item.agentId); }
+    }
+    if (space) { space.buildingAgents = [...mine.building]; space.workingAgents = [...mine.working]; }
+  }
+  // One agent, one tally: a building agent is not also "working".
+  for (const id of allBuilding) allWorking.delete(id);
   return {
     spaces: [...spaces.values()],
     cards,
     unassignedHits: hits.filter(hit => !usedHits.has(hit.id)),
     waveNumber: track.wave,
+    pulse: { building: allBuilding.size, working: allWorking.size },
   };
 }
 
@@ -574,7 +604,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const complete = model.spaces.filter(space => space.cards.length > 0 && space.cards.every(card => card.wave === "shipped"));
   const open = model.spaces.filter(space => !complete.includes(space));
   const done = model.cards.filter(card => card.wave === "shipped").length;
-  const building = timelineBuildingAgents(model.cards);
+  const building = timelineLiveAgents(model);
+  const working = model.pulse.working;
   const blocked = model.cards.filter(card => card.blocked).length;
   const issueCount = model.cards.reduce((sum, card) => sum + card.hits.length, 0) + model.unassignedHits.length + previewHits.more;
   const built = model.cards.length ? Math.round(model.cards.reduce((sum, card) => sum + (card.progress ?? (card.wave === "shipped" ? 100 : 0)), 0) / model.cards.length) : 0;
@@ -686,10 +717,11 @@ export function ShellV2Timeline({ project }: { project: string }) {
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     <header className="tl-top">
       <strong>Timeline</strong>
-      <span className="tl-build-pulse" data-active={building > 0} role="status" aria-live="polite"
-        aria-label={building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} actively building` : "Nothing building · lanes idle"}
-        title={building > 0 ? "Live dispatches actively building" : "Nothing building · lanes idle"}>
-        <i aria-hidden="true" /><strong>{building > 0 ? `${building} building` : "0 building · quiet"}</strong>
+      <span className="tl-build-pulse" data-active={building > 0 || working > 0} role="status" aria-live="polite"
+        aria-label={building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building or reviewing`
+          : working > 0 ? `${working} ${working === 1 ? "lead or Buddy" : "leads and Buddies"} working, nothing building` : "Nothing building · lanes idle"}
+        title={building > 0 ? "Agents building or reviewing" : working > 0 ? "Leads and Buddies are working; nothing is building" : "Nothing building · lanes idle"}>
+        <i aria-hidden="true" /><strong>{building > 0 ? `${building} building` : working > 0 ? `${working} working` : "0 building · quiet"}</strong>
       </span>
       <div className="tl-lenses" role="group" aria-label="Timeline filters">
         {TIMELINE_LENSES.map(item => {

@@ -75,6 +75,10 @@ export type SchedulerWork = {
   waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[] };
   writerProvenance?: { sha?: string }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
+  /** Free text, often empty. Set when work is blocked. */
+  blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;
+  /** Scheduler history. A hold or park writes one with actor "scheduler", ts = heldAt/parkedAt and the reason as its summary. */
+  checkpoints?: { ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
 };
 export type SchedulerProject = {
   project?: string; held?: boolean; posture?: string; spendingLimit?: Limit;
@@ -82,7 +86,19 @@ export type SchedulerProject = {
   today?: { landed?: number; hitsFixed?: number; decided?: number };
   agentSpend?: AgentSpend[];
 };
-export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[] };
+/** Optional read model: an authorized Promise, with workIds filled once a lead has started work. No work row is implied. */
+export type SchedulerPromise = {
+  project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
+  kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
+};
+/** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
+export type SchedulerLaneNextUnit = { id: string; goal: string; status: string };
+export type SchedulerStatus = {
+  projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
+  laneNext?: Record<string, SchedulerLaneNextUnit[]>;
+};
+/** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
+export const AUTHORIZED_WORK_PREFIX = "promise:";
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
   typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
@@ -95,7 +111,23 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const projects = b.projects && typeof b.projects === "object" ? b.projects as Record<string, SchedulerProject> : {};
   const work = (b.work as SchedulerWork[]).filter(w => w && typeof w.workId === "string" && typeof w.project === "string"
     && typeof w.lane === "string" && typeof w.state === "string");
-  return { projects, work };
+  const promises = Array.isArray((body as { promises?: unknown }).promises)
+    ? ((body as { promises: SchedulerPromise[] }).promises).filter(p => p && typeof p.project === "string"
+      && typeof p.lane === "string" && typeof p.proposalId === "string") : undefined;
+  const rawNext = (body as { laneNext?: unknown }).laneNext;
+  const laneNext: Record<string, SchedulerLaneNextUnit[]> = {};
+  if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
+    for (const [lane, units] of Object.entries(rawNext)) {
+      const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
+        && typeof u.goal === "string").map(u => ({ id: u.id, goal: u.goal, status: typeof u.status === "string" ? u.status : "todo" })) : [];
+      if (kept.length) laneNext[lane] = kept;
+    }
+  }
+  return {
+    projects, work,
+    ...(promises?.length ? { promises } : {}),
+    ...(Object.keys(laneNext).length ? { laneNext } : {}),
+  };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>
@@ -288,6 +320,27 @@ function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot 
     work, segments, now, commits };
 }
 
+/**
+ * The card the Selected panel shows. An explicit selection resolves to its own scheduler row, or for an Authorized Promise
+ * to that Promise's slot (never a different card). An explicit selection that cannot be resolved gives null.
+ * The first active/blocked card is only a fallback when nothing has been selected (undefined).
+ */
+export function resolveSelectedWork(status: SchedulerStatus | null, projectId: string | null, selectedId: string | null | undefined, fallback: boolean): SchedulerWork | null {
+  const rows = status?.work ?? [];
+  const inProject = (w: { project: string }) => !projectId || same(w.project, projectId);
+  if (typeof selectedId === "string") {
+    const row = rows.find(w => w.workId === selectedId && inProject(w));
+    if (row) return row;
+    if (selectedId.startsWith(AUTHORIZED_WORK_PREFIX)) {
+      const slot = cockpitTrack(status, projectId, []).slots.find(s => s.state !== "proposed" && s.work.workId === selectedId);
+      return slot && slot.state !== "proposed" ? slot.work : null;
+    }
+    return null;
+  }
+  if (!fallback || selectedId === null || !projectId) return null;
+  return rows.find(w => same(w.project, projectId) && (w.state === "blocked" || w.state === "active")) ?? null;
+}
+
 /** The scheduler has card states and recorded spend. Wave and day facts are optional. */
 export function cockpitTrack(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {
   const project = projectId ? status?.projects[projectId.toLowerCase()] : null;
@@ -295,6 +348,23 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
   const scheduled = workOf(status, projectId).map(work => scheduledSlot(work, wave));
   const accepted = scheduled.filter(slot => slot.state !== "later");
   const slots: CockpitSlot[] = [...scheduled];
+  // Only a live row replaces the Authorized slot. A finished row must not hide a newly authorized revision.
+  const claimed = new Set(workOf(status, projectId).filter(w => w.state !== "done").map(w => w.promiseRef?.toLowerCase()).filter(Boolean));
+  for (const entry of status?.promises ?? []) {
+    if (projectId && !same(entry.project, projectId)) continue;
+    const ref = `proposal:${entry.proposalId}`;
+    if (claimed.has(ref.toLowerCase()) || claimed.has(entry.proposalId.toLowerCase())) continue;
+    const ids = Array.isArray(entry.workIds) ? entry.workIds : [];
+    if (ids.some(id => workOf(status, projectId).some(w => w.workId === id && w.state !== "done"))) continue;
+    if (slots.some(slot => slot.state === "queued" && slot.work.promiseRef === ref)) continue;
+    const work: SchedulerWork = {
+      workId: `${AUTHORIZED_WORK_PREFIX}${entry.proposalId}`, project: entry.project, lane: entry.lane, state: "queued",
+      kind: entry.kind, promiseRef: ref, nextAction: entry.title?.trim() || entry.proposalId,
+      spendingLimit: entry.spendingLimit ?? null,
+    };
+    slots.push({ key: `work:${work.workId}`, state: "queued", label: "Authorized", title: work.nextAction!, work,
+      segments: [{ label: "Authorized", tone: "wait" }], now: [], commits: null });
+  }
   for (const row of proposals) {
     if (projectId && !same(row.teamId, projectId)) continue;
     const { proposal } = row;
@@ -359,7 +429,8 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   return {
     card: {
       scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
-      disabled: loading ?? (!card ? "Select a card on the Promise track first"
+      disabled: loading ?? (o.workId?.startsWith(AUTHORIZED_WORK_PREFIX) ? "No work started yet"
+        : !card ? "Select a card on the Promise track first"
         : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
       place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
       lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],
