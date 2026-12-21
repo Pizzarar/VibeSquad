@@ -149,20 +149,36 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             const target = backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent;
             if (isPilotLead(target)) pilot = target;
           }
-          const send = (text, opts) => backend.sendAgentPrompt(id, text, {
-            ...opts,
-            clientMsgId: body?.clientMsgId,
-            images: Array.isArray(body?.images) ? body.images : undefined,
-            activeTurnBehavior: !steerOnly && body?.activeTurnBehavior === "interrupt" ? "interrupt" : undefined,
-            // Only the owner's composer is a human send; an agent's send is forwarded as that agent (the runner sets
-            // senderId from the verified caller, ignores a body `owner`, and downgrades an interrupt it may not cancel).
-            owner: !agent,
-            ...(steerOnly ? { steerOnly: true } : {}),
-            ...as,
-          });
+          let sendResult = null;
+          const send = async (text, opts) => {
+            sendResult = await backend.sendAgentPrompt(id, text, {
+              ...opts,
+              clientMsgId: body?.clientMsgId,
+              images: Array.isArray(body?.images) ? body.images : undefined,
+              activeTurnBehavior: !steerOnly && body?.activeTurnBehavior === "interrupt" ? "interrupt" : undefined,
+              // Only the owner's composer is a human send; an agent's send is forwarded as that agent (the runner sets
+              // senderId from the verified caller, ignores a body `owner`, and downgrades an interrupt it may not cancel).
+              owner: !agent,
+              ...(steerOnly ? { steerOnly: true } : {}),
+              ...as,
+            });
+            return sendResult;
+          };
           const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send) : await send(inputText);
           if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });
+          const ack = pilot ? sendResult : r;
+          return sendJson(res, 200, {
+            ok: true,
+            ...(ack && typeof ack === "object" ? {
+              ...(ack.queued !== undefined ? { queued: ack.queued } : {}),
+              ...(ack.ahead !== undefined ? { ahead: ack.ahead } : {}),
+              ...(ack.waitReason !== undefined ? { waitReason: ack.waitReason } : {}),
+              ...(ack.waitNext !== undefined ? { waitNext: ack.waitNext } : {}),
+              ...(ack.steerEffect !== undefined ? { steerEffect: ack.steerEffect } : {}),
+              ...(ack.deliveryBlocked !== undefined ? { deliveryBlocked: ack.deliveryBlocked } : {}),
+            } : {}),
+          });
         }
         else if (action === "cancel") await backend.cancelAgent(id, as);
         else if (action === "archive") await backend.archiveAgent(id, as);

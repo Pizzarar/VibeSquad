@@ -1205,6 +1205,96 @@ export class Runner {
     return job ? { queued: true, ahead: job.ahead } : { queued: false };
   }
 
+  _canSafeYield(id) {
+    const live = this.live.get(id);
+    if (!live?.handle || live.parked || live.status === 'exited' || live.cancelled) return { ok: false, reason: 'not-running' };
+    if (!(live.inflight > 0)) return { ok: false, reason: 'idle' };
+    if (live.slashTurn === true) return { ok: false, reason: 'slash-turn' };
+    if (this.drainState()) return { ok: false, reason: 'restart-drain' };
+    if (this._restartGate && Date.now() < this._restartGate.until) return { ok: false, reason: 'restart-gate' };
+    if (live.criticalTools?.size > 0) return { ok: false, reason: 'critical-tool' };
+    if (typeof live.handle.steerable === 'function' && !live.handle.steerable()) return { ok: false, reason: 'not-steerable' };
+    return { ok: true };
+  }
+
+  // Internal-only safe yield: lets an active turn yield cleanly for steering/notes without bypassing
+  // genuine exclusive slash/compact or restart drain blocks.
+  safeYield(id) {
+    const check = this._canSafeYield(id);
+    if (!check.ok) {
+      const deliveryBlocked = check.reason === 'slash-turn' || check.reason === 'restart-drain' || check.reason === 'restart-gate';
+      return { yielded: false, reason: check.reason, deliveryBlocked };
+    }
+    const live = this.live.get(id);
+    if (typeof live.handle.yield === 'function') live.handle.yield();
+    return { yielded: true, deliveryBlocked: false };
+  }
+
+  _deliveryMeta(pre, pos) {
+    const { wasInflight, wasSlashTurn, hadMine, isSlashInput, drain, restartGate, interrupted } = pre;
+    if (drain || restartGate) {
+      const waitReason = drain
+        ? (drain.kind === 'request'
+          ? 'Restart drain active (restart request open)'
+          : (drain.reason ? `Restart drain active: ${drain.reason}` : 'Restart drain active'))
+        : 'Restart gate active';
+      return {
+        waitReason,
+        waitNext: 'Will deliver after the restart completes',
+        steerEffect: interrupted ? 'interrupt' : (wasInflight && !wasSlashTurn && !hadMine && !isSlashInput && !pos.queued ? 'note' : 'new'),
+        deliveryBlocked: true,
+      };
+    }
+    if (wasSlashTurn) {
+      return {
+        waitReason: 'Exclusive slash/compact turn in progress',
+        waitNext: 'Queued as a new turn; will deliver when the slash/compact turn finishes',
+        steerEffect: 'new',
+        deliveryBlocked: true,
+      };
+    }
+    if (interrupted) {
+      return {
+        waitReason: 'Interrupting active turn',
+        waitNext: pos.queued ? 'Cancelling active turn; queued behind earlier turn' : 'Cancelling active turn and delivering now',
+        steerEffect: 'interrupt',
+        deliveryBlocked: false,
+      };
+    }
+    if (wasInflight && !hadMine && !isSlashInput && !pos.queued) {
+      return {
+        waitReason: 'Active turn running',
+        waitNext: 'Delivered as a note into the active turn',
+        steerEffect: 'note',
+        deliveryBlocked: false,
+      };
+    }
+    if (wasInflight && pos.queued) {
+      return {
+        waitReason: isSlashInput ? 'Active turn running (slash command requires its own turn)' : 'Active turn running',
+        waitNext: pos.ahead > 0
+          ? `Queued behind ${pos.ahead} turn${pos.ahead === 1 ? '' : 's'}; will start a new turn when ready`
+          : 'Queued; will start a new turn when the active turn finishes',
+        steerEffect: 'new',
+        deliveryBlocked: false,
+      };
+    }
+    if (pos.queued) {
+      return {
+        waitReason: pos.ahead > 0 ? `Queued behind ${pos.ahead} turn${pos.ahead === 1 ? '' : 's'} in family` : 'Waiting for an available turn slot',
+        waitNext: 'Will start a new turn automatically when a slot opens',
+        steerEffect: 'new',
+        deliveryBlocked: false,
+      };
+    }
+    return {
+      waitReason: null,
+      waitNext: 'Delivered immediately as a new turn',
+      steerEffect: 'new',
+      deliveryBlocked: false,
+    };
+  }
+
   // idea-1195/1198: refuses a missing cwd (a swept worktree). Callers check it before making room; _start keeps it as a backstop.
   _requireCwd(cwd) {
     if (typeof cwd === 'string' && cwd && !existsSync(cwd)) throw new Error(`worktree removed: ${cwd}`);
@@ -2547,7 +2637,23 @@ export class Runner {
     let owed = !live && !mine.length && !pending ? this._owedOwn(id) : null;
     if (owed && !owed.deliverable) { this._dropOwed(id, owed); owed = null; }
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
-    if (opts.activeTurnBehavior === 'interrupt' && live?.status === 'running') this.cancel(id);
+    const yieldCheck = opts.internalYield === true ? this._canSafeYield(id) : null;
+    const canInterrupt = opts.activeTurnBehavior === 'interrupt' && live?.status === 'running' && (!yieldCheck || yieldCheck.ok);
+    const preDelivery = opts.includeDeliveryMeta === true ? {
+      wasInflight: (live?.inflight ?? 0) > 0,
+      wasSlashTurn: live?.slashTurn === true,
+      hadMine: mine.length > 0,
+      isSlashInput: slash,
+      drain: this.drainState(),
+      restartGate: Boolean(this._restartGate && Date.now() < this._restartGate.until),
+      interrupted: canInterrupt,
+    } : null;
+    const finish = () => {
+      const pos = this.queuePosition(id);
+      return preDelivery ? { ...pos, ...this._deliveryMeta(preDelivery, pos) } : pos;
+    };
+    if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
+    if (canInterrupt) this.cancel(id);
     const owner = opts.owner === true;
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
 
@@ -2565,7 +2671,7 @@ export class Runner {
         this._reinsertOwner(queued); // move it ahead of non-owner jobs of its family
         this._pump(); // as an owner job it may now start over the cap
       }
-      return this.queuePosition(id);
+      return finish();
     }
 
     if (spec?.drainNotice) this.store.append(id, 'drain-notice', { text: spec.drainNotice });
@@ -2600,7 +2706,7 @@ export class Runner {
     if (live?.inflight > 0 && !behind) first.run(); // steering a running turn: it already holds its slot
     else this._admit(first);
     for (const job of rest) this._admit(job); // queued behind `first` (same agent): each waits for the turn before it to end
-    return this.queuePosition(id);
+    return finish();
   }
 
   // A steer-only send (idea-169: guard/nudge inputs): it joins the agent's OPEN turn or is dropped. It never starts, resumes,
