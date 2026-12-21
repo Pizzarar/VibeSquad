@@ -665,9 +665,14 @@ export function toTimeline(events) {
       default:
         break;
     }
-    // idle / parked / lost / exit end ownership just like turn_done. Expose that boundary to reply coalescing and
-    // backstage folding; when exit emits an error row, mark that row rather than the entry before it.
-    if (turnEnds && entries.length) entries[entries.length - 1].turnEnd = true;
+    // Only turn_done proves completion. idle / parked / lost / exit clear ownership without completing the turn;
+    // expose that distinct boundary to reply coalescing and backstage folding. When exit emits an error row, mark
+    // that row rather than the entry before it.
+    if (turnEnds && entries.length) {
+      const entry = entries[entries.length - 1];
+      if (e.type === "turn_done") entry.turnEnd = true;
+      else entry.ownerBoundary = true;
+    }
   }
   return entries;
 }

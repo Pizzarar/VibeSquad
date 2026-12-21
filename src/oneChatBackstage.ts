@@ -19,6 +19,7 @@ export type BackstageEntryLike = {
   turnOwner?: string;
   turnOwnerQueued?: boolean;
   turnEnd?: boolean;
+  ownerBoundary?: boolean;
   oneChatAck?: unknown;
   commitments?: unknown;
 };
@@ -71,7 +72,7 @@ function isOwnerContextAt(entries: readonly BackstageEntryLike[], index: number)
   for (let i = index - 1; i >= 0; i--) {
     const e = entries[i];
     if (e.item?.type === "provider_switch") return false;
-    if (e.turnEnd) return false;
+    if (e.turnEnd || e.ownerBoundary) return false;
     // A queued input did not produce the open turn's output; keep looking for the actual owner context.
     if (e.turnOwnerQueued) continue;
     if (e.turnOwner === "owner") return true;
@@ -196,7 +197,7 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
     while (
       first.item?.type !== "provider_switch" &&
       end < entries.length &&
-      !entries[end - 1].turnEnd &&
+      !(entries[end - 1].turnEnd || entries[end - 1].ownerBoundary) &&
       entries[end].item?.type !== "user_message" &&
       entries[end].item?.type !== "provider_switch" &&
       (entries[end].turnOwner === first.turnOwner ||

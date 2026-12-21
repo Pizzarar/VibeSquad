@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { RunnerBackend, toTimeline } from "../server/backend/runner-backend.mjs";
 import { addWatch, cancelWatch, createWatchEngine, listWatches, reownWatches, reownWatchesAsync, watchesPath, DIGEST_MERGE_MAX, SUITE_LOCK_FILE, SUITE_RESULT_FILE, FINAL_TOTAL_CAP, completedTurnText, finalsBlock, finalsTextFor, itemVerdict, verdictBlock, maskVerdictWords, agentVerdictRole, stepSet } from "../server/watch-sets.mjs";
 
 const T0 = Date.parse("2026-11-10T12:00:00.000Z");
@@ -3633,6 +3633,19 @@ test("idea-942: archived mid-turn (intermediate assistant message, no turn_done)
     assert.equal(r.item.state, "stalled", JSON.stringify(r.item));
     assert.equal(r.item.reason, "archived");
   }
+});
+
+test("idea-942: output followed by status lost is an ownership boundary, not a completed archived turn", async () => {
+  const entries = toTimeline([
+    { seq: 0, ts: 1, type: "input", text: "go" },
+    { seq: 1, ts: 2, type: "output", text: "Working on it" },
+    { seq: 2, ts: 3, type: "status", status: "lost" },
+  ]);
+  const r = await archivedRun(entries);
+  assert.equal(r.item.state, "stalled", JSON.stringify(r.item));
+  assert.equal(r.item.reason, "archived");
+  assert.equal(entries.at(-1).ownerBoundary, true);
+  assert.equal(entries.at(-1).turnEnd, undefined);
 });
 
 test("idea-942: closed (killed mid-turn) and archived is stalled, not done, with or without an intermediate message", async () => {

@@ -1061,12 +1061,35 @@ test("backstage keeps an unowned reply visible after the real converter crosses 
   ]);
   const input = entries.find((entry) => entry.item.text === "Agent check-in");
   const reply = entries.find((entry) => entry.item.text === "Unowned post-idle reply");
-  assert.equal(input.turnEnd, true, "idle must expose a turn boundary to the fold");
+  assert.equal(input.ownerBoundary, true, "idle must expose an ownership boundary to the fold");
+  assert.equal(input.turnEnd, undefined, "idle must not masquerade as a completed turn");
   assert.equal(reply.turnOwner, undefined, "the converter must not carry agent ownership across idle");
 
   for (const compactOverlordChat of [true, false]) {
     const runs = computeBackstageRuns(entries, compactOverlordChat, backstageTimelineOpts);
     assert.equal(runs.has(reply), false, `post-idle reply must stay visible (compact=${compactOverlordChat})`);
+  }
+});
+
+test("backstage respects a lost ownership boundary without treating the interrupted reply as completed", () => {
+  const entries = toTimeline([
+    backstageTimelineEvent(0, "input", { text: "Agent check-in", senderId: "rn-lane-1" }),
+    backstageTimelineEvent(1, "output", { text: "Working on it" }),
+    backstageTimelineEvent(2, "status", { status: "lost" }),
+    backstageTimelineEvent(3, "thought", { text: "Unowned post-loss reasoning" }),
+    backstageTimelineEvent(4, "output", { text: "Unowned post-loss reply" }),
+  ]);
+  const interrupted = entries.find((entry) => entry.item.text === "Working on it");
+  const reply = entries.find((entry) => entry.item.text === "Unowned post-loss reply");
+  assert.ok(interrupted, "the interrupted reply must remain a separate row");
+  assert.ok(reply, "the post-loss reply must not rejoin the interrupted reply");
+  assert.equal(interrupted.ownerBoundary, true, "lost must expose an ownership boundary to the fold");
+  assert.equal(interrupted.turnEnd, undefined, "lost must not complete the interrupted turn");
+  assert.equal(reply.turnOwner, undefined, "the converter must not carry agent ownership across lost");
+
+  for (const compactOverlordChat of [true, false]) {
+    const runs = computeBackstageRuns(entries, compactOverlordChat, backstageTimelineOpts);
+    assert.equal(runs.has(reply), false, `post-loss reply must stay visible (compact=${compactOverlordChat})`);
   }
 });
 
@@ -1082,7 +1105,8 @@ test("backstage never lets a queued agent row claim an open owner turn's unowned
   const reply = entries.find((entry) => entry.item.text === "Ambiguous reply after the owner turn");
   assert.equal(queued.turnOwner, "rn-lane-1", "the queued row keeps its own display owner");
   assert.equal(queued.turnOwnerQueued, true, "queued provenance is distinct from the run that produced output");
-  assert.equal(queued.turnEnd, true, "idle closes the owner turn on the last visible row");
+  assert.equal(queued.ownerBoundary, true, "idle closes ownership on the last visible row");
+  assert.equal(queued.turnEnd, undefined, "idle must not complete the owner turn");
   assert.equal(reply.turnOwner, undefined, "idle clears the open owner turn before the ambiguous reply");
 
   for (const compactOverlordChat of [true, false]) {
