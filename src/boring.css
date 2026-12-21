@@ -3249,44 +3249,6 @@ html[data-vibe="boring"] .boring-owner-git-refs dd {
   overflow-wrap: anywhere;
 }
 
-/* Phone Decide confirmation uses the cockpit's existing viewport gate. */
-html[data-vibe="boring"] .phone-action-diff {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px;
-  display: grid;
-  gap: 10px;
-  min-width: 0;
-  background: var(--panel);
-  color: var(--text);
-}
-html[data-vibe="boring"] .phone-action-diff p { margin: 0; }
-html[data-vibe="boring"] .phone-action-slide {
-  position: relative;
-  display: grid;
-  place-items: center;
-  min-height: 46px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg);
-  user-select: none;
-}
-html[data-vibe="boring"] .phone-action-slide-handle {
-  position: absolute;
-  z-index: 1;
-  inset: 0 auto 0 0;
-  display: grid;
-  place-items: center;
-  width: 44px;
-  min-height: 44px;
-  border-radius: 7px;
-  background: var(--text);
-  color: var(--bg);
-  font-size: 20px;
-  cursor: grab;
-  touch-action: none;
-}
-
 /* Cockpit S3: compact Promise summary, zoom slots, and a spacious, saturated transport readout. */
 html[data-vibe="boring"] .boring-app[data-cockpit] {
   --cockpit-active: #63b3ff;
@@ -3299,7 +3261,7 @@ html[data-vibe="boring"] .boring-app[data-cockpit] {
 html[data-vibe="boring"][data-theme="light"] .boring-app[data-cockpit] {
   --cockpit-active: #006ba8;
   --cockpit-queued: #6b3fc5;
-  --cockpit-warning: #8f5900;
+  --cockpit-warning: var(--st-attn);
   --cockpit-ok: #00775f;
   --cockpit-error: #b9234f;
   --cockpit-on-ok: #ffffff;
@@ -3336,12 +3298,19 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-tra
   --slot-accent: var(--sc);
   box-sizing: border-box;
 }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row:is([data-state="landed"], [data-state="ready"]) { --sc: var(--cockpit-ok); }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row:is([data-state="active"], [data-state="Running"]) { --sc: var(--cockpit-active); }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row:is([data-state="queued"], [data-state="later"], [data-state="parked"]),
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="landed"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="ready"] { --sc: var(--cockpit-ok); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="active"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Running"] { --sc: var(--cockpit-active); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="queued"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="later"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="parked"],
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-review] { --sc: var(--cockpit-queued); }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row:is([data-state="blocked"], [data-state="Error"]) { --sc: var(--cockpit-error); }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row:is([data-state="proposed"], [data-state="held"], [data-state="Needs you"]) { --sc: var(--cockpit-warning); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="blocked"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Error"] { --sc: var(--cockpit-error); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="proposed"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="held"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Needs you"] { --sc: var(--cockpit-warning); }
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row::before {
   width: 4px;
   background: var(--sc);
@@ -3403,7 +3372,7 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame [data-testid=
   color: var(--cockpit-active);
 }
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-hold-button:not(:disabled) {
-  border-color: var(--cockpit-warning);
+  border-color: var(--st-attn);
   background: color-mix(in srgb, var(--cockpit-warning) 14%, var(--surface-1));
   color: var(--cockpit-warning);
 }
@@ -3418,7 +3387,9 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-metrics {
   font-size: 13px;
   white-space: nowrap;
 }
-html[data-vibe="boring"] .boring-app[data-cockpit] :is(.shell-v2-transport-rate, .shell-v2-transport-spend, .shell-v2-transport-due) {
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-rate,
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend,
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due {
   flex: none;
 }
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-rate {
@@ -3477,4 +3448,42 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-time-left
   flex: none;
   margin-inline-start: 0;
   white-space: nowrap;
+}
+
+/* Phone Decide confirmation uses the cockpit's existing viewport gate. */
+html[data-vibe="boring"] .phone-action-diff {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  background: var(--panel);
+  color: var(--text);
+}
+html[data-vibe="boring"] .phone-action-diff p { margin: 0; }
+html[data-vibe="boring"] .phone-action-slide {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 46px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  user-select: none;
+}
+html[data-vibe="boring"] .phone-action-slide-handle {
+  position: absolute;
+  z-index: 1;
+  inset: 0 auto 0 0;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  min-height: 44px;
+  border-radius: 7px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 20px;
+  cursor: grab;
+  touch-action: none;
 }
