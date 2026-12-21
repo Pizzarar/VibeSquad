@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { fetchLeaveDigest } from "./leaveDigest";
 import { type SchedulerStatus, formatTokens } from "./shellV2Logic";
 import { recordedTokensPerMinute, tokenSample, transportMetrics, type TokenSample } from "./shellV2TransportBarLogic";
@@ -67,27 +67,6 @@ function KeepBuilding({ projectId }: { projectId: string }) {
   </>;
 }
 
-function ShipWave({ projectName, waveNumber }: { projectName: string; waveNumber?: number }) {
-  const [open, setOpen] = useState(false);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const title = useId();
-  const detail = useId();
-  useEffect(() => { if (open) dialog.current?.showModal(); }, [open]);
-  return <>
-    <button type="button" aria-haspopup="dialog" data-testid="shell-v2-ship-wave"
-      onClick={() => setOpen(true)}>Ship wave{waveNumber ? ` ${waveNumber}` : ""}</button>
-    {open && <dialog ref={dialog} className="shell-v2-ship-dialog" aria-labelledby={title} aria-describedby={detail}
-      onClose={() => setOpen(false)}>
-      <h2 id={title}>Ship wave · {projectName}</h2>
-      <p id={detail}>Wave shipping is unavailable for this project.</p>
-      <div className="shell-v2-ship-actions">
-        <button type="button" onClick={() => dialog.current?.close()}>Cancel</button>
-        <button type="button" disabled>Confirm ship</button>
-      </div>
-    </dialog>}
-  </>;
-}
-
 function DueTimeLeft({ dueAt }: { dueAt: string }) {
   const now = useNowTick();
   const minutes = Math.ceil((Date.parse(dueAt) - now) / 60_000);
@@ -96,13 +75,12 @@ function DueTimeLeft({ dueAt }: { dueAt: string }) {
   return <span className="shell-v2-transport-time-left">{hours > 0 && `${hours}h `}{minutes % 60}m left</span>;
 }
 
-export function ShellV2TransportBar({ project, status, error, owner, cockpit, waveNumber, children }: {
+export function ShellV2TransportBar({ project, status, error, owner, cockpit, children }: {
   project: { id: string; name: string } | null;
   status: SchedulerStatus | null;
   error: boolean;
   owner: boolean;
   cockpit: boolean;
-  waveNumber?: number;
   children?: ReactNode;
 }) {
   const projectId = project?.id ?? null;
@@ -154,13 +132,8 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, wa
   return <div className="shell-v2-transport-bar" data-testid="shell-v2-transport-bar">
     {owner && <div className="shell-v2-transport-controls" role="group" aria-label="Run controls">
       {children}
-      {project ? <>
-        <KeepBuilding key={project.id} projectId={project.id} />
-        <ShipWave key={project.id} projectName={project.name} waveNumber={cockpit ? waveNumber : undefined} />
-      </> : <>
-        <button type="button" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span></button>
-        <button type="button" disabled title="Open a project first">Ship wave</button>
-      </>}
+      {project ? <KeepBuilding key={project.id} projectId={project.id} />
+        : <button type="button" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span></button>}
     </div>}
     {compactMetrics ? <details className="shell-v2-transport-overflow" onKeyDown={event => {
       if (event.key !== "Escape" || !event.currentTarget.open) return;
