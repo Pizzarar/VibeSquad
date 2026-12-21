@@ -121,7 +121,7 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
         if (name === "build") {
           const strip = page.getByTestId("shell-v2-build-timeline");
           await strip.waitFor();
-          assert.equal(await strip.getByText("Needs you", { exact: true }).count(), 3, "strip shows a generic Needs you label per gated decision");
+          assert.equal(await strip.getByText("Needs you", { exact: true }).count(), 2, "strip shows a generic Needs you label per gated Decision Desk item");
           assert.equal(await strip.getByText(chatAsk).count() + await strip.getByText(items[0].ask).count(), 0, "strip does not repeat the asks");
         }
         for (const ask of [chatAsk, items[0].ask, items[1].ask]) {
@@ -129,10 +129,32 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
           assert.equal(n, 1, `${name}: "${ask}" shown ${n} times`);
         }
         if (name === "build") assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);
+        // Follow output is in view and clickable without scrolling the rail; it never covers the last message.
+        await page.evaluate(() => { document.querySelector(".shell-v2-right-stack .timeline").scrollTop = 0; });
+        const follow = rail.getByTestId("tl-jump-bottom");
+        await follow.waitFor();
+        const hit = await follow.evaluate(el => { const r = el.getBoundingClientRect(), rail = document.querySelector(".shell-v2-right-stack"), rr = rail.getBoundingClientRect();
+          const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+          return { inRail: r.top >= rr.top && r.bottom <= rr.bottom, reachable: el === top || el.contains(top), railScroll: rail.scrollTop,
+            coversTimeline: r.top < document.querySelector(".shell-v2-right-stack .timeline").getBoundingClientRect().bottom }; });
+        assert.deepEqual(hit, { inRail: true, reachable: true, railScroll: 0, coversTimeline: false }, `${name}: Follow output ${JSON.stringify(hit)}`);
+        await follow.click();
+        await follow.waitFor({ state: "detached" });
+        // An opened row shows every answer button once its list is scrolled; none is cut off.
+        const openRow = rail.getByRole("list", { name: "Open decisions" }).getByRole("button", { name: items[0].ask });
+        await openRow.click();
+        for (const label of ["Ship it", "Hold"]) {
+          const b = rail.getByRole("group", { name: items[0].ask }).getByRole("button", { name: label, exact: true });
+          await b.evaluate(el => el.scrollIntoView({ block: "nearest" }));
+          const fit = await b.evaluate(el => { const r = el.getBoundingClientRect(), body = el.closest(".shell-v2-right-disclosure-body").getBoundingClientRect();
+            return r.top >= body.top - 1 && r.bottom <= body.bottom + 1 && r.height >= 24; });
+          assert.ok(fit, `${name}: "${label}" is fully inside the Needs you list once scrolled to`);
+        }
         // Every option of every decision can be reached by scrolling the Needs you list.
         const hold = rail.getByRole("button", { name: "Hold" }).first();
         await hold.scrollIntoViewIfNeeded();
         assert.ok(await hold.isVisible());
+        await rail.getByRole("list", { name: "Open decisions" }).getByRole("button", { name: chatAsk }).click();
         const more = rail.getByTestId("decision-more");
         await more.scrollIntoViewIfNeeded();
         await more.click();

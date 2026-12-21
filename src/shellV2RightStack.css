@@ -219,7 +219,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     overscroll-behavior: contain;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
-    max-height: max(88px, 17dvh);
+    max-height: max(80px, 9dvh);
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;

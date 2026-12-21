@@ -28,8 +28,8 @@ const pendingAnswers = new Set<string>();
 const overlordPrompts = [
   ["Status", "Give me a status update."],
   ["Cut scope", "What scope could we cut?"],
-  ["What's blocked?", "What's blocked?"],
-  ["Focus on hits", "Focus on the preview hits."],
+  ["Blocked?", "What's blocked?"],
+  ["Hits", "Focus on the preview hits."],
 ] as const;
 
 function addOverlordPrompt(agentId: string, prompt: string) {
@@ -292,7 +292,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
                   onChatDecisions={noteChatDecisions}
                   composerPrompts={canDecide && (
                     <div className="shell-v2-right-prompts" role="group" aria-label="Overlord prompts">
-                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
+                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
                         onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
                     </div>
                   )}
