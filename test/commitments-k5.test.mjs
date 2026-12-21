@@ -5349,3 +5349,51 @@ test("s0 R2 M3 regression (idea-3109): HTTP propose_for_master reconciles active
   const updatedWork = getWork(workId, schedOpts);
   assert.notEqual(updatedWork.state, "active");
 });
+
+test("H3 regression (rn-d90e8f1ff564): runtime stamp mismatch retains build SHA and rejects a different SHA at the same revision", async (t) => {
+  const f = makeRepoFixture(t);
+  const { reconcileCommitments } = await import("../server/commitments.mjs");
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "H3 runtime reconciliation SHA binding",
+    sourceMsgId: "msg-h3-d90e-runtime",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c.id, "building");
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+  });
+
+  await reconcileCommitments(
+    { teamId: "vibesquad", laneId: "mod" },
+    { rootDir: f.home, currentStampCommit: f.masterSha },
+  );
+  const demoted = ledger.get(c.id);
+  assert.equal(demoted.state, "building");
+  assert.equal(demoted.sha, f.branchSha);
+  assert.equal(demoted.buildRevision, 1);
+
+  const wrongRuntime = await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.masterSha,
+    sha: f.masterSha,
+  });
+  assert.equal(wrongRuntime.ready, false);
+  assert.equal(wrongRuntime.reason, "stamp_mismatch");
+  assert.equal(ledger.get(c.id).state, "building");
+  assert.equal(ledger.get(c.id).sha, f.branchSha);
+
+  await ledger.revise(c.id, { title: "H3 runtime reconciliation SHA binding rebuilt" });
+  await ledger.hold(c.id);
+  await ledger.release(c.id, { state: "building" });
+  const rebuilt = await ledger.markReady(c.id, {
+    buildRevision: 2,
+    currentStampCommit: f.masterSha,
+    sha: f.masterSha,
+  });
+  assert.equal(rebuilt.ready, true);
+  assert.equal(ledger.get(c.id).sha, f.masterSha);
+});

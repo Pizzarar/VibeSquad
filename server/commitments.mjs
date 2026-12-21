@@ -1243,7 +1243,9 @@ export async function reconcileCommitments(scope, opts = {}) {
         if (reason) {
           record.state = "building";
           delete record.buildSource;
-          delete record.sha;
+          // A stamp mismatch demotes readiness, but the SHA still binds this build revision. Keeping it
+          // prevents markReady from accepting a different runtime SHA without a new build transition.
+          if (reason !== "stamp_mismatch") delete record.sha;
           if (record.buildRevision > record.revision) {
             record.buildRevision = 0;
           }
