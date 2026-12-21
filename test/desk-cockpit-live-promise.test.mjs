@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Children } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "rolldown/utils";
@@ -74,6 +75,116 @@ test("the Promise track shows live lanes with no scheduled cards on cold focus l
     await track.getByText("Live", { exact: true }).waitFor();
     assert.equal(await track.getByTestId("station-concept").count(), 0);
 
+  });
+});
+
+test("S3 Promise slots and transport readouts fit both themes without horizontal clipping", { skip, timeout: 90_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const project = "vibesquad";
+    const work = [
+      { workId: "landed", state: "done", nextAction: "Preview port", spend: { usd: 2, tokens: 4000 } },
+      { workId: "active", state: "active", nextAction: "Phone layout", spend: { usd: 1.9, tokens: 9600 },
+        dispatch: { attempts: [{ profile: "Implement", outcome: "written" }, { profile: "Review", agentId: "reviewer-s3" }] } },
+      { workId: "blocked", state: "blocked", nextAction: "Undo toast", spend: { usd: 1.9, tokens: 9600 },
+        deadlineAt: new Date(Date.now() + 193 * 60_000).toISOString() },
+      ...Array.from({ length: 10 }, (_, index) => ({ workId: `queued-${index}`, state: "queued", nextAction: `Queued card ${index + 1}` })),
+    ].map(item => ({ ...item, project, lane: "vibesquad" }));
+    const proposal = { laneId: "vibesquad", authorizationState: "none", proposal: {
+      id: "s3-proposal", title: "Auto-rollback guard", status: "open", revision: 1,
+      promise: { kind: "deliver", direction: "Check rollback after marking a preview good", spendingLimit: { maxUsd: 3.5 } },
+    } };
+    for (const colorScheme of ["dark", "light"]) {
+      const { page } = await openPage({
+        url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
+        contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme },
+        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+        defaultTimeout: 5000,
+        routeHandlers: [
+          ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+          ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work, projects: {
+            [project]: { waveNumber: 3, kickoffCount: 3, today: { landed: 14, hitsFixed: 2, decided: 4 },
+              spendingLimit: { maxUsd: 25 }, agentSpend: [{ agent: "Preview worker", usd: 1.9 }] },
+          } } })],
+          ["**/__vibesquad/proposals/**", route => {
+            const url = new URL(route.request().url());
+            return route.fulfill({ json: url.searchParams.has("pending") ? { ok: true, items: [proposal] } : { ok: true, ...proposal } });
+          }],
+          ["**/__vibesquad/leave?*", route => route.fulfill({ json: { projects: [{ id: project, keepBuilding: true }] } })],
+          ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+        ],
+      });
+      const track = page.getByTestId("shell-v2-track");
+      const header = page.locator(".shell-v2-header");
+      const summary = track.locator(".shell-v2-track-summary");
+      await summary.waitFor();
+      assert.deepEqual(await summary.locator(".shell-v2-tile > span").allTextContents(), ["Built", "Cards", "Scope", "Live"]);
+      assert.equal(await summary.locator(".shell-v2-tile").count(), 4);
+
+      for (const [width, height] of [[1280, 800], [1920, 1080], [2560, 1369]]) {
+        await page.setViewportSize({ width, height });
+        await header.getByRole("group", { name: "Run metrics" }).waitFor();
+        assert.match(await header.locator(".shell-v2-transport-due-value").innerText(), /^Due\s+\d/);
+        assert.equal(await header.getByRole("progressbar", { name: "Spend against cap" }).getAttribute("aria-valuetext"), "$5.80 / $25");
+        const layout = await page.evaluate(() => {
+          const bar = document.querySelector(".shell-v2-transport-bar");
+          const metrics = bar.querySelector(".shell-v2-transport-metrics");
+          const slots = document.querySelector(".shell-v2-track > .shell-v2-slots");
+          const slotBounds = slots.getBoundingClientRect();
+          const centers = [...metrics.children].map(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.y + rect.height / 2;
+          });
+          return {
+            documentFits: document.documentElement.scrollWidth <= innerWidth,
+            barHeight: bar.getBoundingClientRect().height,
+            metricsFit: metrics.scrollWidth <= metrics.clientWidth + 1,
+            metricCenters: centers,
+            slotsFit: slots.scrollWidth <= slots.clientWidth + 1,
+            rowsFit: [...slots.querySelectorAll(".shell-v2-track-row")].every(row => {
+              const rect = row.getBoundingClientRect();
+              return rect.left >= slotBounds.left && rect.right <= slotBounds.right;
+            }),
+          };
+        });
+        assert.ok(layout.documentFits, `${width}px ${colorScheme}: document fits`);
+        assert.ok(layout.barHeight <= 40, `${width}px ${colorScheme}: transport stays on one row`);
+        assert.ok(layout.metricsFit && layout.rowsFit && layout.slotsFit, `${width}px ${colorScheme}: no horizontal clipping`);
+        assert.ok(Math.max(...layout.metricCenters) - Math.min(...layout.metricCenters) <= 1,
+          `${width}px ${colorScheme}: spend, rate and due stay aligned`);
+      }
+
+      const active = track.getByRole("button", { name: /^Phone layout ·/ });
+      if (await active.getAttribute("aria-expanded") !== "true") await active.click();
+      const expanded = track.locator('.shell-v2-slot-segments[data-expanded]');
+      await expanded.waitFor();
+      assert.equal(Math.round((await expanded.boundingBox()).height), 22);
+      const accents = await track.locator(".shell-v2-track-row").evaluateAll(rows => rows.map(row => ({
+        accent: getComputedStyle(row).getPropertyValue("--sc").trim(),
+        stripe: getComputedStyle(row, "::before").backgroundColor,
+      })));
+      assert.ok(accents.length >= work.length + 1);
+      assert.ok(accents.every(row => row.accent && row.stripe !== "rgba(0, 0, 0, 0)" && row.stripe !== "transparent"));
+
+      const shots = process.env.VS_TEST_D9_SHOTS;
+      if (shots) {
+        await page.screenshot({ path: join(shots, `cockpit-s3-2560-${colorScheme}.png`), animations: "disabled" });
+        await header.screenshot({ path: join(shots, `transport-s3-2560-${colorScheme}.png`), animations: "disabled" });
+        await track.screenshot({ path: join(shots, `promise-track-s3-2560-${colorScheme}.png`), animations: "disabled" });
+      }
+      const proposed = track.getByRole("button", { name: /^Auto-rollback guard ·/ });
+      await proposed.click();
+      const approve = track.getByRole("button", { name: "Approve Promise", exact: true });
+      await approve.waitFor();
+      assert.equal(await approve.evaluate(button => getComputedStyle(button).backgroundColor),
+        colorScheme === "dark" ? "rgb(94, 224, 200)" : "rgb(20, 122, 116)");
+      if (shots) await track.screenshot({ path: join(shots, `promise-approval-s3-2560-${colorScheme}.png`), animations: "disabled" });
+      await approve.click();
+      const dialog = page.getByRole("dialog", { name: "Approve Promise" });
+      await dialog.waitFor();
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
+      await dialog.waitFor({ state: "hidden" });
+      await page.close();
+    }
   });
 });
 

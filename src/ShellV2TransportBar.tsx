@@ -141,10 +141,12 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, wa
       </span>
       <span className="shell-v2-transport-spend" title="Recorded scheduler spend and configured cap">
         <span>{cockpit ? "" : "Spend "}{metrics.spendLabel}</span>
-        {metrics.spendFraction !== null && <progress aria-label="Spend against cap" value={metrics.spendFraction} max={1} />}
+        {metrics.spendFraction !== null && <progress aria-label="Spend against cap" aria-valuetext={metrics.spendLabel}
+          value={metrics.spendFraction} max={1} />}
       </span>
-      <span className="shell-v2-transport-due" title={metrics.dueTitle}>{cockpit ? "Due " : "Next due "}{metrics.dueAt
-        ? <time dateTime={metrics.dueAt}>{metrics.dueLabel}</time> : "—"}
+      <span className="shell-v2-transport-due" title={metrics.dueTitle}>
+        <span className="shell-v2-transport-due-value"><span>{cockpit ? "Due" : "Next due"}</span>{" "}{metrics.dueAt
+          ? <time dateTime={metrics.dueAt}>{metrics.dueLabel}</time> : "—"}</span>
         {cockpit && metrics.dueAt && <DueTimeLeft dueAt={metrics.dueAt} />}
       </span>
     </div>

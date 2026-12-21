@@ -3286,3 +3286,113 @@ html[data-vibe="boring"] .phone-action-slide-handle {
   cursor: grab;
   touch-action: none;
 }
+
+/* Cockpit S3: compact Promise summary, zoom slots, and a single-row transport readout. */
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px 8px 6px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile {
+  box-sizing: border-box;
+  padding: 3px 7px 4px;
+  line-height: 1.2;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile > span { font-size: 11px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile > b { font-size: 15px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track > .shell-v2-slots {
+  box-sizing: border-box;
+  min-height: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row {
+  --sc: var(--text-3);
+  --slot-accent: var(--sc);
+  box-sizing: border-box;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="landed"] { --sc: var(--track-landed); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="active"] { --sc: var(--track-building); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-review] { --sc: var(--track-review); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="blocked"] { --sc: var(--st-err); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="proposed"] { --sc: var(--st-attn); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row::before {
+  width: 3px;
+  background: var(--sc);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments[data-expanded] { height: 22px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments > span { min-width: 0; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments [data-tone="wait"] { background: var(--surface-sunken); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-slot-segments [data-tone="review"] {
+  box-shadow: 0 3px 0 -1px var(--st-done-bg);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track button.shell-v2-approve,
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track button.shell-v2-approve:hover:not(:disabled) {
+  min-height: 24px;
+  border-color: var(--st-run);
+  background: var(--st-run);
+  color: var(--surface-1);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-bar { flex: none; gap: 12px; }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-controls {
+  flex: none;
+  gap: 4px;
+  padding: 3px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-metrics {
+  flex: none;
+  gap: 12px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] :is(.shell-v2-transport-rate, .shell-v2-transport-spend, .shell-v2-transport-due) {
+  flex: none;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-rate {
+  gap: 7px;
+  font-size: 12px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-vu i {
+  background: color-mix(in srgb, var(--text-3) 34%, var(--surface-1));
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-vu i[data-lit] { background: var(--st-run); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-vu i:nth-last-child(-n+2)[data-lit] { background: var(--st-attn); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend {
+  box-sizing: border-box;
+  height: 28px;
+  gap: 7px;
+  padding: 0 10px;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress {
+  display: block;
+  flex: none;
+  width: 40px;
+  height: 7px;
+  border-color: var(--border-strong);
+  background: var(--surface-sunken);
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress::-webkit-progress-bar { background: var(--surface-sunken); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress::-webkit-progress-value { background: var(--st-attn); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-spend progress::-moz-progress-bar { background: var(--st-attn); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-time-left {
+  flex: none;
+  margin-inline-start: 0;
+  white-space: nowrap;
+}

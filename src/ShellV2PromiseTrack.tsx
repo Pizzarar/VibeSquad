@@ -205,7 +205,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       {live || concept ? <span className="shell-v2-station-badge">{live ? "Live" : "Concept"}</span>
         : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
     </div>
-    {owner && feed.status && showSlots && <div className="shell-v2-tiles">
+    {owner && feed.status && showSlots && <div className="shell-v2-tiles shell-v2-track-summary" role="group" aria-label="Wave summary">
       <Tile label="Built" title="Share of scheduled cards landed" value={track.accepted ? `${Math.round(track.done / track.accepted * 100)}%` : null} />
       <Tile label="Cards" value={`${track.done}/${track.accepted}`} />
       <Tile label="Scope" title={track.growth === null ? "Kickoff scope unavailable" : "Cards added since kickoff"}
