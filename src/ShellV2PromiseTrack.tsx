@@ -127,11 +127,14 @@ const laneUrgency = ["Needs you", "Running", "Error", "Idle"] as const;
 type LaneMembers = TeamView["lanes"][number]["members"];
 const liveLaneMembers = (members: LaneMembers) =>
   members.filter(({ kind, agent }) => kind !== "old-lead" && !agent.archivedAt && !agent.archived);
-/** The one live-state rule for a lane: the track row and the Selected card both read it, so they cannot disagree. */
+/** The one activity rule for a lane (any live Lead, Brainstorm or worker running). Track rows, Exploring rows and the Selected card all read it. */
+export const liveLaneRunning = (members: LaneMembers) =>
+  liveLaneMembers(members).some(({ agent }) => agent.status === "running");
+/** The one live-state rule for a lane: the track row, the Exploring row and the Selected card cannot disagree. */
 export function liveLaneState(members: LaneMembers): typeof laneUrgency[number] {
   const live = liveLaneMembers(members);
   if (live.some(countsAsNeedsYou)) return "Needs you";
-  if (live.some(({ kind, agent }) => (kind === "worker" || kind === "lead") && agent.status === "running")) return "Running";
+  if (liveLaneRunning(members)) return "Running";
   return live.some(({ agent }) => agent.status === "error") ? "Error" : "Idle";
 }
 
@@ -152,7 +155,7 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
       const live = liveLaneMembers(members);
       const blockers = live.filter(countsAsNeedsYou);
       const workers = live.filter(({ kind, agent }) => kind === "worker" && agent.status === "running");
-      const running = workers.length > 0 || live.some(({ kind, agent }) => kind === "lead" && agent.status === "running");
+      const running = liveLaneRunning(members);
       const errorAgents = live.filter(({ agent }) => agent.status === "error");
       const state = liveLaneState(members);
       const currentLead = lead && live.includes(lead) && lead.agent.status !== "closed" ? lead.agent : null;
@@ -217,9 +220,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     return lanes.flatMap(({ lane, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
       if (definition.state === "removed" || isHiddenLane(team, definition)) return [];
-      const running = members.some(member => member.kind !== "old-lead" && member.agent.status === "running" && !member.agent.archivedAt);
-      const state = members.some(countsAsNeedsYou) ? "Needs you" as const : running ? "Running" as const : null;
-      return state ? [{ projectId: team.id, laneId: lane.id, state }] : [];
+      const state = liveLaneState(members);
+      return state === "Needs you" || state === "Running" ? [{ projectId: team.id, laneId: lane.id, state }] : [];
     });
   }) : [];
   const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations) : [];

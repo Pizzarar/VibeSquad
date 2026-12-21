@@ -229,6 +229,20 @@ test("Selected Exploring lane keeps its stage and Open lane opens that lane, not
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       defaultTimeout: 8_000,
     });
+    const cards = page.locator(".shell-v2-exploring-card");
+    await cards.first().waitFor();
+    const exploringCount = await cards.count();
+    const seen = [];
+    for (let i = 0; i < exploringCount; i++) {
+      const row = cards.nth(i);
+      const rowState = await row.getAttribute("data-state");
+      seen.push(rowState);
+      await row.click();
+      const text = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
+      assert.ok(text.toLowerCase().endsWith(rowState.toLowerCase()), `exploring row ${i}: row says "${rowState}", Selected says "${text}"`);
+      await row.click();
+    }
+    assert.ok(seen.includes("Running"), `fixture needs a running exploring lane, saw ${seen}`); // RiffBot-only-running: the row says Running
     const riff = page.locator(".shell-v2-exploring-card").filter({ hasText: /riffbot/i }).first();
     await riff.waitFor();
     await riff.click();

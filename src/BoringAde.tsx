@@ -1350,9 +1350,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const registeredExplorationLane = explorationView?.team.lanes.find(lane => lane.id.toLowerCase() === exploration?.laneId);
   const explorationLane = registeredExplorationLane ?? explorationLaneView?.lane;
   const explorationMembers = explorationLaneView?.members ?? [];
-  const explorationLiveState = explorationMembers.some(countsAsNeedsYou) ? "Needs you"
-    : explorationMembers.some(({ kind, agent }) => kind !== "old-lead" && agent.status === "running" && !agent.archivedAt)
-      ? "Running" : null;
+  const laneState = liveLaneState(explorationMembers);
+  const explorationLiveState = laneState === "Needs you" || laneState === "Running" ? laneState : null;
   const validExploration = !!(exploration && explorationView && explorationLane && explorationLane.state !== "removed"
     && !isHiddenLane(explorationView.team, explorationLane)
     && (liveTrack || !laneStages || exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
@@ -1361,12 +1360,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // Same rule as the track row (liveLaneState); the proposal stage rides along when the lane is also in the Exploring list.
   const selectedLaneState = (() => {
     if (!exploration) return "";
-    const stage = exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
+    const entry = exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
       explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [])
-      .find(lane => lane.laneId.toLowerCase() === exploration.laneId)?.stage;
-    const live = explorationLaneView ? liveLaneState(explorationLaneView.members) : "Idle";
-    const state = live === "Idle" && !explorationLaneView ? "Exploring" : live;
-    const label = stage && stage !== "unknown" ? explorationStages[stage] : null;
+      .find(lane => lane.laneId.toLowerCase() === exploration.laneId);
+    // An Exploring-list lane shows the row's own state; any other lane is a live row and shows liveLaneState.
+    const state = entry?.state ?? (explorationLaneView ? laneState : "Exploring");
+    const label = entry && entry.stage !== "unknown" ? explorationStages[entry.stage] : null;
     return label && label !== state ? `${label} · ${state}` : state;
   })();
   const autoWork = cockpit && !exploration && shellCardId !== null ? schedulerFeed.status?.work.find(work =>
