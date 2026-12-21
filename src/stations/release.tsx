@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { fetchLog } from "../TeamFeed";
 import { useStationProject } from "./project";
 import { ReleaseReadinessView } from "./ReleaseView";
-import { computeReadiness, type ReleaseFeedEntry } from "./releaseLogic";
+import { computeReadiness, feedComplete, type ReleaseFeedEntry } from "./releaseLogic";
 import type { StationDescriptor } from "./types";
 
 /** Read-only: one GET of the team feed, no writes. Releases are requested through the Release Desk. */
@@ -30,7 +30,10 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
     };
   }, [team?.id]);
 
-  const r = useMemo(() => computeReadiness(team?.direction?.releaseFreeze, entries), [team?.direction?.releaseFreeze, entries]);
+  const r = useMemo(
+    () => computeReadiness(team?.direction?.releaseFreeze, entries, { complete: feedComplete(entries, !loading && !error) }),
+    [team?.direction?.releaseFreeze, entries, loading, error],
+  );
 
   if (!team) return <div className="station-release"><div className="sr-status">Pick a project to see release readiness.</div></div>;
   return <ReleaseReadinessView name={team.name} r={r} loading={loading} error={error} />;
@@ -42,4 +45,5 @@ export const releaseStation: StationDescriptor = {
   label: "Release",
   forLine: "See release readiness. The Release Desk signs and publishes.",
   Body: ReleaseStationBody,
+  readOnly: true,
 };
