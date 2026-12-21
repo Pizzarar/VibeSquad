@@ -554,6 +554,26 @@ test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/
     ...baseProps,
     feed: { status: { projects: {}, work: [{ workId: "w1", project: "studio", lane: "build", state: "queued" }] } },
   }));
-  assert.match(withSlots, /shell-v2-track-spend/);
-  assert.match(withSlots, /Per-agent spend unavailable/);
+  // Scheduled work but an empty feed: no real Today or Spend number exists, so no footer, no dash tiles, no "unavailable".
+  assert.doesNotMatch(withSlots, /shell-v2-track-spend/);
+  assert.doesNotMatch(withSlots, /Per-agent spend unavailable/);
+  assert.doesNotMatch(withSlots, /data-metric="(Landed|Hits fixed|Decided)"/);
+});
+
+test("track footer shows only the Today and Spend numbers the feed really has", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] },
+    laneLabel: (_p, l) => l, projectLabel: id => id,
+    awakeViews: [{ team: { id: "studio", lanes: [{ id: "build" }] }, lanes: [{ lane: { id: "build" }, members: [] }] }],
+    projectLogs: {},
+    feed: { status: { projects: { studio: { today: { landed: 0, hitsFixed: 3 } } },
+      work: [{ workId: "w1", project: "studio", lane: "build", state: "queued", spend: { usd: 1.5 } }] } },
+  }));
+  const footer = markup.slice(markup.indexOf("shell-v2-track-spend"));
+  assert.match(footer, /data-metric="Landed"[^>]*><span>Landed<\/span><b>0<\/b>/, "a known zero prints 0");
+  assert.match(footer, /data-metric="Hits fixed"[^>]*><span>Hits fixed<\/span><b>3<\/b>/);
+  assert.doesNotMatch(footer, /data-metric="Decided"/, "an unknown tile is hidden, not dashed");
+  assert.match(footer, /\$1\.50/);
+  assert.doesNotMatch(footer, /Per-agent spend unavailable|Unavailable/);
 });

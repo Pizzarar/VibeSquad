@@ -236,7 +236,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const spendTop = track.agentSpend[0]?.usd || 1;
   const hasTodayData = track.today.some(value => value !== null);
   const hasSpendData = track.usd !== null || track.capUsd !== null || track.agentSpend.length > 0;
-  const showFooter = owner && !empty && (showSlots || hasTodayData || hasSpendData);
+  // Only numbers the feed really carries: unknown tiles and sections are hidden, a known zero still prints 0.
+  const showFooter = owner && !empty && (hasTodayData || hasSpendData);
   const titleId = useId();
   const exploringTitle = useId();
   return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
@@ -374,15 +375,16 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       </ul>
     </section>}
     {showFooter && <footer className="shell-v2-track-spend">
-      {(showSlots || hasTodayData) && <>
+      {hasTodayData && <>
         <h3>Today</h3>
-        <div className="shell-v2-tiles">{["Landed", "Hits fixed", "Decided"].map((label, index) =>
-          <Tile key={label} label={label} value={track.today[index]} />)}</div>
+        <div className="shell-v2-tiles">{["Landed", "Hits fixed", "Decided"].flatMap((label, index) =>
+          track.today[index] === null ? [] : [<Tile key={label} label={label} value={track.today[index]} />])}</div>
       </>}
-      {(showSlots || hasSpendData) && <>
-        <div className="shell-v2-spend-head"><h3>Spend</h3><span>
-          {track.usd === null ? "—" : formatUsd(track.usd)}{track.capUsd !== null && ` of ${formatUsd(track.capUsd)}`}
-        </span></div>
+      {hasSpendData && <>
+        <div className="shell-v2-spend-head"><h3>Spend</h3>
+          {(track.usd !== null || track.capUsd !== null) && <span>
+            {track.usd !== null ? formatUsd(track.usd) : "Cap"}{track.capUsd !== null && `${track.usd !== null ? " of" : ""} ${formatUsd(track.capUsd)}`}
+          </span>}</div>
         {track.agentSpend.length ? <div className="shell-v2-track-agents">
           {track.agentSpend.map(row => <div className="shell-v2-agent-spend" key={row.agent}>
             <AgentMark agent={row.agent} />
@@ -390,7 +392,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             <meter min={0} max={spendTop} value={row.usd} aria-label={`${row.agent} spend`} />
             <span className="shell-v2-agent-cost">{formatUsd(row.usd)}</span>
           </div>)}
-        </div> : showSlots ? <p>Per-agent spend unavailable</p> : null}
+        </div> : null}
       </>}
     </footer>}
     {approval && owner && <ApprovalDialog slot={approval} close={() => setApproval(null)}
