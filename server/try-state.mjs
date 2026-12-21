@@ -16,7 +16,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync, constants as FS, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync,
-  readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync,
+  readFileSync, readdirSync, readlinkSync, realpathSync as realpathSyncFs, renameSync, rmSync, rmdirSync,
   statSync, unlinkSync, writeSync, fsyncSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -29,6 +29,11 @@ const ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const BIND = process.platform === "linux" && existsSync("/proc/self/fd");
 const CLAIM_PUBLISH = process.platform !== "win32";
 const O_NOFOLLOW = FS.O_NOFOLLOW ?? 0;
+// Every canonicalization goes through the OS realpath (realpath(3) / GetFinalPathNameByHandle).
+// Node's JS realpathSync joins a stored link target with path.resolve, collapsing `..` lexically
+// before inner symlinks are followed, so `link -> inner/..` (inner a symlink) names a different dir
+// than the kernel opens; the guard would then protect the wrong dir (review rn-85baf6af55fa H1).
+const realpathSync = (p) => realpathSyncFs.native(p);
 
 export class TryStateError extends Error {
   constructor(code, message) {

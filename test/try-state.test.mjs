@@ -2,12 +2,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  TryStateError, assertOutsideSaveDir, forkState, hashStateDir, listSnapshots,
+  TryStateError, assertOutsideSaveDir, canonical, forkState, hashStateDir, listSnapshots,
   restoreState, snapshotState, verifySnapshot, verifyUnchanged,
 } from "../server/try-state.mjs";
 
@@ -414,7 +414,9 @@ test("M1 (rn-876): empty directories survive snapshot -> fork -> restore and cou
   } finally { f.cleanup(); }
 });
 
-test("L1 (rn-876): a dir appearing between the free-name check and the exclusive claim is never replaced", () => {
+const POSIX_CLAIM = { skip: process.platform === "win32" ? "win32 publishes by lexists+rename, not the POSIX exclusive mkdir claim these seams race (server/try-state.mjs CLAIM_PUBLISH)" : false };
+
+test("L1 (rn-876): a dir appearing between the free-name check and the exclusive claim is never replaced", POSIX_CLAIM, () => {
   const f = fixture();
   try {
     const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
@@ -435,7 +437,7 @@ test("L1 (rn-876): a dir appearing between the free-name check and the exclusive
   } finally { f.cleanup(); }
 });
 
-test("L1 (rn-876): content appearing in our empty claim before rename is never replaced", () => {
+test("L1 (rn-876): content appearing in our empty claim before rename is never replaced", POSIX_CLAIM, () => {
   const f = fixture();
   try {
     const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
@@ -451,5 +453,33 @@ test("L1 (rn-876): content appearing in our empty claim before rename is never r
     assert.equal(raced, true);
     assert.equal(r.parallelSaveDir, join(f.root, "project", "saves.try-l1b-2"));
     assert.deepEqual(readdirSync(claim), ["mine.txt"]);
+  } finally { f.cleanup(); }
+});
+
+test("H1 (rn-85b): a stored link target with a nested symlink then `..` is canonicalized as the OS resolves it", { skip: process.platform === "win32" ? "relative dir symlinks need SeCreateSymbolicLinkPrivilege on win32" : false }, () => {
+  const f = fixture();
+  try {
+    // inner -> project/x, so the kernel reads `inner/../saves` as project/saves (the original).
+    // A lexical join collapses it to <root>/saves: a decoy the guard would protect instead.
+    mkdirSync(join(f.root, "project", "x"));
+    mkdirSync(join(f.root, "saves"));
+    writeFileSync(join(f.root, "saves", "decoy.json"), "{}");
+    symlinkSync(join(f.root, "project", "x"), join(f.root, "inner"));
+    const link = join(f.root, "savelink");
+    symlinkSync("inner/../saves", link);
+    assert.equal(realpathSync.native(link), f.save, "fixture: OS resolves the link to the original");
+    assert.equal(canonical(link), f.save, "guard root matches the OS path");
+    assert.equal(canonical(join(link, "snaps")), join(f.save, "snaps"));
+    const h0 = hashStateDir(f.save).digest;
+    const before = readdirSync(f.save).sort();
+    assert.throws(() => assertOutsideSaveDir(link, join(f.save, "snaps")), { code: "WRITE_INTO_ORIGINAL" });
+    assert.throws(() => snapshotState({ saveDir: link, snapshotRoot: join(f.save, "snaps") }), { code: "WRITE_INTO_ORIGINAL" });
+    assert.equal(hashStateDir(f.save).digest, h0, "original byte-identical");
+    assert.deepEqual(readdirSync(f.save).sort(), before, "nothing created in the original");
+    // And a legit snapshot through the link reads the original, not the decoy.
+    const snap = snapshotState({ saveDir: link, snapshotRoot: f.snaps });
+    assert.equal(snap.manifest.source, f.save);
+    assert.ok(!existsSync(join(snap.dir, "data", "decoy.json")));
+    assert.equal(hashStateDir(f.save).digest, h0);
   } finally { f.cleanup(); }
 });
