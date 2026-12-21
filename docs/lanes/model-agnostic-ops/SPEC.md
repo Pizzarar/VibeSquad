@@ -168,7 +168,8 @@ CLI check: `claude --model claude-opus-5-6 -p "reply ok" --max-turns 1` answers 
 
 | Role | claude rung order |
 | --- | --- |
-| UX Review, Art Director, Art Painter | opus-5-6 (high; `SPATIAL_ROLE_MODELS` pin in `spawn-route.mjs`, claude route only, no explicit model/override) |
+| Art Director, Art Painter | opus-5-6 (high; `SPATIAL_ROLE_MODELS` pin in `spawn-route.mjs`, claude route only, no explicit model/override) |
+| UX Review | opus-5-6 first ONLY at Tier A (r2 L1); normal UX Review keeps sonnet-5-5, and hosted agy-claude keeps its own ids (pin = follow-up) |
 | Lead, Brainstorm, tierA Implement / Planner (top, tierA-security, tierA-invariant rungs) | opus-5-5 first; opus-5-6 = rung `alternatives` (trial line). Lead chain Opus -> Sol -> Neon and `lead-model-guard.mjs` unchanged |
 | Review / normal Implement / mid / cheap | unchanged (sonnet-5-5 / haiku-5-5) |
 
