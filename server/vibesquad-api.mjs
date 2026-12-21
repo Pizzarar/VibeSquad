@@ -1526,10 +1526,22 @@ export async function handleProposals(req, res, caller, rootDir, operation, opts
       return sendJson(res, 400, { ok: false, error: "Expected a team proposal list request" });
     }
     if (!owner) {
-      // Registry lookup treats team as a preference. Bind it first, and require even a hub lead to be on-lane.
+      // Registry lookup treats team as a preference. Bind it first, then allow the lane's Buddy/lead or the Squad's Overlord.
       teamId = bindAgentTeam(caller, teamId, "proposals");
-      assertAgentOnLane({ ...caller, overlord: false }, { teamId, lane }, rootDir, ["brainstorm", "lead"], "proposals");
-      lane = caller.lane; // Never use an alias or the request's spelling as an artifact directory.
+      assertAgentOnLane(caller, { teamId, lane }, rootDir, ["brainstorm", "lead"], "proposals");
+      if (caller.overlord === true) {
+        const teams = loadTeamsRegistry(rootDir, { rewriteBom: false });
+        const hit = findLaneInRegistry(lane, teams, teamId);
+        if (hit && sameId(hit.team.id, teamId)) {
+          lane = hit.lane.id;
+        } else if (sameId(lane, caller.lane)) {
+          lane = caller.lane;
+        } else {
+          return sendJson(res, 403, { ok: false, error: `proposals: unknown lane "${lane}" in Squad "${teamId}"` });
+        }
+      } else {
+        lane = caller.lane; // Never use an alias or the request's spelling as an artifact directory.
+      }
       if (!TEAM_ID.test(teamId) || !TEAM_ID.test(lane)) {
         return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
       }

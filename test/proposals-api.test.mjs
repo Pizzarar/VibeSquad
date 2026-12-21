@@ -16,7 +16,7 @@ writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
 ] }));
 
 const { createPairCode, getLocalToken, redeemPairCode } = await import("../server/auth.mjs");
-const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+const { createVibesquadMiddleware, handleProposals } = await import("../server/vibesquad-api.mjs");
 const { MAX_PROPOSALS_PER_LANE } = await import("../server/proposals.mjs");
 const agents = {
   buddy: { team: "alpha", lane: "ui", role: "brainstorm" },
@@ -24,6 +24,7 @@ const agents = {
   worker: { team: "alpha", lane: "ui", role: "worker" },
   hub: { team: "alpha", lane: "alpha", role: "lead", overlord: true },
   other: { team: "beta", lane: "core", role: "lead" },
+  betaHub: { team: "beta", lane: "_desk", role: "lead", overlord: true },
 };
 const api = createVibesquadMiddleware(root, {
   verifyAgent: async ({ id, token }) => token === "good" && agents[id] ? { id, ...agents[id] } : null,
@@ -104,7 +105,8 @@ for (const id of ["buddy", "lead"]) {
 test("both methods deny workers, testers, read-only, invalid, off-lane and other-Squad callers", async () => {
   for (const [headers, scope = target] of [
     [agent("worker")], [tester], [{ ...tester, ...agent("lead") }], [{}], [{ ...owner, ...agent("worker") }],
-    [{ ...agent("lead"), "x-vs-agent-token": "bad" }], [agent("hub")], [agent("other")],
+    [{ ...agent("lead"), "x-vs-agent-token": "bad" }], [agent("other")], [agent("betaHub")],
+    [agent("betaHub"), { lane: "ui" }], [agent("betaHub"), { lane: "design" }], [agent("betaHub"), { lane: "@art" }],
     [agent("lead"), { lane: "art" }], [agent("buddy"), { team: "beta", lane: "ui" }],
     [agent("lead"), { lane: "core" }],
   ]) {
@@ -219,4 +221,88 @@ test("project id resolves an explicit Desk hub without broadening a named featur
   const feature = await request(owner, 200, { query: { team, lane: "core" } });
   assert.equal(feature.laneId, "core");
   assert.deepEqual(feature.proposals.map(p => p.id), ["shared"]);
+});
+
+test("same-Squad Overlord reads, writes and dispatch-checks registered lanes with verified author, and stays fail-closed", async () => {
+  const headers = agent("hub");
+  const writer = { kind: "agent", id: "hub", role: "lead" };
+  const fake = { kind: "owner", id: "owner" };
+  const spoof = { actor: fake, author: fake, baseDir: join(root, "wrong") };
+
+  // Write and read on another registered lane in the same Squad by id, alias, and @code -> canonical laneId.
+  const created = await request(headers, 200, { body: { team: "alpha", lane: "ui", ...proposal("overlord-ui"), ...spoof } });
+  assert.deepEqual(created.proposal.author, writer);
+  const byAlias = await request(headers, 200, { query: { lane: "design", id: "overlord-ui" } });
+  assert.equal(byAlias.laneId, "ui");
+  assert.equal(byAlias.proposal.id, "overlord-ui");
+
+  const artPromise = { kind: "explore", curiosity: "Does it fit?", experiment: "Try it", spendingLimit: { maxUnits: 1 } };
+  const createdArt = await request(headers, 200, {
+    body: { lane: "@art", action: "upsert-proposal", patch: { id: "overlord-art", title: "Art brief", promise: artPromise } },
+  });
+  assert.deepEqual(createdArt.proposal.author, writer);
+  const listedArt = await request(headers, 200, { query: { lane: "@art" } });
+  assert.equal(listedArt.laneId, "art");
+  assert.ok(listedArt.proposals.some((p) => p.id === "overlord-art"));
+  assert.equal(JSON.parse(readFileSync(join(artCheckout, "docs", "lanes", "art", "PROPOSALS.json"), "utf8")).laneId, "art");
+
+  // Authorize via owner, then Overlord can dispatch-check by id and @code.
+  await request(owner, 200, { operation: "/authorize", body: { team: "alpha", lane: "art", proposalId: "overlord-art", revision: 1 } });
+  for (const lane of ["art", "@art"]) {
+    const check = await request(headers, 200, { operation: "/dispatch-check", query: { lane, proposalId: "overlord-art" } });
+    assert.equal(check.proposal.id, "overlord-art");
+  }
+
+  // Owner-only verdicts and operations remain 403 (with PROPOSAL_OWNER_ONLY at handler level) for Overlord.
+  await request(headers, 200, { body: { lane: "ui", proposalId: "overlord-ui", ...dissent } });
+  for (const status of ["accepted", "rejected", "overruled"]) {
+    const action = status === "overruled" ? "upsert-dissent" : "upsert-proposal";
+    const patch = { id: status === "overruled" ? "d" : "overlord-ui", status };
+    const denied = await request(headers, 403, { body: { lane: "ui", proposalId: "overlord-ui", action, patch } });
+    assert.equal(denied.code, "PROPOSAL_OWNER_ONLY");
+  }
+  for (const operation of ["/authorize", "/revoke-authorization"]) {
+    await request(headers, 403, { operation, body: { team: "alpha", lane: "art", proposalId: "overlord-art", revision: 1 } });
+  }
+  await request(headers, 403, {
+    operation: "/apply",
+    body: { teamId: "alpha", laneId: "art", proposalId: "overlord-art", revision: 1, kind: "explore", sourceRef: "message:rn-1/1", text: "Nope" },
+  });
+  for (const op of ["authorize", "revoke-authorization", "apply"]) {
+    let payload = "";
+    const fakeRes = { statusCode: 0, setHeader() {}, end(body) { payload = body; } };
+    await handleProposals({ method: "POST", url: `/__vibesquad/proposals/${op}`, headers: {} }, fakeRes, { kind: "agent", id: "hub", ...agents.hub }, root, op);
+    assert.equal(fakeRes.statusCode, 403);
+    assert.equal(JSON.parse(payload).code, "PROPOSAL_OWNER_ONLY");
+  }
+
+  // Cross-Squad and unregistered/traversal lane targets fail closed (403) for read, write, and dispatch-check.
+  for (const scope of [
+    { team: "beta", lane: "core" },
+    { team: "beta", lane: "ui" },
+    { lane: "core" },
+    { lane: "_desk" },
+    { lane: "../escape" },
+    { lane: "nonexistent" },
+    { lane: "@unknown" },
+  ]) {
+    await request(headers, 403, { query: scope });
+    await request(headers, 403, { body: { ...scope, ...proposal("blocked") } });
+  }
+  for (const query of [
+    { team: "beta", lane: "core", proposalId: "overlord-art" },
+    { lane: "core", proposalId: "overlord-art" },
+    { lane: "nonexistent", proposalId: "overlord-art" },
+    { lane: "@unknown", proposalId: "overlord-art" },
+  ]) {
+    await request(headers, 403, { operation: "/dispatch-check", query });
+  }
+  // Other-Squad Overlord is denied dispatch-check on alpha's lane too.
+  for (const query of [
+    { team: "alpha", lane: "art", proposalId: "overlord-art" },
+    { lane: "art", proposalId: "overlord-art" },
+    { lane: "@art", proposalId: "overlord-art" },
+  ]) {
+    await request(agent("betaHub"), 403, { operation: "/dispatch-check", query });
+  }
 });

@@ -13,16 +13,20 @@ const root = mkdtempSync(join(tmpdir(), "vs-proposal-cli-"));
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 process.env.VIBESQUAD_TEAMS_FILE = join(root, "teams.json");
 writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
-  { id: "alpha", name: "Alpha", paths: [], lanes: [{ id: "ui", aliases: ["design"] }, { id: "art" }] },
+  { id: "alpha", name: "Alpha", paths: [], lanes: [{ id: "alpha", hub: true }, { id: "ui", aliases: ["design"] }, { id: "art" }] },
 ] }));
 
 const { getLocalToken } = await import("../server/auth.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const { laneArtifactDir } = await import("../server/lane-spec.mjs");
 getLocalToken();
+const agents = {
+  buddy: { team: "alpha", lane: "ui", role: "brainstorm" },
+  hub: { team: "alpha", lane: "alpha", role: "lead", overlord: true },
+};
 const api = createVibesquadMiddleware(root, {
-  verifyAgent: async ({ id, token }) => id === "buddy" && token === "good"
-    ? { id, team: "alpha", lane: "ui", role: "brainstorm" } : null,
+  verifyAgent: async ({ id, token }) => token === "good" && agents[id]
+    ? { id, ...agents[id] } : null,
 });
 const server = http.createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -134,4 +138,16 @@ test("proposal list on the hub stays lane-scoped", async () => {
   assert.equal(result.scope, undefined);
   assert.equal(result.laneId, "alpha");
   assert.deepEqual(result.proposals.map(p => p.id), ["hub-draft"]);
+});
+
+test("proposal CLI lets the Squad Overlord read and write another registered lane via --lane", async () => {
+  const overlord = { VS_AGENT_ID: "hub", VS_AGENT_TOKEN: "good" };
+  const { proposal } = await json(["set", "overlord-cli", "--title", "From hub", "--lane", "design"], overlord);
+  assert.equal(proposal.id, "overlord-cli");
+  assert.deepEqual(proposal.author, { id: "hub", kind: "agent", role: "lead" });
+  const listed = await json(["list", "--lane", "ui"], overlord);
+  assert.equal(listed.laneId, "ui");
+  assert.ok(listed.proposals.some(p => p.id === "overlord-cli"));
+  await fails(["set", "overlord-cli", "--status", "accepted", "--lane", "ui"], /403: Only the owner/, overlord);
+  await fails(["set", "bad-lane", "--title", "Nope", "--lane", "nonexistent"], /403:/, overlord);
 });
