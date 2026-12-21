@@ -415,8 +415,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     conference.get(id, abort.signal).then(({ room }) => {
       if (abort.signal.aborted || gen !== roomGen.current) return;
       setRoom(room);
-      const pending = consumePendingConferencePitch(room.id);
-      if (pending) setMessage(pending);
+      const pending = consumePendingConferencePitch(room.id) ?? room.draftPitch;
+      if (pending) setMessage(current => current || pending);
     }).catch(error => {
       if (!abort.signal.aborted && gen === roomGen.current) setError(errorText(error));
     });

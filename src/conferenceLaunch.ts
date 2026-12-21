@@ -12,6 +12,8 @@ function pitchText(lines: string[]): string {
   return lines.map(line => line.slice(indent)).join("\n").trim();
 }
 
+const TOP_FIELD = /^(\s*)(title|seats|lineup|docs?|context|pitch)\s*:(.*)$/i;
+
 /** Parse one timeline code token (body, or a complete vs:conference fence). */
 export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | null {
   const lines = rawBlock.replace(/\r\n?/g, "\n").trim().split("\n");
@@ -23,24 +25,50 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
   const seats: string[] = [];
   const docs: string[] = [];
   let pitch = "";
+  let pitchFirst = "";
+  let pitchLines: string[] = [];
   let inDocs = false;
-  for (const [i, line] of lines.entries()) {
-    const field = /^\s*(title|seats|lineup|docs?|pitch)\s*:(.*)$/i.exec(line);
-    const key = field?.[1].toLowerCase();
-    const value = (field?.[2] ?? line).trim();
-    if (key) inDocs = key === "docs" || key === "doc";
-    if (key === "title") title = value.slice(0, 128).trimEnd();
-    else if (key === "seats" || key === "lineup") {
-      for (const seat of value.split(/->|→|,/)) if (seat.trim()) seats.push(seat.trim());
+  let inPitch = false;
+  let pitchIndent = 0;
+
+  const flushPitch = () => {
+    if (!inPitch) return;
+    const body = [pitchFirst, pitchText(pitchLines)].filter(Boolean).join("\n");
+    if (body) pitch = pitch ? `${pitch}\n${body}` : body;
+    pitchFirst = "";
+    pitchLines = [];
+    inPitch = false;
+  };
+
+  for (const line of lines) {
+    const field = TOP_FIELD.exec(line);
+    const indent = field ? field[1].length : line.search(/\S/);
+    // Inside a multiline pitch, indented lines stay literal even if they look like fields
+    // (e.g. "  title: still part of the pitch"). A field at or before pitch's own indent
+    // starts the next top-level field (e.g. docs: or context: after pitch: |).
+    const isField = Boolean(field && (!inPitch || indent <= pitchIndent));
+    if (isField && field) {
+      flushPitch();
+      const key = field[2].toLowerCase();
+      const value = field[3].trim();
+      inDocs = key === "docs" || key === "doc" || key === "context";
+      if (key === "title") title = value.slice(0, 128).trimEnd();
+      else if (key === "seats" || key === "lineup") {
+        for (const seat of value.split(/->|→|,/)) if (seat.trim()) seats.push(seat.trim());
+      } else if (inDocs) {
+        for (const path of value.replace(/^-\s+/, "").split(",")) if (path.trim()) docs.push(path.trim());
+      } else if (key === "pitch") {
+        inPitch = true;
+        pitchIndent = indent;
+        pitchFirst = value === "|" || value === "|-" ? "" : value;
+      }
+    } else if (inPitch) {
+      pitchLines.push(line);
     } else if (inDocs) {
-      for (const path of value.replace(/^-\s+/, "").split(",")) if (path.trim()) docs.push(path.trim());
-    } else if (key === "pitch") {
-      // The rest is literal, including lines that look like fields.
-      const first = value === "|" || value === "|-" ? "" : value;
-      pitch = [first, pitchText(lines.slice(i + 1))].filter(Boolean).join("\n");
-      break;
+      for (const path of line.trim().replace(/^-\s+/, "").split(",")) if (path.trim()) docs.push(path.trim());
     }
   }
+  flushPitch();
   if (!title && !seats.length && !docs.length && !pitch) return null;
   return { title: title || "Conference", seats, docs, ...(pitch ? { pitch } : {}) };
 }

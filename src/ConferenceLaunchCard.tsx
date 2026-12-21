@@ -1,6 +1,6 @@
 import { createContext, useEffect, useState, useSyncExternalStore } from "react";
 import { resolveConferenceSeats, type ConferenceLaunchSpec } from "./conferenceLaunch";
-import { conference, conferenceLaunchRooms, setPendingConferencePitch, type TraySeat } from "./conferenceRoomClient";
+import { conference, conferenceLaunchRooms, type TraySeat } from "./conferenceRoomClient";
 import { sharedSeatLoader, watchSeats } from "./seatWatch";
 
 export const ConferenceLaunchContext = createContext<{
@@ -67,10 +67,13 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
     setError("");
     try {
       const { room } = await conference.create({
-        squad, title: spec.title, lineup: resolved, ...(spec.docs.length ? { docPaths: spec.docs } : {}),
+        squad,
+        title: spec.title,
+        lineup: resolved,
+        ...(spec.docs.length ? { docPaths: spec.docs } : {}),
+        ...(spec.pitch ? { draftPitch: spec.pitch } : {}),
       });
       conferenceLaunchRooms.set(id, room.id);
-      if (spec.pitch) setPendingConferencePitch(room.id, spec.pitch);
       openConference(room.id);
     } catch (error) { setError(errorText(error)); }
     finally { creating.delete(id); notify(); }

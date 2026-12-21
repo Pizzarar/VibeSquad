@@ -538,11 +538,12 @@ for (const phone of [false, true]) {
       labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" },
     };
     const unavailable = seats.find(s => !s.available).label;
-    const pitch = "Review this plan?\nSuggest a fallback.";
+    const pitch = "Review this plan?\n\nSuggest a fallback.";
     const text = [
       "Ready to discuss.", "```vs:conference", "title: Architecture sync",
       `seats: ${lineup[0].label} -> ${unavailable} -> UnknownGuest -> ${lineup[1].model} -> ${lineup[2].label}`,
-      "docs: context.md", "pitch: |", "  Review this plan?", "  Suggest a fallback.", "```",
+      "pitch: |", "  Review this plan?", "", "  Suggest a fallback.",
+      "context: context.md", "```",
     ].join("\n");
     const entries = toTimeline([
       { type: "input", owner: true, text: "Plan a room", seq: 1, ts: 1700000000000 },
@@ -616,7 +617,7 @@ for (const phone of [false, true]) {
       const body = (await request).postDataJSON();
       assert.deepEqual(body.docPaths, ["context.md"]);
       assert.equal(body.squad, "vibesquad");
-      assert.equal(body.pitch, undefined);
+      assert.equal(body.draftPitch, pitch);
       assert.ok(await card.getByRole("button", { name: "Creating…" }).isDisabled());
       releaseCreate.resolve();
       const screen = page.getByTestId("conference-room");
@@ -636,13 +637,28 @@ for (const phone of [false, true]) {
       assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);
       assert.equal(fixture.calls.length, 0);
 
-      // A full navigation discards the JS cache and exercises sessionStorage.
+      // Navigating back and clicking "Open room ↗" preserves multiline pitch and docs without starting a round.
       await visit();
       await card.getByRole("button", { name: "Open room ↗" }).click();
       await composer.waitFor();
       assert.equal(new URL(page.url()).search, roomUrl);
-      assert.equal(await composer.inputValue(), "");
+      assert.equal(await composer.inputValue(), pitch);
+      await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
+      assert.equal(await screen.getByTestId("conf-round").count(), 0);
       assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);
+      assert.equal(fixture.calls.length, 0);
+
+      // Reloading the room page also preserves multiline pitch and docs without starting a round.
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await composer.waitFor();
+      assert.equal(new URL(page.url()).search, roomUrl);
+      assert.equal(await composer.inputValue(), pitch);
+      await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
+      assert.equal(await screen.getByTestId("conf-round").count(), 0);
+      assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);
+      assert.equal(fixture.calls.length, 0);
+
+      // Explicitly starting a round clears draftPitch on the server.
       fixture.firstSeat.resolve();
       await composer.fill("Explicit owner send");
       await screen.getByRole("button", { name: "Pitch", exact: true }).click();
@@ -650,8 +666,11 @@ for (const phone of [false, true]) {
       await reply.getByRole("button").click();
       await reply.getByTestId("tl-guest-md").getByText(/vs:conference/).waitFor();
       assert.equal(await card.count(), 0);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await composer.waitFor();
+      assert.equal(await composer.inputValue(), "");
 
-      // A different offer in the same timeline must not reuse the first room.
+      // A different offer in the same timeline must not reuse the first room, and invalid/missing docPaths show a clear error.
       entries.push(...toTimeline([
         { type: "output", text: text.replace("Architecture sync", "Another plan").replace("context.md", "../bad.md"), seq: 4, ts: 1700000000003 },
         { type: "turn_done", seq: 5, ts: 1700000000004 },
@@ -660,7 +679,9 @@ for (const phone of [false, true]) {
       const invalid = card.filter({ hasText: "Another plan" });
       const retry = invalid.getByRole("button", { name: "Launch Conference ↗" });
       await retry.click();
-      await invalid.getByRole("alert").waitFor();
+      const alert = invalid.getByRole("alert");
+      await alert.waitFor();
+      assert.match(await alert.innerText(), /invalid doc path "\.\.\/bad\.md"/);
       assert.ok(await retry.isEnabled());
       await invalid.getByRole("button", { name: "Not yet" }).click();
       await invalid.waitFor({ state: "detached" });
