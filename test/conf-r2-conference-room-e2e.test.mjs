@@ -537,7 +537,8 @@ for (const phone of [false, true]) {
       id: "rn-riff", title: "Buddy", status: "idle", cwd: "/workspace/project", provider: "codex",
       labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" },
     };
-    const unavailable = seats.find(s => !s.available).label;
+    const unavailableSeat = seats.find(s => !s.available);
+    const unavailable = unavailableSeat.label;
     const pitch = "Review this plan?\n\nSuggest a fallback.";
     const text = [
       "Ready to discuss.", "```vs:conference", "title: Architecture sync",
@@ -604,7 +605,7 @@ for (const phone of [false, true]) {
       const card = page.getByTestId("conference-launch");
       await card.getByText(lineup.map(s => s.label).join(" → "), { exact: true }).waitFor();
       const preview = await card.innerText();
-      for (const part of ["Architecture sync", "context.md", pitch, "unknown seats", "UnknownGuest", "unavailable seats", unavailable]) {
+      for (const part of ["Architecture sync", "context.md", pitch, "unknown seats", "UnknownGuest", "unavailable seats", `${unavailable} (${unavailableSeat.reason})`]) {
         assert.ok(preview.includes(part), preview);
       }
       assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));

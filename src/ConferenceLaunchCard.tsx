@@ -1,5 +1,5 @@
 import { createContext, useEffect, useState, useSyncExternalStore } from "react";
-import { resolveConferenceSeats, type ConferenceLaunchSpec } from "./conferenceLaunch";
+import { formatUnavailableSeat, resolveConferenceSeats, type ConferenceLaunchSpec } from "./conferenceLaunch";
 import { conference, conferenceLaunchRooms, type TraySeat } from "./conferenceRoomClient";
 import { sharedSeatLoader, watchSeats } from "./seatWatch";
 
@@ -88,7 +88,11 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
         <>
           <div>{resolved.map(seat => seat.label).join(" → ") || "Choose seats in the room"}</div>
           {!!unknown.length && <div className="launch-warning">⚠ Skipping unknown seats · {unknown.join(", ")}</div>}
-          {!!unavailable.length && <div className="launch-warning">⚠ Skipping unavailable seats · {unavailable.join(", ")}</div>}
+          {!!unavailable.length && (
+            <div className="launch-warning">
+              ⚠ Skipping unavailable seats · {unavailable.map(name => formatUnavailableSeat(name, seats ?? [])).join(", ")}
+            </div>
+          )}
           {checking && (
             <div role="status" data-testid="conference-launch-checking">
               Checking seats · {pending.join(", ")}…

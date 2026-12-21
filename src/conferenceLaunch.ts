@@ -93,3 +93,14 @@ export function resolveConferenceSeats<T extends { label: string; model: string;
   }
   return { resolved, unknown, unavailable, pending };
 }
+
+/** Format an unavailable seat name with its availability reason when known (e.g. "Grok (capped)"). */
+export function formatUnavailableSeat<T extends { label: string; model: string; reason?: string }>(
+  name: string, seats: readonly T[],
+): string {
+  const key = name.trim().toLowerCase();
+  const seat = seats.find(s => s.label.toLowerCase() === key)
+    ?? seats.find(s => s.model.toLowerCase() === key);
+  const reason = seat?.reason?.trim();
+  return reason ? `${name} (${reason})` : name;
+}

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseConferenceLaunch, resolveConferenceSeats } from "../src/conferenceLaunch.ts";
+import { formatUnavailableSeat, parseConferenceLaunch, resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("launch fence preserves seat order, repeated docs and literal pitch lines", () => {
   const raw = [
@@ -135,4 +135,14 @@ test("idea-3075: real emitted Hub46 One Chat vs:conference fence parses multilin
   assert.match(parsed.pitch, /\n\nCURRENT UI\nAub’s screenshot/);
   assert.match(parsed.pitch, /\n\nWALK THROUGH THESE CASES\n1\. Aub says/);
   assert.match(parsed.pitch, /\n\nRETURN\nPick one design\./);
+});
+
+test("idea-3075: unavailable seat formatting includes live reason (e.g. capped) when present", () => {
+  const seats = [
+    { label: "Grok", model: "grok-sub/grok-4.7", available: false, reason: "capped" },
+    { label: "Carbon", model: "c-2", available: false },
+  ];
+  assert.equal(formatUnavailableSeat("Grok", seats), "Grok (capped)");
+  assert.equal(formatUnavailableSeat("grok-sub/grok-4.7", seats), "grok-sub/grok-4.7 (capped)");
+  assert.equal(formatUnavailableSeat("Carbon", seats), "Carbon");
 });
