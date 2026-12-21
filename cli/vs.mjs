@@ -15,6 +15,7 @@
 // (`vs restart`, the owner turn of `vs send`) need owner proof (no agent id + a readable ~/.vibesquad/local-token).
 
 import fs from "node:fs";
+import { BUILTIN_SKILLS_PATH } from "../server/vs-skills.mjs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
@@ -410,6 +411,7 @@ export function parseArgs(argv) {
     "dryRun",
     "stop",
     "noForce",
+    "noCheck",
     "killBackground",
     "teamOnly",
     "urgent",
@@ -783,6 +785,7 @@ Usage:
   vs verdict <reviewerAgentId> --plan <file> [--cwd <dir>] [--json]   plan gate: PASS H/M/L plan:<SHA-256 of file bytes>. Both gates require numeric counts (0 PASS, 1 FAIL, 2 unparseable, 3 stale, 4 ineligible, 5 target unresolved)
   vs push-guard check [remote] | install [--force]   shared-master push guard (idea-452): check = would pushing HEAD to <remote>/master pass (exit 1 when it carries another lane's or an untagged merge); install = core.hooksPath=.githooks (pre-push, pre-merge-commit, pre-commit, post-merge) so every git push of master runs it. Override one merge: git -c vs.pushInclude=<sha> push ... Verdict gate (idea-883): a unit merge into master/main (git merge, and push) needs a reviewer's recorded PASS on the merged tip in this repo's Squad log; docs-only/lead-checked units: the lead overrides with git -c vs.verdictOverride=<tip> on the merge AND the push (each use is logged). Syntax gate (idea-2854): every changed .mjs/.js/.cjs in a master/main push or merge must pass node --check (refusal names file:line; a failing fast-forward is undone by post-merge; no override)
   vs slot run --pool <name> [--max <N>] [--timeout <sec>] [--squad <id>] -- <cmd> [args...]   run <cmd> in a machine-wide N-slot pool (idea-267): waits FIFO for a free slot ("waiting for <pool> slot (N ahead)" every ~30s; N counts only waiters that can block you), passes the exit code through; a dead or silent holder is reclaimed. Godot suites: --pool godot (3 slots; VS_SLOT_MAX_GODOT overrides). --timeout: max wait for a slot, then exit 124. Reservations (idea-578): VS_SLOT_RESERVE_<POOL>=<squad>:<n>[,<squad>:<n>] or none; godot defaults to efi:2, so Squad efi may use all 3 slots and every other Squad together at most 1 (a caller takes a slot only if the unused part of each other Squad's reservation stays free). Your Squad is your agent's team label (VS_AGENT_ID); no agent or an unknown one = shared slots only; --squad <id> sets it. FIFO within each class; a waiter the rule blocks never holds up the waiters behind it
+  vs skill list [--json] | show <name> [--no-check] [--json]   open a workflow recipe with live preflight
   vs story init [--starter generic|rpg|action|empty]   initialize Studio in this worktree
   vs story new <quest|dialogue|entity|flag> <id>     scaffold Studio content
   vs story lint [--rule NAR001]                     check narrative and fail on errors
@@ -1989,7 +1992,10 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
     }
   }
 
+  const skillDir = path.join(repoRoot, BUILTIN_SKILLS_PATH);
+  const skillFiles = fs.existsSync(skillDir) ? fs.readdirSync(skillDir, { withFileTypes: true }) : [];
   const runtimeFiles = [
+    ...skillFiles.filter(file => file.isFile() && file.name.endsWith(".md")).map(file => path.join(BUILTIN_SKILLS_PATH, file.name)),
     "cli/vs.mjs",
     "teams.json",
     "teams.example.json",
@@ -4804,6 +4810,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
 }
 
 export const KNOWN_VERBS = [
+  "skill",
   "scheduler",
   "controller",
   "art",
@@ -5140,6 +5147,40 @@ export function suggestVerb(raw, verbs = KNOWN_VERBS) {
   return best;
 }
 
+async function commandSkill(flags) {
+  const [action, name, ...extra] = flags._;
+  const { getSkill, listSkills, preflightSkill } = await import("../server/vs-skills.mjs");
+  const opts = { vibesquadHome: BASE_DIR };
+  if (action === "list" && !name) {
+    const skills = listSkills(opts).map(({ body, ...skill }) => skill);
+    const lines = skills.map(skill => `${skill.name} — ${skill.trigger}`);
+    console.log(flags.json ? JSON.stringify(skills) : lines.join("\n"));
+    return 0;
+  }
+  if (action !== "show" || !name || extra.length) {
+    throw new Error("usage: vs skill list [--json] | show <name> [--no-check] [--json]");
+  }
+  const skill = getSkill(name, opts);
+  if (!skill) throw new Error(`unknown skill "${name}". See vs skill list.`);
+  const preflight = flags.noCheck ? null : await preflightSkill(skill, { baseHome: BASE_DIR });
+  if (flags.json) {
+    console.log(JSON.stringify({ ...skill, preflight }));
+    return 0;
+  }
+  console.log(skill.body);
+  for (const [capability, check] of Object.entries(preflight ?? {})) {
+    console.log(`\n${capability} preflight`);
+    if (check.preferred) {
+      const { preferred, recommendedSeats } = check;
+      console.log(`Preferred ${preferred.model ?? check.selector}: ${preferred.available ? "available" : preferred.reason}`);
+      console.log(`Recommended models (critic first): ${recommendedSeats.map(seat => seat.model).join(", ") || "none available"}`);
+    } else {
+      console.log(check.reason);
+    }
+  }
+  return 0;
+}
+
 async function commandArt(flags) {
   const [action, unit, ...sprites] = flags._;
   if (action !== "gallery" || !unit) throw new Error("usage: vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]");
@@ -5179,6 +5220,7 @@ export function main(argv) {
   }
 
   try {
+    if (command === "skill") return commandSkill(flags);
     if (command === "art") return commandArt(flags);
     if (command === "whoami") return commandWhoami(flags);
     if (command === "who") return commandWho(flags);

@@ -1,11 +1,17 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const BUILTIN_SKILLS_PATH = "docs/skills";
+const builtinRoot = fileURLToPath(new URL("..", import.meta.url));
 const builtinDir = fileURLToPath(new URL("../docs/skills/", import.meta.url));
 const slug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function isWithin(rootReal, targetReal) {
+  const rel = relative(rootReal, targetReal);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
 
 function repoFor(cwd) {
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
@@ -32,14 +38,30 @@ export function listSkills({
   vibesquadHome = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"),
 } = {}) {
   const byName = new Map();
-  for (const dir of [builtinDir, join(repoRoot, ".vibesquad", "skills"), join(vibesquadHome, "skills")]) {
+  for (const [root, dir] of [
+    [builtinRoot, builtinDir],
+    [repoRoot, join(repoRoot, ".vibesquad", "skills")],
+    [vibesquadHome, join(vibesquadHome, "skills")],
+  ]) {
+    let realDir;
     let files;
-    try { files = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try {
+      if (!lstatSync(dir).isDirectory()) continue;
+      const realRoot = realpathSync(root);
+      realDir = realpathSync(dir);
+      if (!isWithin(realRoot, realDir)) continue;
+      files = readdirSync(realDir, { withFileTypes: true });
+    } catch { continue; }
     for (const file of files.sort((a, b) => a.name.localeCompare(b.name))) {
       if (!file.isFile() || !file.name.endsWith(".md")) continue;
       // A file may disappear while an optional override is being edited.
       let skill;
-      try { skill = parseSkill(readFileSync(join(dir, file.name), "utf8")); } catch { continue; }
+      try {
+        const filePath = join(realDir, file.name);
+        const realFile = realpathSync(filePath);
+        if (!lstatSync(filePath).isFile() || !isWithin(realDir, realFile)) continue;
+        skill = parseSkill(readFileSync(realFile, "utf8"));
+      } catch { continue; }
       if (skill) byName.set(skill.name, skill);
     }
   }

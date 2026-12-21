@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "9a5ef61e66fa8effc1f37f6039d309b3f6da4c4afc8677ddecb2462b55733f94");
+  assert.equal(hash.digest("hex"), "6301b7122f05edd5ede950e9730c5d3309375fae9bea4d33d142f8bcd7a936a2");
 });
 
 const eligible = {
