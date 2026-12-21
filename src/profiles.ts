@@ -188,9 +188,6 @@ const SPIN_UP_BUDDY_RULE =
 const JSON_WRITE_RULE =
   "Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).";
 
-const ONE_CHAT_COMMITMENT_INTAKE_RULE =
-  "One Chat intake: split mixed owner input (feedback, bugs, ideas, work) into separate visible commitments (`vs commitment add|set|list|hold|release|supersede`). Default: show the split and proceed immediately—no confirmation gate before `noted`.";
-
 const TIER_A_PRECHECK_RULE =
   "Before dispatching a Tier A Review (Sol/Opus), run a cheap Pre-check (claude-haiku-5-5 / gemini-4-hydrogen-low, ~$0.005/run vs $0.60/run) to verify typecheck, diff cleanliness, and targeted tests (or skip only if the lead/fixer already ran them cleanly on the exact tip).";
 
@@ -208,7 +205,6 @@ const LEAD_NOTE_BODY = [
   "Durable lane state & failover: keep `docs/lanes/<lane>/SPEC.md` and `TASKS.json` current (`vs spec @<lane>`, `vs task @<lane> list|add|done`), record root-cause lessons via `vs lesson add`, and check/set provider quota caps with `vs cap list|set|clear` (automatic failover walks each role's provider chain, see `vs profiles`).",
   PRIOR_ART_CHECK_RULE,
   SPIN_UP_BUDDY_RULE,
-  ONE_CHAT_COMMITMENT_INTAKE_RULE,
   JSON_WRITE_RULE,
 ].join("\n");
 
