@@ -2309,7 +2309,7 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
   try {
     await h.attachPaseo(agents);
     const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
-      labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
+      labels: LABELS("Review", { stakes: "mechanical" }),
     });
     const { labels } = out;
     assert.equal(labels.stakes, "tierA-security");
@@ -2345,6 +2345,16 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     for (const writer of agents) {
       assert.match((await run({ "vs.review-writers": "" }, writer)).err, /reviewer-ineligible=/);
     }
+    // idea-3162: a caller's delta narrows admission, keeps its range label and never attests the full promise.
+    const delta = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
+    });
+    assert.equal(delta.labels.stakes, "tierA-security");
+    assert.equal(delta.labels["vs.review-base"], evGit(repo, ["rev-parse", "HEAD~1"]));
+    assert.equal(delta.labels["vs.review-tip"], tip);
+    assert.equal(delta.labels["review-range"], "HEAD~1..HEAD");
+    assert.match(delta.config.systemPrompt, /review of the delta .*not a full-promise verdict/);
+    assert.match((await run(delta.labels, delta.config)).err, /full-promise/);
   } finally { h.stop?.(); }
 }));
 
@@ -2381,7 +2391,7 @@ test("W3: swept sanctuary writers still count, and a live foreign repo refuses r
   })();
 });
 
-test("W3: a post-merge review uses the full fork and rejects a narrowed range", withEnv(async env => {
+test("W3: a post-merge review uses the full fork; a narrowed range is a delta stamp only (idea-3162/3148)", withEnv(async env => {
   const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
   const base = evGit(repo, ["rev-parse", "master"]);
   const tip = evCommit(repo, "ordinary.txt", EV_T0 + 30 * EV_MIN);
@@ -2398,7 +2408,11 @@ test("W3: a post-merge review uses the full fork and rejects a narrowed range", 
     const spawn = reviewRange => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
       labels: LABELS("Review", { stakes: "tierA-security", reviewRange }),
     });
-    await assert.rejects(() => spawn(`${geminiSha}..${tip}`), /verifiable full branch base/);
+    // idea-3162: a delta above Gemini's round narrows; it is never a full-promise stamp.
+    const fix = await spawn(`${geminiSha}..${tip}`);
+    assert.equal(fix.labels["vs.review-base"], geminiSha);
+    assert.equal(fix.labels.reviewRange, `${geminiSha}..${tip}`);
+    await assert.rejects(() => verifyReview(repo, tip, { ...fix.config, labels: fix.labels }, async () => agents), /full-promise|verifiable full branch base/);
     const out = await spawn(`${base}..${tip}`);
     assert.equal(out.labels["vs.review-base"], base);
     assert.equal(out.labels["vs.review-tip"], tip);
@@ -2408,8 +2422,12 @@ test("W3: a post-merge review uses the full fork and rejects a narrowed range", 
     const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha } };
     await assert.rejects(() => verifyReview(repo, tip, narrowed, async () => agents), /verifiable full branch base/);
     await assert.rejects(() => spawn(`${tip}..${tip}`), /verifiable full branch base/);
+    // idea-3148: once the tip is itself on origin/master the full scope is empty; the post-merge delta is admitted.
     evGit(repo, ["update-ref", "refs/remotes/origin/master", tip]);
-    await assert.rejects(() => spawn(`${base}..${tip}`), /verifiable full branch base/);
+    const landed = await spawn(`${base}..${tip}`);
+    assert.equal(landed.labels["vs.review-base"], base);
+    assert.equal(landed.labels["vs.review-writers"], "claude+gemini");
+    assert.equal(landed.labels.reviewRange, `${base}..${tip}`);
   } finally { h.stop?.(); }
 }));
 
@@ -2443,7 +2461,9 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
     });
     assert.equal(result.labels.stakes, "tierA-invariant");
     assert.equal(result.labels["vs.review-writers"], "claude+gemini");
-    assert.equal(result.labels["vs.review-base"], evGit(repo, ["rev-parse", "master"]));
+    // idea-3162: the delta HEAD~1..HEAD (merge + side parent) narrows admission; its range label stays.
+    assert.equal(result.labels["vs.review-base"], evGit(repo, ["rev-parse", "HEAD~1"]));
+    assert.equal(result.labels["review-base"], "HEAD~1");
     assert.ok(metricLines(env.vsHome).some(t => t.startsWith("risk-elevated=persistence ")));
   } finally { h.stop?.(); }
 }));
@@ -2901,7 +2921,7 @@ test("idea-2990: post-merge UX Review of an FF-landed tip succeeds at stakes=nor
       () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
         labels: LABELS("UX Reviewer - Opus", { stakes: "normal", reviewRange: range, "vs.profile-derived": "provider,model" }),
       }),
-      /verifiable full branch base/,
+      /Unexplained Tier A commit/,
     );
 
     // 3. Writer-family independence still holds on FF-landed UX Review: pinning the writer family (claude) refuses.
@@ -2923,33 +2943,34 @@ test("idea-2990: post-merge UX Review of an FF-landed tip succeeds at stakes=nor
       );
     }
 
+    // idea-3148: a valid post-merge reviewRange narrows to its delta; with no writer history it still refuses.
     // 5. Adversarial bypass checks: code Review, forged UX title, mixed profile/env, explicit Tier A UX Review,
     //    Opus pin at normal stakes, and verifyReview all still fail closed on the FF-landed tip.
     await assert.rejects(
       () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
         labels: LABELS("Review", { stakes: "normal", reviewRange: range }),
       }),
-      /verifiable full branch base/,
+      /Unexplained Tier A commit/,
     );
     await assert.rejects(
       () => h.spawn({ provider: "antigravity-cli", cwd: repo, title: "UX Review · cockpit" }, {
         labels: LABELS("Review", { stakes: "normal", reviewRange: range }),
       }),
-      /verifiable full branch base/,
+      /Unexplained Tier A commit/,
     );
     await assert.rejects(
       () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
         labels: LABELS("UX Review", { stakes: "normal", reviewRange: range }),
         env: { VS_PROFILE: "Review" },
       }),
-      /verifiable full branch base/,
+      /Unexplained Tier A commit/,
     );
     for (const extra of [{ stakes: "tierA-security" }, { stakes: "normal", "vs.min-stakes": "tierA-invariant" }]) {
       await assert.rejects(
         () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
           labels: LABELS("UX Review", { reviewRange: range, ...extra }),
         }),
-        /verifiable full branch base/,
+        /Unexplained Tier A commit/,
       );
     }
     await assert.rejects(
@@ -3022,7 +3043,7 @@ test("idea-2990 H1: explicitly stored 'UX Review' profile does not get path-risk
       () => h.spawn({ provider: "claude", cwd: repo }, {
         labels: LABELS("UX Review", { stakes: "normal", reviewRange: `${base}..${ffTip}`, "vs.profile-derived": "provider,model" }),
       }),
-      /verifiable full branch base/,
+      /Unexplained Tier A commit/,
     );
 
     // 2b. On a branch with a verifiable base touching a risk-classified path, the stored "UX Review" profile
