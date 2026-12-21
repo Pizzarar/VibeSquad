@@ -1,0 +1,82 @@
+{
+  "more": {
+    "dark": {
+      "16": {
+        "file": "more-16-dark.png",
+        "file2x": "more-16-dark@2x.png",
+        "size": 16
+      }
+    },
+    "light": {
+      "16": {
+        "file": "more-16-light.png",
+        "file2x": "more-16-light@2x.png",
+        "size": 16
+      }
+    }
+  },
+  "split": {
+    "dark": {
+      "16": {
+        "file": "split-16-dark.png",
+        "file2x": "split-16-dark@2x.png",
+        "size": 16
+      }
+    },
+    "light": {
+      "16": {
+        "file": "split-16-light.png",
+        "file2x": "split-16-light@2x.png",
+        "size": 16
+      }
+    }
+  },
+  "thumb-up": {
+    "dark": {
+      "16": {
+        "file": "thumb-up-16-dark.png",
+        "file2x": "thumb-up-16-dark@2x.png",
+        "size": 16
+      }
+    },
+    "light": {
+      "16": {
+        "file": "thumb-up-16-light.png",
+        "file2x": "thumb-up-16-light@2x.png",
+        "size": 16
+      }
+    }
+  },
+  "warn": {
+    "dark": {
+      "16": {
+        "file": "warn-16-dark.png",
+        "file2x": "warn-16-dark@2x.png",
+        "size": 16
+      }
+    },
+    "light": {
+      "16": {
+        "file": "warn-16-light.png",
+        "file2x": "warn-16-light@2x.png",
+        "size": 16
+      }
+    }
+  },
+  "subagent": {
+    "dark": {
+      "16": {
+        "file": "subagent-16-dark.png",
+        "file2x": "subagent-16-dark@2x.png",
+        "size": 16
+      }
+    },
+    "light": {
+      "16": {
+        "file": "subagent-16-light.png",
+        "file2x": "subagent-16-light@2x.png",
+        "size": 16
+      }
+    }
+  }
+}
