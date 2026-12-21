@@ -99,6 +99,8 @@ import {
   routeTierOf,
   quotaSnapshot,
   promiseRefSupplied,
+  WORK_ID_INFERRED_LABEL,
+  WORK_ID_INFERRED_ENV,
 } from "../spawn-route.mjs";
 import { armRouteFor } from "../exp6-arm.mjs";
 import {
@@ -4750,13 +4752,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-3135 M2: presence, not truthiness. false/0/"   " are supplied (invalid) refs the gate refuses.
         const labelPromise = reqLabels["vs.promise-ref"];
         const studioPromise = promiseRefSupplied(labelPromise) ? labelPromise : env?.VS_PROMISE_REF;
+        // idea-3135 r2 M1: a workId the MCP preflight inferred for a plain dispatch is not caller-supplied.
+        // Re-run the plain-dispatch check (spend cap still refuses) so a race that moved that work out of
+        // `active` cannot turn the plain dispatch into a slot-gated NO_STUDIO_SLOT refusal.
+        const inferredWork = !promiseRefSupplied(studioPromise) &&
+          (reqLabels[WORK_ID_INFERRED_LABEL] === "1" || env?.[WORK_ID_INFERRED_ENV] === "1");
         const studioWork = assertStudioSpawn({
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
           callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
           profile: writerTarget, targetRole: key,
           tier: admission.tier, model: finalModel || "", requestedModel: routeOverride?.model || rawCallerModel || undefined,
           team: studioTeam, lane: crunchLane || spawnLoc?.lane,
-          role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
+          role, kind: kindRaw, workId: inferredWork ? undefined : reqLabels["vs.work-id"] || env?.VS_WORK_ID,
           promiseRef: studioPromise, dispatchAttempt: reqLabels["vs.scheduler-attempt"],
           // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
           homeDir: baseDir(), rootDir: REPO_ROOT,
@@ -4816,6 +4823,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.work-id": studioWork };
           next.labels = { ...(next.labels ?? config.labels), "vs.work-id": studioWork };
           nextEnv.VS_WORK_ID = studioWork;
+          envChanged = changed = true;
+        } else if (inferredWork) {
+          // The inferred work is no longer attachable (left `active`): spawn as a plain dispatch, untracked.
+          const { "vs.work-id": _w, [WORK_ID_INFERRED_LABEL]: _i, ...restReq } = nextReqLabels ?? reqLabels;
+          nextReqLabels = restReq;
+          const cfgLabels = next.labels ?? config.labels;
+          if (cfgLabels) {
+            const { "vs.work-id": _cw, [WORK_ID_INFERRED_LABEL]: _ci, ...restCfg } = cfgLabels;
+            next.labels = restCfg;
+          }
+          delete nextEnv.VS_WORK_ID;
+          delete nextEnv[WORK_ID_INFERRED_ENV];
           envChanged = changed = true;
         }
         if (pool && admission.reserve) {

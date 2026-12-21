@@ -776,6 +776,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
   // idea-3135 M1/M2: undefined, null and "" mean no promiseRef (a plain dispatch); anything else is a
   // supplied ref that must be valid (false, 0, "   " and non-strings fail closed).
+  delete labels[WORK_ID_INFERRED_LABEL]; // set only by the preflight below, never by a caller
   const explicitRef = Object.hasOwn(labels, "vs.promise-ref");
   const rawRef = explicitRef ? labels["vs.promise-ref"] : args.promiseRef;
   const promiseRef = rawRef === undefined || rawRef === null || rawRef === "" ? undefined : rawRef;
@@ -787,10 +788,14 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     const rootDir = ctx.rootDir ?? ctx.env?.VIBESQUAD_ROOT ?? path.resolve(import.meta.dirname, "../..");
     const callerIsHub = ctx.identity.overlord === true ||
       studioHubCaller({ ...caller, callerTeams: ctx.teams, homeDir, rootDir });
+    const callerWorkId = labels["vs.work-id"];
     const workId = assertStudioSpawn({ team: labels.team, lane: labels.lane, role, kind: labels.kind,
       ...caller, callerIsHub, profile: labels.profile, targetRole: profile?.roleKey || profile?.role,
-      workId: labels["vs.work-id"], promiseRef, homeDir, rootDir, baseDir: ctx.baseDir });
+      workId: callerWorkId, promiseRef, homeDir, rootDir, baseDir: ctx.baseDir });
     if (workId) labels["vs.work-id"] = workId;
+    // idea-3135 r2 M1: a plain dispatch's workId is inferred, not caller-supplied. Mark it so the final
+    // hook re-runs the plain-dispatch check instead of treating it as an explicit, slot-gated workId.
+    if (workId && !callerWorkId && promiseRef === undefined) labels[WORK_ID_INFERRED_LABEL] = "1";
   }
   // Preserve the gate's refusal codes above. Optional routes still need a well-formed ref.
   if (promiseRef !== undefined) {
@@ -801,6 +806,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const env = {
     VS_ROLE: role,
     ...(labels["vs.work-id"] ? { VS_WORK_ID: labels["vs.work-id"] } : {}),
+    ...(labels[WORK_ID_INFERRED_LABEL] ? { [WORK_ID_INFERRED_ENV]: "1" } : {}),
     ...(labels["vs.promise-ref"] ? { VS_PROMISE_REF: labels["vs.promise-ref"] } : {}),
     ...(labels.kind ? { VS_KIND: labels.kind } : {}),
     ...(labels.profile ? { VS_PROFILE: labels.profile } : {}),
@@ -1499,7 +1505,11 @@ async function postBuddyRestartToServer(body, ctx) {
 const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: true });
 const S = { type: "string" };
 const PROMISE_REF_RE = /^proposal:[\w.-]+$/;
-const PROMISE_REF_PARAM = { ...S, pattern: `^(?:${PROMISE_REF_RE.source.slice(1, -1)})?$`, description: "Authorized proposal reference (proposal:<id>); empty or omitted means a plain dispatch. An explicit vs.promise-ref label wins." };
+// Mirrors studio-allocator.mjs (kept local: spawn-route/studio-allocator load lazily here). idea-3135 r2 M1.
+const WORK_ID_INFERRED_LABEL = "vs.work-id-inferred";
+const WORK_ID_INFERRED_ENV = "VS_WORK_ID_INFERRED";
+// idea-3135 r2 M3: null is accepted as omitted by both handlers, so the schema says so too (pattern applies to strings only).
+const PROMISE_REF_PARAM = { type: ["string", "null"], pattern: `^(?:${PROMISE_REF_RE.source.slice(1, -1)})?$`, description: "Authorized proposal reference (proposal:<id>); empty or omitted means a plain dispatch. An explicit vs.promise-ref label wins." };
 const SPAWN_LABELS = obj({
   [ALLOW_MAIN_CHECKOUT_LABEL]: {
     ...S,

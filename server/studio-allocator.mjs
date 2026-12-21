@@ -459,6 +459,11 @@ const validPromiseRef = ref => typeof ref === "string" && /^proposal:[\w.-]+$/.t
 // idea-3135 M2: a promiseRef is absent ONLY when undefined, null or "". Any other value (false, 0,
 // "   ", an array, a malformed string) is a supplied promiseRef and must be valid (fail-closed).
 export const promiseRefSupplied = raw => !(raw === undefined || raw === null || raw === "");
+// idea-3135 r2 M1: the MCP preflight marks a workId it inferred for a plain dispatch (no caller workId,
+// no promiseRef). The final spawn hook then re-runs the plain-dispatch check rather than treating it as
+// an explicit, slot-gated workId. Callers cannot set it (the preflight strips it). Mirrored in mcp/tools.mjs.
+export const WORK_ID_INFERRED_LABEL = "vs.work-id-inferred";
+export const WORK_ID_INFERRED_ENV = "VS_WORK_ID_INFERRED";
 
 // Work authorization never confers owner, Release Desk or mainline authority.
 // Leave these operations to their existing authenticated entry points. A generic
@@ -548,7 +553,10 @@ export function checkStudioSpawnGate(opts = {}) {
       // and no slot is required.
       const own = active.filter(w => !w.promiseRef && matches(w));
       if (own.length > 1) return refuse("WORK_ID_REQUIRED");
-      if (own[0] && overBudget(state, config, team, own[0])) return refuse("SPEND_CAP");
+      // idea-3135 r2 H1: non-promise work that hit its spend cap leaves `active` (stop -> held /
+      // evidence-ready). A plain dispatch into that lane still refuses SPEND_CAP, as it did before r1.
+      if (all.some(w => !w.promiseRef && w.state !== "done" && matches(w) && overBudget(state, config, team, w)))
+        return refuse("SPEND_CAP");
       return grant(own[0]);
     }
     // Recheck the outstanding reservation in the final runner

@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWork, holdHere, readSchedulerState, setProjectPosture } from "../server/studio-scheduler.mjs";
-import { allocateSlots, checkStudioSpawnGate, setStudioCaps } from "../server/studio-allocator.mjs";
+import { allocateSlots, checkStudioSpawnGate, recordWorkSpend, setStudioCaps } from "../server/studio-allocator.mjs";
 import { authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
 import { WRITER_ROLES } from "../server/role-route.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
@@ -470,4 +470,119 @@ test("idea-3135 M2: allocator treats false, 0 and whitespace promiseRef as suppl
       }
     }
   }
+});
+
+test("idea-3135 r2 H1: plain dispatch into a lane whose non-promise work hit SPEND_CAP (now held) still refuses SPEND_CAP", async () => {
+  const opts = setup();
+  const lead = { ...opts, callerRole: "lead", callerLane: lane, callerIsHub: true, team, lane, role: "worker", profile: "Implement" };
+  const job = await createWork({ ...work, spendingLimit: { maxUsd: 1 } }, opts);
+  await allocateSlots(opts);
+  assert.equal(readSchedulerState(opts).work[job.workId].state, "active");
+  // Active non-promise work: a plain dispatch attaches it for spend tracking.
+  assert.equal(checkStudioSpawnGate(lead).workId, job.workId);
+  const spent = await recordWorkSpend(job.workId, { usd: 1 }, opts);
+  assert.equal(spent.state, "held");
+  assert.equal(spent.stopReason, "spend-cap");
+  assert.equal(checkStudioSpawnGate(lead).code, "SPEND_CAP");
+  assert.throws(() => roleSpawnProfile("Implement", lead), { code: "SPEND_CAP", spawnRefused: true });
+  // Still never inherits promise work, and a non-spend-cap hold of non-promise work does not refuse.
+  const other = await createWork({ project: team, lane: team, kind: "deliver" }, opts);
+  await allocateSlots(opts);
+  await holdHere({ workId: other.workId }, opts);
+  const plain = checkStudioSpawnGate({ ...lead, lane: team });
+  assert.equal(plain.allowed, true, plain.code);
+  assert.equal(plain.workId, undefined);
+});
+
+test("idea-3135 r2 M2: roleSpawnProfile treats false, 0 and NaN promiseRef as supplied with no other studio context", () => {
+  for (const bad of [false, 0, NaN]) {
+    assert.throws(() => roleSpawnProfile("Implement", { promiseRef: bad }),
+      { code: "PROMISE_NOT_AUTHORIZED", spawnRefused: true }, String(bad));
+  }
+  assert.notEqual(roleSpawnProfile("Implement", { promiseRef: undefined }), null);
+});
+
+test("idea-3135 r2 M3: published promiseRef schema accepts null like both handlers", async () => {
+  const { VS_TOOLS } = await import("../server/mcp/tools.mjs");
+  const schema = VS_TOOLS.spawn_worker.inputSchema.properties.promiseRef;
+  assert.deepEqual(schema.type, ["string", "null"]);
+  const re = new RegExp(schema.pattern);
+  for (const ok of ["", "proposal:p", "proposal:a.b-c"]) assert.ok(re.test(ok), ok);
+  for (const bad of ["   ", "p", "proposal:", "proposal:p/q"]) assert.ok(!re.test(bad), bad);
+});
+
+// Real MCP -> RunnerBackend -> before.agent.create, with the lane's work changed between preflight and the final hook.
+test("idea-3135 r2 M1: MCP-inferred workId that leaves active before the final hook keeps plain-dispatch semantics", async t => {
+  const homeDir = process.env.VIBESQUAD_HOME;
+  const T = "m1studio", L = "m1hub";
+  const rootDir = mkdtempSync(join(tmpdir(), "studio-runtime-"));
+  const dir = mkdtempSync(join(tmpdir(), "studio-checkout-"));
+  const opts = { homeDir, rootDir, appendLog() {} };
+  process.env.VIBESQUAD_ROOT = rootDir;
+  process.env.VIBESQUAD_TEAMS_FILE = join(homeDir, "teams.json");
+  writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({
+    teams: [{ id: T, lanes: [{ id: L, hub: true, path: dir }, { id: T }] }],
+  }));
+  process.env.VIBESQUAD_PROFILES_PATH = join(homeDir, "profiles.json");
+  writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }));
+  const { createPlugin } = await import("../server/hooks/agent-duties.ts");
+  const handlers = new Map(), posts = [];
+  let now = 0;
+  const stop = createPlugin({ startWatcher: false, log() {}, cappedProviders: {}, usageProviders: [],
+    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }),
+  })({ before: (name, fn) => (handlers.set(name, fn), () => {}), on: () => () => {} });
+  t.after(() => stop());
+  const caller = { id: "rn-m1", token: "test" };
+  const record = { id: caller.id, team: T, lane: L, role: "lead", overlord: true };
+  let race = null; // runs once, after the MCP preflight and before the final hook
+  const backend = new RunnerBackend({
+    client: {
+      requireRunning: async () => { now += 10; },
+      verifyAgent: async () => record,
+      request: async (_method, _route, body) => (posts.push(body), { id: "rn-" + posts.length }),
+    },
+    hooks: { before: async (name, payload) => {
+      if (name === "agent.create" && race) { const r = race; race = null; await r(); }
+      return handlers.get(name)(payload);
+    } },
+  });
+  backend.fetchAgent = async id => ({ agent: { id, ...posts.at(-1), labels: posts.at(-1).meta.labels } });
+  backend.refreshLaneWhosHere = async () => {};
+  const createAgent = req => backend.createAgent({ ...req, caller });
+  const ctx = createContext({
+    env: { ...process.env, VS_AGENT_ID: caller.id, VS_AGENT_TOKEN: caller.token, VS_LANE: L, VS_ROLE: "worker" },
+    cwd: dir, exp14: false, loadProfiles: async () => DEFAULT_PACK_PROFILES,
+    withBackend: async (_, fn) => fn({ createAgent, verifyAgent: async () => record, fetchAgents: async () => [] }),
+    writeLog: async () => {},
+  });
+  const spawn = extra => callTool(ctx, "spawn_worker", { title: "test", prompt: "go", profile: "Implement", ...extra });
+  const workOf = () => posts.at(-1).meta.labels["vs.work-id"];
+  const job = await createWork({ project: T, lane: L, kind: "deliver", spendingLimit: { maxUsd: 1 } }, opts);
+  await allocateSlots(opts);
+  assert.equal(readSchedulerState(opts).work[job.workId].state, "active");
+  // No race: the plain dispatch is tracked to the lane's active non-promise work.
+  await spawn({});
+  assert.equal(workOf(), job.workId);
+  assert.equal(posts.at(-1).meta.labels["vs.work-id-inferred"], "1");
+  // A caller cannot forge the inferred marker onto an explicit workId.
+  await spawn({ labels: { "vs.work-id": job.workId, "vs.work-id-inferred": "1" } });
+  assert.equal(posts.at(-1).meta.labels["vs.work-id-inferred"], undefined);
+  // Race: the inferred work is held (not a spend cap) after preflight. The final hook re-runs the plain
+  // dispatch check: no NO_STUDIO_SLOT, and the stale workId is dropped.
+  const before = posts.length;
+  race = () => holdHere({ workId: job.workId }, opts);
+  await spawn({});
+  assert.equal(posts.length, before + 1);
+  assert.equal(workOf(), undefined);
+  assert.equal(posts.at(-1).meta.labels["vs.work-id-inferred"], undefined);
+  assert.ok(!JSON.stringify(posts.at(-1)).includes("VS_WORK_ID"), "stale VS_WORK_ID env kept");
+  // A caller-supplied workId to held work stays slot-gated.
+  await assert.rejects(spawn({ labels: { "vs.work-id": job.workId } }), { code: "NO_STUDIO_SLOT" });
+  // Race into a spend cap: the plain dispatch still refuses SPEND_CAP at the final hook.
+  const job2 = await createWork({ project: T, lane: L, kind: "deliver", spendingLimit: { maxUsd: 1 } }, opts);
+  await allocateSlots(opts);
+  const before2 = posts.length;
+  race = () => recordWorkSpend(job2.workId, { usd: 1 }, opts);
+  await assert.rejects(spawn({}), { code: "SPEND_CAP" });
+  assert.equal(posts.length, before2);
 });
