@@ -86,28 +86,15 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
   gap: 12px;
   min-width: 0;
 }
-.shell-v2-build-timeline-header > div:first-child { min-width: 0; }
-.shell-v2-build-eyebrow {
-  display: block;
-  color: var(--text-3);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: .12em;
-  line-height: 1;
-  text-transform: uppercase;
-}
 .shell-v2-build-timeline h2 {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin: 3px 0 0;
+  margin: 0;
   color: var(--text-1);
   font-size: 13px;
   line-height: 1.1;
 }
-.shell-v2-build-timeline h2 span { color: var(--build-queued); }
 html[data-vibe="boring"] .shell-v2-build-status-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -154,6 +141,13 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
   list-style: none;
   scrollbar-width: thin;
 }
+.shell-v2-build-flow:is([data-more-before], [data-more-after]) {
+  mask-image: linear-gradient(var(--flow-direction, to right), var(--flow-start, black), black 16px,
+    black calc(100% - 16px), var(--flow-end, black));
+}
+.shell-v2-build-flow[data-more-before] { --flow-start: transparent; }
+.shell-v2-build-flow[data-more-after] { --flow-end: transparent; }
+.shell-v2-build-flow:dir(rtl) { --flow-direction: to left; }
 .shell-v2-build-flow > li {
   position: relative;
   flex: 0 0 clamp(190px, 18vw, 290px);
@@ -194,6 +188,7 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
   background: color-mix(in srgb, var(--build-tone) 17%, var(--surface-2));
 }
 .shell-v2-build-flow button:focus-visible,
+.shell-v2-build-gated-chip:focus-visible,
 .shell-v2-build-overview :is(button, summary):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
@@ -233,6 +228,18 @@ html[data-vibe="boring"] .shell-v2-build-status-actions > button {
   color: var(--text-1);
   font: inherit;
   cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-build-status-actions > .shell-v2-build-gated-chip {
+  min-height: 30px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--build-gated) 16%, var(--surface-1));
+  color: var(--build-gated);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .shell-v2-build-status-actions > .shell-v2-build-gated-chip:hover {
+  background: color-mix(in srgb, var(--build-gated) 24%, var(--surface-1));
 }
 .shell-v2-build-station-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; }
 .shell-v2-build-station-icon img { display: block; object-fit: contain; }
@@ -307,6 +314,23 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
   cursor: pointer;
 }
 .shell-v2-build-needs li > button:hover { background: color-mix(in srgb, var(--build-gated) 10%, var(--surface-1)); }
+.shell-v2-build-needs > .shell-v2-build-needs-toggle {
+  display: block;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 0;
+  border-block-start: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: start;
+  cursor: pointer;
+}
+.shell-v2-build-needs > .shell-v2-build-needs-toggle:hover { background: var(--surface-2); }
+.shell-v2-build-needs > .shell-v2-build-needs-toggle:focus-visible { outline-offset: -2px; }
 .shell-v2-build-need-copy { min-width: 0; }
 .shell-v2-build-need-copy > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shell-v2-build-need-copy strong { font-size: 12px; }
@@ -437,8 +461,9 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 1; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack,
   html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-right-stack { grid-area: 3 / 1; }
-  .shell-v2-build-timeline-header { align-items: flex-start; }
+  .shell-v2-build-timeline-header { flex-wrap: wrap; gap: 5px 12px; }
   .shell-v2-build-presence { white-space: normal; }
   .shell-v2-build-presence[data-quiet] strong { font-size: 13px; }
   .shell-v2-build-flow > li { flex-basis: 210px; }
+  .shell-v2-build-flow button { min-height: 48px; }
 }

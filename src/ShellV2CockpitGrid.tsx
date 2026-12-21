@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ShellV2ChatSplitter } from "./ShellV2ChatSplitter";
 import {
   BuildStationIcon,
@@ -38,6 +38,10 @@ function BuildOverview({ model, projectId, onOpenLane, onOpenDecide }: {
   onOpenLane: (projectId: string, laneId: string) => void;
   onOpenDecide: () => void;
 }) {
+  const [needsExpanded, setNeedsExpanded] = useState(false);
+  const needsLimit = 3;
+  const hiddenNeeds = model.needs.length - needsLimit;
+  const visibleNeeds = needsExpanded ? model.needs : model.needs.slice(0, needsLimit);
   return <div className="shell-v2-build-overview" data-testid="shell-v2-build-overview" aria-label="Build overview">
     {model.needs.length > 0 && <section className="shell-v2-build-needs" aria-label="Gating needs you" data-testid="shell-v2-build-needs">
       <header>
@@ -46,8 +50,8 @@ function BuildOverview({ model, projectId, onOpenLane, onOpenDecide }: {
         <span className="shell-v2-build-section-label">Gating</span>
         <span className="shell-v2-build-count" aria-label={`${model.needs.length} open`}>{model.needs.length}</span>
       </header>
-      <ul>
-        {model.needs.map(need => <li key={need.id}>
+      <ul id="shell-v2-build-needs-list">
+        {visibleNeeds.map(need => <li key={need.id}>
           <button type="button" title={`${need.laneName} · ${need.title} — open Decide`} onClick={onOpenDecide}>
             <span className="shell-v2-build-need-copy">
               <strong>{need.title}</strong>
@@ -57,6 +61,11 @@ function BuildOverview({ model, projectId, onOpenLane, onOpenDecide }: {
           </button>
         </li>)}
       </ul>
+      {hiddenNeeds > 0 && <button type="button" className="shell-v2-build-needs-toggle"
+        aria-expanded={needsExpanded} aria-controls="shell-v2-build-needs-list"
+        onClick={() => setNeedsExpanded(expanded => !expanded)}>
+        {needsExpanded ? "Show less" : `Show ${hiddenNeeds} more`}
+      </button>}
     </section>}
 
     <section className="shell-v2-build-slices" aria-labelledby="shell-v2-build-slices-title">

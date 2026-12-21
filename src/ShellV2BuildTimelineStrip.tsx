@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { isCountedAttention } from "./attentionItems";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
@@ -201,7 +201,7 @@ function modelFor(input: ModelInput, view: TeamView | undefined, decisions: read
     nodes.push({ ...need, state: "gated", label: "Gated" });
   }
 
-  const rank: Record<BuildFlowState, number> = { active: 0, queued: 1, gated: 2 };
+  const rank: Record<BuildFlowState, number> = { gated: 0, active: 1, queued: 2 };
   nodes.sort((a, b) => rank[a.state] - rank[b.state]);
   return {
     nodes,
@@ -242,12 +242,29 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
   onOpenLane: (laneId: string) => void;
   onOpenDecide: () => void;
 }) {
+  const flowRef = useRef<HTMLOListElement>(null);
+  const gatedCount = model.nodes.filter(node => node.state === "gated").length;
+  useEffect(() => {
+    const flow = flowRef.current;
+    if (!flow) return;
+    const updateEdges = () => {
+      const offset = Math.abs(flow.scrollLeft);
+      flow.toggleAttribute("data-more-before", offset > 1);
+      flow.toggleAttribute("data-more-after", flow.scrollWidth - flow.clientWidth - offset > 1);
+    };
+    const observer = new ResizeObserver(updateEdges);
+    observer.observe(flow);
+    flow.addEventListener("scroll", updateEdges, { passive: true });
+    updateEdges();
+    return () => {
+      observer.disconnect();
+      flow.removeEventListener("scroll", updateEdges);
+    };
+  }, [model.nodes.length]);
+
   return <section className="shell-v2-build-timeline" aria-label="Build timeline" data-testid="shell-v2-build-timeline">
     <header className="shell-v2-build-timeline-header">
-      <div>
-        <span className="shell-v2-build-eyebrow">Build flow</span>
-        <h2>Active <span aria-hidden="true">→</span> Queued <span aria-hidden="true">→</span> Gated</h2>
-      </div>
+      <h2>Build flow</h2>
       <div className="shell-v2-build-status-actions">
         <div className="shell-v2-build-presence" data-quiet={!model.loading && model.building === 0 || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
@@ -257,10 +274,13 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
             : `${model.building} building`}</strong>
           {!model.loading && model.building > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
+        {gatedCount > 0 && <button type="button" className="shell-v2-build-gated-chip" onClick={onOpenDecide}>
+          <span aria-hidden="true">⚠</span> {gatedCount} gated <span aria-hidden="true">→</span> Decide
+        </button>}
         {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
       </div>
     </header>
-    {model.nodes.length ? <ol className="shell-v2-build-flow" aria-label="Active, queued and gated slices">
+    {model.nodes.length ? <ol ref={flowRef} className="shell-v2-build-flow" aria-label="Gated, active and queued slices">
       {model.nodes.map(node => <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
         <button type="button" title={`${node.laneName} · ${node.title} · ${node.label}`}
           aria-label={node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Decide` : `${node.laneName} · ${node.title} · ${node.label}`}

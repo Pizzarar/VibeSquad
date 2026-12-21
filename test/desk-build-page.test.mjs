@@ -171,6 +171,87 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
   });
 });
 
+test("Build keeps gates in view during flow overflow and caps the Needs you rail", { skip, timeout: 45_000 }, async t => {
+  const busyWork = [
+    ...work,
+    ...Array.from({ length: 12 }, (_, index) => ({
+      workId: `busy-${index}`, project: "vibesquad", lane: "desk",
+      state: index % 2 ? "active" : "queued",
+    })),
+    ...Array.from({ length: 4 }, (_, index) => ({
+      workId: `blocked-${index}`, project: "vibesquad", lane: "release",
+      state: "blocked", nextAction: `Build gate ${index + 1}`,
+    })),
+  ];
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const buildUrl = baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1";
+    const { page } = await openPage({
+      defaultTimeout: 6000,
+      url: buildUrl,
+      contextOptions: { viewport: { width: 1280, height: 800 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: busyWork, projects: {} } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+      ],
+    });
+    const timeline = page.getByTestId("shell-v2-build-timeline");
+    const chip = timeline.locator("header").getByRole("button", { name: /\d+ gated.*Decide/i });
+    const flow = timeline.getByRole("list");
+    const gated = flow.getByTestId("shell-v2-build-node-gated").first();
+    const needs = page.getByTestId("shell-v2-build-needs");
+    const rows = needs.getByRole("listitem");
+    const activeReady = page.getByRole("heading", { name: "Active / Ready" });
+    await chip.waitFor();
+    const gatedCount = await flow.getByTestId("shell-v2-build-node-gated").count();
+    assert.ok(gatedCount >= 5);
+    assert.match(await chip.innerText(), new RegExp(`\\b${gatedCount} gated\\b`));
+    const needCount = Number(await needs.locator("header .shell-v2-build-count").innerText());
+    assert.ok(needCount >= 5);
+    assert.equal(await rows.count(), 3);
+    assert.equal(await flow.getByRole("listitem").first().getAttribute("data-state"), "gated");
+
+    for (const [width, height] of [[1280, 800], [1440, 900], [2560, 1440], [1920, 1080]]) {
+      await page.setViewportSize({ width, height });
+      const bounds = await flow.boundingBox();
+      const gate = await gated.boundingBox();
+      const pinned = await chip.boundingBox();
+      assert.ok(await flow.evaluate(node => node.scrollWidth > node.clientWidth), `${width}px scrolls`);
+      assert.ok(gate.x >= bounds.x - 1 && gate.x + gate.width <= bounds.x + bounds.width + 1, `${width}px shows the first gate`);
+      assert.ok(pinned.x >= 0 && pinned.x + pinned.width <= width, `${width}px shows the pinned warning`);
+      const ready = await activeReady.boundingBox();
+      assert.ok(ready.y + ready.height <= height, `${width}px shows Active / Ready above the fold`);
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const expand = needs.getByRole("button", { name: `Show ${needCount - 3} more`, exact: true });
+    assert.equal(await expand.getAttribute("aria-expanded"), "false");
+    await expand.click();
+    assert.equal(await rows.count(), needCount);
+    const collapse = needs.getByRole("button", { name: "Show less" });
+    assert.equal(await collapse.getAttribute("aria-expanded"), "true");
+    await collapse.click();
+    assert.equal(await rows.count(), 3);
+    await expand.click();
+    await timeline.locator(".shell-v2-build-flow[data-more-after]").waitFor();
+    await flow.evaluate(node => { node.scrollLeft = node.scrollWidth; });
+    await timeline.locator(".shell-v2-build-flow[data-more-before]:not([data-more-after])").waitFor();
+    assert.ok(await chip.isVisible());
+    await chip.click();
+    await page.getByTestId("shell-v2-station-panel").waitFor();
+    assert.equal(await page.locator("#station-tab-direction").getAttribute("aria-pressed"), "true");
+    await page.goto(buildUrl);
+    await needs.waitFor();
+    assert.equal(await rows.count(), 3);
+
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.reload();
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  });
+});
+
 test("Build quiet state is loud, needs-you auto-hides, and a failed status never claims idle", { skip, timeout: 45_000 }, async () => {
   await withBrowserSession({ chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let failStatus = false;
@@ -193,6 +274,7 @@ test("Build quiet state is loud, needs-you auto-hides, and a failed status never
     assert.equal(await page.getByTestId("shell-v2-build-needs").count(), 0);
     assert.equal(await page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-active").count(), 0);
     assert.equal(await page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-gated").count(), 0);
+    assert.equal(await page.getByTestId("shell-v2-build-timeline").getByRole("button", { name: /gated.*Decide/i }).count(), 0);
     const quietRatio = await textContrast(page, ".shell-v2-build-presence > strong", ".shell-v2-build-presence");
     assert.ok(quietRatio >= 4.5, `quiet text contrast ${quietRatio}`);
     const shots = process.env.VS_TEST_BUILD_SHOTS;
