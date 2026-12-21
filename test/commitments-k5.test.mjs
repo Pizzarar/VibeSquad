@@ -5398,6 +5398,54 @@ test("H3 regression (rn-d90e8f1ff564): runtime stamp mismatch retains build SHA 
   assert.equal(ledger.get(c.id).sha, f.masterSha);
 });
 
+test("s1 R2 M1 regression (idea-3109): preview stamp_mismatch in reconcileCommitments clears sha so restored pin can markReady at same revision", async (t) => {
+  const f = makeRepoFixture(t);
+  const { reconcileCommitments } = await import("../server/commitments.mjs");
+  const failedSha = commit(f.repo, "failed.txt", "bad", "failed refresh sha");
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Preview mismatch clears failed SHA",
+    sourceMsgId: "msg-s1-r2-m1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: failedSha,
+    sha: failedSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  // Preview pin was restored to f.branchSha before rollback; restart reconciliation sees preview stamp mismatch.
+  await reconcileCommitments(
+    { teamId: "vibesquad", laneId: "mod" },
+    {
+      rootDir: f.home,
+      currentStampCommit: f.masterSha,
+      getPreviewStampCommit: () => f.branchSha,
+    },
+  );
+  const demoted = ledger.get(c.id);
+  assert.equal(demoted.state, "building");
+  assert.equal(demoted.sha, undefined);
+
+  // A build matching the restored pin must be able to markReady at the same revision (1).
+  const recovered = await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+  assert.equal(recovered.ready, true);
+  assert.equal(ledger.get(c.id).state, "ready_to_try");
+  assert.equal(ledger.get(c.id).sha, f.branchSha);
+});
+
 test("s1 H1 regression (idea-3109): reconcileRestartWithCommitments reports stamp_mismatch and retains sha on runtime mismatch", async (t) => {
   const f = makeRepoFixture(t);
   const { reconcileRestartWithCommitments } = await import("../server/restart-coord.mjs");
