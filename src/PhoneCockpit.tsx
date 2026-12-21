@@ -374,21 +374,21 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   if (shown === "overlord") {
     const m = zones.overlord.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view && overlordProfile ? () => onSpinUpOverlord(view, overlordProfile) : undefined} />
     );
   } else if (shown === "riffbot") {
     const m = zones.riffbot.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub && defaultProv ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
   } else if (shown === "bugs") {
     const m = bugs.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : bugs.pin ? (
       <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={defaultProv ? () => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id)) : undefined} />
     ) : (
@@ -398,7 +398,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     body = null;  // mounted below in a stable host so the proposal feed and badge survive tab switches
   } else {
     body = buddy ? (
-      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
+      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
     ) : (
       <Empty what={`@${buddyLane} Buddy isn't running.`} action="" />
     );
@@ -663,7 +663,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
           {shellV2 && activeTab === "Direction" && (
             direction.canDecide && attentionAgent
               ? <><button type="button" className="btn" onClick={() => setAttentionAgentId(undefined)}>Back to Direction queue</button>
-                  <AgentDrawer key={attentionAgent.id} agent={attentionAgent} chatOnly onClose={() => setAttentionAgentId(undefined)} /></>
+                  <AgentDrawer key={attentionAgent.id} agent={attentionAgent} chatOnly phoneChat onClose={() => setAttentionAgentId(undefined)} /></>
               : <section className="shell-v2-direction-body" aria-label="Direction queue">
                   <ShellV2DirectionQueue key={view?.team.id} queue={direction} onOpen={row => setAttentionAgentId(row.item.agent.id)} />
                 </section>

@@ -153,12 +153,12 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode; decisionFocus?: { id: string }; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; phoneChat?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; composerPrompts?: ReactNode; decisionFocus?: { id: string }; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
 
-export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts, decisionFocus, onChatDecisions }: DrawerProps) {
+export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, composerPrompts, decisionFocus, onChatDecisions }: DrawerProps) {
   useTeams();
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const prov = providerSpec(agent.provider);
@@ -353,7 +353,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
 
   // B16: Normal mode owns one shared config instance for the header and the composer bar. `active` is gated so Psycho (whose
   // DrawerHeader has its own hook) never gets a second Shift+Tab listener from here.
-  const boringCfg = useAgentConfig({ agent, active: active && boringChat, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch: setStagedSwitch, enabled: boringChat || compactOverlordChat });
+  const boringCfg = useAgentConfig({ agent, active: active && (boringChat || phoneChat), isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch: setStagedSwitch, enabled: boringChat || compactOverlordChat || phoneChat });
 
   const sendLock = useRef(createSendLock());
   const draftRef = useRef(draft);
@@ -802,8 +802,9 @@ ${draft}`);
         queuedItems={queuedItems}
         onSendQueuedNow={() => void sendQueuedNow()}
         onCancelQueued={cancelQueued}
-        boringConfig={boringChat || compactOverlordChat ? boringCfg : undefined}
+        boringConfig={boringChat || compactOverlordChat || phoneChat ? boringCfg : undefined}
         compactOverlordChat={compactOverlordChat}
+        phoneChat={phoneChat}
         prompts={composerPrompts}
         onAskSecondModel={isRiffBot ? () => setCouncilOpen(true) : undefined}
       />

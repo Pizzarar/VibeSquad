@@ -5,7 +5,7 @@ import { vsListDirectory } from "./vsFiles";
 import { DEMO } from "./demoFlag";
 import { workspaceIdForAgent } from "./workspaceLogic";
 import { addCtxSource, ctxGroupsFor, gitMenuItems, isCtxItem, laneMenuItems, useCtxSources, type CtxMenuItem } from "./contextSources";
-import { getTeams, useTeams } from "./teams";
+import { getTeams, isHubLaneId, useTeams } from "./teams";
 import { fetchChatContext, fetchGitContext, fetchTerminalContext, listTerminalNames } from "./contextFetch";
 import type { DraftImageView } from "./imageDrafts";
 import { formatSize, stageFiles, type useAttachments } from "./attachments";
@@ -34,6 +34,14 @@ import "./oneChat.css";
 /** R4-7: in Normal mode the placeholder names the agent as the header does ("Main Game · Lead 75"), not the raw title. */
 const composerTargetName = (agent: PaseoAgent): string =>
   (typeof document !== "undefined" && document.documentElement.getAttribute("data-vibe") === "boring" ? readableLeadTitle(agent) : null) ?? agent.title ?? "agent";
+
+/** Concise target name for phone One Chat so the placeholder stays on one line on narrow viewports. */
+const phoneTargetName = (agent: PaseoAgent): string => {
+  const labels = (agent.labels ?? {}) as Record<string, string>;
+  const laneKey = (labels.lane ?? labels.lead ?? "").trim();
+  if (labels.role === "lead" && (isHubLaneId(laneKey) || /overlord/i.test(agent.title ?? ""))) return "Overlord";
+  return readableLeadTitle(agent) ?? agent.title?.split("·")[0]?.trim() ?? "agent";
+};
 
 
 // ── Pure helpers (mirrored in test/ade-batch-f.test.mjs) ──────────────────────
@@ -178,6 +186,7 @@ type ComposerProps = {
   /** B16: Normal mode only. When set, the two-row composer bar replaces ComposerMore. */
   boringConfig?: ReturnType<typeof useAgentConfig>;
   compactOverlordChat?: boolean;
+  phoneChat?: boolean;
   prompts?: ReactNode;
   /** Conference B2: set only on the Squad's RiffBot; opens the "Ask a second model" modal. */
   onAskSecondModel?: () => void;
@@ -202,6 +211,7 @@ export function Composer({
   onCancelQueued,
   boringConfig,
   compactOverlordChat,
+  phoneChat,
   prompts,
   onAskSecondModel,
 }: ComposerProps) {
@@ -713,7 +723,13 @@ export function Composer({
           rows={compactOverlordChat ? 1 : undefined}
           aria-label={compactOverlordChat ? "Message Overlord" : undefined}
           aria-keyshortcuts={compactOverlordChat ? (sendKey === "ctrl-enter" ? "Control+Enter Control+Shift+Enter" : "Enter Control+Enter") : undefined}
-          placeholder={compactOverlordChat ? "Steer Overlord" : `Message ${composerTargetName(agent)}… (${sendKey === "ctrl-enter" ? "Ctrl+Enter to send, Ctrl+Shift+Enter to interrupt" : "Enter to send, Ctrl+Enter to interrupt"})`}
+          placeholder={
+            compactOverlordChat
+              ? "Steer Overlord"
+              : phoneChat
+                ? `Message ${phoneTargetName(agent)}…`
+                : `Message ${composerTargetName(agent)}… (${sendKey === "ctrl-enter" ? "Ctrl+Enter to send, Ctrl+Shift+Enter to interrupt" : "Enter to send, Ctrl+Enter to interrupt"})`
+          }
           onChange={(e) => {
             setDismissed(false);
             setSel(0);

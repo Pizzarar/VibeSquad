@@ -7416,3 +7416,72 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 .usage-cheap-pool-note { display: block; font-weight: 400; white-space: normal; line-height: 1.3; }
 .usage-cheap-pool-table + *, .usage-cheap-pool .usage-table-wrap + * { margin-top: 4px; }
 @media (max-width: 480px) { .usage-cheap-pool-table th, .usage-cheap-pool-table td { padding: 5px 6px; } .usage-cheap-pool-table th[scope="row"] { max-width: 120px; } }
+
+/* Phone One Chat PWA fixes: bounded header/metadata, full-width textarea row, >=44x44 touch targets */
+.phone-cockpit .drawer,
+.phone-cockpit .drawer-shell,
+.phone-cockpit .drawer-head,
+.phone-cockpit .drawer-id,
+.phone-cockpit .drawer-role-line,
+.phone-cockpit .drawer-meta-line,
+.phone-cockpit .timeline,
+.phone-cockpit .timeline .tl {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.phone-cockpit .drawer-head,
+.phone-cockpit .drawer-role-line,
+.phone-cockpit .drawer-meta-line {
+  flex-wrap: wrap;
+  overflow: hidden;
+}
+.phone-cockpit .drawer-meta-line > *,
+.phone-cockpit .drawer-role-line > *,
+.phone-cockpit .muted,
+.phone-cockpit .tl-sub-summary,
+.phone-cockpit .tl-tool {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.phone-cockpit .composer-row {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.phone-cockpit .composer-row:not(.boring-composer-row) {
+  flex-wrap: wrap;
+}
+.phone-cockpit .composer-row:not(.boring-composer-row) > textarea {
+  flex: 1 0 100%;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.phone-cockpit .composer-row.boring-composer-row > textarea {
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.phone-cockpit .boring-composer-bar {
+  max-width: 100%;
+  min-width: 0;
+}
+.phone-cockpit .boring-composer-icon {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+.phone-cockpit .boring-composer-send {
+  flex-wrap: wrap;
+}
+.phone-cockpit .boring-composer-send .btn,
+.phone-cockpit .boring-composer-send .composer-interrupt-btn,
+.phone-cockpit .boring-composer-send .composer-stop-btn {
+  min-width: 44px;
+  min-height: 44px;
+}

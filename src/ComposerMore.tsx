@@ -94,8 +94,8 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
   };
 
   const label = config
-    ? `More composer controls. Model: ${config.model}${config.thinking ? `. Thinking: ${config.thinking}` : ""}`
-    : "More composer controls";
+    ? `Composer model and action controls. Model: ${config.model}${config.thinking ? `. Thinking: ${config.thinking}` : ""}`
+    : "More composer actions (attach, secret, inbox)";
 
   return (
     <>
@@ -107,7 +107,7 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
         aria-label={label}
         aria-haspopup={config ? "dialog" : "menu"}
         aria-expanded={open}
-        data-testid="composer-more-tab"
+        data-testid="composer-more-btn"
         onClick={() => (open ? close() : setOpen(true))}
       >
         {config ? (
