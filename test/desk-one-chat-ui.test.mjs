@@ -9,14 +9,21 @@ import {
   ONE_CHAT_STEER_EFFECT_COPY,
 } from "../src/oneChatQueueReason.ts";
 import {
+  cleanRevision,
   extractEntryOneChatAck,
   hasOneChatAck,
+  isCommitmentReadyToTry,
   normalizeOneChatAck,
   ONE_CHAT_KIND_LABEL,
   ONE_CHAT_STATE_LABEL,
   parseOneChatAckFence,
   resolveSupersededBy,
 } from "../src/oneChatAck.ts";
+import {
+  commitmentsEndpointUrl,
+  fetchLiveCommitments,
+  hydrateOneChatAck,
+} from "../src/oneChatLiveAdapter.ts";
 import {
   computeBackstageRuns,
   formatBackstageSummary,
@@ -164,6 +171,152 @@ test("mixed-intent ack supports superseded state, supersededBy resolution, and l
   });
 
   assert.equal(resolveSupersededBy(ack, undefined), null);
+});
+
+test("oneChatAck parses numeric revision and buildRevision (including 0) alongside strings and enforces ready_to_try staleness", () => {
+  assert.equal(cleanRevision(0), "0");
+  assert.equal(cleanRevision(1), "1");
+  assert.equal(cleanRevision(-1), undefined);
+  assert.equal(cleanRevision(1.5), undefined);
+  assert.equal(cleanRevision("  rev-12 "), "rev-12");
+
+  const ack = normalizeOneChatAck({
+    commitments: [
+      { id: "cmt_1_aaaaaa", kind: "bug", title: "Numeric rev 1 / build 0", state: "building", revision: 1, buildRevision: 0 },
+      { id: "cmt_2_bbbbbb", kind: "idea", title: "Numeric rev 0 / build 0", state: "ready_to_try", revision: 0, buildRevision: 0 },
+      { id: "cmt_3_cccccc", kind: "work", title: "Numeric rev 2 / build 1 (stale)", state: "ready_to_try", revision: 2, buildRevision: 1 },
+      { id: "cmt_4_dddddd", kind: "work", title: "Numeric rev 2 / build 2 (current)", state: "ready_to_try", revision: 2, buildRevision: 2 },
+      { id: "cmt_5_eeeeee", kind: "feedback", title: "String rev-3 / build rev-3", state: "ready_to_try", revision: "rev-3", buildRevision: "rev-3" },
+    ],
+  });
+
+  assert.ok(ack);
+  assert.equal(ack.commitments.length, 5);
+  assert.equal(ack.commitments[0].revision, "1");
+  assert.equal(ack.commitments[0].buildRevision, "0");
+  assert.equal(ack.commitments[1].revision, "0");
+  assert.equal(ack.commitments[1].buildRevision, "0");
+  assert.equal(ack.commitments[4].revision, "rev-3");
+  assert.equal(ack.commitments[4].buildRevision, "rev-3");
+
+  assert.equal(isCommitmentReadyToTry(ack.commitments[0]), false);
+  assert.equal(isCommitmentReadyToTry(ack.commitments[1]), false);
+  assert.equal(isCommitmentReadyToTry(ack.commitments[2]), false);
+  assert.equal(isCommitmentReadyToTry(ack.commitments[3]), true);
+  assert.equal(isCommitmentReadyToTry(ack.commitments[4]), true);
+});
+
+test("oneChatLiveAdapter fetches K2 commitments, hydrates state transitions + superseded links, and handles demo/errors gracefully", async () => {
+  assert.equal(
+    commitmentsEndpointUrl({ teamId: "vibesquad", laneId: "desk" }),
+    "/api/commitments?teamId=vibesquad&laneId=desk",
+  );
+
+  // ?demo=1 skips network calls cleanly
+  let demoCalls = 0;
+  const demoRes = await fetchLiveCommitments(
+    { teamId: "vibesquad", laneId: "desk" },
+    {
+      demo: true,
+      fetchImpl: async () => {
+        demoCalls += 1;
+        throw new Error("should not be called in demo mode");
+      },
+    },
+  );
+  assert.deepEqual(demoRes, { ok: true, commitments: [], skipped: true });
+  assert.equal(demoCalls, 0);
+
+  // Network error / non-200 fails gracefully without throwing
+  const errRes = await fetchLiveCommitments(
+    { teamId: "vibesquad", laneId: "desk" },
+    { demo: false, fetchImpl: async () => new Response("nope", { status: 503 }) },
+  );
+  assert.deepEqual(errRes, { ok: false, commitments: [] });
+
+  const throwRes = await fetchLiveCommitments(
+    { teamId: "vibesquad", laneId: "desk" },
+    { demo: false, fetchImpl: async () => { throw new Error("ECONNREFUSED"); } },
+  );
+  assert.deepEqual(throwRes, { ok: false, commitments: [] });
+
+  // Live K2 payload hydration
+  let requestedUrl = "";
+  const liveRes = await fetchLiveCommitments(
+    { teamId: "vibesquad", laneId: "desk" },
+    {
+      demo: false,
+      fetchImpl: async (url) => {
+        requestedUrl = String(url);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            teamId: "vibesquad",
+            laneId: "desk",
+            commitments: [
+              {
+                id: "cmt_abc_111111",
+                kind: "bug",
+                title: "Fix drag reorder snap-back",
+                state: "ready_to_try",
+                revision: 2,
+                buildRevision: 2,
+                sourceMsgId: "msg-1",
+                sourceIndex: 0,
+                sha: "deadbeef",
+                previewRef: "preview/desk-1",
+              },
+              {
+                id: "cmt_abc_222222",
+                kind: "idea",
+                title: "Timeline beside Build",
+                state: "superseded",
+                revision: 2,
+                buildRevision: 0,
+                supersededBy: "cmt_abc_333333",
+                sourceMsgId: "msg-1",
+                sourceIndex: 1,
+              },
+              {
+                id: "cmt_abc_333333",
+                kind: "work",
+                title: "Scope only Reorder fix",
+                state: "adopted",
+                revision: 1,
+                buildRevision: 1,
+                sourceMsgId: "msg-2",
+                sourceIndex: 0,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+
+  assert.equal(requestedUrl, "/api/commitments?teamId=vibesquad&laneId=desk");
+  assert.equal(liveRes.ok, true);
+  assert.equal(liveRes.commitments.length, 3);
+
+  const initialAck = normalizeOneChatAck({
+    summary: "Split your message",
+    commitments: [
+      { id: "cmt_abc_111111", kind: "bug", title: "Fix drag reorder snap-back", state: "noted", revision: 1, buildRevision: 0 },
+      { id: "cmt_abc_222222", kind: "idea", title: "Timeline beside Build", state: "claimed", revision: 1, buildRevision: 0 },
+    ],
+  });
+  assert.ok(initialAck);
+
+  const hydrated = hydrateOneChatAck(initialAck, liveRes.commitments);
+  assert.equal(hydrated.commitments[0].state, "ready_to_try");
+  assert.equal(isCommitmentReadyToTry(hydrated.commitments[0]), true);
+  assert.equal(hydrated.commitments[0].sha, "deadbeef");
+  assert.equal(hydrated.commitments[1].state, "superseded");
+  assert.deepEqual(
+    resolveSupersededBy(hydrated, hydrated.commitments[1].supersededBy, liveRes.commitments),
+    { id: "cmt_abc_333333", label: "Scope only Reorder fix", foundInAck: false },
+  );
 });
 
 // ── 2. Concrete delivery-wait reason in Composer (idea-3072) ──────────────────

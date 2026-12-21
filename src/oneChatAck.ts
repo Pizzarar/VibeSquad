@@ -77,7 +77,33 @@ function cleanStr(v: unknown): string | undefined {
   return s || undefined;
 }
 
-function normalizeCommitment(raw: unknown): OneChatCommitment | null {
+/**
+ * Normalize a `revision` or `buildRevision` value from either a finite non-negative integer
+ * (as emitted by K2 `server/commitment-ack.mjs`, including `0`) or a non-empty string.
+ */
+export function cleanRevision(v: unknown): string | undefined {
+  if (typeof v === "number") {
+    return Number.isSafeInteger(v) && v >= 0 ? String(v) : undefined;
+  }
+  return cleanStr(v);
+}
+
+/**
+ * True when a commitment is `ready_to_try` and its build is done (`buildRevision !== "0"`)
+ * and current (`buildRevision === revision` when both are present).
+ */
+export function isCommitmentReadyToTry(
+  c: Pick<OneChatCommitment, "state" | "revision" | "buildRevision">,
+): boolean {
+  if (c.state !== "ready_to_try") return false;
+  if (c.buildRevision !== undefined) {
+    if (c.buildRevision === "0") return false;
+    if (c.revision !== undefined && c.buildRevision !== c.revision) return false;
+  }
+  return true;
+}
+
+export function normalizeCommitment(raw: unknown): OneChatCommitment | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   const title = cleanStr(obj.title);
@@ -93,12 +119,12 @@ function normalizeCommitment(raw: unknown): OneChatCommitment | null {
   const id = cleanStr(obj.id);
   const waitReason = cleanStr(obj.waitReason);
   const waitNext = cleanStr(obj.waitNext);
-  const revision = cleanStr(obj.revision);
+  const revision = cleanRevision(obj.revision);
   const supersededBy = cleanStr(obj.supersededBy);
   const workId = cleanStr(obj.workId);
   const previewRef = cleanStr(obj.previewRef);
   const sha = cleanStr(obj.sha);
-  const buildRevision = cleanStr(obj.buildRevision);
+  const buildRevision = cleanRevision(obj.buildRevision);
 
   return {
     ...(id ? { id } : {}),
@@ -107,12 +133,12 @@ function normalizeCommitment(raw: unknown): OneChatCommitment | null {
     state,
     ...(waitReason ? { waitReason } : {}),
     ...(waitNext ? { waitNext } : {}),
-    ...(revision ? { revision } : {}),
+    ...(revision !== undefined ? { revision } : {}),
     ...(supersededBy ? { supersededBy } : {}),
     ...(workId ? { workId } : {}),
     ...(previewRef ? { previewRef } : {}),
     ...(sha ? { sha } : {}),
-    ...(buildRevision ? { buildRevision } : {}),
+    ...(buildRevision !== undefined ? { buildRevision } : {}),
   };
 }
 
@@ -122,18 +148,27 @@ export type ResolvedSupersededBy = {
   foundInAck: boolean;
 };
 
-/** Resolve `supersededBy` to the replacing commitment's title if present in the same ack, else its id. */
+/** Resolve `supersededBy` to the replacing commitment's title if present in the same ack or live ledger, else its id. */
 export function resolveSupersededBy(
   ack: OneChatAck,
   supersededBy: string | undefined,
+  liveCommitments?: readonly OneChatCommitment[],
 ): ResolvedSupersededBy | null {
   const id = cleanStr(supersededBy);
   if (!id) return null;
   const replacement = ack.commitments.find((item) => item.id === id);
+  if (replacement) {
+    return {
+      id,
+      label: replacement.title,
+      foundInAck: true,
+    };
+  }
+  const liveReplacement = liveCommitments?.find((item) => item.id === id);
   return {
     id,
-    label: replacement ? replacement.title : id,
-    foundInAck: Boolean(replacement),
+    label: liveReplacement ? liveReplacement.title : id,
+    foundInAck: false,
   };
 }
 

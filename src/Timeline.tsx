@@ -52,9 +52,12 @@ import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parseProm
 import { decisionCardId, parseDecision } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock, etDateTime } from "./etTime";
-import { extractEntryOneChatAck, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck } from "./oneChatAck";
+import { extractEntryOneChatAck, isCommitmentReadyToTry, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck, type OneChatCommitment } from "./oneChatAck";
+import { hydrateOneChatAck, useLiveCommitments } from "./oneChatLiveAdapter";
 import { computeBackstageRuns, formatBackstageSummary, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
 import "./oneChat.css";
+
+const LiveCommitmentsContext = createContext<readonly OneChatCommitment[]>([]);
 
 export class TimelineErrorBoundary extends Component<
   { children: ReactNode; fallbackLabel?: string },
@@ -87,23 +90,27 @@ export class TimelineErrorBoundary extends Component<
 export type Entry = { item: any; sourceAgentId?: string; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean; oneChatAck?: unknown; commitments?: unknown };
 
 export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?: () => void }) {
+  const liveCommitments = useContext(LiveCommitmentsContext);
+  const displayAck = useMemo(() => hydrateOneChatAck(ack, liveCommitments), [ack, liveCommitments]);
   return (
     <section className="one-chat-ack" data-testid="one-chat-ack" aria-label="Mixed-intent acknowledgment">
       <div className="one-chat-ack-head">
         <span className="one-chat-ack-label">Split &amp; tracked</span>
-        {ack.summary && <span className="one-chat-ack-summary">{ack.summary}</span>}
+        {displayAck.summary && <span className="one-chat-ack-summary">{displayAck.summary}</span>}
       </div>
       <ul className="one-chat-ack-list">
-        {ack.commitments.map((c, idx) => {
-          const superseded = c.state === "superseded";
-          const replacedBy = resolveSupersededBy(ack, c.supersededBy);
+        {displayAck.commitments.map((c, idx) => {
+          const readyToTry = isCommitmentReadyToTry(c);
+          const displayState = c.state === "ready_to_try" && !readyToTry ? "building" : c.state;
+          const superseded = displayState === "superseded";
+          const replacedBy = resolveSupersededBy(displayAck, c.supersededBy, liveCommitments);
           return (
           <li
             key={c.id ?? `${c.kind}-${idx}-${c.title}`}
             className={superseded ? "one-chat-ack-row one-chat-ack-row-superseded" : "one-chat-ack-row"}
             data-testid="one-chat-ack-row"
             data-kind={c.kind}
-            data-state={c.state}
+            data-state={displayState}
             data-commitment-id={c.id}
             data-superseded-by={c.supersededBy}
           >
@@ -114,7 +121,7 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
               <div className="one-chat-ack-body">
                 <div className="one-chat-ack-title-line">
                   <span className="one-chat-ack-title">{c.title}</span>
-                  {c.revision && <span className="one-chat-ack-rev">{c.revision}</span>}
+                  {c.revision !== undefined && <span className="one-chat-ack-rev">{c.revision}</span>}
                 </div>
                 {c.waitReason && (
                   <span className="one-chat-ack-wait" data-testid="one-chat-ack-wait">
@@ -151,10 +158,10 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
               </div>
             </div>
             <div className="one-chat-ack-meta">
-              <span className={`one-chat-ack-state one-chat-state-${c.state}`}>
-                {ONE_CHAT_STATE_LABEL[c.state]}
+              <span className={`one-chat-ack-state one-chat-state-${displayState}`}>
+                {ONE_CHAT_STATE_LABEL[displayState]}
               </span>
-              {c.state === "ready_to_try" && onOpenTry && (
+              {c.state === "ready_to_try" && onOpenTry && readyToTry && (
                 <button
                   type="button"
                   className="one-chat-ack-try"
@@ -2025,7 +2032,16 @@ export function Timeline({
 
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
-  const pin = role === "owner" && !readOnly ? findPinForAgent(agentId) : null;
+  const scopePin = findPinForAgent(agentId);
+  const commitmentScope = useMemo(
+    () => (scopePin ? { teamId: scopePin.squad.id, laneId: scopePin.lane.id } : null),
+    [scopePin?.squad.id, scopePin?.lane.id],
+  );
+  const liveCommitments = useLiveCommitments(
+    commitmentScope,
+    `${entries.length}:${agentStatus ?? ""}`,
+  );
+  const pin = role === "owner" && !readOnly ? scopePin : null;
   const applyTarget = pin && (pin.lead?.agent.id === agentId || (isHubPin(pin) && pin.brainstorm?.agent.id === agentId))
     ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
 
@@ -2103,6 +2119,7 @@ export function Timeline({
   };
 
   return (
+    <LiveCommitmentsContext.Provider value={liveCommitments}>
     <div className="timeline-col" ref={colRef}>
       {contextAnswer && loaded && !loadingMore && (!hasMore || error) && !findContextEntry(entries, agentId, contextAnswer) && (
         <div className="tl-head" role="status">Original message unavailable in this chat.</div>
@@ -2258,5 +2275,6 @@ export function Timeline({
       )}
       </div>
     </div>
+    </LiveCommitmentsContext.Provider>
   );
 }
