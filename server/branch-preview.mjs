@@ -5,9 +5,9 @@
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
@@ -17,6 +17,68 @@ import { vibesquadHome } from "./teams-file.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
 export { PreviewError, checkRef };
+
+const projectBuildHooks = new Map();
+const hookKey = (project) => scratchNameOf(project, "project").toLowerCase();
+const insideReal = (root, p) => {
+  try {
+    const r = realpathSync(root), q = realpathSync(p);
+    return q === r || q.startsWith(r + sep);
+  } catch { return false; }
+};
+
+function validateBuildHook(hook) {
+  if (typeof hook === "function") return hook;
+  if (hook && typeof hook === "object" && !Array.isArray(hook) && Array.isArray(hook.argv)) {
+    const { argv, distDir, timeoutMs } = hook;
+    if (argv.length < 1 || argv.length > 32 || !argv.every((a) => typeof a === "string" && a.length > 0 && a.length <= 500 && !a.includes("\0"))) {
+      throw new PreviewError("BAD_BUILD_HOOK", "build hook argv must be 1-32 non-empty strings");
+    }
+    if (distDir !== undefined && distDir !== null && (typeof distDir !== "string" || !distDir.trim() || distDir.includes("\0"))) {
+      throw new PreviewError("BAD_BUILD_HOOK", "build hook distDir must be a non-empty string");
+    }
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+      throw new PreviewError("BAD_BUILD_HOOK", "build hook timeoutMs must be a positive number");
+    }
+    return { argv: [...argv], ...(distDir ? { distDir } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+  }
+  throw new PreviewError("BAD_BUILD_HOOK", "build hook must be a function or { argv, distDir?, timeoutMs? }");
+}
+
+/** Register a per-project build hook for startPreview (default stays this repo's vite build). Returns an unregister fn. */
+export function registerPreviewBuildHook(project, hook) {
+  const key = hookKey(project);
+  const clean = validateBuildHook(hook);
+  projectBuildHooks.set(key, clean);
+  return () => { if (projectBuildHooks.get(key) === clean) projectBuildHooks.delete(key); };
+}
+
+export function unregisterPreviewBuildHook(project) {
+  return projectBuildHooks.delete(hookKey(project));
+}
+
+export function getPreviewBuildHook(project) {
+  return projectBuildHooks.get(hookKey(project)) ?? null;
+}
+
+function resolveBuildHook({ project, build, buildHooks }) {
+  if (build !== undefined) return validateBuildHook(build);
+  if (buildHooks instanceof Map) {
+    const direct = buildHooks.get(project) ?? buildHooks.get(hookKey(project));
+    if (direct !== undefined) return validateBuildHook(direct);
+  } else if (buildHooks && typeof buildHooks === "object") {
+    const direct = Object.hasOwn(buildHooks, project) ? buildHooks[project] : (Object.hasOwn(buildHooks, hookKey(project)) ? buildHooks[hookKey(project)] : undefined);
+    if (direct !== undefined) return validateBuildHook(direct);
+  }
+  return getPreviewBuildHook(project) ?? defaultBuild;
+}
+
+async function runBuildHook(hook, cwd, ctx) {
+  if (typeof hook === "function") return await hook(cwd, ctx);
+  const r = await runGrouped(hook.argv, { cwd, env: ctx.env, timeoutMs: hook.timeoutMs ?? 10 * 60_000 });
+  if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "preview build timed out" : `preview build failed (exit ${r.code})`);
+  return hook.distDir ?? null;
+}
 
 /** Collision-free key: url-safe encoding of the ref + a short hash of the EXACT ref (feat/x and feat-x differ). */
 export const previewSlug = (ref) => scratchNameOf(`preview-${checkRef(ref).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 60)}-${createHash("sha256").update(ref).digest("hex").slice(0, 10)}`, "unit");
@@ -98,10 +160,12 @@ export function previewStatus({ project, ref, repoRoot, home }) {
  * removed and no running record is left (a failed refresh leaves the server stopped and the OLD pin intact).
  * Building runs the branch's OWN vite config: same trust as running its tests. The live runtime is protected by the scrubbed
  * build env (no VIBESQUAD_ vars or tokens, HOME/TMPDIR inside the scratch) and because sync-runtime is never run.
- * Opts: build (test seam, default vite build), registerOpts (playable store opts), root (scratch root), home.
+ * Opts: build (explicit build hook or test seam), buildHooks (per-project map/object of hooks), registerOpts (playable store opts), root (scratch root), home.
+ * Per-project hooks can also be registered via registerPreviewBuildHook(project, hook); this repo's vite build stays default.
  */
-export async function startPreview({ project, ref, repoRoot, refresh = false, root = resolveManagedScratchRoot(), home, build = defaultBuild, registerOpts, createdBy = null, watchParent = underTestRunner() } = {}) {
+export async function startPreview({ project, ref, repoRoot, refresh = false, root = resolveManagedScratchRoot(), home, build, buildHooks, registerOpts, createdBy = null, watchParent = underTestRunner() } = {}) {
   checkRef(ref);
+  const buildHook = resolveBuildHook({ project, build, buildHooks });
   const tip = tipOf(repoRoot, ref);
   const prior = readPreview(project, ref, { home });
   const sha = prior && !refresh ? prior.pinnedSha : tip;
@@ -122,9 +186,21 @@ export async function startPreview({ project, ref, repoRoot, refresh = false, ro
     writeKeepMarker(join(sc.path, SCRATCH_KEEP_MARKER));
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    const dist = join(sc.path, "dist");
-    await build(sc.path);
-    if (!existsSync(join(dist, "index.html"))) throw new PreviewError("BUILD_FAILED", "build produced no dist/index.html");
+    const buildCtx = { project, ref, sha, repoRoot, env: scrubbedEnv(join(sc.path, ".vs-home")) };
+    const buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+    const customDist = typeof buildOut === "string" && buildOut.trim()
+      ? buildOut
+      : (buildOut && typeof buildOut === "object" && typeof buildOut.distDir === "string" && buildOut.distDir.trim() ? buildOut.distDir : null);
+    const dist = customDist ? resolve(sc.path, customDist) : join(sc.path, "dist");
+    if (!existsSync(dist)) {
+      throw new PreviewError("BUILD_FAILED", customDist ? "build produced no index.html" : "build produced no dist/index.html");
+    }
+    if (!insideReal(sc.path, dist)) {
+      throw new PreviewError("UNSAFE_SCRATCH", "build output dir escapes the scratch worktree");
+    }
+    if (!existsSync(join(dist, "index.html"))) {
+      throw new PreviewError("BUILD_FAILED", customDist ? "build produced no index.html" : "build produced no dist/index.html");
+    }
     const port = await freePort();
     mkdirSync(stateDir(project, home), { recursive: true });
     writeFileSync(cfg, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, home: home ?? null }));
@@ -186,8 +262,8 @@ function waitReady(child, timeoutMs = 10_000) {
 }
 
 /** `vite build` of the branch with a scrubbed env (no inherited secrets; HOME/TMPDIR inside the scratch unit), own process group. */
-async function defaultBuild(cwd) {
-  const env = scrubbedEnv(join(cwd, ".vs-home"));
+async function defaultBuild(cwd, ctx) {
+  const env = ctx?.env ?? scrubbedEnv(join(cwd, ".vs-home"));
   const r = await runGrouped([process.execPath, join(cwd, "node_modules", "vite", "bin", "vite.js"), "build"], { cwd, env, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }

@@ -7,19 +7,115 @@
 // running that branch's tests, which is why the allowlist is only `node <script in the worktree>` and `npm test|run <script>`.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { join, sep } from "node:path";
+import { appendVsLogEntry } from "./brainstorm.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
-import { readFileSync } from "node:fs";
 import { createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
 import { checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
 export const REPRO_COMMANDS = Object.freeze(["node", "npm"]);
 export const REPRO_TIMEOUT_MS = 120_000;
+export const HIT_INTENTS = Object.freeze(["note", "apply"]);
+export const HIT_BUCKETS = Object.freeze(["keep", "change", "next"]);
+
+const META_STRING_CAPS = Object.freeze({
+  origin: 128,
+  reportId: 128,
+  versionId: 128,
+  buildId: 128,
+  target: 128,
+  scene: 512,
+  screenshotRef: 512,
+  commitmentId: 128,
+});
+const META_RECENT_ACTIONS_MAX = 20;
+const META_ACTION_LEN_MAX = 160;
+const META_BOOKMARK_SCENE_MAX = 512;
+const META_BOOKMARK_ENCOUNTER_MAX = 160;
+const HEX_SHA = /^[0-9a-f]{7,40}$/i;
 
 export class HitError extends Error {
   constructor(code, message) { super(message); this.code = code; }
+}
+
+const isPlainObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const cleanStr = (v, max) => (typeof v === "string" && v.trim() && !v.includes("\0") ? v.slice(0, max) : undefined);
+
+/**
+ * Loosely validate optional TS7b hit metadata. Unknown or invalid fields are dropped (never throws / never rejects a report).
+ * Returns a clean object with at least one field, or null when nothing valid remains.
+ */
+export function sanitizeHitMeta(meta) {
+  if (!isPlainObj(meta)) return null;
+  const out = {};
+  for (const [key, max] of Object.entries(META_STRING_CAPS)) {
+    if (!Object.hasOwn(meta, key)) continue;
+    const val = cleanStr(meta[key], max);
+    if (val !== undefined) out[key] = val;
+  }
+  if (Object.hasOwn(meta, "intent") && HIT_INTENTS.includes(meta.intent)) out.intent = meta.intent;
+  if (Object.hasOwn(meta, "bucket") && HIT_BUCKETS.includes(meta.bucket)) out.bucket = meta.bucket;
+  if (Object.hasOwn(meta, "recentActions") && Array.isArray(meta.recentActions)) {
+    const actions = [];
+    for (const item of meta.recentActions) {
+      const s = cleanStr(item, META_ACTION_LEN_MAX);
+      if (s !== undefined) actions.push(s);
+    }
+    if (actions.length) out.recentActions = actions.slice(-META_RECENT_ACTIONS_MAX);
+  }
+  if (Object.hasOwn(meta, "bookmark") && isPlainObj(meta.bookmark)) {
+    const scene = Object.hasOwn(meta.bookmark, "scene") ? cleanStr(meta.bookmark.scene, META_BOOKMARK_SCENE_MAX) : undefined;
+    if (scene !== undefined) {
+      const bm = { scene };
+      if (Object.hasOwn(meta.bookmark, "encounterId")) {
+        const enc = cleanStr(meta.bookmark.encounterId, META_BOOKMARK_ENCOUNTER_MAX);
+        if (enc !== undefined) bm.encounterId = enc;
+      }
+      out.bookmark = bm;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+const resolvedListeners = new Set();
+
+/** Register a callback invoked whenever a hit flips from open -> resolved. Returns an unsubscribe function. */
+export function onHitResolved(fn) {
+  if (typeof fn !== "function") throw new TypeError("onHitResolved listener must be a function");
+  resolvedListeners.add(fn);
+  return () => { resolvedListeners.delete(fn); };
+}
+
+const defaultLog = (ev, { home, lane }) => appendVsLogEntry({
+  teamId: ev.project,
+  laneId: lane ?? ev.project,
+  agent: "preview-hits",
+  type: "metric",
+  text: `hit-resolved id=${ev.id} resolvedSha=${ev.resolvedSha} ref=${ev.ref}${ev.meta?.reportId ? ` reportId=${ev.meta.reportId}` : ""}`,
+  refs: [ev.id, ...(ev.meta?.reportId ? [ev.meta.reportId] : [])],
+}, { homeDir: home ?? vibesquadHome() });
+
+function emitHitResolved(hit, { home, lane, onResolved, log = defaultLog } = {}) {
+  const event = {
+    id: hit.id,
+    project: hit.project,
+    ref: hit.ref,
+    sha: hit.sha,
+    resolvedSha: hit.resolvedSha,
+    resolvedAt: hit.resolvedAt,
+    ...(hit.meta ? { meta: hit.meta } : {}),
+  };
+  if (typeof log === "function") {
+    try { log(event, { home, lane }); } catch { /* log failure never breaks hit resolution */ }
+  }
+  if (typeof onResolved === "function") {
+    try { onResolved(event); } catch { /* listener failure never breaks hit resolution */ }
+  }
+  for (const fn of resolvedListeners) {
+    try { fn(event); } catch { /* listener failure never breaks hit resolution */ }
+  }
 }
 
 /** Validate a repro argv; returns a clean copy or throws UNSAFE_REPRO. null = no repro (cannot be verified). */
@@ -61,14 +157,15 @@ export function listHits(project, { ref, status, home } = {}) {
   return read(project, home).hits.filter((h) => (!ref || h.ref === ref) && (!status || h.status === status));
 }
 
-/** Record a hit against the preview SHA it was seen on. `repro` is an argv array or null. */
-export async function addHit({ project, ref, sha, text, repro = null, home }) {
+/** Record a hit against the preview SHA it was seen on. `repro` is an argv array or null. Optional `meta` is loosely validated. */
+export async function addHit({ project, ref, sha, text, repro = null, meta = null, home }) {
   checkRef(ref);
-  if (!/^[0-9a-f]{7,40}$/i.test(sha ?? "")) throw new HitError("BAD_SHA", "hit needs the preview sha it was found on");
+  if (!HEX_SHA.test(sha ?? "")) throw new HitError("BAD_SHA", "hit needs the preview sha it was found on");
   if (typeof text !== "string" || !text.trim() || text.length > 4000) throw new HitError("BAD_TEXT", "hit text required (max 4000 chars)");
   const clean = checkRepro(repro);
+  const cleanMeta = sanitizeHitMeta(meta);
   const hit = { id: `hit_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`, project, ref, sha: sha.toLowerCase(), text,
-    repro: clean, status: "open", createdAt: new Date().toISOString(), resolvedAt: null, resolvedSha: null, lastVerify: null };
+    repro: clean, ...(cleanMeta ? { meta: cleanMeta } : {}), status: "open", createdAt: new Date().toISOString(), resolvedAt: null, resolvedSha: null, lastVerify: null };
   await change(project, home, (s) => { s.hits.push(hit); });
   return hit;
 }
@@ -97,7 +194,7 @@ const defaultRun = (argv, cwd, timeoutMs, runDir) => {
  * Re-run hit `id`'s repro on the CURRENT tip of its ref (scratch worktree, detached). Exit 0 = the problem no longer
  * reproduces -> status resolved (resolvedSha = tip). Otherwise it stays open and lastVerify records the attempt.
  */
-export async function verifyHit({ project, id, repoRoot, root = resolveManagedScratchRoot(), home, run = defaultRun, timeoutMs = REPRO_TIMEOUT_MS }) {
+export async function verifyHit({ project, id, repoRoot, root = resolveManagedScratchRoot(), home, run = defaultRun, timeoutMs = REPRO_TIMEOUT_MS, lane, onResolved, log = defaultLog }) {
   const hit = read(project, home).hits.find((h) => h.id === id);
   if (!hit) throw new HitError("NO_HIT", `unknown hit ${id}`);
   if (!hit.repro) throw new HitError("NO_REPRO", "hit has no repro to verify");
@@ -105,7 +202,7 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
   checkRef(hit.ref);
   const tip = git(repoRoot, "rev-parse", "--verify", "--quiet", `${hit.ref}^{commit}`);
   if (tip.status !== 0) throw new HitError("BAD_REF", `ref ${hit.ref} no longer resolves`);
-  const sha = tip.stdout.trim();
+  const sha = tip.stdout.trim().toLowerCase();
   const unit = scratchNameOf(`verify-${hit.id}`, "unit");
   const sc = createLocalScratch({ root, project, unit, branch: hit.ref, repoRoot });
   let result;
@@ -125,12 +222,42 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
   }
   const passed = result.code === 0;
   const at = new Date().toISOString();
-  return change(project, home, (s) => {
+  let flipped = false;
+  const updated = await change(project, home, (s) => {
     const h = s.hits.find((x) => x.id === id);
+    if (!h) throw new HitError("NO_HIT", `unknown hit ${id}`);
     h.lastVerify = { sha, at, code: result.code, timedOut: Boolean(result.timedOut), passed };
-    if (passed && h.status === "open") { h.status = "resolved"; h.resolvedAt = at; h.resolvedSha = sha; }
+    if (passed && h.status === "open") { h.status = "resolved"; h.resolvedAt = at; h.resolvedSha = sha; flipped = true; }
     return { ...h };
   });
+  if (flipped) emitHitResolved(updated, { home, lane, onResolved, log });
+  return updated;
+}
+
+/**
+ * Resolve a hit without running a repro (e.g. a riff/playtest hit with `repro: null`) by supplying an explicit hex fix SHA.
+ * Emits the `resolved` event (vs log + callbacks) only when the hit flips open -> resolved.
+ */
+export async function resolveHit({ project, id, resolvedSha, home, lane, onResolved, log = defaultLog }) {
+  if (typeof resolvedSha !== "string" || !HEX_SHA.test(resolvedSha)) {
+    throw new HitError("BAD_SHA", "resolvedSha must be a 7-40 char hex commit SHA");
+  }
+  const cleanSha = resolvedSha.toLowerCase();
+  const at = new Date().toISOString();
+  let flipped = false;
+  const updated = await change(project, home, (s) => {
+    const h = s.hits.find((x) => x.id === id);
+    if (!h) throw new HitError("NO_HIT", `unknown hit ${id}`);
+    if (h.status === "open") {
+      h.status = "resolved";
+      h.resolvedAt = at;
+      h.resolvedSha = cleanSha;
+      flipped = true;
+    }
+    return { ...h };
+  });
+  if (flipped) emitHitResolved(updated, { home, lane, onResolved, log });
+  return updated;
 }
 
 /** Verify every open hit of a ref that has a repro; returns the updated hits. */
