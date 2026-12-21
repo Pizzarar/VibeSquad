@@ -85,14 +85,19 @@ export function timelineBuildingAgents(cards: readonly TimelineCard[]) {
     .flatMap(card => card.agents).filter(agent => !!agent.trim())).size;
 }
 
-export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount">): TimelineSpaceActivity {
-  const building = timelineBuildingAgents(space.cards);
+export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount"> & Partial<Pick<TimelineSpace, "running">>): TimelineSpaceActivity {
+  const building = Math.max(timelineBuildingAgents(space.cards), space.running ?? 0);
   if (space.needsCount > 0 || space.needsYou.length > 0 || space.cards.some(card => card.wave !== "shipped" && card.needsYou.length > 0)) {
     return { state: "needs", label: "Needs you", building };
   }
   if (space.cards.some(card => card.blocked)) return { state: "blocked", label: "Blocked", building };
   if (building > 0) return { state: "building", label: `${building} building`, building };
   return { state: "idle", label: "Idle", building };
+}
+
+/** Project-wide live agents: per lane, the larger of scheduler-card agents and the runner's running members, so no card is needed. */
+export function timelineLiveAgents(model: Pick<TimelineModel, "spaces">) {
+  return model.spaces.reduce((sum, space) => sum + timelineSpaceActivity(space).building, 0);
 }
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
@@ -574,7 +579,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const complete = model.spaces.filter(space => space.cards.length > 0 && space.cards.every(card => card.wave === "shipped"));
   const open = model.spaces.filter(space => !complete.includes(space));
   const done = model.cards.filter(card => card.wave === "shipped").length;
-  const building = timelineBuildingAgents(model.cards);
+  const building = timelineLiveAgents(model);
   const blocked = model.cards.filter(card => card.blocked).length;
   const issueCount = model.cards.reduce((sum, card) => sum + card.hits.length, 0) + model.unassignedHits.length + previewHits.more;
   const built = model.cards.length ? Math.round(model.cards.reduce((sum, card) => sum + (card.progress ?? (card.wave === "shipped" ? 100 : 0)), 0) / model.cards.length) : 0;

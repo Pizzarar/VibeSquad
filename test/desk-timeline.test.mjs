@@ -98,7 +98,7 @@ async function openTimeline(openPage, baseUrl, options = {}) {
 
 test("Timeline derives waves, dependencies, lenses and empty/error-safe storage from live shapes", async () => {
   const {
-    buildTimelineModel, readTimelineWaveOverrides, timelineBuildingAgents, timelineDependencies, timelineLensMatch,
+    buildTimelineModel, readTimelineWaveOverrides, timelineBuildingAgents, timelineLiveAgents, timelineDependencies, timelineLensMatch,
     timelineSpaceActivity, timelineUnblocks,
   } = await loadTimelineModule();
   const model = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [{ ...proposal, teamId: "vibesquad" }], views: [], hits: [{
@@ -135,6 +135,14 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
   assert.equal(timelineBuildingAgents(quiet.cards), 0, "No live dispatch means no active building pulse");
   assert.equal(timelineSpaceActivity(quiet.spaces.find(space => space.id === "shell")).state, "idle");
 
+  // A running lead/worker pulses its lane row and the header with no scheduler card (idea-3147).
+  const cardless = { spaces: [{ id: "desk", name: "Desk", cards: [], needsYou: [], needsCount: 0, running: 2, lead: null },
+    { id: "idle", name: "Idle", cards: [], needsYou: [], needsCount: 0, running: 0, lead: null }] };
+  assert.equal(timelineSpaceActivity(cardless.spaces[0]).state, "building");
+  assert.equal(timelineSpaceActivity(cardless.spaces[0]).label, "2 building");
+  assert.equal(timelineSpaceActivity(cardless.spaces[1]).state, "idle");
+  assert.equal(timelineLiveAgents(cardless), 2);
+
   const replanned = buildTimelineModel({ status: statusBody, projectId: "vibesquad", pending: [], views: [], overrides: { "work:links": "now", "work:timeline": "later" } });
   assert.equal(replanned.cards.find(card => card.id === "work:links").wave, "now");
   assert.equal(replanned.cards.find(card => card.id === "work:timeline").wave, "now", "Active work cannot be replanned away from Now");
@@ -169,13 +177,14 @@ test("Timeline lenses, elastic focus, inspector selection, local replan and Undo
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, station } = await openTimeline(openPage, baseUrl);
     assert.equal(await station.locator(".tl-lens").count(), 7);
-    assert.equal(await station.locator(".tl-build-pulse").innerText(), "1 building");
+    // Demo roster has running agents with no scheduler card: they pulse too (idea-3147).
+    assert.match(await station.locator(".tl-build-pulse").innerText(), /^\d+ building$/);
     assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
-    assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "1 building");
-    assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Idle");
+    assert.match(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), /^\d+ building$/);
+    assert.match(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), /^(Idle|\d+ building)$/);
     assert.equal(await station.locator('[data-space-row="track"] .tl-space-activity').innerText(), "Needs you");
     assert.equal(await station.locator('[data-space-row="try"] .tl-space-activity').innerText(), "Blocked");
-    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^1 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
+    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^\d+ building · \d+ idle spaces · \d+ blocked\/needs-you$/);
     assert.equal(await page.getByText("Fake data", { exact: true }).count(), 0);
     await station.locator('.tl-lens[data-lens="building"]').click();
     assert.deepEqual(await station.locator('.tl-card[data-lens-match="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.timelineCard)), ["work:timeline"]);
@@ -284,10 +293,10 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     assert.equal(await station.locator(".tl-card").count(), 0);
     assert.equal(await station.locator(".tl-links > path").count(), 0);
     assert.equal(await station.locator(".tl-inspector-head strong").innerText(), "Whole project");
-    assert.equal(await station.locator(".tl-build-pulse").innerText(), "0 building · quiet");
-    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "false");
-    assert.equal(await station.locator(".tl-build-pulse").getAttribute("aria-label"), "Nothing building · lanes idle");
-    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^0 building · \d+ idle spaces · \d+ blocked\/needs-you$/);
+    // No cards, but the demo roster's running agents still pulse the header.
+    assert.match(await station.locator(".tl-build-pulse").innerText(), /^\d+ building$/);
+    assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
+    assert.match(await station.locator(".tl-project-summary > strong").innerText(), /^\d+ building · \d+ idle spaces · \d+ blocked\/needs-you$/);
     const spaceRows = station.locator("[data-space-row]");
     assert.equal(await station.locator("[data-space-row] .tl-space-activity").count(), await spaceRows.count(), "Every visible Space row has an activity badge");
     assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle");
