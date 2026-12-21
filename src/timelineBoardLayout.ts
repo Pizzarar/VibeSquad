@@ -1,5 +1,6 @@
 // Timeline board layout rules (idea-3147 T2b): pure helpers between the data model (timelineBoardLogic) and the screen.
 // No React. A three-column view could reuse all of this and only swap the rendering.
+import { etClock } from "./etTime.ts";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic.ts";
 
 export type BoardFilter = BoardBucket | null;
@@ -18,6 +19,12 @@ export function readQuietOpen(store: Store): boolean {
 export function writeQuietOpen(store: Store, open: boolean) { try { store?.setItem(QUIET_KEY, open ? "1" : "0"); } catch { /* ignore */ } }
 
 /** "6m ago". Null for a missing or unreadable time: show nothing rather than guess. */
+/** Header clock for the last scheduler load, in US Eastern with the zone ("6:40 PM ET"); empty before the first load. */
+export function asOfLabel(loadedAt: number | null | undefined): string {
+  const t = loadedAt ? etClock(loadedAt) : "";
+  return t ? ` · as of ${t}` : "";
+}
+
 export function agoText(ts: string | undefined | null, now: number): string | null {
   if (!ts) return null;
   const t = Date.parse(ts);

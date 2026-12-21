@@ -4,7 +4,7 @@ import {
 } from "react";
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
-import { itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
+import { asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
 import { getDraft, setDraft } from "./drafts";
 import { openAgent } from "./panes";
@@ -726,7 +726,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     {viewMode === "board" && <>
-      <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}{scheduler.loadedAt ? ` · as of ${new Date(scheduler.loadedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""}</small><span style={{ flex: 1 }} />{viewToggle}</header>
+      <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}{asOfLabel(scheduler.loadedAt)}</small><span style={{ flex: 1 }} />{viewToggle}</header>
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selection={boardPick} onSelect={(item: BoardItem, laneName) => setBoardPick(current => current?.item.key === item.key ? null : { item, laneName })}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
