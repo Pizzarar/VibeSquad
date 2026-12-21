@@ -3316,7 +3316,10 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-tra
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="active"] { --sc: var(--track-building); }
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-review] { --sc: var(--track-review); }
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="blocked"] { --sc: var(--st-err); }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="proposed"] { --sc: var(--st-attn); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="proposed"],
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Needs you"] { --sc: var(--st-attn); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Running"] { --sc: var(--track-building); }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row[data-state="Error"] { --sc: var(--st-err); }
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track .shell-v2-track-row::before {
   width: 3px;
   background: var(--sc);
@@ -3385,6 +3388,7 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due {
   line-height: 20px;
   white-space: nowrap;
 }
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due::before { margin-inline-end: 0; }
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-due-value {
   display: inline-flex;
   align-items: center;

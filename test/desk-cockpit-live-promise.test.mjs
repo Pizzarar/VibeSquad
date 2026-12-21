@@ -41,6 +41,12 @@ test("the Promise track shows live lanes with no scheduled cards on cold focus l
     const urgency = ["Needs you", "Running", "Error", "Idle"];
     assert.ok(states.includes("Needs you") && states.includes("Running") && states.includes("Idle"));
     assert.deepEqual(states, [...states].sort((a, b) => urgency.indexOf(a) - urgency.indexOf(b)));
+    const stripeByState = Object.fromEntries(await rows.evaluateAll(nodes => nodes.map(node => [
+      node.dataset.state, getComputedStyle(node, "::before").backgroundColor,
+    ])));
+    assert.notEqual(stripeByState["Needs you"], stripeByState.Running);
+    assert.notEqual(stripeByState.Running, stripeByState.Idle);
+    assert.notEqual(stripeByState["Needs you"], stripeByState.Idle);
     const build = rows.filter({ hasText: /ui.bo/i }).first();
     await build.getByText(/ord9/i).waitFor();
     await build.getByText(/workers? in flight/).waitFor();
