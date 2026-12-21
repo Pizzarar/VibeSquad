@@ -72,7 +72,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect }: {
     <div className="tb-right">
       {show("blocked") && lane.blocked.map(pick)}
       {show("blocked") && lane.blockedMore > 0 && <span className="tb-more" title="The feed lists only the first blocked items for this lane">+{lane.blockedMore} more blocked</span>}
-      {show("coming") && lane.coming.map(pick)}
+      {show("coming") && lane.coming.length > 0 && <div className="tb-coming">{lane.coming.map(pick)}</div>}
     </div>
   </div>;
 }

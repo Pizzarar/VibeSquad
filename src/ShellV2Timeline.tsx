@@ -702,10 +702,16 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const projectActivities = model.spaces.map(space => timelineSpaceActivity(space));
   const idleSpaces = projectActivities.filter(activity => activity.state === "idle").length;
   const attentionSpaces = projectActivities.filter(activity => activity.state === "blocked" || activity.state === "needs").length;
-  const projectPulse = `${building} building · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
+  const boardLive = board.totals.active + board.totals.blocked + board.totals.coming;
+  const boardSummary = `${board.totals.active} active · ${board.totals.blocked} blocked · ${board.totals.coming} coming`;
+  // With no Promise cards the card pulse is all zeros. When the Board has live work, say that instead of "0 building".
+  const projectPulse = !model.cards.length && boardLive > 0 ? boardSummary
+    : `${building} building · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
   const projectDetails = model.cards.length
     ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
-    : "No Promise cards yet. Scheduled work and pending proposals will appear here as they are added.";
+    : boardLive > 0
+      ? `No Promise cards yet, so the waves below are empty. The project does have live work (${boardSummary}); switch to Board to see it.`
+      : "Nothing is active, blocked or coming in this project right now. Promise cards appear here once work is scheduled or proposed.";
   const summary = selectedCard
     ? `${selectedCard.title} is ${selectedCard.blocked ? "blocked" : selectedCard.statusLabel.toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
     : selectedSpace
@@ -716,7 +722,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     {viewMode === "board" && <>
-      <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}</small><span style={{ flex: 1 }} />{viewToggle}</header>
+      <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}{scheduler.loadedAt ? ` · as of ${new Date(scheduler.loadedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""}</small><span style={{ flex: 1 }} />{viewToggle}</header>
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selection={boardPick} onSelect={(item: BoardItem, laneName) => setBoardPick(current => current?.item.key === item.key ? null : { item, laneName })}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
@@ -767,7 +773,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             </button>)}
           </div>
           <div className="tl-rows">
-            {!model.cards.length && <p className="tl-empty">No live Promise cards in this project.</p>}
+            {!model.cards.length && <p className="tl-empty">{boardLive > 0 ? "No Promise cards yet. Active, blocked and coming work is on the Board view." : "No Promise cards in this project, and nothing is active, blocked or coming."}</p>}
             {open.map(space => renderRow(space))}
             {complete.length > 0 && <div className="tl-complete-band"><button type="button" aria-expanded={showComplete}
               onClick={() => setShowComplete(value => !value)}>{showComplete ? "▾" : "▸"} Complete · {complete.length} {complete.length === 1 ? "space" : "spaces"}</button><span /></div>}

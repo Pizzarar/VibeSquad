@@ -31,14 +31,15 @@ export function agoText(ts: string | undefined | null, now: number): string | nu
   return `${Math.floor(hr / 24)}d ago`;
 }
 
-/** Lower is more urgent: waits on the owner, then blocked, then running, then only coming. Ties sort by name so refreshes never reshuffle. */
+/** Lower sorts first: lanes with running work (waits-on-you ones first), then blocked-only lanes (waits-on-you first), then coming-only, then quiet. */
 export function laneUrgency(l: BoardLane): number {
-  if (l.blocked.some(i => i.waitsOn === "owner")) return 0;
-  if (l.blocked.length || l.blockedMore) return 1;
-  if (l.active.length) return 2;
-  if (l.coming.length) return 3;
-  return 4;
+  const needsOwner = l.blocked.some(i => i.waitsOn === "owner");
+  if (l.active.length) return needsOwner ? 0 : 1;
+  if (l.blocked.length || l.blockedMore) return needsOwner ? 2 : 3;
+  if (l.coming.length) return 4;
+  return 5;
 }
+/** Ties sort by name so refreshes never reshuffle. */
 export const laneOrder = (a: BoardLane, b: BoardLane) =>
   laneUrgency(a) - laneUrgency(b) || a.name.localeCompare(b.name, "en", { sensitivity: "base" }) || a.laneId.localeCompare(b.laneId);
 
