@@ -137,10 +137,10 @@ test("Overlord honors the Acme override and dormant lead, and falls back to acti
 
   assert.equal(overlordProfile(emptyHub, state, "Lead - Acme")?.name, "Lead - Acme");
   assert.equal(overlordProfile(dormantHub, state)?.name, "Lead - Acme");
-  assert.equal(overlordProfile(unlabelledDormantHub, state), defaultProfile);
+  assert.equal(overlordProfile(unlabelledDormantHub, state)?.name, defaultProfile?.name);
   const acmeDisabled = stateWithDisabled(id => id === "acme");
-  assert.equal(overlordProfile(dormantHub, acmeDisabled), defaultProfile);
-  assert.equal(overlordProfile(emptyHub, acmeDisabled, "Lead - Acme"), defaultProfile);
+  assert.equal(overlordProfile(dormantHub, acmeDisabled)?.name, defaultProfile?.name);
+  assert.equal(overlordProfile(emptyHub, acmeDisabled, "Lead - Acme")?.name, defaultProfile?.name);
 
   assert.notEqual(defaultProfile.provider, "acme");
   const defaultDisabled = stateWithDisabled(id => id === defaultProfile.provider);

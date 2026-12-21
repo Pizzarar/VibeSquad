@@ -1,4 +1,4 @@
-import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { LEAD_FAILOVER_FROM_LABEL, LEAD_PROFILE_AUTO_LABEL, inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): the pure zone→agent mapping. RiffBot is the hub Buddy (left),
 // the Overlord is the hub lead (right). No React here so it is unit-testable under node.
 import { coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices.ts";
@@ -63,6 +63,10 @@ export type OverlordProfile = {
   thinkingOptionId?: string;
   featureValues?: Record<string, unknown>;
   notes?: string;
+  /** idea-3109 r15 H4: picked from the default chain, not chosen by the owner (labels `vs.profile-auto`). */
+  auto?: boolean;
+  /** The owner's choice this pick stood in for (unavailable at the time), carried as `vs.failover-from`. */
+  wanted?: string;
 };
 export type OverlordSpawnReq = {
   provider: string;
@@ -86,12 +90,18 @@ export function overlordProfile(view: TeamView, state: Pick<ProfilesState, "prof
   const hub = hubPinForSquad(view);
   const lane = hub?.lane.id ?? "";
   const prev = dormantOverlordMember(view, hub);
-  const saved = (prev?.agent.labels as Record<string, string> | undefined)?.profile;
-  const preferred = override ?? inheritedCoordinatorProfile("lead", lane, saved ?? "");
-  const choices = coordinatorSwitchChoices(state, "lead", lane, preferred);
-  // idea-3109 r14 H2: Resume takes the predecessor's saved profile label, else the default Lead chain (Opus -> Sol -> Neon),
+  const prevLabels = (prev?.agent.labels ?? {}) as Record<string, string | undefined>;
+  // idea-3109 r15 H4: only an owner-chosen profile is sticky. An automatic pick (vs.profile-auto) re-resolves the default
+  // chain, or the owner choice it stood in for (vs.failover-from).
+  const saved = String(prevLabels[LEAD_FAILOVER_FROM_LABEL] || (prevLabels[LEAD_PROFILE_AUTO_LABEL] === "1" ? "" : prevLabels.profile) || "").trim();
+  const preferred = override ?? (saved ? inheritedCoordinatorProfile("lead", lane, saved) : undefined);
+  const choices = coordinatorSwitchChoices(state, "lead", lane, preferred ?? "");
+  // idea-3109 r14 H2: Resume takes the predecessor's owner-chosen profile, else the default Lead chain (Opus -> Sol -> Neon),
   // same as a fresh Start Overlord; the predecessor's provider never steers it.
-  return selectCoordinator(choices, preferred)?.profile;
+  const picked = selectCoordinator(choices, preferred)?.profile;
+  if (!picked) return undefined;
+  const owned = Boolean(preferred) && picked.name.toLowerCase() === String(preferred).toLowerCase();
+  return owned ? picked : { ...picked, auto: true, ...(preferred ? { wanted: preferred } : {}) };
 }
 
 const spinning = new Map<string, Promise<string>>();
@@ -139,7 +149,11 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   const squad = view.team.id;
   // idea-3109 r11 H1: the model is the Lead profile's own default, not a user pick. `vs.profile-derived` keeps the spawn hook
   // from treating it as an explicit pin, so an `off`/manual-only default model fails over (Opus -> Sol -> Neon).
-  const labels = { team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord), "vs.profile-derived": "model" };
+  const labels: Record<string, string> = {
+    team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord), "vs.profile-derived": "model",
+    ...(p.auto ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
+    ...(p.auto && p.wanted ? { [LEAD_FAILOVER_FROM_LABEL]: p.wanted } : {}),
+  };
   const prompt = `You are the Overlord (hub lead) of the ${view.team.name ?? squad} Squad. If the repo has AGENTS.md, read it. Read your role pack, then run \`vs log --since-me\` and \`vs who all\` to catch up on every lane.`;
   const r = await deps.spawn({
     provider: p.provider,

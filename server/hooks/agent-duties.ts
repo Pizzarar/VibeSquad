@@ -734,6 +734,14 @@ function profilesFilePath(): string {
   return path.join(baseDir(), "profiles.json");
 }
 
+/** idea-3109 r15 H2: stored profile -> its saved model as on disk (retired ids migrated), before Lead default upgrades. */
+const SAVED_PROFILE_MODEL = new WeakMap<object, string>();
+/** The model a stored profile was saved with (a caller echoing it is no owner pin). */
+export function savedProfileModelOf(profile: StoredProfile | null | undefined): string {
+  if (!profile) return "";
+  return SAVED_PROFILE_MODEL.get(profile) ?? String(profile.model ?? "");
+}
+
 export function loadStoredProfiles(): StoredProfile[] {
   for (const candidate of [
     profilesFilePath(),
@@ -752,6 +760,8 @@ export function loadStoredProfiles(): StoredProfile[] {
     // gemini-4-argon) reads as its replacement even before server/profiles.mjs loadProfiles() rewrites the file.
     if (list.length > 0) {
       const normalized = list.map((p: any) => (p && typeof p === "object" ? { ...p, role: deriveRole(p.name, p.role), model: migrateModelId(p.model) } : p)) as StoredProfile[];
+      // idea-3109 r15 H2: remember the saved model before the cosmetic Lead upgrades below rewrite the in-memory copy.
+      for (const p of normalized) if (p && typeof p === "object") SAVED_PROFILE_MODEL.set(p, String(p.model ?? ""));
       upgradeLeadGeminiDefault(normalized);
       upgradeLeadCodexDefault(normalized);
       upgradePrecheckFlashDefault(normalized);
@@ -2876,6 +2886,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const mid = legacyReviewMidRung(profile.provider, profile.model, labels.stakes);
         if (mid) profile = { ...profile, model: mid.model, thinkingOptionId: mid.effort };
       }
+      // idea-3109 r15 H3: the Lead Hydrogen guard covers the post-create patch too, so a saved Hydrogen Lead profile never
+      // writes gemini-4-hydrogen-* onto a Lead unless the owner pinned it (route override).
+      const leadFix = leadHydrogenGuard({
+        lead: [labels.role, profile.role, legacyProfileRole(hint)?.role].includes("lead") && !isReviewRole(hint) && !isReviewRole(profile.name),
+        model: profile.model,
+        ownerPins: [parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL])?.model],
+      });
+      if (leadFix) profile = { ...profile, model: leadFix.model, thinkingOptionId: leadFix.effort };
       let diffs = profileFieldDiffs(actual, profile);
       // R10: one runner provider, two quota families (antigravity-cli runs Gemini and agy-claude): a family clash is a
       // provider clash (refuse, as for any off-route provider), never a model patch that silently swaps the quota family.
@@ -3203,7 +3221,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let profileMatch = matchStoredProfile(profileHint, provider, title, explicitRole || titleRole || "worker", undefined, routeLane);
         let matchedProfile = profileMatch?.profile ?? null;
         /** The saved profile model before failover / stakes rewrites (idea-3109 r14: never an owner pin by itself). */
-        const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, matchedProfile?.model ?? "");
+        const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, savedProfileModelOf(matchedProfile));
 
         st.mark("match-profile");
         slots.refresh();
@@ -3217,6 +3235,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const configuredCallerModel = callerSetModel ? String(config.model ?? "").trim() : "";
         const callerSelection = splitProviderModel(provider, config.model);
         const rawCallerModel = callerSetModel ? migrateProviderModelId(callerSelection.provider, callerSelection.model) : "";
+        // idea-3109 r15 H2: a caller model equal to the saved profile's model (raw, or its migrated in-memory copy) is an
+        // echo, not an owner pin: it resolves exactly like omitting it.
+        const echoesSavedModel = Boolean(rawCallerModel && matchedProfile) && [
+          savedProfileModel, migrateProviderModelId(matchedProfile?.provider, matchedProfile?.model ?? ""),
+        ].includes(rawCallerModel);
+        const ownerCallerModel = echoesSavedModel ? "" : rawCallerModel;
         /** The name the caller asked for, before any failover relabel (the `legacy-name` metric + shadow check key on it). */
         const requestedProfileName = String(profileHint ?? "").trim();
 
@@ -3692,9 +3716,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const fuzzyOnCallerProvider = !callerPm.provider || callerPm.provider === matchedPm.provider;
           // idea-3109 r10b M1: caller model pins on a named profile apply to Lead profiles only; any other named
           // profile (e.g. Worker - Opus) keeps the profile's own model and the field=model override audit.
-          const callerModelOnMatched = matchedProfile.role === "lead" && rawCallerModel && callerPm.provider === matchedPm.provider &&
-            spawnFamily(matchedProfile.provider, rawCallerModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
-            !isForeignModel(matchedProfile.provider, rawCallerModel) ? rawCallerModel : "";
+          const callerModelOnMatched = matchedProfile.role === "lead" && ownerCallerModel && callerPm.provider === matchedPm.provider &&
+            spawnFamily(matchedProfile.provider, ownerCallerModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
+            !isForeignModel(matchedProfile.provider, ownerCallerModel) ? ownerCallerModel : "";
           // idea-3109 r7/r8 M1: an explicit pin on an `off` model is refused before catalog availability and before
           // failover, never swapped to another family even when the catalog omits that model.
           if (callerModelOnMatched && !legacyReviewPinned && (wasExplicit || fuzzyOnCallerProvider)) {
@@ -4094,6 +4118,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // idea-3109 r14 H1 + r15: the one resolver check for Lead / One Chat (every entry point lands here: Start Overlord desktop
+        // and phone, handoff and One Chat successors, role names, stakes=mechanical). gemini-4-hydrogen-* launches only on an
+        // explicit owner pin: a route override, or a caller model that is not just an echo of the saved profile's own model;
+        // then exactly the pinned model launches (M1). Runs before the route stamp (M2) and again before launch.
+        const leadSpawn = [explicitRole, titleRole, role, matchedProfile?.role, legacyProfileRole(requestedProfileName)?.role]
+          .includes("lead");
+        const applyLeadGuard = () => {
+          const fix = leadHydrogenGuard({
+            lead: (leadSpawn || roleRoute?.route?.role === "lead") && !reviewSpawn,
+            model: next.model,
+            ownerPins: [routeOverride?.model, ownerCallerModel],
+          });
+          if (!fix) return;
+          next.model = fix.model;
+          next.thinkingOptionId = fix.effort;
+          changed = true;
+        };
+
         /** P5c: the tier the route resolved to, stamped as the `tier` label below. */
         let stampTier = "";
         // Routing by stakes (PLAN_ROUTING_BY_STAKES R1/R2): applied for the provider the spawn ended up on after
@@ -4184,6 +4226,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const walkedPast = Boolean(roleRoute && !roleRoute.override && roleRoute.route.reasons.includes("failover"));
           const baseReason = route.reason === "default" && failoverProfileName ? "failover" : route.reason;
           const reason = roleRoute?.route?.reasons.includes("review-coverage") ? "review-coverage" : walkedPast && /^explicit/.test(baseReason) ? `${baseReason}+failover` : baseReason;
+          // idea-3109 r15 M2: the stamp (and its shadow replay check) names the model the guard launches.
+          applyLeadGuard();
           // P5c stamps: tier + role from resolveRoute. Old names/aliases: today's walk above decided the route; resolveRoute
           // replays it as a shadow (tier/role stamp, `legacy-name`, `shadow=` on any disagreement). Never the authority.
           let routeTier = "";
@@ -4284,21 +4328,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        // idea-3109 r14 H1: the one resolver check for Lead / One Chat (every entry point lands here: Start Overlord desktop
-        // and phone, handoff and One Chat successors, role names, stakes=mechanical). gemini-4-hydrogen-* launches only on an
-        // explicit owner pin: a route override, or a caller model that is not just the saved profile's own model.
-        const leadSpawn = [explicitRole, titleRole, role, matchedProfile?.role, roleRoute?.route?.role, legacyProfileRole(requestedProfileName)?.role]
-          .includes("lead");
-        const hydrogenFix = leadHydrogenGuard({
-          lead: leadSpawn && !reviewSpawn,
-          model: next.model,
-          ownerPins: [routeOverride?.model, rawCallerModel && rawCallerModel !== savedProfileModel ? rawCallerModel : ""],
-        });
-        if (hydrogenFix) {
-          next.model = hydrogenFix.model;
-          next.thinkingOptionId = hydrogenFix.effort;
-          changed = true;
-        }
+        // idea-3109 r14 H1: last word on the Lead model (run again after the stakes block for routes that skip it).
+        applyLeadGuard();
         const launch = splitProviderModel(next.provider ?? provider, next.model);
         const launchModel = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model
           ? availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: Object.keys(readCappedProviderMap()), routingModes: readRoutingModes() })

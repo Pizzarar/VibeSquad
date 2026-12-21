@@ -3,6 +3,12 @@ import { roleRungs } from "./headroom-spill.mjs";
 import { DEFAULT_TIER_LADDER, PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, poolOfKey } from "./provider-registry.mjs";
 import { andList, planningDocsReviewText } from "./review-rule.mjs";
 
+/** idea-3109 r15 H4: a Lead whose profile was picked automatically (default chain, providers off), not by the owner.
+ * Resume Overlord and Lead successors re-resolve the default chain for it instead of keeping the fallback. */
+export const LEAD_PROFILE_AUTO_LABEL = "vs.profile-auto";
+/** Same key as server/provider-failover.mjs FAILOVER_FROM_LABEL (browser-safe copy). */
+export const LEAD_FAILOVER_FROM_LABEL = "vs.failover-from";
+
 export const OPUS_COORDINATOR_LANES = Object.freeze(["vibesquad", "bug-chaser", "release-desk"]);
 
 export function isOpusCoordinatorLane(lane) {

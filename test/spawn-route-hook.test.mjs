@@ -110,6 +110,8 @@ function harness(overrides = {}) {
 
 const LABELS = (profile, extra = {}) => ({ profile, team: "vibesquad", lane: "vibesquad", role: "worker", ...extra });
 const capMap = (caps) => Object.fromEntries(caps.map((f) => [f, { capped: true }]));
+const pm = (out) => `${out.config.provider}/${out.config.model}`;
+const tryPm = (p) => p.then(pm, (e) => `refused:${e.code ?? e.message}`);
 const landed = (out) => ({
   provider: out.config.provider,
   model: out.config.model,
@@ -1581,11 +1583,9 @@ test("idea-3109 r6 H1: saved Lead - Codex pinned to Astra (off or manual-only) l
   }
 }));
 
-test("idea-3109 r6 M1: explicit gpt-6.3-astra on saved Lead - Codex at Tier A stays on codex/Astra when Sol is off or manual-only", withEnv(async ({ profilesPath }) => {
-  const savedProfiles = [
-    ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"),
-    { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "medium", notes: "Pinned to Astra" },
-  ];
+// r15 H2: the pin differs from the saved (shipped Sol) Lead - Codex model; an echo of a saved Astra is no pin (r15 echo test).
+test("idea-3109 r6 M1: explicit gpt-6.3-astra on Lead - Codex (saved Sol) at Tier A stays on codex/Astra when Sol is off or manual-only", withEnv(async ({ profilesPath }) => {
+  const savedProfiles = USER_PROFILES;
   for (const solMode of ["off", "manual-only"]) {
     writeFileSync(profilesPath, JSON.stringify({ profiles: savedProfiles, providers: { modelModes: { "gpt-6.2-sol": solMode } } }), "utf8");
     const h = harness({ cappedProviders: {} });
@@ -1636,7 +1636,8 @@ const SAVED_ASTRA_CODEX = [
 
 test("idea-3109 r7 M1: explicit gpt-6.3-astra pin on named Tier A Lead - Codex passes final admission when Astra is manual-only and Sol is off; Astra off still refuses", withEnv(async ({ profilesPath }) => {
   for (const astraMode of ["manual-only", "off"]) {
-   for (const saved of [USER_PROFILES, SAVED_ASTRA_CODEX]) {
+   // r15 H2: only a pin that differs from the saved model is explicit (SAVED_ASTRA_CODEX echoes: r15 echo test below).
+   for (const saved of [USER_PROFILES]) {
     writeFileSync(profilesPath, JSON.stringify({ profiles: saved, providers: { modelModes: { "gpt-6.2-sol": "off", "gpt-6.3-astra": astraMode } } }), "utf8");
     const h = harness({ cappedProviders: {} });
     try {
@@ -1680,8 +1681,8 @@ test("idea-3109 r8 H1: Lead handoff with Claude+Gemini capped and active saved L
   }
 }));
 
-test("idea-3109 r8 M1: explicit gpt-6.3-astra pin on Lead - Codex refuses MODEL_DISABLED when Astra is off even with a Sol-only Codex catalog", withEnv(async ({ profilesPath }) => {
-  writeFileSync(profilesPath, JSON.stringify({ profiles: SAVED_ASTRA_CODEX, providers: { modelModes: { "gpt-6.3-astra": "off" } } }), "utf8");
+test("idea-3109 r8 M1: explicit gpt-6.3-astra pin on Lead - Codex (saved Sol) refuses MODEL_DISABLED when Astra is off even with a Sol-only Codex catalog", withEnv(async ({ profilesPath }) => {
+  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "gpt-6.3-astra": "off" } } }), "utf8");
   modelProbeCache.set("codex", { at: Date.now(), value: { models: [{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }], source: "probe", at: Date.now() } });
   const h = harness({ cappedProviders: {} });
   try {
@@ -1769,11 +1770,16 @@ test("idea-3109 r11 H1: UI default Overlord launch (skyZonesLogic Lead - Claude 
   }
 }));
 
-test("idea-3109 r11 H1 guard: the same Lead - Claude Opus model with no profile-derived mark stays an explicit pin (off refuses MODEL_DISABLED)", withEnv(async ({ profilesPath }) => {
-  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "claude-opus-5-5": "off" } } }), "utf8");
+// r15 H2 supersedes r11: a caller model equal to the saved profile model is an echo and resolves like omission; only a
+// caller model that differs from the saved one (or a route override) is an explicit pin.
+test("idea-3109 r11 H1 guard + r15 H2: an unmarked echo of Lead - Claude's Opus resolves like omission; a differing off pin refuses MODEL_DISABLED", withEnv(async ({ profilesPath }) => {
+  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "claude-opus-5-5": "off", "claude-sonnet-5-5": "off" } } }), "utf8");
   const h = harness({ cappedProviders: {} });
   try {
-    const err = await h.spawn({ provider: C, model: "claude-opus-5-5", title: "Overlord" }, { labels: LABELS("Lead - Claude", { role: "lead" }) })
+    const omitted = await tryPm(h.spawn({ provider: C, title: "Overlord" }, { labels: LABELS("Lead - Claude", { role: "lead" }) }));
+    const echoed = await tryPm(h.spawn({ provider: C, model: "claude-opus-5-5", title: "Overlord" }, { labels: LABELS("Lead - Claude", { role: "lead" }) }));
+    assert.equal(echoed, omitted);
+    const err = await h.spawn({ provider: C, model: "claude-sonnet-5-5", title: "Overlord" }, { labels: LABELS("Lead - Claude", { role: "lead" }) })
       .then((o) => ({ code: "LAUNCHED", message: `launched ${o.config.provider}/${o.config.model}` }), (e) => e);
     assert.equal(err.code, "MODEL_DISABLED", err.message);
   } finally {
@@ -1924,8 +1930,6 @@ test("idea-3109 r14 guard: an explicit owner Hydrogen pin on a Lead keeps Hydrog
 // idea-3109 r15 (Review r1 rn-26016496b471): the guard is the last word on every Lead model write.
 const NOTES_ONLY_HYDROGEN_PROFILES = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", notes: "my notes" } : p));
 const ECHO = { provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium" };
-const pm = (out) => `${out.config.provider}/${out.config.model}`;
-const tryPm = (p) => p.then(pm, (e) => `refused:${e.code ?? e.message}`);
 
 test("idea-3109 r15 H2: a caller echo of a notes-only saved Hydrogen Lead - Gemini is not an owner pin (launches gemini-4-neon)", withEnv(async () => {
   const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
@@ -1953,6 +1957,23 @@ test("idea-3109 r15 H2: an echo of the saved model on a mode-edited Hydrogen Lea
     }
   }
 }, HYDROGEN_PROFILES));
+
+test("idea-3109 r15 H2: an echo of a saved Astra Lead - Codex resolves like omission at Tier A (Sol off / manual-only / Astra off)", withEnv(async ({ profilesPath }) => {
+  for (const modes of [{ "gpt-6.2-sol": "off" }, { "gpt-6.2-sol": "manual-only" }, { "gpt-6.2-sol": "off", "gpt-6.3-astra": "off" }]) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: SAVED_ASTRA_CODEX, providers: { modelModes: modes } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const labels = LABELS("Lead - Codex", { role: "lead", stakes });
+        const omitted = await tryPm(h.spawn({ provider: "codex" }, { labels }));
+        const echoed = await tryPm(h.spawn({ provider: "codex", model: "gpt-6.3-astra" }, { labels }));
+        assert.equal(echoed, omitted, `${JSON.stringify(modes)} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));
 
 test("idea-3109 r15 H3: label-only agent.created never patches an idle Lead on Neon back to a saved Hydrogen model", withEnv(async () => {
   const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
@@ -2001,9 +2022,11 @@ test("idea-3109 r15 M2: the route stamp names the model the guard launched", wit
 }, HYDROGEN_PROFILES));
 
 // H4: an automatic Start / Resume / successor pick (providers off at the time) is not sticky; an owner pick is.
+const { DEFAULT_PACK_PROFILES } = await import("../server/profiles.mjs");
+const AUTO_PROFILES = [...USER_PROFILES, ...DEFAULT_PACK_PROFILES.filter((p) => p.name === "Lead - Codex")];
 const autoState = async (disabledIds = []) => {
   const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
-  return { profiles: USER_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: disabledIds.includes(p.id) })) };
+  return { profiles: AUTO_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: disabledIds.includes(p.id) })) };
 };
 const closedOverlord = (labels, provider) => ({
   agent: { id: "old-ov", title: "Overlord", status: "closed", provider, updatedAt: "2026-12-21T01:00:00Z", archivedAt: null, labels, createdAt: "2026-12-21T00:00:00Z", cwd: CWD },
@@ -2028,7 +2051,7 @@ for (const [off, firstName, firstProvider] of [[[C], "Lead - Codex", "codex"], [
     } finally {
       h.stop();
     }
-  }));
+  }, AUTO_PROFILES));
 
   test(`idea-3109 r15 H4: successor of an automatic ${firstName} Lead (${off} off at Start) re-resolves the default chain once providers are back`, withEnv(async ({ profilesPath }) => {
     const { overlordProfile } = await import("../src/skyZonesLogic.ts");
@@ -2045,5 +2068,5 @@ for (const [off, firstName, firstProvider] of [[[C], "Lead - Codex", "codex"], [
     } finally {
       h.stop();
     }
-  }));
+  }, AUTO_PROFILES));
 }

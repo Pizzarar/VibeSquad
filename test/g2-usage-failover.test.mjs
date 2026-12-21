@@ -2,7 +2,7 @@
 // usage panel's source) instead of only `vs cap`. Fresh >=95% fails over; 94%, stale, rolled-over (resetsAt passed) or a
 // throwing source never do; `vs cap` still wins; the lead successor goes through the same failover and says so.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -498,3 +498,20 @@ test("idea-1330 / idea-1439: usageFromLimits treats epoch-0 resetsAt as unknown 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test(
+  "idea-3109 r15 H4: an automatic successor pick (Claude off) is labelled vs.profile-auto and re-resolves Opus on the next handoff; an owner pick stays",
+  leadEnv(async (env) => {
+    const stored = JSON.parse(readFileSync(env.profilesPath, "utf8"));
+    writeFileSync(env.profilesPath, JSON.stringify({ ...stored, providers: { disabled: ["claude"] } }));
+    const off = await runHandoff(env, { labels: { profile: undefined } });
+    assert.equal(off.payload.labels.profile, "Lead - Codex");
+    assert.equal(off.payload.labels["vs.profile-auto"], "1");
+    writeFileSync(env.profilesPath, JSON.stringify(stored));
+    const back = await runHandoff(env, { provider: "codex", labels: { profile: "Lead - Codex", "vs.profile-auto": "1" } });
+    assert.deepEqual([back.payload.config.provider, back.payload.labels.profile], ["claude", "Lead - Claude"]);
+    assert.equal(back.payload.labels["vs.profile-auto"], "1");
+    const owned = await runHandoff(env, { provider: "codex", labels: { profile: "Lead - Codex" } });
+    assert.deepEqual([owned.payload.labels.profile, owned.payload.labels["vs.profile-auto"]], ["Lead - Codex", undefined]);
+  }),
+);

@@ -6,7 +6,7 @@ import { commitmentLedgerPath, listCommitments, reconcileCommitments } from "./c
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
-import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -993,8 +993,12 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const fallbackProfileName = (fallback?.custom ? fallback.id : fallback?.name) ?? "lead";
   // G2 r1 (L2): a failed-over lead carries the profile it was meant to run (FAILOVER_FROM_LABEL); the next handoff asks
   // for that one again, so the lane returns to it once its quota is back instead of staying on the counterpart.
-  const inherited = String(oldLabels[FAILOVER_FROM_LABEL] || oldLabels.profile || fallbackProfileName).trim();
+  // idea-3109 r15 H4: an automatic predecessor pick (LEAD_PROFILE_AUTO_LABEL: Start / Resume / successor took the default
+  // chain while providers were off) is not sticky; the successor re-resolves the default chain. Owner picks stay.
+  const ownerPick = String(oldLabels[FAILOVER_FROM_LABEL] || (oldLabels[LEAD_PROFILE_AUTO_LABEL] === "1" ? "" : oldLabels.profile) || "").trim();
+  const inherited = ownerPick || fallbackProfileName;
   const desiredKey = requested || inheritedCoordinatorProfile("lead", lane, inherited);
+  const auto = !requested && !ownerPick;
 
   const { profiles: storedProfiles } = loadProfiles(profilesPath, { autoSeed: false });
   const profiles = [...storedProfiles, ...customCoordinatorProfiles("lead", profileOpts)];
@@ -1022,7 +1026,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
         .filter(Boolean);
       failover = { from: desiredKey, to: roleCfg.profileName, reason: why.join("; ") || roleCfg.route.softReason || "capped provider skipped" };
     }
-    return { profileName: roleCfg.profileName, profile: roleCfg.profile, spawnCfg: roleCfg.spawnCfg, failover };
+    return { profileName: roleCfg.profileName, profile: roleCfg.profile, spawnCfg: roleCfg.spawnCfg, failover, auto };
   }
   let profile =
     findProfile(desiredKey, profiles, lane) || findProfile(fallbackProfileName, profiles, lane);
@@ -1049,6 +1053,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     profile,
     spawnCfg,
     failover,
+    auto,
   };
 }
 
@@ -1499,7 +1504,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const cwd = oldLead?.cwd || rootDir;
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
     const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
-    const { profileName, spawnCfg, failover } = resolveLeadProfile(oldLead, deps.profilesPath, {
+    const { profileName, spawnCfg, failover, auto: autoProfile } = resolveLeadProfile(oldLead, deps.profilesPath, {
       requestedProfile,
       lane: laneId,
       ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
@@ -1585,7 +1590,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
       "vs.handoff-trigger": trigger,
       ...(leadBoot ? { [LEAD_BOOT_LABEL]: leadBoot } : {}),
       ...(failoverText ? { "vs.failover": failoverText } : {}),
-      ...(failover?.from && failover.from !== profileName ? { [FAILOVER_FROM_LABEL]: failover.from } : {}),
+      // An automatic pick that failed over has no owner choice to return to (the default chain re-resolves it).
+      ...(!autoProfile && failover?.from && failover.from !== profileName ? { [FAILOVER_FROM_LABEL]: failover.from } : {}),
+      ...(autoProfile ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
     };
 
     timer.mark("prep");
