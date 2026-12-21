@@ -1,13 +1,13 @@
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type CSSProperties, type DragEvent, type FormEvent, type RefObject,
+  type CSSProperties, type DragEvent, type RefObject,
 } from "react";
-import { buildTimelineBoard } from "./timelineBoardLogic";
+import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
+import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
+import { itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
-import { DEMO } from "./demoFlag";
 import { getDraft, setDraft } from "./drafts";
 import { openAgent } from "./panes";
-import { sendMessage } from "./paseo";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import {
@@ -334,7 +334,7 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
 }
 
 function useTimelineScheduler(projectId: string) {
-  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean }>({ status: null, error: false });
+  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
@@ -345,9 +345,9 @@ function useTimelineScheduler(projectId: string) {
         const response = await fetch(SCHEDULER_STATUS_PATH, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
-        if (current && at === revision) setState({ status, error: false });
+        if (current && at === revision) setState({ status, error: false, loadedAt: Date.now(), loading: false });
       } catch {
-        if (current && at === revision) setState(previous => ({ status: previous.status, error: true }));
+        if (current && at === revision) setState(previous => ({ ...previous, error: true, loading: false }));
       }
     };
     void load();
@@ -568,14 +568,19 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const [dragId, setDragId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ text: string; previous: TimelineOverrides } | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
-  const [ask, setAsk] = useState("");
   const [askNote, setAskNote] = useState<{ text: string; error?: boolean } | null>(null);
-  const [asking, setAsking] = useState(false);
-  const askPending = useRef(false);
+  const [viewMode, setViewMode] = useState<TimelineViewMode>(() => readViewMode(localStorageOrNull()));
+  const [boardFilter, setBoardFilter] = useState<BoardFilter>(null);
+  const [boardPick, setBoardPick] = useState<BoardSelection>(null);
+  const [quietOpen, setQuietOpen] = useState(() => readQuietOpen(localStorageOrNull()));
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 30_000); return () => window.clearInterval(timer); }, []);
   const bodyRef = useRef<HTMLDivElement>(null);
   const model = useMemo(() => buildTimelineModel({
     status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], hits: previewHits.hits, overrides,
   }), [scheduler.status, project, pending.rows, view, previewHits.hits, overrides]);
+  const board = useMemo(() => buildTimelineBoard({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [] }),
+    [scheduler.status, project, pending.rows, view]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -624,31 +629,31 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const selectSpace = (id: string) => setSelection(current => current.kind === "space" && same(current.id, id) ? { kind: "project" } : { kind: "space", id });
   const contextName = selectedCard?.title ?? selectedSpace?.name ?? view?.team.name ?? project;
   const contextPrompt = (question: string) => `${question}\n\nTimeline context: ${contextName} (${view?.team.name ?? project}).`;
-  const prefill = (question: string) => {
+  /** Prefill the right-side One Chat with context and put the cursor there. Never sends. */
+  const askAbout = (context: string) => {
     if (!overlord) return;
     const key = `${overlord.id}:draft`;
-    const prompt = contextPrompt(question);
     const draft = getDraft(key);
-    setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
-    setAskNote({ text: "Prefilled Overlord chat with this Timeline selection." });
+    setDraft(key, draft.trim() ? `${draft}\n${context}` : context);
+    setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
+    const started = Date.now();
+    const tick = () => {
+      const box = document.querySelector<HTMLTextAreaElement>(`.pane-slot[data-agent="${CSS.escape(overlord.id)}"] .composer textarea`);
+      if (box && box.offsetParent !== null) { box.focus({ preventScroll: true }); return; }
+      if (Date.now() - started < 1500) window.setTimeout(tick, 50);
+    };
+    tick();
   };
-  const sendAsk = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!ask.trim() || !overlord || !canEdit || DEMO || askPending.current) return;
-    askPending.current = true;
-    setAsking(true);
-    setAskNote(null);
-    try {
-      await sendMessage(overlord.id, contextPrompt(ask.trim()));
-      setAsk("");
-      setAskNote({ text: "Asked Overlord." });
-    } catch (error) {
-      setAskNote({ text: error instanceof Error ? error.message : "Could not ask Overlord.", error: true });
-    } finally {
-      askPending.current = false;
-      setAsking(false);
-    }
-  };
+  const askAboutBoard = (pick: NonNullable<BoardSelection>) => askAbout(itemContext(pick.item, pick.laneName, view?.team.name ?? project, Date.now()));
+  const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
+  const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
+  const feedUnavailable = !scheduler.status;
+  const boardFeed = { unavailable: feedUnavailable, loading: scheduler.loading, progressFailed: scheduler.error, proposalsFailed: pending.error, loadedAt: scheduler.loadedAt };
+  const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); };
+  const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
+    <button type="button" aria-pressed={viewMode === "board"} onClick={() => chooseView("board")}>Board</button>
+    <button type="button" aria-pressed={viewMode === "waves"} onClick={() => chooseView("waves")}>Waves</button>
+  </div>;
 
   const renderRow = (space: TimelineSpace, compact = false) => {
     const activity = timelineSpaceActivity(space);
@@ -710,6 +715,15 @@ export function ShellV2Timeline({ project }: { project: string }) {
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
+    {viewMode === "board" && <>
+      <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}</small><span style={{ flex: 1 }} />{viewToggle}</header>
+      <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
+        selection={boardPick} onSelect={(item: BoardItem, laneName) => setBoardPick(current => current?.item.key === item.key ? null : { item, laneName })}
+        quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
+        feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onClose={() => setBoardPick(null)} />
+      {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
+    </>}
+    {viewMode === "waves" && <>
     <header className="tl-top">
       <strong>Timeline</strong>
       <span className="tl-build-pulse" data-active={building > 0 || working > 0} role="status" aria-live="polite"
@@ -727,6 +741,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         })}
       </div>
       <span className="tl-links-label">Links</span>
+      {viewToggle}
       <div className="tl-link-toggle" role="group" aria-label="Dependency links">
         {(["selected", "all"] as const).map(mode => <button type="button" key={mode} aria-pressed={links === mode}
           onClick={() => setLinks(mode)}>{mode === "selected" ? "Selected" : "All"}</button>)}
@@ -802,15 +817,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
         </div>}
         <section className="tl-ask" aria-label="Ask Overlord about Timeline">
           <div className="tl-quick"><img src={bustUrl("overlord")} alt="" width={20} height={20} />
-            {["Where are we?", "What's blocking it?", "What's next?"].map(question => <button type="button" key={question} disabled={!overlord}
-              onClick={() => prefill(question)}>{question}</button>)}</div>
-          <form onSubmit={sendAsk}><input value={ask} onChange={event => setAsk(event.target.value)} aria-label={`Ask Overlord about ${contextName}`}
-            placeholder={`Ask about ${contextName}`} /><button type="submit" className="tl-primary" disabled={!ask.trim() || !overlord || !canEdit || DEMO || asking}>{asking ? "Asking…" : "Ask"}</button></form>
+            <button type="button" className="tl-primary" disabled={!overlord} title={overlord ? "Add this item to the Overlord chat draft" : "Overlord chat is not available"}
+              onClick={askAboutSelection}>Ask about this</button></div>
           {askNote && <p role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
         </section>
       </aside>
     </div>
 
+    </>}
     {toast && <div className="tl-toast" role="status" aria-live="polite"><div><span>{toast.text}</span><button type="button" onClick={() => {
       applyOverrides(toast.previous);
       setToast(null);

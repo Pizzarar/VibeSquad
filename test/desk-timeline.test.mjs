@@ -32,6 +32,8 @@ async function loadTimelineModule() {
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
+    "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
     "./timelineBoardLogic": new URL("../src/timelineBoardLogic.ts", import.meta.url).href,
     "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
     "./stations/project": moduleUrl("export const useStationProject = () => undefined;"),
@@ -87,7 +89,7 @@ async function openTimeline(openPage, baseUrl, options = {}) {
   const { page } = await openPage({
     url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
     contextOptions: { viewport: options.viewport ?? { width: 1920, height: 1080 }, colorScheme: options.theme ?? "dark" },
-    initScript: options.initScript ?? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+    initScript: options.initScript ?? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
     routeHandlers: options.routes ?? timelineRoutes,
     defaultTimeout: 10_000,
   });
@@ -296,11 +298,11 @@ test("Timeline dependency overlay, completed-space fold, approval control and Ov
     await page.clock.runFor(8100);
     assert.equal(authorizations, 0, "Undo cancels the reversible approval before it posts");
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
-    await station.locator(".tl-quick").getByRole("button", { name: "Where are we?", exact: true }).click();
-    await station.getByText("Prefilled Overlord chat with this Timeline selection.").waitFor();
+    await station.getByRole("button", { name: "Ask about this", exact: true }).click();
+    await station.getByText("Added to the Overlord chat draft. Nothing was sent.").waitFor();
     const draft = page.getByPlaceholder("Steer Overlord");
     await draft.waitFor();
-    assert.match(await draft.inputValue(), /Where are we\?[\s\S]*Timeline context: Light theme/);
+    assert.match(await draft.inputValue(), /Timeline context: Light theme/);
   });
 });
 
@@ -315,7 +317,7 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.waves.v1:vibesquad", "broken");',
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves"); localStorage.setItem("vs.timeline.waves.v1:vibesquad", "broken");',
       routeHandlers: routes,
     });
     const station = page.getByTestId("shell-v2-timeline");
@@ -344,7 +346,7 @@ test("Timeline header reads quiet when the whole roster is idle and there are no
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&idle=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
