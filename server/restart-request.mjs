@@ -1526,10 +1526,10 @@ export function createRestartRequestLoop({
     let progress = null;
     let stamp = null;
     let liveAgents = [];
+    let willClose = TERMINAL.has(cur.state);
     // H1b: read at close, on the request as stepRequest closes it (state, result), not on this pre-step snapshot.
     const requesterWatched = (final) => requesterWatch(final);
     if (!open) {
-      let willClose = TERMINAL.has(cur.state);
       if (cur.state === "firing") {
         try { progress = progressOf(cur); } catch { progress = null; } // idea-653: read before the results (see readRestartProgress)
         results = restartResults(home);
@@ -1555,6 +1555,37 @@ export function createRestartRequestLoop({
     const schedulerOpts = { homeDir: vsHomeOf(home), rootDir };
     const scheduler = cur.state === "firing" ? wakeState(schedulerOpts) : null;
     const workRecords = scheduler ? Object.values(scheduler.work) : [];
+    // K3 (H1): reconcile lane commitment ledgers against the verified post-restart build stamp
+    // BEFORE mutateAsync persists notifiedAt (and before reporting restart-done or waking leads),
+    // so a crash in that window does not skip recovery on the next tick.
+    if (cur.state === "firing" && willClose) {
+      const scopes = new Map();
+      const addScope = (team, lane) => {
+        const t = String(team ?? "").trim().toLowerCase();
+        const l = String(lane ?? "").trim().toLowerCase();
+        if (t && l) scopes.set(`${t}:${l}`, { team: t, lane: l });
+      };
+      addScope(cur.team, cur.lane);
+      for (const a of Object.values(cur.asked ?? {})) addScope(a?.team, a?.lane);
+      for (const l of leads ?? []) addScope(l?.team, l?.lane);
+      const vsHome = vsHomeOf(home);
+      for (const { team, lane } of scopes.values()) {
+        let hasLedger = false;
+        try { hasLedger = fs.existsSync(commitmentLedgerPath({ teamId: team, laneId: lane }, { rootDir: vsHome })); } catch {}
+        if (!hasLedger) continue;
+        try {
+          const rec = await reconcileRestartWithCommitments(
+            { ...cur, team, lane },
+            { homeDir: vsHome, stamp, nowMs: now() },
+          );
+          if (rec?.demoted?.length) {
+            log(`restart-request ${cur.id}: demoted ${rec.demoted.length} stale commitment(s) in ${team}/${lane}`);
+          }
+        } catch (e) {
+          log(`restart-request ${cur.id}: commitment reconcile failed for ${team}/${lane}: ${e?.message ?? e}`);
+        }
+      }
+    }
     const { req, actions, successor } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
       const req = doc.current;
@@ -1590,36 +1621,6 @@ export function createRestartRequestLoop({
     // launch is recorded, released once it launched, finished or was aborted.
     if (requestHoldsDrain(successor ?? req, now())) await holdDrain(successor ?? req);
     else await releaseDrain();
-    // K3 (H1): reconcile lane commitment ledgers against the verified post-restart build stamp
-    // before reporting restart-done or waking leads, so stale ready_to_try rows demote to building.
-    if (cur.state === "firing" && req && TERMINAL.has(req.state)) {
-      const scopes = new Map();
-      const addScope = (team, lane) => {
-        const t = String(team ?? "").trim().toLowerCase();
-        const l = String(lane ?? "").trim().toLowerCase();
-        if (t && l) scopes.set(`${t}:${l}`, { team: t, lane: l });
-      };
-      addScope(req.team, req.lane);
-      for (const a of Object.values(req.asked ?? {})) addScope(a?.team, a?.lane);
-      for (const l of leads ?? []) addScope(l?.team, l?.lane);
-      const vsHome = vsHomeOf(home);
-      for (const { team, lane } of scopes.values()) {
-        let hasLedger = false;
-        try { hasLedger = fs.existsSync(commitmentLedgerPath({ teamId: team, laneId: lane }, { rootDir: vsHome })); } catch {}
-        if (!hasLedger) continue;
-        try {
-          const rec = await reconcileRestartWithCommitments(
-            { ...req, team, lane },
-            { homeDir: vsHome, stamp, nowMs: now() },
-          );
-          if (rec?.demoted?.length) {
-            log(`restart-request ${req.id}: demoted ${rec.demoted.length} stale commitment(s) in ${team}/${lane}`);
-          }
-        } catch (e) {
-          log(`restart-request ${req.id}: commitment reconcile failed for ${team}/${lane}: ${e?.message ?? e}`);
-        }
-      }
-    }
     // Effects, after the state that caused them is on disk (an ask is never re-sent, a fire never repeated).
     const outcomes = {};
     const sentTo = new Set();

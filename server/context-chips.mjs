@@ -59,35 +59,48 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   const sections = [["## Active work", workLines], ...cmtSection, ["## Open workers", workerLines], ["## Recent vs log (oldest dropped first)", logLines], ...decSection];
   const render = () => [head, ...sections.flatMap(([t, l]) => ["", t, ...(l.length ? l : ["- none"])])].join("\n");
   let out = render();
-  // Shed the oldest log lines, then decisions, then workers, then commitments, then work, until it fits.
+  // Shed the oldest log lines, then decisions, then workers, then non-held commitments, then active work, then held commitments.
   const logSec = ["## Recent vs log (oldest dropped first)", logLines];
-  const cmtShed = cmtSection.length ? [cmtSection[0]] : [];
   const decShed = decSection.length ? [decSection[0]] : [];
-  for (const [, lines] of [logSec, ...decShed, ["## Open workers", workerLines], ...cmtShed, ["## Active work", workLines]]) {
+  for (const [, lines] of [logSec, ...decShed, ["## Open workers", workerLines]]) {
     while (out.length > maxChars && lines.length) { lines.shift(); out = render(); }
   }
+  while (out.length > maxChars && cmtLines.length) {
+    const idx = cmtLines.findIndex((l) => !/\/held\]/.test(l));
+    if (idx === -1) break;
+    cmtLines.splice(idx, 1);
+    out = render();
+  }
+  while (out.length > maxChars && workLines.length) { workLines.shift(); out = render(); }
+  while (out.length > maxChars && cmtLines.length) { cmtLines.shift(); out = render(); }
   return out.length > maxChars ? out.slice(0, maxChars) : out;
 }
 
-// Give the saved reply priority while preserving open/held commitments within budget.
-// Shed older log lines, inherited decisions, and workers before trimming commitments or work.
+// Give the saved reply priority while preserving held commitments over active work within budget.
 export function withSavedReply(chips, reply) {
   if (!reply) return chips;
   const lines = chips.split("\n");
   lines.splice(1, 0, "", "## Latest owner reply (quoted context)", "- " + JSON.stringify(clip(String(reply.text).replace(/[\x00-\x1f]/g, " "), 2000)));
-  for (const header of ["## Recent vs log", "## Inherited", "## Open workers", "## Open commitments", "## Active work"]) {
-    const first = lines.findIndex(line => line.startsWith(header)) + 1;
+  for (const spec of [
+    { header: "## Recent vs log" },
+    { header: "## Inherited" },
+    { header: "## Open workers" },
+    { header: "## Open commitments", skipHeld: true },
+    { header: "## Active work" },
+    { header: "## Open commitments", skipHeld: false },
+  ]) {
+    const first = lines.findIndex(line => line.startsWith(spec.header)) + 1;
     if (!first) continue;
-    if (header === "## Open commitments") {
+    if (spec.skipHeld !== undefined) {
       while (lines.join("\n").length > CHIPS_MAX_CHARS) {
         let end = first;
         while (lines[end]?.startsWith("- ")) end++;
         if (end === first) break;
-        let idx = -1;
-        for (let i = first; i < end; i++) {
-          if (!/\/held\]/.test(lines[i])) { idx = i; break; }
-        }
-        lines.splice(idx === -1 ? first : idx, 1);
+        const idx = spec.skipHeld
+          ? lines.slice(first, end).findIndex(l => !/\/held\]/.test(l))
+          : 0;
+        if (idx === -1) break;
+        lines.splice(first + idx, 1);
       }
       continue;
     }

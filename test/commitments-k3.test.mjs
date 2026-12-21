@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -27,6 +27,7 @@ import {
   withSavedReply,
 } from "../server/context-chips.mjs";
 import { createLeadHandoffCoordinator, laneChipsContext } from "../server/lead-handoff.mjs";
+import { reconcilePilotCommitments } from "../scripts/restart-runtime.mjs";
 
 function makeFixture(teamId = "vibesquad", laneId = "mod") {
   const rootDir = mkdtempSync(join(tmpdir(), "commitments-k3-"));
@@ -747,4 +748,257 @@ test("H1 integration (lead-handoff): handoff reconciles commitments before laneC
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;
   }
+});
+
+test("H2 regression (rn-9d36cd7141d8): demoted stale_revision clears sha so markReady cannot reuse old sha", async () => {
+  const { rootDir, scope, ledger } = makeFixture();
+  const { commitment: c } = await ledger.add({
+    kind: "bug",
+    title: "Stale revision item",
+    sourceMsgId: "msg-h2-stale",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(c.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  // Persist stale_revision state (revision: 2, buildRevision: 1, sha: rev1Sha)
+  const file = commitmentLedgerPath(scope, { rootDir });
+  const doc = JSON.parse(readFileSync(file, "utf8"));
+  doc.commitments[0].revision = 2;
+  writeFileSync(file, JSON.stringify(doc, null, 2), "utf8");
+
+  const rec = await reconcileCommitments(scope, {
+    rootDir,
+    currentStampCommit: "aaaaaaa1111111",
+  });
+  assert.equal(rec.demoted.length, 1);
+  assert.equal(rec.demoted[0].reason, "stale_revision");
+  const demoted = ledger.get(c.id);
+  assert.equal(demoted.state, "building");
+  assert.equal(demoted.sha, undefined, "stale_revision demotion must clear stored sha");
+
+  // Re-marking ready on revision 2 with rev 1's stamp without supplying a new sha must fail
+  await ledger.transition(c.id, "building");
+  const blocked = await ledger.markReady(c.id, {
+    buildRevision: 2,
+    currentStampCommit: "aaaaaaa1111111",
+  });
+  assert.equal(blocked.ready, false);
+  assert.equal(blocked.reason, "stamp_mismatch");
+
+  // Supplying a new sha matching the stamp succeeds
+  const ok = await ledger.markReady(c.id, {
+    buildRevision: 2,
+    sha: "aaaaaaa1111111",
+    currentStampCommit: "aaaaaaa1111111",
+  });
+  assert.equal(ok.ready, true);
+});
+
+test("M1 regression (rn-9d36cd7141d8): unsettled W1 pending reply does not create commitments even if also in acceptedMessages", async () => {
+  const { rootDir, scope, ledger } = makeFixture();
+  const replyDir = join(rootDir, "owner-replies");
+  mkdirSync(replyDir, { recursive: true });
+  const gen = "22222222-3333-4444-5555-666666666666";
+  writeFileSync(
+    join(replyDir, "vibesquad.mod.json"),
+    JSON.stringify({
+      gen,
+      seq: 1,
+      targets: [],
+      pending: {
+        id: "rn-lead-1",
+        nonce: "nonce-pending-2",
+        offset: 0,
+        target: { id: "rn-lead-1", ack: 1 },
+        reply: { seq: 1, agentId: "rn-lead-1", text: "Unsettled pending text" },
+      },
+    }),
+    "utf8",
+  );
+
+  const pendingSourceMsgId = `${gen}:1`;
+  const rec = await reconcileCommitments(scope, {
+    rootDir,
+    currentStampCommit: "aaaaaaa1111111",
+    acceptedMessages: [pendingSourceMsgId],
+    replayedItems: [
+      { kind: "bug", title: "Should NOT be created", sourceMsgId: pendingSourceMsgId, sourceIndex: 0 },
+    ],
+  });
+  assert.equal(rec.added.length, 0);
+  assert.equal(ledger.list({ sourceMsgId: pendingSourceMsgId }).length, 0);
+});
+
+test("M2 regression (rn-9d36cd7141d8): reconcileCommitments demotes persisted rows with buildRevision > revision cleanly", async () => {
+  const { rootDir, scope, ledger } = makeFixture();
+  const file = commitmentLedgerPath(scope, { rootDir });
+  mkdirSync(join(rootDir, "commitments", "vibesquad"), { recursive: true });
+  const nowIso = "2026-12-21T02:00:00.000Z";
+  writeFileSync(
+    file,
+    JSON.stringify({
+      schemaVersion: 1,
+      teamId: "vibesquad",
+      laneId: "mod",
+      updatedAt: nowIso,
+      commitments: [
+        {
+          id: "cmt_m2gt_000001",
+          kind: "bug",
+          title: "Corrupt buildRevision > revision",
+          state: "ready_to_try",
+          revision: 1,
+          buildRevision: 2,
+          sha: "aaaaaaa1111111",
+          sourceMsgId: "msg-m2-gt",
+          sourceIndex: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  assert.throws(
+    () => readLedger(scope, { rootDir }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.CORRUPT,
+  );
+
+  const rec = await reconcileCommitments(scope, {
+    rootDir,
+    currentStampCommit: "aaaaaaa1111111",
+  });
+  assert.equal(rec.demoted.length, 1);
+  assert.equal(rec.demoted[0].reason, "stale_revision");
+  const recovered = ledger.get("cmt_m2gt_000001");
+  assert.equal(recovered.state, "building");
+  assert.equal(recovered.buildRevision, 0);
+  assert.equal(recovered.sha, undefined);
+});
+
+test("M3 regression (rn-9d36cd7141d8): withSavedReply drops active work before held commitments", () => {
+  const commitments = [
+    {
+      id: "cmt_m3_held_1",
+      kind: "work",
+      state: "held",
+      revision: 1,
+      buildRevision: 0,
+      title: "Held commitment must survive over active work",
+      waitReason: "owner pick",
+    },
+  ];
+  const work = Array.from({ length: 8 }, (_, i) => ({
+    workId: `work-m3-${i}`,
+    promiseRef: `p-${i}`,
+    nextAction: "Trim active work before held commitments ".repeat(6),
+  }));
+  const chips = buildContextChips({ laneId: "mod", commitments, work });
+  assert.match(chips, /cmt_m3_held_1/);
+  const withReply = withSavedReply(chips, { text: "Owner reply ".repeat(160) });
+  assert.ok(withReply.length <= CHIPS_MAX_CHARS);
+  assert.match(withReply, /cmt_m3_held_1/, "held commitment must not be dropped before active work");
+});
+
+test("H1 regression (rn-9d36cd7141d8): reconcilePilotCommitments demotes stale ready_to_try before reprimePilotLeads", async () => {
+  const home = mkdtempSync(join(tmpdir(), "commitments-h1-runtime-"));
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: home });
+  const { commitment: cReady } = await ledger.add({
+    kind: "bug",
+    title: "Stale before restart-runtime reprime",
+    sourceMsgId: "msg-h1-rt",
+    sourceIndex: 0,
+  });
+  await ledger.transition(cReady.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(cReady.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  const result = { steps: [], resumedAgents: [{ id: "lead-1", ok: true }], resumeFailed: [] };
+  const step = (name, data) => result.steps.push({ name, data });
+  const agents = [{ id: "lead-1", labels: { team: "vibesquad", lane: "mod", role: "lead" } }];
+  await reconcilePilotCommitments(
+    {},
+    { now: () => Date.now(), stampOf: () => ({ commit: "ddddddd4444444" }) },
+    result,
+    step,
+    agents,
+    { baseHome: home },
+  );
+  assert.equal(ledger.get(cReady.id).state, "building");
+  assert.equal(result.reconciledCommitments?.[0]?.demoted, 1);
+});
+
+test("H1 regression (rn-9d36cd7141d8): restart-request reconciles commitments BEFORE persisting notifiedAt", async () => {
+  const home = mkdtempSync(join(tmpdir(), "commitments-h1-notified-"));
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: home });
+  const { commitment: cReady } = await ledger.add({
+    kind: "bug",
+    title: "Old-stamp ready item",
+    sourceMsgId: "msg-h1-notified",
+    sourceIndex: 0,
+  });
+  await ledger.transition(cReady.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(cReady.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  const T0 = Date.parse("2026-12-21T02:00:00.000Z");
+  let now = T0;
+  let currentStamp = { commit: "aaaaaaa1111111" };
+  const TEAMS = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "mod", name: "Mod" }] }];
+  const LEAD = { id: "rn-mod-1", status: "idle", title: "★ MOD ord1", labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1" } };
+
+  createRestartRequest(home, {
+    tip: "ddddddd4444444",
+    requestedBy: "owner",
+    team: "vibesquad",
+    lane: "mod",
+    needs: "server-restart",
+    urgent: true,
+    now: T0,
+    stamp: currentStamp,
+  });
+
+  let stateWhenNotifiedAtWritten = null;
+  const reqFile = join(home, "restart-request.json");
+  const loop = createRestartRequestLoop({
+    home,
+    teams: () => TEAMS,
+    now: () => ++now,
+    listAgents: async () => [LEAD],
+    heldList: async () => ({ ids: [], work: {} }),
+    runVs: async (args) => {
+      if (args.some((a) => typeof a === "string" && a.includes("restart-done"))) {
+        const doc = JSON.parse(readFileSync(reqFile, "utf8"));
+        assert.ok(doc.current?.notifiedAt, "notifiedAt should be persisted before sending restart-done");
+        stateWhenNotifiedAtWritten = ledger.get(cReady.id).state;
+      }
+      return { ok: true };
+    },
+    sync: async () => ({ ok: true, commit: "ddddddd4444444", built: false }),
+    fire: async () => ({ ok: true, out: "fired" }),
+    stampOf: () => currentStamp,
+  });
+
+  await loop.tick();
+  assert.equal(readRestartRequest(home).state, "firing");
+
+  now = T0 + 30_000;
+  currentStamp = { commit: "ddddddd4444444" };
+  writeFileSync(
+    join(home, "restart-2026-12-21T02-00-30-000Z.json"),
+    JSON.stringify({ ok: true, startedAt: new Date(T0 + 5000).toISOString(), finishedAt: new Date(now).toISOString() }),
+    "utf8",
+  );
+
+  await loop.tick();
+  const finalReq = readRestartRequest(home);
+  assert.equal(finalReq.state, "done");
+  assert.equal(stateWhenNotifiedAtWritten, "building");
+  assert.equal(ledger.get(cReady.id).state, "building");
+  assert.ok(
+    Date.parse(ledger.get(cReady.id).updatedAt) < Date.parse(finalReq.notifiedAt),
+    "ledger reconciliation must complete strictly before notifiedAt is persisted",
+  );
 });

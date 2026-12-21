@@ -177,7 +177,11 @@ function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   normalizeText(record.title, "title", MAX_TITLE_LENGTH, { required: true });
   if (!COMMITMENT_STATES.includes(record.state)) fail("Invalid commitment state");
   if (!Number.isSafeInteger(record.revision) || record.revision < 1) fail("Invalid commitment revision");
-  if (!Number.isSafeInteger(record.buildRevision) || record.buildRevision < 0 || record.buildRevision > record.revision) {
+  if (
+    !Number.isSafeInteger(record.buildRevision)
+    || record.buildRevision < 0
+    || (!allowRecoverableReady && record.buildRevision > record.revision)
+  ) {
     fail("Invalid commitment buildRevision");
   }
   normalizeText(record.sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
@@ -859,6 +863,9 @@ export async function reconcileCommitments(scope, opts = {}) {
       : (Number.isSafeInteger(pendingReply?.seq)
           ? (receipt?.gen ? `${receipt.gen}:${pendingReply.seq}` : String(pendingReply.seq))
           : null);
+  if (pendingSourceMsgId) {
+    acceptedIds.delete(pendingSourceMsgId);
+  }
 
   const res = await mutateLedger(scope, { ...opts, allowRecoverableReady: true }, (doc, { now, nowMs }) => {
     let dirty = false;
@@ -874,7 +881,7 @@ export async function reconcileCommitments(scope, opts = {}) {
 
     const existingIds = new Set(doc.commitments.map((c) => c.id));
     for (const item of normalizedReplay) {
-      if (pendingSourceMsgId && item.sourceMsgId === pendingSourceMsgId && !acceptedIds.has(item.sourceMsgId)) {
+      if (pendingSourceMsgId && item.sourceMsgId === pendingSourceMsgId) {
         continue;
       }
       if (preExistingSourceMsgIds.has(item.sourceMsgId)) {
@@ -930,12 +937,23 @@ export async function reconcileCommitments(scope, opts = {}) {
         }
         if (reason) {
           record.state = "building";
+          if (reason === "stale_revision" || reason === "build_incomplete") {
+            delete record.sha;
+          }
+          if (record.buildRevision > record.revision) {
+            record.buildRevision = 0;
+          }
           record.updatedAt = now;
           dirty = true;
           demoted.push({ id: record.id, from: "ready_to_try", to: "building", reason });
         } else {
           ready.push(structuredClone(record));
         }
+      } else if (record.buildRevision > record.revision) {
+        record.buildRevision = 0;
+        delete record.sha;
+        record.updatedAt = now;
+        dirty = true;
       }
     }
 
