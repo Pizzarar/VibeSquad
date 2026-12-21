@@ -355,3 +355,66 @@ test("live activity matches the latest lane log under its registered @code", asy
   assert.match(markup, /Latest handle activity/);
   assert.doesNotMatch(markup, /Older (id|alias) activity/);
 });
+
+test("live lane with 0 workers shows inspector, error details, and Open lane link when selected", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const opened = [];
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  const lanes = [
+    { lane: { id: "bk-a-t2" }, members: [{ kind: "worker", agent: { title: "Worker 7", status: "error", lastError: "Timed out waiting on build" } }] },
+    { lane: { id: "idle-lane" }, members: [] },
+  ];
+  const props = {
+    owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] },
+    feed: { status: { projects: {}, work: [] } }, laneLabel: (_p, l) => l,
+    selected: key, setSelected: () => {},
+    onOpenLane: (projectId, laneId) => opened.push([projectId, laneId]),
+    awakeViews: [{ team: { id: "studio", lanes: lanes.map(({ lane }) => lane) }, lanes }],
+    projectLogs: {},
+  };
+  // Note: when project is set, liveLaneRows reads from views (useSyncExternalStore), so test with project: null & awakeViews
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ ...props, project: null, projectLabel: id => id }));
+  assert.match(markup, /data-testid="shell-v2-live-lane-inspector"/);
+  assert.match(markup, /Worker 7: Timed out waiting on build/);
+  assert.match(markup, /Status: Error.*0 workers in flight/);
+  assert.match(markup, /data-testid="shell-v2-live-lane-open"[^>]*>Open lane</);
+
+  // Also verify Today/Spend footer is hidden when 0 Promises exist and no Today/Spend data exists
+  assert.doesNotMatch(markup, /shell-v2-track-spend/);
+  assert.doesNotMatch(markup, /Per-agent spend unavailable/);
+
+  // Verify Open lane link triggers onOpenLane without requiring a second <button>
+  const findNodes = (node, pred) => {
+    if (!node || typeof node !== "object") return [];
+    const hits = pred(node) ? [node] : [];
+    const kids = node.props?.children;
+    if (kids !== undefined) for (const child of Children.toArray(kids)) hits.push(...findNodes(child, pred));
+    return hits;
+  };
+  const tree = ShellV2PromiseTrack({ ...props, project: null, projectLabel: id => id });
+  const openLink = findNodes(tree, node => node.props?.["data-testid"] === "shell-v2-live-lane-open")[0];
+  assert.ok(openLink);
+  openLink.props.onClick({ preventDefault: () => {} });
+  assert.deepEqual(opened, [["studio", "bk-a-t2"]]);
+});
+
+test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/Spend data exists", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const baseProps = {
+    owner: true, project: null, pending: { rows: [] },
+    laneLabel: (_p, l) => l, projectLabel: id => id,
+    awakeViews: [{ team: { id: "studio", lanes: [{ id: "build" }] }, lanes: [{ lane: { id: "build" }, members: [] }] }],
+    projectLogs: {},
+  };
+  const noData = renderToStaticMarkup(ShellV2PromiseTrack({ ...baseProps, feed: { status: { projects: {}, work: [] } } }));
+  assert.doesNotMatch(noData, /shell-v2-track-spend/);
+  assert.doesNotMatch(noData, /Per-agent spend unavailable/);
+
+  const withSlots = renderToStaticMarkup(ShellV2PromiseTrack({
+    ...baseProps,
+    feed: { status: { projects: {}, work: [{ workId: "w1", project: "studio", lane: "build", state: "queued" }] } },
+  }));
+  assert.match(withSlots, /shell-v2-track-spend/);
+  assert.match(withSlots, /Per-agent spend unavailable/);
+});

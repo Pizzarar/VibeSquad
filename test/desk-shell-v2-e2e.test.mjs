@@ -200,6 +200,12 @@ for (const theme of ["dark", "light"]) {
         await emptyTrack.locator(".shell-v2-track-heading").getByText("Live", { exact: true }).waitFor();
         assert.equal(await emptyTrack.getByRole("region", { name: "Exploring" }).count(), 0);
         assert.equal(await emptyTrack.getByTestId("shell-v2-promise-slot").count(), 0);
+        assert.equal(await emptyTrack.locator(".shell-v2-track-spend").count(), 0);
+        assert.equal(await emptyTrack.getByText("Per-agent spend unavailable").count(), 0);
+        const idleLane = emptyTrack.locator('[data-testid="shell-v2-live-lane"][data-state="Idle"]').first();
+        await idleLane.getByRole("button").click();
+        await idleLane.getByTestId("shell-v2-live-lane-inspector").waitFor();
+        await idleLane.getByTestId("shell-v2-live-lane-open").waitFor();
         await checkSpend("—");
         await shot("v2-empty");
 
