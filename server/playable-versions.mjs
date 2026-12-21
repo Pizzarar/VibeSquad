@@ -159,7 +159,9 @@ function setPin(store, next) {
   const now = new Date().toISOString();
   // A build that went missing during judging must still be possible to leave.
   if (previous) recordPlayed(session, requireVersion(store, previous), now);
-  session.previousPinnedVersionId = next ? (previous ?? null) : null;
+  session.previousPinnedVersionId = next
+    ? (previous && findVersion(store, previous)?.status === "ready" ? previous : null)
+    : null;
   session.pinnedVersionId = next;
   session.pinnedAt = next ? now : null;
   session.pinnedTryOpId = null;
@@ -199,6 +201,9 @@ export function pruneVersion(project, versionId, opts, heldLock = null) {
     const version = findVersion(store, versionId);
     if (!version) return null;
     version.status = "pruned";
+    if (store.session.previousPinnedVersionId === versionId) {
+      store.session.previousPinnedVersionId = null;
+    }
     store.session.incomingVersionIds = store.session.incomingVersionIds.filter(id => id !== versionId);
     return structuredClone(version);
   }, heldLock);
@@ -256,11 +261,17 @@ export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryO
       const cleanTryKey = typeof tryKey === "string" && tryKey.trim() ? tryKey.trim() : null;
       const newTryOpId = cleanTryOpId ?? `try_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
       const currentPinned = store.session.pinnedVersionId ?? null;
+      const currentReadyPinned = currentPinned && findVersion(store, currentPinned)?.status === "ready"
+        ? currentPinned
+        : null;
       let previousPinnedVersionId;
       let session;
       if (currentPinned === version.versionId) {
         if (store.session.pinnedTryOpId) {
-          const preserved = store.session.previousPinnedVersionId ?? null;
+          const rawPreserved = store.session.previousPinnedVersionId ?? null;
+          const preserved = rawPreserved && findVersion(store, rawPreserved)?.status === "ready"
+            ? rawPreserved
+            : null;
           previousPinnedVersionId = preserved === version.versionId
             ? version.versionId
             : (preserved ?? null);
@@ -286,7 +297,7 @@ export function pinJudgingSessionGuarded(project, versionId, { guard, wrap, tryO
         }
         session = store.session;
       } else {
-        previousPinnedVersionId = currentPinned;
+        previousPinnedVersionId = currentReadyPinned;
         session = setPin(store, version.versionId);
         session.pinnedTryOpId = newTryOpId;
         session.pinnedTryKey = cleanTryKey;

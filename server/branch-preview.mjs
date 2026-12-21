@@ -261,6 +261,9 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     }
   }
   if (prior?.scratch || running) await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing: true });
+  if (prior?.versionId && !shasMatch(prior.pinnedSha, sha)) {
+    await pruneVersion(project, prior.versionId, registerOpts ?? (home ? { homeDir: home } : {}));
+  }
   const unit = previewSlug(ref);
   const sc = createLocalScratch({ root, project, unit, branch: ref, repoRoot });
   assertManagedScratchPath(sc.path, root);
@@ -522,20 +525,41 @@ function requireReadyCommitment({ teamId, laneId, commitmentId, home }) {
  * K5 Try action: "Use for me" — pin the commitment's branch preview version for the owner without touching master.
  */
 export async function useCommitmentForMe(opts = {}) {
-  const commitment = requireReadyCommitment({
-    teamId: opts.teamId,
-    laneId: opts.laneId,
-    commitmentId: opts.commitmentId,
-    home: opts.home,
-  });
   const project = opts.project ?? opts.teamId;
-  return withPreviewTryLock(
-    project,
-    commitment.previewRef,
-    opts.home,
-    // Refresh owns this lock through teardown, build and publication. Hold it across preview selection
-    // and the judging pin as well, so Try cannot select the outgoing version mid-refresh.
-    () => withPreviewLock(project, commitment.previewRef, opts.home, () => _useCommitmentForMe(opts)),
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const commitment = requireReadyCommitment({
+      teamId: opts.teamId,
+      laneId: opts.laneId,
+      commitmentId: opts.commitmentId,
+      home: opts.home,
+    });
+    const lockedRef = commitment.previewRef;
+    const outcome = await withPreviewTryLock(
+      project,
+      lockedRef,
+      opts.home,
+      // Refresh owns this lock through teardown, build and publication. Hold it across preview selection
+      // and the judging pin as well, so Try cannot select the outgoing version mid-refresh.
+      () => withPreviewLock(project, lockedRef, opts.home, async () => {
+        const current = requireReadyCommitment({
+          teamId: opts.teamId,
+          laneId: opts.laneId,
+          commitmentId: opts.commitmentId,
+          home: opts.home,
+        });
+        if (current.previewRef !== lockedRef) {
+          return { retry: true };
+        }
+        return { retry: false, result: await _useCommitmentForMe(opts) };
+      }),
+    );
+    if (!outcome.retry) return outcome.result;
+  }
+  throw new CommitmentError(
+    `Commitment ${opts.commitmentId} previewRef changed repeatedly while acquiring preview lock`,
+    COMMITMENT_ERROR_CODES.REVISION_MISMATCH,
+    409,
+    { id: opts.commitmentId },
   );
 }
 
