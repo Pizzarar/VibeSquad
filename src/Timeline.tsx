@@ -9,6 +9,7 @@ import { retrySend } from "./paseo";
 import { DEMO } from "./demoFlag";
 import { isRunnerId, runnerFetchTimeline, runnerHandle } from "./runnerBridge";
 import { createRefreshScheduler } from "./timelineRefresh";
+import { UtilityIcon } from "./utilityIcons";
 
 /** The agent's timeline handle: refetch over the VS runner routes, live updates from the runner event stream. */
 type AgentHandle = { timeline: { refetch(opts?: any): Promise<any>; subscribe(cb: (ev: any) => void): any } };
@@ -970,6 +971,7 @@ function SubAgentBody({ agentId, subagentKey, d }: { agentId: string; subagentKe
 // ─── CopyButton helper ────────────────────────────────────────────────────────
 
 function CopyMsgButton({ text }: { text: string }) {
+  const boring = useBoringTimeline();
   const [copied, setCopied] = useState(false);
   const copy = () => {
     navigator.clipboard.writeText(text).catch(() => {});
@@ -978,7 +980,7 @@ function CopyMsgButton({ text }: { text: string }) {
   };
   return (
     <button data-testid="tl-copy-msg-btn" className="tl-park-btn" onClick={copy}>
-      {copied ? "✓ Copied" : "📋 Copy"}
+      {copied ? "✓ Copied" : <>{boring ? <UtilityIcon kind="copy" /> : "📋"} Copy</>}
     </button>
   );
 }
@@ -1089,7 +1091,7 @@ export function TimelineItem({
   if (isCompaction(it) || (it.type === "notification" && typeof it.message === "string" && it.message.includes("compacted"))) {
     return (
       <div data-testid="tl-compaction-row" className="tl tl-compaction">
-        ✂ Context compacted{(it.summary || it.detail) ? ` — ${it.summary ?? it.detail}` : ""}
+        {boring ? <UtilityIcon kind="compact" /> : "✂"} Context compacted{(it.summary || it.detail) ? ` — ${it.summary ?? it.detail}` : ""}
       </div>
     );
   }
@@ -1119,10 +1121,10 @@ export function TimelineItem({
               {sent.chips.map((c, i) =>
                 c.path && repoPathFor(agentId, c.path) ? (
                   <button key={i} className="chip file-chip" data-testid="tl-file-chip" {...actionAttrs(parseLiteral(c.path, getAgentCwd(agentId)), getAgentCwd(agentId))} title={c.path} onClick={(ev) => { ev.stopPropagation(); openFileTarget({ path: repoPathFor(agentId, c.path!)!, line: null, isDir: false }); }}>
-                    📄 {c.name}
+                    {boring ? <UtilityIcon kind="file" /> : "📄"} {c.name}
                   </button>
                 ) : (
-                  <span key={i} className="chip file-chip" data-testid="tl-file-chip">📄 {c.name}</span>
+                  <span key={i} className="chip file-chip" data-testid="tl-file-chip">{boring ? <UtilityIcon kind="file" /> : "📄"} {c.name}</span>
                 ),
               )}
             </div>
@@ -1131,7 +1133,7 @@ export function TimelineItem({
             <CopyMsgButton text={clean} />
             {onParkText && clean.trim() && (
               <button className="tl-park-btn" title="Park message lines in Idea Inbox (0 tokens)" onClick={() => onParkText(clean)}>
-                📥 Park in Inbox
+                {boring ? <UtilityIcon kind="park" /> : "📥"} Park in Inbox
               </button>
             )}
           </div>}
@@ -1157,7 +1159,7 @@ export function TimelineItem({
             {selected && <CopyMsgButton text={it.text ?? ""} />}
             {selected && onParkText && typeof it.text === "string" && it.text.trim() && (
               <button className="tl-park-btn" title="Park message lines in Idea Inbox (0 tokens)" onClick={() => onParkText(it.text)}>
-                📥 Park in Inbox
+                {boring ? <UtilityIcon kind="park" /> : "📥"} Park in Inbox
               </button>
             )}
           </div>}
@@ -1217,7 +1219,7 @@ export function TimelineItem({
           >
             <div className="tl-sub-summary">
               <span className="tl-cursor">{expanded ? "▾" : "▸"}</span>{" "}
-              <b>◈ sub-agent</b> {d.subAgentType ? `[${d.subAgentType}] ` : ""}
+              <b>{boring ? <UtilityIcon kind="subagent" /> : "◈"} sub-agent</b> {d.subAgentType ? `[${d.subAgentType}] ` : ""}
               {summary} <span className="muted">· {it.status}</span>
             </div>
             {failed && errText && <div className="tl-sub-err">{errText}</div>}

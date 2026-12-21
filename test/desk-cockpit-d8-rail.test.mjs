@@ -44,7 +44,7 @@ test("project creation opens from the cockpit rail and Home for owners", { timeo
     assert.equal(await create.getAttribute("data-testid"), "shell-v2-new-project-btn");
     assert.equal(await create.getAttribute("title"), "New project");
     assert.equal(await create.getAttribute("aria-haspopup"), "dialog");
-    assert.equal(await create.textContent(), "+ New project");
+    assert.equal(await create.textContent(), "New project");
     await create.focus();
     await page.keyboard.press("Enter");
     const modal = page.getByTestId("new-squad-name");
@@ -56,7 +56,7 @@ test("project creation opens from the cockpit rail and Home for owners", { timeo
     await page.keyboard.press("Escape");
     await modal.waitFor({ state: "detached" });
     await page.goto(baseUrl + "/?demo=1&view=home");
-    await page.getByRole("button", { name: "+ New project", exact: true }).click();
+    await page.getByRole("button", { name: "New project", exact: true }).click();
     await modal.waitFor();
 
     const { page: reader } = await openCockpit("read-only");
@@ -303,7 +303,7 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     assert.equal(await rail.locator(".shell-v2-rail-folder[data-asleep]").evaluate(el => getComputedStyle(el).borderTopStyle), "dashed");
 
     const create = rail.getByTestId("shell-v2-new-project-btn");
-    assert.equal(await create.textContent(), "+ New project");
+    assert.equal(await create.textContent(), "New project");
     assert.equal(await create.getAttribute("aria-haspopup"), "dialog");
     const badge = active.locator(".shell-v2-rail-badge");
     assert.ok(Number(await badge.textContent()) >= 1);

@@ -6,6 +6,7 @@ import { useTheme } from "./useBotFace";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
 import { nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
+import { UtilityIcon } from "./utilityIcons";
 import "./shellV2ProjectRail.css";
 
 // Pixel marks from the final cockpit mock. Other projects use a rail-local initial.
@@ -333,7 +334,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
       <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
         {onNewProject && <button type="button" className="shell-v2-rail-new-project" title="New project"
           aria-label="New project" aria-haspopup="dialog" data-testid="shell-v2-new-project-btn"
-          onClick={onNewProject}>+ New project</button>}
+          onClick={onNewProject}><UtilityIcon kind="new-project" /><span>New project</span></button>}
         {canEdit && <button type="button" onClick={() => openDialog({ kind: "create" })}>+ New folder</button>}
         {canEdit && <RailDecide count={decideCount} />}
         <details ref={phoneHint}

@@ -59,7 +59,7 @@ test("relay resolveStaticTarget serves both 1x and 2x Block C icon filenames", (
   assert.equal(resolveStaticTarget("/ui/station-icons-c/@bad.png", STATIC).status, 404);
 });
 
-test("Normal-mode controls wire Block C UtilityIcon without touching Timeline or oneChat", () => {
+test("Normal-mode controls wire Block C UtilityIcon", () => {
   const bar = read("src/BoringComposerBar.tsx");
   for (const kind of ["attach", "secret", "guest", "park", "stop", "interrupt"]) {
     assert.match(bar, new RegExp(`<UtilityIcon kind="${kind}"`), `BoringComposerBar missing ${kind}`);

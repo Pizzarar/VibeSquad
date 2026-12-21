@@ -100,7 +100,7 @@ stub("ui.mjs", `export const StatusDot = function StatusDot() { return null; }; 
 const stationSource = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringStationBar.tsx"), "utf8");
 writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.stringify(reactUrl)};\n`
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
-    .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"'));
+    .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"').replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);

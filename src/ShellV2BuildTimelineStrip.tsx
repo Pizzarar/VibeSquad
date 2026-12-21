@@ -6,6 +6,7 @@ import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logi
 import { rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
+import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
 
@@ -275,7 +276,7 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
           {!model.loading && model.building > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
         {gatedCount > 0 && <button type="button" className="shell-v2-build-gated-chip" onClick={onOpenDecide}>
-          <span aria-hidden="true">⚠</span> {gatedCount} gated <span aria-hidden="true">→</span> Decide
+          <UtilityIcon kind="warn" /> {gatedCount} gated <span aria-hidden="true">→</span> Decide
         </button>}
         {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
       </div>

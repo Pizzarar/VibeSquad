@@ -1492,11 +1492,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
                   if (backId) { const v = allViews.find((x) => boringSelectionForAgent(x, backId)); if (v) return openAgentIn(v, backId); }
                   setSelectedLaneId(null);
                 }}>
-                  ◫ Back to split
+                  <span className="boring-split-text"><UtilityIcon kind="split" /><span className="boring-split-space">{" "}</span><span className="boring-action-label">Back to split</span></span>
                 </button>
               ) : (
                 <button type="button" className={`boring-switch-pill ${panes.split ? "on" : ""}`} data-testid="boring-split-toggle" aria-label={panes.split ? "Unsplit" : "Split"} aria-pressed={panes.split} title="Split the chat into two panes (Shift+click an agent to open it on the right)" onClick={() => { if (!panes.split && !panes.leftActiveId && agent) openAgent(agent.id); if (panes.split) collapseSplit("active"); else toggleSplit(); }}>
-                  <span className="boring-split-text"><span aria-hidden="true">◫</span><span className="boring-split-space">{" "}</span><span className="boring-action-label">{panes.split ? "Unsplit" : "Split"}</span></span>
+                  <span className="boring-split-text"><UtilityIcon kind="split" /><span className="boring-split-space">{" "}</span><span className="boring-action-label">{panes.split ? "Unsplit" : "Split"}</span></span>
                 </button>
               )
             )}

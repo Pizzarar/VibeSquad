@@ -45,7 +45,7 @@ for (const theme of ["dark", "light"]) {
         settings: station.getByTestId("boring-settings-btn"),
         projects: button(station, "Projects"),
         folderCreation: button(home, "+ New folder"),
-        newProject: button(home, "+ New project"),
+        newProject: button(home, "New project"),
       };
       for (const [job, target] of Object.entries(checklist)) assert.ok(await target.isVisible(), job);
       assert.equal(await station.getByTestId("boring-station-relay").count(), 1);

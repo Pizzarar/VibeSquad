@@ -17,6 +17,7 @@ import { mainView } from "./projectOrder";
 import { knownFolderNames, projectOrder } from "./projectOrderActions";
 import { MainMarker } from "./MainMarker";
 import { isThrowawayLane } from "../server/lane-pure.mjs";
+import { UtilityIcon } from "./utilityIcons";
 import "./boringHome.css";
 
 type Props = {
@@ -398,7 +399,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       <div className="home-header">
         <h2 id="home-projects">Projects</h2>
         <button type="button" className="home-action" disabled={pending} onClick={createFolder}>+ New folder</button>
-        {onNewProject && <button type="button" id="home-new-project" className="home-action" onClick={onNewProject}>+ New project</button>}
+        {onNewProject && <button type="button" id="home-new-project" className="home-action" aria-label="New project" onClick={onNewProject}><UtilityIcon kind="new-project" /><span>New project</span></button>}
       </div>
       {error && !removing && <p className="home-message" role="alert">{error}</p>}
       {(main || allActive.length > 0) && <div className="home-columns">

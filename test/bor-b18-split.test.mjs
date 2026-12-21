@@ -1,5 +1,5 @@
 // B18e (@bor, idea-1085 = @bug 1075 UX m1/m2):
-// - m1: "◫ Back to split" button over full-screen dormant card restores parked split without collapsing it.
+// - m1: "Back to split" button over full-screen dormant card restores parked split without collapsing it.
 // - m2: Shift+click on dormant Bugs/Desk project card while split opens B17's right-pane card (clearing right tab if needed) without collapsing split.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -17,7 +17,7 @@ test("B18e static: Back to split pill, clearRightPane, Shift+click dormant Desk/
   const panes = read("src", "panes.ts");
   assert.match(panes, /export function clearRightPane\(\)/);
   assert.match(ade, /dormantSlot && panes\.split/);
-  assert.ok(ade.includes("◫ Back to split"), "Back to split label present");
+  assert.ok(ade.includes("Back to split"), "Back to split label present");
   assert.match(ade, /openRightSlotCard/);
   assert.match(ade, /clearRightPane\(\)/);
 });
@@ -87,7 +87,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
   await withBrowserSession(
     { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
-      // 1) m1: both panes open -> plain click dormant Bugs -> "◫ Back to split" -> click restores both panes intact
+      // 1) m1: both panes open -> plain click dormant Bugs -> "Back to split" -> click restores both panes intact
       {
         const { ctx, page } = await openSplitApp({ openPage, step }, baseUrl, 1280, 720, "dark", "b18e-m1-both-panes");
         await step("m1 (both panes): Back to split restores left and right agents", async () => {
@@ -99,13 +99,13 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
           const rightBefore = await rightHdr.getAttribute("data-agent-id");
           assert.ok(leftBefore && rightBefore && leftBefore !== rightBefore, `both panes open: ${leftBefore} vs ${rightBefore}`);
 
-          // Plain click dormant Bugs -> full-screen dormant card with "◫ Back to split"
+          // Plain click dormant Bugs -> full-screen dormant card with "Back to split"
           await openCore(page, "bugs");
           await page.locator('[data-testid="boring-empty-card"]').waitFor();
           await page.locator('[data-testid="boring-chat-split"]').waitFor({ state: "detached" });
           assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 0, "m1: full-screen dormant card replaces split view");
           const btn = page.locator('[data-testid="boring-split-toggle"]');
-          assert.equal((await btn.innerText()).trim(), "◫ Back to split", "m1: button reads Back to split");
+          assert.equal((await btn.innerText()).trim(), "Back to split", "m1: button reads Back to split");
           assert.equal(await btn.getAttribute("aria-pressed"), "false", "m1: Back to split is not aria-pressed=true");
 
           // Click Back to split -> restores BOTH panes intact
@@ -115,7 +115,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
           await page.locator('[data-testid="boring-pane-right"] [data-testid="boring-agent-header"]').waitFor();
           assert.equal(await page.locator('[data-testid="boring-pane-left"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id"), leftBefore, "m1: left pane restored");
           assert.equal(await page.locator('[data-testid="boring-pane-right"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id"), rightBefore, "m1: right pane restored");
-          assert.equal((await btn.innerText()).trim(), "◫ Unsplit", "m1: toggle returns to Unsplit");
+          assert.equal((await btn.innerText()).trim(), "Unsplit", "m1: toggle returns to Unsplit");
           assert.equal(await btn.getAttribute("aria-pressed"), "true", "m1: toggle aria-pressed=true again");
         });
         await step("b18e-m1-both-panes: context.close", () => ctx.close());
@@ -137,7 +137,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
           await openCore(page, "overlord");
           await page.locator('[data-testid="boring-empty-card"]').waitFor();
           const btn = page.locator('[data-testid="boring-split-toggle"]');
-          assert.equal((await btn.innerText()).trim(), "◫ Back to split");
+          assert.equal((await btn.innerText()).trim(), "Back to split");
           await btn.click();
           await page.locator('[data-testid="boring-chat-split"]').waitFor();
           await page.locator('[data-testid="boring-pane-left"] [data-testid="boring-agent-header"]').waitFor();

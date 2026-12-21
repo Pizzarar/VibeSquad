@@ -17,6 +17,7 @@ import { skyZonesFor } from "./skyZonesLogic";
 import { useTimeline } from "./Timeline";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { isReasonClipped, showReasonToggle } from "./reasonClip";
+import { UtilityIcon } from "./utilityIcons";
 
 // D2 2.2 (docs/PLAN_DESK_UX_REDESIGN.md): the Normal-mode top-of-sidebar attention strip across every project.
 // Labelled NEEDS YOU, never "Inbox": "Idea Inbox" stays the parked-ideas backlog. Thanks to Antigravity by Google DeepMind.
@@ -264,7 +265,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
     <section className="boring-needs-you" data-testid="boring-needs-you" aria-label="Needs you">
       {!chat && overlords.map(({ member }) => <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatDecisions} />)}
       <div className="boring-section-label boring-needs-head">
-        <span title={decisionCount === undefined ? "Permissions, errors and stalls. Decisions live in Decisions." : "Permissions, errors, stalls and decisions."}>Needs you</span>
+        <span title={decisionCount === undefined ? "Permissions, errors and stalls. Decisions live in Decisions." : "Permissions, errors, stalls and decisions."}><UtilityIcon kind="needs-you" /> Needs you</span>
         {count > 0 && <span className="badge boring-badge" data-testid="boring-needs-you-count">{count}</span>}
         <kbd className="boring-kbd" title="Open the top NEEDS YOU agent">Ctrl+J</kbd>
       </div>

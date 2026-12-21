@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import type { ActiveSelection, Crumb } from "./BoringAde";
 import { spendPillText, type SpendSummary } from "./shellV2Logic";
+import { UtilityIcon } from "./utilityIcons";
 
 type Action = (event: MouseEvent<HTMLButtonElement>) => void;
 type Props = {
@@ -99,37 +100,39 @@ export function BoringStationBar({
       <nav className="station-actions" aria-label="Stations">
         {onHome && <button type="button" className="station-button" title="Home" aria-label="Home" onClick={onHome}
           aria-current={selection.mode === "home" ? "page" : undefined}>
-          <span className="station-icon" aria-hidden="true">⌂</span><span className="station-label">Home</span>
+          <UtilityIcon kind="home" className="station-icon" /><span className="station-label">Home</span>
         </button>}
         <button type="button" className="station-button" title={`Decide · ${attentionCount}${decisionRefreshError ? " (refresh failed)" : ""}`} onClick={onDecide} data-testid="boring-decisions-nav"
           aria-label={`Decide, ${attentionCount} open${decisionRefreshError ? ", refresh failed" : ""}`}
           aria-current={selection.mode === "decisions" ? "page" : undefined}>
-          <span className="station-icon" aria-hidden="true">◇</span><span className="station-label">Decide</span>
+          <UtilityIcon kind="decide" className="station-icon" /><span className="station-label">Decide</span>
           <span data-testid="boring-decisions-nav-count" className="station-count"
             data-tone={attentionError || decisionRefreshError ? "error" : attentionCount ? "attention" : undefined}>{`· ${attentionCount}`}</span>
         </button>
         {onTry && <button type="button" className="station-button" title="Try" aria-label="Try" onClick={onTry}>
-          <span className="station-icon" aria-hidden="true">▷</span><span className="station-label">Try</span>
+          <UtilityIcon kind="try" className="station-icon" /><span className="station-label">Try</span>
         </button>}
         {onConference && <button type="button" className="station-button" title="Conference" aria-label="Conference" onClick={onConference}>
-          <span className="station-icon" aria-hidden="true">◎</span><span className="station-label">Conference</span>
+          <UtilityIcon kind="conference" className="station-icon" /><span className="station-label">Conference</span>
         </button>}
         <button type="button" className="station-button" data-testid="boring-sidebar-search-btn" title="Command palette (Ctrl+K)"
           aria-label="Search (Ctrl+K)" aria-keyshortcuts="Control+K" onClick={onSearch}>
-          <span className="station-icon" aria-hidden="true">▸_</span><span className="station-label">Search</span>
+          <UtilityIcon kind="search" className="station-icon" /><span className="station-label">Search</span>
           <kbd className="boring-kbd station-label" aria-hidden="true">Ctrl+K</kbd>
         </button>
         <div className="station-projects" ref={open === "projects" ? disclosure : undefined}>
           <button type="button" className="station-button" title="Projects" aria-label="Projects"
             aria-expanded={open === "projects"} aria-controls={open === "projects" ? "station-projects-list" : undefined}
             onClick={event => toggle("projects", event)}>
-            <span className="station-icon" aria-hidden="true">▤</span><span className="station-label" aria-hidden="true">Projects ▾</span>
+            <UtilityIcon kind="projects" className="station-icon" /><span className="station-label" aria-hidden="true">Projects ▾</span>
           </button>
           {projectList("projects")}
         </div>
         <div className="station-more" ref={open === "more" ? disclosure : undefined}>
           <button type="button" className="station-button station-more-trigger" title="More stations" aria-label="More stations"
-            aria-expanded={open === "more"} aria-controls="station-more-list" onClick={event => toggle("more", event)}>⋯</button>
+            aria-expanded={open === "more"} aria-controls="station-more-list" onClick={event => toggle("more", event)}>
+            <UtilityIcon kind="more" className="station-more-icon" />
+          </button>
           <div ref={open === "more" ? panel : undefined} id="station-more-list" className="station-secondary" data-open={open === "more"}>
             {onLeave && <button type="button" className="station-button" aria-haspopup="dialog" data-testid="boring-topbar-leave-btn"
               onClick={event => dialogAction(onLeave, event)}>Before you leave</button>}

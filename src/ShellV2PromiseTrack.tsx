@@ -10,6 +10,7 @@ import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, form
 import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
+import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
 const explorationStages = { captured: "Captured", exploring: "Exploring", authorized: "Authorized", unknown: "Stage unavailable" };
@@ -201,7 +202,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     data-read-only={!owner || undefined} data-empty={empty || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
     <div className="shell-v2-track-heading">
       <span className="shell-v2-track-grip" aria-hidden="true" />
-      <h2 id={titleId}>Promise track</h2>
+      <h2 id={titleId}><UtilityIcon kind="promise-track" /> Promise track</h2>
       {live || concept ? <span className="shell-v2-station-badge">{live ? "Live" : "Concept"}</span>
         : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
     </div>

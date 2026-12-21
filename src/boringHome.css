@@ -87,6 +87,9 @@
 .home-discovery summary { cursor: pointer; font-weight: 600; }
 .home-discovery .home-list { margin-top: 8px; }
 .home-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--text-1);
   background: var(--surface-2);
   border: 1px solid var(--border-strong);

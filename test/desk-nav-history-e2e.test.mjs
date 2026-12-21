@@ -1120,7 +1120,7 @@ for (const theme of ["dark", "light"]) {
     assert.equal(pushes(sPill), 1, "Lead pill: 1 pushState");
     assert.equal(sPill.hlen - sBeforePill.hlen, 1, "Lead pill: history.length +1");
     assert.equal(await laneHead(page), "Bug Chaser · Brainstorm ready · no Lead", "Lead pill shows Lead empty card");
-    assert.equal((await page.locator('[data-testid="boring-split-toggle"]').innerText()).trim(), "◫ Back to split", "split is parked, not folded");
+    assert.equal((await page.locator('[data-testid="boring-split-toggle"]').innerText()).trim(), "Back to split", "split is parked, not folded");
     const panesAfterPill = await savedPanes();
     assert.equal(panesAfterPill.split, true, "persisted split stays true after Lead pill click");
     assert.equal(panesAfterPill.rightActiveId, rightIdBefore, "persisted rightActiveId stays intact after Lead pill click");
@@ -1133,7 +1133,7 @@ for (const theme of ["dark", "light"]) {
     assert.equal(sReload.url, "?demo=&riff=1&team=vibesquad&lane=bug-chaser&role=lead", "reload keeps Lead card URL");
     assert.equal(pushes(sReload), 0, "reload writes no history entry");
     assert.equal(await laneHead(page), "Bug Chaser · Brainstorm ready · no Lead", "reload shows Lead empty card");
-    assert.equal((await page.locator('[data-testid="boring-split-toggle"]').innerText()).trim(), "◫ Back to split", "reload keeps Back to split");
+    assert.equal((await page.locator('[data-testid="boring-split-toggle"]').innerText()).trim(), "Back to split", "reload keeps Back to split");
 
     // Back returns to the split with BOTH left and right agents restored (right pane is NOT blank/picker).
     await page.goBack();

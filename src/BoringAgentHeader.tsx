@@ -432,8 +432,8 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
         <div className="brainstorm-feedback-bar" role="status">
           <span>Fresh start from <code>docs/brainstorm/{p.laneId}.md</code> · Did the restart lose something?</span>
           <div className="brainstorm-feedback-actions">
-            <button className="btn ghost small" onClick={() => void p.onFeedback("good")}>👍 Nothing lost</button>
-            <button className="btn ghost small" onClick={() => void p.onFeedback("lost")}>⚠ Lost context</button>
+            <button className="btn ghost small" onClick={() => void p.onFeedback("good")}><UtilityIcon kind="thumb-up" /> Nothing lost</button>
+            <button className="btn ghost small" onClick={() => void p.onFeedback("lost")}><UtilityIcon kind="warn" /> Lost context</button>
           </div>
         </div>
       )}

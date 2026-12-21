@@ -1821,7 +1821,7 @@ html[data-vibe="boring"] .station-button {
   white-space: nowrap;
 }
 html[data-vibe="boring"] .station-actions .station-button { background-color: var(--surface-1); }
-html[data-vibe="boring"] .station-icon,
+html[data-vibe="boring"] .station-actions .station-icon,
 html[data-vibe="boring"] .station-more-trigger { display: none; }
 html[data-vibe="boring"] .station-count { color: var(--text-2); font-variant-numeric: tabular-nums; }
 html[data-vibe="boring"] .station-count[data-tone="attention"] { color: var(--st-attn); }
@@ -1915,7 +1915,7 @@ html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2)
 @container boring-shell (max-width: 52rem) {
   html[data-vibe="boring"] .boring-station-bar { padding-inline: 6px; }
   html[data-vibe="boring"] .station-actions { gap: 2px; }
-  html[data-vibe="boring"] .station-icon { display: inline-flex; font-size: 1.25rem; }
+  html[data-vibe="boring"] .station-actions .station-icon { display: inline-flex; font-size: 1.25rem; }
   html[data-vibe="boring"] .station-label { display: none; }
   html[data-vibe="boring"] .station-breadcrumb > .station-segment { min-width: 22px; }
   html[data-vibe="boring"] .station-button { min-width: 32px; padding-inline: 4px; }
@@ -3450,7 +3450,7 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-transport-time-left
   white-space: nowrap;
 }
 
-/* Block C utility icons (16x16 dark/light PNGs). */
+/* Block C utility icons; station and Block B/D assets share this 16x16 dark/light primitive. */
 html[data-vibe="boring"] .utility-icon {
   display: inline-flex;
   flex: none;
@@ -3465,7 +3465,12 @@ html[data-vibe="boring"] .utility-icon-img {
   width: 16px;
   height: 16px;
   object-fit: contain;
+  image-rendering: auto;
   pointer-events: none;
+}
+html[data-vibe="boring"] .shell-v2-station-art > img,
+html[data-vibe="boring"] .shell-v2-build-station-icon img {
+  image-rendering: auto;
 }
 html[data-vibe="boring"] .utility-icon-light { display: none; }
 html[data-vibe="boring"][data-theme="light"] .utility-icon-dark { display: none; }
