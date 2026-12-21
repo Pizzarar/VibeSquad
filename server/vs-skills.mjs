@@ -13,6 +13,37 @@ function isWithin(rootReal, targetReal) {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+/**
+ * Enumerate `.md` skill files in `dir` only when `dir` and every file are regular,
+ * non-symlink entries whose resolved realpaths stay within `root` / `dir`.
+ */
+export function confinedSkillFiles(root, dir) {
+  let realDir;
+  let files;
+  try {
+    if (!lstatSync(dir).isDirectory()) return [];
+    const realRoot = realpathSync(root);
+    realDir = realpathSync(dir);
+    if (!isWithin(realRoot, realDir)) return [];
+    files = readdirSync(realDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const file of files.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!file.isFile() || !file.name.endsWith(".md")) continue;
+    try {
+      const filePath = join(realDir, file.name);
+      const realFile = realpathSync(filePath);
+      if (!lstatSync(filePath).isFile() || !isWithin(realDir, realFile)) continue;
+      out.push({ name: file.name, path: realFile });
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+
 function repoFor(cwd) {
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     if (existsSync(join(dir, ".git"))) return dir;
@@ -43,24 +74,11 @@ export function listSkills({
     [repoRoot, join(repoRoot, ".vibesquad", "skills")],
     [vibesquadHome, join(vibesquadHome, "skills")],
   ]) {
-    let realDir;
-    let files;
-    try {
-      if (!lstatSync(dir).isDirectory()) continue;
-      const realRoot = realpathSync(root);
-      realDir = realpathSync(dir);
-      if (!isWithin(realRoot, realDir)) continue;
-      files = readdirSync(realDir, { withFileTypes: true });
-    } catch { continue; }
-    for (const file of files.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!file.isFile() || !file.name.endsWith(".md")) continue;
+    for (const file of confinedSkillFiles(root, dir)) {
       // A file may disappear while an optional override is being edited.
       let skill;
       try {
-        const filePath = join(realDir, file.name);
-        const realFile = realpathSync(filePath);
-        if (!lstatSync(filePath).isFile() || !isWithin(realDir, realFile)) continue;
-        skill = parseSkill(readFileSync(realFile, "utf8"));
+        skill = parseSkill(readFileSync(file.path, "utf8"));
       } catch { continue; }
       if (skill) byName.set(skill.name, skill);
     }

@@ -1,13 +1,13 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { injectedPrefix } from "../server/hooks/agent-duties.ts";
-import { formatSkillIndex, getSkill, listSkills, preflightSkill } from "../server/vs-skills.mjs";
+import { BUILTIN_SKILLS_PATH, confinedSkillFiles, formatSkillIndex, getSkill, listSkills, preflightSkill } from "../server/vs-skills.mjs";
 
 const name = "conference-critique";
 const preferredModel = "grok-sub/grok-4.7";
@@ -42,6 +42,38 @@ test("symlinked skills directory or ancestor pointing outside its root is skippe
   const skills = listSkills({ repoRoot, vibesquadHome });
   assert.equal(skills.some(skill => skill.name === "evil-skill"), false);
   assert.deepEqual(skills.map(skill => skill.name), [name]);
+});
+
+test("confinedSkillFiles skips symlinked built-in skills dirs/files escaping repoRoot and installVsShim copies valid built-ins", async () => {
+  const outside = mkdtempSync(join(tmpdir(), "vs-skill-outside-builtin-"));
+  writeFileSync(join(outside, "escaped.md"), "---\nname: escaped\ntrigger: Escaped\n---\nbody\n");
+
+  const symDirRepo = mkdtempSync(join(tmpdir(), "vs-skill-symdir-"));
+  mkdirSync(join(symDirRepo, "docs"), { recursive: true });
+  symlinkSync(outside, join(symDirRepo, BUILTIN_SKILLS_PATH), "dir");
+  assert.deepEqual(confinedSkillFiles(symDirRepo, join(symDirRepo, BUILTIN_SKILLS_PATH)), []);
+
+  const symAncestorRepo = mkdtempSync(join(tmpdir(), "vs-skill-symanc-"));
+  const outsideDocs = mkdtempSync(join(tmpdir(), "vs-skill-outside-docs-"));
+  mkdirSync(join(outsideDocs, "skills"), { recursive: true });
+  writeFileSync(join(outsideDocs, "skills", "escaped.md"), "---\nname: escaped\ntrigger: Escaped\n---\nbody\n");
+  symlinkSync(outsideDocs, join(symAncestorRepo, "docs"), "dir");
+  assert.deepEqual(confinedSkillFiles(symAncestorRepo, join(symAncestorRepo, BUILTIN_SKILLS_PATH)), []);
+
+  const symFileRepo = mkdtempSync(join(tmpdir(), "vs-skill-symfile-"));
+  const skillDir = join(symFileRepo, BUILTIN_SKILLS_PATH);
+  mkdirSync(skillDir, { recursive: true });
+  symlinkSync(join(outside, "escaped.md"), join(skillDir, "escaped.md"), "file");
+  writeFileSync(join(skillDir, "valid.md"), "---\nname: valid\ntrigger: Valid\n---\nok\n");
+  assert.deepEqual(confinedSkillFiles(symFileRepo, skillDir).map(f => f.name), ["valid.md"]);
+
+  const { installVsShim } = await import("../cli/vs.mjs");
+  const baseHome = mkdtempSync(join(tmpdir(), "vs-shim-skills-home-"));
+  const binDir = mkdtempSync(join(tmpdir(), "vs-shim-skills-bin-"));
+  installVsShim({ binDirs: [binDir], baseHome, force: true });
+  const copied = join(baseHome, "runtime", BUILTIN_SKILLS_PATH, `${name}.md`);
+  assert.equal(existsSync(copied), true);
+  assert.match(readFileSync(copied, "utf8"), /vs:conference/);
 });
 
 test("live Conference eligibility controls the preferred and fallback order", async () => {

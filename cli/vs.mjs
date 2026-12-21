@@ -15,7 +15,7 @@
 // (`vs restart`, the owner turn of `vs send`) need owner proof (no agent id + a readable ~/.vibesquad/local-token).
 
 import fs from "node:fs";
-import { BUILTIN_SKILLS_PATH } from "../server/vs-skills.mjs";
+import { BUILTIN_SKILLS_PATH, confinedSkillFiles } from "../server/vs-skills.mjs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
@@ -1993,9 +1993,9 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
   }
 
   const skillDir = path.join(repoRoot, BUILTIN_SKILLS_PATH);
-  const skillFiles = fs.existsSync(skillDir) ? fs.readdirSync(skillDir, { withFileTypes: true }) : [];
+  const skillFiles = confinedSkillFiles(repoRoot, skillDir);
   const runtimeFiles = [
-    ...skillFiles.filter(file => file.isFile() && file.name.endsWith(".md")).map(file => path.join(BUILTIN_SKILLS_PATH, file.name)),
+    ...skillFiles.map(file => path.join(BUILTIN_SKILLS_PATH, file.name)),
     "cli/vs.mjs",
     "teams.json",
     "teams.example.json",

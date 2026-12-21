@@ -396,7 +396,7 @@ test('runtime sync and desktop build ship runner/ (RUNNER_ENTRY)', async () => {
   const runnerFiles = trackedRuntimeFiles(repo, 'HEAD').filter((f) => f.startsWith('runner/'));
   assert.ok(runnerFiles.includes('runner/runner.mjs'), `sync ships runner/runner.mjs (got ${runnerFiles.length} runner/ files)`);
   const desktop = readFileSync(path.join(repo, 'server/build-desktop.mjs'), 'utf8');
-  assert.match(desktop, /\["dist", "public", "server", "cli", "runner"\]/, 'server/build-desktop.mjs should ship runner/');
+  assert.match(desktop, /\["dist", "public", "server", "cli", "runner"(?:, BUILTIN_SKILLS_PATH)?\]/, 'server/build-desktop.mjs should ship runner/');
 });
 
 test('startOwned starts the runner detached, hidden, unref-ed, with stdio in runner.log', async () => {

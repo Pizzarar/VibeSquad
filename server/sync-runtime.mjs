@@ -11,6 +11,8 @@ import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./
 import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs";
 import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
 
+import { BUILTIN_SKILLS_PATH } from "./vs-skills.mjs";
+
 export { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded };
 
 const rootDir = resolve(import.meta.dirname, "..");
@@ -18,7 +20,7 @@ const rootDir = resolve(import.meta.dirname, "..");
 /** Tracked files the build itself rewrites (`npm run build` runs generate-licenses first): never "dirty" for the guard. */
 const GENERATED = new Set(["public/THIRD-PARTY-LICENSES.txt"]);
 /**
- * idea-401: tracked edits the guard ignores. docs/ and artifacts/ are never copied into the runtime (TRACKED_ENTRIES) nor
+ * idea-401: tracked edits the guard ignores. docs/ and artifacts/ are excluded from the runtime copy except for docs/skills/, and are never
  * built (isUiInput), so lane docs other agents leave uncommitted on master no longer make every sync need --force.
  * Untracked files are ignored too (statusPaths "no"): since idea-404 the copy reads only git-tracked files at the synced
  * commit, so they can't reach the runtime. Anything else dirty (server/, cli/, src/, package.json) refuses.
@@ -71,7 +73,7 @@ const firstLine = (err) => String(err?.message ?? err).split("\n")[0];
  */
 // package.json carries the version server-start.mjs logs; without it the runtime's copy goes stale (idea-496).
 export const TRACKED_ENTRIES = Object.freeze([
-  "public", "server", "cli", "runner", "package.json", "scripts/restart-runtime.mjs",
+  "public", "server", "cli", "runner", BUILTIN_SKILLS_PATH, "package.json", "scripts/restart-runtime.mjs",
   // Imports of the usage export's scorecard worker.
   "scripts/audit-trust.mjs", "scripts/w1-scorecard.mjs", "scripts/audit-owner-stamps.mjs", "scripts/comms-labeler.mjs",
 ]);
@@ -80,9 +82,9 @@ export const BUILT_ENTRIES = Object.freeze(["dist"]);
 /**
  * Runtime dirs that mirror git: a file in them that is not tracked at the synced commit is stale (deleted or renamed in git,
  * or an untracked file an older sync copied) and is removed. node_modules is never touched; neither is anything outside
- * these dirs (the installer's plugin/, docs/, node_modules/, scripts/ extras, the stamps and the lock).
+ * these dirs (the installer's plugin/, other docs/, node_modules/, scripts/ extras, the stamps and the lock).
  */
-const MIRRORED_DIRS = ["public", "server", "cli", "runner"];
+const MIRRORED_DIRS = ["public", "server", "cli", "runner", BUILTIN_SKILLS_PATH];
 const isVendored = (rel) => rel.split("/").includes("node_modules");
 // Case-folded on every platform: the stale scan runs before the swap, so on a case-insensitive disk (Windows, macOS) a file
 // renamed only by case would otherwise be pruned right after its new spelling was placed. A case-only leftover on a
@@ -740,7 +742,7 @@ export function inferLiveNeeds(paths, graph = {}) {
     if (isRunnerHashedMjs(p) || graph.runner?.has(p)) out.add("runner-restart");
     if (isTestFile(p)) continue;
     if (isUiInput(p, graph)) out.add("build").add("frontend-reload");
-    if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || graph.server?.has(p)) out.add("server-restart");
+    if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || p.startsWith(BUILTIN_SKILLS_PATH + "/") || graph.server?.has(p)) out.add("server-restart");
     if (p.startsWith("runner/")) out.add("runner-restart");
   }
   return [...out].sort();

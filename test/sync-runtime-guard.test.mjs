@@ -142,9 +142,10 @@ test("idea-401: docs/, artifacts/ and untracked dirt don't block the sync; a dir
 test("idea-401: runSync with an untracked docs/x.md and an edited tracked doc syncs into the runtime", () => {
   const dir = repo();
   mkdirSync(join(dir, "server"), { recursive: true });
-  mkdirSync(join(dir, "docs"), { recursive: true });
+  mkdirSync(join(dir, "docs", "skills"), { recursive: true });
   writeFileSync(join(dir, "server", "a.mjs"), "export const a = 1;\n");
   writeFileSync(join(dir, "docs", "SPEC.md"), "v1");
+  writeFileSync(join(dir, "docs", "skills", "recipe.md"), "tracked recipe");
   git(dir, "add", ".");
   git(dir, "commit", "-qm", "server + docs");
   writeFileSync(join(dir, "docs", "x.md"), "untracked");
@@ -157,7 +158,9 @@ test("idea-401: runSync with an untracked docs/x.md and an edited tracked doc sy
   const res = runSync({ repoRoot: dir, env, log: (l) => lines.push(l) });
   assert.equal(res.synced, true, lines.join("\n"));
   assert.equal(readFileSync(join(runtime, "server", "a.mjs"), "utf8"), "export const a = 1;\n");
-  assert.ok(!existsSync(join(runtime, "docs")), "docs/ is never copied into the runtime");
+  assert.ok(!existsSync(join(runtime, "docs", "SPEC.md")));
+  assert.ok(!existsSync(join(runtime, "docs", "x.md")));
+  assert.equal(readFileSync(join(runtime, "docs", "skills", "recipe.md"), "utf8"), "tracked recipe");
   assert.ok(!lines.some((l) => /skipped/.test(l)), lines.join("\n"));
 
   writeFileSync(join(dir, "server", "a.mjs"), "export const a = 2;\n");

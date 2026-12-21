@@ -473,3 +473,31 @@ describe("needs-you rename", () => {
     });
   });
 });
+
+describe("desktop runtime staging", () => {
+  test("stages built-in docs/skills recipes without staging arbitrary docs/", async () => {
+    const { BUILTIN_SKILLS_PATH, listSkills } = await import("../server/vs-skills.mjs");
+    assert.equal(BUILTIN_SKILLS_PATH, "docs/skills");
+
+    const buildDesktopSrc = readFileSync(join(rootDir, "server", "build-desktop.mjs"), "utf8");
+    assert.match(buildDesktopSrc, /import\s+\{\s*BUILTIN_SKILLS_PATH\s*\}\s+from\s+"\.\/vs-skills\.mjs";/);
+    assert.match(buildDesktopSrc, /for\s+\(const entry of \["dist", "public", "server", "cli", "runner", BUILTIN_SKILLS_PATH\]\)\s+cpSync\(/);
+    assert.doesNotMatch(buildDesktopSrc, /cpSync\(join\(rootDir,\s*"docs"\)/);
+
+    const skillsDir = join(rootDir, BUILTIN_SKILLS_PATH);
+    const entries = readdirSync(skillsDir, { withFileTypes: true });
+    assert.ok(entries.length > 0, "expected at least one built-in recipe in docs/skills");
+    for (const entry of entries) {
+      assert.equal(entry.isFile(), true, `docs/skills/${entry.name} must be a regular file`);
+      assert.match(entry.name, /\.md$/, `docs/skills/${entry.name} must be a markdown recipe`);
+    }
+
+    const emptyRoot = mkdtempSync(join(tmpdir(), "vs-skills-stage-"));
+    try {
+      const recipes = listSkills({ cwd: emptyRoot, repoRoot: emptyRoot, vibesquadHome: join(emptyRoot, "home") });
+      assert.equal(recipes.length, entries.length, "every built-in docs/skills recipe should parse cleanly");
+    } finally {
+      rmSync(emptyRoot, { recursive: true, force: true });
+    }
+  });
+});
