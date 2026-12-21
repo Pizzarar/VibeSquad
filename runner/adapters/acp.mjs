@@ -780,7 +780,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // idea-3024 H1: for an attested Tier A Review (or when vs.attested-effort is set), fail closed like strictMode — throw if reasoning_effort is absent,
         // the level is not offered, set_config_option fails, or the effective currentValue is not confirmed before any prompt.
         const attestedEffort = String(meta?.labels?.['vs.attested-effort'] ?? '').trim().toLowerCase();
-        const strictEffort = Boolean(attestedEffort) || String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
+        const attestedTierA = String(meta?.labels?.['vs.attested-tier-a'] ?? '').trim().toLowerCase() === 'pass';
+        const strictEffort = Boolean(attestedEffort) || attestedTierA;
         const effort = meta.thinkingOptionId || attestedEffort || undefined;
         const eopt = effortOption(configOptions);
         const canonicalProvider = PROVIDER_ALIASES[provider] ?? provider;
@@ -792,9 +793,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (effort && (viaConfig || eopt || strictEffort) && !modelCarriesEffort) {
           const levels = optionValues(eopt);
           if (!eopt) {
-            const msg = `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option`;
-            if (strictEffort) throw new Error(msg);
-            emit('stderr', { line: msg });
+            // idea-3116/3117: on non-Tier-A spawns routed to "default", a model with no reasoning_effort option
+            // is already at its default effort. Tier A and any non-default effort still fail closed.
+            if (!attestedTierA && effort.toLowerCase() === 'default') {
+              confirmedEffort = 'default';
+            } else {
+              const msg = `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option`;
+              if (strictEffort) throw new Error(msg);
+              emit('stderr', { line: msg });
+            }
           } else if (levels.length && !levels.includes(effort)) {
             const msg = `reasoning effort "${effort}" not offered for ${current ?? 'this model'} (${levels.join(', ')}); using ${eopt.currentValue ?? 'its default'}`;
             if (strictEffort) throw new Error(msg);

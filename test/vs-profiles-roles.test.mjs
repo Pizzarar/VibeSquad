@@ -131,8 +131,8 @@ test("vs profiles --roles displays the role and tier capability order with exact
   assert.equal(review.capabilities["antigravity-cli"].scoreSource, modelRowOf("gemini-4-neon").webScoreSource);
   assert.equal(review.capabilities.codex.rank, 4);
   assert.equal(review.capabilities["antigravity-cli"].rank, 1);
-  assert.equal(implement.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/medium");
-  assert.equal(review.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/medium");
+  assert.equal(implement.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/default");
+  assert.equal(review.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/default");
   assert.equal(preCheck.tier, "cheap");
   assert.equal(preCheck.rungs["antigravity-cli"], "gemini-4-hydrogen-low/low");
   assert.deepEqual(preCheck.capabilities["antigravity-cli"], {
