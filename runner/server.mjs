@@ -343,7 +343,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const xsquad = isAgent && crossSquadInput(caller, target); // passed scope only through the Overlord's cross-Squad grant
         // Agent callers: owner and senderId come from the verified caller, never the body; an interrupt needs cancel rights
         // on the target (runner.send cancels from input), else it is a steer.
-        const owner = isAgent ? false : b.owner === true;
+        const owner = isAgent ? false : (b.owner === true ? true : b.owner === false ? false : undefined);
         const senderId = isAgent ? caller.id : (typeof b.senderId === 'string' && b.senderId ? b.senderId : undefined);
         const serverPing = !isAgent && b.serverPing === true;
         let activeTurnBehavior = b.activeTurnBehavior;

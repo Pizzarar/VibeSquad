@@ -1059,6 +1059,6 @@ export async function handleCouncilAsk(req, res, ctx) {
   let body;
   try { body = await ctx.readBody(req); } catch (e) { return ctx.sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: e?.status === 413 ? "payload too large" : "invalid JSON body" }); }
   const teams = loadTeamsRegistry(ctx.rootDir);
-  const r = await (ctx.service ?? sharedService()).ask(body, { agents: await listAgentsOf(ctx), teams, sendToAgent: typeof ctx.backend?.sendAgentPrompt === "function" ? (id, text) => ctx.backend.sendAgentPrompt(id, text) : undefined });
+  const r = await (ctx.service ?? sharedService()).ask(body, { agents: await listAgentsOf(ctx), teams, sendToAgent: typeof ctx.backend?.sendAgentPrompt === "function" ? (id, text) => ctx.backend.sendAgentPrompt(id, text, { serverPing: true }) : undefined });
   return ctx.sendJson(res, r.status, r.body);
 }

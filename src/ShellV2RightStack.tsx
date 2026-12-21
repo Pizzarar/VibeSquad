@@ -10,6 +10,7 @@ import {
 } from "./BoringDecisionDesk";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
+import type { OpenSuccessor } from "./handoffDraft";
 import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
@@ -167,9 +168,10 @@ function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; open
 }
 
 const readViews = () => derived().views;
-export function ShellV2RightStack({ projectId, onOpenLane }: {
+export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   projectId: string | null;
   onOpenLane: (projectId: string, laneId: string) => void;
+  onSuccessor?: OpenSuccessor;
 }) {
   const items = useOpenDecisions();
   const refreshError = useDecisionRefreshError();
@@ -263,6 +265,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
             ? <div className="shell-v2-right-chat" hidden={chatClosed}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
                   chatOnly pinDecisions compactOverlordChat
+                  onSuccessor={onSuccessor ? (profileName, draft) => onSuccessor(overlord.id, profileName, draft) : undefined}
                   onChatDecisions={noteChatDecisions}
                   decisionFocus={decisionFocus?.agentId === overlord.id ? decisionFocus : undefined}
                   composerPrompts={canDecide && (

@@ -3,7 +3,7 @@ import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -142,9 +142,10 @@ test("idea-401: docs/, artifacts/ and untracked dirt don't block the sync; a dir
 test("idea-401: runSync with an untracked docs/x.md and an edited tracked doc syncs into the runtime", () => {
   const dir = repo();
   mkdirSync(join(dir, "server"), { recursive: true });
-  mkdirSync(join(dir, "docs"), { recursive: true });
+  mkdirSync(join(dir, "docs", "skills"), { recursive: true });
   writeFileSync(join(dir, "server", "a.mjs"), "export const a = 1;\n");
   writeFileSync(join(dir, "docs", "SPEC.md"), "v1");
+  writeFileSync(join(dir, "docs", "skills", "recipe.md"), "tracked recipe");
   git(dir, "add", ".");
   git(dir, "commit", "-qm", "server + docs");
   writeFileSync(join(dir, "docs", "x.md"), "untracked");
@@ -157,7 +158,9 @@ test("idea-401: runSync with an untracked docs/x.md and an edited tracked doc sy
   const res = runSync({ repoRoot: dir, env, log: (l) => lines.push(l) });
   assert.equal(res.synced, true, lines.join("\n"));
   assert.equal(readFileSync(join(runtime, "server", "a.mjs"), "utf8"), "export const a = 1;\n");
-  assert.ok(!existsSync(join(runtime, "docs")), "docs/ is never copied into the runtime");
+  assert.ok(!existsSync(join(runtime, "docs", "SPEC.md")));
+  assert.ok(!existsSync(join(runtime, "docs", "x.md")));
+  assert.equal(readFileSync(join(runtime, "docs", "skills", "recipe.md"), "utf8"), "tracked recipe");
   assert.ok(!lines.some((l) => /skipped/.test(l)), lines.join("\n"));
 
   writeFileSync(join(dir, "server", "a.mjs"), "export const a = 2;\n");
@@ -650,4 +653,127 @@ test("idea-1406 L2: compare tip lock to installed state even when main checkout 
   assert.equal(mismatch.warnings.length, 1);
   assert.match(mismatch.warnings[0], /package-lock\.json .* differs from installed shared node_modules/);
   assert.ok(logs.some((line) => line.includes("WARNING: " + mismatch.warnings[0])));
+});
+
+test("M2: syncRuntimeDir refuses symlinked docs or docs/skills in runtimeDir before any write or prune", () => {
+  const dir = trackedRepo();
+  put(dir, "docs/skills/sample.md", "---\nname: sample\ntrigger: test\n---\nBody\n");
+  commitAll(dir, "add builtin skill");
+
+  for (const linkRel of ["docs/skills", "docs"]) {
+    const { env, runtime } = fakeInstall();
+    const outside = tmp();
+    const outsideKeep = join(outside, "keep.md");
+    writeFileSync(outsideKeep, "do-not-prune\n");
+
+    const linkPath = join(runtime, linkRel);
+    mkdirSync(join(linkPath, ".."), { recursive: true });
+    symlinkSync(outside, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+    const res = syncRuntimeDir(dir, { env });
+    assert.equal(res.synced, false);
+    assert.match(res.error, /refusing symlink\/junction in runtime path/);
+    assert.equal(existsSync(outsideKeep), true, `outside file must not be pruned via ${linkRel}`);
+    assert.equal(readFileSync(outsideKeep, "utf8"), "do-not-prune\n");
+    assert.equal(existsSync(join(outside, "sample.md")), false, `must not write sample.md via ${linkRel}`);
+    assert.equal(existsSync(join(outside, "skills", "sample.md")), false, `must not write skills/sample.md via ${linkRel}`);
+  }
+});
+
+test("M2: syncRuntimeDir refuses leaf symlinks inside docs/skills (tracked regular file or stale entry)", { skip: process.platform === "win32" }, () => {
+  const dir = trackedRepo();
+  put(dir, "docs/skills/sample.md", "---\nname: sample\ntrigger: test\n---\nBody\n");
+  commitAll(dir, "add builtin skill");
+
+  // 1) Leaf symlink replacing a tracked regular file.
+  {
+    const { env, runtime } = fakeInstall();
+    const outside = tmp();
+    const outsideTarget = join(outside, "secret.md");
+    writeFileSync(outsideTarget, "original-secret\n");
+
+    const linkPath = join(runtime, "docs/skills/sample.md");
+    mkdirSync(join(linkPath, ".."), { recursive: true });
+    symlinkSync(outsideTarget, linkPath);
+
+    const res = syncRuntimeDir(dir, { env });
+    assert.equal(res.synced, false);
+    assert.match(res.error, /refusing symlink\/junction in runtime path/);
+    assert.equal(readFileSync(outsideTarget, "utf8"), "original-secret\n");
+  }
+
+  // 2) Untracked (stale) leaf symlink inside docs/skills/.
+  {
+    const { env, runtime } = fakeInstall();
+    const outside = tmp();
+    const outsideTarget = join(outside, "keep.md");
+    writeFileSync(outsideTarget, "do-not-prune\n");
+
+    const linkPath = join(runtime, "docs/skills/stale-link.md");
+    mkdirSync(join(linkPath, ".."), { recursive: true });
+    symlinkSync(outsideTarget, linkPath);
+
+    const res = syncRuntimeDir(dir, { env });
+    assert.equal(res.synced, false);
+    assert.match(res.error, /refusing symlink\/junction in runtime path/);
+    assert.equal(existsSync(outsideTarget), true);
+    assert.equal(readFileSync(outsideTarget, "utf8"), "do-not-prune\n");
+  }
+});
+
+test("syncRuntimeDir syncs and re-syncs legitimate repo-tracked symlinks like runner/source-shim/cp", { skip: process.platform === "win32" }, () => {
+  const dir = trackedRepo();
+  put(dir, "runner/source-shim/source-write", "#!/bin/sh\necho shim\n");
+  mkdirSync(join(dir, "runner/source-shim"), { recursive: true });
+  symlinkSync("source-write", join(dir, "runner/source-shim/cp"));
+  commitAll(dir, "add source-shim symlink");
+
+  const { env, runtime } = fakeInstall();
+  const first = syncRuntimeDir(dir, { env });
+  assert.equal(first.synced, true, first.error);
+  const destShim = join(runtime, "runner/source-shim/cp");
+  assert.equal(lstatSync(destShim).isSymbolicLink(), true);
+  assert.equal(readlinkSync(destShim), "source-write");
+
+  // Re-syncing when the tracked symlink already exists in runtimeDir must succeed cleanly.
+  const second = syncRuntimeDir(dir, { env });
+  assert.equal(second.synced, true, second.error);
+  assert.equal(lstatSync(destShim).isSymbolicLink(), true);
+  assert.equal(readlinkSync(destShim), "source-write");
+
+  // Updating the tracked symlink target in git replaces the live symlink cleanly.
+  rmSync(join(dir, "runner/source-shim/cp"));
+  symlinkSync("source-write-v2", join(dir, "runner/source-shim/cp"));
+  commitAll(dir, "update source-shim symlink target");
+  const third = syncRuntimeDir(dir, { env });
+  assert.equal(third.synced, true, third.error);
+  assert.equal(lstatSync(destShim).isSymbolicLink(), true);
+  assert.equal(readlinkSync(destShim), "source-write-v2");
+});
+
+test("M1: syncRuntimeDir rejects git-tracked symlinks under docs/skills before publication", { skip: process.platform === "win32" }, () => {
+  const dir = trackedRepo();
+  put(dir, "docs/skills/good.md", "---\nname: good\ntrigger: test\n---\nBody\n");
+  const base = commitAll(dir, "add valid builtin skill");
+
+  const { env, runtime } = fakeInstall();
+  const initial = syncRuntimeDir(dir, { env });
+  assert.equal(initial.synced, true, initial.error);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base);
+
+  // Commit a tracked symlink under docs/skills/ alongside a legitimate server change.
+  const outside = tmp();
+  const secretPath = join(outside, "secret.md");
+  writeFileSync(secretPath, "top-secret\n");
+  symlinkSync(secretPath, join(dir, "docs/skills/evil.md"));
+  put(dir, "server/a.mjs", "a2-should-not-publish");
+  commitAll(dir, "add tracked symlink under docs/skills");
+
+  const res = syncRuntimeDir(dir, { env });
+  assert.equal(res.synced, false);
+  assert.match(res.error, /refusing staged symlink in runtime path: docs\/skills\/evil\.md/);
+  assert.throws(() => lstatSync(join(runtime, "docs/skills/evil.md")), { code: "ENOENT" }, "tracked skill symlink must not be installed");
+  assert.equal(read(runtime, "server/a.mjs"), "a1", "rejection must happen before publishing other files");
+  assert.equal(read(runtime, "docs/skills/good.md"), "---\nname: good\ntrigger: test\n---\nBody\n");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "build-stamp.json must not advance on refusal");
 });

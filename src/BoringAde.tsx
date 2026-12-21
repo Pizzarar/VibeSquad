@@ -28,6 +28,7 @@ import { skyZonesFor } from "./skyZonesLogic";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
 import { DeskControllerFlip } from "./DeskControllerFlip";
 import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
+import { UtilityIcon } from "./utilityIcons";
 import { filterAwakeViews, isViewAsleep, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { TeamFeed } from "./TeamFeed";
 import type { PinHandler } from "./PinGrid";
@@ -1434,7 +1435,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
       {shellV2 && <BoringShellV2 openAttention={openNeedsYou} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
-        onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings}
+        onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
@@ -1523,7 +1524,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <div className="boring-topbar-actions">
             {!shellV2 && laneFlip}
             <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
-              <span className="boring-action-icon" aria-hidden="true">⌕</span><span className="boring-action-label">Search chats</span>
+              <UtilityIcon kind="search-chats" className="boring-action-icon" /><span className="boring-action-label">Search chats</span>
             </button>
             <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
               <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>

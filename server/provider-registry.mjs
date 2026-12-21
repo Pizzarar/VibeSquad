@@ -799,8 +799,9 @@ const providerEntries = {
       goRow("kimi-k3.1-pro", "kimi", "active", {
         goMonthlyCap: 60, ...GO_PRIVATE,
         // The normal Review fit reuses the mid rung and follows the existing Review providers.
+        // idea-3116: opencode-go/kimi-k3.1-pro offers (low, high, max, default) — never "medium".
         ...prior(94, "2026-10-23", { implement: 83, review: 69, "pre-check": 65 }),
-        bestRoles: roles(["implement", "mid", "medium"], ["pre-check", "mid", "medium"], ["review", "normal", "medium"]),
+        bestRoles: roles(["implement", "mid", "default"], ["pre-check", "mid", "default"], ["review", "normal", "default"]),
         source: "GO_BAKEOFF_1213: shared mid rung for Implement, Pre-check and cross-family Review",
       }),
       goRow("glm-5.3", "glm", "active", { goMonthlyCap: 200, ...GO_PRIVATE,
@@ -810,8 +811,9 @@ const providerEntries = {
         ...prior(96, "2026-08-26", { implement: 69, "pre-check": 71 }),
         bestRoles: roles(["implement", "cheap", "low"], ["pre-check", "cheap", "low"]) }),
       goRow("minimax-m3", "minimax", "active", { goMonthlyCap: 60, ...GO_PRIVATE, lateFor: ["review"],
+        // idea-3117: opencode-go/minimax-m3 offers (none, thinking, default) — never "medium".
         ...prior(97, "2026-06-01", { implement: 70, review: 62 }),
-        bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]) }),
+        bestRoles: roles(["implement", "mid", "default"], ["review", "normal", "default"]) }),
       goRow("kimi-k3", "kimi", "off", { goMonthlyCap: 15, replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
       goRow("qwen3.8-max", "qwen", "off", { goMonthlyCap: 15 }),
       xaiRow("grok-4.20-0309-non-reasoning", "off"),

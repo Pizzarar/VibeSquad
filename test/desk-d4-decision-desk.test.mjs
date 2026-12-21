@@ -66,6 +66,8 @@ export const countsAsNeedsYou = (member) =>
 export const isHiddenLane = (_team, lane) => lane.hidden === true;
 export const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(join(ROOT, "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
+writeFileSync(join(dir, "utilityIconsLogic.mjs"), transformSync("utilityIconsLogic.ts", readFileSync(join(ROOT, "src", "utilityIconsLogic.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "utilityIcons.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("utilityIcons.tsx", readFileSync(join(ROOT, "src", "utilityIcons.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 stub("pins.mjs", `export const isHubPin = (p) => Boolean(p.lane.hub); export const pinsForSquad = (v) => ({ pinned: v.pins ?? [], done: [] }); export const isLive = (m) => Boolean(m) && !m.agent.archivedAt && m.agent.status !== "closed"; export const liveBuddyId = (p) => (isLive(p.brainstorm) ? p.brainstorm.agent.id : null); export const quickBugsChipState = (v) => v.bugs ?? { pin: null, leadRunning: false, needsYou: 0 }; export const perfectionPin = () => null;`);
 stub("skyZonesLogic.mjs", "export const skyZonesFor = (v) => v.zones;");
 stub("ui.mjs", `export const StatusDot = () => null; export const cleanTitle = (t) => String(t ?? "").replace(/^★\\s*lead\\s*·\\s*/i, "").trim();`);

@@ -259,6 +259,15 @@ async function loadPromiseTrack() {
         useState = value => [value, () => {}], useSyncExternalStore = () => [];
     `),
     "./identity": moduleUrl("export const agentDisplayName = agent => agent.title;"),
+    "./pins": moduleUrl(`export const resolveQuickBugsLane = team => {
+      const lanes = team?.lanes ?? [];
+      const explicit = team?.quickLanes?.bugs?.trim().toLowerCase();
+      if (explicit) {
+        const hit = lanes.find(l => l.state !== "removed" && (l.id.toLowerCase() === explicit || (l.aliases ?? []).some(a => a.toLowerCase() === explicit)));
+        if (hit) return hit;
+      }
+      return lanes.find(l => l.state !== "removed" && Boolean(l.standing) && /^(bugs?|bug-fix|bugfix|fix|fixes)/i.test(l.id)) ?? null;
+    };`),
     "./ProposalApplyCard": moduleUrl("export const ProposalApplyCard = () => null;"),
     "./proposalApplyLogic": moduleUrl("export const capsText = () => '';"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
@@ -485,6 +494,47 @@ test("M2: hub lane Open lane link emits a slot URL that lands on the hub instead
     projectLogs: {},
   }));
   assert.match(overlordMarkup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=overlord"/);
+});
+
+test("r5 M1: visible Bugs lane Open lane link emits ?slot=bugs instead of ?lane=<id>", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  for (const [team, laneId] of [
+    [{ id: "studio", quickLanes: { bugs: "triage" }, lanes: [{ id: "triage", name: "Bugs" }] }, "triage"],
+    [{ id: "studio", lanes: [{ id: "bug", name: "Bugs", standing: true }] }, "bug"],
+  ]) {
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+      owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+      laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", laneId), setSelected: () => {},
+      onOpenLane: () => {},
+      awakeViews: [{ team, lanes: [{ lane: { id: laneId, name: "Bugs" }, members: [] }] }],
+      projectLogs: {},
+    }));
+    assert.match(markup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=bugs"/);
+  }
+});
+
+test("r5 M2: same-name error agents keep separate rows and suffix-matching blocker on same agent is preserved", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const key = exploringLaneKey("studio", "bk-a-t2");
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
+    laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
+    awakeViews: [{
+      team: { id: "studio", lanes: [{ id: "bk-a-t2" }] },
+      lanes: [{
+        lane: { id: "bk-a-t2" },
+        members: [
+          { kind: "worker", agent: { id: "w-1", title: "Worker", status: "error", lastError: "Build failed: Timed out" }, attention: { tone: "error", reason: "Timed out" } },
+          { kind: "worker", agent: { id: "w-2", title: "Worker", status: "error", lastError: "Build failed: Timed out" } },
+        ],
+      }],
+    }],
+    projectLogs: {},
+  }));
+  assert.equal((markup.match(/class="shell-v2-live-lane-error"/g) ?? []).length, 2, "two agents with identical display name and error render two error rows");
+  assert.match(markup, /<p title="Timed out">Timed out<\/p>/, "distinct blocker whose text matches error suffix is preserved");
 });
 
 test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/Spend data exists", async () => {

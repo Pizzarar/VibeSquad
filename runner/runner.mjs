@@ -2671,7 +2671,7 @@ export class Runner {
     if (queued) {
       // idea-869: a text joining a job that tracks its inputs (_turnJob) is owed to that job's turn: tagged, and the job's upTo moves.
       const tracked = queued.ownTurn === true || queued.upTo !== undefined;
-      const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : {}), ...(tracked ? { ownTurn: true } : {}), ...provenance }).seq;
+      const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(tracked ? { ownTurn: true } : {}), ...provenance }).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
       queued.text = queued.text ? `${queued.text}\n\n${text}` : text;
       queued.needsTurn = true; // a create without a prompt now has one
@@ -2697,7 +2697,7 @@ export class Runner {
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
-    const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : {}), ...(own ? { ownTurn: true } : {}), ...provenance }).seq;
+    const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(own ? { ownTurn: true } : {}), ...provenance }).seq;
     if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
@@ -2736,7 +2736,7 @@ export class Runner {
     if (typeof live.handle.steerable === 'function' && !live.handle.steerable()) return drop('turn-ending');
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
-    const input = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), steerOnly: true, ...provenance }).seq;
+    const input = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(opts.owner === false ? { owner: false } : {}), steerOnly: true, ...provenance }).seq;
     let joined;
     try { joined = live.handle.send(text, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });

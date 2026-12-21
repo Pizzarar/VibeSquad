@@ -22,6 +22,8 @@ stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; 
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);\nexport const UNASSIGNED = { id: "_unassigned" };\nexport const countsAsNeedsYou = () => false;\nexport const isHiddenLane = (_team, lane) => lane.hidden === true;\nexport const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 writeFileSync(join(dir, "condenseReason.mjs"), transformSync("condenseReason.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "condenseReason.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "utilityIconsLogic.mjs"), transformSync("utilityIconsLogic.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "utilityIconsLogic.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "utilityIcons.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("utilityIcons.tsx", readFileSync(resolve(import.meta.dirname, "..", "src", "utilityIcons.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 stub("pinFocus.mjs", "export const openPinMember = (pin, id) => globalThis.__opened.push([pin.lane.id, id]);");
 stub("SkyZones.mjs", `export const FaceStage = () => React.createElement("i", { "data-stub": "face" });\nexport const useSkyBezel = () => ({ frameStyle: null });`);
 stub("skyZonesLogic.mjs", "export const angelCssScale = () => 4; export const cloudStripStyle = () => undefined; export const faceBg = () => null; export const SKY_CLOUDS_URL = () => ''; export const skyZonesFor = (view) => ({ overlord: { member: view.zones?.overlord?.member ?? null } });");
@@ -1271,6 +1273,8 @@ writeFileSync(
     .replace(/from "react"/g, `from ${JSON.stringify(reactUrl)}`)
     .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`),
 );
+writeFileSync(join(hdrDir, "utilityIconsLogic.mjs"), transformSync("utilityIconsLogic.ts", d3src("utilityIconsLogic.ts"), { lang: "ts" }).code);
+writeFileSync(join(hdrDir, "utilityIcons.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("utilityIcons.tsx", d3src("utilityIcons.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 const hdrCode = transformSync("BoringAgentHeader.tsx", d3src("BoringAgentHeader.tsx"), { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "\.\.\/server\/([\w-]+\.mjs)"/g, (_m, f) => `from ${JSON.stringify(serverUrl(f))}`)
@@ -1292,7 +1296,7 @@ const runningHeaderProps = {
 test("idea-455: a running Normal header renders exactly one turn control, [Interrupt], and no [Stop]", () => {
   const html = renderToStaticMarkup(React.createElement(BoringAgentHeader, runningHeaderProps));
   assert.equal((html.match(/data-testid="boring-interrupt-btn"/g) ?? []).length, 1, "one Interrupt button");
-  assert.match(html, /title="Stop the current turn \(keeps the agent\)"[^>]*>Interrupt</);
+  assert.match(html, /title="Stop the current turn \(keeps the agent\)"[^>]*>.*<span>Interrupt<\/span><\/button>/);
   assert.equal((html.match(/>Interrupt</g) ?? []).length, 1);
   assert.doesNotMatch(html, />Stop</);
   assert.doesNotMatch(html, /Tap to stop|Stopping|data-label="Stop"|boring-hdr-stop/);

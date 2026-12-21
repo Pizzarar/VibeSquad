@@ -5,6 +5,7 @@ import type { SchedulerFeed } from "./BoringShellV2";
 import type { StudioLaneStages } from "./laneStage";
 import { ProposalApplyCard } from "./ProposalApplyCard";
 import { capsText, type ApplyItem } from "./proposalApplyLogic";
+import { resolveQuickBugsLane } from "./pins";
 import type { WaitingRow } from "./proposalsWaiting";
 import { cockpitTrack, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 import { StationConceptCard } from "./stations/StationConceptCard";
@@ -132,6 +133,7 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
       const previous = events.get(key);
       if (!previous || entry.ts >= previous.ts) events.set(key, entry);
     }
+    const bugsLaneId = resolveQuickBugsLane(team)?.id.toLowerCase();
     return lanes.flatMap(({ lane, lead, members }) => {
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
       if (lane.id === "_other" || definition.state === "removed" || isHiddenLane(team, definition)) return [];
@@ -146,25 +148,29 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
       const job = currentLead?.labels?.job?.trim();
       const name = currentLead && agentDisplayName(currentLead, { hub: isHubLane(team, definition) });
       const leadLabel = job && name !== job && !name?.endsWith(` · ${job}`) ? [name, job].filter(Boolean).join(" · ") : name;
-      const errorByMember = new Map(errorAgents.map(member => {
+      const errorEntries = errorAgents.map((member, index) => {
         const who = agentDisplayName(member.agent);
         const why = member.agent.lastError?.trim() || member.attention?.reason?.trim();
-        return [member, why ? `${who}: ${why}` : `${who}: error`] as const;
-      }));
-      const errors = [...new Set(errorByMember.values())];
+        const message = why || "error";
+        return [member, { key: member.agent.id || `error-${index}`, message, text: `${who}: ${message}` }] as const;
+      });
+      const errorByMember = new Map(errorEntries);
+      const errors = errorEntries.map(([, entry]) => entry);
       const reasons = [...new Set(blockers.flatMap(member => {
         const reason = member.attention?.reason?.trim();
         if (!reason) return [];
         const err = errorByMember.get(member);
-        return err && (err === reason || err.endsWith(`: ${reason}`)) ? [] : [reason];
+        return err && (err.message === reason || err.text === reason) ? [] : [reason];
       }))];
       const hub = isHubLane(team, definition);
+      const bugs = Boolean(bugsLaneId && lane.id.toLowerCase() === bugsLaneId);
       const brainstorm = live.find(({ kind }) => kind === "brainstorm");
-      const hubSlot = !hub ? null
-        : (lead?.agent.status === "error" || lead?.attention?.tone === "error"
+      const slot = hub
+        ? (lead?.agent.status === "error" || lead?.attention?.tone === "error"
           || (currentLead && brainstorm?.agent.status !== "error" && brainstorm?.attention?.tone !== "error" && brainstorm?.agent.status !== "running"))
-          ? "overlord" : "riffbot";
-      return [{ projectId: team.id, laneId: lane.id, hubSlot, state, running, leadLabel, workers, errors,
+          ? "overlord" : "riffbot"
+        : bugs ? "bugs" : null;
+      return [{ projectId: team.id, laneId: lane.id, slot, state, running, leadLabel, workers, errors,
         reasons,
         event: [lane.id, definition.code?.replace(/^@/, ""), ...(definition.aliases ?? [])]
           .map(id => events.get(id?.toLowerCase() ?? ""))
@@ -257,7 +263,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         <Tile label="Blocked" title="Lanes that need you" value={liveLanes.filter(lane => lane.state === "Needs you").length} />
       </div>
       <ol className="shell-v2-slots shell-v2-live-lanes" aria-label="Live lanes" onKeyDown={moveSlotFocus}>
-        {liveLanes.map(({ projectId, laneId, hubSlot, state, leadLabel, workers, errors, reasons, event }) => {
+        {liveLanes.map(({ projectId, laneId, slot, state, leadLabel, workers, errors, reasons, event }) => {
           const key = exploringLaneKey(projectId, laneId);
           const pressed = selected === key;
           const name = [laneLabel(projectId, laneId), !project && (projectLabel?.(projectId) ?? projectId)].filter(Boolean).join(" · ");
@@ -275,14 +281,14 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             {(hasSummary || pressed) && <div className="shell-v2-live-lane-detail">
               {detail && <p title={detail}>{detail}</p>}
               {reasons.map(reason => <p key={reason} title={reason}>{reason}</p>)}
-              {errors.map(err => <p key={err} className="shell-v2-live-lane-error" title={err}>{err}</p>)}
+              {errors.map(({ key: errKey, text }) => <p key={errKey} className="shell-v2-live-lane-error" title={text}>{text}</p>)}
               {event && <p title={event.text}>{event.text}</p>}
               {pressed && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-live-lane-inspector">
                 {workerTitles ? <p>{workerTitles}</p>
                   : <p>{`Status: ${state}`}{!leadLabel ? " · No active lead" : ""} · 0 workers in flight</p>}
                 {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
-                  href={hubSlot
-                    ? `?team=${encodeURIComponent(projectId)}&slot=${encodeURIComponent(hubSlot)}`
+                  href={slot
+                    ? `?team=${encodeURIComponent(projectId)}&slot=${encodeURIComponent(slot)}`
                     : `?team=${encodeURIComponent(projectId)}&lane=${encodeURIComponent(laneId)}`}
                   onClick={event => { event.preventDefault(); onOpenLane(projectId, laneId); }}>Open lane</a>}
               </div>}

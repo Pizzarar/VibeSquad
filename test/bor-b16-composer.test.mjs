@@ -16,8 +16,11 @@ const root = resolve(import.meta.dirname, "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
 const dir = mkdtempSync(join(tmpdir(), "vs-b16-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
-const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "").replace(/from "react"/, `from ${JSON.stringify(import.meta.resolve("react"))}`);
-writeFileSync(join(dir, "Bar.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + code);
+const reactUrl = import.meta.resolve("react");
+writeFileSync(join(dir, "utilityIconsLogic.mjs"), transformSync("utilityIconsLogic.ts", read("src", "utilityIconsLogic.ts"), { lang: "ts" }).code);
+writeFileSync(join(dir, "utilityIcons.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("utilityIcons.tsx", read("src", "utilityIcons.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
+const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "").replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`).replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"');
+writeFileSync(join(dir, "Bar.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + code);
 const { BoringComposerBar } = await import(pathToFileURL(join(dir, "Bar.mjs")).href);
 
 const sel = (label, opts) => React.createElement("select", { "aria-label": label }, ...opts.map((o) => React.createElement("option", { key: o }, o)));
@@ -201,7 +204,7 @@ const measureBar = () => {
 };
 
 test("B18b DOM: at 530px (1280x720 ctx open, 482px card) and 550px split-pane width, <= 2 rows and Mode never orphans alone", { skip, timeout: 90_000 }, async (t) => {
-  const sw = React.createElement("button", { type: "button", className: "btn small", "data-testid": "drawer-switch-provider-btn" }, "⇄ Switch to Claude");
+  const sw = React.createElement("button", { type: "button", className: "btn small", "data-testid": "drawer-switch-provider-btn" }, "⇄ ", React.createElement("span", { className: "drawer-switch-verb" }, "Switch to "), "Claude");
   for (const width of [530, 550]) {
     const r = await launch(t.signal, page("dark", "boring", width, { isBs: false, running: true, providerSwitchBtn: sw }), (p) => p.evaluate(measureBar));
     assert.deepEqual(r.overlaps, [], `no overlaps at ${width}px`);
