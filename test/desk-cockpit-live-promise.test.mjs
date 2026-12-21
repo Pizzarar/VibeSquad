@@ -577,3 +577,15 @@ test("track footer shows only the Today and Spend numbers the feed really has", 
   assert.match(footer, /\$1\.50/);
   assert.doesNotMatch(footer, /Per-agent spend unavailable|Unavailable/);
 });
+
+test("Selected card and track row print the same state label for wave-2 work in the all-projects scope", async () => {
+  const { cockpitTrack, slotStateLabel } = await import("../src/shellV2Logic.ts");
+  const status = { projects: { studio: { waveNumber: 1 } },
+    work: [{ workId: "w2", project: "studio", lane: "build", state: "queued", waveNumber: 2 }] };
+  const rowLabel = cockpitTrack(status, null, []).slots.find(slot => slot.state !== "proposed" && slot.work.workId === "w2").label;
+  assert.equal(slotStateLabel(status, null, "w2"), rowLabel);
+  assert.equal(rowLabel, "Queued");
+  assert.equal(slotStateLabel(status, "studio", "w2"), "Wave 2", "the project scope still shows the later wave");
+  const ade = readFileSync(join(import.meta.dirname, "../src/BoringAde.tsx"), "utf8");
+  assert.match(ade, /slotStateLabel\(schedulerFeed\.status, shellProject\?\.id \?\? null, selectedWork\.workId\)/, "the card takes the track's scope, not the work's own project");
+});

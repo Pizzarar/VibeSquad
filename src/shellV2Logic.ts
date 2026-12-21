@@ -295,6 +295,11 @@ export function trackMode(status: SchedulerStatus | null, projectId: string | nu
   return { showSlots: slots.length > 0, hasScheduledWork: slots.some(slot => slot.state !== "proposed") };
 }
 
+/** The state label of one scheduled card as the track row prints it for this scope. The Selected card uses it too, so row and card never disagree. */
+export function slotStateLabel(status: SchedulerStatus | null, scopeProjectId: string | null, workId: string): string | undefined {
+  return cockpitTrack(status, scopeProjectId, []).slots.find(slot => slot.state !== "proposed" && slot.work.workId === workId)?.label;
+}
+
 export function cockpitTrack(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {
   const project = projectId ? status?.projects[projectId.toLowerCase()] : null;
   const wave = countOrNull(project?.waveNumber) || null;

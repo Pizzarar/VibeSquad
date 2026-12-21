@@ -45,7 +45,7 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
-import { cockpitTrack, exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
+import { slotStateLabel, exploringLanes, parseExploringLaneKey, spendSummary } from "./shellV2Logic";
 import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
@@ -1419,8 +1419,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
       selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        stateLabel={selectedWork ? cockpitTrack(schedulerFeed.status, selectedWork.project, []).slots
-          .find(slot => slot.state !== "proposed" && slot.work.workId === selectedWork.workId)?.label : undefined}
+        stateLabel={selectedWork ? slotStateLabel(schedulerFeed.status, shellProject?.id ?? null, selectedWork.workId) : undefined}
         canOpen={selectedWork ? canOpenShellLane(selectedWork.project, selectedWork.lane)
           : exploration ? canOpenShellLane(exploration.projectId, exploration.laneId) : true}
         laneCard={validExploration && selectedLane ? selectedLane : null}
