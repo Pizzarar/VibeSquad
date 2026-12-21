@@ -6,7 +6,7 @@ local source = root .. "/art/ui/station-icons/"
 local art = dofile(source .. "pixels.lua")
 local themes = { "dark", "light" }
 local colors = { o = 5, k = 15, w = 4, t = 7, v = 8, p = 9, c = 10,
-                 a = 11, g = 12, b = 13 }
+                 a = 11, g = 12, b = 13, h = 4 }
 local selected = {}
 for name in (app.params.icons or ""):gmatch("[^,]+") do selected[name] = true end
 
@@ -14,7 +14,7 @@ local function palette(theme)
   local p = Palette{ fromFile = root .. "/art/palette/pc98-" .. theme .. ".gpl" }
   local rgba = {}
   for char, i in pairs(colors) do
-    if char == "o" and theme == "light" then i = colors.k end
+    if (char == "o" or char == "h") and theme == "light" then i = colors.k end
     local col = p:getColor(i)
     rgba[char] = app.pixelColor.rgba(col.red, col.green, col.blue, 255)
   end
