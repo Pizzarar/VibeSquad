@@ -10,6 +10,7 @@ import {
   type OneChatAck,
   type OneChatCommitment,
 } from "./oneChatAck.ts";
+import { subscribeCommitmentChanges } from "./runnerBridge.ts";
 
 export type CommitmentScope = {
   teamId: string;
@@ -75,8 +76,8 @@ export async function fetchLiveCommitments(
 
 /**
  * Merge live K2 ledger commitments into an inline `OneChatAck`, matching by `id`.
- * Live ledger state (`state`, `waitReason`, `waitNext`, `revision`, `buildRevision`, `supersededBy`, etc.)
- * overrides the snapshot embedded in the chat entry while keeping unmatched inline items intact.
+ * The live ledger record is the source of truth for matched rows so cleared optional
+ * fields (`waitReason`, `waitNext`, `supersededBy`, etc.) are not preserved from the inline snapshot.
  */
 export function hydrateOneChatAck(
   ack: OneChatAck,
@@ -95,7 +96,7 @@ export function hydrateOneChatAck(
     const live = liveById.get(item.id);
     if (!live) return item;
     changed = true;
-    return { ...item, ...live };
+    return live;
   });
 
   return changed ? { ...ack, commitments } : ack;
@@ -103,7 +104,8 @@ export function hydrateOneChatAck(
 
 /**
  * Subscribe to live K2 commitments for the active lane/project.
- * Re-fetches when `teamId`, `laneId`, or `refreshKey` changes; skips in `?demo=1` mode.
+ * Keys the snapshot by `(teamId, laneId)` so a scope change immediately drops the previous
+ * lane's ledger, and refreshes on lane-scoped commitment SSE events as well as `refreshKey`.
  */
 export function useLiveCommitments(
   scope: CommitmentScope | null | undefined,
@@ -111,13 +113,28 @@ export function useLiveCommitments(
 ): readonly OneChatCommitment[] {
   const teamId = scope?.teamId?.trim() ?? "";
   const laneId = scope?.laneId?.trim() ?? "";
-  const [commitments, setCommitments] = useState<readonly OneChatCommitment[]>([]);
+  const scopeKey = !DEMO && teamId && laneId
+    ? `${teamId.toLowerCase()}::${laneId.toLowerCase()}`
+    : "";
+  const [snapshot, setSnapshot] = useState<{
+    scopeKey: string;
+    commitments: readonly OneChatCommitment[];
+  }>({ scopeKey: "", commitments: [] });
+  const [changeSeq, setChangeSeq] = useState(0);
 
   useEffect(() => {
-    if (DEMO || !teamId || !laneId) {
-      setCommitments([]);
+    if (!scopeKey) return;
+    return subscribeCommitmentChanges({ teamId, laneId }, () => {
+      setChangeSeq((n) => n + 1);
+    });
+  }, [scopeKey, teamId, laneId]);
+
+  useEffect(() => {
+    if (!scopeKey) {
+      setSnapshot({ scopeKey: "", commitments: [] });
       return;
     }
+    setSnapshot((prev) => (prev.scopeKey === scopeKey ? prev : { scopeKey, commitments: [] }));
 
     const controller = new AbortController();
     let active = true;
@@ -125,7 +142,7 @@ export function useLiveCommitments(
     void fetchLiveCommitments({ teamId, laneId }, { signal: controller.signal }).then((res) => {
       if (!active || controller.signal.aborted) return;
       if (res.ok) {
-        setCommitments(res.commitments);
+        setSnapshot({ scopeKey, commitments: res.commitments });
       }
     });
 
@@ -133,7 +150,7 @@ export function useLiveCommitments(
       active = false;
       controller.abort();
     };
-  }, [teamId, laneId, refreshKey]);
+  }, [scopeKey, teamId, laneId, refreshKey, changeSeq]);
 
-  return commitments;
+  return snapshot.scopeKey === scopeKey ? snapshot.commitments : [];
 }

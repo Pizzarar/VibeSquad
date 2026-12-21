@@ -88,6 +88,11 @@ export function cleanRevision(v: unknown): string | undefined {
   return cleanStr(v);
 }
 
+/** Format a commitment revision for UI display, prefixing bare digits with `r` (e.g. `1` -> `r1`). */
+export function formatRevisionLabel(rev: string): string {
+  return /^\d+$/.test(rev) ? `r${rev}` : rev;
+}
+
 /**
  * True when a commitment is `ready_to_try` and its build is done (`buildRevision !== "0"`)
  * and current (`buildRevision === revision` when both are present).

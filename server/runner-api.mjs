@@ -11,6 +11,7 @@ import { defangPromptFences } from "./write-guards.mjs";
 import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
 import { ownerReviewWaiver } from "./review-waiver.mjs";
 import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
+import { onCommitmentChange } from "./commitments.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
@@ -75,7 +76,16 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     if (parts[0] === "events" && parts.length === 1 && req.method === "GET") {
       // Connect-only: the VS server's supervisor owns the runner; the stream retries until it is up.
       // @Dra M3b fix4 H1: only the owner sees a mock seat's lifecycle text (a failed turn's error can be the next mock).
-      if (caller?.kind === "owner") return streamEvents(req, res, backend);
+      if (caller?.kind === "owner") {
+        return streamEvents(
+          req,
+          res,
+          backend,
+          HEARTBEAT_MS,
+          null,
+          (write) => onCommitmentChange(({ teamId, laneId, updatedAt }) => write({ kind: "commitments", teamId, laneId, updatedAt })),
+        );
+      }
       // @Dra M3b fix5 M1: an unlabelled ev.agent (snapshotFor placeholder) falls through to the known record; neither labelled
       // = a seat for turn_ended / upstream_exit (seatOfStreamEvent fails closed).
       const seatOf = (ev) => seatOfStreamEvent(ev, backend.live?.known?.get?.(ev.agentId));

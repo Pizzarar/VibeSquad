@@ -1,6 +1,8 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   composerSendTitle,
@@ -11,6 +13,7 @@ import {
 import {
   cleanRevision,
   extractEntryOneChatAck,
+  formatRevisionLabel,
   hasOneChatAck,
   isCommitmentReadyToTry,
   normalizeOneChatAck,
@@ -24,6 +27,17 @@ import {
   fetchLiveCommitments,
   hydrateOneChatAck,
 } from "../src/oneChatLiveAdapter.ts";
+import {
+  notifyCommitmentChange,
+  subscribeCommitmentChanges,
+} from "../src/runnerBridge.ts";
+import {
+  addCommitment,
+  holdCommitment,
+  markReady,
+  onCommitmentChange,
+  transitionCommitment,
+} from "../server/commitments.mjs";
 import {
   computeBackstageRuns,
   formatBackstageSummary,
@@ -317,6 +331,117 @@ test("oneChatLiveAdapter fetches K2 commitments, hydrates state transitions + su
     resolveSupersededBy(hydrated, hydrated.commitments[1].supersededBy, liveRes.commitments),
     { id: "cmt_abc_333333", label: "Scope only Reorder fix", foundInAck: false },
   );
+});
+
+test("hydrateOneChatAck clears waitReason, waitNext, and supersededBy when omitted on live ledger match (M2)", () => {
+  const inlineAck = normalizeOneChatAck({
+    commitments: [
+      {
+        id: "cmt_wait_111111",
+        kind: "bug",
+        title: "Fix drag reorder snap-back",
+        state: "held",
+        waitReason: "waiting for owner GO",
+        waitNext: "Resume build after approval",
+        supersededBy: "cmt_other_999999",
+        revision: 1,
+        buildRevision: 0,
+      },
+      {
+        id: "cmt_wait_222222",
+        kind: "work",
+        title: "Wire live adapter",
+        state: "building",
+        waitReason: "queued behind Reorder",
+        waitNext: "Starts next",
+        revision: 2,
+        buildRevision: 1,
+      },
+    ],
+  });
+  assert.ok(inlineAck);
+
+  const live = [
+    {
+      id: "cmt_wait_111111",
+      kind: "bug",
+      title: "Fix drag reorder snap-back",
+      state: "building",
+      revision: "1",
+      buildRevision: "1",
+    },
+    {
+      id: "cmt_wait_222222",
+      kind: "work",
+      title: "Wire live adapter",
+      state: "ready_to_try",
+      revision: "2",
+      buildRevision: "2",
+      sha: "cafe1234",
+    },
+  ];
+
+  const hydrated = hydrateOneChatAck(inlineAck, live);
+  assert.equal(hydrated.commitments[0].state, "building");
+  assert.equal(hydrated.commitments[0].waitReason, undefined);
+  assert.equal(hydrated.commitments[0].waitNext, undefined);
+  assert.equal(hydrated.commitments[0].supersededBy, undefined);
+  assert.equal(hydrated.commitments[1].state, "ready_to_try");
+  assert.equal(hydrated.commitments[1].waitReason, undefined);
+  assert.equal(hydrated.commitments[1].waitNext, undefined);
+  assert.equal(isCommitmentReadyToTry(hydrated.commitments[1]), true);
+});
+
+test("lane-scoped commitment change signal fires on idle ledger hold and scopes runnerBridge listeners (M1, L1)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-cmt-signal-"));
+  const events = [];
+  const offLedger = onCommitmentChange((ev) => events.push(ev));
+
+  let deskHits = 0;
+  let otherHits = 0;
+  const offDesk = subscribeCommitmentChanges({ teamId: "VibeSquad", laneId: "Desk" }, () => { deskHits += 1; });
+  const offOther = subscribeCommitmentChanges({ teamId: "VibeSquad", laneId: "Bug" }, () => { otherHits += 1; });
+
+  try {
+    const scope = { teamId: "vibesquad", laneId: "desk" };
+    const opts = { rootDir: dir };
+    const added = await addCommitment(scope, {
+      kind: "work",
+      title: "Verify idle hold refresh",
+      sourceMsgId: "msg-idle-1",
+      sourceIndex: 0,
+    }, opts);
+    await transitionCommitment(scope, added.commitment.id, "claimed", {}, opts);
+    await transitionCommitment(scope, added.commitment.id, "building", {}, opts);
+    await markReady(scope, added.commitment.id, { buildRevision: 1, currentStampCommit: "abc1234", sha: "abc1234" }, opts);
+    events.length = 0;
+
+    // Simulate a hold arriving from the ledger while the chat timeline is idle (no new messages).
+    const held = await holdCommitment(scope, added.commitment.id, { waitReason: "Owner paused slice" }, opts);
+    assert.equal(held.commitment.state, "held");
+    assert.equal(events.length, 1);
+    assert.equal(events[0].teamId, "vibesquad");
+    assert.equal(events[0].laneId, "desk");
+
+    // Forward the SSE event payload through runnerBridge's lane-scoped listener.
+    notifyCommitmentChange(events[0].teamId, events[0].laneId);
+    assert.equal(deskHits, 1);
+    assert.equal(otherHits, 0);
+  } finally {
+    offDesk();
+    offOther();
+    offLedger();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Verify useLiveCommitments keys snapshot by scopeKey and Timeline formats numeric revisions with r-prefix.
+  const adapterSrc = readSrc("oneChatLiveAdapter.ts");
+  assert.match(adapterSrc, /snapshot\.scopeKey === scopeKey \? snapshot\.commitments : \[\]/);
+  assert.match(adapterSrc, /subscribeCommitmentChanges/);
+  assert.equal(formatRevisionLabel("1"), "r1");
+  assert.equal(formatRevisionLabel("rev-12"), "rev-12");
+  const timelineSrc = readSrc("Timeline.tsx");
+  assert.match(timelineSrc, /formatRevisionLabel\(c\.revision\)/);
 });
 
 // ── 2. Concrete delivery-wait reason in Composer (idea-3072) ──────────────────

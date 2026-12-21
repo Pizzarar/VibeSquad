@@ -315,11 +315,34 @@ export function writeLedgerAtomic(file, text, { rename = renameSync } = {}) {
   }
 }
 
+const commitmentListeners = new Set();
+
+/**
+ * Subscribe to committed ledger mutations for any scope (`{ teamId, laneId, updatedAt }`).
+ * Returns an unsubscribe function.
+ */
+export function onCommitmentChange(cb) {
+  if (typeof cb !== "function") return () => {};
+  commitmentListeners.add(cb);
+  return () => commitmentListeners.delete(cb);
+}
+
+function notifyCommitmentChange(ev) {
+  for (const cb of [...commitmentListeners]) {
+    try {
+      cb(ev);
+    } catch {
+      // Listener errors must not fail ledger mutations.
+    }
+  }
+}
+
 async function mutateLedger(scope, opts, edit) {
   const { teamId, laneId, file } = resolveScope(scope, opts);
   checkLedgerPath(file);
   const lockOpts = opts?.lockOpts ?? {};
-  return withFileLock(file, (lock) => {
+  let changedUpdatedAt = null;
+  const result = await withFileLock(file, (lock) => {
     checkLedgerPath(file);
     let raw = null;
     try {
@@ -349,9 +372,14 @@ async function mutateLedger(scope, opts, edit) {
       validateDocument(doc, teamId, laneId);
       lock.assertOwned();
       writeLedgerAtomic(file, JSON.stringify(doc, null, 2) + "\n");
+      changedUpdatedAt = now;
     }
     return result;
   }, lockOpts);
+  if (changedUpdatedAt !== null) {
+    notifyCommitmentChange({ teamId, laneId, updatedAt: changedUpdatedAt });
+  }
+  return result;
 }
 
 function findOrThrow(commitments, id) {

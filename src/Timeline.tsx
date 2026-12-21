@@ -52,7 +52,7 @@ import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parseProm
 import { decisionCardId, parseDecision } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock, etDateTime } from "./etTime";
-import { extractEntryOneChatAck, isCommitmentReadyToTry, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck, type OneChatCommitment } from "./oneChatAck";
+import { extractEntryOneChatAck, formatRevisionLabel, isCommitmentReadyToTry, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck, type OneChatCommitment } from "./oneChatAck";
 import { hydrateOneChatAck, useLiveCommitments } from "./oneChatLiveAdapter";
 import { computeBackstageRuns, formatBackstageSummary, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
 import "./oneChat.css";
@@ -101,7 +101,15 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
       <ul className="one-chat-ack-list">
         {displayAck.commitments.map((c, idx) => {
           const readyToTry = isCommitmentReadyToTry(c);
-          const displayState = c.state === "ready_to_try" && !readyToTry ? "building" : c.state;
+          // Intentional staleness guard: a `ready_to_try` row with buildRevision=0 or behind `revision`
+          // must not offer "Open in Try" and renders as Building until the current revision's build lands.
+          const staleBuild = c.state === "ready_to_try" && !readyToTry;
+          const displayState = staleBuild ? "building" : c.state;
+          const stateTitle = staleBuild
+            ? (c.buildRevision === "0"
+              ? "Waiting for initial build"
+              : `Rebuilding for ${c.revision !== undefined ? formatRevisionLabel(c.revision) : "latest revision"}`)
+            : undefined;
           const superseded = displayState === "superseded";
           const replacedBy = resolveSupersededBy(displayAck, c.supersededBy, liveCommitments);
           return (
@@ -121,7 +129,7 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
               <div className="one-chat-ack-body">
                 <div className="one-chat-ack-title-line">
                   <span className="one-chat-ack-title">{c.title}</span>
-                  {c.revision !== undefined && <span className="one-chat-ack-rev">{c.revision}</span>}
+                  {c.revision !== undefined && <span className="one-chat-ack-rev">{formatRevisionLabel(c.revision)}</span>}
                 </div>
                 {c.waitReason && (
                   <span className="one-chat-ack-wait" data-testid="one-chat-ack-wait">
@@ -158,7 +166,7 @@ export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?
               </div>
             </div>
             <div className="one-chat-ack-meta">
-              <span className={`one-chat-ack-state one-chat-state-${displayState}`}>
+              <span className={`one-chat-ack-state one-chat-state-${displayState}`} title={stateTitle}>
                 {ONE_CHAT_STATE_LABEL[displayState]}
               </span>
               {c.state === "ready_to_try" && onOpenTry && readyToTry && (

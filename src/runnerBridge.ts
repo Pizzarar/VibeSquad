@@ -93,6 +93,36 @@ const notifyTimeline = (id?: string, catchUp = false) => {
   for (const [k, set] of timelineListeners) if (!id || k === id) for (const cb of [...set]) cb(catchUp);
 };
 
+const commitmentListeners = new Map<string, Set<() => void>>();
+const commitmentScopeKey = (teamId: string, laneId: string) =>
+  `${teamId.trim().toLowerCase()}::${laneId.trim().toLowerCase()}`;
+
+/** Notify mounted commitment subscribers for a `(teamId, laneId)` scope, or all scopes when omitted (catch-up). */
+export const notifyCommitmentChange = (teamId?: string, laneId?: string): void => {
+  const key = teamId && laneId ? commitmentScopeKey(teamId, laneId) : null;
+  for (const [k, set] of commitmentListeners) {
+    if (!key || k === key) for (const cb of [...set]) cb();
+  }
+};
+
+/** Subscribe to live commitment ledger updates for a `(teamId, laneId)` scope. */
+export function subscribeCommitmentChanges(
+  scope: { teamId: string; laneId: string } | null | undefined,
+  cb: () => void,
+): () => void {
+  const teamId = scope?.teamId?.trim() ?? "";
+  const laneId = scope?.laneId?.trim() ?? "";
+  if (!teamId || !laneId) return () => {};
+  const key = commitmentScopeKey(teamId, laneId);
+  let set = commitmentListeners.get(key);
+  if (!set) commitmentListeners.set(key, (set = new Set()));
+  set.add(cb);
+  return () => {
+    set!.delete(cb);
+    if (!set!.size && commitmentListeners.get(key) === set) commitmentListeners.delete(key);
+  };
+}
+
 /** The agent handle Timeline.tsx and the pin previews use: refetch over HTTP, subscribe to the runner event stream (no polling). */
 export function runnerHandle(id: string) {
   const refetch = async (opts: { limit?: number } = {}): Promise<TimelineResult> => call<TimelineResult>(`/agents/${id}/timeline?limit=${opts.limit ?? 60}`);
@@ -133,6 +163,7 @@ export type RunnerStreamEvent =
   | { kind: "remove"; agentId: string }
   | { kind: "status"; agentId: string; from: string; to: string }
   | { kind: "timeline"; agentId: string; seq: number; type: string }
+  | { kind: "commitments"; teamId: string; laneId: string; updatedAt?: string }
   /** L1: bug-tester streams only: a line landed in THIS device's own thread (no agentId/type/text). Refetch mounted timelines. */
   | { kind: "tester-thread"; seq?: number }
   | { kind: "connected" | "disconnected" | "hb" };
@@ -358,6 +389,7 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
           touch();
           onConnection?.(true);
           notifyTimeline(undefined, true); // reconnect: anything emitted while the stream was down is lost
+          notifyCommitmentChange();
         };
         cur.onerror = () => {
           if (es !== cur) return;
@@ -374,6 +406,7 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
           if (document.hidden) return;
           reviveIfClosed();
           notifyTimeline(undefined, true);
+          notifyCommitmentChange();
         });
       if (typeof window !== "undefined") window.addEventListener("online", reviveIfClosed);
       const onMessage = (m: MessageEvent) => {
@@ -385,12 +418,14 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
         }
         if (ev.kind === "hb") return;
         if (ev.kind === "timeline") return notifyTimeline(ev.agentId);
+        if (ev.kind === "commitments") return notifyCommitmentChange(ev.teamId, ev.laneId);
         if (ev.kind === "tester-thread") return notifyTimeline();
         // Runner unreachable: the server says "disconnected" instead of an (empty) roster, so keep every agent we have.
         if (ev.kind === "disconnected" || ev.kind === "connected") batch.flush();
         if (ev.kind === "disconnected") return onConnection?.(false);
         if (ev.kind === "connected") {
           onConnection?.(true);
+          notifyCommitmentChange();
           return notifyTimeline(undefined, true);
         }
         // Keep the one-by-one end state: a snapshot, or re-adding an agent a pending remove archives, publishes the batch first.
