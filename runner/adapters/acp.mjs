@@ -13,6 +13,7 @@ import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
+import { leadLaunchGuard } from "../../server/lead-model-guard.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
@@ -513,6 +514,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         emit('meter_interrupted', interrupted);
       }
       let modelUnavailable = null; // model selection failed: fail over this spawn without capping the provider
+      let leadGuardModel = null; // idea-3109 r17 H1: { effort } when the Lead guard replaced the catalog pick
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
       let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
@@ -737,6 +739,21 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             }
             if (id) emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
           }
+          // idea-3109 r17 H1: the model ACP actually sets obeys the Lead guard (server/lead-model-guard.mjs, the runner's own
+          // _start re-check): a catalog fallback (Helium gone -> Hydrogen) on a Lead with no recorded owner pin lands on the
+          // default chain's Gemini rung instead. The session event reports it (leadGuard) so the runner records the real model.
+          const leadFix = id ? leadLaunchGuard({ meta, model: id }) : null;
+          if (leadFix) {
+            const fixed = resolveModelRequest(leadFix.model, advertised, leadFix.effort, PROVIDER_ALIASES[provider] ?? provider);
+            if (!fixed) {
+              modelUnavailable = modelUnavailableMessage(provider, leadFix.model, offeredIds, leadFix.effort);
+              emit('stderr', { line: modelUnavailable });
+              throw new Error(modelUnavailable);
+            }
+            emit('stderr', { line: `Lead model rule: ${id} needs an owner pin; using ${fixed}` });
+            id = fixed;
+            leadGuardModel = { effort: leadFix.effort };
+          }
           if (!id && !advertised.length) {
             if (viaConfig || s.models || current === model) id = model;
             else if (pinOnResume && sessionId === resume && !current) {
@@ -856,7 +873,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         }
         sessionReady = true;
         lastOfferedEfforts = offeredEfforts();
-        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts });
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), ...(leadGuardModel ? { leadGuard: leadGuardModel } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts });
       })();
       let failed = null;
       ready.catch((e) => {

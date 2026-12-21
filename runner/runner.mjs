@@ -1401,6 +1401,11 @@ export class Runner {
         const reportedModel = String(data.model ?? '').trim();
         const reportedEffort = normalizeEffort(data.effort);
         const tierA = isAttestedTierA(meta);
+        // idea-3109 r17 H1: the adapter replaced its catalog pick under the Lead rule; fold the model it actually set.
+        if (data.leadGuard && reportedModel) {
+          const effort = normalizeEffort(data.leadGuard.effort) || undefined;
+          try { this.store.append(id, 'meta', { patch: { model: reportedModel, ...(effort ? { thinkingOptionId: effort } : {}) }, source: 'lead-guard' }); } catch { /* log gone */ }
+        }
         if (attested && (!reportedModel ? tierA : !attestedModelMatches(attested, reportedModel, provider, { attestedEffort, actualEffort: reportedEffort, session: true, tierA }))) {
           const missing = !reportedModel;
           const code = missing ? 'ATTESTED_MODEL_UNVERIFIED' : 'ATTESTED_MODEL_MISMATCH';
