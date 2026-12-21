@@ -7,8 +7,8 @@ export function rightStackDecisions(items: readonly DecisionItem[], projectId: s
   const project = projectId?.toLowerCase();
   return items.filter(item => {
     if (project !== undefined && item.squad.toLowerCase() !== project) return false;
-    // idea-3134: old logged Disk low / Scratch budget cards (even ones carrying a sweep-apply action) stay hidden.
-    if (item.action?.verb === "sweep-apply" && /^(?:Scratch budget exceeded\b|Disk low on\b)/i.test((item.rawText || item.ask || "").trim())) return false;
+    // idea-3134: old logged Disk low / Scratch budget cards (even ones carrying a sweep-apply action) stay hidden (only the vibesquad-server producer; an agent's lookalike card shows).
+    if (item.action?.verb === "sweep-apply" && (item.askerId || item.asker?.id) === "vibesquad-server" && /^(?:Scratch budget exceeded\b|Disk low on\b)/i.test((item.rawText || item.ask || "").trim())) return false;
     if (item.cardType || item.action) return true;
 
     // Inferred choices can come from the Decision Assistant rewriting a raw notice.

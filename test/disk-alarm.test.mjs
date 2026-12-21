@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { openScratchCardFromLog, createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX, scratchCardMatches } from "../server/disk-alarm.mjs";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX } from "../server/disk-alarm.mjs";
 import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
 
 const isAlarm = (l) => l.type === "metric" && /^(Disk low on|scratch-budget exceeded)/.test(l.text);
@@ -392,7 +392,7 @@ test("scratch budgets sum all units, warn with ample disk free, and re-arm below
     targets: ["C:\\data"], platform: "win32",
     stat: async () => ({ total: 100 * G, free: 29 * G }),
     scanScratch: async () => { scans++; return dirs; },
-    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "5" }, realertMs: 0,
+    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "5" },
     log: (type, text, fields) => logs.push({ type, text, ...fields }),
   });
   const warnings = () => logs.filter((l) => isAlarm(l));
@@ -422,7 +422,7 @@ test("scratch budget episodes are independent and vanished keys re-arm after a c
   const logs = [];
   let dirs = [unit("Alpha", 12)];
   const alarm = createDiskAlarm({
-    targets: [], scanScratch: async () => dirs, projectWarnBytes: 10 * G, unitWarnBytes: 5 * G, realertMs: 0,
+    targets: [], scanScratch: async () => dirs, projectWarnBytes: 10 * G, unitWarnBytes: 5 * G,
     log: (type, text) => { if (type === "metric" && /^(Disk low on|scratch-budget exceeded)/.test(text)) logs.push(text); },
   });
   await alarm.tick();
@@ -492,23 +492,6 @@ test("scratch scan uses the configured root and includes empty units but exclude
   assert.deepEqual(await biggestDirs([scratch], { scratch: true, limit: Infinity }), [
     { name: "empty", bytes: 0, partial: false, project: "Alpha", unit: true },
   ]);
-});
-
-// idea-2844: one scratch-budget card per project; growth updates, a close plus the floor refiles.
-test("scratchCardMatches pairs a card with its project from the action or the text", () => {
-  assert.equal(scratchCardMatches({ action: { verb: "sweep-apply", args: { project: "A" } } }, "A"), true);
-  assert.equal(scratchCardMatches({ action: { verb: "sweep-apply", args: { project: "B" } } }, "A"), false);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded: project=A 25G" }, "A"), true);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded: project=AB 25G" }, "A"), false);
-  assert.equal(scratchCardMatches({ ask: "Disk low" }, "A"), false);
-});
-
-// idea-2844 review: real Squad log, a restart (fresh alarm) must still see the open card, including unit-only and non-sweep projects.
-test("scratchCardMatches: leading (project) tag is exact and survives truncated rows", () => {
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded (A): Alp 9G" }, "A"), true);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded (AB): A 9G" }, "A"), false);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded (A)" }, "A"), true);
-  assert.equal(scratchCardMatches({ ask: "Scratch budget exceeded: unit=A/u 9G" }, "A"), true);
 });
 
 test("idea-3134: disk-low and scratch-budget alarms never file needs-you; they metric and kick the existing autosweep (throttled)", async () => {

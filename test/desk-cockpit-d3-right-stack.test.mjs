@@ -45,14 +45,14 @@ test("raw health notices stay out even when attributed to an agent or rewritten"
   assert.deepEqual(rightStackDecisions(items, "studio"), items.slice(5));
 });
 
-test("idea-3134: logged Scratch budget / Disk low sweep-apply cards stay hidden whatever the asker", () => {
+test("idea-3134: only vibesquad-server Scratch budget / Disk low sweep-apply cards are hidden; an agent's lookalike shows", () => {
   const action = { verb: "sweep-apply", args: { project: "Studio" } };
   const items = [
     { squad: "Studio", askerId: "vibesquad-server", ask: "Scratch budget exceeded (Studio): a 9G", action },
     { squad: "Studio", askerId: "rn-lead", rawText: "Disk low on C: 2 GB free (4%).", ask: "x", action },
     { squad: "Studio", askerId: "rn-lead", ask: "Sweep old scratch?", action },
   ];
-  assert.deepEqual(rightStackDecisions(items, "studio"), [items[2]]);
+  assert.deepEqual(rightStackDecisions(items, "studio"), [items[1], items[2]]);
 });
 
 test("one-tap results require an acknowledgement for the selected decision", () => {

@@ -635,8 +635,8 @@ if (isMain) {
       import("./mock-seat.mjs").then(({ scheduleSeatRecovery }) => scheduleSeatRecovery({ backend: sharedRunnerBackend(), home: vsHome() }))
         .catch((err) => console.warn("mock seat recovery not started:", err?.message ?? err));
     }
-    const autosweepHolder = { tick: null }; // idea-3134: the disk alarm kicks the existing worktree/scratch autosweep
-    if (process.env.VS_DISK_ALARM !== "0") { try { const da = startDiskAlarm({ rootDir, autosweep: () => autosweepHolder.tick?.() }); server.once("close", () => da.stop()); } catch (err) { console.warn("disk alarm not started:", err?.message ?? err); } }
+    const autosweepHolder = { trigger: null }; // idea-3134: the disk alarm kicks the existing worktree/scratch autosweep
+    if (process.env.VS_DISK_ALARM !== "0") { try { const da = startDiskAlarm({ rootDir, autosweep: () => autosweepHolder.trigger?.({ forceScratch: true }) }); server.once("close", () => da.stop()); } catch (err) { console.warn("disk alarm not started:", err?.message ?? err); } }
     if (process.env.VS_IDLE_KICK !== "0") { try { const ik = startIdleLaneKick({ runner: sharedRunnerBackend(), rootDir }); server.once("close", () => ik.stop()); } catch (err) { console.warn("idle lane kick not started:", err?.message ?? err); } }
     // B1 (PLAN_DISK_LIFECYCLE_1121): slow-tick TTL on VS's own "vs-<name>-XXXXXX" Temp scratch dirs; never under a test runner.
     if (process.env.VS_TEMP_TTL !== "0" && !underTestRunner()) {
@@ -647,7 +647,7 @@ if (isMain) {
     }
     // W1 (PLAN_DISK_LIFECYCLE_1121): when a unit's merge lands on the default branch, report (default) or, with
     // VS_WORKTREE_AUTOSWEEP=apply, remove its worktree (merged + clean + no live cwd; branch kept). =0 turns the tick off.
-    if (process.env.VS_WORKTREE_AUTOSWEEP !== "0") { try { const ws = startWorktreeAutoSweep({ runner: sharedRunnerBackend(), apply: process.env.VS_WORKTREE_AUTOSWEEP === "apply" }); autosweepHolder.tick = ws.tick; server.once("close", () => ws.stop()); } catch (err) { console.warn("worktree auto-sweep not started:", err?.message ?? err); } }
+    if (process.env.VS_WORKTREE_AUTOSWEEP !== "0") { try { const ws = startWorktreeAutoSweep({ runner: sharedRunnerBackend(), apply: process.env.VS_WORKTREE_AUTOSWEEP === "apply" }); autosweepHolder.trigger = ws.trigger; server.once("close", () => ws.stop()); } catch (err) { console.warn("worktree auto-sweep not started:", err?.message ?? err); } }
 
     if (wantOpen) void openBrowser(servedOpenUrl());
   });
