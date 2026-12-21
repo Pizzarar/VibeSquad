@@ -1,6 +1,8 @@
 type CoordinatorRole = "lead" | "brainstorm";
 export const LEAD_PROFILE_AUTO_LABEL: "vs.profile-auto";
 export const LEAD_FAILOVER_FROM_LABEL: "vs.failover-from";
+export function ownerCoordinatorChoice(labels: Record<string, string | undefined> | undefined): string;
+export function automaticPickLabels(picked: string, preferred: string | undefined): Record<string, string>;
 export const OPUS_COORDINATOR_LANES: readonly string[];
 export function isOpusCoordinatorLane(lane?: string): boolean;
 export function defaultClaudeCoordinatorProfile(role: CoordinatorRole, lane?: string): string;

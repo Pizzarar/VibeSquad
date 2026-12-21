@@ -1,4 +1,4 @@
-import { LEAD_FAILOVER_FROM_LABEL, LEAD_PROFILE_AUTO_LABEL, inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { LEAD_FAILOVER_FROM_LABEL, LEAD_PROFILE_AUTO_LABEL, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): the pure zone→agent mapping. RiffBot is the hub Buddy (left),
 // the Overlord is the hub lead (right). No React here so it is unit-testable under node.
 import { coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices.ts";
@@ -93,7 +93,7 @@ export function overlordProfile(view: TeamView, state: Pick<ProfilesState, "prof
   const prevLabels = (prev?.agent.labels ?? {}) as Record<string, string | undefined>;
   // idea-3109 r15 H4: only an owner-chosen profile is sticky. An automatic pick (vs.profile-auto) re-resolves the default
   // chain, or the owner choice it stood in for (vs.failover-from).
-  const saved = String(prevLabels[LEAD_FAILOVER_FROM_LABEL] || (prevLabels[LEAD_PROFILE_AUTO_LABEL] === "1" ? "" : prevLabels.profile) || "").trim();
+  const saved = ownerCoordinatorChoice(prevLabels);
   const preferred = override ?? (saved ? inheritedCoordinatorProfile("lead", lane, saved) : undefined);
   const choices = coordinatorSwitchChoices(state, "lead", lane, preferred ?? "");
   // idea-3109 r14 H2: Resume takes the predecessor's owner-chosen profile, else the default Lead chain (Opus -> Sol -> Neon),

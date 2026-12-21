@@ -9,6 +9,22 @@ export const LEAD_PROFILE_AUTO_LABEL = "vs.profile-auto";
 /** Same key as server/provider-failover.mjs FAILOVER_FROM_LABEL (browser-safe copy). */
 export const LEAD_FAILOVER_FROM_LABEL = "vs.failover-from";
 
+/** idea-3109 r16 H3: the profile a coordinator successor (Lead handoff, Resume Overlord) inherits: the owner choice an
+ * automatic pick stood in for (vs.failover-from), else the profile unless it was an automatic pick; "" = default chain.
+ * @param {Record<string, string | undefined> | undefined} labels */
+export function ownerCoordinatorChoice(labels) {
+  const l = labels ?? {};
+  return String(l[LEAD_FAILOVER_FROM_LABEL] || (l[LEAD_PROFILE_AUTO_LABEL] === "1" ? "" : l.profile) || "").trim();
+}
+
+/** idea-3109 r16 H3: labels a successor spawn carries when its profile is not the owner's choice (preferred).
+ * @param {string} picked @param {string | undefined} preferred @returns {Record<string, string>} */
+export function automaticPickLabels(picked, preferred) {
+  const want = String(preferred ?? "").trim();
+  if (want && String(picked ?? "").trim().toLowerCase() === want.toLowerCase()) return {};
+  return { [LEAD_PROFILE_AUTO_LABEL]: "1", ...(want ? { [LEAD_FAILOVER_FROM_LABEL]: want } : {}) };
+}
+
 export const OPUS_COORDINATOR_LANES = Object.freeze(["vibesquad", "bug-chaser", "release-desk"]);
 
 export function isOpusCoordinatorLane(lane) {

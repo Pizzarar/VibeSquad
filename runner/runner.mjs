@@ -194,9 +194,10 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // W3: vs verdict trusts only a spawn hook's immutable full-promise record.
 // idea-3109 r16 H1: Lead routing provenance. vs.profile-auto (automatic default-chain pick), vs.failover-from (the owner choice a
 // fallback stood in for) and vs.route-override (an explicit provider/model pin) are written by the VS server (lead-handoff,
-// brainstorm, failover respawn) and the owner UI. vs.route-override on a Lead may come only from the owner or the Squad's
-// Overlord. A Buddy-spawned Lead has all three stripped (spawnMetaForAgent) and no agent may patch them later.
+// brainstorm, failover respawn, the spawn hook) and the owner UI. vs.route-override on a Lead may come only from the owner or the
+// Squad's Overlord: a Buddy-spawned Lead has it stripped (spawnMetaForAgent); the hook sanitizes the other two. No agent patches them later.
 export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override'];
+const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL];
 export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence'];
 // Shadow reviews are excluded from earned trust. A caller must never be able
 // to hide the first attempt, either at spawn or with a later metadata patch.
@@ -444,7 +445,9 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
     role = 'lead';
     lane = targetLane;
     if (!asOverlord) {
-      for (const k of [...LEAD_ROUTING_LABELS, LEAD_PIN_LABEL]) delete out.labels[k];
+      // r16 H3: only the pin carriers. vs.profile-auto / vs.failover-from reach here after the spawn hook, which drops a
+      // Buddy's own values and stamps the live failover's (server/hooks/agent-duties.ts final Lead chokepoint).
+      for (const k of LEAD_PIN_CARRIERS) delete out.labels[k];
       if (out.env && typeof out.env === 'object') delete out.env.VS_ROUTE_OVERRIDE;
     }
   } else if (want.role && want.role !== 'worker') {
@@ -2841,6 +2844,15 @@ export class Runner {
           );
         }
       }
+    }
+    // idea-3109 r16 gap 4b: an admin meta patch is held to the Lead model rule at write time (the same check _start runs):
+    // an unpinned Lead patched to Hydrogen records the default chain's Gemini rung instead. The pin comes from the record or
+    // this patch's own labels (an admin write may record one).
+    if (clean.model) {
+      const f = this._fold(id);
+      const meta = { ...(f?.created?.meta ?? {}), ...(f?.meta ?? {}), ...clean, labels: { ...(f?.created?.meta?.labels ?? {}), ...(f?.meta?.labels ?? {}), ...(clean.labels ?? {}) } };
+      const fix = leadLaunchGuard({ meta, model: clean.model });
+      if (fix) { clean.model = fix.model; clean.thinkingOptionId = fix.effort; }
     }
     const apply = () => this.store.append(id, 'meta', { patch: clean });
     return clean.model ? this._withBudget(id, clean.model, apply) : apply();

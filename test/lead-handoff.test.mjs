@@ -2321,3 +2321,26 @@ test("idea-3109 r13 H1: notes-only edit on the old shipped Lead - Gemini (Hydrog
     }
   }
 });
+
+// idea-3109 r16 H3 (Review r2 rn-1dbbe3048c31): a Lead successor (HandoffModal) inherits only an owner choice. An automatic
+// pick (vs.profile-auto=1) re-resolves the default chain, or the owner choice it stood in for (vs.failover-from); the
+// successor's own automatic pick carries both labels forward.
+test("idea-3109 r16 H3: Lead successor inherits the owner choice, never an automatic pick", async () => {
+  const { ownerCoordinatorChoice, automaticPickLabels } = await import("../server/coordinator-profiles.mjs");
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini" }), "Lead - Gemini");
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-auto": "1" }), "");
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-auto": "1", "vs.failover-from": "Lead - Claude" }), "Lead - Claude");
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Codex", "vs.failover-from": "Lead - Claude" }), "Lead - Claude");
+  assert.equal(ownerCoordinatorChoice(undefined), "");
+  assert.deepEqual(automaticPickLabels("Lead - Claude", "Lead - Claude"), {});
+  assert.deepEqual(automaticPickLabels("lead - claude", "Lead - Claude"), {});
+  assert.deepEqual(automaticPickLabels("Lead - Codex", ""), { "vs.profile-auto": "1" });
+  assert.deepEqual(automaticPickLabels("Lead - Codex", "Lead - Claude"), { "vs.profile-auto": "1", "vs.failover-from": "Lead - Claude" });
+  const modal = readFileSync(new URL("../src/HandoffModal.tsx", import.meta.url), "utf8");
+  assert.match(modal, /ownerCoordinatorChoice\(oldLabels\)/, "reads vs.profile-auto / vs.failover-from like overlordProfile");
+  assert.doesNotMatch(modal, /oldLabels\["vs\.failover-from"\] \|\| oldLabels\.profile/, "old sticky read is gone");
+  assert.match(modal, /automaticPickLabels\(/, "the successor spawn marks an automatic pick");
+  assert.match(modal, /labels: \{ \.\.\.next\.labels, \.\.\.pickLabels \}/);
+  // An automatic predecessor's provider never steers the default chain (same as Resume Overlord, r14 H2).
+  assert.match(modal, /selectCoordinator\(choices, preferred, preferred \? currentProvider : undefined\)/);
+});

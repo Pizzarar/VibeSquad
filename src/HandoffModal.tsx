@@ -1,6 +1,6 @@
 import { createSuccessorSpawn, handoffSpawnOverrides, type HandoffDraft } from "./handoffDraft";
 import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
-import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { automaticPickLabels, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
@@ -73,7 +73,10 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
   const laneName = lane?.name ?? laneId;
   const ord = ordOf(lead.agent);
   const oldLabels = labelsOf(lead);
-  const inherited = inheritedCoordinatorProfile("lead", laneId, oldLabels["vs.failover-from"] || oldLabels.profile || "");
+  // idea-3109 r16 H3: only an owner choice is sticky (same rule as Resume Overlord, overlordProfile): an automatic pick
+  // (vs.profile-auto) re-resolves the default chain, or the owner choice it stood in for (vs.failover-from).
+  const ownerChoice = ownerCoordinatorChoice(oldLabels);
+  const inherited = ownerChoice ? inheritedCoordinatorProfile("lead", laneId, ownerChoice) : "";
   const [preferred, setPreferred] = useState(initialProfileName ?? inherited);
   const [stagedProvider, setStagedProvider] = useState("");
   const choices = coordinatorSwitchChoices(profilesState, "lead", laneId, preferred);
@@ -83,7 +86,7 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
     : null;
   const profile = pickProvider
     ? choices.find(choice => choice.name === stagedTarget?.profile)?.profile
-    : selectCoordinator(choices, preferred, currentProvider)?.profile;
+    : selectCoordinator(choices, preferred, preferred ? currentProvider : undefined)?.profile;
   const hasDestination = choices.some(choice => choice.profile.provider !== currentProvider);
   const nextChoice = nextProviderChoice(choices, profile?.provider ?? "", choice => choice.profile.provider);
   const defaults = profile && defaultSpawnConfigFor(profile.provider);
@@ -99,6 +102,8 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
     task: "",
     job: "",
   });
+  // A staged provider pick (pickProvider) is the owner's choice; otherwise a profile other than the preferred one is automatic.
+  const pickLabels = pickProvider || !profile ? {} : automaticPickLabels(profile.name, preferred);
   const oldTitle = retiredLeadTitle(laneName || laneId, laneId, ord, labelsOf(lead).job);
 
   const workers = useMemo(
@@ -156,7 +161,7 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
         sandbox: defaults.sandbox,
         shareMcp: defaults.shareMcp,
         title,
-        labels: next.labels,
+        labels: { ...next.labels, ...pickLabels },
         prompt,
         cwd: lead.agent.cwd,
       }), prompt, draft);

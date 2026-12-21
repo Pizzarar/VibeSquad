@@ -544,3 +544,19 @@ test('idea-3109 r16 H2: a Lead config change to Hydrogen is refused without an o
   assert.ok(spawnImpl.state.procs.length >= 2);
   assert.deepEqual(setModels(spawnImpl.state.procs.at(-1)), ['gemini-4-hydrogen-medium']);
 });
+
+// idea-3109 r16 gap 4b: an admin meta patch (updateMeta) is held to the same rule at write time, not only at the next launch.
+test('idea-3109 r16 gap 4b: an admin meta patch moving an unpinned Lead to Hydrogen records gemini-4-neon; a pinned Lead and a worker keep the patch', async () => {
+  const { runner } = leadRunner();
+  const lead = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-neon', cwd: '.', prompt: 'hi', meta: LEAD_META() });
+  const pinned = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-neon', cwd: '.', prompt: 'hi', meta: LEAD_META({ 'vs.lead-pin': 'gemini-4-hydrogen-low' }) });
+  const worker = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-neon', cwd: '.', prompt: 'hi', meta: { role: 'worker', labels: { role: 'worker' } } });
+  for (let i = 0; i < 8; i++) await tick();
+  await runner.updateMeta(lead, { model: 'gemini-4-hydrogen-medium' });
+  await runner.updateMeta(pinned, { model: 'gemini-4-hydrogen-low', thinkingOptionId: 'low' });
+  await runner.updateMeta(worker, { model: 'gemini-4-hydrogen-medium' });
+  const metaModel = (id) => runner.timeline(id).filter((e) => e.type === 'meta' && e.patch?.model).at(-1)?.patch.model;
+  assert.equal(metaModel(lead), 'gemini-4-neon');
+  assert.equal(metaModel(pinned), 'gemini-4-hydrogen-low');
+  assert.equal(metaModel(worker), 'gemini-4-hydrogen-medium');
+});

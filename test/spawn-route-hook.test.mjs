@@ -2143,3 +2143,75 @@ test("idea-3109 r16 H5: an owner Hydrogen pin launches exactly the pinned model 
     h.stop();
   }
 }));
+
+test("idea-3109 r16 H3: a live Lead failover records vs.failover-from (the original choice, or an existing value) and vs.profile-auto; a Buddy's forged values are dropped", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap([C]) });
+  const buddy = { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "vibesquad" };
+  try {
+    const fresh = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead" }) });
+    assert.equal(fresh.labels.profile, "Lead - Codex");
+    assert.equal(fresh.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(fresh.labels["vs.profile-auto"], "1");
+    // A successor that already stands in for an owner choice keeps it.
+    const kept = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini" }) });
+    assert.equal(kept.labels["vs.failover-from"], "Lead - Gemini");
+    // An automatic default-chain pick that fails over stays automatic with no owner choice invented.
+    const auto = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.profile-auto": "1" }) });
+    assert.deepEqual([auto.labels["vs.profile-auto"], auto.labels["vs.failover-from"]], ["1", undefined]);
+    // No failover: an owner-path request keeps its own labels untouched.
+    const h2 = harness({ cappedProviders: {} });
+    try {
+      const none = await h2.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead" }) });
+      assert.deepEqual([none.labels["vs.failover-from"], none.labels["vs.profile-auto"]], [undefined, undefined]);
+      const forgedNoFo = await h2.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini", "vs.profile-auto": "1" }) });
+      assert.deepEqual([forgedNoFo.labels?.["vs.failover-from"], forgedNoFo.labels?.["vs.profile-auto"]], [undefined, undefined]);
+    } finally {
+      h2.stop();
+    }
+    const forged = await h.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini" }) });
+    assert.equal(forged.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(forged.labels["vs.profile-auto"], "1");
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-3109 r16 gap 4a: a title-only (MCP create, no labels) Lead with an owner Hydrogen pin gets vs.lead-pin, so the runner keeps the pin", withEnv(async () => {
+  const h = harness({ cappedProviders: capMap(GUARD_CAPS) });
+  try {
+    const out = await h.spawn({ provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", title: "★ VibeSquad Lead" });
+    assert.equal(pm(out), `${A}/gemini-4-hydrogen-medium`);
+    assert.equal(out.labels?.["vs.lead-pin"], "gemini-4-hydrogen-medium");
+    const { leadLaunchGuard } = await import("../server/lead-model-guard.mjs");
+    assert.equal(leadLaunchGuard({ meta: { role: "lead", labels: out.labels, thinkingOptionId: "medium" }, model: out.config.model }), null);
+  } finally {
+    h.stop();
+  }
+}));
+
+// idea-3109 r16 M1: the stakes ladder judges the echo-filtered caller model. An effort-edited Astra Lead - Codex is NOT
+// migrated to Sol (upgradeLeadCodexDefault skips it), so its echo used to count as an explicit Astra keep at Tier A.
+const EDITED_ASTRA_CODEX = [
+  ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"),
+  { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high", notes: "Pinned to Astra" },
+];
+test("idea-3109 r16 M1: an echo of an effort-edited (unmigrated) Astra Lead - Codex resolves like omission at Tier A (both Sol)", withEnv(async ({ profilesPath }) => {
+  const { upgradeLeadCodexDefault } = await import("../server/profiles.mjs");
+  const copy = structuredClone(EDITED_ASTRA_CODEX);
+  assert.equal(upgradeLeadCodexDefault(copy), false, "fixture is not migration-eligible");
+  for (const modes of [{}, { "gpt-6.3-astra": "manual-only" }]) {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: EDITED_ASTRA_CODEX, providers: { modelModes: modes } }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const labels = LABELS("Lead - Codex", { role: "lead", stakes });
+        const omitted = await tryPm(h.spawn({ provider: "codex" }, { labels }));
+        const echoed = await tryPm(h.spawn({ provider: "codex", model: "gpt-6.3-astra" }, { labels }));
+        assert.equal(omitted, "codex/gpt-6.2-sol", `omitted ${JSON.stringify(modes)} stakes=${stakes}`);
+        assert.equal(echoed, omitted, `echo ${JSON.stringify(modes)} stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }
+}));

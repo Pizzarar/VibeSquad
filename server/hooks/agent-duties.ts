@@ -2,7 +2,7 @@ import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
-import { coordinatorProfileAlias, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, coordinatorProfileAlias, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { leadContextNote } from "../lead-thresholds.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
@@ -3193,6 +3193,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const next: any = { ...config };
         let nextReqLabels: Labels | undefined = rawReqLabels ? { ...rawReqLabels } : undefined;
         let failoverProfileName = "";
+        /** idea-3109 r16 H3: the profile a live failover moved off (first hop), recorded on a Lead as vs.failover-from. */
+        let failoverOriginName = "";
 
         const explicitRole =
           rawRole === "lead"
@@ -3784,6 +3786,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             if (fo.failedOver && fo.profile) {
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
+              if (!failoverOriginName) failoverOriginName = String(matchedProfile?.name ?? "");
               matchedProfile = fo.profile;
               legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
@@ -4171,7 +4174,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // Direct, hosted and runner-native routes can share model IDs without sharing model overrides.
           const crossesHostedRoute = HOSTED_POOLS.some(([id, { runner, direct }]) =>
             (finalFamily === runner && modelFamily === direct) || (finalFamily === direct && modelFamily === id));
-          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute ? "" : rawModel;
+          // idea-3109 r16 M1: the ladder keeps only an owner pin (r15 H2 echo rule): an echo of the saved profile's model (an
+          // effort-edited, unmigrated Astra Lead - Codex) resolves like omission. rawModel still names the caller's family.
+          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute ? "" : ownerCallerModel;
           const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value
@@ -5048,6 +5053,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
         // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at
         // every launch from LEAD_PIN_LABEL, which only this trusted path stamps.
+        // gap 4a: a title-only MCP create (no request labels) still returns the stamped labels.
+        let leadRelabeled = false;
         if (leadGuardOn) {
           applyLeadGuard();
           const launched = String(next.model ?? "");
@@ -5056,6 +5063,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const pinned = isLeadHydrogen(launched) ? launched.split("/").pop() ?? "" : "";
           if (pinned && labelsNow[LEAD_PIN_LABEL] !== pinned) { labelsNow[LEAD_PIN_LABEL] = pinned; relabel = true; }
           if (!pinned && LEAD_PIN_LABEL in labelsNow) { delete labelsNow[LEAD_PIN_LABEL]; relabel = true; }
+          // idea-3109 r16 H3: routing provenance. An untrusted caller's (Buddy) vs.profile-auto / vs.failover-from are dropped;
+          // a live failover marks the pick automatic and records the choice it stands in for (an existing value wins; an
+          // automatic default-chain pick invents none), so a successor / Resume re-resolves instead of keeping the fallback.
+          if (!leadPinTrusted) {
+            for (const k of [LEAD_PROFILE_AUTO_LABEL, FAILOVER_FROM_LABEL]) if (k in labelsNow) { delete labelsNow[k]; relabel = true; }
+          }
+          if (failoverOriginName) {
+            if (!labelsNow[FAILOVER_FROM_LABEL] && labelsNow[LEAD_PROFILE_AUTO_LABEL] !== "1" && failoverOriginName !== labelsNow.profile) {
+              labelsNow[FAILOVER_FROM_LABEL] = failoverOriginName;
+              relabel = true;
+            }
+            if (labelsNow[LEAD_PROFILE_AUTO_LABEL] !== "1") { labelsNow[LEAD_PROFILE_AUTO_LABEL] = "1"; relabel = true; }
+          }
           const bareLaunched = launched.split("/").pop() ?? "";
           if (bareLaunched) {
             for (const k of ["model", "vs.model"]) {
@@ -5068,13 +5088,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (relabel) {
             nextReqLabels = labelsNow;
             if (config.labels) next.labels = labelsNow;
-            changed = true;
+            leadRelabeled = changed = true;
           }
         }
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || attestedReview || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || leadRelabeled || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || attestedReview || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
