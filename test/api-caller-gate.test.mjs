@@ -216,7 +216,7 @@ test("X1c: runner agent routes: worker cancel on its lead → 403; lead on its w
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const input = runner.timeline(ids.lead).findLast((e) => e.type === "input");
   assert.equal(input.senderId, ids.worker);
-  assert.equal(input.owner, undefined);
+  assert.equal(input.owner, false);
   assert.equal((await call(ids.worker, "POST", `/__vibesquad/runner/agents/${ids.lead}/meta`, { labels: { role: "lead" } })).status, 403);
   assert.equal((await call(ids.worker, "POST", `/__vibesquad/runner/agents/${ids.lead}/archive`, {})).status, 403);
   assert.equal((await call(ids.worker, "POST", `/__vibesquad/runner/agents/${ids.othLead}/input`, { text: "x" })).status, 403, "another Squad");
