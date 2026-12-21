@@ -60,6 +60,7 @@ import {
   markReady,
   releaseCommitment,
   reviseCommitment,
+  setCommitment,
   supersedeCommitment,
   transitionCommitment,
 } from "./commitments.mjs";
@@ -689,6 +690,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   }
   if (path === "/__vibesquad/preferences" || path === "/__vibesquad/proposals/stages") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
+  if (path === "/api/commitments") return true; // One Chat K2 H2: commitment ledgers require owner or verified lane agent
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/mock-artifacts" || String(path).startsWith("/__vibesquad/mock-artifacts/")) return true; // @Dra M3b fix L1: owner-only mock HTML
   if (path === "/__vibesquad/wireframes" || String(path).startsWith("/__vibesquad/wireframes/")) return true; // @Dra wireframe-store: owner-only wireframe grids
@@ -2095,8 +2097,17 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
   const agent = caller?.kind === "agent" ? caller : null;
   // Never accept rootDir or baseHome from the HTTP request; ledger root always comes from server opts.homeDir.
   const ledgerOpts = opts?.homeDir ? { rootDir: opts.homeDir } : {};
+  // Tier A H1: runtime build stamp is always server-verified, never trusted from HTTP request body.
+  const resolveCurrentStampCommit = () => (
+    typeof opts?.getCurrentStampCommit === "function"
+      ? opts.getCurrentStampCommit()
+      : (readBuildStamp(rootDir)?.commit ?? null)
+  );
   try {
     if (req.method === "GET") {
+      if (caller?.kind !== "owner" && !agent) {
+        return sendJson(res, 403, { ok: false, error: "commitments read requires owner or verified agent" });
+      }
       const params = new URL(req.url, "http://x").searchParams;
       let teamId = (params.get("teamId") ?? params.get("team") ?? "").trim();
       let laneId = (params.get("laneId") ?? params.get("lane") ?? "").trim();
@@ -2183,7 +2194,6 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
         return sendJson(res, 200, { ok: true, ...result });
       }
       if (action === "set") {
-        const hasRevisionFields = Object.hasOwn(body, "title") || Object.hasOwn(body, "kind");
         const nextState = body.state ?? body.nextState;
         if (nextState === "ready_to_try") {
           const readyOpts = body.expectedRevision !== undefined
@@ -2191,7 +2201,7 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
             : ledgerOpts;
           const result = await markReady(scope, body.id, {
             buildRevision: body.buildRevision,
-            currentStampCommit: body.currentStampCommit,
+            currentStampCommit: resolveCurrentStampCommit(),
             sha: body.sha,
             previewRef: body.previewRef,
           }, readyOpts);
@@ -2204,24 +2214,10 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           const result = await supersedeCommitment(scope, body.id, body.supersededBy ?? body.byId, supOpts);
           return sendJson(res, 200, { ok: true, ...result });
         }
-        if (nextState === undefined) {
-          const result = await reviseCommitment(scope, body.id, pickCommitmentPatch(body, { includeRevisionFields: true }), ledgerOpts);
-          return sendJson(res, 200, { ok: true, ...result });
-        }
-        if (!hasRevisionFields) {
-          const result = nextState === "held"
-            ? await holdCommitment(scope, body.id, pickCommitmentPatch(body), ledgerOpts)
-            : await transitionCommitment(scope, body.id, nextState, pickCommitmentPatch(body), ledgerOpts);
-          return sendJson(res, 200, { ok: true, ...result });
-        }
-        const revised = await reviseCommitment(scope, body.id, pickCommitmentPatch(body, { includeRevisionFields: true }), ledgerOpts);
-        if (revised.commitment.state === nextState) {
-          return sendJson(res, 200, { ok: true, ...revised });
-        }
-        const transitioned = nextState === "held"
-          ? await holdCommitment(scope, body.id, {}, ledgerOpts)
-          : await transitionCommitment(scope, body.id, nextState, {}, ledgerOpts);
-        return sendJson(res, 200, { ok: true, ...transitioned });
+        const patch = pickCommitmentPatch(body, { includeRevisionFields: true });
+        if (nextState !== undefined) patch.state = nextState;
+        const result = await setCommitment(scope, body.id, patch, ledgerOpts);
+        return sendJson(res, 200, { ok: true, ...result });
       }
       if (action === "hold") {
         const result = await holdCommitment(scope, body.id, pickCommitmentPatch(body), ledgerOpts);
@@ -2230,7 +2226,10 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
       if (action === "release") {
         const patch = pickCommitmentPatch(body);
         if (body.state !== undefined) patch.state = body.state;
-        const result = await releaseCommitment(scope, body.id, patch, ledgerOpts);
+        const result = await releaseCommitment(scope, body.id, patch, {
+          ...ledgerOpts,
+          currentStampCommit: resolveCurrentStampCommit(),
+        });
         return sendJson(res, 200, { ok: true, ...result });
       }
       if (action === "supersede") {
@@ -2246,7 +2245,7 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           : ledgerOpts;
         const result = await markReady(scope, body.id, {
           buildRevision: body.buildRevision,
-          currentStampCommit: body.currentStampCommit,
+          currentStampCommit: resolveCurrentStampCommit(),
           sha: body.sha,
           previewRef: body.previewRef,
         }, readyOpts);
@@ -4137,6 +4136,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (caller.kind !== "agent") return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true });
       if (req.method === "GET" && path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
+      if (req.method === "GET" && path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);

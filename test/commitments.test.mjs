@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -23,8 +23,10 @@ import {
   readLedger,
   releaseCommitment,
   reviseCommitment,
+  setCommitment,
   supersedeCommitment,
   transitionCommitment,
+  writeLedgerAtomic,
 } from "../server/commitments.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -686,4 +688,102 @@ test("corrupt ledger file fails closed on read and write without overwriting", a
     () => readLedger(scope, opts),
     (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.CORRUPT,
   );
+});
+
+test("M1 regression: setCommitment applies field edits and state transition atomically under one lock", async () => {
+  const { ledger } = makeFixture();
+  const { commitment: c } = await ledger.add({
+    kind: "bug",
+    title: "Original title",
+    sourceMsgId: "msg-m1",
+    sourceIndex: 0,
+  });
+
+  // Invalid transition (noted -> adopted) with title edit must fail without committing title or bumping revision
+  await assert.rejects(
+    () => ledger.set(c.id, { title: "Partial edit", state: "adopted", expectedRevision: 1 }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  const unchanged = ledger.get(c.id);
+  assert.equal(unchanged.title, "Original title");
+  assert.equal(unchanged.revision, 1);
+  assert.equal(unchanged.state, "noted");
+
+  // Valid combined edit + transition commits atomically in one revision bump
+  const updated = await ledger.set(c.id, {
+    title: "Updated title",
+    kind: "work",
+    state: "building",
+    sha: "abc1234567",
+    expectedRevision: 1,
+  });
+  assert.equal(updated.commitment.title, "Updated title");
+  assert.equal(updated.commitment.kind, "work");
+  assert.equal(updated.commitment.state, "building");
+  assert.equal(updated.commitment.revision, 2);
+  assert.equal(updated.commitment.buildRevision, 2);
+  assert.equal(updated.commitment.sha, "abc1234567");
+
+  // Cannot sneak sha mutation during set -> held
+  await assert.rejects(
+    () => ledger.set(c.id, { title: "Should fail", state: "held", sha: "9999999aaa" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(ledger.get(c.id).title, "Updated title");
+  assert.equal(ledger.get(c.id).state, "building");
+  assert.equal(ledger.get(c.id).revision, 2);
+});
+
+test("M2 regression: writeLedgerAtomic never overwrites target in place on rename failure and unlinks .tmp", () => {
+  const dir = mkdtempSync(join(tmpdir(), "commitments-atomic-"));
+  const target = join(dir, "ledger.json");
+  writeFileSync(target, '{"original":true}\n', "utf8");
+
+  assert.throws(
+    () => writeLedgerAtomic(target, '{"corrupted":true}\n', {
+      rename: () => {
+        const err = new Error("simulated rename failure");
+        err.code = "EXDEV";
+        throw err;
+      },
+    }),
+    /simulated rename failure/,
+  );
+
+  // Target must remain untouched and no .tmp files left behind
+  assert.equal(readFileSync(target, "utf8"), '{"original":true}\n');
+  assert.deepEqual(readdirSync(dir), ["ledger.json"]);
+});
+
+test("H1 regression: releaseCommitment verifies runtime stamp when provided", async () => {
+  const { scope, opts, ledger } = makeFixture();
+  const { commitment: c } = await ledger.add({
+    kind: "bug",
+    title: "Stamp-checked release",
+    sourceMsgId: "msg-h1-rel",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(c.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+  await ledger.hold(c.id);
+
+  // Explicit release to ready_to_try with mismatched or null stamp must throw
+  await assert.rejects(
+    () => releaseCommitment(scope, c.id, { state: "ready_to_try" }, { ...opts, currentStampCommit: "bbbbbbb2222222" }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  await assert.rejects(
+    () => releaseCommitment(scope, c.id, { state: "ready_to_try" }, { ...opts, currentStampCommit: null }),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+
+  // Implicit release with mismatched stamp demotes to building
+  const demoted = await releaseCommitment(scope, c.id, {}, { ...opts, getCurrentStampCommit: () => "bbbbbbb2222222" });
+  assert.equal(demoted.commitment.state, "building");
+
+  // Re-ready, hold, and release with matching stamp restores ready_to_try
+  await ledger.markReady(c.id, { buildRevision: 1 }, { getCurrentStampCommit: () => "aaaaaaa1111111" });
+  await ledger.hold(c.id);
+  const restored = await releaseCommitment(scope, c.id, {}, { ...opts, getCurrentStampCommit: () => "aaaaaaa" });
+  assert.equal(restored.commitment.state, "ready_to_try");
 });

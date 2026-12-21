@@ -1,12 +1,13 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { getLocalToken } from "../server/auth.mjs";
+import { STAMP_FILE } from "../server/stale-runtime.mjs";
 import {
   COMMITMENT_ERROR_CODES,
   CommitmentError,
@@ -16,15 +17,25 @@ import {
 import { buildAck, projectAckCommitment } from "../server/commitment-ack.mjs";
 import { CHIPS_MAX_CHARS, buildContextChips } from "../server/context-chips.mjs";
 import { LEAD_NOTE_BODY, ONE_CHAT_COMMITMENT_INTAKE_RULE } from "../server/profiles.mjs";
-import { agentWriteAllowed, createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { agentWriteAllowed, createVibesquadMiddleware, isGatedRead } from "../server/vibesquad-api.mjs";
 import { KNOWN_VERBS, commandCommitment, parseArgs } from "../cli/vs.mjs";
 import { createContext } from "../server/mcp/tools.mjs";
 
-async function startTestApi(t, { verifyAgent } = {}) {
+async function startTestApi(t, { verifyAgent, stampCommit, getCurrentStampCommit } = {}) {
   const root = mkdtempSync(join(tmpdir(), "commitments-api-"));
   const homeDir = join(root, "home");
+  const stampPath = join(root, STAMP_FILE);
+  const setStampCommit = (commit) => {
+    if (commit === null || commit === undefined) {
+      rmSync(stampPath, { force: true });
+    } else {
+      writeFileSync(stampPath, JSON.stringify({ commit, builtAt: "2026-12-21T00:00:00.000Z" }), "utf8");
+    }
+  };
+  if (stampCommit !== undefined) setStampCommit(stampCommit);
   const api = createVibesquadMiddleware(root, {
     homeDir,
+    ...(getCurrentStampCommit ? { getCurrentStampCommit } : {}),
     backend: { listAgents: async () => [] },
     verifyAgent: verifyAgent ?? (async ({ id }) => {
       if (id === "rn-lead-mod") return { id, team: "vibesquad", lane: "mod", role: "lead" };
@@ -48,7 +59,7 @@ async function startTestApi(t, { verifyAgent } = {}) {
     "x-vs-agent-token": "verified",
     "content-type": "application/json",
   });
-  return { root, homeDir, port, baseUrl, ownerHeaders, agentHeaders };
+  return { root, homeDir, port, baseUrl, ownerHeaders, agentHeaders, setStampCommit };
 }
 
 test("buildAck projects locked contract fields, strips internals, sorts deterministically, and handles summary", async () => {
@@ -139,18 +150,21 @@ test("buildAck projects locked contract fields, strips internals, sorts determin
 });
 
 test("HTTP GET/POST /api/commitments supports full lifecycle, filters, and Tier A fail-closed security", async (t) => {
-  const { root, homeDir, baseUrl, ownerHeaders, agentHeaders } = await startTestApi(t);
+  const { root, homeDir, baseUrl, ownerHeaders, agentHeaders, setStampCommit } = await startTestApi(t);
   assert.equal(agentWriteAllowed("/api/commitments"), true);
+  assert.equal(isGatedRead("/api/commitments"), true);
 
   const post = (body, headers = ownerHeaders) =>
     fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(body) });
   const get = (qs, headers = ownerHeaders) =>
     fetch(`${baseUrl}?${qs}`, { method: "GET", headers });
 
-  // Unauthenticated / read-only POST -> 403
+  // H2: Unauthenticated loopback GET and POST -> 403 (fail closed)
+  assert.equal((await get("team=vibesquad&lane=mod", {})).status, 403);
   assert.equal((await post({ action: "add", team: "vibesquad", lane: "mod", kind: "bug", title: "x", sourceMsgId: "m1", sourceIndex: 0 }, { "content-type": "application/json" })).status, 403);
 
-  // Worker POST -> 403 even before body validation (malformed body still gets 403)
+  // Verified worker on own lane can GET (read-only), but POST -> 403 even before body validation
+  assert.equal((await get("team=vibesquad&lane=mod", agentHeaders("rn-worker-mod"))).status, 200);
   assert.equal((await post({ action: "bogus" }, agentHeaders("rn-worker-mod"))).status, 403);
   assert.equal((await post({ action: "add", team: "vibesquad", lane: "mod", kind: "bug", title: "x", sourceMsgId: "m1", sourceIndex: 0 }, agentHeaders("rn-worker-mod"))).status, 403);
 
@@ -231,11 +245,36 @@ test("HTTP GET/POST /api/commitments supports full lifecycle, filters, and Tier 
   assert.equal(revised.commitment.revision, 2);
   assert.equal(revised.commitment.title, "Only fix Reorder");
 
+  // H1: spoofed currentStampCommit in POST body must be ignored when server has no build-stamp.json
+  const spoofNoStamp = await (await post({
+    action: "markReady",
+    id: added1.commitment.id,
+    buildRevision: 2,
+    currentStampCommit: "deadbeef1234567",
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(spoofNoStamp.ready, false);
+  assert.equal(spoofNoStamp.reason, "stamp_mismatch");
+  assert.equal(spoofNoStamp.commitment.state, "building");
+
+  // H1: spoofed currentStampCommit in body must also fail when server stamp has a different commit (both markReady and set)
+  setStampCommit("0000000aaaaaaa");
+  const spoofWrongStamp = await (await post({
+    action: "set",
+    id: added1.commitment.id,
+    state: "ready_to_try",
+    buildRevision: 2,
+    currentStampCommit: "deadbeef1234567",
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(spoofWrongStamp.ready, false);
+  assert.equal(spoofWrongStamp.reason, "stamp_mismatch");
+  assert.equal(spoofWrongStamp.commitment.state, "building");
+
+  // Now server build-stamp matches; stale buildRevision still rejected, then valid markReady succeeds without body stamp
+  setStampCommit("deadbeef1234567");
   const staleReady = await (await post({
     action: "markReady",
     id: added1.commitment.id,
     buildRevision: 1,
-    currentStampCommit: "deadbeef1234567",
   }, agentHeaders("rn-lead-mod"))).json();
   assert.equal(staleReady.ready, false);
   assert.equal(staleReady.reason, "stale_revision");
@@ -244,11 +283,59 @@ test("HTTP GET/POST /api/commitments supports full lifecycle, filters, and Tier 
     action: "markReady",
     id: added1.commitment.id,
     buildRevision: 2,
-    currentStampCommit: "deadbeef",
+    currentStampCommit: "9999999fffffff", // ignored: server build-stamp is authoritative
     previewRef: "preview/k2",
   }, agentHeaders("rn-lead-mod"))).json();
   assert.equal(okReady.ready, true);
   assert.equal(okReady.commitment.state, "ready_to_try");
+
+  // H1: release on a held ready_to_try commitment must verify the server runtime stamp
+  await post({ action: "hold", id: added1.commitment.id }, agentHeaders("rn-lead-mod"));
+  setStampCommit("9999999fffffff");
+  const staleReleaseExplicit = await post({
+    action: "release",
+    id: added1.commitment.id,
+    state: "ready_to_try",
+  }, agentHeaders("rn-lead-mod"));
+  assert.equal(staleReleaseExplicit.status, 409);
+
+  // Implicit release with stale runtime stamp demotes back to building instead of restoring ready_to_try
+  const staleReleaseImplicit = await (await post({
+    action: "release",
+    id: added1.commitment.id,
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(staleReleaseImplicit.commitment.state, "building");
+
+  // Re-verify ready_to_try once server stamp matches again, and verify matching stamp restores ready_to_try on release
+  setStampCommit("deadbeef1234567");
+  const reReady = await (await post({
+    action: "markReady",
+    id: added1.commitment.id,
+    buildRevision: 2,
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(reReady.ready, true);
+  await post({ action: "hold", id: added1.commitment.id }, agentHeaders("rn-lead-mod"));
+  const freshRelease = await (await post({
+    action: "release",
+    id: added1.commitment.id,
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(freshRelease.commitment.state, "ready_to_try");
+
+  // M1: combined HTTP `set` with invalid state transition must not commit partial title edit
+  const badSet = await post({
+    action: "set",
+    team: "vibesquad",
+    lane: "mod",
+    id: added3.commitment.id,
+    title: "Should Not Persist",
+    state: "adopted",
+    expectedRevision: 1,
+  });
+  assert.equal(badSet.status, 409);
+  const afterBadSet = await (await get("team=vibesquad&lane=mod&workId=wrk_b")).json();
+  assert.equal(afterBadSet.commitments[0].title, "Wire API");
+  assert.equal(afterBadSet.commitments[0].revision, 1);
+  assert.equal(afterBadSet.commitments[0].state, "noted");
 
   // Hold & release on added3 via owner
   const held = await (await post({
