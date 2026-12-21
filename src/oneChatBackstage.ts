@@ -176,10 +176,10 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
       entries[end].item?.type !== "user_message" &&
       entries[end].item?.type !== "provider_switch" &&
       (entries[end].turnOwner === first.turnOwner ||
-        (firstNonOwner && !entries[end].turnOwner) ||
+        (firstNonOwner && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
         (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts))) &&
       (isRoutineBackstageEntry(entries[end]) === firstBackstage ||
-        (firstNonOwner && !entries[end].turnOwner) ||
+        (firstNonOwner && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
         (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)))
     ) {
       end++;

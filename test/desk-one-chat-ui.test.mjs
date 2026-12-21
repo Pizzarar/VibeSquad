@@ -890,14 +890,30 @@ test("backstage folds thinking/tool_call preamble in owner-callout turns and uno
     assert.equal(runs.has(entries[idx]), false, `owner entry ${idx} must stay visible`);
   }
 
-  // Non-owner routine turn + unowned steps (4..9) + preamble (11..12) fold into backstage
-  for (const idx of [4, 5, 6, 7, 8, 9, 11, 12]) {
+  // Non-owner routine turn + unowned internal steps (4..6, 8..9) + preamble (11..12) fold into backstage
+  for (const idx of [4, 5, 6, 8, 9, 11, 12]) {
     assert.ok(runs.has(entries[idx]), `internal/non-owner entry ${idx} must fold into backstage`);
   }
 
-  // Failed tool (13) and owner callout (14) stay visible
+  // Unowned assistant reply (7), failed tool (13), and owner callout (14) stay visible
+  assert.equal(runs.has(entries[7]), false, "unowned assistant reply must stay visible");
   assert.equal(runs.has(entries[13]), false, "failed tool in compactOverlordChat must stay visible");
   assert.equal(runs.has(entries[14]), false, "owner callout must stay visible");
+});
+
+test("backstage keeps an unowned assistant reply visible directly after non-owner input without turnEnd", () => {
+  const entries = [
+    { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Lane 1 ping" } },
+    { seqStart: 1, item: { type: "assistant_message", text: "Unowned assistant reply" } },
+  ];
+
+  const runs = computeBackstageRuns(entries, true, {
+    hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+    isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+  });
+
+  assert.ok(runs.has(entries[0]), "non-owner input must fold into backstage");
+  assert.equal(runs.has(entries[1]), false, "unowned assistant reply must stay visible");
 });
 
 test("One Chat composer exposes Provider switcher, handoff-to-provider button, and onSuccessor wiring", () => {
