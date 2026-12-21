@@ -22,6 +22,8 @@ import { sendInboxCard, writeInboxCards } from "../server/inbox.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { createCompactor } from "../server/compact-step.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
+import { createWork } from "../server/studio-scheduler.mjs";
+import { withReplyLane } from "../server/owner-replies.mjs";
 
 const tmpDirs = [];
 const runners = [];
@@ -628,6 +630,98 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
     assertServerTurn(leadTimeline, "/compact", "compact-step");
     assertServerTurn(buddyTimeline, "Context check: you are past the warn threshold.", "token-watch");
     assertServerTurn(leadTimeline, "handoff", "lead-handoff");
+  } finally {
+    await boot.close().catch(() => {});
+    if (prevEnvHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevEnvHome;
+  }
+});
+
+test("idea-3070: idle-lane-kick Classic-restore send sites (!needed and needed) stamp serverPing: true and resolve to turnOwner: server", async () => {
+  const { home, root, cwd } = setupHome();
+  const prevEnvHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  const runnerDir = path.join(home, "runner", "agents");
+  const boot = await bootRunner({ dir: runnerDir, home, root, provider: "antigravity-cli" });
+  const backend = boot.makeBackend();
+
+  const setController = (controller) => {
+    writeFileSync(
+      path.join(home, "teams.json"),
+      JSON.stringify({
+        teams: [{
+          id: "vibesquad",
+          name: "VibeSquad",
+          studioEnabled: true,
+          paths: ["VibeSquad"],
+          lanes: [{ id: "bug-chaser", paths: ["VibeSquad"], controller }],
+        }],
+      }),
+    );
+  };
+
+  try {
+    const leadId = boot.runner.create({
+      provider: "antigravity-cli",
+      cwd,
+      meta: { title: "Bug1", team: "vibesquad", lane: "bug-chaser", role: "lead" },
+    });
+
+    // Site 1 (!needed): active wake work with no saved reply -> send(target.id, text + chips, { serverPing: true })
+    await createWork({ project: "vibesquad", lane: "bug-chaser", kind: "deliver", state: "active" }, { homeDir: home, rootDir: root });
+    setController("one-chat");
+    let kickNow = Date.now();
+    const sentOpts = [];
+    const kick = createIdleLaneKick({
+      rootDir: root,
+      baseHome: home,
+      now: () => kickNow,
+      listAgents: () => backend.listAgents(),
+      freshAgent: async (id) => (await backend.fetchAgent(id))?.agent ?? null,
+      send: (id, text, opts) => {
+        sentOpts.push({ text, opts });
+        return backend.sendAgentPrompt(id, text, opts);
+      },
+      openWork: async () => [],
+      openNeedsYou: async () => false,
+      armedOwners: async () => new Set(),
+      log: () => {},
+    });
+    await kick.tick(); // paused() in one-chat adds lane to resumeClassic
+    setController("classic");
+    const r1 = await kick.tick(); // !needed branch
+    assert.deepEqual(r1, [{ lane: "bug-chaser", action: "reprime" }]);
+    assert.equal(sentOpts.at(-1)?.opts?.serverPing, true, "!needed Classic-restore must pass serverPing: true");
+
+    // Site 2 (needed): saved reply in withReplyLane -> store.deliver(..., { ...opts, serverPing: true })
+    const agent = (await backend.fetchAgent(leadId)).agent;
+    await withReplyLane({ teamId: "vibesquad", laneId: "bug-chaser", baseHome: home }, (store) =>
+      store.deliver({
+        kind: "chat",
+        agent,
+        chips: "",
+        text: "saved owner reply for restore",
+        send: (message, opts) => backend.sendAgentPrompt(leadId, message, opts),
+      }));
+    setController("one-chat");
+    await kick.tick(); // re-arms resumeClassic
+    setController("classic");
+    const r2 = await kick.tick(); // needed branch
+    assert.deepEqual(r2, [{ lane: "bug-chaser", action: "reprime" }]);
+    assert.equal(sentOpts.at(-1)?.opts?.serverPing, true, "needed Classic-restore must pass serverPing: true");
+
+    const restoreInputs = boot.runner.timeline(leadId).filter((e) => e.type === "input" && String(e.text).includes("Classic control restored."));
+    assert.equal(restoreInputs.length, 2, "both Classic-restore sends recorded on runner timeline");
+    for (const ev of restoreInputs) {
+      assert.equal(ev.serverPing, true, "runner input event must persist serverPing: true");
+    }
+
+    const { entries } = await backend.fetchAgentTimeline(leadId);
+    const restoreEntries = entries.filter((e) => e.item.type === "user_message" && e.item.text.includes("Classic control restored."));
+    assert.equal(restoreEntries.length, 2, "both Classic-restore sends appear on backend timeline");
+    for (const entry of restoreEntries) {
+      assert.equal(entry.turnOwner, "server", "Classic-restore turnOwner must resolve to server");
+    }
   } finally {
     await boot.close().catch(() => {});
     if (prevEnvHome === undefined) delete process.env.VIBESQUAD_HOME;
