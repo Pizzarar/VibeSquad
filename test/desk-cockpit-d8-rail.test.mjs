@@ -9,6 +9,18 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
+function contrastRatio(a, b) {
+  const luminance = color => {
+    const [r, g, blue] = color.match(/[\d.]+/g).map(Number).map(value => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * blue;
+  };
+  const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (high + 0.05) / (low + 0.05);
+}
+
 test("Normal-mode project creation uses the owner edit guard on both surfaces", () => {
   const source = name => readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8");
   assert.match(source("App"), /ownerCanEdit=\{deviceRole === "owner" && !localReadOnly\}/);
@@ -31,8 +43,15 @@ test("project creation opens from the cockpit rail and Home for owners", { timeo
     assert.equal(await create.count(), 1);
     assert.equal(await create.getAttribute("data-testid"), "shell-v2-new-project-btn");
     assert.equal(await create.getAttribute("title"), "New project");
-    await create.click();
+    assert.equal(await create.getAttribute("aria-haspopup"), "dialog");
+    assert.equal(await create.textContent(), "+ New project");
+    await create.focus();
+    await page.keyboard.press("Enter");
     const modal = page.getByTestId("new-squad-name");
+    await modal.waitFor();
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await create.click();
     await modal.waitFor();
     await page.keyboard.press("Escape");
     await modal.waitFor({ state: "detached" });
@@ -232,5 +251,106 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     const attentionOnly = utilities.getByRole("link", { name: `Decide (${mainCount})`, exact: true });
     await attentionOnly.waitFor();
     assert.equal(await attentionOnly.locator(".shell-v2-rail-badge").innerText(), String(mainCount));
+  });
+});
+
+test("rail marks, badges, sleep treatment and new project action stay legible in both themes", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const registry = {
+      ...TEAMS_REGISTRY,
+      folders: [{ name: "Sleep", asleep: true }],
+      teams: [
+        ...TEAMS_REGISTRY.teams,
+        { id: "slimedrift", name: "SlimeDrift (Godot)", color: "#7be06a", lanes: [], paths: [] },
+        { id: "escape", name: "Escape From The Workshop", color: "#645fce", lanes: [], paths: [] },
+        { id: "studiosite", name: "Studio site", color: "#6cc4ff", folder: "Sleep", lanes: [], paths: [] },
+      ],
+    };
+    const items = [
+      ["vibesquad", 1],
+      ["slimedrift", 2],
+      ["studiosite", 1],
+    ].flatMap(([squad, count]) => Array.from({ length: count }, (_, n) => ({
+      id: `ny-polish-${squad}-${n}`, squad, lane: squad, source: "log",
+      ask: `Polish item ${squad} ${n}`, kind: "answer", ts: new Date().toISOString(),
+    })));
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme: "dark" },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
+      ],
+    });
+    const rail = page.getByRole("navigation", { name: "Projects", exact: true });
+    const active = rail.locator('[data-rail-project="vibesquad"][aria-current="true"]');
+    await active.waitFor();
+    const sleep = rail.getByRole("button", { name: /^Sleep folder/ });
+    await sleep.click();
+    const site = rail.getByRole("button", { name: /^Studio site, 1 need you, asleep$/ });
+    await site.waitFor();
+    const initial = rail.locator('[data-rail-project="escape"] .shell-v2-rail-initial');
+    assert.equal(await initial.textContent(), "E");
+    assert.match(await initial.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(95, 255, 208\).*inset|inset.*rgb\(95, 255, 208\)/);
+    assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(42, 47, 78)");
+    const activeIcon = active.locator(".shell-v2-rail-icon");
+    assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");
+    assert.equal(await rail.locator('[data-rail-project="slimedrift"] .shell-v2-rail-icon').evaluate(el => getComputedStyle(el).borderTopColor), "rgb(123, 224, 106)");
+    assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).filter), "saturate(0.25)");
+    assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");
+    assert.equal(await rail.locator(".shell-v2-rail-folder[data-asleep]").evaluate(el => getComputedStyle(el).borderTopStyle), "dashed");
+
+    const create = rail.getByTestId("shell-v2-new-project-btn");
+    assert.equal(await create.textContent(), "+ New project");
+    assert.equal(await create.getAttribute("aria-haspopup"), "dialog");
+    const badge = active.locator(".shell-v2-rail-badge");
+    assert.ok(Number(await badge.textContent()) >= 1);
+    const darkBadge = await badge.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.color, style.borderTopColor, style.borderTopWidth];
+    });
+    assert.deepEqual(darkBadge, ["rgb(251, 191, 36)", "rgb(33, 21, 0)", "rgb(14, 15, 29)", "2px"]);
+    assert.ok(contrastRatio(darkBadge[0], darkBadge[1]) >= 4.5);
+    assert.deepEqual(await create.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.borderTopColor, style.color, style.fontWeight];
+    }), ["rgb(42, 35, 80)", "rgb(185, 162, 255)", "rgb(185, 162, 255)", "700"]);
+    const logoPaths = rail.locator(".shell-v2-rail-logo path");
+    assert.deepEqual(await logoPaths.evaluateAll(nodes => nodes.slice(0, 2).map(node => getComputedStyle(node).fill)),
+      ["rgb(185, 162, 255)", "rgb(244, 240, 255)"]);
+
+    const shots = process.env.VS_TEST_RAIL_SHOTS;
+    if (shots) {
+      const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
+      if (await dismissLan.isVisible()) await dismissLan.click();
+      await page.screenshot({ path: join(shots, "cockpit-dark-2560x1369.png"), animations: "disabled" });
+      await rail.screenshot({ path: join(shots, "rail-dark.png"), animations: "disabled" });
+    }
+
+    await rail.getByRole("button", { name: "Light", exact: true }).click();
+    await rail.getByRole("button", { name: "Dark", exact: true }).waitFor();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+    const lightBadge = await badge.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.color, style.borderTopColor, style.borderTopWidth];
+    });
+    assert.deepEqual(lightBadge, ["rgb(180, 83, 9)", "rgb(255, 255, 255)", "rgb(228, 225, 241)", "2px"]);
+    assert.ok(contrastRatio(lightBadge[0], lightBadge[1]) >= 4.5);
+    assert.deepEqual(await create.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.borderTopColor, style.color, style.fontWeight];
+    }), ["rgb(230, 222, 252)", "rgb(91, 63, 196)", "rgb(91, 63, 196)", "700"]);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(0, 138, 104\)/);
+    assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(227, 223, 244)");
+    assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");
+    assert.deepEqual(await logoPaths.evaluateAll(nodes => nodes.slice(0, 2).map(node => getComputedStyle(node).fill)),
+      ["rgb(91, 63, 196)", "rgb(18, 16, 31)"]);
+    assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");
+    if (shots) {
+      await page.screenshot({ path: join(shots, "cockpit-light-2560x1369.png"), animations: "disabled" });
+      await rail.screenshot({ path: join(shots, "rail-light.png"), animations: "disabled" });
+    }
   });
 });
