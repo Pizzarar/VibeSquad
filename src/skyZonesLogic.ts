@@ -1,4 +1,4 @@
-import { LEAD_FAILOVER_FROM_LABEL, LEAD_PROFILE_AUTO_LABEL, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
+import { LEAD_FAILOVER_FROM_LABEL, LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): the pure zone→agent mapping. RiffBot is the hub Buddy (left),
 // the Overlord is the hub lead (right). No React here so it is unit-testable under node.
 import { coordinatorSwitchChoices, selectCoordinator, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices.ts";
@@ -67,6 +67,8 @@ export type OverlordProfile = {
   auto?: boolean;
   /** The owner's choice this pick stood in for (unavailable at the time), carried as `vs.failover-from`. */
   wanted?: string;
+  /** idea-3109 r18 H2: the owner's explicit choice (or inherits one), carried as `vs.profile-owner`. */
+  owner?: boolean;
 };
 export type OverlordSpawnReq = {
   provider: string;
@@ -99,7 +101,7 @@ export function overlordProfile(view: TeamView, state: Pick<ProfilesState, "prof
   const { picked } = successorCoordinatorChoice(state, lane, preferred);
   if (!picked) return undefined;
   const owned = Boolean(preferred) && picked.name.toLowerCase() === String(preferred).toLowerCase();
-  return owned ? picked : { ...picked, auto: true, ...(preferred ? { wanted: preferred } : {}) };
+  return owned ? { ...picked, owner: true } : { ...picked, auto: true, ...(preferred ? { wanted: preferred } : {}) };
 }
 
 const spinning = new Map<string, Promise<string>>();
@@ -149,7 +151,7 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   // from treating it as an explicit pin, so an `off`/manual-only default model fails over (Opus -> Sol -> Neon).
   const labels: Record<string, string> = {
     team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord), "vs.profile-derived": "model",
-    ...(p.auto ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
+    ...(p.auto ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : p.owner ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
     ...(p.auto && p.wanted ? { [LEAD_FAILOVER_FROM_LABEL]: p.wanted } : {}),
   };
   const prompt = `You are the Overlord (hub lead) of the ${view.team.name ?? squad} Squad. If the repo has AGENTS.md, read it. Read your role pack, then run \`vs log --since-me\` and \`vs who all\` to catch up on every lane.`;

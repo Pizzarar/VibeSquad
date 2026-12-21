@@ -278,7 +278,8 @@ async function runHandoff({ dir, vsHome, profilesPath, noDisk }, over = {}) {
     cwd: dir,
     status: "idle",
     createdAt: "2026-11-01T00:00:00.000Z",
-    labels: { team: "site", lane: "site-polish", role: "lead", ord: "5", profile: "Lead - Claude", ...over.labels },
+    // idea-3109 r18 H2: the predecessor's profile is the owner's choice (positively marked; unmarked = legacy automatic).
+    labels: { team: "site", lane: "site-polish", role: "lead", ord: "5", profile: "Lead - Claude", "vs.profile-owner": "1", ...over.labels },
   };
   const agents = new Map([[oldLead.id, oldLead]]);
   const payloads = [];

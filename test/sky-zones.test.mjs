@@ -281,7 +281,10 @@ test("O3: a closed Overlord keeps its zone read-only (dormant) with Resume Overl
   assert.equal(z.overlord.member, null); // nobody on duty: never expands the sky
   assert.equal(overlordState(z), "none");
   assert.deepEqual(skyZoneIds(z), ["buddy", "old"]);
-  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), closed])), "Lead - Gemini");
+  // idea-3109 r18 H2: an unmarked (legacy automatic) record re-resolves the default chain; an owner-marked one is sticky.
+  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), closed])), "Lead - Claude");
+  const owned = { ...closed, agent: { ...closed.agent, labels: { ...closed.agent.labels, "vs.profile-owner": "1" } } };
+  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), owned])), "Lead - Gemini");
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm")])), "Lead - Claude");
   const live = skyZonesFor(view([member("buddy", "brainstorm"), closed, member("boss", "lead")]));
   assert.equal(live.overlord.agentId, "boss");
@@ -373,7 +376,7 @@ test("idea-3109 r17 H3: successor dialog and Resume pick the same profile when t
 });
 
 test("O3-fix2: a rejected spawn leaves the closed Overlord alone (no retire)", async () => {
-  const closed = { ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", labels: { lane: "sq1", profile: "Lead - Gemini" } } };
+  const closed = { ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", labels: { lane: "sq1", profile: "Lead - Gemini", "vs.profile-owner": "1" } } };
   const v = view([withCwd(member("buddy", "brainstorm"), "C:/hub"), closed]);
   let retired = 0;
   await assert.rejects(
@@ -485,4 +488,20 @@ test("hub spin-up L1: the Overlord spawn error is scoped to its Squad and hides 
   const app = src("App.tsx");
   assert.ok(app.includes("setOverlordErr({ squadId: view.team.id,"));
   assert.ok(app.includes("hubOverlordError(overlordErr, pinFocusView?.team.id"));
+});
+
+test("idea-3109 r18 H2: Resume Overlord on a legacy unmarked Lead - Gemini record picks Opus with all providers active; owner picks are marked and stay sticky", async () => {
+  const all = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: false })) };
+  const prev = (labels) => ({ ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", provider: "antigravity-cli", model: "gemini-4-neon", labels: { lane: "sq1", role: "lead", ...labels } } });
+  const legacy = overlordProfile(view([member("buddy", "brainstorm"), prev({ profile: "Lead - Gemini" })]), all);
+  assert.deepEqual([legacy?.name, legacy?.provider, legacy?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
+  const ownedPrev = overlordProfile(view([member("buddy", "brainstorm"), prev({ profile: "Lead - Gemini", "vs.profile-owner": "1" })]), all);
+  assert.equal(ownedPrev?.name, "Lead - Gemini");
+  // The owner's explicit pick (override) and its sticky successor both carry the owner marker; an automatic pick does not.
+  let req;
+  const hub = view([withCwd(member("buddy", "brainstorm"), "C:/hub")]);
+  await spinUpOverlord(hub, { spawn: async (r) => ((req = r), { id: "x" }), profile: overlordProfile(hub, all, "Lead - Gemini") });
+  assert.deepEqual([req.provider, req.labels.profile, req.labels["vs.profile-owner"], req.labels["vs.profile-auto"]], ["antigravity-cli", "Lead - Gemini", "1", undefined]);
+  await spinUpOverlord(hub, { spawn: async (r) => ((req = r), { id: "y" }), profile: overlordProfile(hub, all) });
+  assert.deepEqual([req.labels.profile, req.labels["vs.profile-owner"], req.labels["vs.profile-auto"]], ["Lead - Claude", undefined, "1"]);
 });

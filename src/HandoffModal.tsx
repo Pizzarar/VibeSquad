@@ -1,6 +1,6 @@
 import { createSuccessorSpawn, handoffSpawnOverrides, successorSpawnRequest, type HandoffDraft } from "./handoffDraft";
 import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices";
-import { automaticPickLabels } from "../server/coordinator-profiles.mjs";
+import { LEAD_PROFILE_OWNER_LABEL, automaticPickLabels } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
@@ -102,8 +102,9 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
     task: "",
     job: "",
   });
-  // A staged provider pick (pickProvider) is the owner's choice; otherwise a profile other than the preferred one is automatic.
-  const pickLabels = pickProvider || !profile ? {} : automaticPickLabels(profile.name, preferred);
+  // A staged provider pick (pickProvider) is the owner's choice (r18 H2: marked positively); otherwise a profile other than
+  // the preferred one is automatic and the preferred one carries the owner marker forward.
+  const pickLabels: Record<string, string> = !profile ? {} : pickProvider ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : automaticPickLabels(profile.name, preferred);
   const oldTitle = retiredLeadTitle(laneName || laneId, laneId, ord, labelsOf(lead).job);
 
   const workers = useMemo(

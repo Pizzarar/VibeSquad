@@ -9,19 +9,36 @@ export const LEAD_PROFILE_AUTO_LABEL = "vs.profile-auto";
 /** Same key as server/provider-failover.mjs FAILOVER_FROM_LABEL (browser-safe copy). */
 export const LEAD_FAILOVER_FROM_LABEL = "vs.failover-from";
 
-/** idea-3109 r16 H3: the profile a coordinator successor (Lead handoff, Resume Overlord) inherits: the owner choice an
- * automatic pick stood in for (vs.failover-from), else the profile unless it was an automatic pick; "" = default chain.
+/** idea-3109 r18 H2: positive provenance. The coordinator profile was the owner's explicit choice (or inherits one). */
+export const LEAD_PROFILE_OWNER_LABEL = "vs.profile-owner";
+
+/** idea-3109 r18 H2: a profile the default chain can pick by itself (role names re-resolve by role anyway), so a bare label proves nothing. */
+function defaultChainProfileName(name) {
+  const n = String(name ?? "").trim().toLowerCase();
+  return isShippedClaudeCoordinatorProfile(n) ||
+    COORDINATOR_PROFILES.some((p) => p.name.toLowerCase() === n);
+}
+
+/** idea-3109 r16 H3 / r18 H2: the profile a coordinator successor (Lead handoff, Resume Overlord) inherits: the owner choice an
+ * automatic pick stood in for (vs.failover-from), else the profile when positively marked as the owner's (vs.profile-owner)
+ * or when only an explicit pick could have chosen it (a custom profile). A legacy default-chain label with no marker
+ * (base automatic Start) and an automatic pick (vs.profile-auto) return "" = re-resolve the default chain.
  * @param {Record<string, string | undefined> | undefined} labels */
 export function ownerCoordinatorChoice(labels) {
   const l = labels ?? {};
-  return String(l[LEAD_FAILOVER_FROM_LABEL] || (l[LEAD_PROFILE_AUTO_LABEL] === "1" ? "" : l.profile) || "").trim();
+  const from = String(l[LEAD_FAILOVER_FROM_LABEL] ?? "").trim();
+  if (from) return from;
+  const profile = String(l.profile ?? "").trim();
+  if (!profile || l[LEAD_PROFILE_AUTO_LABEL] === "1") return "";
+  return l[LEAD_PROFILE_OWNER_LABEL] === "1" || !defaultChainProfileName(profile) ? profile : "";
 }
 
-/** idea-3109 r16 H3: labels a successor spawn carries when its profile is not the owner's choice (preferred).
+/** idea-3109 r16 H3 / r18 H2: labels a successor spawn carries: the owner marker when it runs the owner's choice (preferred),
+ * else automatic plus the choice it stands in for.
  * @param {string} picked @param {string | undefined} preferred @returns {Record<string, string>} */
 export function automaticPickLabels(picked, preferred) {
   const want = String(preferred ?? "").trim();
-  if (want && String(picked ?? "").trim().toLowerCase() === want.toLowerCase()) return {};
+  if (want && String(picked ?? "").trim().toLowerCase() === want.toLowerCase()) return { [LEAD_PROFILE_OWNER_LABEL]: "1" };
   return { [LEAD_PROFILE_AUTO_LABEL]: "1", ...(want ? { [LEAD_FAILOVER_FROM_LABEL]: want } : {}) };
 }
 

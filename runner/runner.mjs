@@ -192,11 +192,12 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // idea-1798: vs.claude-cross (review-writer.mjs CLAUDE_CROSS_LABEL) likewise: the hook's record that a Claude reviewer was
 // allowed on Claude-written work; agent.created queues the Gemini spot-check from it.
 // W3: vs verdict trusts only a spawn hook's immutable full-promise record.
-// idea-3109 r16 H1: Lead routing provenance. vs.profile-auto (automatic default-chain pick), vs.failover-from (the owner choice a
+// idea-3109 r16 H1: Lead routing provenance. vs.profile-auto (automatic default-chain pick), vs.profile-owner (r18 H2: the
+// owner's explicit choice), vs.failover-from (the owner choice a
 // fallback stood in for) and vs.route-override (an explicit provider/model pin) are written by the VS server (lead-handoff,
 // brainstorm, failover respawn, the spawn hook) and the owner UI. vs.route-override on a Lead may come only from the owner or the
 // Squad's Overlord: a Buddy-spawned Lead has it stripped (spawnMetaForAgent); the hook sanitizes the other two. No agent patches them later.
-export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override'];
+export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner'];
 const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL];
 export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence'];
 // Shadow reviews are excluded from earned trust. A caller must never be able

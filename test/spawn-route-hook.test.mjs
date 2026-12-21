@@ -2069,7 +2069,10 @@ for (const [off, firstName, firstProvider] of [[[C], "Lead - Codex", "codex"], [
       const auto = resolveLeadProfile({ provider: firstProvider, labels: start.labels }, profilesPath, noDisk);
       assert.equal(auto.profileName, "Lead - Claude");
       assert.equal(auto.auto, true);
-      const owner = resolveLeadProfile({ provider: firstProvider, labels: { ...start.labels, "vs.profile-auto": undefined } }, profilesPath, noDisk);
+      // r18 H2: with the marker gone and no owner marker it is a legacy record: still the default chain.
+      const legacy = resolveLeadProfile({ provider: firstProvider, labels: { ...start.labels, "vs.profile-auto": undefined } }, profilesPath, noDisk);
+      assert.deepEqual([legacy.profileName, legacy.auto], ["Lead - Claude", true]);
+      const owner = resolveLeadProfile({ provider: firstProvider, labels: { ...start.labels, "vs.profile-auto": undefined, "vs.profile-owner": "1" } }, profilesPath, noDisk);
       assert.equal(owner.profileName, firstName);
       assert.equal(owner.auto, false);
     } finally {

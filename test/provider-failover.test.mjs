@@ -216,7 +216,7 @@ test("5. spawnEnvFor injects CLAUDE_CODE_ENTRYPOINT=Paseo for Claude provider wh
   assert.deepEqual(spawnEnvFor({ role: "worker" }, "acme/acme-chat"), { VS_ROLE: "worker" });
 });
 
-test("6. drawer switches and Lead handoffs use the active provider choices", () => {
+test("6. drawer switches and Lead handoffs use the active provider choices", async () => {
   const drawerSrc = readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8");
   const handoffSrc = readFileSync(resolve(ROOT, "src", "HandoffModal.tsx"), "utf8");
   const appSrc = readFileSync(resolve(ROOT, "src", "App.tsx"), "utf8");
@@ -225,7 +225,17 @@ test("6. drawer switches and Lead handoffs use the active provider choices", () 
   assert.match(drawerSrc, /onSuccessor\(nextProfile\)/);
   assert.match(appSrc, /initialProfileName=\{successor\?\.profileName\}/);
   assert.match(handoffSrc, /data-testid="handoff-switch-provider-btn"/);
-  assert.match(handoffSrc, /coordinatorSwitchChoices\(profilesState, "lead", laneId, preferred\)/);
+  // idea-3109 r17 H3: the modal takes its choices from the shared successor pick, which is built on the active provider
+  // choices (coordinatorSwitchChoices for role lead); prove both links and the behavior (a disabled provider never appears).
+  assert.match(handoffSrc, /const \{ choices, picked: chainPick \} = successorCoordinatorChoice\(profilesState, laneId, preferred\)/);
+  assert.doesNotMatch(handoffSrc, /choices = [^;]*\[\]/, "choices are never replaced by a static list");
+  const choicesSrc = readFileSync(resolve(ROOT, "src", "coordinatorChoices.ts"), "utf8");
+  assert.match(choicesSrc, /export function successorCoordinatorChoice[\s\S]*?coordinatorSwitchChoices\(state, "lead", lane, preferred \?\? ""\)/);
+  const { successorCoordinatorChoice } = await import("../src/coordinatorChoices.ts");
+  const providers = COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: p.id === "codex" }));
+  const { choices } = successorCoordinatorChoice({ profiles: COORDINATOR_PROFILES, providers }, "vibesquad", "Lead - Codex");
+  assert.ok(choices.length > 0);
+  assert.ok(choices.every((c) => c.profile.provider !== "codex"), "a disabled provider is not a handoff choice");
   assert.match(handoffSrc, /setPreferred\(nextChoice\.name\)/);
 });
 

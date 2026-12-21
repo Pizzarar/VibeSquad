@@ -2,7 +2,7 @@ import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
-import { LEAD_PROFILE_AUTO_LABEL, coordinatorProfileAlias, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { leadContextNote } from "../lead-thresholds.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
@@ -5092,7 +5092,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // a live failover marks the pick automatic and records the choice it stands in for (an existing value wins; an
           // automatic default-chain pick invents none), so a successor / Resume re-resolves instead of keeping the fallback.
           if (!leadPinTrusted) {
-            for (const k of [LEAD_PROFILE_AUTO_LABEL, FAILOVER_FROM_LABEL]) if (k in labelsNow) { delete labelsNow[k]; relabel = true; }
+            for (const k of [LEAD_PROFILE_AUTO_LABEL, FAILOVER_FROM_LABEL, LEAD_PROFILE_OWNER_LABEL]) if (k in labelsNow) { delete labelsNow[k]; relabel = true; }
           }
           if (failoverOriginName) {
             if (!labelsNow[FAILOVER_FROM_LABEL] && labelsNow[LEAD_PROFILE_AUTO_LABEL] !== "1" && failoverOriginName !== labelsNow.profile) {
@@ -5100,6 +5100,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               relabel = true;
             }
             if (labelsNow[LEAD_PROFILE_AUTO_LABEL] !== "1") { labelsNow[LEAD_PROFILE_AUTO_LABEL] = "1"; relabel = true; }
+            // r18 H2: the launched fallback is not the owner's choice (vs.failover-from carries that).
+            if (LEAD_PROFILE_OWNER_LABEL in labelsNow) { delete labelsNow[LEAD_PROFILE_OWNER_LABEL]; relabel = true; }
           }
           const bareLaunched = launched.split("/").pop() ?? "";
           if (bareLaunched) {

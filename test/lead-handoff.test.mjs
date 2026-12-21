@@ -537,6 +537,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
         role: "lead",
         ord: "18",
         profile: "Lead - Gemini",
+        "vs.profile-owner": "1", // idea-3109 r18 H2: an owner choice (unmarked = legacy automatic, re-resolves)
       },
       lastUsage: { contextWindowUsedTokens: 305_000 },
     };
@@ -2322,18 +2323,50 @@ test("idea-3109 r13 H1: notes-only edit on the old shipped Lead - Gemini (Hydrog
   }
 });
 
+// idea-3109 r18 H2 (Review r4 rn-83731d320799): a legacy Lead record (profile label, no provenance marker) came from an
+// automatic Start on the base; it re-resolves the default chain (Opus with all providers active). An owner-marked choice
+// (vs.profile-owner) stays sticky; a custom profile the owner could only have picked explicitly stays sticky unmarked.
+test("idea-3109 r18 H2: legacy unmarked coordinator profiles re-resolve the default chain; owner-marked choices stay sticky", async (t) => {
+  const { ownerCoordinatorChoice, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  const { successorPreferredProfile, successorCoordinatorChoice } = await import("../src/coordinatorChoices.ts");
+  for (const profile of ["Lead - Gemini", "Lead - Codex", "lead - gemini"]) {
+    assert.equal(ownerCoordinatorChoice({ profile, role: "lead" }), "", `legacy ${profile}`);
+    assert.equal(ownerCoordinatorChoice({ profile, "vs.profile-owner": "1" }), profile, `owner ${profile}`);
+  }
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - My Custom" }), "Lead - My Custom");
+  // Successor dialog (HandoffModal: successorPreferredProfile -> successorCoordinatorChoice), all providers active.
+  const all = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: false })) };
+  const dialog = (labels) => successorCoordinatorChoice(all, "model-agnostic-ops", successorPreferredProfile("model-agnostic-ops", labels) || undefined).picked;
+  const legacy = dialog({ profile: "Lead - Gemini", role: "lead" });
+  assert.deepEqual([legacy?.name, legacy?.provider, legacy?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
+  assert.equal(dialog({ profile: "Lead - Gemini", role: "lead", "vs.profile-owner": "1" })?.name, "Lead - Gemini");
+  // Server successor (lead-handoff resolveLeadProfile) reads the same rule and marks what it launches.
+  const { profilesPath, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const legacyCfg = resolveLeadProfile({ provider: "antigravity-cli", labels: { profile: "Lead - Gemini" } }, profilesPath, { lane: "model-agnostic-ops", cappedProviders: [] });
+  assert.deepEqual([legacyCfg.spawnCfg.provider, legacyCfg.auto], ["claude", true]);
+  const ownedCfg = resolveLeadProfile({ provider: "antigravity-cli", labels: { profile: "Lead - Gemini", "vs.profile-owner": "1" } }, profilesPath, { lane: "model-agnostic-ops", cappedProviders: [] });
+  assert.deepEqual([ownedCfg.profileName, ownedCfg.spawnCfg.provider, ownedCfg.auto], ["Lead - Gemini", "antigravity-cli", false]);
+  const src = readFileSync(new URL("../server/lead-handoff.mjs", import.meta.url), "utf8");
+  assert.match(src, /ownerCoordinatorChoice\(oldLabels\)/, "server successor shares the provenance rule");
+  assert.match(src, /\[LEAD_PROFILE_OWNER_LABEL\]: "1"/, "server successor marks an owner choice");
+  const modal = readFileSync(new URL("../src/HandoffModal.tsx", import.meta.url), "utf8");
+  assert.match(modal, /pickProvider \? \{ \[LEAD_PROFILE_OWNER_LABEL\]: "1" \}/, "a staged provider pick is marked as the owner's");
+});
+
 // idea-3109 r16 H3 (Review r2 rn-1dbbe3048c31): a Lead successor (HandoffModal) inherits only an owner choice. An automatic
 // pick (vs.profile-auto=1) re-resolves the default chain, or the owner choice it stood in for (vs.failover-from); the
 // successor's own automatic pick carries both labels forward.
 test("idea-3109 r16 H3: Lead successor inherits the owner choice, never an automatic pick", async () => {
   const { ownerCoordinatorChoice, automaticPickLabels } = await import("../server/coordinator-profiles.mjs");
-  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini" }), "Lead - Gemini");
+  // r18 H2: only a positively marked owner choice (vs.profile-owner) of a default-chain profile is sticky.
+  assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-owner": "1" }), "Lead - Gemini");
   assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-auto": "1" }), "");
   assert.equal(ownerCoordinatorChoice({ profile: "Lead - Gemini", "vs.profile-auto": "1", "vs.failover-from": "Lead - Claude" }), "Lead - Claude");
   assert.equal(ownerCoordinatorChoice({ profile: "Lead - Codex", "vs.failover-from": "Lead - Claude" }), "Lead - Claude");
   assert.equal(ownerCoordinatorChoice(undefined), "");
-  assert.deepEqual(automaticPickLabels("Lead - Claude", "Lead - Claude"), {});
-  assert.deepEqual(automaticPickLabels("lead - claude", "Lead - Claude"), {});
+  assert.deepEqual(automaticPickLabels("Lead - Claude", "Lead - Claude"), { "vs.profile-owner": "1" });
+  assert.deepEqual(automaticPickLabels("lead - claude", "Lead - Claude"), { "vs.profile-owner": "1" });
   assert.deepEqual(automaticPickLabels("Lead - Codex", ""), { "vs.profile-auto": "1" });
   assert.deepEqual(automaticPickLabels("Lead - Codex", "Lead - Claude"), { "vs.profile-auto": "1", "vs.failover-from": "Lead - Claude" });
   const modal = readFileSync(new URL("../src/HandoffModal.tsx", import.meta.url), "utf8");

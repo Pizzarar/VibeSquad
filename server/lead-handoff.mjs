@@ -6,7 +6,7 @@ import { commitmentLedgerPath, listCommitments, reconcileCommitments } from "./c
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
-import { LEAD_PROFILE_AUTO_LABEL, inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -995,7 +995,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   // for that one again, so the lane returns to it once its quota is back instead of staying on the counterpart.
   // idea-3109 r15 H4: an automatic predecessor pick (LEAD_PROFILE_AUTO_LABEL: Start / Resume / successor took the default
   // chain while providers were off) is not sticky; the successor re-resolves the default chain. Owner picks stay.
-  const ownerPick = String(oldLabels[FAILOVER_FROM_LABEL] || (oldLabels[LEAD_PROFILE_AUTO_LABEL] === "1" ? "" : oldLabels.profile) || "").trim();
+  // idea-3109 r18 H2: a legacy default-chain label with no provenance marker (base automatic Start) is not an owner pick either.
+  const ownerPick = ownerCoordinatorChoice(oldLabels);
   const inherited = ownerPick || fallbackProfileName;
   const desiredKey = requested || inheritedCoordinatorProfile("lead", lane, inherited);
   const auto = !requested && !ownerPick;
@@ -1593,6 +1594,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // An automatic pick that failed over has no owner choice to return to (the default chain re-resolves it).
       ...(!autoProfile && failover?.from && failover.from !== profileName ? { [FAILOVER_FROM_LABEL]: failover.from } : {}),
       ...(autoProfile ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
+      // idea-3109 r18 H2: the successor runs the owner's choice: mark it positively so the next successor keeps it.
+      ...(!autoProfile && !(failover?.from && failover.from !== profileName) ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
     };
 
     timer.mark("prep");
