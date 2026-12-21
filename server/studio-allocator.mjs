@@ -476,9 +476,12 @@ export function checkStudioSpawnGate(opts = {}) {
   try {
     if (requiresSeparateAuthority(opts)) return refuse("AUTHORITY_REQUIRED");
     const readOnly = role !== "kick" && !isWorkDispatch(opts);
-    const requiresPromise = studioHubCaller(opts) && !readOnly;
+    // idea-3135 (owner 12-21): the promise gate applies only to promise builds. A hub or lane seat's
+    // plain dispatch (no promiseRef) spawns like any lead's; a supplied promiseRef must be a valid,
+    // currently authorized proposal (checked fail-closed below).
+    const requiresPromise = studioHubCaller(opts) && !readOnly && opts.promiseRef != null && opts.promiseRef !== "";
     if (requiresPromise && !validPromiseRef(opts.promiseRef))
-      return refuse("INERT_THINKING_SPACE");
+      return refuse("PROMISE_NOT_AUTHORIZED");
     // Handoffs and restart wakes carry the lane work ID for continuity.
     if (readOnly && !opts.action && !opts.promiseRef &&
         ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
