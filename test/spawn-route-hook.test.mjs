@@ -1454,7 +1454,8 @@ test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(asy
     // Budget warnings still apply to metered runs, but a budget cannot enable an off row.
     const warning = () => checkPoolBudget("opencode-xai", vsHome, model);
     assert.equal(await warning(), "");
-    await assert.rejects(spawn, { reason: "model-unavailable", spawnRefused: true });
+    // idea-3109 r8 M1: a pin of an off row refuses as off (MODEL_DISABLED) ahead of catalog availability.
+    await assert.rejects(spawn, { reason: "model-disabled", code: "MODEL_DISABLED", spawnRefused: true });
     writeFileSync(run, turn(8), { flag: "a" });
     assert.match(await warning(), /budget-warning=80%/);
     writeFileSync(run, turn(10), { flag: "a" });

@@ -4170,6 +4170,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // equal to the route's own pick (brainstorm/lead-handoff respawns pass the role route's model + effort, and their
           // labels never reach this hook) changes nothing, so it is not counted as explicit. Old names: unchanged (stakes only).
           const ladderActive = Boolean(roleRoute) || stakesOn;
+          // idea-3109 r8 M1: an owner pin on an `off` model refuses (MODEL_DISABLED) before catalog availability; the
+          // stakes ladder never swaps it for its own rung. Role routes judge their pins in resolveRoute.
+          if (!roleRoute && stakesOn && sameProvider && callerModel && callerModel === ownerCallerModel &&
+              effectiveModelMode(finalFamily, callerModel) === "off") {
+            const reason = effectiveProviderMode(finalFamily) === "off" ? "provider-disabled" : "model-disabled";
+            throw routingModeRefusal(requestedProfileName || matchedProfile?.name || "spawn", `${finalFamily}/${callerModel}`, reason, "off");
+          }
           const keepModel =
             ladderActive && sameProvider && !roleRoute?.explicitCapped && Boolean(callerModel) &&
             availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
@@ -4759,6 +4766,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes)) refuseTierAReviewModel(finalModel);
         if (launchModel === null ||
             (admission.replaceModel && availableSpawnModel(launch.provider, finalModel, next.thinkingOptionId) === null)) {
+          // idea-3109 r8 M1: a model that is turned off refuses as off (MODEL_DISABLED), ahead of catalog availability.
+          const offMode = effectiveModelMode(admission.provider, finalModel);
+          if (offMode === "off") {
+            const reason = effectiveProviderMode(pool) === offMode ? "provider-disabled" : "model-disabled";
+            throw routingModeRefusal(key, `${pool}/${finalModel}`, reason, offMode);
+          }
           throw spillRefusal(requestedProfileName || "spawn", { [launch.provider]: "model-unavailable" }, "model-unavailable");
         }
         if (reqLabels["vs.scheduler-attempt"] && admission.review &&
