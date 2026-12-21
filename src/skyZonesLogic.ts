@@ -1,7 +1,7 @@
-import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { LEAD_FAILOVER_FROM_LABEL, LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "../server/coordinator-profiles.mjs";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): the pure zone→agent mapping. RiffBot is the hub Buddy (left),
 // the Overlord is the hub lead (right). No React here so it is unit-testable under node.
-import { coordinatorProviderId, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices.ts";
+import { coordinatorSwitchChoices, selectCoordinator, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices.ts";
 import type { ProfilesState } from "./profiles.ts";
 import { dormantBuddyId, hubPinForSquad, type Pin } from "./pins.ts";
 import { isCssColor, poseFor, type FaceBot, type FaceMode, type FacesModel, type Pose } from "./squadFloorLogic.ts";
@@ -63,6 +63,12 @@ export type OverlordProfile = {
   thinkingOptionId?: string;
   featureValues?: Record<string, unknown>;
   notes?: string;
+  /** idea-3109 r15 H4: picked from the default chain, not chosen by the owner (labels `vs.profile-auto`). */
+  auto?: boolean;
+  /** The owner's choice this pick stood in for (unavailable at the time), carried as `vs.failover-from`. */
+  wanted?: string;
+  /** idea-3109 r18 H2: the owner's explicit choice (or inherits one), carried as `vs.profile-owner`. */
+  owner?: boolean;
 };
 export type OverlordSpawnReq = {
   provider: string;
@@ -86,10 +92,16 @@ export function overlordProfile(view: TeamView, state: Pick<ProfilesState, "prof
   const hub = hubPinForSquad(view);
   const lane = hub?.lane.id ?? "";
   const prev = dormantOverlordMember(view, hub);
-  const saved = (prev?.agent.labels as Record<string, string> | undefined)?.profile;
-  const preferred = override ?? inheritedCoordinatorProfile("lead", lane, saved ?? "");
-  const choices = coordinatorSwitchChoices(state, "lead", lane, preferred);
-  return selectCoordinator(choices, preferred, prev ? coordinatorProviderId(prev.agent.provider) : undefined)?.profile;
+  const prevLabels = (prev?.agent.labels ?? {}) as Record<string, string | undefined>;
+  // idea-3109 r15 H4: only an owner-chosen profile is sticky. An automatic pick (vs.profile-auto) re-resolves the default
+  // chain, or the owner choice it stood in for (vs.failover-from).
+  // idea-3109 r14 H2 / r17 H3: the same pick as the Lead successor dialog (successorCoordinatorChoice): the owner choice,
+  // else the default Lead chain (Opus -> Sol -> Neon); the predecessor's provider never steers it.
+  const preferred = override ?? (successorPreferredProfile(lane, prevLabels) || undefined);
+  const { picked } = successorCoordinatorChoice(state, lane, preferred);
+  if (!picked) return undefined;
+  const owned = Boolean(preferred) && picked.name.toLowerCase() === String(preferred).toLowerCase();
+  return owned ? { ...picked, owner: true } : { ...picked, auto: true, ...(preferred ? { wanted: preferred } : {}) };
 }
 
 const spinning = new Map<string, Promise<string>>();
@@ -135,7 +147,13 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   const p = deps.profile;
   if (!p) throw new Error("No active Lead provider");
   const squad = view.team.id;
-  const labels = { team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord) };
+  // idea-3109 r11 H1: the model is the Lead profile's own default, not a user pick. `vs.profile-derived` keeps the spawn hook
+  // from treating it as an explicit pin, so an `off`/manual-only default model fails over (Opus -> Sol -> Neon).
+  const labels: Record<string, string> = {
+    team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord), "vs.profile-derived": "model",
+    ...(p.auto ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : p.owner ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
+    ...(p.auto && p.wanted ? { [LEAD_FAILOVER_FROM_LABEL]: p.wanted } : {}),
+  };
   const prompt = `You are the Overlord (hub lead) of the ${view.team.name ?? squad} Squad. If the repo has AGENTS.md, read it. Read your role pack, then run \`vs log --since-me\` and \`vs who all\` to catch up on every lane.`;
   const r = await deps.spawn({
     provider: p.provider,

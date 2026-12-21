@@ -201,7 +201,7 @@ test("5. all families >= soft -> use first family under hard (never strands)", (
     row("opencode", 80),
   ]);
   assert.equal(legacyHard.failedOver, true);
-  assert.equal(legacyHard.profile.name, "Lead - Gemini");
+  assert.equal(legacyHard.profile.name, "Lead - Codex");
   assert.match(legacyHard.reason, /claude usage 96% >= 95%/);
 });
 
@@ -286,33 +286,33 @@ test("7. lead-handoff prefers a family under its soft line and preserves G2 disk
     const noDisk = { cappedProvidersPath: join(dir, "none.json") };
     const oldRoleLead = { provider: "claude", model: "claude-opus-5-5", labels: { profile: "lead" } };
 
-    // Role-name lead: antigravity-cli at 78% (soft), Claude at 20% -> hands off to Claude with soft reason.
+    // idea-3109 chain Opus -> Sol -> Neon. Role-name lead: Claude at 78% (soft), Codex at 20% -> hands off to Codex with soft reason.
     const roleSoft = resolveLeadProfile(oldRoleLead, profilesPath, {
       ...noDisk,
       cappedProviders: [],
-      usageProviders: [row("antigravity-cli", 78), row("claude", 20)],
+      usageProviders: [row("claude", 78), row("codex", 20)],
     });
-    assert.equal(roleSoft.spawnCfg.provider, "claude");
-    assert.equal(roleSoft.failover?.reason, "antigravity-cli pool 78% >= soft 70: interruptible only -> claude");
+    assert.equal(roleSoft.spawnCfg.provider, "codex");
+    assert.equal(roleSoft.failover?.reason, "claude pool 78% >= soft 70: interruptible only -> codex");
 
-    // All families past soft (under hard): keeps Gemini.
+    // All families past soft (under hard): keeps Claude.
     const roleAllSoft = resolveLeadProfile(oldRoleLead, profilesPath, {
       ...noDisk,
       cappedProviders: [],
       usageProviders: [row("antigravity-cli", 78), row("claude", 80), row("codex", 80)],
     });
-    assert.equal(roleAllSoft.spawnCfg.provider, "antigravity-cli");
+    assert.equal(roleAllSoft.spawnCfg.provider, "claude");
     assert.equal(roleAllSoft.failover, null);
 
-    // G2 disk-cap precedence: disk cap on antigravity-cli wins over a 10% live quota row.
+    // G2 disk-cap precedence: disk cap on Claude wins over a 10% live quota row.
     const capPath = join(dir, "capped-providers.json");
-    writeFileSync(capPath, JSON.stringify({ capped: { "antigravity-cli": { reason: "manual cap", updatedAt: new Date().toISOString() } } }));
+    writeFileSync(capPath, JSON.stringify({ capped: { claude: { reason: "manual cap", updatedAt: new Date().toISOString() } } }));
     const diskCap = resolveLeadProfile(oldRoleLead, profilesPath, {
       cappedProvidersPath: capPath,
-      usageProviders: [row("antigravity-cli", 10), row("claude", 10)],
+      usageProviders: [row("claude", 10), row("codex", 10)],
     });
-    assert.equal(diskCap.spawnCfg.provider, "claude");
-    assert.match(diskCap.failover?.reason ?? "", /antigravity-cli status is exhausted/);
+    assert.equal(diskCap.spawnCfg.provider, "codex");
+    assert.match(diskCap.failover?.reason ?? "", /claude status is exhausted/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -481,7 +481,8 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
     assert.ok(!disabled.capped.includes("claude"));
     assert.equal(disabled.softCapped.claude, undefined);
     const disabledBadge = roleLandingPick("lead", disabled.roles.lead, disabled.ladder, "normal", null, disabled);
-    assert.equal(disabledBadge.provider, "antigravity-cli");
+    // idea-3109: Claude disabled -> next on the Lead chain is Codex (Sol), then Gemini (Neon).
+    assert.equal(disabledBadge.provider, "codex");
     assert.equal(disabledBadge.provider, roleSpawnConfig("lead", { ...paths, usageList: usage }).route.provider);
     const pin = { provider: "claude" };
     const review = roleLandingPick("review", disabled.roles.review, disabled.ladder, "normal", pin, disabled);
@@ -759,11 +760,12 @@ test("C fu2 m1/m3/L1: shared soft formatter, short soft gloss, arm soft-skip lab
   assert.equal(drawerSoftReason(armCap), "");
 
   // landingPick with boolean/array softCapped (empty message) does not produce malformed ". Runs on ..." detail.
-  const emptySoftArr = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: ["antigravity-cli"], roleKey: "lead" });
+  // idea-3109: the Lead chain heads with Claude (Opus -> Sol -> Neon), so a soft Claude pool runs on Codex.
+  const emptySoftArr = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: ["claude"], roleKey: "lead" });
   assert.equal(emptySoftArr.via, "soft");
-  assert.equal(emptySoftArr.detail, "Gemini pool past its soft line. Runs on Codex.");
-  const emptySoftBool = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: { "antigravity-cli": true }, roleKey: "lead" });
-  assert.equal(emptySoftBool.detail, "Gemini pool past its soft line. Runs on Codex.");
+  assert.equal(emptySoftArr.detail, "Claude pool past its soft line. Runs on Codex.");
+  const emptySoftBool = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: { claude: true }, roleKey: "lead" });
+  assert.equal(emptySoftBool.detail, "Claude pool past its soft line. Runs on Codex.");
 
   // Tooltip order: cause before result, "soft line" at most once per tooltip.
   const countSoftLine = (s) => (s.match(/soft line/gi) ?? []).length;

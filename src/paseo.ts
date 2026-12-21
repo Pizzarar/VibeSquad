@@ -2,7 +2,7 @@
 import type { ActiveTurnBehavior, PaseoAgent, PaseoWorkspace } from "./agentTypes";
 import { applyLabelsOptimistic } from "./attentionItems";
 import { clearUnreadLocal, dismissLocal, markUnreadLocal, subscribeAttentionLocal } from "./attentionLocal";
-import { spawnEnvFor } from "./spawn-env";
+import { runnerSpawnRequest } from "./spawn-env";
 import { isRunnerId, runnerArchive, runnerCancel, runnerListArchived, runnerSend, runnerSpawn, runnerUpdate, runnerStatusLoaded, startRunnerBridge, onRunnerStatusChange, noteLocalUpsert, noteLocalRemove } from "./runnerBridge";
 export { setOptimisticConfig, clearOptimisticConfig } from "./runnerBridge";
 import { useSyncExternalStore } from "react";
@@ -460,20 +460,7 @@ export async function spawnTeamAgent(req: SpawnRequest): Promise<{ id: string; c
   }
 
   await Promise.race([runnerStatusLoaded, new Promise((r) => setTimeout(r, 3000))]); // the first click must not race the status probe
-  const agent = await runnerSpawn({
-    config: {
-      provider: req.provider,
-      model: req.model,
-      cwd: req.cwd,
-      title: req.title,
-      modeId: req.modeId,
-      ...(req.thinkingOptionId ? { thinkingOptionId: req.thinkingOptionId } : {}),
-      ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}),
-    },
-    initialPrompt: req.prompt || undefined,
-    labels: req.labels,
-    env: spawnEnvFor(req.labels), // role/profile/stakes/route-override twins: the spawn hook may see only {config, env}
-  });
+  const agent = await runnerSpawn(runnerSpawnRequest(req));
   upsertLocalAgent(agent);
   await retirePredecessors(req, agent.id);
   return { id: agent.id, cwd: req.cwd };

@@ -597,7 +597,7 @@ const providerEntries = {
     models: [
       { id: "gpt-5.4", listed: false, family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "legacy catalog id, manual only" },
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
-      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, lateFor: [...CODEX_ADDED_ROLES, "cheap"],
+      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, preferredFor: ["lead"], lateFor: [...CODEX_ADDED_ROLES, "cheap"],
         ...prior(86, "2026-12-14", {
           lead: 65, brainstorm: 63, planner: 66, implement: 70, "work-order": 66,
           review: 62, "ux-review": 55, "pre-check": 67, "art-director": 54, "art-painter": 51,
@@ -605,16 +605,17 @@ const providerEntries = {
         bestRoles: roles(
         ["implement", "mid", "medium"], ["review", "normal", "medium"],
         ...["top", "tierA-security", "tierA-invariant"].map(stakes => ["review", stakes, "high"]),
+        ...["top", "tierA-security", "tierA-invariant"].map(stakes => ["lead", stakes, "high"]),
         ...CODEX_ADDED_ROLES.map(role => [role, "mid", "medium"]),
-        ...CODEX_COORDINATORS.map(role => [role, "top", "high"]),
+        ["brainstorm", "top", "high"],
         ["pre-check", "cheap", "low"],
-      ), source: "Routing conference 12-13 and ny-3828fe3dd0452e678f16: coordinator and worker fallback. Owner 12-18: Tier A Review." },
+      ), source: "Routing conference 12-13 and ny-3828fe3dd0452e678f16: coordinator and worker fallback. Owner 12-18: Tier A Review. Owner idea-3109: Codex Lead rung." },
       { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, lateFor: CODEX_COORDINATORS,
-        ...prior(87, "2026-12-11", { lead: 78, brainstorm: 76, implement: 86 }),
+        ...prior(87, "2026-12-11", { brainstorm: 76, implement: 86 }),
         bestRoles: roles(
-        ...["implement", ...CODEX_COORDINATORS].flatMap(role =>
+        ...["implement", "brainstorm"].flatMap(role =>
           ["top", "tierA-security", "tierA-invariant"].map(stakes => [role, stakes, "high"])),
-      ), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement and coordinators. Owner 12-18: manual Review." },
+      ), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement and Brainstorm. Owner 12-18: manual Review. Owner idea-3109: Sol is the Codex Lead rung." },
       { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "off", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by GPT-6.3 Astra" },
       { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "gpt-6.1-terra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: OpenAI API pricing" },
       { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
@@ -722,9 +723,9 @@ const providerEntries = {
         }),
         bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "Owner idea-3050 / LEAD_BAKEOFF_1219: default Gemini Pre-check rung (gemini-4-hydrogen-low); also first Helium fallback" },
       { id: "gemini-4-hydrogen-medium", listed: false, preferredFor: ["implement"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
-        ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30", "2026-12-20", { lead: 80, implement: 70 }),
-        bestRoles: roles(["lead", "top", "medium"], ["lead", "tierA-security", "medium"], ["lead", "tierA-invariant", "medium"], ["implement", "mid", "medium"]),
-        source: "Owner idea-3050 / LEAD_BAKEOFF_1219: default Gemini Lead rung (3/3 T2, 120/130, 2.4x fewer tok/unit than hydrogen-high, 2.7x cheaper/tok than helium-high); owner idea-3069: default Gemini mid Implement rung" },
+        ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30", "2026-12-20", { implement: 70 }),
+        bestRoles: roles(["implement", "mid", "medium"]),
+        source: "Owner idea-3069: default Gemini mid Implement rung (Lead moved back to gemini-4-neon per owner idea-3109)" },
       { id: "claude-opus-5-5-high", spillLast: true, key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
         ...prior(91, "2026-09-22", agyOpusScores),
         bestRoles: roles(["review", "top", "high"], ["ux-review", "top", "high"], ["planner", "top", "high"]), source: "idea-3039 agy-claude top rung (Review, UX Review, Planner only)" },
@@ -1025,6 +1026,12 @@ export const ROLE_TIERS = Object.freeze({
   review: "mid", "ux-review": "mid", "pre-check": "cheap", "art-director": "mid", "art-painter": "mid",
 });
 
+// Owner idea-3109 (12-21): explicit provider preference order for Lead / Overlord / One Chat
+// (Opus -> Sol -> Neon). Kept separate from 1216 web priors so research scores stay untouched.
+export const OWNER_ROLE_CHAINS = deepFreeze({
+  lead: ["claude", "codex", ANTIGRAVITY_PROVIDER_ID],
+});
+
 export const ROLE_KEYS = Object.freeze(Object.keys(ROLE_TIERS));
 
 function trialReviewPool(row) {
@@ -1045,8 +1052,8 @@ function routingTables(rows, custom = false) {
         if (fitsTier(row, fit, "mid") && !ROUTE_POOLS[row.pool]?.direct) slots.push({ row, fit });
         continue;
       }
-      // Review-specific fits must not replace the role-agnostic legacy defaults.
-      if (!tier && fit.role === "review") continue;
+      // Review- and lead-specific fits must not replace the role-agnostic legacy stakes defaults.
+      if (!tier && (fit.role === "review" || fit.role === "lead")) continue;
       const table = tier ? ladder : stakes;
       const pool = table[row.pool] ??= {};
       const rung = { model: routeId(row), ...(fit.thinking ? { effort: fit.thinking } : {}) };
@@ -1073,7 +1080,12 @@ function routingTables(rows, custom = false) {
         row, cost: spillCost(row, now), wildcard: fit.role === "*" || fit.stakes === "normal",
         late: row.lateFor?.includes(tier ?? role), preferred: row.preferredFor?.includes(tier ?? role),
       }));
-    const order = picks.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.row.pool);
+    let order = picks.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.row.pool);
+    const pinned = !custom && !tier && OWNER_ROLE_CHAINS[role];
+    if (pinned) {
+      const rank = pool => (pinned.includes(pool) ? pinned.indexOf(pool) : pinned.length);
+      order = [...new Set(order)].sort((a, b) => rank(a) - rank(b));
+    }
     // Show shadow reviewers last, without creating an automatic rung or counting capacity.
     if (role === "review" && !custom) order.push(...rows.filter(trialReviewPool).map(row => row.pool));
     return [...new Set(order)];
@@ -1905,6 +1917,7 @@ export const PRE_1216_ROLE_CHAINS = deepFreeze({
 });
 
 export const PRE_GROK_REVIEW_CHAIN = Object.freeze([ANTIGRAVITY_PROVIDER_ID, "claude", OPENCODE_GO_POOL, "codex"]);
+export const PRE_3109_LEAD_CHAIN = Object.freeze([ANTIGRAVITY_PROVIDER_ID, "codex", "claude"]);
 
 // v1 mode source groups, in historical provider order. A group can include a saved-only alias
 // before its shipped counterpart. Cross-role groups (such as UX and Art Director) copy the mode.

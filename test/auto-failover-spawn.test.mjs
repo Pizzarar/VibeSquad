@@ -109,7 +109,7 @@ function harness(overrides = {}) {
 }
 
 test(
-  "failover: claude over quota rewrites Lead - Claude -> Lead - Gemini and updates the profile label",
+  "failover: claude over quota rewrites Lead - Claude -> Lead - Codex (Opus -> Sol, idea-3109) and updates the profile label",
   withEnv(async () => {
     const h = harness({
       usageProviders: [
@@ -122,9 +122,9 @@ test(
         { provider: "claude", model: "claude-opus-5-5" },
         { labels: { profile: "Lead - Claude", team: "vibesquad", lane: "vibesquad", role: "lead" } },
       );
-      assert.equal(out.config.provider, "antigravity-cli");
-      assert.equal(out.config.model, "gemini-4-neon");
-      assert.equal(out.labels.profile, "Lead - Gemini");
+      assert.equal(out.config.provider, "codex");
+      assert.equal(out.config.model, "gpt-6.2-sol");
+      assert.equal(out.labels.profile, "Lead - Codex");
     } finally {
       h.stop?.();
     }
@@ -163,8 +163,8 @@ test(
         { provider: "claude", model: "claude-opus-5-5" },
         { labels: { profile: "Lead - Claude", team: "vibesquad", lane: "vibesquad", role: "lead" } },
       );
-      assert.equal(out.config.provider, "antigravity-cli");
-      assert.equal(out.labels.profile, "Lead - Gemini");
+      assert.equal(out.config.provider, "codex");
+      assert.equal(out.labels.profile, "Lead - Codex");
     } finally {
       h.stop?.();
     }
@@ -181,8 +181,8 @@ test(
         { provider: "claude", model: "claude-opus-5-5" },
         { labels: { profile: "Lead - Claude", team: "vibesquad", lane: "vibesquad", role: "lead" } },
       );
-      assert.equal(out.config.provider, "antigravity-cli");
-      assert.equal(out.labels.profile, "Lead - Gemini");
+      assert.equal(out.config.provider, "codex");
+      assert.equal(out.labels.profile, "Lead - Codex");
     } finally {
       h.stop?.();
     }

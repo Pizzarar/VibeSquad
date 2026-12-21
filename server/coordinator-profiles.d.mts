@@ -1,7 +1,13 @@
 type CoordinatorRole = "lead" | "brainstorm";
+export const LEAD_PROFILE_AUTO_LABEL: "vs.profile-auto";
+export const LEAD_FAILOVER_FROM_LABEL: "vs.failover-from";
+export const LEAD_PROFILE_OWNER_LABEL: "vs.profile-owner";
+export function ownerCoordinatorChoice(labels: Record<string, string | undefined> | undefined): string;
+export function automaticPickLabels(picked: string, preferred: string | undefined): Record<string, string>;
 export const OPUS_COORDINATOR_LANES: readonly string[];
 export function isOpusCoordinatorLane(lane?: string): boolean;
 export function defaultClaudeCoordinatorProfile(role: CoordinatorRole, lane?: string): string;
+export function isShippedClaudeCoordinatorProfile(name: string): boolean;
 export function coordinatorProfileAlias(name: string, lane?: string): string | undefined;
 export function inheritedCoordinatorProfile(role: CoordinatorRole, lane: string | undefined, name: string): string;
 export type CoordinatorProvider = { id: string; label: string; status: "active" | "trial"; model: string; disabled: boolean };
@@ -14,3 +20,4 @@ export const COORDINATOR_PROFILES: {
 }[];
 export function coordinatorBody(profile: typeof COORDINATOR_PROFILES[number], lead: string, brainstorm: string): string;
 export function registryLabel(key: string, familyFirst?: boolean): string | undefined;
+export function currentShippedLeadModel(profile: { name?: string; role?: string; provider?: string; model?: string; modeId?: string } | undefined): string;

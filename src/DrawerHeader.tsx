@@ -512,7 +512,8 @@ export function showProviderSwitchBtn(switchTarget: { provider: string } | null 
   return !!switchTarget && !archived && !staged && normalizeProviderId(switchTarget.provider) !== normalizeProviderId(effectiveProvider);
 }
 
-export type ProviderSwitchTarget = { provider: string; model: string; modeId?: string; profile?: string; thinkingOptionId?: string | null };
+/** modelPicked (idea-3109 r17 H4): the owner chose `model` in the picker; unset = the target profile's prefilled model. */
+export type ProviderSwitchTarget = { provider: string; model: string; modeId?: string; profile?: string; thinkingOptionId?: string | null; modelPicked?: boolean };
 
 /** An empty picker value leaves model selection to the new ACP session. */
 export function providerSwitchConfig({ provider, model, modeId, thinkingOptionId }: ProviderSwitchTarget) {

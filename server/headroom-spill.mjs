@@ -1,4 +1,11 @@
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, TIERS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow, catalogFallbacks } from "./provider-registry.mjs";
+import { OWNER_ROLE_CHAINS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, TIERS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow, catalogFallbacks } from "./provider-registry.mjs";
+
+function ownerRoleRank(role, pool) {
+  const chain = role && OWNER_ROLE_CHAINS[role];
+  if (!chain) return 0;
+  const i = chain.indexOf(pool);
+  return i >= 0 ? i : chain.length;
+}
 
 // All switchable quota pools for hard caps, ladder pools for automatic routing,
 // and only runners for catalog rows. Read custom registrations on each call.
@@ -73,6 +80,7 @@ export function rankRoleWalk(order, role, choice, now = Date.now(), lookup) {
   if (ranked.some(c => !c.row)) return order; // user-supplied ladder model
   return ranked.sort((a, b) => Number(b.tier === "cheap" && b.preferred) - Number(a.tier === "cheap" && a.preferred)
     || Number(!!prefersMidRole(b, role)) - Number(!!prefersMidRole(a, role))
+    || ((a.tier !== "cheap" || b.tier !== "cheap") && ownerRoleRank(role, a.pool) - ownerRoleRank(role, b.pool))
     || compareRoleRank(a, b, role, false)).map(c => c.pool);
 }
 
@@ -102,7 +110,7 @@ export function spillRefusal(role, exclusions, reason = "all-capped") {
 // Candidates are already scoped to the requested role, tier and independent
 // families. Keep chain order without pressure. On spill, a missing reading
 // gets a bounded probe after measured headroom, never a fictitious margin.
-export function rankSpill(candidates, { role, useScores = true, slots, modality, force = false, now = Date.now(), lookup, unknownSet, exclusions = {} } = {}) {
+export function rankSpill(candidates, { role, useScores = true, useOwnerChain = useScores, slots, modality, force = false, now = Date.now(), lookup, unknownSet, exclusions = {} } = {}) {
   const eligible = [];
   let pressure = force;
   for (const c of candidates) {
@@ -138,19 +146,23 @@ export function rankSpill(candidates, { role, useScores = true, slots, modality,
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {
     // Legacy pins and stored overrides retain margin-based spill.
     const rankedRole = useScores ? role : undefined;
+    const spilled = force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft;
+    const ownerRole = useOwnerChain && (useScores || spilled) ? role : undefined;
     // A flat plan with no price must not demote a legacy preference.
     const unpriced = new Set();
     for (const e of eligible) {
       e.cost = spillCost(e.row ?? { id: e.candidate.model }, now, lookup);
       if (!Number.isFinite(e.cost)) unpriced.add(e.margin);
-      e.lateProbe = e.late && !e.known && !e.row?.roleScores?.[rankedRole];
+      e.lateProbe = e.late && !e.known && !e.row?.roleScores?.[rankedRole]
+        && !OWNER_ROLE_CHAINS[ownerRole]?.includes(e.candidate.pool);
     }
     eligible.sort((a, b) =>
       Number(a.lateProbe) - Number(b.lateProbe)
       || Number(a.soft) - Number(b.soft)
+      || ((a.tier !== "cheap" || b.tier !== "cheap") && ownerRoleRank(ownerRole, a.candidate.pool) - ownerRoleRank(ownerRole, b.candidate.pool))
       || Number(b.known) - Number(a.known)
       || Number(a.unread) - Number(b.unread)
-      || Number(a.last) - Number(b.last)
+      || Number(a.last && !OWNER_ROLE_CHAINS[role]?.includes(a.candidate.pool)) - Number(b.last && !OWNER_ROLE_CHAINS[role]?.includes(b.candidate.pool))
       || Number(useScores && b.tier === "cheap" && b.preferred) - Number(useScores && a.tier === "cheap" && a.preferred)
       || Number(!!prefersMidRole(b, rankedRole)) - Number(!!prefersMidRole(a, rankedRole))
       || compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin)));

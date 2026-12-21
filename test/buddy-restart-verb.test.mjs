@@ -434,9 +434,12 @@ test("a configured provider can restart a Buddy and inherit a lead handoff", asy
     assert.equal(t.sent[0].agentId, "rn-buddy");
     assert.equal(t.calls.createAgent[0].config.provider, "acme");
     assert.equal(t.calls.createAgent[0].config.model, "acme-large");
-    const handoff = resolveLeadProfile({ provider: "acme", labels: { lane: "site-polish" } }, t.profilesPath, { cappedProviders: [] });
+    const handoff = resolveLeadProfile({ provider: "acme", labels: { profile: "Lead - acme", lane: "site-polish" } }, t.profilesPath, { cappedProviders: [] });
     assert.equal(handoff.spawnCfg.provider, "acme");
     assert.equal(handoff.spawnCfg.model, "acme-large");
+    // idea-3109 r14 H2: an unlabelled predecessor takes the default Lead chain (Opus -> Sol -> Neon); its provider never steers.
+    const unlabelled = resolveLeadProfile({ provider: "acme", labels: { lane: "site-polish" } }, t.profilesPath, { cappedProviders: [] });
+    assert.equal(unlabelled.spawnCfg.provider, "claude");
   } finally { t.cleanup(); }
 });
 

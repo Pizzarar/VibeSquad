@@ -67,5 +67,5 @@ test("drawer defers optimistic clear and the modal uses the staged request for s
   assert.match(src("App"), /draft=\{successor\?\.draft\}/);
   const modal = src("HandoffModal");
   assert.match(modal, /handoffInFlight\.current\) return;\s*handoffInFlight\.current = true;/);
-  assert.match(modal, /spawnOnce\(\(prompt\) => spawnTeamAgent\([\s\S]*?\}\), prompt, draft\)/);
+  assert.match(modal, /spawnOnce\(\(prompt\) => spawnTeamAgent\(successorSpawnRequest\([\s\S]*?\}\)\), prompt, draft\)/);
 });

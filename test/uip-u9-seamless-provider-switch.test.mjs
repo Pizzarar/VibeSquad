@@ -79,7 +79,8 @@ test("an active Acme registry provider appears as a drawer, handoff and phone de
     assert.equal(nextProviderSwitchTarget(options, beforeAcme).provider, "acme");
     const codexTarget = resolveProviderSwitchTarget(options, "claude", "codex");
     assert.deepEqual(providerSwitchConfig(codexTarget), {
-      provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "medium",
+      // idea-3109: Lead - Codex ships Sol; Brainstorm - Codex keeps Astra.
+      provider: "codex", model: role === "lead" ? "gpt-6.2-sol" : "gpt-6.3-astra", modeId: "default", thinkingOptionId: "medium",
     });
     const target = resolveProviderSwitchTarget(options, beforeAcme, "acme");
     assert.equal(target.profile, choices.find(choice => choice.label === "Acme").name);
@@ -124,6 +125,11 @@ test("Overlord honors the Acme override and dormant lead, and falls back to acti
   const emptyHub = { team: { id: "sq1", lanes: [] }, lanes: [], members: [] };
   const dormantHub = {
     ...emptyHub,
+    members: [{ kind: "lead", laneId: "sq1", agent: { id: "old", status: "closed", provider: "acme", labels: { profile: "Lead - Acme" } } }],
+  };
+  // idea-3109 r14 H2: a dormant lead with no saved profile label resumes on the default Lead chain; its provider never steers.
+  const unlabelledDormantHub = {
+    ...emptyHub,
     members: [{ kind: "lead", laneId: "sq1", agent: { id: "old", status: "closed", provider: "acme" } }],
   };
   const state = stateWithDisabled(() => false);
@@ -131,9 +137,10 @@ test("Overlord honors the Acme override and dormant lead, and falls back to acti
 
   assert.equal(overlordProfile(emptyHub, state, "Lead - Acme")?.name, "Lead - Acme");
   assert.equal(overlordProfile(dormantHub, state)?.name, "Lead - Acme");
+  assert.equal(overlordProfile(unlabelledDormantHub, state)?.name, defaultProfile?.name);
   const acmeDisabled = stateWithDisabled(id => id === "acme");
-  assert.equal(overlordProfile(dormantHub, acmeDisabled), defaultProfile);
-  assert.equal(overlordProfile(emptyHub, acmeDisabled, "Lead - Acme"), defaultProfile);
+  assert.equal(overlordProfile(dormantHub, acmeDisabled)?.name, defaultProfile?.name);
+  assert.equal(overlordProfile(emptyHub, acmeDisabled, "Lead - Acme")?.name, defaultProfile?.name);
 
   assert.notEqual(defaultProfile.provider, "acme");
   const defaultDisabled = stateWithDisabled(id => id === defaultProfile.provider);

@@ -124,8 +124,10 @@
     }
   },
   "server/role-route.mjs": {
-    "reason": "Migrates stored profile pins, legacy digest names, and the legacy mechanical name.",
+    "reason": "Migrates stored profile pins, legacy digest names, and the legacy mechanical name; the Lead legacy walk (idea-3109) names the Opus and Sol Lead profiles.",
     "counts": {
+      "Lead - Codex": 1,
+      "Lead - Claude": 1,
       "Implement - Gemini": 2,
       "Mechanical - DSF": 1,
       "Senior Reasoning - DSP": 1,

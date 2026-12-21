@@ -425,7 +425,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         }
         // idea-2850: an agent caller's source is its verified id; an owner/API call may name itself (ui-picker, profile-enforce), else 'unknown'.
         const source = isAgent ? caller.id : sanitizeSource(b?.source);
-        const r = await runner.setConfig(id, { ...b, source });
+        const r = await runner.setConfig(id, { ...b, source, ownerPin: !isAgent && source !== 'profile-enforce' });
         configChangeMetric(runner, teamLog, id, b, source);
         return json(res, 202, { ok: true, ...r });
       }

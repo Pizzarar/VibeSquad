@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -68,8 +68,11 @@ const packPins = DEFAULT_PACK_PROFILES.filter(p => Object.hasOwn(LEGACY_PROFILE_
 const pin = p => ({ provider: p.provider, model: p.model, effort: p.thinkingOptionId, modeId: p.modeId });
 const GEMINI_PROVIDER = modelRowByKey("GEMINI_TOP_MODEL").provider;
 const implementGeminiPin = { provider: GEMINI_PROVIDER, model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" };
+const leadCodexPin = DEFAULT_PACK_PROFILES.find(p => p.name === "Lead - Codex");
+const leadClaudePin = packPins.find(p => p.name === "Lead - Claude");
 export const LEGACY_HOP_PROFILES = deepFreeze({
   ...Object.fromEntries(packPins.map(p => [p.name, pin(p)])),
+  ...(leadCodexPin ? { [leadCodexPin.name]: pin(leadCodexPin) } : {}),
   "Implement - Gemini": implementGeminiPin,
   "Implement - Gemini (trial)": implementGeminiPin,
 });
@@ -82,10 +85,18 @@ function legacyVia(name, role) {
   const mechanical = name === "Mechanical - DSF";
   const source = mechanical ? "pre-check" : role === "ux-review" ? "review" : role;
   // Senior Reasoning historically used the coordinator preference for its fallback.
-  const chain = PRE_1216_ROLE_CHAINS[name === "Senior Reasoning - DSP" ? "lead" : source];
+  // idea-3109: lead legacy route diagnostic follows Opus -> Sol -> Neon (codex ahead of antigravity-cli).
+  const chain = role === "lead" ? ROLE_PROVIDER_CHAINS.lead : PRE_1216_ROLE_CHAINS[name === "Senior Reasoning - DSP" ? "lead" : source];
   const via = [name];
+  // idea-3109 r12 M1: a non-Opus Claude lead (Lead - Sonnet) falls back to the same-provider Opus lead before Codex,
+  // as live dispatch does (provider-failover walks same-provider profiles first).
+  if (role === "lead" && leadClaudePin && first.provider === leadClaudePin.provider && name !== leadClaudePin.name) via.push(leadClaudePin.name);
   for (const provider of chain) {
     if (provider === first.provider) continue;
+    if (role === "lead" && leadCodexPin && provider === leadCodexPin.provider) {
+      via.push(leadCodexPin.name);
+      continue;
+    }
     const candidates = packPins.filter(p => p.provider === provider);
     const byRole = key => candidates.find(p => LEGACY_PROFILE_ROLES[p.name] === key);
     const profile = (name === "Audit - DSF" && candidates.find(p => p.name === "Scout - Flash"))
@@ -313,6 +324,9 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   if (!found && !exProvider && !isRegionGated(exModel)) return null;
   const roleDef = found?.role ?? null;
   const legacy = found?.legacy ?? null;
+  // idea-3109 r13 H2: Lead / One Chat never downshifts to the cheap tier on stakes=mechanical (that walk lands on
+  // gemini-helium / gemini-4-hydrogen-low); it routes like normal stakes (Opus -> Sol -> Neon). Reported stakes keep the input.
+  const rs = found?.key === "lead" && s === "mechanical" ? "normal" : s;
   const hopProfiles = opts.hops ?? LEGACY_HOP_PROFILES;
   const rungs = ladder && typeof ladder === "object" ? ladder : DEFAULT_TIER_LADDER;
   const reasons = [];
@@ -326,7 +340,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   });
 
   // idea-2951: the step-up pass walks the Review role's own tier (top -> mid below).
-  const forced = opts.reviewStepUp ? null : stakesTier(s);
+  const forced = opts.reviewStepUp ? null : stakesTier(rs);
   const tierRaw = forced ?? roleDef?.tier ?? "mid";
   let tier = TIERS.includes(tierRaw) ? tierRaw : "mid";
   if (REVIEW_ROLES.has(found?.key) && !forced && tier === "top") tier = "mid";
@@ -343,7 +357,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name })
     .filter((h) => h?.provider && !isRegionGated(h.model))
     .map(h => ({ ...h, model: migrateProviderModelId(h.provider, h.model) }));
-  const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
+  const tierForPool = pool => !legacy && !forced && tier === "top" && found?.key === "brainstorm"
     && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
   // medium-all (owner 12-19) + idea-3050 (owner 12-20): the shared top rung carries /high for writers and reviewers alike.
   // Coordinators take the registry coordinator.effort (the role's mode); tierA writers and all default Implement/fix turns
@@ -365,7 +379,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     if (!choices.has(pool)) {
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
-      const options = { routingModes, writers, modality, now, lookup, stakes: s };
+      const options = { routingModes, writers, modality, now, lookup, stakes: rs };
       let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => (t === "cheap" ? selectCheap : select)(pool, model, checkEffort(pool, effort)) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
@@ -378,35 +392,49 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
             sharedPoolAllows(pool, t, found?.key, model, rungs) &&
             !writers.includes(familyOfProviderModel(pool, model))) {
           const { row } = resolveRegisteredModel(pool, model, effort);
-          if (supportsRequestModality(row, modality)) pick = { model, effort, row, stakes: s, tier: t };
+          if (supportsRequestModality(row, modality)) pick = { model, effort, row, stakes: rs, tier: t };
         }
       }
       choices.set(pool, pick);
     }
     return choices.get(pool);
   }
-  const legacyLeadTop = (p) => {
-    if (found?.key !== "lead" || p !== GEMINI_PROVIDER || stakesTier(s) !== "top") return null;
-    if (stakesLadder?.[p]?.[s]?.model && stakesLadder[p][s].model !== DEFAULT_STAKES_LADDER[p]?.[s]?.model) return null;
-    return roleRungs(p, "top", "lead", rungs[p]?.top, {
-      routingModes, explicit: false, writers, modality, now, lookup, stakes: s,
-    })[0] ?? null;
+  const legacyHopExclusion = (p, hop) => {
+    const review = REVIEW_ROLES.has(found?.key);
+    const sr = resolveStakesRoute(p, hop, rs, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER, review, role: found?.key, routingModes });
+    if (sr.ineligible) return "inactive-or-role";
+    const mid = review && legacyReviewMidRung(p, hop.model, rs);
+    const target = migrateProviderModelId(p, mid?.model || (sr.apply && sr.model) || hop.model);
+    if (forced === "cheap" && p !== routeProviderFamily(hops[0]?.provider)) {
+      const row = registryRow(target);
+      const fits = row?.bestRoles.filter(target === hop.model ? (b => b.role === "*" || b.role === found?.key) : () => true);
+      if (row && !fits?.some(b => b.stakes === "cheap" || b.stakes === "mechanical")) {
+        return "inactive-or-role";
+      }
+    }
+    if (selectCheap(p, target, mid?.effort || sr.effort || hop.effort) === null) return "model-unavailable";
+    // idea-3109 r12 M1: a ladder rung replaces the saved model at launch, so only the launch model's mode governs
+    // (matches provider-failover's blocked(): an off Sonnet replaced by an active Opus rung still launches).
+    const replaced = sr.apply && sr.model && target !== hop.model;
+    if ((!replaced && routingMode(p, hop.model, routingModes) !== "active") || routingMode(p, target, routingModes) !== "active") return "disabled";
+    return null;
   };
   const exclusions = {};
   let order = [];
+  // idea-3109 r12 M1: a legacy walk may name several hops on one family (Lead - Sonnet -> Lead - Claude); the first eligible one is used.
+  const familyHop = new Map();
+  const hopOf = (pool) => familyHop.get(pool) ?? hops.find(h => routeProviderFamily(h.provider) === pool);
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
     if (!p || order.includes(p)) continue;
     if (!legacy && (p === skipHostedPool || (directClaude && ROUTE_POOLS[p]?.direct))) continue;
     if (disabled.has(p)) { exclusions[p] = "disabled"; continue; }
     if (legacy) {
-      const hop = hops.find(h => routeProviderFamily(h.provider) === p);
-      const review = REVIEW_ROLES.has(found?.key);
-      const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER, review });
-      const mid = review && legacyReviewMidRung(p, hop.model, s);
-      const leadTop = legacyLeadTop(p);
-      const target = migrateProviderModelId(p, mid?.model || leadTop?.model || (sr.apply && sr.model) || hop.model);
-      if (selectCheap(p, target, mid?.effort || leadTop?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
-      if (routingMode(p, hop.model, routingModes) !== "active" || routingMode(p, target, routingModes) !== "active") { exclusions[p] = "disabled"; continue; }
+      let excluded;
+      for (const hop of hops.filter(h => routeProviderFamily(h.provider) === p)) {
+        excluded = legacyHopExclusion(p, hop);
+        if (!excluded) { familyHop.set(p, hop); break; }
+      }
+      if (excluded) { exclusions[p] = excluded; continue; }
     } else if (!choice(p)) {
       exclusions[p] = "inactive-or-role-tier";
       continue;
@@ -468,13 +496,13 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   if (!provider || disabledOverride) {
     const candidates = order.map(pool => ({
       pool,
-      ...(legacy ? { model: hops.find(h => routeProviderFamily(h.provider) === pool)?.model } : choice(pool)),
+      ...(legacy ? { model: hopOf(pool)?.model } : choice(pool)),
       quota: { ...quota?.[pool], softOverQuota: softMap.has(pool) },
       exclude: capped.has(pool) && (quota?.[pool]?.reason || "hard-capped"),
     }));
     // The flags-only API has no numeric margins. Preserve its known/unknown
     // partition and chain ties without assigning a synthetic usage percentage.
-    const { pick, ...decision } = rankSpill(candidates, { role: found?.key, useScores, slots, modality, exclusions, unknownSet, now, lookup });
+    const { pick, ...decision } = rankSpill(candidates, { role: found?.key, useScores, useOwnerChain: useScores || legacy, slots, modality, exclusions, unknownSet, now, lookup });
     spill = decision;
     if (pick) {
       provider = pick.pool;
@@ -508,25 +536,26 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   let model;
   let effort;
   let modeId;
-  const hop = legacy ? hops.find((h) => routeProviderFamily(h.provider) === provider) : null;
+  const hop = legacy ? hopOf(provider) : null;
   if (hop) {
     // Legacy: today's routing replayed (hop profile, old per-stakes ladder on top, profile mode kept).
     const review = REVIEW_ROLES.has(found?.key);
-    const sr = resolveStakesRoute(provider, { model: hop.model, thinkingOptionId: hop.effort }, s, false, {
+    const sr = resolveStakesRoute(provider, { model: hop.model, thinkingOptionId: hop.effort }, rs, false, {
       ladder: stakesLadder && typeof stakesLadder === "object" ? stakesLadder : DEFAULT_STAKES_LADDER,
       review,
+      role: found?.key,
+      routingModes,
     });
-    const reviewMid = review && legacyReviewMidRung(hop.provider, hop.model, s);
-    const leadTop = legacyLeadTop(provider);
-    model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : leadTop ? leadTop.model : (sr.apply && sr.model) || hop.model);
-    effort = reviewMid ? reviewMid.effort : leadTop ? leadTop.effort : (sr.apply && sr.effort) || hop.effort;
+    const reviewMid = review && legacyReviewMidRung(hop.provider, hop.model, rs);
+    model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model);
+    effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;
     if (reviewMid) tier = "mid";
     if (!exModel && !exProvider) model = selectCheap(provider, model, effort);
     modeId = hop.modeId;
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
     const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: true, writers, modality, now, lookup, stakes: s, selectModel: (model, effort) => select(provider, model, checkEffort(provider, effort)) })[0];
+      { routingModes, explicit: true, writers, modality, now, lookup, stakes: rs, selectModel: (model, effort) => select(provider, model, checkEffort(provider, effort)) })[0];
     const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.

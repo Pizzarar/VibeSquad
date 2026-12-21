@@ -440,6 +440,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
               ...(switchTarget.model ? { model: switchTarget.model } : {}),
               ...(switchTarget.thinkingOptionId !== undefined ? { thinkingOptionId: switchTarget.thinkingOptionId } : {}),
               ...(switchTarget.modeId ? { modeId: switchTarget.modeId } : {}),
+              ...(switchTarget.model && switchTarget.modelPicked ? { ownerPick: true } : {}),
             });
             return true;
           }

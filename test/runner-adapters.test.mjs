@@ -188,6 +188,40 @@ test('Antigravity prefers Helium Medium, then advertised Hydrogen Low and Neon L
   }
 });
 
+// idea-3109 r17 H1 (Review r3 rn-193aed36c613): the ACP adapter's own catalog fallback obeys the Lead guard. A Lead on Helium
+// (approved by the runner guard) whose catalog lost Helium never sets Hydrogen; it lands on Neon and the runner records it.
+test('idea-3109 r17 H1: a Lead whose Helium left the ACP catalog never session/set_model Hydrogen; an owner pin still does', async () => {
+  for (const [labels, expected] of [
+    [{ role: 'lead' }, 'gemini-4-neon-medium'],
+    [{ role: 'worker' }, 'gemini-4-hydrogen-low'],
+    [{ role: 'lead', 'vs.lead-pin': 'gemini-4-hydrogen-low' }, 'gemini-4-hydrogen-low'],
+  ]) {
+    const models = ['gemini-4-neon-medium', 'gemini-4-hydrogen-low'];
+    const spawnImpl = fakeSpawn((m, child) => {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: {
+        sessionId: 'S',
+        models: { currentModelId: 'gemini-4-hydrogen-low', availableModels: models.map((modelId) => ({ modelId })) },
+      } });
+      if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    });
+    const provider = 'antigravity-cli';
+    const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+    const id = runner.create({ provider, model: 'gemini-helium-medium', cwd: '.', prompt: 'hi', meta: { role: labels.role, labels } });
+    await tick();
+    const written = spawnImpl.last.written;
+    const set = written.find((m) => m.method === 'session/set_model')?.params.modelId ?? 'gemini-4-hydrogen-low';
+    assert.equal(set, expected, JSON.stringify(labels));
+    assert.ok(written.some((m) => m.method === 'session/prompt'), 'the prompt still goes out');
+    assert.equal(runner.timeline(id).find((e) => e.type === 'session')?.model, expected);
+    if (labels.role === 'lead' && !labels['vs.lead-pin']) {
+      const patch = runner.timeline(id).filter((e) => e.type === 'meta' && e.source === 'lead-guard').at(-1);
+      assert.equal(patch?.patch?.model, expected, 'the runner records the model ACP actually set');
+    }
+  }
+});
+
 test('acp adapter: explicit permissionMode deny denies permission requests', async () => {
   const spawnImpl = fakeSpawn((m, child) => {
     if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });

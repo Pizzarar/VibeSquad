@@ -76,7 +76,10 @@ test("L1: a profile on antigravity-cli with a Claude model is disabled when clau
   assert.equal(pickRoleProfile([agyClaude, agyGemini], "lead", "", opts)?.name, "Lead");
   const fo = resolveProfileWithFailover(agyClaude, [agyClaude, agyGemini], [], opts);
   assert.equal(fo.failedOver, true);
-  assert.equal(fo.profile.model, "gemini-4-hydrogen-medium");
+  assert.equal(fo.profile.model, "gpt-6.2-sol");
+  const foNoCodex = resolveProfileWithFailover(agyClaude, [agyClaude, agyGemini], [], { disabledProviders: ["claude", "codex"] });
+  assert.equal(foNoCodex.failedOver, true);
+  assert.equal(foNoCodex.profile.model, "gemini-4-neon");
 });
 
 test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all providers 400, owner write keeps other keys", async () => {
