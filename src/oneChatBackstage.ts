@@ -69,6 +69,7 @@ function isNonOwnerEntry(entry: BackstageEntryLike): boolean {
 function isOwnerContextAt(entries: readonly BackstageEntryLike[], index: number): boolean {
   for (let i = index - 1; i >= 0; i--) {
     const e = entries[i];
+    if (e.item?.type === "provider_switch") return false;
     if (e.turnOwner === "owner") return !e.turnEnd;
     if (e.turnOwner && e.turnOwner !== "owner") return false;
     if (e.item?.type === "user_message") return !isAgentTrafficItem(e.item) && !e.turnEnd;
@@ -80,11 +81,13 @@ function isOwnerContextAt(entries: readonly BackstageEntryLike[], index: number)
 function hasAdjacentNonOwner(entries: readonly BackstageEntryLike[], index: number): boolean {
   for (let i = index - 1; i >= 0; i--) {
     const e = entries[i];
+    if (e.item?.type === "provider_switch") break;
     if (e.turnOwner) return e.turnOwner !== "owner";
     if (e.item?.type === "user_message") return isAgentTrafficItem(e.item);
   }
   for (let i = index + 1; i < entries.length; i++) {
     const e = entries[i];
+    if (e.item?.type === "provider_switch") break;
     if (e.turnOwner) return e.turnOwner !== "owner";
     if (e.item?.type === "user_message") return isAgentTrafficItem(e.item);
   }
@@ -167,13 +170,17 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
     const firstBackstage = isRoutineBackstageEntry(first) || unownedNonOwnerStep;
     let end = start + 1;
     while (
+      first.item?.type !== "provider_switch" &&
       end < entries.length &&
       !entries[end - 1].turnEnd &&
       entries[end].item?.type !== "user_message" &&
+      entries[end].item?.type !== "provider_switch" &&
       (entries[end].turnOwner === first.turnOwner ||
-        ((firstNonOwner || unownedNonOwnerStep) && !entries[end].turnOwner)) &&
+        (firstNonOwner && !entries[end].turnOwner) ||
+        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts))) &&
       (isRoutineBackstageEntry(entries[end]) === firstBackstage ||
-        ((firstNonOwner || unownedNonOwnerStep) && !entries[end].turnOwner))
+        (firstNonOwner && !entries[end].turnOwner) ||
+        (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)))
     ) {
       end++;
     }

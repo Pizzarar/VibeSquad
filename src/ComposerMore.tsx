@@ -14,7 +14,7 @@ export type ComposerMoreItem = {
   onSelect: () => void;
 };
 
-type ComposerMoreConfig = { provider?: string; model: string; thinking?: string; fields: ReactNode };
+type ComposerMoreConfig = { provider?: string; model: string; thinking?: string; fields: ReactNode; switchBtn?: ReactNode };
 
 export function ComposerMore({ items, compact, config }: { items: ComposerMoreItem[]; compact?: boolean; config?: ComposerMoreConfig }) {
   const hasConfig = !!config;
@@ -138,7 +138,21 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
               if (e.relatedTarget && e.relatedTarget !== tab.current && !e.currentTarget.contains(e.relatedTarget)) close(false);
             } : undefined}
           >
-            {config && <div className="shell-v2-chat-config-fields">{config.fields}</div>}
+            {config && (
+              <div className="shell-v2-chat-config-fields">
+                {config.fields}
+                {config.switchBtn && (
+                  <div
+                    className="shell-v2-chat-config-switch"
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("button:not(:disabled)")) close(false);
+                    }}
+                  >
+                    {config.switchBtn}
+                  </div>
+                )}
+              </div>
+            )}
             {items.map((it) => (
               <button
                 key={it.key}

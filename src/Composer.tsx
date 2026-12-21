@@ -773,7 +773,6 @@ export function Composer({
                 <label><span>Model</span>{boringConfig.modelControl}</label>
                 {boringConfig.thinkingSelect && <label><span>Think</span>{boringConfig.thinkingSelect}</label>}
                 {boringConfig.modeSelect && <label><span>Mode</span>{boringConfig.modeSelect}</label>}
-                {boringConfig.providerSwitchBtn && <div className="shell-v2-chat-config-switch">{boringConfig.providerSwitchBtn}</div>}
                 {boringConfig.staged && (
                   <div className="boring-composer-staged" data-testid="boring-composer-staged" role="status">
                     Switching to {boringConfig.effectiveProv.name} on your next message
@@ -783,6 +782,7 @@ export function Composer({
                 {boringConfig.reloadError && <span role="status">{boringConfig.reloadError}</span>}
               </>
             ),
+            switchBtn: boringConfig.providerSwitchBtn,
           } : undefined}
           items={[
             ...(compactOverlordChat && running ? [
