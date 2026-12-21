@@ -707,32 +707,41 @@ export async function reconcilePilotCommitments(det, d, result, step, agents, { 
     }
     const cmtRoot = path.join(baseHome, 'commitments');
     if (existsSync(cmtRoot)) {
-      for (const teamEntry of readdirSync(cmtRoot, { withFileTypes: true })) {
-        if (!teamEntry.isDirectory()) continue;
-        const teamDir = path.join(cmtRoot, teamEntry.name);
-        for (const laneEntry of readdirSync(teamDir, { withFileTypes: true })) {
-          if (laneEntry.isFile() && laneEntry.name.endsWith('.json')) {
-            addScope(teamEntry.name, laneEntry.name.slice(0, -5));
-          }
+      for (const entry of readdirSync(cmtRoot, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const stem = entry.name.slice(0, -5);
+        const dotIdx = stem.indexOf('.');
+        if (dotIdx > 0 && dotIdx === stem.lastIndexOf('.')) {
+          addScope(stem.slice(0, dotIdx), stem.slice(dotIdx + 1));
         }
       }
     }
     const reconciled = [];
+    const errors = [];
     for (const scope of scopes.values()) {
-      const ledgerFile = commitmentLedgerPath(scope, { rootDir: baseHome });
-      if (!existsSync(ledgerFile)) continue;
-      const rec = await reconcileCommitments(scope, {
-        rootDir: baseHome,
-        currentStampCommit: stampCommit,
-        nowMs: d.now(),
-      });
-      if (rec?.demoted?.length || rec?.added?.length) {
-        reconciled.push({ ...scope, demoted: rec.demoted.length, added: rec.added.length });
+      try {
+        const ledgerFile = commitmentLedgerPath(scope, { rootDir: baseHome });
+        if (!existsSync(ledgerFile)) continue;
+        const rec = await reconcileCommitments(scope, {
+          rootDir: baseHome,
+          currentStampCommit: stampCommit,
+          nowMs: d.now(),
+        });
+        if (rec?.demoted?.length || rec?.added?.length) {
+          reconciled.push({ ...scope, demoted: rec.demoted.length, added: rec.added.length });
+        }
+      } catch (err) {
+        const error = err?.message ?? String(err);
+        errors.push({ ...scope, error });
+        step('reconcile commitment lane failed', { ...scope, error });
       }
     }
     if (reconciled.length) {
       result.reconciledCommitments = reconciled;
       step('reconciled commitments', { lanes: reconciled.length, demoted: reconciled.reduce((n, x) => n + x.demoted, 0) });
+    }
+    if (errors.length) {
+      result.reconcileCommitmentErrors = errors;
     }
   } catch (err) {
     step('reconcile commitments failed', { error: err?.message ?? String(err) });
@@ -952,7 +961,15 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const resultFile = path.join(outDir, `restart-${result.startedAt.replace(/[:.]/g, '-')}.json`);
   const writeResult = (logPath = false) => {
     result.finishedAt = new Date(d.now()).toISOString();
-    try { writeFileSync(resultFile, JSON.stringify(result, null, 2)); result.resultFile = resultFile; if (logPath) log(`result: ${resultFile}`); } catch (e) { log(`could not write result: ${e.message}`); }
+    try {
+      (d.writeFileSync ?? writeFileSync)(resultFile, JSON.stringify(result, null, 2));
+      result.resultFile = resultFile;
+      if (logPath) log(`result: ${resultFile}`);
+      return true;
+    } catch (e) {
+      log(`could not write result: ${e.message}`);
+      return false;
+    }
   };
   try {
     // Detection happens under the lock: a concurrent run can no longer change what we read.
@@ -1604,11 +1621,19 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       step('resumed lost agents', { count: result.resumedAgents.length, failed: result.resumedAgents.filter((x) => !x.ok).length });
       await verifyResumed(det, d, opts, result, step, fail);
       result.ok = result.errors.length === 0;
-      if (result.ok) writeResult(false);
-      await reprimePilotLeads(det, d, result, step, agents, { baseHome: vsHome(env) });
+      if (result.ok && !writeResult(false)) {
+        fail('write result', 'could not persist restart result before reprime/broadcast');
+        result.ok = false;
+      }
+      if (result.ok) {
+        await reprimePilotLeads(det, d, result, step, agents, { baseHome: vsHome(env) });
+      }
     } else {
       result.ok = result.errors.length === 0;
-      if (result.ok) writeResult(false);
+      if (result.ok && !writeResult(false)) {
+        fail('write result', 'could not persist restart result before broadcast');
+        result.ok = false;
+      }
     }
     if (result.ok) {
       await doneBroadcast(d, outDir, result, step);

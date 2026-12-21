@@ -27,7 +27,7 @@ import {
   withSavedReply,
 } from "../server/context-chips.mjs";
 import { createLeadHandoffCoordinator, laneChipsContext } from "../server/lead-handoff.mjs";
-import { reconcilePilotCommitments } from "../scripts/restart-runtime.mjs";
+import { reconcilePilotCommitments, restartRuntime } from "../scripts/restart-runtime.mjs";
 
 function makeFixture(teamId = "vibesquad", laneId = "mod") {
   const rootDir = mkdtempSync(join(tmpdir(), "commitments-k3-"));
@@ -1178,4 +1178,162 @@ test("M2 regression (rn-783601dec52f): context-chips sorts held commitments ahea
   const chips = buildContextChips({ laneId: "mod", commitments });
   assert.match(chips, /cmt_99_held/, "held commitment must survive the 12-row cap");
   assert.match(chips, /…and 1 more/);
+});
+
+test("H1 regression (rn-f85cf0036248): reconcilePilotCommitments isolates per-lane errors and continues reconciling remaining lanes", async () => {
+  const home = mkdtempSync(join(tmpdir(), "commitments-h1-isolate-"));
+  mkdirSync(join(home, "commitments"), { recursive: true });
+  // Malformed first ledger (vibesquad.alpha.json)
+  writeFileSync(join(home, "commitments", "vibesquad.alpha.json"), "{not-valid-json", "utf8");
+
+  // Healthy second ledger (vibesquad.mod.json)
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: home });
+  const { commitment: cReady } = await ledger.add({
+    kind: "bug",
+    title: "Healthy lane item",
+    sourceMsgId: "msg-h1-iso",
+    sourceIndex: 0,
+  });
+  await ledger.transition(cReady.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(cReady.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+
+  const result = { steps: [], resumedAgents: [], resumeFailed: [] };
+  const step = (stepName, data) => result.steps.push({ step: stepName, data });
+  await reconcilePilotCommitments(
+    {},
+    { now: () => Date.now(), stampOf: () => ({ commit: "ddddddd4444444" }) },
+    result,
+    step,
+    [
+      { id: "lead-alpha", labels: { team: "vibesquad", lane: "alpha", role: "lead" } },
+      { id: "lead-mod", labels: { team: "vibesquad", lane: "mod", role: "lead" } },
+    ],
+    { baseHome: home },
+  );
+
+  assert.equal(ledger.get(cReady.id).state, "building", "healthy later lane must still reconcile");
+  assert.deepEqual(result.reconciledCommitments, [{ teamId: "vibesquad", laneId: "mod", demoted: 1, added: 0 }]);
+  assert.equal(result.reconcileCommitmentErrors?.length, 1);
+  assert.equal(result.reconcileCommitmentErrors[0].teamId, "vibesquad");
+  assert.equal(result.reconcileCommitmentErrors[0].laneId, "alpha");
+  assert.ok(result.steps.some((s) => s.step === "reconcile commitment lane failed" && s.data?.laneId === "alpha"));
+});
+
+test("M1 regression (rn-f85cf0036248): reconcilePilotCommitments discovers commitments/<team>.<lane>.json with empty roster", async () => {
+  const home = mkdtempSync(join(tmpdir(), "commitments-m1-discover-"));
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: home });
+  const { commitment: cReady } = await ledger.add({
+    kind: "work",
+    title: "Discovered from commitments/<team>.<lane>.json",
+    sourceMsgId: "msg-m1-disc",
+    sourceIndex: 0,
+  });
+  await ledger.transition(cReady.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(cReady.id, { buildRevision: 1, currentStampCommit: "aaaaaaa1111111" });
+  // Non-ledger lock file in commitments/ should be ignored
+  writeFileSync(join(home, "commitments", "vibesquad.mod.json.lock"), "", "utf8");
+
+  const result = { steps: [], resumedAgents: [], resumeFailed: [] };
+  const step = (stepName, data) => result.steps.push({ step: stepName, data });
+  await reconcilePilotCommitments(
+    {},
+    { now: () => Date.now(), stampOf: () => ({ commit: "ddddddd4444444" }) },
+    result,
+    step,
+    [],
+    { baseHome: home },
+  );
+
+  assert.equal(ledger.get(cReady.id).state, "building");
+  assert.deepEqual(result.reconciledCommitments, [{ teamId: "vibesquad", laneId: "mod", demoted: 1, added: 0 }]);
+});
+
+test("M2 regression (rn-f85cf0036248): restartRuntime gates reprimePilotLeads and doneBroadcast when writeResult(false) fails", async () => {
+  const runCase = async (failResultWrite) => {
+    const tmp = mkdtempSync(join(tmpdir(), "commitments-m2-writeresult-"));
+    const home = join(tmp, "runner");
+    const configDir = join(tmp, "config");
+    const outDir = join(tmp, "out");
+    const runtimeDir = join(tmp, "runtime");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(join(runtimeDir, "server"), { recursive: true });
+    mkdirSync(join(runtimeDir, "scripts"), { recursive: true });
+    writeFileSync(join(runtimeDir, "server", "serve.mjs"), "// stub\n", "utf8");
+    writeFileSync(join(runtimeDir, "scripts", "runner.mjs"), "// stub\n", "utf8");
+
+    let coordCalls = 0;
+    let nowMs = Date.parse("2026-12-21T03:30:00.000Z");
+    const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_RUNNER_HOME: home, VIBESQUAD_RUNTIME_DIR: runtimeDir };
+    const opts = {
+      home,
+      runtimeDir,
+      configDir,
+      outDir,
+      vsHome: outDir,
+      port: 4180,
+      wait: false,
+      resume: true,
+      resumeAllLost: true,
+      force: false,
+      bootTimeoutSec: 5,
+      stopTimeoutSec: 1,
+      resumeVerifySec: 1,
+    };
+    const deps = {
+      now: () => ++nowMs,
+      sleep: async (ms = 50) => { nowMs += ms; },
+      pidAlive: (pid) => pid === 2001 || pid === 2002,
+      procInfo: () => null,
+      listenerPid: () => null,
+      spawnDetached: () => {
+        writeFileSync(join(home, "runner.json"), JSON.stringify({ port: 14180, pid: 2001, token: "tok-test" }), "utf8");
+        writeFileSync(join(home, "token"), "tok-test", "utf8");
+        return 2002;
+      },
+      httpCall: async (url) => {
+        const u = new URL(url);
+        if (u.pathname === "/health") return { status: 200, body: { ok: true, pid: 2001, hash: "new-hash", running: 0 } };
+        if (u.pathname === "/api/health") return { status: 200, body: { ok: true } };
+        if (u.pathname === "/agents") {
+          return {
+            status: 200,
+            body: { agents: [{ id: "rn-lead-1", status: "idle", labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1" } }] },
+          };
+        }
+        return { status: 404, body: {} };
+      },
+      coord: async () => {
+        coordCalls += 1;
+        return {
+          deferralChain: () => ({ leads: [{ team: "vibesquad", lane: "mod", leadId: "rn-lead-1" }] }),
+          doneText: () => "restart-done",
+          DONE_TEXT: "restart-done",
+        };
+      },
+      runVs: () => ({ ok: true }),
+      writeFileSync: (file, data, enc) => {
+        if (failResultWrite && String(file).includes("restart-")) {
+          throw new Error("disk full");
+        }
+        return writeFileSync(file, data, enc);
+      },
+    };
+    const result = await restartRuntime(opts, deps, env, () => {});
+    return { result, coordCalls };
+  };
+
+  const failed = await runCase(true);
+  assert.equal(failed.result.ok, false);
+  assert.ok(failed.result.errors.some((e) => e.includes("write result")), "writeResult(false) failure must be recorded");
+  assert.equal(failed.coordCalls, 0, "doneBroadcast must not run when writeResult(false) fails");
+  assert.equal(failed.result.doneBroadcast, undefined);
+  assert.equal(failed.result.reprimed, undefined);
+
+  const succeeded = await runCase(false);
+  assert.equal(succeeded.result.ok, true);
+  assert.equal(succeeded.coordCalls, 1, "doneBroadcast should run when writeResult(false) succeeds");
 });
