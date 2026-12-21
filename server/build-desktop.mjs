@@ -1,4 +1,4 @@
-import { BUILTIN_SKILLS_PATH } from "./vs-skills.mjs";
+import { BUILTIN_SKILLS_PATH, confinedSkillFiles } from "./vs-skills.mjs";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -88,7 +88,8 @@ if (isMain) {
   const npmSrc = join(dirname(process.execPath), "node_modules", "npm");
   if (!existsSync(join(npmSrc, "bin", "npm-cli.js"))) throw new Error(`Node's bundled npm not found at ${displayBuildPath(npmSrc)}`);
   cpSync(npmSrc, join(runtimeDir, "node_modules", "npm"), { recursive: true });
-  for (const entry of ["dist", "public", "server", "cli", "runner", BUILTIN_SKILLS_PATH]) cpSync(join(rootDir, entry), join(runtimeDir, entry), { recursive: true });
+  for (const entry of ["dist", "public", "server", "cli", "runner"]) cpSync(join(rootDir, entry), join(runtimeDir, entry), { recursive: true });
+  stageBuiltinSkills(rootDir, runtimeDir, { env });
   mkdirSync(join(runtimeDir, "docs", "profiles"), { recursive: true });
   copyFileSync(join(rootDir, "docs", "profiles", "DEFAULT_PACK.md"), join(runtimeDir, "docs", "profiles", "DEFAULT_PACK.md"));
   copyFileSync(join(rootDir, "package.json"), join(runtimeDir, "package.json"));
@@ -179,6 +180,34 @@ if (isMain) {
 }
 
 /** True when `argv1` refers to `metaUrl` even across symlinks, junctions, or relative paths. */
+/**
+ * Stage only confined (and when inside a git repo, git-tracked) regular `.md` skill recipes
+ * from `docs/skills` into `destRuntimeDir/docs/skills`, never arbitrary `docs/` or ignored files.
+ */
+export function stageBuiltinSkills(srcRoot, destRuntimeDir, { env = process.env } = {}) {
+  const skillsDest = join(destRuntimeDir, BUILTIN_SKILLS_PATH);
+  mkdirSync(skillsDest, { recursive: true });
+  let trackedSet = null;
+  if (existsSync(join(srcRoot, ".git"))) {
+    try {
+      const out = execFileSync("git", ["-C", srcRoot, "ls-files", "-z", "--", BUILTIN_SKILLS_PATH], {
+        env,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      trackedSet = new Set(out.split("\0").filter(Boolean));
+    } catch {
+      trackedSet = null;
+    }
+  }
+  const files = confinedSkillFiles(srcRoot, join(srcRoot, BUILTIN_SKILLS_PATH))
+    .filter((file) => !trackedSet || trackedSet.has(`${BUILTIN_SKILLS_PATH}/${file.name}`));
+  for (const file of files) {
+    copyFileSync(file.path, join(skillsDest, file.name));
+  }
+  return files.map((file) => file.name);
+}
+
 export function isMainModule(argv1 = process.argv[1], metaUrl = import.meta.url, { platform = process.platform } = {}) {
   if (!argv1) return false;
   const canon = (p) => {

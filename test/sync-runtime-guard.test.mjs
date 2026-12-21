@@ -654,3 +654,28 @@ test("idea-1406 L2: compare tip lock to installed state even when main checkout 
   assert.match(mismatch.warnings[0], /package-lock\.json .* differs from installed shared node_modules/);
   assert.ok(logs.some((line) => line.includes("WARNING: " + mismatch.warnings[0])));
 });
+
+test("M2: syncRuntimeDir refuses symlinked docs or docs/skills in runtimeDir before any write or prune", () => {
+  const dir = trackedRepo();
+  put(dir, "docs/skills/sample.md", "---\nname: sample\ntrigger: test\n---\nBody\n");
+  commitAll(dir, "add builtin skill");
+
+  for (const linkRel of ["docs/skills", "docs"]) {
+    const { env, runtime } = fakeInstall();
+    const outside = tmp();
+    const outsideKeep = join(outside, "keep.md");
+    writeFileSync(outsideKeep, "do-not-prune\n");
+
+    const linkPath = join(runtime, linkRel);
+    mkdirSync(join(linkPath, ".."), { recursive: true });
+    symlinkSync(outside, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+    const res = syncRuntimeDir(dir, { env });
+    assert.equal(res.synced, false);
+    assert.match(res.error, /refusing symlink\/junction in runtime path/);
+    assert.equal(existsSync(outsideKeep), true, `outside file must not be pruned via ${linkRel}`);
+    assert.equal(readFileSync(outsideKeep, "utf8"), "do-not-prune\n");
+    assert.equal(existsSync(join(outside, "sample.md")), false, `must not write sample.md via ${linkRel}`);
+    assert.equal(existsSync(join(outside, "skills", "sample.md")), false, `must not write skills/sample.md via ${linkRel}`);
+  }
+});

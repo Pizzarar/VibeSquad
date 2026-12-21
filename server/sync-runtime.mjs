@@ -179,6 +179,31 @@ export function isViteHashedAsset(rel) {
   return VITE_HASHED_ASSET_BASENAME_RE.test(parts.at(-1));
 }
 
+function assertSafeRuntimePath(runtimeDir, rel, realRuntime) {
+  const parts = String(rel).replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
+  if (parts.some((p) => p === "..")) {
+    throw new Error(`refusing unsafe runtime path: ${rel}`);
+  }
+  let cur = runtimeDir;
+  for (const part of parts) {
+    cur = join(cur, part);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err?.code === "ENOENT") return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`refusing symlink/junction in runtime path: ${relative(runtimeDir, cur).replace(/\\/g, "/")}`);
+    }
+    const realCur = realpathSync(cur);
+    if (!isStrictlyInside(realRuntime, realCur)) {
+      throw new Error(`refusing runtime path escaping runtimeDir: ${relative(runtimeDir, cur).replace(/\\/g, "/")}`);
+    }
+  }
+}
+
 function isStrictlyInside(parentReal, childReal) {
   const rel = relative(parentReal, childReal);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
@@ -515,11 +540,16 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         throw new Error(`staged dist/index.html references missing asset(s): ${shown}${more}`);
       }
     }
+    const realRuntime = realpathSync(runtimeDir);
     const stale = [];
     for (const dir of MIRRORED_DIRS) {
+      assertSafeRuntimePath(runtimeDir, dir, realRuntime);
       if (!existsSync(join(runtimeDir, dir))) continue;
       for (const rel of listFiles(join(runtimeDir, dir), runtimeDir, [], { skipVendored: true })) {
-        if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) stale.push(rel);
+        if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) {
+          assertSafeRuntimePath(runtimeDir, rel, realRuntime);
+          stale.push(rel);
+        }
       }
     }
     const filesIdentical = (a, b) => {
@@ -538,6 +568,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     const done = [];
     let indexPublished = false;
     const placeFile = (rel) => {
+      assertSafeRuntimePath(runtimeDir, rel, realRuntime);
       const stagedPath = join(stage, rel);
       const dest = join(runtimeDir, rel);
       mkdirSync(dirname(dest), { recursive: true });
