@@ -2252,3 +2252,26 @@ test("idea-3109 r17 H4: a staged picker Hydrogen Medium choice through the real 
     h.stop();
   }
 }, HYDROGEN_PROFILES));
+
+// idea-3109 r17 H2: the final Lead guard's rewrite is re-checked against Settings. Claude + Codex off, saved Lead - Gemini
+// on Helium (absent from the catalog: its registered fallback is Hydrogen), Neon off: never launch the off Neon.
+const HELIUM_LEAD_GEMINI = { ...HYDROGEN_LEAD_GEMINI, model: "gemini-helium-medium" };
+test("idea-3109 r17 H2: a Lead the final guard rewrites onto a model turned off in Settings is refused, never launched", withEnv(async ({ profilesPath }) => {
+  const { upgradeLeadGeminiDefault } = await import("../server/profiles.mjs");
+  assert.equal(upgradeLeadGeminiDefault([structuredClone(HELIUM_LEAD_GEMINI)]), false, "fixture is not migration-eligible");
+  const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), HELIUM_LEAD_GEMINI];
+  writeFileSync(profilesPath, JSON.stringify({ profiles, providers: { modes: { [C]: "off", codex: "off" }, modelModes: { "gemini-4-neon": "off" } } }), "utf8");
+  const noHelium = ["gemini-4-neon-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"].map((id) => ({ id, label: id }));
+  modelProbeCache.set(A, { at: Date.now(), value: { models: noHelium, source: "probe", at: Date.now() } });
+  const { effectiveModelMode } = await import("../server/provider-failover.mjs");
+  assert.equal(effectiveModelMode(A, "gemini-4-neon"), "off");
+  const h = harness({ cappedProviders: {} });
+  try {
+    const out = await tryPm(h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead" }) }));
+    assert.doesNotMatch(out, /hydrogen/, out);
+    assert.doesNotMatch(out, /gemini-4-neon/, `never the off Neon: ${out}`);
+  } finally {
+    h.stop();
+    modelProbeCache.delete(A);
+  }
+}));

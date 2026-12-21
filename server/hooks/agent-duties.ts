@@ -5058,6 +5058,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (leadGuardOn) {
           applyLeadGuard();
           const launched = String(next.model ?? "");
+          // idea-3109 r17 H2: the mode check above judged finalModel; a guard rewrite since (e.g. Helium -> catalog Hydrogen
+          // fallback -> Neon) must obey Settings too. Never launch an off model; manual-only needs the owner's own pin.
+          if (launched && launched !== finalModel) {
+            const leadMode = effectiveModelMode(admission.provider, launched);
+            const ownerPinned = leadOwnerPins.some((p) => String(p ?? "").split("/").pop() === launched.split("/").pop());
+            if (leadMode === "off" || (leadMode === "manual-only" && !ownerPinned)) {
+              const reason = effectiveProviderMode(pool) === leadMode ? "provider-disabled" : "model-disabled";
+              throw routingModeRefusal(key, `${pool}/${launched}`, reason, leadMode);
+            }
+          }
           const labelsNow: Labels = { ...(nextReqLabels ?? reqLabels) };
           let relabel = false;
           const pinned = isLeadHydrogen(launched) ? launched.split("/").pop() ?? "" : "";
