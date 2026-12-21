@@ -163,6 +163,11 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
       await page.setViewportSize({ width, height });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px horizontal overflow`);
     }
+    const chatToggle = chat.getByRole("button", { name: "Overlord chat", exact: true });
+    await chatToggle.waitFor();
+    assert.equal(await chatToggle.evaluate(node => getComputedStyle(node, "::after").content), '"Overlord chat"');
+    await chatToggle.click();
+    await chat.getByRole("region", { name: "Overlord chat" }).waitFor();
   });
 });
 
@@ -200,8 +205,11 @@ test("Build quiet state is loud, needs-you auto-hides, and a failed status never
 
     failStatus = true;
     await page.reload();
-    await presence.getByText("Loading build flow…", { exact: true }).waitFor();
+    await presence.getByText("Build status unavailable", { exact: true }).waitFor();
     assert.equal(await presence.getAttribute("data-quiet"), null);
     assert.equal(await presence.getByText("0 building · lanes idle", { exact: true }).count(), 0);
+    const retryRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/__vibesquad/scheduler/status");
+    await page.getByTestId("shell-v2-build-timeline").getByRole("button", { name: "Retry", exact: true }).click();
+    await retryRequest;
   });
 });

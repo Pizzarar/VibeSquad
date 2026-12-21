@@ -208,12 +208,26 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
 .shell-v2-build-node-copy strong { margin-block-start: 3px; font-size: 12px; }
 .shell-v2-build-node-state { color: var(--build-tone); font-size: 10px; font-weight: 700; }
 .shell-v2-build-flow-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin: 0;
-  padding: 13px;
+  padding: 9px 13px;
   border: 1px dashed var(--border-strong);
   border-radius: 6px;
   color: var(--text-2);
   font-size: 12px;
+}
+.shell-v2-build-flow-empty button {
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid var(--build-gated);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font: inherit;
+  cursor: pointer;
 }
 .shell-v2-build-station-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; }
 .shell-v2-build-station-icon img { display: block; object-fit: contain; }
@@ -404,7 +418,8 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-build-timeline { grid-area: 1 / 2; }
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 2; overflow: visible; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack { grid-area: 3 / 2; overflow: auto; }
-  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: block; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: block; font-size: 0; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle::after { content: "Overlord chat"; font-size: 13px; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-right-stack { grid-column: 2 / -1; }
   .shell-v2-cockpit-center > .shell-v2-station-panel { min-height: 55dvh; }
 }

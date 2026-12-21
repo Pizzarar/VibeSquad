@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { ShellV2ChatSplitter } from "./ShellV2ChatSplitter";
 import {
   BuildStationIcon,
@@ -101,10 +101,15 @@ export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: C
 }) {
   const model = useBuildPageModel(center);
   const build = !station;
+  const gridRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
+    toggle?.setAttribute("aria-label", build ? "Overlord chat" : "Needs you, Bugs and Overlord");
+  }, [build, center.projectId]);
   const onOpenDecide = openDirectionQueue;
-  return <div className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
+  return <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
-    {station ? track : <ShellV2BuildTimelineStrip key={center.projectId} model={model}
+    {station ? track : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
       onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
     <div className="shell-v2-cockpit-center">
       {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}

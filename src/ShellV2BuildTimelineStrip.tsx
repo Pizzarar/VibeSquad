@@ -236,8 +236,9 @@ export function BuildStationIcon({ kind, size = 20 }: { kind: "broken-link" | "n
   </span>;
 }
 
-export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
+export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpenDecide }: {
   model: BuildPageModel;
+  onRefresh: () => void;
   onOpenLane: (laneId: string) => void;
   onOpenDecide: () => void;
 }) {
@@ -250,7 +251,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       <div className="shell-v2-build-presence" data-quiet={!model.loading && model.building === 0 || undefined}
         data-testid="shell-v2-build-presence" role="status" aria-live="polite">
         <span className="shell-v2-build-presence-dot" aria-hidden="true" />
-        <strong>{model.loading ? "Loading build flow…" : model.building === 0
+        <strong>{model.loading ? "Build status unavailable" : model.building === 0
           ? "0 building · lanes idle"
           : `${model.building} building`}</strong>
         {!model.loading && model.building > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
@@ -269,8 +270,9 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
           <span className="shell-v2-build-node-state">{node.label}</span>
         </button>
       </li>)}
-    </ol> : <p className="shell-v2-build-flow-empty">{model.loading
-      ? "Reading lanes and Promise cards…"
-      : "No active, queued, or gated slices."}</p>}
+    </ol> : <div className="shell-v2-build-flow-empty">
+      <span>{model.loading ? "No scheduler snapshot yet." : "No active, queued, or gated slices."}</span>
+      {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
+    </div>}
   </section>;
 }
