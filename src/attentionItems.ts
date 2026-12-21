@@ -3,7 +3,7 @@
 import type { PaseoAgent } from "./agentTypes";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { BORING_STALL_SECONDS, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip.ts";
-import type { Member } from "./teams.ts";
+import { laneKindOf, type Member } from "./teams.ts";
 
 export const LATER_MS = 2 * 3_600_000;
 
@@ -98,12 +98,12 @@ export function stalledReason(a: PaseoAgent, now: number): string | null {
  * Everything that needs the owner. Pass `now` to also list running agents that went quiet as `stalled`
  * (opt-in: badges and the other queues keep counting only what Paseo/labels flag).
  */
-/** `vs pin hide` sets lane.hidden === true: such a lane's agents never produce rows (standing bug/audit lanes hide by default but still list, so only the explicit flag counts). */
+/** `vs pin hide` sets lane.hidden === true: such a lane's agents never produce rows (standing / bug / audit lanes are created hidden: true but the Trinity stays visible, so they are excluded). */
 const inExplicitlyHiddenLane = (m: Member): boolean => {
   const id = m.laneId?.toLowerCase();
   if (!id || !m.team?.lanes) return false;
   const lane = m.team.lanes.find((l) => l.id.toLowerCase() === id || l.aliases?.some((a) => a.toLowerCase() === id));
-  return lane?.hidden === true && !lane.hub;
+  return lane?.hidden === true && !lane.hub && !lane.standing && !laneKindOf(lane);
 };
 
 export function attentionItems(members: Member[], now?: number): AttentionItem[] {

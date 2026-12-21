@@ -216,7 +216,7 @@ test("idea-493 R2: hung tool past its ceiling = stalled glyph; in-ceiling tool =
 
 test("vs pin hide: an errored lead in a hidden lane never lists or counts; a visible lane's still does; hub stays", () => {
   resetAttentionLocal();
-  const team = { id: "p", name: "P", lanes: [{ id: "bk-a", hidden: true }, { id: "vis" }, { id: "hubx", hub: true, hidden: true }] };
+  const team = { id: "p", name: "P", lanes: [{ id: "bk-a", hidden: true }, { id: "vis" }, { id: "hubx", hub: true, hidden: true }, { id: "bug-runner", hidden: true, standing: true, kind: "bug" }, { id: "aud", hidden: true, kind: "audit" }, { id: "st", hidden: true, standing: true }] };
   const err = (id, laneId) => ({ ...member(agent(id, { status: "error", labels: {} })), kind: "lead", team, laneId });
   const hidden = err("h", "bk-a");
   const visible = err("v", "vis");
@@ -224,4 +224,5 @@ test("vs pin hide: an errored lead in a hidden lane never lists or counts; a vis
   assert.deepEqual(attentionItems([hidden, visible], NOW).map((i) => i.id), ["v"]);
   assert.equal(needsYouCount([hidden, visible], NOW), 1);
   assert.deepEqual(attentionItems([err("hub", "hubx")], NOW).map((i) => i.id), ["hub"]);
+  assert.deepEqual(attentionItems([err("b", "bug-runner"), err("a", "aud"), err("s", "st")], NOW).map((i) => i.id).sort(), ["a", "b", "s"]);
 });
