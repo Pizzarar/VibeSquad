@@ -1333,6 +1333,7 @@ export function isWeakestReviewLine(pool, model) {
   return modelLineOf(family, m) === weakest;
 }
 
+const OPUS_56_RE = /(?:^|\/)claude-opus-5-6(?=$|-|\[)/i;
 const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
 
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
@@ -1340,6 +1341,8 @@ const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
 export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
   // Automatic subscription routes require a registered model and a supported role.
   if (pool === GROK_SUB_POOL && (!row || !Object.hasOwn(PROVIDERS.grok.roleModes, role))) return false;
+  // idea-3138 r1 M2: Opus 5.6 is an explicit-pick / spatial-pin model (spawn-route), never an automatic rung, Lead or Implement default.
+  if (OPUS_56_RE.test(String(model ?? "").trim())) return false;
   if (role === "review" && (isExplicitOnlyModel(model) || ASTRA_REVIEW_MODEL.test(String(model ?? "").trim()))) return false;
   if (role === "review" && (tier === "top" || requestedTier === "top") && !topReviewAllowed(pool, model)) return false;
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;

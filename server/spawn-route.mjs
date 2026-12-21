@@ -477,6 +477,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   // route landed on claude without a caller override or model pin; the model is registry-active, advertised, and not auto-disabled.
   const spatialModel = SPATIAL_ROLE_MODELS[found.key];
   if (spatialModel && !applied && !explicit && !explicitModel && route.provider === routeProviderFamily(spatialModel) && !route.capped && route.model !== spatialModel
+    && !(isReviewRole(found.key) && reviewModelRequiresTierA(spatialModel, stakes)) // r1 M1: a Review that 5.6 would refuse (Tier A-only line) keeps its eligible route
     && registryRow(spatialModel)?.status === "active" && !isModelAutoDisabled(route.provider, spatialModel, base) && availableSpawnModel(route.provider, spatialModel, "high", advertisedModels) !== null) {
     route = { ...route, model: spatialModel, effort: "high", spatialPin: true };
   }

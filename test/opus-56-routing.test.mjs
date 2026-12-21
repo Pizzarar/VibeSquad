@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 // idea-3138: claude-opus-5-6 catalog row, spatial-role first rung, trial line beside opus-5-5 on the top/tierA rungs.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, modelIdByKey, registryRow } from "../server/provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, modelIdByKey, registryRow, automaticRung } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 
 const O56 = "claude-opus-5-6";
@@ -32,7 +32,7 @@ test("spatial roles map to opus-5-6; other roles do not", () => {
 test("spawn route: Art Painter / Art Director on claude get opus-5-6 high; an explicit model pin and Implement are left alone", () => {
   for (const role of ["Art Painter", "Art Director"]) {
     const r = route(role, "normal", { prefer: "claude" });
-    if (r?.provider !== "claude") continue; // chain landed elsewhere: the pin is claude-only
+    assert.equal(r?.provider, "claude", role);
     assert.equal(r.model, O56, role);
     assert.equal(r.effort, "high", role);
   }
@@ -44,4 +44,35 @@ test("spawn route: Art Painter / Art Director on claude get opus-5-6 high; an ex
   const impl = route("Implement", "normal", { prefer: "claude" });
   assert.equal(impl.provider, "claude");
   assert.equal(impl.model, "claude-sonnet-5-5");
+});
+
+const adv = (ids) => ({ claude: { models: ids.map((id) => ({ id })) } });
+const R = (hint, o = {}) => roleSpawnProfile(hint, { team: "t", lane: "l", callerRole: "lead", caps: [], advertisedModels: {}, ...o });
+
+test("M1 fallback: UX Review with the other chains capped keeps a Sonnet route (no tierA-only wait from the 5-6 pin)", () => {
+  const r = R("UX Review", { stakes: "normal", caps: ["antigravity-cli", "agy-claude"] });
+  assert.notEqual(r?.reviewWaits?.kind, "tierA-only", JSON.stringify(r?.reviewWaits ?? r?.refusal));
+  assert.ok(r?.profile, "dispatches");
+  assert.equal(r.route.provider, "claude");
+  assert.equal(r.route.model, "claude-sonnet-5-5");
+});
+
+test("M2 automatic: 5-6 advertised without 5-5 -> Lead / Tier A Implement never auto-pick 5-6", () => {
+  const advertisedModels = adv([O56, "claude-sonnet-5-5"]);
+  const lead = R("lead", { stakes: "normal", prefer: "claude", advertisedModels: adv([O56]) });
+  assert.ok(lead?.route, "lead routes");
+  assert.notEqual(lead.route.model, O56, "Lead");
+  for (const stakes of ["tierA-invariant", "tierA-security"]) {
+    const impl = R("Implement", { stakes, prefer: "claude", advertisedModels });
+    assert.ok(impl?.route, stakes);
+    assert.notEqual(impl?.route?.model, O56, stakes);
+  }
+});
+
+test("automaticRung rejects 5-6 for every role; explicit and spatial pins stay available", () => {
+  for (const role of ["lead", "implement", "review"]) assert.equal(automaticRung("claude", "top", role, O56), false, role);
+  assert.equal(registryRow(O56).status, "active");
+  const art = R("Art Director", { stakes: "normal", prefer: "claude", advertisedModels: adv([O56, "claude-sonnet-5-5"]) });
+  assert.equal(art?.route?.provider, "claude");
+  assert.equal(art.route.model, O56);
 });
