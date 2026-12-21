@@ -11,6 +11,8 @@ export type BoardRole = "building" | "review" | "lead" | "buddy";
 export type BoardSource = "agent" | "work" | "promise" | "proposal" | "laneNext";
 export type BoardWaitsOn = "owner" | "other";
 export const NO_REASON_RECORDED = "No reason recorded";
+/** Group for work whose lane is empty, so totals do not understate real work. */
+export const NO_LANE_ID = "_nolane";
 
 export type BoardItem = {
   key: string;
@@ -20,8 +22,10 @@ export type BoardItem = {
   title: string;
   role?: BoardRole;
   agentId?: string;
-  /** Roster agent creation time, when the roster has it. */
+  /** When the agent's current turn started, only when the roster has it. */
   startedAt?: string;
+  /** Roster agent creation time. Not a "running for" time: never show it as one. */
+  createdAt?: string;
   workId?: string;
   /** Raw scheduler state, or the lane unit status. */
   state?: string;
@@ -65,6 +69,16 @@ const reasonOf = (raw: unknown) => {
   const text = clean(raw);
   return text ? { reason: text, reasonRecorded: true } : { reason: NO_REASON_RECORDED, reasonRecorded: false };
 };
+
+/** The reason a hold or park recorded: the summary of the scheduler checkpoint written at that moment, never another one. */
+function holdReason(w: SchedulerWork, state: "held" | "parked"): string {
+  const at = clean(state === "held" ? w.heldAt : w.parkedAt);
+  if (!at) return "";
+  const cp = (w.checkpoints ?? []).filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1);
+  const summary = clean(cp?.summary);
+  // With no reason given the scheduler writes the bare event word.
+  return summary === "hold" || summary === "park" ? "" : summary;
+}
 
 /** The agent a scheduler card names: the last dispatch attempt that has no outcome yet. */
 function namedAgent(work: SchedulerWork): string | null {
@@ -111,7 +125,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     const running = m.agent.status === "running";
     if (!needs && !erroredLead && !running) continue;
     const base = { source: "agent" as const, lane: laneId, title: jobName(m), role: roleOf(m), agentId: m.agent.id,
-      startedAt: clean(m.agent.createdAt) || undefined };
+      createdAt: clean(m.agent.createdAt) || undefined, startedAt: clean(m.agent.activeTurn?.startedAt) || undefined };
     if (needs || erroredLead) {
       const tone = m.attention?.tone;
       const reason = reasonOf(m.attention?.reason ?? (erroredLead ? m.agent.lastError : ""));
@@ -139,7 +153,8 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     const base = { lane: w.lane, title: slot.title, workId: w.workId, state: w.state };
     if (slot.state === "landed") {
       const finishedAt = clean(w.publish?.finishedAt) || clean(w.updatedAt) || null;
-      lane(w.lane, undefined, false).recentlyFinished.push({ workId: w.workId, title: workTitle(w), lane: w.lane, finishedAt });
+      lane(w.lane || NO_LANE_ID, w.lane ? undefined : "No lane", false).recentlyFinished
+        .push({ workId: w.workId, title: workTitle(w), lane: w.lane || NO_LANE_ID, finishedAt });
     } else if (slot.state === "active") {
       const agent = namedAgent(w);
       const mine = agent ? agentItems.get(agent) : undefined;
@@ -154,7 +169,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
       }
     } else if (slot.state === "blocked" || slot.state === "held" || slot.state === "parked") {
       // Held waits on the owner to resume. Blocked and parked wait on the scheduler or something else.
-      items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...reasonOf(w.blockReason),
+      items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...reasonOf(slot.state === "blocked" ? w.blockReason : holdReason(w, slot.state) || w.blockReason),
         waitsOn: slot.state === "held" ? "owner" : "other" });
     } else if (w.workId.startsWith("promise:")) {
       coming.push({ ...base, key: slot.key, bucket: "coming", source: "promise", rank: comingRank.promise });
@@ -185,11 +200,13 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   for (const { rank: _rank, ...item } of coming) items.push(item);
 
   // Items in a hidden or removed lane are dropped. Anything else lands in its lane, created on the fly if not in the roster.
+  // Items with no lane go to a "No lane" group.
   const seen = new Set<string>();
   for (const item of items) {
-    if (!item.lane || !visible(item.lane) || seen.has(item.key)) continue;
+    if (item.lane && !visible(item.lane) || seen.has(item.key)) continue;
     seen.add(item.key);
-    lane(item.lane)[item.bucket].push(item);
+    if (item.lane) lane(item.lane)[item.bucket].push(item);
+    else lane(NO_LANE_ID, "No lane")[item.bucket].push({ ...item, lane: NO_LANE_ID });
   }
   for (const [id, entry] of lanes) {
     if (!visible(id)) { lanes.delete(id); continue; }

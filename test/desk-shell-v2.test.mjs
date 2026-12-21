@@ -333,3 +333,30 @@ test("exploration selection keys round-trip punctuation and empty IDs", () => {
   }
   assert.equal(parseExploringLaneKey(null), null);
 });
+
+test("an explicit selection never resolves to a different card; the first active card is only the nothing-selected fallback", async () => {
+  const { resolveSelectedWork } = await import("../src/shellV2Logic.ts");
+  const status = {
+    projects: {},
+    work: [
+      { workId: "live", project: "Studio", lane: "code", state: "active", nextAction: "Other lane's work" },
+      { workId: "elsewhere", project: "Other", lane: "x", state: "active" },
+    ],
+    promises: [{ project: "Studio", lane: "art", proposalId: "p1", title: "Ship the logo", workIds: [] }],
+  };
+  // Authorized Promise: resolves to its own slot in its own lane, not the first active card.
+  const promise = resolveSelectedWork(status, "studio", "promise:p1", true);
+  assert.deepEqual([promise?.workId, promise?.lane, promise?.promiseRef], ["promise:p1", "art", "proposal:p1"]);
+  // Unknown, stale or other-project selections do not become another card, even in the cockpit.
+  for (const id of ["promise:gone", "missing", "elsewhere"]) assert.equal(resolveSelectedWork(status, "studio", id, true), null, id);
+  // A promise that now has a live row resolves to that row's id only if selected by that id.
+  const started = { ...status, work: [...status.work, { workId: "w9", project: "Studio", lane: "art", state: "queued", promiseRef: "proposal:p1" }] };
+  assert.equal(resolveSelectedWork(started, "studio", "promise:p1", true), null);
+  assert.equal(resolveSelectedWork(started, "studio", "w9", true)?.lane, "art");
+  // Fallback only when nothing is selected (undefined) and the cockpit asks for it. null means the user deselected.
+  assert.equal(resolveSelectedWork(status, "studio", undefined, true)?.workId, "live");
+  assert.equal(resolveSelectedWork(status, "studio", undefined, false), null);
+  assert.equal(resolveSelectedWork(status, "studio", null, true), null);
+  // Hold never targets the Promise.
+  assert.equal(holdTargets(status, { projectId: "studio", laneId: "art", workId: "promise:p1" }).card.place.length, 0);
+});

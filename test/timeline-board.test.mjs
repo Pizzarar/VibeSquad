@@ -37,7 +37,8 @@ test("running agents are active, roles distinguished, quiet flag", () => {
   const a = byLane(b, "a");
   assert.deepEqual(a.active.map(i => [i.agentId, i.role]), [["w1", "building"], ["r1", "review"], ["l1", "lead"], ["b1", "buddy"]]);
   assert.equal(a.active[0].title, "build x");
-  assert.equal(a.active[0].startedAt, "2026-12-21T10:00:00Z");
+  assert.equal(a.active[0].createdAt, "2026-12-21T10:00:00Z");
+  assert.equal(a.active[0].startedAt, undefined, "creation time is not a start-of-turn time");
   assert.equal(a.quiet, false);
   assert.equal(byLane(b, "b").quiet, true);
   assert.equal(b.totals.active, 4);
@@ -161,4 +162,55 @@ test("parseSchedulerStatus keeps promises and laneNext, tolerates absence", () =
   const bare = parseSchedulerStatus({ work: [], projects: {} });
   assert.equal("promises" in bare, false);
   assert.equal("laneNext" in bare, false);
+});
+
+test("held and parked reasons come from the checkpoint that hold/park wrote, never another", () => {
+  const cp = (ts, summary, actor = "scheduler") => ({ ts, summary, actor });
+  const b = run(status({ work: [
+    w("h1", "a", "held", { heldAt: "T2", checkpoints: [cp("T1", "Reset dispatch 1"), cp("T2", "Waiting on legal"), cp("T3", "Reviewer passed", "scheduler")] }),
+    w("p1", "a", "parked", { parkedAt: "T5", checkpoints: [cp("T4", "Unrelated"), cp("T5", "Owner parked the project")] }),
+    w("h2", "a", "held", { heldAt: "T9", checkpoints: [cp("T1", "Old unrelated note")] }),
+    w("h3", "a", "held", { heldAt: "T2", checkpoints: [cp("T2", "hold")] }),
+    w("h4", "a", "held", { heldAt: "T2", checkpoints: [cp("T2", "Owner note", "owner")] }),
+    w("h5", "a", "held"),
+  ] }), [view([{ lane: L("a") }])]);
+  const get = id => byLane(b, "a").blocked.find(i => i.workId === id);
+  assert.deepEqual([get("h1").reason, get("h1").reasonRecorded], ["Waiting on legal", true]);
+  assert.equal(get("p1").reason, "Owner parked the project");
+  for (const id of ["h2", "h3", "h4", "h5"]) assert.deepEqual([get(id).reason, get(id).reasonRecorded], [NO_REASON_RECORDED, false], id);
+});
+
+test("work with no lane lands in a No lane group and counts in the totals", () => {
+  const s = status({ work: [w("n1", "", "queued", { nextAction: "Loose" }), w("n2", "", "blocked", { blockReason: "x" }), w("n3", "", "active"),
+    w("n4", "", "done", { nextAction: "Loose done" })] });
+  const b = run(s, [view([{ lane: L("a") }])]);
+  const none = byLane(b, "_nolane");
+  assert.equal(none.name, "No lane");
+  assert.deepEqual([none.active.length, none.blocked.length, none.coming.length, none.recentlyFinished.length], [1, 1, 1, 1]);
+  assert.equal(none.coming[0].lane, "_nolane");
+  assert.deepEqual([b.totals.active, b.totals.blocked, b.totals.coming], [1, 1, 1]);
+  assert.equal(byLane(b, ""), undefined);
+});
+
+test("startedAt is the current turn start when the roster has it, else absent", () => {
+  const v = view([{ lane: L("a"), members: [
+    member(agent("t1", { activeTurn: { turnId: "x", startedAt: "2026-12-21T11:30:00Z" } })),
+    member(agent("t2", { activeTurn: { turnId: "y", startedAt: null } })),
+    member(agent("t3")),
+  ] }]);
+  const items = byLane(run(status(), [v]), "a").active;
+  assert.equal(items.find(i => i.agentId === "t1").startedAt, "2026-12-21T11:30:00Z");
+  assert.equal(items.find(i => i.agentId === "t2").startedAt, undefined);
+  assert.equal(items.find(i => i.agentId === "t3").startedAt, undefined);
+  assert.equal(items.find(i => i.agentId === "t3").createdAt, "2026-12-21T10:00:00Z");
+});
+
+test("a finished row does not hide a newly authorized revision of the same promise", () => {
+  const s = status({
+    work: [w("old", "a", "done", { promiseRef: "proposal:pa", nextAction: "Rev 1" })],
+    promises: [{ project: P, lane: "a", proposalId: "pa", title: "Rev 2", revision: 2, workIds: ["old"] }],
+  });
+  const a = byLane(run(s, [view([{ lane: L("a") }])]), "a");
+  assert.deepEqual(a.coming.map(i => [i.source, i.title]), [["promise", "Rev 2"]]);
+  assert.deepEqual(a.recentlyFinished.map(f => f.workId), ["old"]);
 });

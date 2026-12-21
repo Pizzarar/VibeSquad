@@ -77,6 +77,8 @@ export type SchedulerWork = {
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
   /** Free text, often empty. Set when work is blocked. */
   blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;
+  /** Scheduler history. A hold or park writes one with actor "scheduler", ts = heldAt/parkedAt and the reason as its summary. */
+  checkpoints?: { ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
 };
 export type SchedulerProject = {
   project?: string; held?: boolean; posture?: string; spendingLimit?: Limit;
@@ -318,6 +320,27 @@ function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot 
     work, segments, now, commits };
 }
 
+/**
+ * The card the Selected panel shows. An explicit selection resolves to its own scheduler row, or for an Authorized Promise
+ * to that Promise's slot (never a different card). An explicit selection that cannot be resolved gives null.
+ * The first active/blocked card is only a fallback when nothing has been selected (undefined).
+ */
+export function resolveSelectedWork(status: SchedulerStatus | null, projectId: string | null, selectedId: string | null | undefined, fallback: boolean): SchedulerWork | null {
+  const rows = status?.work ?? [];
+  const inProject = (w: { project: string }) => !projectId || same(w.project, projectId);
+  if (typeof selectedId === "string") {
+    const row = rows.find(w => w.workId === selectedId && inProject(w));
+    if (row) return row;
+    if (selectedId.startsWith(AUTHORIZED_WORK_PREFIX)) {
+      const slot = cockpitTrack(status, projectId, []).slots.find(s => s.state !== "proposed" && s.work.workId === selectedId);
+      return slot && slot.state !== "proposed" ? slot.work : null;
+    }
+    return null;
+  }
+  if (!fallback || selectedId === null || !projectId) return null;
+  return rows.find(w => same(w.project, projectId) && (w.state === "blocked" || w.state === "active")) ?? null;
+}
+
 /** The scheduler has card states and recorded spend. Wave and day facts are optional. */
 export function cockpitTrack(status: SchedulerStatus | null, projectId: string | null, proposals: readonly WaitingRow[]) {
   const project = projectId ? status?.projects[projectId.toLowerCase()] : null;
@@ -325,7 +348,8 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
   const scheduled = workOf(status, projectId).map(work => scheduledSlot(work, wave));
   const accepted = scheduled.filter(slot => slot.state !== "later");
   const slots: CockpitSlot[] = [...scheduled];
-  const claimed = new Set(workOf(status, projectId).map(w => w.promiseRef?.toLowerCase()).filter(Boolean));
+  // Only a live row replaces the Authorized slot. A finished row must not hide a newly authorized revision.
+  const claimed = new Set(workOf(status, projectId).filter(w => w.state !== "done").map(w => w.promiseRef?.toLowerCase()).filter(Boolean));
   for (const entry of status?.promises ?? []) {
     if (projectId && !same(entry.project, projectId)) continue;
     const ref = `proposal:${entry.proposalId}`;
