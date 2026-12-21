@@ -30,7 +30,8 @@ export type Round = {
   ts: string;
   seatStartedAt?: string;
   owner: string;
-  status: "running" | "done" | "stopped";
+  status: "running" | "done" | "stopped" | "interrupted";
+  interruptedLabel?: string;
   replies: Reply[];
   images?: RoomImage[];
 };
@@ -195,5 +196,12 @@ export const conference = {
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
+  markInterrupted: (id: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST"),
   stop: (id: string) => request<{ room: Room }>(`${roomPath(id)}/stop`, "POST"),
 };
+
+/** Round status as the owner reads it. `interrupted` is its own state, never shown as a bare "Stopped". */
+export const ROUND_STATUS_LABELS: Record<Round["status"], string> = {
+  running: "Running", done: "Complete", stopped: "Stopped", interrupted: "Interrupted by restart",
+};
+export const MARK_INTERRUPTED_CONFIRM = "Only if the server restarted; a live round will stop. Mark this round interrupted?";

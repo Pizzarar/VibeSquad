@@ -11,6 +11,7 @@ import { spawnFamily } from "../server/provider-failover.mjs";
 import { GUEST_PARSERS, PROVIDERS } from "../server/provider-registry.mjs";
 import { guestSeats, runGuestSeat } from "../server/council-ask.mjs";
 import { buildRelayPrompt, createConferenceRoom, handleConference, MAX_MESSAGE_CHARS, MAX_PACKET_CHARS, PREAMBLE } from "../server/conference-room.mjs";
+import { ROUND_STATUS_LABELS, MARK_INTERRUPTED_CONFIRM } from "../src/conferenceRoomClient.ts";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -271,7 +272,7 @@ test("all conference paths refuse non-owners, including verified agents and both
     for (const [method, path] of [
       ["GET", "rooms"], ["POST", "rooms"], ["PATCH", "rooms/id"], ["GET", "rooms/id"],
       ["POST", "rooms/id/docs"], ["PATCH", "rooms/id/docs/doc"], ["DELETE", "rooms/id/docs/doc"],
-      ["POST", "rooms/id/graduate"], ["POST", "rooms/id/round"], ["POST", "rooms/id/stop"], ["POST", "id/round"], ["POST", "id/stop"],
+      ["POST", "rooms/id/graduate"], ["POST", "rooms/id/round"], ["POST", "rooms/id/stop"], ["POST", "rooms/id/interrupt"], ["POST", "id/round"], ["POST", "id/stop"], ["POST", "id/interrupt"],
     ]) assert.equal((await call(method, path, undefined, headers)).status, 403, path);
   }
   assert.equal(await handleConference({}, {}, { owner: false, sendJson: (_, code) => code }), 403);
@@ -1128,4 +1129,74 @@ test("idea-3075: missing, symlink-escaping, and invalid docPaths return clear ca
   const invalid = await call("POST", "rooms", { ...spec, docPaths: ["../bad.md"] });
   assert.equal(invalid.status, 400);
   assert.match(invalid.error, /invalid doc path "\.\.\/bad\.md"/);
+});
+
+test("mark interrupted: running -> interrupted, repeat is a no-op, other states untouched, relay never dispatches again", { timeout: 5000 }, async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(3) });
+  const path = `rooms/${id}`;
+  // no rounds / done / stopped: 409, nothing written
+  assert.equal((await call("POST", path + "/interrupt")).status, 409);
+  await service.round(id, { message: "done one" });
+  const doneBefore = JSON.stringify(stored());
+  const onDone = await call("POST", path + "/interrupt");
+  assert.equal(onDone.status, 409);
+  assert.match(onDone.error, /not running/);
+  assert.equal(JSON.stringify(stored()), doneBefore);
+
+  let calls = 0;
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  opts.runGuest = () => { calls++; started.resolve(); return first.promise; };
+  const { done } = await service.startRound(id, { message: "hang" });
+  await started.promise;
+  const marked = await call("POST", path + "/interrupt");
+  assert.equal(marked.status, 200);
+  assert.equal(marked.changed, true);
+  assert.equal(marked.room.rounds.at(-1).status, "interrupted");
+  assert.equal(marked.room.rounds.at(-1).interruptedLabel, "interrupted by restart");
+  // idempotent: second click changes nothing
+  const snapshot = JSON.stringify(stored());
+  const again = await call("POST", path + "/interrupt");
+  assert.equal(again.status, 200);
+  assert.equal(again.changed, false);
+  assert.equal(JSON.stringify(stored()), snapshot);
+  // a late reply from the live relay is not recorded and no further seat is dispatched
+  first.resolve(answer("late"));
+  await done;
+  const after = service.get(id).rounds.at(-1);
+  assert.equal(after.status, "interrupted");
+  assert.deepEqual(after.replies, []);
+  assert.equal(calls, 1);
+  // stopped round stays stopped
+  await service.stop(id);
+  assert.equal(service.get(id).rounds.at(-1).status, "interrupted");
+});
+
+test("mark interrupted: a stale relay in another process exits before dispatching the next seat", { timeout: 5000 }, async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(3) });
+  let calls = 0;
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  opts.runGuest = () => { calls++; started.resolve(); return first.promise; };
+  const { done } = await service.startRound(id, { message: "hang" });
+  await started.promise;
+  const other = createConferenceRoom({ ...opts, runGuest: async () => final() }); // no controller for this round
+  const { changed } = await other.markInterrupted(id);
+  assert.equal(changed, true);
+  first.resolve(answer("late"));
+  await done;
+  assert.equal(calls, 1);
+  assert.deepEqual(service.get(id).rounds.at(-1).replies, []);
+  // a fresh pitch is allowed afterwards
+  opts.runGuest = async () => final();
+  assert.equal((await service.round(id, { message: "next" })).round.status, "done");
+});
+
+test("client labels interrupted distinctly and the room offers Mark interrupted only while running", () => {
+  assert.equal(ROUND_STATUS_LABELS.interrupted, "Interrupted by restart");
+  assert.notEqual(ROUND_STATUS_LABELS.interrupted, ROUND_STATUS_LABELS.stopped);
+  assert.match(MARK_INTERRUPTED_CONFIRM, /only if the server restarted; a live round will stop/i);
+  const src = readFileSync(new URL("../src/ConferenceRoom.tsx", import.meta.url), "utf8");
+  assert.match(src, /\{running && <button[\s\S]*?conf-mark-interrupted[\s\S]*?>Mark interrupted<\/button>\}/);
+  assert.match(src, /ROUND_STATUS_LABELS\[round\.status\]/);
 });
