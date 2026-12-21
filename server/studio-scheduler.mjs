@@ -16,7 +16,7 @@ import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
 import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
-import { effectiveAgentRole, isLiveAgent, isRemovedLane } from "./identity.mjs";
+import { effectiveAgentRole, findLaneInRegistry, isLiveAgent, isRemovedLane } from "./identity.mjs";
 import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
@@ -232,12 +232,18 @@ function checkoutOf(team, lane, opts) {
   }
   return null;
 }
+// Exact lane id wins; otherwise the registry's own lookup (alias, name, code) inside this Squad.
+function laneByFilter(cfg, team, query) {
+  const exact = resolveLane(cfg, team.id, query);
+  if (exact.kind === "found") return exact.lane;
+  return exact.kind === "missing" ? findLaneInRegistry(query, [team], team.id)?.lane ?? null : null;
+}
 function resolveScoped(cfg, opts) {
   const out = [];
   const teamRows = opts.project ? [resolveTeam(cfg, opts.project)].filter(r => r.kind === "found").map(r => r.team) : rows(cfg?.teams);
   for (const t of teamRows) {
     try {
-      const laneRows = opts.lane ? [resolveLane(cfg, t.id, opts.lane)].filter(r => r.kind === "found").map(r => r.lane) : rows(t.lanes);
+      const laneRows = opts.lane ? [laneByFilter(cfg, t, opts.lane)].filter(Boolean) : rows(t.lanes);
       for (const l of laneRows) {
         try {
           const base = l && typeof l === "object" && !isRemovedLane(l) && checkoutOf(t, l, opts);
@@ -265,12 +271,14 @@ function listPromises(cfg, work, opts) {
         // One snapshot: every field comes from the read that was authorized, never from the earlier listing read.
         const p = r.proposal;
         if (!p || p.id !== proposal.id || !p.promise) continue;
+        const revision = r.revision ?? p.revision;
+        // Work counts only for the authorized revision; a row with no authRevision never claims progress.
         const workIds = work
-          .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
+          .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && w.authRevision != null && String(w.authRevision) === String(revision) && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
           .map(w => w.workId);
         out.push({
           project: t.id, lane: l.id, proposalId: p.id, title: p.title ?? null,
-          revision: r.revision ?? p.revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
+          revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
           kind: r.kind ?? p.promise.kind ?? null, spendingLimit: r.spendingLimit ?? p.promise.spendingLimit ?? null,
           deadlineAt: r.deadlineAt ?? p.promise.deadlineAt ?? null,
           state: workIds.length ? "in-progress" : "awaiting-start", workIds,

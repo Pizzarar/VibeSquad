@@ -38,9 +38,9 @@ test("authorized promise with no work row is awaiting-start; no promise block, n
 });
 
 test("an open work row makes it in-progress with workIds; done and other-project rows do not count", () => {
-  const work = { w1: { workId: "w1", project: "site", lane: "art", promiseRef: "proposal:p1", state: "active" },
-    w2: { workId: "w2", project: "site", lane: "art", promiseRef: "proposal:p1", state: "done" },
-    w3: { workId: "w3", project: "other", lane: "art", promiseRef: "proposal:p1", state: "active" } };
+  const work = { w1: { workId: "w1", project: "site", lane: "art", promiseRef: "proposal:p1", authRevision: 2, state: "active" },
+    w2: { workId: "w2", project: "site", lane: "art", promiseRef: "proposal:p1", authRevision: 2, state: "done" },
+    w3: { workId: "w3", project: "other", lane: "art", promiseRef: "proposal:p1", authRevision: 2, state: "active" } };
   const p = scheduler.schedulerStatus(setup({}, work)).promises.find(x => x.proposalId === "p1");
   assert.equal(p.state, "in-progress");
   assert.deepEqual(p.workIds, ["w1"]);
@@ -137,4 +137,34 @@ test("M1/M2: a lane naming a missing own checkout is skipped (no team fallback);
   const st = scheduler.schedulerStatus({ ...o, teamsConfig, readProposalsFn: (t, l) => { seen.push(l); return { proposals: [{ ...proposal, id: `p-${l}` }] }; } });
   assert.deepEqual(seen.sort(), ["plain", "shy"]);
   assert.deepEqual(st.promises.map(p => p.lane).sort(), ["plain", "shy"]);
+});
+
+test("a revised and reauthorized Promise ignores work from the previous revision (disk-backed store); unbound rows never claim progress", () => {
+  const dir = tmp("sched-promises-rev-");
+  const owner = { kind: "owner", id: "owner" };
+  const promise = { kind: "deliver", direction: "d", accountableLead: "lead", acceptanceScene: "s", completionCondition: "c", spendingLimit: { maxTokens: 5 }, deadlineAt: "2026-12-30T00:00:00Z" };
+  const cfg = { teams: [{ id: "disk", lanes: [{ id: "main", path: dir }] }] };
+  proposals.upsertProposal("disk", "main", { id: "r", title: "r", promise }, owner, dir, dir);
+  proposals.authorizeProposalBuild("disk", "main", { proposalId: "r", revision: 1 }, owner, dir, dir);
+  proposals.upsertProposal("disk", "main", { id: "r", title: "r2" }, owner, dir, dir);
+  proposals.authorizeProposalBuild("disk", "main", { proposalId: "r", revision: 2 }, owner, dir, dir);
+  const row = (workId, authRevision) => ({ workId, project: "disk", lane: "main", promiseRef: "proposal:r", authRevision, state: "active" });
+  const run = work => {
+    mkdirSync(join(dir, "studio-scheduler"), { recursive: true });
+    writeFileSync(join(dir, "studio-scheduler", "state.json"), JSON.stringify({ projects: {}, work, events: [], opLog: {}, opOrder: [], pending: {} }));
+    return scheduler.schedulerStatus({ homeDir: dir, rootDir: dir, teamsConfig: cfg }).promises[0];
+  };
+  const old = run({ w1: row("w1", 1), w0: row("w0", null) });
+  assert.deepEqual([old.revision, old.state, old.workIds], [2, "awaiting-start", []]);
+  const cur = run({ w1: row("w1", 1), w2: row("w2", 2) });
+  assert.deepEqual([cur.state, cur.workIds], ["in-progress", ["w2"]]);
+});
+
+test("filtering by a lane alias resolves through the registry; an exact id still wins over an alias", () => {
+  const o = setup();
+  const teamsConfig = { teams: [{ id: "site", paths: [o.rootDir], lanes: [{ id: "design", aliases: ["art"] }, { id: "other" }] }] };
+  const rp = (t, l) => ({ proposals: [{ ...proposal, id: `p-${l}` }] });
+  assert.deepEqual(scheduler.schedulerStatus({ ...o, teamsConfig, readProposalsFn: rp, project: "site", lane: "art" }).promises.map(p => p.lane), ["design"]);
+  const both = { teams: [{ id: "site", paths: [o.rootDir], lanes: [{ id: "design", aliases: ["art"] }, { id: "art" }] }] };
+  assert.deepEqual(scheduler.schedulerStatus({ ...o, teamsConfig: both, readProposalsFn: rp, project: "site", lane: "art" }).promises.map(p => p.lane), ["art"]);
 });
