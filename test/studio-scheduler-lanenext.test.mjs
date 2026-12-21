@@ -139,7 +139,7 @@ test("M1: containment is tied to the opened descriptor (dev+ino), not to a separ
   mkTasks(co, "decoy", { units: [u("decoy", "todo")] });
   mkdirSync(join(co, "docs"), { recursive: true });
   // The path resolves, at open time, to a file outside the checkout...
-  symlinkSync(join(out, "docs", "lanes"), join(co, "docs", "lanes", "swapped"));
+  symlinkSync(join(out, "docs", "lanes", "art"), join(co, "docs", "lanes", "swapped"));
   const opened = join(co, "docs", "lanes", "swapped", "TASKS.json");
   // ...and a swap makes the separate path resolution answer with an in-checkout file.
   const real = fs.realpathSync;
