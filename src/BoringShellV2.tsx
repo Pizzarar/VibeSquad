@@ -397,7 +397,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     {!cockpit && revert}
     {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
     <ShellV2TransportBar key={`transport:${project?.id ?? ""}`} project={project} status={feed.status} error={feed.error}
-      owner={owner} cockpit={!!cockpit} waveNumber={waveNumber}>
+      owner={owner} cockpit={!!cockpit}>
       {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement={cockpit ? "transport" : undefined} />}
     </ShellV2TransportBar>
     {owner && !cockpit && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
