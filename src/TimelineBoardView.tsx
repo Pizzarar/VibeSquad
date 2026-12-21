@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
-import { agoText, BUCKET_LABEL, countNotes, foldSide, layoutBoard, needsOwner, type BoardFilter } from "./timelineBoardLayout";
+import { agoText, BUCKET_LABEL, countNotes, foldLabel, foldSide, layoutBoard, needsOwner, type BoardFilter } from "./timelineBoardLayout";
 import "./timelineBoardView.css";
 
 export type BoardFeedState = {
@@ -35,7 +35,7 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
   } else {
     kind = "com";
     // A lane unit marked "running" in a task file does not prove an agent is working: it stays Coming and says so.
-    note = item.awaitingOwnerOk ? "awaiting your OK" : item.source === "laneNext" && item.state === "running" ? "marked running, no agent confirmed" : null;
+    note = item.awaitingOwnerOk ? "awaiting your OK" : item.source === "laneNext" && item.state === "running" ? "marked running, no agent" : null;
     tag = item.source === "promise" ? "PROMISE" : item.source === "proposal" ? "PROPOSAL" : null;
   }
   const full = [item.title, tag, note, item.waitsOn === "owner" ? "needs you" : null].filter(Boolean).join(" · ");
@@ -51,10 +51,10 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
   </button>;
 }
 
-function FoldControl({ hidden, expanded, noun, onToggle }: { hidden: number; expanded: boolean; noun: string; onToggle: () => void }) {
+function FoldControl({ hidden, noAgent, expanded, noun, onToggle }: { hidden: number; noAgent: number; expanded: boolean; noun: string; onToggle: () => void }) {
   return <button type="button" className="tb-fold" aria-expanded={expanded} onClick={onToggle}
     title={expanded ? "Show fewer in this lane" : `Show the ${hidden} folded ${noun} items in this lane`}>
-    {expanded ? "Show fewer" : `+${hidden} more ${noun}`}
+    {expanded ? "Show fewer" : foldLabel(hidden, noAgent, noun)}
   </button>;
 }
 
@@ -73,8 +73,8 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
   const act = foldSide(lane.active, open.has("active"));
   const blk = foldSide(blockedSorted, open.has("blocked"));
   const com = foldSide(lane.coming, open.has("coming"));
-  const control = (side: string, hidden: number, noun: string, total: number) => (hidden > 0 || (open.has(side) && total > 3)) &&
-    <FoldControl hidden={hidden} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
+  const control = (side: string, hidden: number, noAgent: number, noun: string, total: number) => (hidden > 0 || (open.has(side) && total > 3)) &&
+    <FoldControl hidden={hidden} noAgent={noAgent} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
   return <div className="tb-lane" data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.length > 0 || lane.blockedMore > 0 || undefined}>
     <div className="tb-name" title={`${lane.name}${lane.laneId === NO_LANE_ID ? "" : ` · @${lane.laneId}`}`}>
       <b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
@@ -88,14 +88,14 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
       })}
       {finished.length > shownFinished.length && <span className="tb-more">+{finished.length - shownFinished.length} earlier</span>}
       {show("active") && <div className="tb-run">{act.shown.map(pick)}</div>}
-      {show("active") && control("active", act.hidden, "building", lane.active.length)}
+      {show("active") && control("active", act.hidden, act.hiddenNoAgent, "building", lane.active.length)}
     </div>
     <div className="tb-right">
       {show("blocked") && blk.shown.map(pick)}
-      {show("blocked") && control("blocked", blk.hidden, "blocked", lane.blocked.length)}
+      {show("blocked") && control("blocked", blk.hidden, 0, "blocked", lane.blocked.length)}
       {show("blocked") && lane.blockedMore > 0 && <span className="tb-more" title="The feed lists only the first blocked items for this lane">+{lane.blockedMore} not listed</span>}
       {show("coming") && lane.coming.length > 0 && <div className="tb-coming">{com.shown.map(pick)}</div>}
-      {show("coming") && control("coming", com.hidden, "coming", lane.coming.length)}
+      {show("coming") && control("coming", com.hidden, 0, "coming", lane.coming.length)}
     </div>
   </div>;
 }
@@ -123,9 +123,10 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   const notes = countNotes(board);
   const dash = feed.unavailable;
   const activeParts = [notes.building && `${notes.building} building`, notes.review && `${notes.review} review`, notes.working && `${notes.working} lead/buddy`,
-    notes.noAgent && `${notes.noAgent} no agent`].filter((x): x is string => !!x);
-  const tiles: { bucket: BoardBucket; note: string[] }[] = [
-    { bucket: "active", note: dash ? ["unknown"] : activeParts.length ? activeParts : ["nothing running"] },
+    ].filter((x): x is string => !!x);
+  const confirmed = board.totals.active - notes.noAgent;
+  const tiles: { bucket: BoardBucket; note: string[]; warn?: string }[] = [
+    { bucket: "active", warn: !dash && notes.noAgent ? `${notes.noAgent} started, no agent running` : undefined, note: dash ? ["unknown"] : activeParts.length ? activeParts : ["nothing running"] },
     { bucket: "blocked", note: dash ? ["unknown"] : [`${notes.needYou} need you`, ...(notes.moreBlocked ? [`${notes.moreBlocked} not listed`] : [])] },
     { bucket: "coming", note: dash ? ["unknown"] : board.totals.coming === 0 ? ["none queued yet"] : [`${notes.awaitingOk} need your OK`, ...(feed.proposalsFailed ? ["may be incomplete"] : [])] },
   ];
@@ -133,10 +134,11 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   const asOf = feed.loadedAt ? agoText(new Date(feed.loadedAt).toISOString(), now) : null;
   return <section className="tb" aria-label="Timeline board" data-testid="timeline-board">
     <div className="tb-counts" role="group" aria-label="Filter by status">
-      {tiles.map(({ bucket, note }) => <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} aria-pressed={filter === bucket}
+      {tiles.map(({ bucket, note, warn }) => <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} aria-pressed={filter === bucket}
         title={filter === bucket ? `Showing only ${BUCKET_LABEL[bucket]}. Click to show everything.` : `Show only ${BUCKET_LABEL[bucket]}`}
         onClick={() => onFilter(filter === bucket ? null : bucket)}>
-        <b>{dash ? "—" : board.totals[bucket]}</b><span>{BUCKET_LABEL[bucket]}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>
+        <b>{dash ? "—" : bucket === "active" ? confirmed : board.totals[bucket]}</b><span>{BUCKET_LABEL[bucket]}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>
+        {warn && <em className="tb-warn" data-testid="tb-active-noagent">{warn}</em>}
       </button>)}
       <ul className="tb-legend" aria-label="Legend">
         <li data-k="fin">Finished</li><li data-k="run">Building</li><li data-k="rev">Review</li><li data-k="blk">Blocked</li><li data-k="com">Coming</li>

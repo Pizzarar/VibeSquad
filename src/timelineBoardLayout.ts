@@ -49,11 +49,19 @@ export const needsOwner = (i: BoardItem) => i.waitsOn === "owner" || i.awaitingO
  * Split one side of a lane into what stays on screen and how many fold behind "+N more". Items that need the owner always stay,
  * in their original order. Up to FOLD_LIMIT items show; more than that folds the rest (owner items excepted).
  */
-export function foldSide(items: BoardItem[], expanded: boolean): { shown: BoardItem[]; hidden: number } {
-  if (expanded || items.length <= FOLD_LIMIT) return { shown: items, hidden: 0 };
+export function foldSide(items: BoardItem[], expanded: boolean): { shown: BoardItem[]; hidden: number; hiddenNoAgent: number } {
+  if (expanded || items.length <= FOLD_LIMIT) return { shown: items, hidden: 0, hiddenNoAgent: 0 };
   let room = FOLD_LIMIT - items.filter(needsOwner).length;
   const shown = items.filter(i => needsOwner(i) || room-- > 0);
-  return { shown, hidden: items.length - shown.length };
+  const folded = items.filter(i => !shown.includes(i));
+  return { shown, hidden: folded.length, hiddenNoAgent: folded.filter(i => i.noConfirmedAgent).length };
+}
+/** What a fold button says it hides: never "building" for jobs with no agent running. */
+export function foldLabel(hidden: number, hiddenNoAgent: number, noun: string): string {
+  const real = hidden - hiddenNoAgent;
+  if (hiddenNoAgent === 0) return `+${hidden} more ${noun}`;
+  if (real === 0) return `+${hidden} more, no agent running`;
+  return `+${hidden} more: ${real} ${noun}, ${hiddenNoAgent} no agent running`;
 }
 /** Ties sort by name so refreshes never reshuffle. */
 export const laneOrder = (a: BoardLane, b: BoardLane) =>

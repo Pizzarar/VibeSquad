@@ -84,9 +84,10 @@ test("needs-you agent and errored lead are blocked, and Blocked beats Active", (
   const work = w("w-1", "a", "active", { dispatch: { attempts: [{ agentId: "n1" }] } });
   const b = run(status({ work: [work] }), [v]);
   const a = byLane(b, "a");
-  assert.equal(a.active.length, 0);
+  // The Active scheduler row stays visible (e84dac15) but is flagged: the agent needs you, so no agent is confirmed running.
+  assert.deepEqual(a.active.map(i => [i.workId, i.noConfirmedAgent]), [["w-1", true]]);
   const n1 = a.blocked.find(i => i.agentId === "n1");
-  assert.deepEqual([n1.reason, n1.waitsOn, n1.workId], ["Pick a colour", "owner", "w-1"]);
+  assert.deepEqual([n1.reason, n1.waitsOn, n1.workId], ["Pick a colour", "owner", undefined]);
   assert.equal(a.blocked.find(i => i.agentId === "e1").waitsOn, "other");
   const e2 = a.blocked.find(i => i.agentId === "e2");
   assert.deepEqual([e2.reason, e2.reasonRecorded], [NO_REASON_RECORDED, false]);

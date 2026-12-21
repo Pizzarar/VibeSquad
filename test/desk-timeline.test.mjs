@@ -564,6 +564,21 @@ test("foldSide: up to 3 show, more folds, owner items are never folded and keep 
   assert.equal(ok.shown.length + ok.hidden, 6, "shown + hidden is always the true count");
 });
 
+test("fold button names what it hides: building, no agent running, or both counts when mixed; Active tile counts only confirmed agents", async () => {
+  const { foldSide, foldLabel, countNotes } = await import("../src/timelineBoardLayout.ts");
+  const mk = (n, noAgent) => Array.from({ length: n }, (_, i) => item(`a${i}`, "active", { noConfirmedAgent: i >= n - noAgent }));
+  const lab = (n, na) => { const f = foldSide(mk(n, na), false); return foldLabel(f.hidden, f.hiddenNoAgent, "building"); };
+  assert.equal(lab(10, 0), "+7 more building");
+  assert.equal(lab(10, 7), "+7 more, no agent running", "all hidden jobs have no agent");
+  assert.equal(lab(7, 4), "+4 more, no agent running", "the 4 hidden are exactly the no-agent ones");
+  assert.equal(lab(7, 0), "+4 more building");
+  assert.equal(lab(10, 4), "+7 more: 3 building, 4 no agent running", "mixed fold gives both counts");
+  const board = { lanes: [{ blockedMore: 0, active: mk(5, 2), blocked: [], coming: [] }], totals: { active: 5, blocked: 0, coming: 0 } };
+  const n = countNotes(board);
+  assert.equal(board.totals.active - n.noAgent, 3, "the big number is the confirmed-agent count");
+  assert.equal(n.noAgent, 2);
+});
+
 test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMore, other projects ignored, laneNext running stays Coming", async () => {
   const { buildTimelineBoard } = await import("../src/timelineBoardLogic.ts");
   const status = { projects: {}, work: [],
@@ -629,6 +644,14 @@ test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, q
     const tile = name => board.locator(`.tb-tile[data-bucket="${name}"]`);
     // Roster running agents count as Active; the open dispatch attempt with nobody running is shown as such and never makes an agent.
     assert.ok(Number(await tile("active").locator("b").innerText()) >= 1);
+    const warn = tile("active").getByTestId("tb-active-noagent");
+    assert.match(await warn.innerText(), /^\d+ started, no agent running$/, "no-agent jobs have their own visible line in the tile");
+    assert.ok(await warn.isVisible());
+    const withAgent = await tile("active").locator("b").innerText(), noAgentN = Number((await warn.innerText()).match(/^\d+/)[0]);
+    await tile("active").click();
+    assert.equal(await board.locator('.tb-it[data-kind="noagent"]').count() >= 1, true, "the Active filter still shows the no-agent jobs");
+    await tile("active").click();
+    assert.ok(Number(withAgent) >= 0 && noAgentN >= 1);
     const ghost = board.locator('[data-item^="work:"]', { hasText: "Open attempt only" });
     assert.match(await ghost.innerText(), /no agent running/);
     assert.equal(await ghost.getAttribute("data-kind"), "noagent");
@@ -637,7 +660,7 @@ test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, q
     assert.ok(await board.getByText("Honor manual model picks with quota left").first().isVisible());
     const marked = board.locator(".tb-it", { hasText: "Agy split reply" });
     assert.equal(await marked.getAttribute("data-bucket"), "coming");
-    assert.match(await marked.innerText(), /marked running, no agent confirmed/);
+    assert.match(await marked.innerText(), /marked running, no agent(?! confirmed)/);
     assert.equal(await board.getByTestId("timeline-coming-empty").count(), 0);
     // Blocked: reason in words, needs-you tag, and "+N more blocked" is on screen.
     assert.match(await board.locator(".tb-it", { hasText: "Dock rework" }).innerText(), /needs you[\s\S]*waits on owner budget/);
@@ -711,7 +734,7 @@ test("Board at 1440x900: a busy lane folds to 3 rows with a working +N control, 
     assert.equal(await running.count(), 3);
     assert.equal(await waits.count(), 3);
     assert.ok(await lane.locator(".tb-it", { hasText: "Crowd owner call" }).isVisible(), "owner item stays visible although it is last in the feed");
-    const moreRun = lane.getByRole("button", { name: "+7 more building" }), moreBlk = lane.getByRole("button", { name: "+3 more blocked" });
+    const moreRun = lane.getByRole("button", { name: "+7 more, no agent running" }), moreBlk = lane.getByRole("button", { name: "+3 more blocked" });
     assert.equal(await moreRun.getAttribute("aria-expanded"), "false");
     // Tile counts are the true totals, whatever is folded.
     assert.ok(Number(activeTotal) >= 10 && Number(blockedTotal) >= 6);
