@@ -1,21 +1,34 @@
 // B1 (PLAN_TRY_FIRST_1221): Try state recovery.
 // Snapshot a project's save/state dir, fork it into a Try, restore the Try's progress
 // as a *parallel* save. Invariant: no code path writes into the original save dir.
-// Every write goes through guardedWrite/guardedMkdir/guardedRename/guardedRm, which
-// refuse any path at or under the protected (original) dir, resolved through symlinks.
-// Copies land in a `.partial-*` staging dir and are committed by one rename, so a crash
-// mid-copy leaves the original intact and no half-written snapshot/fork/save visible.
+//
+// Path confinement: every mutation goes through makeGuard. A guarded op opens the parent
+// dir, resolves *that open dir* (Linux: /proc/self/fd/N, so a symlink swapped in after the
+// check cannot redirect the op), compares whole path components against the save dir, and
+// then mutates through the bound fd path. Files are created exclusively (O_EXCL|O_NOFOLLOW),
+// never truncated. Removals only touch inodes this operation created.
+//
+// Atomic publication: copies land in a `.partial-*` staging dir created by this operation.
+// Everything (hash checks, original-unchanged check, manifest/report) is settled before
+// publication; dirs are published no-replace (exclusive claim + rename onto the empty claim),
+// files via exclusive temp + link() (fails if the name exists). Restore publishes its report
+// before the parallel save, so a save never appears without its equivalence result.
 import { createHash, randomBytes } from "node:crypto";
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync,
-  renameSync, rmSync, writeFileSync,
+  closeSync, constants as FS, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync,
+  readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync,
+  statSync, unlinkSync, writeSync, fsyncSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const TRY_STATE_VERSION = 1;
 const MANIFEST = "try-state-manifest.json";
 const DATA = "data";
 const PARTIAL = ".partial-";
+const ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const BIND = process.platform === "linux" && existsSync("/proc/self/fd");
+const CLAIM_PUBLISH = process.platform !== "win32";
+const O_NOFOLLOW = FS.O_NOFOLLOW ?? 0;
 
 export class TryStateError extends Error {
   constructor(code, message) {
@@ -24,6 +37,8 @@ export class TryStateError extends Error {
     this.code = code;
   }
 }
+
+const lexists = (p) => { try { lstatSync(p); return true; } catch { return false; } };
 
 /** Resolve a path through symlinks; for a not-yet-existing path, resolve its nearest existing ancestor. */
 function realish(p) {
@@ -41,9 +56,12 @@ function realish(p) {
   return tail.length ? join(base, ...tail) : base;
 }
 
-function isAtOrUnder(child, parent) {
+/** Whole-component containment: `save/..foo` is under `save`; `save/../x` is not. */
+export function isAtOrUnder(child, parent) {
   const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  if (rel === "") return true;
+  if (isAbsolute(rel)) return false;
+  return rel.split(sep)[0] !== "..";
 }
 
 /** Throws WRITE_INTO_ORIGINAL if `target` is the save dir, inside it, or contains it. */
@@ -58,18 +76,99 @@ export function assertOutsideSaveDir(saveDir, target) {
   }
 }
 
-function makeGuard(saveDir) {
-  const check = (p) => {
-    const t = realish(p);
-    const s = realish(saveDir);
-    if (isAtOrUnder(t, s)) throw new TryStateError("WRITE_INTO_ORIGINAL", `blocked write into original save dir: ${t}`);
+const identOf = (st) => ({ dev: st.dev, ino: st.ino });
+const sameIdent = (st, id) => !!id && st.dev === id.dev && st.ino === id.ino;
+
+/**
+ * The only place that mutates the filesystem. Each op is bound to a verified parent dir.
+ * `within` (optional real path) additionally confines the op to a subtree (the staging dir).
+ * `hooks.beforeMutate(op, path)` runs after verification, right before the mutation (test seam).
+ */
+function makeGuard(saveDir, hooks = {}) {
+  const saveReal = () => realish(saveDir);
+  const refuse = (msg) => { throw new TryStateError("WRITE_INTO_ORIGINAL", msg); };
+  const verify = (real, { around = false, within } = {}) => {
+    const s = saveReal();
+    if (isAtOrUnder(real, s)) refuse(`blocked write into original save dir: ${real}`);
+    if (around && isAtOrUnder(s, real)) refuse(`blocked mutation of a dir containing the original save dir: ${real}`);
+    if (within && !isAtOrUnder(real, within)) refuse(`blocked write outside this operation's staging dir: ${real}`);
   };
-  return {
-    write(p, data) { check(p); writeFileSync(p, data); },
-    mkdir(p) { check(p); mkdirSync(p, { recursive: true }); },
-    rename(a, b) { check(a); check(b); renameSync(a, b); },
-    rm(p) { check(p); rmSync(p, { recursive: true, force: true }); },
+  const leaf = (p) => {
+    const b = basename(p);
+    if (!b || b === "." || b === "..") throw new TryStateError("BAD_PATH", `bad path component in ${p}`);
+    return b;
   };
+  const at = (op, p, opts, fn) => {
+    const abs = resolve(p);
+    const dir = dirname(abs);
+    const name = leaf(abs);
+    if (!BIND) {
+      const real = realpathSync(dir);
+      verify(join(real, name), opts);
+      hooks.beforeMutate?.(op, abs);
+      const out = fn(join(dir, name));
+      if (realpathSync(dir) !== real) refuse(`parent dir moved during ${op}: ${dir}`);
+      return out;
+    }
+    const fd = openSync(dir, FS.O_RDONLY | FS.O_DIRECTORY);
+    try {
+      verify(join(readlinkSync(`/proc/self/fd/${fd}`), name), opts);
+      hooks.beforeMutate?.(op, abs);
+      return fn(`/proc/self/fd/${fd}/${name}`);
+    } finally { closeSync(fd); }
+  };
+  function mkdir(p, opts) {
+    return at("mkdir", p, opts, (q) => { mkdirSync(q); return identOf(lstatSync(q)); });
+  }
+  function ensureDir(p) {
+    const abs = resolve(p);
+    const missing = [];
+    for (let cur = abs; !lexists(cur); cur = dirname(cur)) {
+      missing.unshift(cur);
+      if (dirname(cur) === cur) break;
+    }
+    for (const d of missing) {
+      try { mkdir(d); } catch (e) { if (e.code !== "EEXIST") throw e; }
+    }
+    verify(realpathSync(abs));
+    if (!statSync(abs).isDirectory()) throw new TryStateError("NOT_A_DIR", `not a directory: ${abs}`);
+  }
+  /** Create a subdir (or accept one this op already made) inside `within`; never a symlink. */
+  function subdir(p, within) {
+    try { mkdir(p, { within }); } catch (e) { if (e.code !== "EEXIST") throw e; }
+    const st = lstatSync(p);
+    if (!st.isDirectory()) throw new TryStateError("BAD_PATH", `staging subdir replaced: ${p}`);
+  }
+  function writeNew(p, data, opts) {
+    return at("write", p, opts, (q) => {
+      const fd = openSync(q, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | O_NOFOLLOW, 0o666);
+      try {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        for (let off = 0; off < buf.length;) off += writeSync(fd, buf, off, buf.length - off);
+        fsyncSync(fd);
+        return identOf(fstatSync(fd));
+      } finally { closeSync(fd); }
+    });
+  }
+  function link(src, dest) {
+    at("link", src, {}, (qs) => at("link", dest, {}, (qd) => linkSync(qs, qd)));
+  }
+  function rename(src, dest) {
+    at("rename", src, { around: true }, (qs) => at("rename", dest, {}, (qd) => renameSync(qs, qd)));
+  }
+  /** Remove `p` only if it is still the inode this operation created. */
+  function removeOwn(p, id, { recursive = false } = {}) {
+    return at("rm", p, { around: true }, (q) => {
+      let st;
+      try { st = lstatSync(q); } catch { return false; }
+      if (!sameIdent(st, id)) return false;
+      if (recursive) rmSync(q, { recursive: true, force: true });
+      else if (st.isDirectory()) rmdirSync(q);
+      else unlinkSync(q);
+      return true;
+    });
+  }
+  return { mkdir, ensureDir, subdir, writeNew, link, rename, removeOwn };
 }
 
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
@@ -114,83 +213,153 @@ export function verifyUnchanged(dir, digest) {
   return hashStateDir(dir).digest === digest;
 }
 
-const newId = (label) => `${String(label || "snap").replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 40)}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+const cleanLabel = (label, dflt) => String(label || dflt).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 40);
+const newId = (label) => `${cleanLabel(label, "snap")}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 
-/** Copy listed files from src to a fresh staging dir, then commit by rename into `finalDir`. */
-function stagedCopy({ guard, srcDir, entries, parent, finalDir, transform, onFile, extra, dataSub = DATA }) {
-  const staging = join(parent, `${PARTIAL}${basename(finalDir)}-${randomBytes(3).toString("hex")}`);
-  guard.mkdir(staging);
+/** Relative path components; refuses empty, `.`, `..`, absolute, NUL (and `\` / `:` on Windows). */
+function relParts(p) {
+  const parts = typeof p === "string" ? p.split("/") : [];
+  const bad = !parts.length || parts.some((c) => !c || c === "." || c === ".." || c.includes("\0")
+    || (process.platform === "win32" && /[\\:]/.test(c)));
+  if (bad) throw new TryStateError("BAD_PATH", `unsafe relative path: ${JSON.stringify(p)}`);
+  return parts;
+}
+
+function makeStaging(guard, parent, stem) {
+  const path = join(parent, `${PARTIAL}${stem}-${randomBytes(4).toString("hex")}`);
+  const id = guard.mkdir(path);
+  return { path, id, real: realpathSync(path) };
+}
+
+/**
+ * Copy inventory `entries` (each with its verified sha256) from `srcDir` into `staging/<dataSub>`.
+ * Bytes are re-hashed as they are read; a mismatch throws `changedCode` (the source moved under us).
+ */
+function copyInto({ guard, staging, srcDir, entries, transform, onFile, dataSub, changedCode }) {
+  const base = dataSub ? join(staging.path, dataSub) : staging.path;
+  if (dataSub) guard.subdir(base, staging.real);
   const out = [];
   let i = 0;
   for (const e of entries) {
-    const buf = readFileSync(join(srcDir, ...e.path.split("/")));
+    const parts = relParts(e.path);
+    const buf = readFileSync(join(srcDir, ...parts));
+    if (sha256(buf) !== e.sha256) throw new TryStateError(changedCode, `${e.path} changed while copying`);
     const res = transform ? transform(e.path, buf) : { status: "same", data: buf };
     out.push({ path: e.path, ...res });
     if (res.data !== undefined && res.status !== "dropped") {
-      const dest = join(staging, dataSub, ...e.path.split("/"));
-      guard.mkdir(dirname(dest));
-      guard.write(dest, res.data);
+      let d = base;
+      for (const c of parts.slice(0, -1)) { d = join(d, c); guard.subdir(d, staging.real); }
+      guard.writeNew(join(d, parts[parts.length - 1]), res.data, { within: staging.real });
     }
-    if (onFile) onFile({ index: i++, path: e.path, staging });
+    if (onFile) onFile({ index: i++, path: e.path, staging: staging.path });
   }
-  guard.mkdir(join(staging, dataSub));
-  if (extra) extra(staging, out);
-  if (existsSync(finalDir)) {
-    guard.rm(staging);
-    throw new TryStateError("TARGET_EXISTS", `refusing to overwrite existing ${finalDir}`);
-  }
-  guard.rename(staging, finalDir);
   return out;
 }
 
-function withCleanup(guard, parent, fn) {
-  try {
-    return fn();
-  } catch (err) {
-    // In-process failure: drop our own staging dirs. A hard crash leaves them as `.partial-*`, ignored by listSnapshots.
-    if (existsSync(parent)) {
-      for (const n of readdirSync(parent)) if (n.startsWith(PARTIAL)) { try { guard.rm(join(parent, n)); } catch { /* keep going */ } }
+/** No-replace dir publication. Throws TARGET_EXISTS if anything is (or appears) at `finalDir`. */
+function publishDir(guard, staging, finalDir) {
+  const exists = () => new TryStateError("TARGET_EXISTS", `refusing to overwrite existing ${finalDir}`);
+  if (!CLAIM_PUBLISH) {
+    // Windows: MoveFileEx never replaces an existing directory.
+    if (lexists(finalDir)) throw exists();
+    try { guard.rename(staging.path, finalDir); } catch (e) {
+      if (["EEXIST", "EPERM", "ENOTEMPTY", "EACCES"].includes(e.code)) throw exists();
+      throw e;
     }
+    return;
+  }
+  // POSIX: exclusive mkdir claims the name; rename(2) then atomically replaces only our empty
+  // claim and fails ENOTEMPTY/ENOTDIR if anything else got there.
+  let claim;
+  try { claim = guard.mkdir(finalDir); } catch (e) {
+    if (e.code === "EEXIST") throw exists();
+    throw e;
+  }
+  try { guard.rename(staging.path, finalDir); } catch (e) {
+    try { guard.removeOwn(finalDir, claim); } catch { /* not ours / not empty: leave it */ }
+    if (["ENOTEMPTY", "EEXIST", "ENOTDIR"].includes(e.code)) throw exists();
+    throw e;
+  }
+}
+
+/** No-replace file publication: exclusive temp, then link() (fails EEXIST). Returns the published inode. */
+function publishFile(guard, dest, data) {
+  const tmp = join(dirname(dest), `${PARTIAL}${basename(dest)}-${randomBytes(4).toString("hex")}.tmp`);
+  const id = guard.writeNew(tmp, data);
+  try {
+    guard.link(tmp, dest);
+    return id;
+  } catch (e) {
+    if (["ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(e.code)) return guard.writeNew(dest, data); // no hard links: exclusive create
+    throw e;
+  } finally {
+    try { guard.removeOwn(tmp, id); } catch { /* best effort */ }
+  }
+}
+
+/** Run `fn` with a fresh staging dir; on failure remove only that staging dir (by inode). */
+function withStaging(guard, parent, stem, fn) {
+  const staging = makeStaging(guard, parent, stem);
+  try {
+    return fn(staging);
+  } catch (err) {
+    // A hard crash leaves the `.partial-*` dir; listSnapshots ignores it.
+    try { guard.removeOwn(staging.path, staging.id, { recursive: true }); } catch { /* keep the original error */ }
     throw err;
   }
 }
+
+const cleanSkips = (list) => {
+  if (!Array.isArray(list)) throw new TryStateError("BAD_MANIFEST", "manifest skipped list missing");
+  return list.map((s) => ({ path: String(s?.path ?? "?"), reason: String(s?.reason ?? "unknown") }));
+};
 
 /**
  * Snapshot `saveDir` into `snapshotRoot/<id>/` (data/ + manifest). Read-only on `saveDir`.
  * @returns {{ id: string, dir: string, manifest: object }}
  */
-export function snapshotState({ saveDir, snapshotRoot, label, onFile }) {
+export function snapshotState({ saveDir, snapshotRoot, label, onFile, testHooks }) {
   assertOutsideSaveDir(saveDir, snapshotRoot);
-  const guard = makeGuard(saveDir);
+  const guard = makeGuard(saveDir, testHooks);
   const before = hashStateDir(saveDir);
-  guard.mkdir(snapshotRoot);
+  guard.ensureDir(snapshotRoot);
   const id = newId(label);
   const dir = join(snapshotRoot, id);
-  let manifest;
-  withCleanup(guard, snapshotRoot, () => stagedCopy({
-    guard, srcDir: saveDir, entries: before.files, parent: snapshotRoot, finalDir: dir, onFile,
-    extra: (staging) => {
-      const copied = hashStateDir(join(staging, DATA));
-      if (copied.digest !== before.digest) throw new TryStateError("SOURCE_CHANGED", "save dir changed during snapshot");
-      manifest = {
-        version: TRY_STATE_VERSION, kind: "snapshot", id, label: label ?? null,
-        source: realish(saveDir), createdAt: new Date().toISOString(),
-        files: before.files, skipped: before.skipped, digest: before.digest,
-      };
-      guard.write(join(staging, MANIFEST), JSON.stringify(manifest, null, 2));
-    },
-  }));
-  if (!verifyUnchanged(saveDir, before.digest)) throw new TryStateError("ORIGINAL_CHANGED", "original save dir changed during snapshot");
+  const manifest = withStaging(guard, snapshotRoot, id, (staging) => {
+    copyInto({ guard, staging, srcDir: saveDir, entries: before.files, onFile, dataSub: DATA, changedCode: "SOURCE_CHANGED" });
+    const copied = hashStateDir(join(staging.path, DATA));
+    if (copied.digest !== before.digest || copied.skipped.length) throw new TryStateError("SOURCE_CHANGED", "save dir changed during snapshot");
+    const m = {
+      version: TRY_STATE_VERSION, kind: "snapshot", id, label: label ?? null,
+      source: realish(saveDir), createdAt: new Date().toISOString(),
+      files: before.files, skipped: before.skipped, digest: before.digest,
+    };
+    guard.writeNew(join(staging.path, MANIFEST), JSON.stringify(m, null, 2), { within: staging.real });
+    if (!verifyUnchanged(saveDir, before.digest)) throw new TryStateError("ORIGINAL_CHANGED", "original save dir changed during snapshot");
+    publishDir(guard, staging, dir);
+    return m;
+  });
   return { id, dir, manifest };
 }
 
 function readManifest(dir) {
   const p = join(dir, MANIFEST);
   if (!existsSync(p)) throw new TryStateError("NO_MANIFEST", `no committed manifest in ${dir}`);
-  return JSON.parse(readFileSync(p, "utf8"));
+  try { return JSON.parse(readFileSync(p, "utf8")); } catch {
+    throw new TryStateError("BAD_MANIFEST", `unreadable manifest in ${dir}`);
+  }
 }
 
-/** Committed snapshots only (staging `.partial-*` dirs from a crash are ignored). */
+function readSnapshotManifest(dir) {
+  const m = readManifest(dir);
+  if (m?.kind !== "snapshot" || typeof m.id !== "string" || !ID_RE.test(m.id) || !Array.isArray(m.files) || typeof m.digest !== "string") {
+    throw new TryStateError("BAD_MANIFEST", `invalid snapshot manifest in ${dir}`);
+  }
+  cleanSkips(m.skipped);
+  return m;
+}
+
+/** Committed snapshots only (staging `.partial-*` dirs from a crash and invalid manifests are ignored). */
 export function listSnapshots(snapshotRoot) {
   if (!existsSync(snapshotRoot)) return [];
   const out = [];
@@ -198,59 +367,83 @@ export function listSnapshots(snapshotRoot) {
     if (n.startsWith(PARTIAL)) continue;
     const d = join(snapshotRoot, n);
     if (!existsSync(join(d, MANIFEST))) continue;
-    const m = readManifest(d);
-    if (m.kind === "snapshot") out.push({ id: m.id, dir: d, manifest: m });
+    try { const m = readSnapshotManifest(d); out.push({ id: m.id, dir: d, manifest: m }); } catch { /* not a valid snapshot */ }
   }
   return out;
 }
 
+/** Hash the snapshot's data and require it to match the manifest exactly (list, bytes, no extras). */
+function verifiedInventory(snapshotDir) {
+  const m = readSnapshotManifest(snapshotDir);
+  const inv = hashStateDir(join(snapshotDir, DATA));
+  const sameList = inv.files.length === m.files.length
+    && inv.files.every((f, i) => m.files[i]?.path === f.path && m.files[i]?.sha256 === f.sha256 && m.files[i]?.size === f.size);
+  if (inv.digest !== m.digest || inv.skipped.length || !sameList) {
+    throw new TryStateError("SNAPSHOT_CORRUPT", `snapshot ${m.id} does not match its manifest`);
+  }
+  return { manifest: m, inv };
+}
+
 /** Verify a snapshot's data against its manifest (detects tampering/corruption). */
 export function verifySnapshot(snapshotDir) {
-  const m = readManifest(snapshotDir);
-  return hashStateDir(join(snapshotDir, DATA)).digest === m.digest;
+  try { verifiedInventory(snapshotDir); return true; } catch (e) {
+    if (e.code === "NO_MANIFEST") throw e;
+    return false;
+  }
 }
 
 /**
  * Fork a snapshot into `tryRoot/<id>-fork/data` for a Try to run against. `saveDir` is the protected original.
+ * Copies from the verified inventory, never from the manifest's file list.
  * @returns {{ forkDir: string, stateDir: string, manifest: object }}
  */
-export function forkState({ snapshotDir, tryRoot, saveDir, onFile }) {
+export function forkState({ snapshotDir, tryRoot, saveDir, onFile, testHooks }) {
   assertOutsideSaveDir(saveDir, tryRoot);
-  const guard = makeGuard(saveDir);
-  const snap = readManifest(snapshotDir);
-  if (!verifySnapshot(snapshotDir)) throw new TryStateError("SNAPSHOT_CORRUPT", `snapshot ${snap.id} does not match its manifest`);
-  guard.mkdir(tryRoot);
-  const forkDir = join(tryRoot, `${snap.id}-fork`);
-  let manifest;
-  withCleanup(guard, tryRoot, () => stagedCopy({
-    guard, srcDir: join(snapshotDir, DATA), entries: snap.files, parent: tryRoot, finalDir: forkDir, onFile,
-    extra: (staging) => {
-      manifest = { version: TRY_STATE_VERSION, kind: "fork", id: `${snap.id}-fork`, snapshotId: snap.id, source: snap.source, createdAt: new Date().toISOString(), baseDigest: snap.digest };
-      guard.write(join(staging, MANIFEST), JSON.stringify(manifest, null, 2));
-    },
-  }));
+  const guard = makeGuard(saveDir, testHooks);
+  const { manifest: snap, inv } = verifiedInventory(snapshotDir);
+  guard.ensureDir(tryRoot);
+  const forkId = `${snap.id}-fork`;
+  const forkDir = join(tryRoot, forkId);
+  const manifest = withStaging(guard, tryRoot, forkId, (staging) => {
+    copyInto({ guard, staging, srcDir: join(snapshotDir, DATA), entries: inv.files, onFile, dataSub: DATA, changedCode: "SNAPSHOT_CORRUPT" });
+    const m = {
+      version: TRY_STATE_VERSION, kind: "fork", id: forkId, snapshotId: snap.id, source: snap.source,
+      createdAt: new Date().toISOString(), baseDigest: inv.digest, skipped: cleanSkips(snap.skipped),
+    };
+    guard.writeNew(join(staging.path, MANIFEST), JSON.stringify(m, null, 2), { within: staging.real });
+    publishDir(guard, staging, forkDir);
+    return m;
+  });
   return { forkDir, stateDir: join(forkDir, DATA), manifest };
+}
+
+/** Skips inherited from the fork's lineage (entries the snapshot could not capture). */
+function inheritedSkips(forkDir, forkData) {
+  if (forkData === forkDir || !existsSync(join(forkDir, MANIFEST))) return [];
+  const m = readManifest(forkDir);
+  if (m?.kind !== "fork") throw new TryStateError("BAD_MANIFEST", `invalid fork manifest in ${forkDir}`);
+  return cleanSkips(m.skipped ?? []);
 }
 
 /**
  * Restore a Try's progress as a parallel save beside the original (never into it).
  * `migrate(path, bytes)` -> { status: 'same'|'migrated'|'partial'|'incompatible'|'dropped', data?, note? }.
  * 'partial'/'incompatible' keep bytes (migrated or as-is) but make the result "not equivalent".
+ * Anything skipped (now, or when the snapshot was taken) also makes it "not equivalent".
+ * The report `<parallelSaveDir>.try-state.json` is published before the parallel save dir.
  * @returns {{ parallelSaveDir: string, status: 'equivalent'|'not equivalent', equivalent: boolean, reasons: object[], files: object[], originalDigest: string, originalUnchanged: true }}
  */
-export function restoreState({ saveDir, forkDir, targetRoot, label, migrate, onFile }) {
-  const root = targetRoot ?? dirname(resolve(saveDir));
+export function restoreState({ saveDir, forkDir, targetRoot, label, migrate, onFile, testHooks }) {
+  const root = resolve(targetRoot ?? dirname(resolve(saveDir)));
   const forkData = existsSync(join(forkDir, DATA)) ? join(forkDir, DATA) : forkDir;
   assertOutsideSaveDir(saveDir, forkData);
-  const guard = makeGuard(saveDir);
+  const guard = makeGuard(saveDir, testHooks);
   const before = hashStateDir(saveDir);
+  const inherited = inheritedSkips(forkDir, forkData);
   const fork = hashStateDir(forkData);
-  guard.mkdir(root);
-  const stem = `${basename(resolve(saveDir))}.try-${String(label || "restore").replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 40)}`;
-  let n = 1;
-  while (existsSync(join(root, `${stem}-${n}`))) n++;
-  const finalDir = join(root, `${stem}-${n}`);
-  assertOutsideSaveDir(saveDir, finalDir);
+  guard.ensureDir(root);
+  const stem = `${basename(resolve(saveDir))}.try-${cleanLabel(label, "restore")}`;
+  assertOutsideSaveDir(saveDir, join(root, stem));
   const transform = (p, buf) => {
     if (!migrate) return { status: "same", data: buf };
     const r = migrate(p, buf) ?? { status: "same" };
@@ -258,27 +451,44 @@ export function restoreState({ saveDir, forkDir, targetRoot, label, migrate, onF
     const data = status === "dropped" ? undefined : (r.data ?? buf);
     return { status, data, note: r.note };
   };
-  let files = [];
-  withCleanup(guard, root, () => {
-    files = stagedCopy({
-      guard, srcDir: forkData, entries: fork.files, parent: root, finalDir, transform, onFile, dataSub: "",
-    });
+  return withStaging(guard, root, stem, (staging) => {
+    const files = copyInto({ guard, staging, srcDir: forkData, entries: fork.files, transform, onFile, dataSub: "", changedCode: "SOURCE_CHANGED" });
+    const reasons = [];
+    for (const f of files) {
+      if (f.status === "partial" || f.status === "incompatible" || f.status === "dropped") reasons.push({ path: f.path, status: f.status, note: f.note ?? null });
+    }
+    const seen = new Set(reasons.map((r) => r.path));
+    for (const s of [...fork.skipped, ...inherited]) {
+      if (seen.has(s.path)) continue;
+      seen.add(s.path);
+      reasons.push({ path: s.path, status: "skipped", note: s.reason });
+    }
+    const equivalent = reasons.length === 0;
+    // Settle the original check before anything becomes visible.
+    if (!verifyUnchanged(saveDir, before.digest)) throw new TryStateError("ORIGINAL_CHANGED", "original save dir changed during restore");
+    for (let n = 1; n <= 10000; n++) {
+      const finalDir = join(root, `${stem}-${n}`);
+      const reportPath = `${finalDir}.try-state.json`;
+      if (lexists(finalDir) || lexists(reportPath)) continue;
+      assertOutsideSaveDir(saveDir, finalDir);
+      const report = {
+        version: TRY_STATE_VERSION, kind: "restore", parallelSaveDir: finalDir,
+        status: equivalent ? "equivalent" : "not equivalent", equivalent, reasons,
+        files: files.map(({ path, status, note }) => ({ path, status, note: note ?? null })),
+        originalDigest: before.digest, originalUnchanged: true, createdAt: new Date().toISOString(),
+      };
+      let reportId;
+      try { reportId = publishFile(guard, reportPath, JSON.stringify(report, null, 2)); } catch (e) {
+        if (e.code === "EEXIST") continue;
+        throw e;
+      }
+      try { publishDir(guard, staging, finalDir); } catch (e) {
+        try { guard.removeOwn(reportPath, reportId); } catch { /* leave a dangling report rather than mask the error */ }
+        if (e.code === "TARGET_EXISTS") continue;
+        throw e;
+      }
+      return report;
+    }
+    throw new TryStateError("TARGET_EXISTS", `no free parallel save name for ${stem}`);
   });
-
-  const reasons = [];
-  for (const f of files) {
-    if (f.status === "partial" || f.status === "incompatible" || f.status === "dropped") reasons.push({ path: f.path, status: f.status, note: f.note ?? null });
-  }
-  for (const s of fork.skipped) reasons.push({ path: s.path, status: "skipped", note: s.reason });
-  const equivalent = reasons.length === 0;
-  const after = hashStateDir(saveDir);
-  if (after.digest !== before.digest) throw new TryStateError("ORIGINAL_CHANGED", "original save dir changed during restore");
-  const report = {
-    version: TRY_STATE_VERSION, kind: "restore", parallelSaveDir: finalDir,
-    status: equivalent ? "equivalent" : "not equivalent", equivalent, reasons,
-    files: files.map(({ path, status, note }) => ({ path, status, note: note ?? null })),
-    originalDigest: before.digest, originalUnchanged: true, createdAt: new Date().toISOString(),
-  };
-  guard.write(`${finalDir}.try-state.json`, JSON.stringify(report, null, 2));
-  return report;
 }

@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   TryStateError, assertOutsideSaveDir, forkState, hashStateDir, listSnapshots,
@@ -191,7 +191,167 @@ test("static: every fs write in try-state.mjs goes through the save-dir guard", 
   const guardStart = SRC.indexOf("function makeGuard(");
   const guardEnd = SRC.indexOf("\n}\n", guardStart);
   const outside = SRC.slice(0, guardStart) + SRC.slice(guardEnd);
-  for (const fn of ["writeFileSync(", "renameSync(", "rmSync(", "mkdirSync(", "cpSync(", "copyFileSync(", "appendFileSync(", "unlinkSync(", "symlinkSync(", "createWriteStream("]) {
+  for (const fn of ["writeFileSync(", "renameSync(", "rmSync(", "mkdirSync(", "cpSync(", "copyFileSync(", "appendFileSync(", "unlinkSync(", "symlinkSync(", "createWriteStream(", "linkSync(", "rmdirSync(", "writeSync(", "openSync("]) {
     assert.equal(outside.includes(fn), false, `${fn} used outside makeGuard`);
   }
+});
+
+// ---- Tier A review rn-06b1b7708ce5 round 2: one fail-before test per finding ----
+
+test("H1: a descendant whose first component starts with `..` (save/..snaps) is refused", () => {
+  const f = fixture();
+  try {
+    const h0 = hashStateDir(f.save).digest;
+    assert.throws(() => assertOutsideSaveDir(f.save, join(f.save, "..snaps")), { code: "WRITE_INTO_ORIGINAL" });
+    assert.throws(() => snapshotState({ saveDir: f.save, snapshotRoot: join(f.save, "..snaps") }), { code: "WRITE_INTO_ORIGINAL" });
+    assert.deepEqual(readdirSync(f.save).sort(), ["profile.json", "settings.bin", "slots"]);
+    assert.equal(hashStateDir(f.save).digest, h0);
+    // Siblings that merely share a prefix are fine.
+    assert.doesNotThrow(() => assertOutsideSaveDir(f.save, `${f.save}..x`));
+  } finally { f.cleanup(); }
+});
+
+test("H1: a symlink swapped in after verification cannot redirect the write (op bound to the verified dir)", { skip: process.platform !== "linux" }, () => {
+  const f = fixture();
+  try {
+    const h0 = hashStateDir(f.save).digest;
+    let swapped = false;
+    const beforeMutate = (op, p) => {
+      if (swapped || op !== "write" || basename(p) !== "slot1.json" || !p.includes(".partial-")) return;
+      const slots = join(p, "..");
+      renameSync(slots, `${slots}-moved`);
+      symlinkSync(f.save, slots); // a path-based write would now land in save/slot1.json
+      swapped = true;
+    };
+    assert.throws(() => snapshotState({ saveDir: f.save, snapshotRoot: f.snaps, testHooks: { beforeMutate } }), { code: "SOURCE_CHANGED" });
+    assert.equal(swapped, true, "race seam reached between verification and mutation");
+    assert.ok(!existsSync(join(f.save, "slot1.json")), "write did not follow the swapped-in symlink");
+    assert.equal(hashStateDir(f.save).digest, h0);
+    assert.deepEqual(readdirSync(f.snaps), [], "own staging cleaned");
+  } finally { f.cleanup(); }
+});
+
+test("H2: failed restore with explicit target root removes only its own staging dir, never an ancestor of the save", () => {
+  const f = fixture();
+  try {
+    const root = join(f.root, "restores");
+    const save = join(root, ".partial-old", "saves");
+    mkdirSync(join(root, ".partial-other"), { recursive: true });
+    cpSync(f.save, save, { recursive: true });
+    const h0 = hashStateDir(save).digest;
+    const snap = snapshotState({ saveDir: save, snapshotRoot: f.snaps });
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: save });
+    assert.throws(() => restoreState({ saveDir: save, forkDir, targetRoot: root, onFile: () => { throw new Error("boom"); } }), /boom/);
+    assert.ok(existsSync(save), "original save survives");
+    assert.equal(hashStateDir(save).digest, h0);
+    assert.deepEqual(readdirSync(root).sort(), [".partial-old", ".partial-other"], "unrelated partial dir kept, own staging gone");
+  } finally { f.cleanup(); }
+});
+
+test("H3: fork copies the verified inventory, refusing a manifest whose file list escapes", () => {
+  const f = fixture();
+  try {
+    writeFileSync(join(f.root, "loot.txt"), "outside");
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const mp = join(snap.dir, "try-state-manifest.json");
+    const m = JSON.parse(readFileSync(mp, "utf8"));
+    m.files.push({ path: "../../../../loot.txt", size: 7, sha256: "x" }); // digest left intact
+    writeFileSync(mp, JSON.stringify(m));
+    const tryRoot = join(f.tries, "deep");
+    assert.throws(() => forkState({ snapshotDir: snap.dir, tryRoot, saveDir: f.save }), { code: "SNAPSHOT_CORRUPT" });
+    assert.ok(!existsSync(join(f.root, "try", "loot.txt")), "no write outside the fork");
+    assert.equal(verifySnapshot(snap.dir), false);
+  } finally { f.cleanup(); }
+});
+
+test("H3: fork refuses a manifest ID that would escape the try root", () => {
+  const f = fixture();
+  try {
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const mp = join(snap.dir, "try-state-manifest.json");
+    const m = JSON.parse(readFileSync(mp, "utf8"));
+    m.id = "../../escaped";
+    writeFileSync(mp, JSON.stringify(m));
+    assert.throws(() => forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save }), { code: "BAD_MANIFEST" });
+    assert.ok(!existsSync(join(f.root, "escaped-fork")));
+    assert.deepEqual(listSnapshots(f.snaps), [], "invalid manifest is not listed");
+  } finally { f.cleanup(); }
+});
+
+test("H4: a hard link pre-placed at the report path is never written through", () => {
+  const f = fixture();
+  try {
+    const h0 = hashStateDir(f.save).digest;
+    const orig = readFileSync(join(f.save, "profile.json"), "utf8");
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    const trap = join(f.root, "project", "saves.try-h4-1.try-state.json");
+    linkSync(join(f.save, "profile.json"), trap);
+    const r = restoreState({ saveDir: f.save, forkDir, label: "h4" });
+    assert.equal(hashStateDir(f.save).digest, h0, "original byte-identical");
+    assert.equal(readFileSync(trap, "utf8"), orig);
+    assert.equal(r.parallelSaveDir, join(f.root, "project", "saves.try-h4-2"));
+    assert.equal(JSON.parse(readFileSync(`${r.parallelSaveDir}.try-state.json`, "utf8")).status, "equivalent");
+  } finally { f.cleanup(); }
+});
+
+test("M1: a parallel save that appears mid-copy is never replaced; restore publishes under the next free name", () => {
+  const f = fixture();
+  try {
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    const theirs = join(f.root, "project", "saves.try-m1-1");
+    const r = restoreState({ saveDir: f.save, forkDir, label: "m1", onFile: ({ index }) => {
+      if (index === 0) { mkdirSync(theirs); writeFileSync(join(theirs, "mine.txt"), "theirs"); }
+    } });
+    assert.equal(r.parallelSaveDir, join(f.root, "project", "saves.try-m1-2"));
+    assert.deepEqual(readdirSync(theirs), ["mine.txt"]);
+    assert.equal(readFileSync(join(theirs, "mine.txt"), "utf8"), "theirs");
+  } finally { f.cleanup(); }
+});
+
+test("M2: original changing during restore publishes nothing (no save without an equivalence result)", () => {
+  const f = fixture();
+  try {
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    assert.throws(() => restoreState({ saveDir: f.save, forkDir, onFile: ({ index }) => {
+      if (index === 2) writeFileSync(join(f.save, "profile.json"), "the game wrote meanwhile");
+    } }), { code: "ORIGINAL_CHANGED" });
+    assert.deepEqual(readdirSync(join(f.root, "project")).sort(), ["saves"]);
+  } finally { f.cleanup(); }
+});
+
+test("M2: hard crash at dir publication leaves the report already written and no populated save without one", () => {
+  const f = fixture();
+  try {
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const { forkDir } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    const script = `import { restoreState } from ${JSON.stringify(MOD)};
+      restoreState({ saveDir: process.argv[1], forkDir: process.argv[2], label: "k",
+        testHooks: { beforeMutate: (op) => { if (op === "rename") process.kill(process.pid, "SIGKILL"); } } });`;
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script, f.save, forkDir], { encoding: "utf8" });
+    assert.equal(res.signal, "SIGKILL", res.stderr);
+    const proj = join(f.root, "project");
+    const report = join(proj, "saves.try-k-1.try-state.json");
+    assert.ok(existsSync(report), "report published before the save");
+    const dir = join(proj, "saves.try-k-1");
+    if (existsSync(dir)) assert.deepEqual(readdirSync(dir), [], "only an empty claim may exist");
+  } finally { f.cleanup(); }
+});
+
+test("M3: entries the snapshot skipped carry through fork; restore never reports equivalent after omissions", () => {
+  const f = fixture();
+  try {
+    const outside = join(f.root, "outside.txt");
+    writeFileSync(outside, "secret");
+    symlinkSync(outside, join(f.save, "link.txt"));
+    const snap = snapshotState({ saveDir: f.save, snapshotRoot: f.snaps });
+    const { forkDir, manifest } = forkState({ snapshotDir: snap.dir, tryRoot: f.tries, saveDir: f.save });
+    assert.deepEqual(manifest.skipped, [{ path: "link.txt", reason: "symlink" }]);
+    const r = restoreState({ saveDir: f.save, forkDir });
+    assert.equal(r.equivalent, false);
+    assert.equal(r.status, "not equivalent");
+    assert.deepEqual(r.reasons, [{ path: "link.txt", status: "skipped", note: "symlink" }]);
+  } finally { f.cleanup(); }
 });
