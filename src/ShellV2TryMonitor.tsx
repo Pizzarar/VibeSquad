@@ -198,7 +198,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
       setTag(current => current === point ? null : current);
       setFeedback({ text: result.delivered ? "Hit sent to Bugs." : "Hit filed in the Bugs inbox. Delivery is pending." });
     } catch (cause) {
-      setFeedback({ text: cause instanceof TryHitError ? cause.message : "Could not confirm the hit. Pin again to retry.", failed: true });
+      setFeedback({ text: cause instanceof TryHitError ? cause.message : "Pin not sent; it's kept. Press Retry pin.", failed: true });
     } finally {
       pending.current = false;
       setSending(false);
@@ -238,6 +238,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
           {Math.round(x)}% across · {Math.round(y)}% down ×
         </button>}
         {sending && <button type="button" disabled>Sending…</button>}
+        {tagging && !sending && <span className="shell-v2-try-armed">Click the preview to send a pin to Bugs.</span>}
       </div>}
       {feedback && <p className="shell-v2-try-feedback" role={feedback.failed ? "alert" : "status"}>{feedback.text}</p>}
     </>

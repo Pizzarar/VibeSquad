@@ -53,7 +53,7 @@ export async function sendTryHit({ projectId, build, text, tag, clientReportId }
   if (response.status === 409) throw new TryHitError("This project has no Bugs intake lane.");
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true || typeof result.cardId !== "string" || !result.cardId) {
-    throw new TryHitError("Could not confirm the hit. Send again to retry.");
+    throw new TryHitError("Pin not sent; it's kept. Press Retry pin.");
   }
   notifyBugsHits(projectId);
   return { cardId: result.cardId, delivered: result.delivered === true };
