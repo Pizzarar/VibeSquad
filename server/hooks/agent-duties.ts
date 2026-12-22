@@ -4420,7 +4420,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             // idea-3172 Sol r2 M3: for a verified agent caller the cap counts FAILs in the caller's own Squad (as the runner
             // assigns its child), the same Squad a grant is redeemed in; never the request's labels/env, which could name a
             // Squad with no FAILs and skip the cap (and the redemption + scope stamp) for an unpinned Review.
-            const caller = await reviewCaller?.().catch(() => null);
+            // Sol r3 M2: no reviewCaller hook = the owner/admin path (as leadPinTrustedNow). A lookup that throws or returns no
+            // matching record is an agent spawn whose caller cannot be verified: fail closed, never fall back to the request's
+            // Squad labels/env (which could name a Squad with no FAILs).
+            const caller: any = reviewCaller ? await reviewCaller().catch(() => null) : { kind: "owner" };
+            if (!caller) {
+              throw Object.assign(
+                new Error(`Review round cap for branch ${roundBranch} cannot be checked: the spawning agent could not be verified, so no Squad is counted and no grant is redeemed. Retry once the runner answers.`),
+                { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
+              );
+            }
             const callerId = caller?.kind === "agent" ? caller.id : "";
             const callerTeam = caller?.kind === "agent" ? (caller.team ? teamIdOf(caller.team, currentTeams()) : UNASSIGNED_TEAM_ID) : "";
             const roundScope = callerTeam

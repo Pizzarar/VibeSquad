@@ -72,7 +72,7 @@ function makeRoster(agents, timelines = {}) {
   };
 }
 
-function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false, mutate = (req) => req } = {}) {
+function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false, mutate = (req) => req, verify = async () => record } = {}) {
   resetLog();
   const cwd = customCwd ?? `/home/u/.vibesquad/worktrees/VibeSquad/${branch}`;
   const handlers = new Map();
@@ -93,7 +93,7 @@ function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false
   const backend = new RunnerBackend({
     client: {
       requireRunning: async () => { now += 10; },
-      verifyAgent: async () => record,
+      verifyAgent: (...a) => verify(...a),
       request: async (_m, _r, body) => { posts.push(body); return { id: `rn-spawn-${posts.length}` }; },
     },
     hooks: { before: (name, payload) => handlers.get(name)(payload) },
@@ -807,6 +807,29 @@ for (const [label, ans] of [["dismiss", { choice: "dismiss" }], ["an ordinary an
     assert.equal(posts.length, 0);
   });
 }
+
+test("Sol r3 M2: an agent caller whose lookup fails gets no Squad fallback from request labels/env; the Review is refused", async t => {
+  const decoy = (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane }, env: { ...req.env, VS_TEAM: "squad-b", VS_LANE: lane } });
+  // (A verifyAgent that throws already refuses earlier in createAgent; these are the lookups that return no matching record.)
+  for (const verify of [async () => null, async () => ({ ...lead, id: "rn-someone-else" })]) {
+    const { posts, spawnReview } = capRig(t, "unit-grant-unverified", lead, { mutate: decoy, verify });
+    await assert.rejects(() => spawnReview(), err => {
+      assert.equal(err.code, "REVIEW_ROUND_CAP", err.message);
+      assert.match(err.message, /could not be verified/);
+      return true;
+    });
+    assert.equal(posts.length, 0);
+  }
+});
+
+test("Sol r3 M2: the owner path (no agent caller) still counts in the request's Squad", async t => {
+  const { posts, spawnReview } = capRig(t, "unit-grant-owner-path", null);
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  const other = capRig(t, "unit-grant-owner-path-b", null, { mutate: (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane } }) });
+  await other.spawnReview();
+  assert.equal(other.posts.length, 1);
+  assert.equal(posts.length, 0);
+});
 
 test("Sol r2 M3: an unpinned Review naming a decoy Squad in labels/env is still capped by the caller's own Squad's FAILs", async t => {
   // The caller is verified in `team` (2 FAILs on the branch); its request names squad-b, where the branch has none.
