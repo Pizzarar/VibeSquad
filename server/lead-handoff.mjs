@@ -48,7 +48,7 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, normalizeProviderFamily, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
@@ -1049,7 +1049,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
   // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
-  const currentModel = auto || failover ? currentShippedLeadModel(profile) : "";
+  const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath }) : "";
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -1060,6 +1060,16 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     failover,
     auto,
   };
+}
+
+/** currentShippedLeadModel for a launch: a Claude Lead keeps its saved model (Opus 5.5) while the shipped one (Opus 5.6,
+ * 12-22 owner) is off / manual-only / unadvertised, so the upgrade never launches a model that cannot run.
+ * @param {{ name?: string, role?: string, provider?: string, model?: string, modeId?: string, thinkingOptionId?: string } | undefined} profile
+ * @param {{ profilesPath?: string }} [opts] */
+export function currentLeadModel(profile, opts = {}) {
+  const cur = currentShippedLeadModel(profile);
+  if (!cur || normalizeProviderFamily(profile?.provider) !== "claude") return cur;
+  return effectiveModelMode("claude", cur, opts) === "active" && availableSpawnModel("claude", cur, profile?.thinkingOptionId) !== null ? cur : "";
 }
 
 /** Successor label naming the profile a failed-over lead was meant to run; the next handoff resolves that one first. */

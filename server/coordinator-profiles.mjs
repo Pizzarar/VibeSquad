@@ -44,7 +44,8 @@ export function automaticPickLabels(picked, preferred) {
 
 /** idea-3109 r5 H1: models the shipped Lead profiles used to launch (by profile name). A saved copy still on one of them is a
  * legacy shipped record; migration only rewrites an unedited one, so an effort-only edit survives it. */
-const LEGACY_LEAD_MODELS = Object.freeze({ "lead - codex": ["gpt-6.3-astra"], "lead - gemini": ["gemini-4-hydrogen-medium"] });
+// 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): Lead - Claude shipped Opus 5.5 before Opus 5.6.
+const LEGACY_LEAD_MODELS = Object.freeze({ "lead - codex": ["gpt-6.3-astra"], "lead - gemini": ["gemini-4-hydrogen-medium"], "lead - claude": ["claude-opus-5-5"] });
 
 /** idea-3109 r5 H1: the shipped model an AUTOMATIC pick runs for a legacy shipped Lead profile (any effort), else "".
  * The caller keeps the saved effort and every other field; owner picks / custom profiles never call this.
