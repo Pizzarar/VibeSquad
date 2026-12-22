@@ -223,6 +223,8 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
 .shell-v2-build-node-lane { color: var(--build-tone); font-size: 10px; font-weight: 700; }
 .shell-v2-build-node-copy strong { margin-block-start: 3px; font-size: 12px; }
 .shell-v2-build-node-state { color: var(--build-tone); font-size: 10px; font-weight: 700; }
+/* Gated is state text, not a tag: no weight, fill or border, so it never reads as the retired gated pill. */
+.shell-v2-build-flow > li[data-state="gated"] .shell-v2-build-node-state { font-weight: 400; background: none; border: 0; padding: 0; border-radius: 0; text-transform: none; }
 .shell-v2-build-flow-empty {
   display: flex;
   align-items: center;

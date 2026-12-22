@@ -281,24 +281,21 @@ test("Build quiet state is loud, needs-you auto-hides, and a failed status never
 
     failStatus = true;
     await page.reload();
-    await presence.getByText("Build status unavailable", { exact: true }).waitFor();
+    await presence.getByText("Status unknown", { exact: true }).waitFor();
     assert.equal(await presence.getAttribute("data-quiet"), null);
     assert.equal(await presence.getByText("0 building · lanes idle", { exact: true }).count(), 0);
-    const retryRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/__vibesquad/scheduler/status");
-    await page.getByTestId("shell-v2-build-timeline").getByRole("button", { name: "Retry", exact: true }).click();
-    await retryRequest;
+    // One Retry only (the header's): the Build flow card has none.
+    assert.equal(await page.getByTestId("shell-v2-build-timeline").getByRole("button", { name: "Retry", exact: true }).count(), 0);
 
     // A decision can still populate the flow when the scheduler is unavailable.
     decisions = [decision];
     await page.reload();
     const timeline = page.getByTestId("shell-v2-build-timeline");
     await timeline.getByTestId("shell-v2-build-node-gated").waitFor();
-    await presence.getByText("Build status unavailable", { exact: true }).waitFor();
-    const retry = timeline.locator("header").getByRole("button", { name: "Retry", exact: true });
-    assert.equal(await timeline.getByRole("button", { name: "Retry", exact: true }).count(), 1);
+    await presence.getByText("Status unknown", { exact: true }).waitFor();
+    assert.equal(await timeline.getByRole("button", { name: "Retry", exact: true }).count(), 0);
     failStatus = false;
-    await retry.click();
+    await page.reload();
     await presence.getByText("Runner status unknown", { exact: true }).waitFor();
-    assert.equal(await retry.count(), 0);
   });
 });

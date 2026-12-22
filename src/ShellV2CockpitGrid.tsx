@@ -15,6 +15,8 @@ type CockpitCenterProps = {
   projectId: string;
   owner: boolean;
   status: SchedulerStatus | null;
+  /** Last scheduler read failed (the status is the retained, stale one). */
+  error?: boolean;
   work: SchedulerWork | null;
   selectedLaneId?: string | null;
   lanes: readonly { id: string; name: string }[];
@@ -29,12 +31,14 @@ function BuildOverview({ model, projectId, onOpenLane }: {
   projectId: string;
   onOpenLane: (projectId: string, laneId: string) => void;
 }) {
+  // Agents run (roster) while no scheduled slice is active or ready: say "idle work · N agents running", never "Active / Ready 0".
+  const idleWithAgents = model.slices.length === 0 && model.running > 0;
   return <div className="shell-v2-build-overview" data-testid="shell-v2-build-overview" aria-label="Build overview">
 
     <section className="shell-v2-build-slices" aria-labelledby="shell-v2-build-slices-title">
       <header>
-        <h2 id="shell-v2-build-slices-title">Active / Ready</h2>
-        <span className="shell-v2-build-count">{model.slices.length}</span>
+        <h2 id="shell-v2-build-slices-title">{idleWithAgents ? "Idle work" : "Active / Ready"}</h2>
+        {!idleWithAgents && <span className="shell-v2-build-count">{model.slices.length}</span>}
       </header>
       {model.slices.length ? <ul>
         {model.slices.map(slice => <li key={slice.id} data-state={slice.state}>
@@ -44,7 +48,9 @@ function BuildOverview({ model, projectId, onOpenLane }: {
             <span className="shell-v2-build-slice-state">{slice.label}</span>
           </button>
         </li>)}
-      </ul> : <p className="shell-v2-build-empty">Nothing active or ready.</p>}
+      </ul> : <p className="shell-v2-build-empty">{idleWithAgents
+        ? `Nothing scheduled · ${model.running} ${model.running === 1 ? "agent" : "agents"} running`
+        : model.loading ? "Status unknown: no active or ready work to show." : "Nothing active or ready."}</p>}
     </section>
 
     <details className="shell-v2-build-shipped" data-testid="shell-v2-build-shipped">

@@ -50,6 +50,8 @@ type ModelInput = {
   projectId: string;
   owner: boolean;
   status: SchedulerStatus | null;
+  /** The last scheduler read failed: the retained snapshot is stale, so it makes no live claim. */
+  error?: boolean;
   lanes: readonly Lane[];
   proposal?: ProposedSlot;
 };
@@ -125,7 +127,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   const laneName = (id: string) => names.get(id.toLowerCase()) || id;
   const work = (status?.work ?? []).filter(item => item.project.toLowerCase() === project && visible(item.lane));
   // No scheduler snapshot (status unavailable) is as stale as a down link: neither may claim "Building".
-  const isLive = link === "up" && !!status;
+  const isLive = link === "up" && !!status && !input.error;
   const nodes: BuildFlowNode[] = [];
   const shipped: BuildFlowNode[] = [];
   const needs: BuildNeed[] = [];
@@ -226,7 +228,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
     needs,
     building: activeWorkLanes.size,
     running: isLive ? view?.running ?? 0 : 0,
-    loading: !status,
+    loading: !status || !!input.error,
     link,
   };
 }
@@ -270,9 +272,12 @@ function flowTiles(nodes: readonly BuildFlowNode[]): FlowTile[] {
   return tiles.map(tile => tile.kind === "overflow" ? { ...tile, count: overflow } : tile);
 }
 
-export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpenDecide }: {
+/** Scheduler snapshot missing or errored with the link up: no "building" claim, retained lanes are labelled last known. */
+export const statusUnknownCopy = (lanes: number) => lanes > 0 ? `Status unknown · last known: ${lanes} ${lanes === 1 ? "lane" : "lanes"}` : "Status unknown";
+
+export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
   model: BuildPageModel;
-  onRefresh: () => void;
+  onRefresh?: () => void;
   onOpenLane: (laneId: string) => void;
   onOpenDecide?: () => void;
 }) {
@@ -309,10 +314,9 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
           data-offline={stale || undefined} data-warn={model.loading || stale || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
-          <strong>{model.loading ? "Build status unavailable" : stale ? lastKnownCopy(link, lanesClaim.lastKnown) : runningCopy(lanesBuilding, runningNow)}</strong>
+          <strong>{model.loading ? statusUnknownCopy(model.building) : stale ? lastKnownCopy(link, lanesClaim.lastKnown) : runningCopy(lanesBuilding, runningNow)}</strong>
           {!model.loading && !stale && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
-        {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
       </div>
     </header>
     {model.nodes.length ? <ol ref={flowRef} className="shell-v2-build-flow" aria-label="Gated, active and queued slices">

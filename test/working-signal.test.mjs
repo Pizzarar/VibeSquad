@@ -115,6 +115,8 @@ test("three placements animate with running agents, go still under reduced motio
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
         initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.timeline.view.v1","waves");localStorage.setItem("vs.theme","${theme}")`,
         defaultTimeout: 10_000,
+        // A fresh scheduler snapshot: without one the header says "Status unknown" and makes no live claim.
+        routeHandlers: [["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: { vibesquad: { waveNumber: 3 } }, work: [] } })]],
       });
       await page.getByTestId("shell-v2-timeline").waitFor();
       const rail = page.getByTestId("rail-working-signal").first();
