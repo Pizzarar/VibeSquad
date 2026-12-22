@@ -2671,7 +2671,7 @@ export function BoringDecisionDesk({
       >
         <div className="boring-decision-section-head">
           <h2 className="boring-decision-section-title">Live Status</h2>
-          <span className="boring-decision-section-meta">{statusGroups.reduce((n, g) => n + g.lanes.length, 0)} {statusGroups.reduce((n, g) => n + g.lanes.length, 0) === 1 ? "lane" : "lanes"}</span>
+          {(() => { const total = statusGroups.reduce((n, g) => n + g.lanes.length, 0); return <span className="boring-decision-section-meta">{total} {total === 1 ? "lane" : "lanes"}</span>; })()}
         </div>
         <div className="boring-decision-strip-groups">
           {stripGroups.map((g) => (

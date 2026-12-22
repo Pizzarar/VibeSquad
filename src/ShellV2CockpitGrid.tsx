@@ -38,10 +38,10 @@ function BuildOverview({ model, projectId, onOpenLane }: {
     <section className="shell-v2-build-slices" aria-labelledby="shell-v2-build-slices-title">
       <header>
         <h2 id="shell-v2-build-slices-title">{idleWithAgents ? "Idle work" : "Active / Ready"}</h2>
-        {!idleWithAgents && <span className="shell-v2-build-count" data-testid="shell-v2-build-slices-count" title={model.unknown ? "Status unknown" : undefined} data-unknown={model.unknown || undefined}>{model.unknown ? "—" : model.slices.length}</span>}
+        {!idleWithAgents && <span className="shell-v2-build-count" data-testid="shell-v2-build-slices-count" title={model.unknown ? "Status unknown" : undefined} data-unknown={model.unknown || undefined}>{model.unknown ? "— unknown" : model.slices.length}</span>}
       </header>
       {model.slices.length ? <ul>
-        {model.slices.map(slice => <li key={slice.id} data-state={slice.state}>
+        {model.slices.map(slice => <li key={slice.id} data-state={slice.state} data-unknown={model.unknown || undefined}>
           <button type="button" title={`${slice.laneName} · ${slice.title}`} onClick={() => onOpenLane(projectId, slice.laneId)}>
             <span className="shell-v2-build-slice-dot" aria-hidden="true" />
             <span className="shell-v2-build-slice-copy"><b>{slice.laneName}</b><span>{slice.title}</span></span>

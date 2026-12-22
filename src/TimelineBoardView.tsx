@@ -158,10 +158,10 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
           ...(notes.hiddenAgents ? [`${notes.visibleLanes} in visible lanes · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
         : [`${notes.needYou} need you`, ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
-    { bucket: "coming", note: fs.waiting ? ["loading"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
+    { bucket: "coming", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
         : board.totals.coming === 0 ? ["none queued yet"] : [`${notes.awaitingOk} need your OK`, ...(fs.known.coming ? [] : [partialTag])] },
   ];
-  const dash = (bucket: BoardBucket) => fs.waiting || (bucket === "active" && !live) || (!fs.known[bucket] && count(bucket) === 0);
+  const dash = (bucket: BoardBucket) => fs.waiting || ((bucket === "active" || bucket === "coming") && !live) || (!fs.known[bucket] && count(bucket) === 0);
   const allKnown = fs.known.active && fs.known.blocked && fs.known.coming;
   return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board" data-filter={filter ?? undefined}>
     <div className="tb-counts" role="group" aria-label="Filter by status">
@@ -169,7 +169,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       {tiles.map(({ bucket, note, warn }) => {
         const noteText = note.join(" · ");
         const label = BUCKET_LABEL[bucket];
-        return <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} aria-pressed={filter === bucket}
+        return <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} data-unknown={(bucket === "active" || bucket === "coming") && !live ? true : undefined} aria-pressed={filter === bucket}
           title={`${dash(bucket) ? "—" : count(bucket)} ${label.toLowerCase()} · ${noteText}${warn ? ` · ${warn}` : ""}. ${filter === bucket ? "Click to show everything." : `Show only ${label}.`}`}
           onClick={() => onFilter(filter === bucket ? null : bucket)}>
           <b>{dash(bucket) ? "—" : count(bucket)}</b><span>{label}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>
