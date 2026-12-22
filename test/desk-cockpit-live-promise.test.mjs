@@ -286,7 +286,7 @@ test("clicking an exploring card toggles aria-pressed with a controlled selectio
   const ShellV2PromiseTrack = await loadPromiseTrack();
   let selected = null;
   const renderCard = () => {
-    const track = ShellV2PromiseTrack({
+    const track = ShellV2PromiseTrack({ exploringExpanded: true,
       owner: true, project: null, pending: { rows: [] }, feed: { status: { work: [{ workId: "job", project: "studio", lane: "build", state: "queued" }], projects: {} } },
       stages: { studio: { art: { stage: "exploring" } } }, laneLabel: () => "Art",
       selected, setSelected: id => { selected = id; },
@@ -328,7 +328,7 @@ test("live activity is project-scoped and yields to scheduled or pending slots",
       elsewhere: [{ lane: "build", ts: "2026-12-20T17:13:00Z", text: "Other project activity" }],
     },
   };
-  const render = overrides => renderToStaticMarkup(ShellV2PromiseTrack({ ...props, ...overrides }));
+  const render = overrides => renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true, ...props, ...overrides }));
   const live = render();
   assert.match(live, /Lead 9 · Ship preview/);
   assert.match(live, /Push approval needed/);
@@ -354,7 +354,7 @@ test("live activity is project-scoped and yields to scheduled or pending slots",
 test("live activity matches the latest lane log under its registered @code", async () => {
   const ShellV2PromiseTrack = await loadPromiseTrack();
   const lane = { id: "build", aliases: ["builder"], code: "@bld" };
-  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     owner: true, project: null, pending: { rows: [] }, feed: {}, laneLabel: () => "Build",
     awakeViews: [{ team: { id: "studio", lanes: [lane] }, lanes: [{ lane: { id: lane.id }, members: [] }] }],
     projectLogs: { studio: [
@@ -385,7 +385,7 @@ test("live lane with 0 workers shows inspector, error details, and Open lane lin
     projectLogs: {},
   };
   // Note: when project is set, liveLaneRows reads from views (useSyncExternalStore), so test with project: null & awakeViews
-  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ ...props, project: null, projectLabel: id => id }));
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true, ...props, project: null, projectLabel: id => id }));
   assert.match(markup, /data-testid="shell-v2-live-lane-inspector"/);
   assert.match(markup, /Worker 7: Timed out waiting on build/);
   assert.match(markup, /Status: Error.*0 workers in flight/);
@@ -403,13 +403,13 @@ test("live lane with 0 workers shows inspector, error details, and Open lane lin
     if (kids !== undefined) for (const child of Children.toArray(kids)) hits.push(...findNodes(child, pred));
     return hits;
   };
-  const tree = ShellV2PromiseTrack({ ...props, project: null, projectLabel: id => id });
+  const tree = ShellV2PromiseTrack({ exploringExpanded: true, ...props, project: null, projectLabel: id => id });
   const openLink = findNodes(tree, node => node.props?.["data-testid"] === "shell-v2-live-lane-open")[0];
   assert.ok(openLink);
   openLink.props.onClick({ preventDefault: () => {} });
   assert.deepEqual(opened, [["studio", "bk-a-t2"]]);
 
-  const hiddenOpen = renderToStaticMarkup(ShellV2PromiseTrack({
+  const hiddenOpen = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     ...props, project: null, projectLabel: id => id, canOpenLane: () => false,
   }));
   assert.doesNotMatch(hiddenOpen, /data-testid="shell-v2-live-lane-open"/);
@@ -420,7 +420,7 @@ test("live lane deduplicates identical blocker reason and error lines", async ()
   const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
   const key = exploringLaneKey("studio", "bk-a-t2");
   for (const reason of ["Timed out", "Worker 7: Timed out"]) {
-    const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
       owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
       laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
       awakeViews: [{
@@ -446,7 +446,7 @@ test("M1: error deduplication only suppresses blockers on the same agent, preser
   const ShellV2PromiseTrack = await loadPromiseTrack();
   const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
   const key = exploringLaneKey("studio", "bk-a-t2");
-  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
     laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
     awakeViews: [{
@@ -468,7 +468,7 @@ test("M1: error deduplication only suppresses blockers on the same agent, preser
 test("M2: hub lane Open lane link emits a slot URL that lands on the hub instead of ?lane=<hub-id>", async () => {
   const ShellV2PromiseTrack = await loadPromiseTrack();
   const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
-  const riffMarkup = renderToStaticMarkup(ShellV2PromiseTrack({
+  const riffMarkup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
     laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", "studio"), setSelected: () => {},
     onOpenLane: () => {},
@@ -481,7 +481,7 @@ test("M2: hub lane Open lane link emits a slot URL that lands on the hub instead
   assert.match(riffMarkup, /data-testid="shell-v2-live-lane-open"[^>]*href="\?team=studio&amp;slot=riffbot"/);
 
   const lead = { kind: "lead", agent: { id: "ov-1", title: "Overlord", status: "idle" } };
-  const overlordMarkup = renderToStaticMarkup(ShellV2PromiseTrack({
+  const overlordMarkup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
     laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", "hub"), setSelected: () => {},
     onOpenLane: () => {},
@@ -505,7 +505,7 @@ test("r5 M1: visible Bugs lane Open lane link emits ?slot=bugs instead of ?lane=
     [{ id: "studio", quickLanes: { bugs: "triage" }, lanes: [{ id: "triage", name: "Bugs" }] }, "triage"],
     [{ id: "studio", lanes: [{ id: "bug", name: "Bugs", standing: true }] }, "bug"],
   ]) {
-    const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
       owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
       laneLabel: (_p, l) => l, projectLabel: id => id, selected: exploringLaneKey("studio", laneId), setSelected: () => {},
       onOpenLane: () => {},
@@ -520,7 +520,7 @@ test("r5 M2: same-name error agents keep separate rows and suffix-matching block
   const ShellV2PromiseTrack = await loadPromiseTrack();
   const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
   const key = exploringLaneKey("studio", "bk-a-t2");
-  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     owner: true, project: null, pending: { rows: [] }, feed: { status: { projects: {}, work: [] } },
     laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
     awakeViews: [{
@@ -547,11 +547,11 @@ test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/
     awakeViews: [{ team: { id: "studio", lanes: [{ id: "build" }] }, lanes: [{ lane: { id: "build" }, members: [] }] }],
     projectLogs: {},
   };
-  const noData = renderToStaticMarkup(ShellV2PromiseTrack({ ...baseProps, feed: { status: { projects: {}, work: [] } } }));
+  const noData = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true, ...baseProps, feed: { status: { projects: {}, work: [] } } }));
   assert.doesNotMatch(noData, /shell-v2-track-spend/);
   assert.doesNotMatch(noData, /Per-agent spend unavailable/);
 
-  const withSlots = renderToStaticMarkup(ShellV2PromiseTrack({
+  const withSlots = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     ...baseProps,
     feed: { status: { projects: {}, work: [{ workId: "w1", project: "studio", lane: "build", state: "queued" }] } },
   }));
@@ -563,7 +563,7 @@ test("empty Promise Today/Spend footer hides when 0 Promises exist and no Today/
 
 test("track footer shows only the Today and Spend numbers the feed really has", async () => {
   const ShellV2PromiseTrack = await loadPromiseTrack();
-  const markup = renderToStaticMarkup(ShellV2PromiseTrack({
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true,
     owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] },
     laneLabel: (_p, l) => l, projectLabel: id => id,
     awakeViews: [{ team: { id: "studio", lanes: [{ id: "build" }] }, lanes: [{ lane: { id: "build" }, members: [] }] }],
@@ -598,7 +598,7 @@ test("a selected existing lane keeps its Exploring row (idle) when stages are un
   assert.deepEqual(exploringLanes(status, "studio", null, []), [], "no stages and no live work: no row without a selection");
   assert.deepEqual(exploringLanes(status, "studio", null, [], { projectId: "studio", laneId: "wiki" }),
     [{ projectId: "studio", laneId: "wiki", stage: "unknown", state: "Idle" }]);
-  const props = key => ({
+  const props = key => ({ exploringExpanded: true,
     owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] }, feed: { status }, stages: null,
     laneLabel: (_p, l) => l, projectLabel: id => id, selected: key, setSelected: () => {},
     awakeViews: [], projectLogs: {},
@@ -629,6 +629,7 @@ test("original fix 2 in the browser: a selected Exploring lane whose stage goes 
         ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
       ],
     });
+    await page.getByTestId("shell-v2-track").getByRole("button", { name: /^Exploring · \d+/ }).click();
     const card = page.getByTestId("shell-v2-track").locator(".shell-v2-exploring-card", { hasText: "Explore lane 0" });
     await card.click();
     assert.equal(await card.getAttribute("aria-pressed"), "true");
@@ -645,6 +646,7 @@ test("original fix 2 in the browser: a selected Exploring lane whose stage goes 
 
 const trackViews = ids => [{ team: { id: "studio", lanes: ids.map(id => ({ id })) }, lanes: ids.map(id => ({ lane: { id }, members: [] })) }];
 const trackProps = (selected, stages, status) => ({
+  exploringExpanded: true,
   owner: true, project: { id: "studio", name: "Studio" }, pending: { rows: [] }, stages, laneLabel: (_p, l) => l, projectLabel: id => id,
   selected, setSelected: () => {}, awakeViews: [], projectLogs: {},
   feed: { status: status ?? { projects: {}, work: [{ workId: "w1", project: "studio", lane: "build", state: "queued" }] } },
@@ -679,7 +681,7 @@ test("M3: a lane the registry marks removed or hidden gets no stage-derived row;
 
 test("L1: known footer numbers (a zero, a cap) show even when the track has no rows", async () => {
   const ShellV2PromiseTrack = await loadPromiseTrack();
-  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ ...trackProps(null, null, { projects: { studio: { today: { landed: 0 }, spendingLimit: { maxUsd: 25 } } }, work: [] }) }));
+  const markup = renderToStaticMarkup(ShellV2PromiseTrack({ exploringExpanded: true, ...trackProps(null, null, { projects: { studio: { today: { landed: 0 }, spendingLimit: { maxUsd: 25 } } }, work: [] }) }));
   const footer = markup.slice(markup.indexOf("shell-v2-track-spend"));
   assert.ok(markup.includes("shell-v2-track-spend"), "footer present with no rows");
   assert.match(footer, /data-metric="Landed"[^>]*><span>Landed<\/span><b>0<\/b>/);

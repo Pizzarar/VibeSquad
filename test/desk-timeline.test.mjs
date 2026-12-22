@@ -1032,6 +1032,7 @@ test("R6: Exploring lists Needs you, then Running, then passive rows; +N more is
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1440, height: 900 } }, initScript: boardInit(), routeHandlers: routes, defaultTimeout: 8000 });
+    await page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
     const list = page.getByRole("region", { name: "Exploring" });
     const more = list.getByRole("button", { name: /^\+\d+ more$/ });
     await more.waitFor();
@@ -1153,6 +1154,7 @@ test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: 
     await com.page.screenshot({ path: out("coming-filter-840-light.png"), animations: "disabled" });
     const ex = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" }, initScript: boardInit(), routeHandlers: expRoutes, defaultTimeout: 8000 });
+    await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
     await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^\+\d+ more$/ }).waitFor();
     await ex.page.screenshot({ path: out("exploring-overflow-1440-dark.png"), animations: "disabled" });
     const f = await openBoard(openPage, baseUrl, { routes: down, viewport: { width: 1440, height: 900 }, theme: "dark" });

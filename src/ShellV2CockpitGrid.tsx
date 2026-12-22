@@ -84,7 +84,8 @@ function BuildOverview({ model, projectId, onOpenLane }: {
   </div>;
 }
 
-export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: CockpitCenterProps & {
+export function ShellV2CockpitGrid({ rail, track, right, station, stationId, ...center }: CockpitCenterProps & {
+  stationId?: string;
   rail: ReactNode;
   track: ReactNode;
   right: ReactNode;
@@ -92,18 +93,20 @@ export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: C
 }) {
   const model = useBuildPageModel(center);
   const build = !station;
+  // One predicate: the Promise track (and its splitter) shows on non-Timeline stations only. Undo: `const showTrack = !build;`
+  const showTrack = !build && stationId !== "timeline";
   const gridRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
     toggle?.setAttribute("aria-label", build ? `Needs you and ${toggle.getAttribute("data-chat-label") ?? "Overlord chat"}` : "Needs you, Bugs and Overlord");
   });
   const onOpenDecide = openDirectionQueue;
-  const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, !build);
+  const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, showTrack);
   const needs = useMemo(() => ({ extra: model.needs.filter(need => !isDecisionDeskNeed(need)), onOpen: onOpenDecide }), [model.needs]);
   return <CockpitNeedsContext.Provider value={needs}>
-  <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
+  <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined} data-no-track={(!build && !showTrack) || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
-    {station ? <>{track}{trackSplitter}</> : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
+    {showTrack ? <>{track}{trackSplitter}</> : station ? null : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
       onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
     <div className="shell-v2-cockpit-center">
       {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}
