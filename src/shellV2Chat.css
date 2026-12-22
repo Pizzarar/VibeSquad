@@ -165,6 +165,10 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool 
   white-space: nowrap;
 }
 
+.shell-v2-right-chat .timeline .shell-v2-chat-tool > summary > .tl-tool-clock {
+  flex: none; /* a long tool name is cut, never the clock */
+}
+
 .shell-v2-right-chat .shell-v2-chat-tool > summary::before {
   content: "▸ ";
 }
