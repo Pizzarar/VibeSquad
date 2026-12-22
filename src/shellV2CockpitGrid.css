@@ -127,6 +127,13 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
   background: currentColor;
   box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
 }
+/* Link down or no snapshot: a warning, never the green "building" look. */
+.shell-v2-build-presence[data-warn] {
+  border-color: var(--build-gated);
+  background: color-mix(in srgb, var(--build-gated) 13%, var(--surface-1));
+  color: var(--build-gated);
+}
+.shell-v2-build-flow > li[data-stale] { --build-tone: var(--text-3); }
 .shell-v2-build-presence[data-quiet] {
   min-height: 36px;
   border: 2px solid var(--build-quiet);

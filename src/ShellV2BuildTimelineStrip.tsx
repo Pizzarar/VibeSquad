@@ -124,7 +124,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   const { names, visible } = laneDefinitions(view, lanes);
   const laneName = (id: string) => names.get(id.toLowerCase()) || id;
   const work = (status?.work ?? []).filter(item => item.project.toLowerCase() === project && visible(item.lane));
-  const isLive = link === "up";
+  // No scheduler snapshot (status unavailable) is as stale as a down link: neither may claim "Building".
+  const isLive = link === "up" && !!status;
   const nodes: BuildFlowNode[] = [];
   const shipped: BuildFlowNode[] = [];
   const needs: BuildNeed[] = [];
@@ -133,7 +134,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
 
   for (const item of work) {
     const node = makeNode(item, laneName(item.lane));
-    if (!isLive && node.state === "active") node.label = "Last known: Building";
+    if (!isLive && node.state === "active") node.label = "Status unknown";
     if (item.state === "done") {
       shipped.push(node);
       continue;
@@ -273,10 +274,9 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
   model: BuildPageModel;
   onRefresh: () => void;
   onOpenLane: (laneId: string) => void;
-  onOpenDecide: () => void;
+  onOpenDecide?: () => void;
 }) {
   const flowRef = useRef<HTMLOListElement>(null);
-  const gatedCount = model.nodes.filter(node => node.state === "gated").length;
   const tiles = flowTiles(model.nodes);
   const link = useRunnerLink();
   const runningNow = liveRunning(model.running, link);
@@ -306,15 +306,12 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
       <h2>Build flow</h2>
       <div className="shell-v2-build-status-actions">
         <div className="shell-v2-build-presence" data-quiet={!model.loading && !stale && lanesBuilding === 0 && runningNow === 0 || undefined}
-          data-offline={stale || undefined}
+          data-offline={stale || undefined} data-warn={model.loading || stale || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
           <strong>{model.loading ? "Build status unavailable" : stale ? lastKnownCopy(link, lanesClaim.lastKnown) : runningCopy(lanesBuilding, runningNow)}</strong>
           {!model.loading && !stale && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
-        {gatedCount > 0 && <button type="button" className="shell-v2-build-gated-chip" onClick={onOpenDecide}>
-          <UtilityIcon kind="warn" /> {gatedCount} gated <span aria-hidden="true">→</span> Needs you
-        </button>}
         {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
       </div>
     </header>
@@ -332,11 +329,11 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
         }
         const { node } = tile;
         const rail = railOwnsNode(node);
-                return <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
+                return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
         <button type="button" title={rail ? `${node.laneName} · ${node.title} — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
           aria-label={rail ? `${node.laneName} · ${node.title} · Gated — open in the right rail`
             : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Needs you` : `${node.laneName} · ${node.title} · ${node.label}`}
-          onClick={() => rail ? revealRailNeedsYou(railRowId(node.id)) : node.state === "gated" ? onOpenDecide() : onOpenLane(node.laneId)}>
+          onClick={() => rail ? revealRailNeedsYou(railRowId(node.id)) : node.state === "gated" ? revealRailNeedsYou() : onOpenLane(node.laneId)}>
           {node.state === "gated" ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">
             <span className="shell-v2-build-node-lane">{node.laneName}</span>

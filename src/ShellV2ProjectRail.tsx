@@ -354,6 +354,19 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
       </dialog>}
       {cockpit ? <>
         <details ref={phoneHint} className="shell-v2-rail-plus"
+          onToggle={event => {
+            // With many projects the "+" sits low: open upward when the menu would run off the bottom, and cap its height to what fits.
+            const details = event.currentTarget;
+            const menu = details.querySelector<HTMLElement>(".shell-v2-rail-plus-menu");
+            if (!details.open || !menu) return;
+            menu.style.maxHeight = "";
+            menu.removeAttribute("data-flip");
+            const anchor = details.getBoundingClientRect();
+            const room = window.innerHeight - anchor.top - 8;
+            const flip = menu.scrollHeight > room && anchor.bottom > room;
+            if (flip) menu.setAttribute("data-flip", "up");
+            menu.style.maxHeight = `${Math.max(120, Math.floor(flip ? anchor.bottom - 8 : room))}px`;
+          }}
           onBlur={event => {
             if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
           }}

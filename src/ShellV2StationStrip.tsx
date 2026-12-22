@@ -63,7 +63,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState("");
-  const orderedIds = reconcileStationOrder(order, defaultStationOrder);
+  // Cockpit: the right rail's Needs you is the only place to see or answer asks, so there is no Direction tab or panel.
+  const orderedIds = reconcileStationOrder(order, defaultStationOrder).filter(id => !(cockpit && id === "direction"));
   const orderedTabs = orderedIds.map(id => stationTabs.find(item => item.id === id)!).filter(Boolean);
   const groups = cockpit ? splitCockpitOrder(orderedIds) : { primary: orderedIds, more: [] as string[] };
   const tabsOf = (ids: string[]) => ids.map(id => orderedTabs.find(item => item.id === id)!).filter(Boolean);
@@ -104,10 +105,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
   if (selection && selection.routeId !== routeId) setSelection(undefined);
   useLayoutEffect(() => {
-    if (!directionRequested || !direction.canDecide) return;
+    if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
     onDirectionOpened();
-  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened]);
+  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
   const [host, setHost] = useState<Element | null>(null);
   const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
   const tab = orderedTabs.find(item => item.id === selected) ?? stationTabs[0];

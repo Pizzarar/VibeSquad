@@ -395,7 +395,10 @@ html[data-vibe="boring"] .shell-v2-rail-plus-menu {
   border-radius: 8px;
   background: var(--rail-canvas);
   box-shadow: 0 8px 24px rgb(0 0 0 / 40%);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
+html[data-vibe="boring"] .shell-v2-rail-plus-menu[data-flip="up"] { inset: auto auto 0 calc(100% + 8px); }
 html[data-vibe="boring"] .shell-v2-rail-plus-menu button {
   min-height: 30px;
   padding: 0 10px;

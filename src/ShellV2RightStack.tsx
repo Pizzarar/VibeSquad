@@ -348,6 +348,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const [chatDecisions, setChatDecisions] = useState<{ agentId: string; offers: ChatDecisionState[] }>();
   const { extra: extraNeeds, onOpen: openExtraNeed, openAttention, onOpenLane: openNeedLane, proposal, onRefresh, cockpit, more } = useContext(CockpitNeedsContext);
   const [moreOpen, setMoreOpen] = useState(false);
+  // At 0 asks the chip is the way in to Done recently / history: it reopens the collapsed column with More open.
+  const [zeroOpen, setZeroOpen] = useState(false);
   const [allScope, setAllScope] = useState(false);
   const [approving, setApproving] = useState(false);
   const [needsExpanded, setNeedsExpanded] = useState(false);
@@ -418,7 +420,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const extraTip = otherCards.length ? ` plus ${otherCards.length} more Needs you row${otherCards.length === 1 ? "" : "s"} (attention, blocked, proposals)` : "";
   const showNeeds = needsOpen ?? (decisionCount > 0 || !!sweepResult || !!catchUpResult);
   // Cockpit: no asks anywhere means no Needs-you column, only the header chip.
-  const collapsed = cockpit === true && decisionCount === 0 && !refreshError;
+  const collapsed = cockpit === true && decisionCount === 0 && !refreshError && !zeroOpen;
   useEffect(() => {
     if (!cockpit || !canDecide) return publishNeedsChip(null);
     publishNeedsChip({ count: decisionCount, hidden: scopeAll ? 0 : hiddenAsks });
@@ -431,10 +433,10 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     return () => publishRailNeeds(null);
   }, [canDecide, projectId, decisionCount]);
   useEffect(() => {
-    const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); };
+    const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); if (decisionCount === 0 && hiddenAsks === 0) { setZeroOpen(true); setMoreOpen(true); } };
     window.addEventListener(NEEDS_CHIP_OPEN_EVENT, open);
     return () => window.removeEventListener(NEEDS_CHIP_OPEN_EVENT, open);
-  }, [hiddenAsks]);
+  }, [hiddenAsks, decisionCount]);
   const [showAll, setShowAll] = useState(false);
   const focusNew = useRef<string | null>(null);
   // One click reveals every decision past the limit and moves focus to the first newly shown row.

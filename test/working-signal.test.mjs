@@ -86,11 +86,19 @@ test("M2: runner offline -> Build flow has no live claim; scheduler state is las
     const m = modelFor(input, view, [], [], link);
     assert.equal(m.running, 0, link);
     assert.ok(!m.nodes.some(n => /in flight/.test(n.title)), `${link}: no cached-roster card`);
-    assert.deepEqual(m.nodes.filter(n => n.state === "active").map(n => n.label), ["Last known: Building"], link);
+    assert.deepEqual(m.nodes.filter(n => n.state === "active").map(n => n.label), ["Status unknown"], link);
     assert.match(lastKnownCopy(link, m.building), /last known: 1 lane building/);
     assert.doesNotMatch(lastKnownCopy(link, m.building), /agents? running|^1 lane building/);
   }
   assert.equal(lastKnownCopy("down", 0), "Runner offline");
+});
+
+test("no scheduler snapshot (status unavailable) makes no Building claim, even with the link up", async () => {
+  const { modelFor } = await loadStrip();
+  const view = { running: 2, team: { id: "p", lanes: [] }, lanes: [{ lane: { id: "b" }, members: [{ kind: "worker", agent: { status: "running" } }] }] };
+  const m = modelFor({ projectId: "p", owner: true, status: undefined, lanes: [{ id: "b", name: "B" }] }, view, [], [], "up");
+  assert.equal(m.loading, true);
+  assert.ok(!m.nodes.some(n => n.label === "Building" || /in flight/.test(n.title)), "no Building card");
 });
 
 const pw = resolvePlaywright({ npx: false });
@@ -123,24 +131,10 @@ test("three placements animate with running agents, go still under reduced motio
         assert.equal(await el.locator("> i").evaluate(e => getComputedStyle(e).animationName), "none");
       }
       assert.match(await header.textContent(), /Running/);
-      // M1: the rail label sits in the tile's text flow, clear of the icon and a two-digit Needs-you badge.
+      // Cockpit rail polish: round initials badges carry no text label; the live marker alone says Running (label stays in the DOM, hidden).
       const label = page.getByTestId("rail-working-label").first();
-      await label.waitFor();
-      const box = await page.evaluate(() => {
-        const btn = document.querySelector('[data-rail-project] [data-testid="rail-working-label"]').closest("[data-rail-project]");
-        const wrap = btn.querySelector(".shell-v2-rail-icon-wrap");
-        let badge = wrap.querySelector(".shell-v2-rail-badge");
-        if (!badge) { badge = document.createElement("span"); badge.className = "shell-v2-rail-badge"; wrap.append(badge); }
-        badge.textContent = "14";
-        const r = e => { const b = e.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom }; };
-        const lab = btn.querySelector('[data-testid="rail-working-label"]');
-        return { label: r(lab), badge: r(badge), icon: r(btn.querySelector(".shell-v2-rail-icon")), dot: r(btn.querySelector(".shell-v2-rail-working")), btn: r(btn), clipped: lab.scrollWidth > lab.clientWidth };
-      });
-      const hit = (a, b) => a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t;
-      assert.ok(!hit(box.label, box.badge), `${theme}: label overlaps badge`);
-      assert.ok(!hit(box.label, box.icon), `${theme}: label overlaps icon`);
-      assert.ok(!hit(box.dot, box.badge), `${theme}: live marker overlaps badge`);
-      assert.ok(box.label.l >= box.btn.l - 1 && box.label.r <= box.btn.r + 1 && !box.clipped, `${theme}: label clipped by the rail`);
+      await label.waitFor({ state: "attached" });
+      assert.equal(await label.isVisible(), false, `${theme}: the cockpit rail shows no label`);
       await page.screenshot({ path: join(OUT, "r3", `rail-label-1440-${theme}.png`), clip: { x: 0, y: 0, width: 120, height: 400 } });
       await page.screenshot({ path: join(OUT, `signal-1440-${theme}-reduced.png`) });
     }

@@ -24,7 +24,8 @@ export function ShellV2NeedsChip() {
   if (!chip) return null;
   const total = chip.count + chip.hidden;
   const label = <>Needs you · <b data-testid="needs-chip-count">{chip.count}</b>{chip.hidden > 0 && <span className="shell-v2-needs-chip-hidden"> +{chip.hidden} other</span>}</>;
-  if (total === 0) return <span className="shell-v2-needs-chip" data-testid="shell-v2-needs-chip" data-empty="true" title="Nothing needs you in any project">{label}</span>;
+  if (total === 0) return <button type="button" className="shell-v2-needs-chip" data-testid="shell-v2-needs-chip" data-empty="true"
+    title="Nothing needs you in any project. Opens Done recently." onClick={() => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT))}>{label}</button>;
   return <button type="button" className="shell-v2-needs-chip" data-testid="shell-v2-needs-chip"
     title={chip.hidden > 0 ? `${chip.count} here, ${chip.hidden} in other projects. Opens Needs you for all projects.` : `${chip.count} waiting. Opens Needs you.`}
     onClick={() => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT))}>{label}</button>;

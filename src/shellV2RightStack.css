@@ -267,7 +267,8 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure > .shell-v2-right-count { flex: none; }
   /* A narrow rail (260px) hides the scope word so the count keeps its place before Expand; the count's tooltip says which scope it is. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { container-type: inline-size; }
+  /* At 1091-1100px the rail is ~260px: title, Expand, More and "All projects" do not fit one row, so the link wraps under them rather than clipping. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { container-type: inline-size; flex-wrap: wrap; row-gap: 2px; }
   @container (max-width: 300px) {
     .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { display: none; }
     .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 0 0 auto; }
