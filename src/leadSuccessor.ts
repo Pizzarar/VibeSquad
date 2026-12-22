@@ -85,7 +85,7 @@ export async function runLeadSuccessor(opts: {
   onSpawned?: (id: string) => void;
 }): Promise<{ id: string }> {
   const { plan, lead, profile, defaults, draft, initialProfileName, title, labels, prompt, packet, spawnOnce, onStep, onSpawned } = opts;
-  const { teamId, laneId, ord, oldTitle, workers } = plan;
+  const { teamId, laneId } = plan;
   if (!packet?.exists) {
     onStep?.("Running vs handoff…");
     const p = await runHandoff(teamId, laneId, lead.agent.id);
@@ -100,12 +100,26 @@ export async function runLeadSuccessor(opts: {
     profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd, labels,
   })), prompt, draft);
   onSpawned?.(r.id);
+  await finishLeadSuccessor({ plan, lead, title, packet, successorId: r.id, onStep });
+  return r;
+}
+
+/** Everything after the spawn: retire the old lead, re-parent its workers, log. Needs no profile or packet, and is safe to repeat. */
+export async function finishLeadSuccessor({ plan, lead, title, packet, successorId, onStep }: {
+  plan: ReturnType<typeof leadSuccessorPlan>;
+  lead: Member;
+  title: string;
+  packet: Packet | null;
+  successorId: string;
+  onStep?: (step: string) => void;
+}): Promise<void> {
+  const { teamId, laneId, ord, oldTitle, workers } = plan;
   onStep?.("Retiring old lead…");
   await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord) } });
   onStep?.(`Re-parenting ${workers.length} worker(s)…`);
   for (const w of workers) {
-    await updateAgent(w.agent.id, { labels: { ...labelsOf(w), [PARENT]: r.id } });
-    await sendMessage(w.agent.id, `Report to ${title} (${r.id}).`).catch(() => {});
+    await updateAgent(w.agent.id, { labels: { ...labelsOf(w), [PARENT]: successorId } });
+    await sendMessage(w.agent.id, `Report to ${title} (${successorId}).`).catch(() => {});
   }
   await postLog(teamId, {
     type: "handoff",
@@ -114,5 +128,4 @@ export async function runLeadSuccessor(opts: {
     text: `ord${ord} -> ord${ord + 1}: successor spawned (trigger=self), ${workers.length} worker(s) re-parented.`.slice(0, 240),
     refs: [packet?.path ?? packetPathFor(teamId, laneId)],
   }).catch(() => {});
-  return r;
 }

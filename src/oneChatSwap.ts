@@ -11,7 +11,7 @@ import { successorCoordinatorChoice } from "./coordinatorChoices";
 import { getDraft, setDraft } from "./drafts";
 import { createSuccessorSpawn, type HandoffDraft } from "./handoffDraft";
 import { addImages, clearImages, getImages } from "./imageDrafts";
-import { leadSuccessorPlan, packetStatus, runLeadSuccessor } from "./leadSuccessor";
+import { finishLeadSuccessor, leadSuccessorPlan, packetStatus, runLeadSuccessor } from "./leadSuccessor";
 import { getPaseoState } from "./paseo";
 import { getProfilesState } from "./profiles";
 import type { Member, TeamView } from "./teams";
@@ -107,12 +107,19 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
   const leadId = lead.agent.id;
   const fromDraft = !!draft;
   let successorId: string | undefined;
+  let finish: (() => Promise<void>) | undefined; // set at the spawn: from then on a Retry only finishes the handoff
   const run = async () => {
     put(key, { phase: "switching", leadId, successorId, fromDraft });
     try {
+      if (finish) {
+        await finish();
+        moveComposer(leadId, successorId!);
+        put(key, null);
+        return;
+      }
       // The live agent, not the one captured at the click: a turn may have started since (or before a Retry).
       const live = getPaseoState().agents.get(leadId) ?? lead.agent;
-      const blocked = successorId ? null : swapBlockedReason(live, getQueued(leadId).length);
+      const blocked = swapBlockedReason(live, getQueued(leadId).length);
       if (blocked) throw new Error(blocked);
       const { picked: profile } = successorCoordinatorChoice(getProfilesState(), lead.laneId ?? "", profileName);
       // No dialog shows the pick here, so never fall through to another provider's profile.
@@ -126,6 +133,7 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
         prompt: plan.promptFor(packet.path), packet, spawnOnce,
         onSpawned(id) {
           successorId = id;
+          finish = () => finishLeadSuccessor({ plan, lead, title: plan.next.title, packet, successorId: id });
           moveComposer(leadId, id);
           put(key, { phase: "switching", leadId, successorId, fromDraft });
         },
