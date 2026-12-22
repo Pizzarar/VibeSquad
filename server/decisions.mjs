@@ -41,7 +41,7 @@ import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
 import { isTokenFlagItem } from "./token-flag.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
-import { GRANT_REF_PREFIX, mintGrant } from "./review-override-grants.mjs";
+import { GRANT_REF_PREFIX, mintGrant, revokeCardGrants } from "./review-override-grants.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
 export const DECISION_REF_PREFIX = "decision:";
@@ -1390,7 +1390,7 @@ export function grantRefusal(item, { shownAsker, agents = [] } = {}) {
   if (String(item.askerId ?? "") !== logged) return `this ask was handed off from ${logged}; have the lane ask again`;
   if (shownAsker !== logged) return `the card showed ${shownAsker || "no asker"}, but the ask was logged by ${logged}; reload the Desk`;
   const a = agents.find((x) => x?.id === logged);
-  if (!a || !isLiveAgent(a)) return `the asker ${logged} is not live; have the lane ask again`;
+  if (!a || !isLiveAgent(a) || isRetiredAgent(a)) return `the asker ${logged} is not live; have the lane ask again`;
   return "";
 }
 
@@ -1432,19 +1432,33 @@ export async function handleDecisionsGrantOverride(req, res, ctx) {
   if (!release) return sendJson(res, 409, { ok: false, error: "an answer for this card is being sent; no grant was issued" });
   try {
     const teams = loadTeamsRegistry(rootDir);
+    const readCard = async () => {
+      const agents = await backend.listAgents();
+      const items = await collectOpenDecisions({ teams, agents, now, closedIds: new Set(closedHere.keys()) });
+      return { agents, item: items.find((i) => i.id === id) };
+    };
     let item;
     let agents;
-    try {
-      agents = await backend.listAgents();
-      const items = await collectOpenDecisions({ teams, agents, now, closedIds: new Set(closedHere.keys()) });
-      item = items.find((i) => i.id === id);
-    } catch (e) {
-      console.warn(`[vibesquad] decisions grant: could not read agents / logs: ${e?.message ?? e}`);
-      return sendJson(res, 503, { ok: false, error: "could not read the agent list or the logs; nothing was granted", retryable: true });
+    for (const pass of ["check", "recheck"]) {
+      try {
+        ({ agents, item } = await readCard());
+      } catch (e) {
+        console.warn(`[vibesquad] decisions grant: could not read agents / logs: ${e?.message ?? e}`);
+        if (pass === "recheck") revokeCardGrants(id);
+        return sendJson(res, 503, { ok: false, error: "could not read the agent list or the logs; nothing was granted", retryable: true });
+      }
+      if (closedHere.has(id)) return sendJson(res, 409, { ok: false, error: "this card is already answered; no grant was issued" });
+      const refusal = grantRefusal(item, { shownAsker, agents });
+      if (refusal) {
+        // Sol r2 M2: a handoff (or exit) that retired the asker after the first read: revoke any live grant of the card (a
+        // resend) and mint nothing; the card stays open for the lane's successor to re-ask.
+        if (pass === "recheck") revokeCardGrants(id);
+        return sendJson(res, 409, { ok: false, error: `${refusal}; no grant was issued` });
+      }
+      // Sol r2 M2: the second read is the last await before mint + delivery, so a retirement that lands during the first
+      // (log) read is seen. Only the send itself can still race a retirement; a retired agent fails verifyAgent
+      // (runner/runner.mjs), so it cannot redeem what it is sent.
     }
-    if (closedHere.has(id)) return sendJson(res, 409, { ok: false, error: "this card is already answered; no grant was issued" });
-    const refusal = grantRefusal(item, { shownAsker, agents });
-    if (refusal) return sendJson(res, 409, { ok: false, error: `${refusal}; no grant was issued` });
     const grantee = agents.find((a) => a?.id === item.loggedAskerId);
     const ownerName = String(loadUserSettings().userName || "you");
     let minted;

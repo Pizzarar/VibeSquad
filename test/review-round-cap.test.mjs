@@ -541,14 +541,14 @@ const capRig = (t, branch, record = lead, opts = {}) => {
   return r;
 };
 
-async function pressGrant(id, { asker = lead.id, owner = true, prompts = [], appendLog = appendVsLogEntry, send = async () => {}, list = async () => {} } = {}) {
+async function pressGrant(id, { asker = lead.id, owner = true, prompts = [], appendLog = appendVsLogEntry, send = async () => {}, list = async () => {}, roster = () => [leadAgent] } = {}) {
   let status = 0;
   let body = null;
   await handleDecisionsGrantOverride({ method: "POST", headers: { "content-type": "application/json" } }, {}, {
     owner,
     sendJson: (_res, s, b) => { status = s; body = b; },
     readBody: async () => ({ id, asker }),
-    backend: { listAgents: async () => { await list(); return [leadAgent]; }, sendAgentPrompt: async (to, prompt) => { prompts.push({ to, prompt }); await send(); } },
+    backend: { listAgents: async () => { await list(); return roster(); }, sendAgentPrompt: async (to, prompt) => { prompts.push({ to, prompt }); await send(); } },
     appendLog,
     pickLiveAgent: () => null,
   });
@@ -751,4 +751,37 @@ test("Sol r1 M2: a redeemed grant carries the checked Squad and lane to the runn
   assert.equal(posts.length, 1);
   assert.equal(posts[0].meta.labels["vs.override-team"], team);
   assert.equal(posts[0].meta.labels["vs.override-lane"], lane);
+});
+
+test("Sol r2 M2: a handoff that retires the asker after the first read: nothing is minted or sent, the card stays open", async t => {
+  const { spawnReview } = capRig(t, "unit-grant-retired");
+  const id = askOverride();
+  const retired = { ...leadAgent, labels: { ...leadAgent.labels, role: "former-lead" } };
+  let reads = 0;
+  const prompts = [];
+  const pressed = await pressGrant(id, { prompts, roster: () => (++reads === 1 ? [leadAgent] : [retired]) });
+  assert.equal(pressed.status, 409, JSON.stringify(pressed.body));
+  assert.match(pressed.body.error, /not live.*no grant was issued/);
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(liveGrants(), []);
+  // Nothing minted: the card is not spent, and is still open for the lane.
+  const { collectOpenDecisions } = await import("../server/decisions.mjs");
+  assert.ok((await collectOpenDecisions({ teams: deskTeams, agents: [leadAgent] })).some(i => i.id === id), "the card stays open");
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+});
+
+test("Sol r2 M2: a resend whose asker retired since the first (failed) delivery revokes the live grant and sends nothing", async t => {
+  capRig(t, "unit-grant-retired-resend");
+  const id = askOverride();
+  const first = await pressGrant(id, { send: async () => { throw new Error("runner down"); } });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.ok, false);
+  assert.equal(liveGrants().length, 1, "a failed delivery leaves the grant live for a resend");
+  const retired = { ...leadAgent, labels: { ...leadAgent.labels, role: "former-lead" } };
+  let reads = 0;
+  const prompts = [];
+  const again = await pressGrant(id, { prompts, roster: () => (++reads === 1 ? [leadAgent] : [retired]) });
+  assert.equal(again.status, 409, JSON.stringify(again.body));
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(liveGrants(), [], "the retired asker's grant is revoked");
 });
