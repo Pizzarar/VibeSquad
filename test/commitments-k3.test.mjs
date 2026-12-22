@@ -69,7 +69,7 @@ test("K1 M1 (idea-3087): reviseCommitment clears sha, markReady checks buildRevi
     currentStampCommit: "aaaaaaa1111111",
   });
   assert.equal(blockedOldStamp.ready, false);
-  assert.equal(blockedOldStamp.reason, "stale_revision");
+  assert.equal(blockedOldStamp.reason, "stale_build_revision");
   assert.equal(ledger.get(c.id).state, "building");
 
   // Restart build via building -> building transition without hold/release
@@ -381,7 +381,7 @@ test("H2 regression: reviseCommitment and revision-bumping setCommitment reject 
     currentStampCommit: "aaaaaaa1111111",
   });
   assert.equal(blocked.ready, false);
-  assert.equal(blocked.reason, "stale_revision");
+  assert.equal(blocked.reason, "stale_build_revision");
 });
 
 test("M1 regression: reconcileCommitments ignores replayedItems from an unsettled W1 pending reply", async () => {

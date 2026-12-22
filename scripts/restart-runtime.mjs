@@ -686,8 +686,9 @@ async function verifyResumed(det, d, opts, result, step, fail) {
 export async function reconcilePilotCommitments(det, d, result, step, agents, { baseHome } = {}) {
   if (!baseHome) return;
   try {
-    const [{ reconcileCommitments, commitmentLedgerPath }, { readBuildStamp }, { toAgent }] = await Promise.all([
+    const [{ reconcileCommitments, commitmentLedgerPath }, { readPreview }, { readBuildStamp }, { toAgent }] = await Promise.all([
       import('../server/commitments.mjs'),
+      import('../server/branch-preview.mjs'),
       import('../server/stale-runtime.mjs'),
       import('../server/backend/runner-backend.mjs'),
     ]);
@@ -725,6 +726,14 @@ export async function reconcilePilotCommitments(det, d, result, step, agents, { 
         const rec = await reconcileCommitments(scope, {
           rootDir: baseHome,
           currentStampCommit: stampCommit,
+          getPreviewStampCommit: (record) => {
+            if (!record?.previewRef) return null;
+            try {
+              return readPreview(scope.teamId, record.previewRef, { home: baseHome, forCommitmentSha: record.sha })?.pinnedSha ?? null;
+            } catch {
+              return null;
+            }
+          },
           nowMs: d.now(),
         });
         if (rec?.demoted?.length || rec?.added?.length) {

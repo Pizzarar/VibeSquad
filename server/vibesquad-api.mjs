@@ -52,6 +52,12 @@ import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import * as allocator from "./studio-allocator.mjs";
 import {
+  PreviewError,
+  flipBackCommitment,
+  proposeCommitmentForMaster,
+  useCommitmentForMe,
+} from "./branch-preview.mjs";
+import {
   CommitmentError,
   addCommitment,
   adoptCommitment,
@@ -458,6 +464,7 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   /^\/__vibesquad\/remote-gui\/(request|poll|consume|cancel)$/,
   // One Chat K2: coordinator/lead commitment ledger writes (handler enforces owner or lane lead/brainstorm/overlord).
   "/api/commitments",
+  "/api/commitments/try",
 ]);
 // ---- E6a: what a bug-tester device may reach (deny-by-default; docs/PLAN_E6_TESTER_ROLES.md) ----
 // A tester is never the owner and never gets the read-only all-GET view: only these method + path pairs, on a canonical
@@ -690,7 +697,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   }
   if (path === "/__vibesquad/preferences" || path === "/__vibesquad/proposals/stages") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
-  if (path === "/api/commitments") return true; // One Chat K2 H2: commitment ledgers require owner or verified lane agent
+  if (path === "/api/commitments" || path === "/api/commitments/try") return true; // One Chat K2/K5: commitment ledgers require owner or verified lane agent
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/mock-artifacts" || String(path).startsWith("/__vibesquad/mock-artifacts/")) return true; // @Dra M3b fix L1: owner-only mock HTML
   if (path === "/__vibesquad/wireframes" || String(path).startsWith("/__vibesquad/wireframes/")) return true; // @Dra wireframe-store: owner-only wireframe grids
@@ -2103,6 +2110,16 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
       ? opts.getCurrentStampCommit()
       : (readBuildStamp(rootDir)?.commit ?? null)
   );
+  const resolvePreviewRepoRoot = () => {
+    if (opts?.repoRoot) return opts.repoRoot;
+    if (existsSync(join(rootDir, ".git"))) return rootDir;
+    const stamp = readBuildStamp(rootDir);
+    if (typeof stamp?.repo === "string" && stamp.repo.trim()) {
+      const repoPath = resolve(stamp.repo.trim());
+      return basename(repoPath).toLowerCase() === ".git" ? dirname(repoPath) : repoPath;
+    }
+    return rootDir;
+  };
   try {
     if (req.method === "GET") {
       if (caller?.kind !== "owner" && !agent) {
@@ -2204,6 +2221,7 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
             currentStampCommit: resolveCurrentStampCommit(),
             sha: body.sha,
             previewRef: body.previewRef,
+            buildSource: "runtime",
           }, readyOpts);
           return sendJson(res, 200, { ok: true, ...result });
         }
@@ -2248,6 +2266,7 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           currentStampCommit: resolveCurrentStampCommit(),
           sha: body.sha,
           previewRef: body.previewRef,
+          buildSource: "runtime",
         }, readyOpts);
         return sendJson(res, 200, { ok: true, ...result });
       }
@@ -2257,6 +2276,86 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           : ledgerOpts;
         const result = await adoptCommitment(scope, body.id, adoptOpts);
         return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "use_for_me" || action === "useForMe") {
+        if (caller?.kind !== "owner") {
+          return sendJson(res, 403, { ok: false, error: "use_for_me requires the owner" });
+        }
+        const project = typeof body.project === "string" && body.project.trim() ? body.project.trim() : teamId;
+        if (!playable.isValidProjectSlug(project)) {
+          return sendJson(res, 400, { ok: false, code: "INVALID_PROJECT", error: "Invalid project slug" });
+        }
+        const result = await useCommitmentForMe({
+          teamId,
+          laneId,
+          commitmentId: body.id,
+          project,
+          repoRoot: resolvePreviewRepoRoot(),
+          root: opts?.scratchRoot,
+          home: opts?.homeDir,
+          build: opts?.previewBuild,
+          startPreviewFn: opts?.startPreview,
+          versionId: body.versionId,
+        });
+        return sendJson(res, 200, result);
+      }
+      if (action === "flip_back" || action === "flipBack") {
+        if (caller?.kind !== "owner") {
+          return sendJson(res, 403, { ok: false, error: "flip_back requires the owner" });
+        }
+        const project = typeof body.project === "string" && body.project.trim() ? body.project.trim() : teamId;
+        if (!playable.isValidProjectSlug(project)) {
+          return sendJson(res, 400, { ok: false, code: "INVALID_PROJECT", error: "Invalid project slug" });
+        }
+        const expectedTryOpId = typeof body.tryOpId === "string" && body.tryOpId.trim()
+          ? body.tryOpId.trim()
+          : (typeof body.expectedTryOpId === "string" && body.expectedTryOpId.trim() ? body.expectedTryOpId.trim() : null);
+        const expectedPreviewId = typeof body.previewId === "string" && body.previewId.trim()
+          ? body.previewId.trim()
+          : (typeof body.expectedPreviewId === "string" && body.expectedPreviewId.trim() ? body.expectedPreviewId.trim() : null);
+        if (!expectedTryOpId) {
+          return sendJson(res, 400, { ok: false, code: "MISSING_TRY_OP_ID", error: "flip_back requires tryOpId" });
+        }
+        const result = await flipBackCommitment({
+          teamId,
+          laneId,
+          commitmentId: body.id,
+          project,
+          previousVersionId: body.previousVersionId ?? null,
+          expectedVersionId: body.versionId ?? body.expectedVersionId ?? body.installedVersionId ?? null,
+          expectedTryOpId,
+          expectedPreviewId,
+          stopPreview: body.stopPreview !== false,
+          repoRoot: resolvePreviewRepoRoot(),
+          root: opts?.scratchRoot,
+          home: opts?.homeDir,
+        });
+        return sendJson(res, 200, result);
+      }
+      if (action === "propose_for_master" || action === "proposeForMaster") {
+        const actor = caller?.kind === "owner"
+          ? { kind: "owner", id: "owner" }
+          : { kind: "agent", id: agent.id, role: agent.role };
+        const result = proposeCommitmentForMaster({
+          teamId,
+          laneId,
+          commitmentId: body.id,
+          actor,
+          rootDir,
+          home: opts?.homeDir,
+          proposalId: body.proposalId,
+          summary: body.summary,
+        });
+        if (result.proposal.status === "superseded" || proposalBuildAuthState(result.proposal) === "stale") {
+          await scheduler.reconcilePromiseWork(teamId, laneId, result.proposal, {
+            rootDir,
+            homeDir: opts?.homeDir,
+            appendLog: opts?.appendLog,
+            releaseWorkersFn: opts?.releaseWorkersFn,
+            backend: opts?.backend ?? sharedRunnerBackend(),
+          });
+        }
+        return sendJson(res, 200, result);
       }
       return sendJson(res, 400, { ok: false, code: "COMMITMENT_INVALID", error: `Unknown commitment action: ${action || "(missing)"}` });
     }
@@ -2270,6 +2369,10 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
         error: e.message,
         ...(e.details !== undefined ? { details: e.details } : {}),
       });
+    }
+    if (e instanceof PreviewError) {
+      const status = e.code === "NO_PREVIEW" || e.code === "SHA_MISMATCH" ? 409 : 400;
+      return sendJson(res, status, { ok: false, code: e.code, error: e.message });
     }
     if (e?.status === 403 || e?.status === 400 || e?.status === 404 || e?.status === 409 || e?.status === 413) {
       return sendJson(res, e.status, { ok: false, error: String(e.message ?? e) });
@@ -4225,7 +4328,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res, owner);
-    if (path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
+    if (path === "/api/commitments" || path === "/api/commitments/try") return handleCommitments(req, res, caller, rootDir, opts);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/reconcile") return handleProviderReconciliation(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/budget") return handleProviderSetting(req, res, caller, rootDir, saveProviderBudget);

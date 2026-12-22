@@ -5,6 +5,7 @@
 // handshake rides the existing restart-feedback metric subtype (stored as type "metric", text "restart-feedback: ...").
 import { checkStampAgainstTip } from "./stale-runtime.mjs";
 import { reconcileCommitments } from "./commitments.mjs";
+import { readPreview } from "./branch-preview.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -582,6 +583,14 @@ export async function reconcileRestartWithCommitments(req, {
     {
       rootDir: homeDir,
       currentStampCommit: verifiedStampCommit,
+      getPreviewStampCommit: (record) => {
+        if (!record?.previewRef) return null;
+        try {
+          return readPreview(teamId, record.previewRef, { home: homeDir, forCommitmentSha: record.sha })?.pinnedSha ?? null;
+        } catch {
+          return null;
+        }
+      },
       ...(receipt !== undefined ? { receipt } : {}),
       ...(acceptedMessages !== undefined ? { acceptedMessages } : {}),
       ...(draft !== undefined ? { draft } : {}),
