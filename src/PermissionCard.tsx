@@ -218,7 +218,7 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
   const armChip = (label: string, build: (text: string) => Record<string, unknown>) => {
     if (!foldTarget(foldId)) { setOwn(true); return; } // One Chat went away since the last look: the box is back
     const requestId = p.id;
-    chip.current = { label, payload: { send: text => respond(requestId, build(text)) } };
+    chip.current = { label, tone: "blocking", payload: { send: text => respond(requestId, build(text)) } };
     setOneChatChip(chip.current);
     focusOneChat();
   };
@@ -259,7 +259,7 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
   const armDeny = () => armChip(`Denying: ${ask}`, buildDeny);
   const armAnswer = () => armChip(`Answering: ${askText}`, text => buildQuestionSubmission(inputObj, questions, { 0: text }, {}));
   const armedHint = armed && (
-    <span className="perm-armed-hint" role="status" data-testid="perm-armed-hint">Type it in One Chat, then send. Esc cancels.</span>
+    <span className="perm-armed-hint" role="status" data-testid="perm-armed-hint">Type it in One Chat, then send. Esc in that box cancels.</span>
   );
 
   const planActions = orderPlanActions(Array.isArray(p.actions) ? (p.actions as PlanAction[]) : []);

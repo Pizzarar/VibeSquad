@@ -249,8 +249,8 @@ export function Composer({
   const armedName = armedTo ? composerTargetName(armedTo) : "an agent that is no longer running";
   /** One Chat: where the next send goes when it is not this chat's own agent. */
   const armed = !foldOn ? null
-    : armedNow.chip ? { label: armedNow.chip.label, field: armedNow.chip.label, placeholder: "Type your reply" }
-    : armedNow.recipient && armedNow.recipient !== agent.id ? { label: `To: ${armedName}`, field: `Message ${armedName}`, placeholder: `Message ${armedName}` }
+    : armedNow.chip ? { label: armedNow.chip.label, tone: armedNow.chip.tone ?? "neutral", field: armedNow.chip.label, placeholder: "Type your reply" }
+    : armedNow.recipient && armedNow.recipient !== agent.id ? { label: `To: ${armedName}`, tone: "neutral", field: `Message ${armedName}`, placeholder: `Message ${armedName}` }
     : null;
   // One Chat grows with its draft up to ~6 lines (F13), then scrolls; an empty draft goes back to one line.
   useLayoutEffect(() => {
@@ -775,9 +775,9 @@ export function Composer({
         </div>
       )}
       {armed && (
-        <div className="one-chat-armed" role="status" data-testid="one-chat-armed">
+        <div className="one-chat-armed" data-tone={armed.tone} role="status" data-testid="one-chat-armed">
           <span title={armed.label}>{armed.label}</span>
-          <button type="button" aria-label={`Clear “${armed.label}”`} title="Clear (Esc)" onClick={disarm}>✕</button>
+          <button type="button" aria-label={`Clear “${armed.label}”`} title="Clear (Esc in the message box)" onClick={disarm}>✕</button>
         </div>
       )}
       <div className={boringConfig && !compactOverlordChat ? "composer-row boring-composer-row" : "composer-row"}>

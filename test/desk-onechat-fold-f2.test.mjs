@@ -114,6 +114,8 @@ test("permission answer and deny note: chips in One Chat; old boxes without the 
       assert.match(await ui.armed.innerText(), /^Denying: Bash: rg --stats/);
       await ui.focused();
       await ui.hint.waitFor();
+      assert.match(await ui.hint.innerText(), /Esc in that box cancels/);
+      assert.equal(await ui.armed.getAttribute("data-tone"), "blocking");
       assert.equal(await ui.denyNote.getAttribute("aria-pressed"), "true");
       await cancel();
       await ui.armed.waitFor({ state: "detached" });
@@ -223,6 +225,7 @@ test("permission answer and deny note: chips in One Chat; old boxes without the 
     await ui.answer.click();
     await ui.armed.waitFor();
     assert.match(await ui.armed.innerText(), /^Answering: Which port should the preview use\?/);
+    assert.equal(await ui.armed.getAttribute("data-tone"), "blocking");
     await ui.focused();
     await ui.area.press("Escape");
     await ui.armed.waitFor({ state: "detached" });
@@ -309,6 +312,25 @@ test("permission answer and deny note: chips in One Chat; old boxes without the 
       await ui.focused();
       await ui.area.fill("4173");
       await ui.shoot("answer-chip-1440");
+      const amber = await ui.armed.evaluate(el => getComputedStyle(el).borderTopColor);
+      await ui.context.close();
+
+      // A chip the owner started (F7 riff) is not "needs you": neutral, never the amber above.
+      ui = await open({ theme });
+      await ui.page.route("**/__vibesquad/mock-artifacts/**", route => {
+        const v = { version: 1, title: "Landing page", createdAt: "2026-12-22T09:00:00Z" };
+        const html = "<body style='font:16px sans-serif;background:#fff;color:#222'><h1>Landing page</h1><p>Hero, three cards, footer.</p></body>";
+        return route.fulfill({ json: new URL(route.request().url()).pathname.endsWith("/versions") ? { ok: true, versions: [v] } : { ok: true, ...v, html } });
+      });
+      await ui.page.evaluate(() => globalThis.__openAgent("wireframe:mock:mock_landing"));
+      await ui.page.getByTestId("mock-riff-arm").click();
+      await ui.armed.waitFor();
+      assert.match(await ui.armed.innerText(), /^Riffing: Landing page/);
+      assert.equal(await ui.armed.getAttribute("data-tone"), "neutral");
+      assert.notEqual(await ui.armed.evaluate(el => getComputedStyle(el).borderTopColor), amber);
+      await ui.focused();
+      await ui.area.fill("Make the hero shorter");
+      await ui.shoot("riff-chip-1920");
       await ui.context.close();
     }
   });

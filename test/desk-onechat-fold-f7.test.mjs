@@ -84,6 +84,7 @@ test("arm click -> chip: armed with label, send trims, ignores blank, routes to 
   const got = [];
   const chip = armRiffChip(makeRiffChip("Riffing: Landing", () => false, t => got.push(t)), () => true);
   assert.ok(chip); assert.equal(getOneChatArmed().chip, chip); assert.equal(chip.label, "Riffing: Landing");
+  assert.notEqual(chip.tone, "blocking", "a riff is the owner's own: no needs-you amber");
   await chip.payload.send("  make it blue ");
   await chip.payload.send("   ");
   assert.deepEqual(got, ["make it blue"]);

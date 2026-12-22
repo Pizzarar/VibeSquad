@@ -328,6 +328,7 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     // Reply chip: Esc and ✕ clear it, a verb leaves it, a send goes to its owner and nowhere else.
     const arm = () => page.evaluate(() => globalThis.__arm.setOneChatChip({ label: "Answering: which header?", payload: { send: async text => { globalThis.__reply = text; } } }));
     await arm();
+    assert.equal(await armed.getAttribute("data-tone"), "neutral", "no tone given: neutral");
     await area.press("Escape");
     assert.equal(await armed.count(), 0);
     await arm();

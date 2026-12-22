@@ -38,7 +38,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
   const lock = useRef(createSendLock());
 
   const fromChat = useRef<OneChatChip["payload"]["send"]>(() => {});
-  const chip = useRef<OneChatChip>({ label: `${CHIP_LABEL}: ${answer.question}`, payload: { send: reply => fromChat.current(reply) } });
+  const chip = useRef<OneChatChip>({ label: `${CHIP_LABEL}: ${answer.question}`, tone: "blocking", payload: { send: reply => fromChat.current(reply) } });
 
   /** An undone or failed One Chat reply goes back to where it was typed; to this box if that is gone. */
   const giveBack = useCallback((reply: string) => {

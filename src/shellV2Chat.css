@@ -425,8 +425,9 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
   line-height: 1.35;
 }
 
-/* One Chat fold F0: the armed chip above the box, the verb rows' hints, and one-line receipts in the thread. */
+/* One Chat fold F0: the armed chip above the box (amber only when an agent waits on the reply), the verb rows' hints, and one-line receipts in the thread. */
 .one-chat-armed {
+  --chip-tone: var(--accent);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -434,13 +435,14 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
   min-width: 0;
   margin: 2px 0 4px;
   padding: 2px 4px 2px 8px;
-  border: 1px solid var(--st-attn);
+  border: 1px solid var(--chip-tone);
   border-radius: 6px;
-  background: color-mix(in srgb, var(--st-attn) 14%, transparent);
+  background: color-mix(in srgb, var(--chip-tone) 14%, transparent);
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
 
+  &[data-tone="blocking"] { --chip-tone: var(--st-attn); }
   > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
   > button { flex: none; min-width: 24px; min-height: 24px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); cursor: pointer; }
   > button:hover { background: var(--surface-3); color: var(--text); }
