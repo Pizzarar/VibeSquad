@@ -6042,9 +6042,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     /**
-     * idea-3140 Q1: a worker's turn failed for good. Wake its live lane lead with a [done]-type line through queueWake (the same primitive
-     * the former-lead relay uses) and stamp `vs.err-relayed` on the worker so the owner's Needs-you (attentionItems) skips it only when
-     * a lead really got it. No live lead, or an asleep Squad: no relay, no label, the owner row stays.
+     * idea-3140 Q1: a worker's turn failed for good. Log a `blocker` line for its live lane lead and stamp `vs.err-relayed` on the worker
+     * so the owner's Needs-you (attentionItems) skips it only when a lead really got it. No live lead, or an asleep Squad: no relay, no
+     * label, the owner row stays.
+     * idea-3394 (rn-5765264dcfec): `blocker`, never `done`: a `done` line runs noteWorkerDone -> closeFinishedWorker, which archives the
+     * failed (idle) worker 3s later and hides it from its lead. One ping: with the log watcher on, the appended line IS the wake
+     * (noteEntry; a lead's `vs watch` on the worker folds it into the watch ping); queueWake only when no watcher reads the log.
      */
     async function relayWorkerFailure(paseo: Paseo, agent: any, labels: Labels, message: string) {
       const where = teamOf(labels, agent.cwd);
@@ -6055,19 +6058,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const text = `FAIL worker turn failed: ${agent.title || agent.id}${message ? ` (${message.slice(0, 200)})` : ""}`;
       // Durable delivery first: the team log survives a lost in-memory wake (`vs log --since-me` recovers it). No append = no stamp.
       try {
-        appendLog(where.team, { agent: String(agent.id), lane: where.lane, type: "done", text, refs: [String(agent.id)] });
+        appendLog(where.team, { agent: String(agent.id), lane: where.lane, type: "blocker", text, refs: [String(agent.id)] });
       } catch (e) {
         log(`worker-failure log append failed for ${agent.id}: ${e}`);
         return;
       }
-      queueWake(where.team, {
-        ts: new Date().toISOString(),
-        agent: String(agent.id),
-        lane: where.lane,
-        type: "done",
-        text,
-        refs: [String(agent.id)],
-      });
+      if (!deps.startWatcher) {
+        queueWake(where.team, {
+          ts: new Date().toISOString(),
+          agent: String(agent.id),
+          lane: where.lane,
+          type: "blocker",
+          text,
+          refs: [String(agent.id)],
+        });
+      }
       await deps.setLabels(agent.id, { [ERR_RELAYED_LABEL]: new Date().toISOString() }).catch((e: unknown) => log(`err-relayed marker failed for ${agent.id}: ${e}`));
     }
 
