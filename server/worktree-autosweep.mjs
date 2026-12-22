@@ -274,7 +274,7 @@ export function createWorktreeAutoSweep({
   async function tick({ forceScratch = false, backlog: forceBacklog = false } = {}) {
     // idea-3470: once every backlogEveryMs (daily) and on the disk-low kick, walk every managed worktree (not just the merges
     // seen since start) through the same sweepMergedWorktrees rules as `vs worktree sweep`; kept trees are retried each pass.
-    const backlog = forceBacklog || (ticked && now() - backlogAt >= backlogEveryMs);
+    const backlog = forceBacklog || (ticked && Number.isFinite(backlogEveryMs) && now() - backlogAt >= backlogEveryMs); // Infinity = never on schedule
     ticked = true;
     if (now() - repoCache.at > CACHE_TTL_MS) repoCache = { at: now(), repos: await heavy("repos", { root }) };
     const byRepo = new Map(); // repoRoot -> { repo, def, moves }
