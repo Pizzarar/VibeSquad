@@ -744,11 +744,11 @@ export function ShellV2Timeline({ project }: { project: string }) {
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     {viewMode === "board" && <>
-      <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}{asOfLabel(scheduler.loadedAt)}</small><span style={{ flex: 1 }} />{viewToggle}</header>
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
-        feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onClose={() => setBoardPick(null)} />
+        feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onClose={() => setBoardPick(null)}
+        asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
     {viewMode === "waves" && <>

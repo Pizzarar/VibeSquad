@@ -673,6 +673,17 @@ test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, q
     await more.scrollIntoViewIfNeeded();
     assert.ok(await inView(page, more), "the without-details line is visible on screen");
     assert.match(await tile("blocked").innerText(), /4 without details/);
+    // B2: one row of tiles with the Board/Waves toggle in it, no board "Timeline" heading, inspector absent until a chip is clicked.
+    const rowBoxes = await Promise.all(["active", "blocked", "coming"].map(b => tile(b).boundingBox()));
+    const toggleBox = await page.getByTestId("shell-v2-timeline").locator(".tb-counts .tb-viewtoggle").boundingBox();
+    assert.ok(rowBoxes.every(b => Math.abs(b.y - rowBoxes[0].y) < 8) && Math.abs(toggleBox.y - rowBoxes[0].y) < 24, "tiles and the view toggle share one row");
+    assert.equal(await page.getByTestId("shell-v2-timeline").locator(".tb-head, header strong", { hasText: /^Timeline$/ }).count(), 0, "no Timeline heading text inside the board");
+    assert.equal(await board.locator(".tb-detail").count(), 0, "inspector is absent until a row is selected");
+    await board.locator("button.tb-it").first().click();
+    assert.equal(await board.locator(".tb-detail").count(), 1, "inspector opens on row select");
+    assert.equal(await board.locator(".tb-detail").getByRole("button", { name: "Open in Try" }).count(), 1);
+    await board.getByRole("button", { name: "Close details" }).click();
+    assert.equal(await board.locator(".tb-detail").count(), 0);
     // Count tile filter on, then off.
     const lanesBefore = await board.locator(".tb-lane").count();
     await tile("blocked").click();
@@ -686,7 +697,8 @@ test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, q
     const fold = board.locator(".tb-quiet > button");
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     await fold.click();
-    assert.equal(await board.locator(".tb-quiet ul").isVisible(), true);
+    assert.equal(await board.locator(".tb-quiet-list").isVisible(), true);
+    assert.match(await board.locator(".tb-quiet").innerText(), /^\d+ idle lanes? hidden/, "the line reads 'N idle lanes hidden · show/hide'");
     await page.reload();
     await board.waitFor();
     assert.equal(await board.locator(".tb-quiet > button").getAttribute("aria-expanded"), "true");
