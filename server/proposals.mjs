@@ -402,7 +402,7 @@ function changedTerms(promise) {
   return "Promise terms changed · " + (promise.direction ?? promise.experiment);
 }
 
-function recordCorrection(proposal, text, ts) {
+export function recordCorrection(proposal, text, ts) {
   (proposal.corrections ??= []).push({ type: "correction", revision: proposal.revision + 1, text, ts });
 }
 
