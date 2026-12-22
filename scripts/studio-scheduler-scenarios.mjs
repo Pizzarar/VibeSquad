@@ -24,6 +24,8 @@ import { addInboxCardsAsync, readInboxCards } from "../server/inbox.mjs";
 import { getEvidence, registerEvidence } from "../server/evidence.mjs";
 import { getJudgingSession, pinJudgingSession, registerVersion } from "../server/playable-versions.mjs";
 import { createRestartRequestLoop, requestPath } from "../server/restart-request.mjs";
+import { runWaveDryRun } from "./wave-loop-scenario.mjs";
+import { fileURLToPath } from "node:url";
 
 const minute = 60_000;
 const lane = "art";
@@ -638,6 +640,8 @@ const scenarios = {
   lifecycle: { duration: 60, run: lifecycle },
   pilot: { duration: 60, run: pilotRun },
   routing: { duration: 60, run: routingRun },
+  // Feature waves F1 dry-run on the fake backend: 3 units, unit 2 fails twice and parks, 1 and 3 merge ff, master untouched.
+  wave: { duration: 1, run: () => runWaveDryRun() },
 };
 export const scenarioNames = Object.keys(scenarios);
 
@@ -679,5 +683,14 @@ export async function runStudioScenario(name, { liveMs, keepDir, realEnv, realBe
     if (previousTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
     else process.env.VIBESQUAD_TEAMS_FILE = previousTeamsFile;
     if (!keepDir) await rm(homeDir, { recursive: true, force: true });
+  }
+}
+
+// Executable: `node scripts/studio-scheduler-scenarios.mjs [name...]` (default: wave). Exits 0 only if every run passes.
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  const names = process.argv.slice(2).length ? process.argv.slice(2) : ["wave"];
+  for (const name of names) {
+    if (!scenarios[name]) throw new Error(`unknown scenario ${name}; one of ${scenarioNames.join(", ")}`);
+    console.log(JSON.stringify(await runStudioScenario(name)));
   }
 }

@@ -1,0 +1,511 @@
+// Feature waves F1 (docs/PLAN_FEATURE_WAVES_1222.md): the server-side wave loop. One ordered wave per project, run one
+// unit at a time: create the unit's work record and clean worktree at the integration tip, dispatchUnit it, and on a
+// passed receipt fast-forward `integration/<wave>` to the unit tip. The loop has no push, release, delete, rebase or
+// master verb. Units without an owner ok wait (`waiting-ok`), units whose named branch is not merged yet wait
+// (`waiting-merge`); a unit that fails twice is parked, one that needs a decision goes to needs-owner, and the loop moves
+// on. Authority is the project's controller-run id (F2): a missing or replaced id stops the tick (CONTROLLER_STALE).
+import { execFileSync } from "node:child_process";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { isFileLockError, LOCK_TIMEOUT, updateJsonFile, withFileLock } from "./file-lock.mjs";
+import { localTokenPath, readLocalToken } from "./local-token.mjs";
+import { requiresSeparateAuthority } from "./studio-allocator.mjs";
+import {
+  assertRunId, createWork, dispatchUnit, getWork, projectPause, readSchedulerState, retireWork, setControllerRun,
+  storedRunId, teams,
+} from "./studio-scheduler.mjs";
+import { laneControllerOf, vibesquadHome } from "./teams-file.mjs";
+import { laneWorkingDir } from "./brief-path.mjs";
+import { repoRoot } from "./push-guard.mjs";
+import { resolveTeam } from "./registry-resolve.mjs";
+import { createManagedWorktree } from "./team-worktrees.mjs";
+
+export const WAVE_LANE = "feature-wave";
+/** A unit whose dispatch fails this many times in a row is parked; the loop moves on. */
+export const WAVE_MAX_FAILURES = 2;
+const MAX_UNITS = 50;
+const MAX_EVENTS = 200;
+const QUOTE_MAX = 2000;
+const SHA_RE = /^[0-9a-f]{40}$/;
+const NAME_RE = /^[A-Za-z0-9][\w.-]{0,63}$/;
+const BRANCH_RE = /^[\w-][\w.-]*(\/[\w-][\w.-]*)*$/;
+// dispatchUnit refusals that need an owner decision, never another automatic try.
+const NEEDS_OWNER = new Set(["STALE_BRANCH", "AUTHORITY_REQUIRED", "OUTSIDE_REPO", "WORKTREE_ROOT_REQUIRED",
+  "DIRTY_CHECKOUT", "INVALID_BRANCH", "PROMISE_STALE", "DISPATCH_STALE", "UNKNOWN_FAMILY", "REVIEW_NOT_INDEPENDENT",
+  "INVALID_WORKER", "NO_UNIT_COMMIT", "SPAWN_UNCONFIRMED", "STALE_VERDICT", "OPEN_FINDINGS", "VERDICT_CHANGED",
+  "RELEASE_PENDING", "DISPATCH_BUSY"]);
+// Refusals that mean this tick has no authority (or no room) left: stop the tick, leave the unit as it is.
+const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "SPEND_CAP"]);
+
+const home = opts => resolve(opts.homeDir || vibesquadHome());
+const wavesDir = opts => join(home(opts), "studio-scheduler", "waves");
+const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
+const keyOf = project => {
+  if (typeof project !== "string" || !/^[\w-]+$/.test(project) || project.toLowerCase() === "__proto__") waveFail("invalid project");
+  return project.toLowerCase();
+};
+export const wavePath = (project, opts = {}) => join(wavesDir(opts), keyOf(project) + ".json");
+const tickLockPath = (project, opts) => join(wavesDir(opts), keyOf(project) + ".tick");
+const now = opts => new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+
+function waveFail(message, code = "INVALID_WAVE", status = 400) {
+  throw Object.assign(new Error(message), { code, status });
+}
+
+/** `integration/<wave>` only, never a protected or mainline name (anything ending /main or /master, HEAD, refs/). */
+export function assertIntegrationBranch(branch) {
+  if (typeof branch !== "string" || !branch.startsWith("integration/") || !BRANCH_RE.test(branch) ||
+      /(?:^|\/)(?:main|master|HEAD)$/i.test(branch) || requiresSeparateAuthority({ action: "merge", targetBranch: branch }))
+    waveFail(`refused integration branch ${JSON.stringify(branch)}`, "AUTHORITY_REQUIRED", 409);
+  return branch;
+}
+
+/** A unit branch: plain name, not the integration branch, never a protected or mainline name. */
+function unitBranchOk(branch, integrationBranch) {
+  return typeof branch === "string" && BRANCH_RE.test(branch) && !/^refs\//i.test(branch) && branch !== integrationBranch &&
+    !requiresSeparateAuthority({ action: "merge", targetBranch: branch });
+}
+
+const depsOf = u => u.dependsOnMerge == null ? [] : Array.isArray(u.dependsOnMerge) ? u.dependsOnMerge : [u.dependsOnMerge];
+
+function normalizeWave(input) {
+  if (!input || typeof input !== "object") waveFail("wave must be an object");
+  const { wave, project, base, units } = input;
+  if (typeof wave !== "string" || !NAME_RE.test(wave)) waveFail("invalid wave name");
+  keyOf(project);
+  if ((input.lane ?? WAVE_LANE) !== WAVE_LANE) waveFail(`wave lane must be ${WAVE_LANE}`);
+  if (typeof base !== "string" || !SHA_RE.test(base)) waveFail("base must be a full commit sha");
+  const integrationBranch = input.integrationBranch ?? `integration/${wave}`;
+  if (integrationBranch !== `integration/${wave}`) waveFail("integrationBranch must be integration/<wave>");
+  assertIntegrationBranch(integrationBranch);
+  if (!Array.isArray(units) || !units.length || units.length > MAX_UNITS) waveFail("units must be a non-empty list");
+  const ids = new Set(), branches = new Set();
+  const out = units.map(u => {
+    if (!u || typeof u !== "object") waveFail("invalid unit");
+    if (typeof u.id !== "string" || !NAME_RE.test(u.id) || ids.has(u.id)) waveFail("invalid or duplicate unit id");
+    ids.add(u.id);
+    if (typeof u.goal !== "string" || !u.goal.trim() || u.goal.length > 4000) waveFail(`unit ${u.id}: invalid goal`);
+    if (!unitBranchOk(u.branch, integrationBranch) || branches.has(u.branch)) waveFail(`unit ${u.id}: invalid branch`);
+    branches.add(u.branch);
+    const files = u.files ?? [];
+    if (!Array.isArray(files) || files.some(f => typeof f !== "string")) waveFail(`unit ${u.id}: invalid files`);
+    if (u.doneCheck != null && typeof u.doneCheck !== "string") waveFail(`unit ${u.id}: invalid doneCheck`);
+    // The owner's ok is never part of a wave write: only setUnitOwnerOk (owner proof) sets it.
+    if (u.ownerOk != null) waveFail(`unit ${u.id}: ownerOk is set only by the owner (vs scheduler wave ok)`, "OWNER_ONLY", 403);
+    const deps = depsOf(u);
+    if (deps.some(d => typeof d !== "string" || !BRANCH_RE.test(d))) waveFail(`unit ${u.id}: invalid dependsOnMerge`);
+    if (u.promiseRef != null && (typeof u.promiseRef !== "string" || !/^proposal:[\w.-]+$/.test(u.promiseRef)))
+      waveFail(`unit ${u.id}: invalid promiseRef`);
+    if (u.status != null && u.status !== "pending") waveFail(`unit ${u.id}: a new wave starts every unit pending`);
+    return { id: u.id, goal: u.goal, branch: u.branch, files, doneCheck: u.doneCheck ?? "", ownerOk: null,
+      dependsOnMerge: u.dependsOnMerge ?? null, promiseRef: u.promiseRef ?? input.promiseRef ?? null, status: "pending" };
+  });
+  return { wave, project, lane: WAVE_LANE, base, integrationBranch, promiseRef: input.promiseRef ?? null,
+    stakes: input.stakes ?? "normal", stakesReason: input.stakesReason ?? null, retryCap: input.retryCap ?? 1,
+    runId: null, units: out, events: [] };
+}
+
+export function readWave(project, opts = {}) {
+  try { return JSON.parse(readFileSyncUtf8(wavePath(project, opts))); }
+  catch (e) { if (e.code === "ENOENT") return null; throw e; }
+}
+const readFileSyncUtf8 = file => readFileSync(file, "utf8").replace(/^﻿/, "");
+
+/** Writes a new wave file. Refuses an existing one (the owner removes a finished wave) and any ownerOk in the input. */
+export async function createWave(input, opts = {}) {
+  const wave = normalizeWave(input);
+  const file = wavePath(wave.project, opts);
+  wave.createdAt = now(opts);
+  return updateJsonFile(file, prior => {
+    if (prior && prior.wave) waveFail(`project ${wave.project} already has wave ${prior.wave}`, "WAVE_EXISTS", 409);
+    return wave;
+  }, { fallback: null });
+}
+
+// --- owner ok -------------------------------------------------------------------------------------------------------
+// The ok is bound to the unit's terms (and the wave's base and integration branch) with an HMAC under the per-install
+// local token. A hand-edited ownerOk, an ok copied from another unit or wave, or a goal/branch/files edit after the ok no
+// longer verifies, so the unit waits again.
+// KNOWN LIMIT (not solved here): the local token is a file under the VibeSquad home, readable by any process running as
+// the owner's OS user, agent shells included. An agent that reads it and computes the HMAC itself (or calls
+// setUnitOwnerOk with the agent env vars unset) can forge an ok. The env check and the signature stop accidental and
+// route-level writes (no HTTP route, no worker verb, no hand edit), not a deliberately hostile same-user process.
+const okPayload = (wave, u, ok) => JSON.stringify([wave.project.toLowerCase(), wave.wave, wave.base,
+  wave.integrationBranch, u.id, u.goal, u.branch, u.files, u.doneCheck, depsOf(u), ok.by, ok.at, ok.quote]);
+const okKey = opts => readLocalToken(localTokenPath(home(opts)));
+const sign = (key, payload) => createHmac("sha256", key).update(payload).digest("hex");
+
+export function ownerOkValid(wave, u, opts = {}) {
+  const ok = u.ownerOk;
+  if (!ok || typeof ok !== "object" || typeof ok.sig !== "string" || !/^[0-9a-f]{64}$/.test(ok.sig)) return false;
+  const key = okKey(opts);
+  if (!key) return false;
+  const want = Buffer.from(sign(key, okPayload(wave, u, ok)), "hex");
+  return timingSafeEqual(want, Buffer.from(ok.sig, "hex"));
+}
+
+const AGENT_ENV = ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN"];
+/** Owner proof for the ok setter: not an agent shell, and the per-install local token is readable for this home. */
+function assertOwner(what, opts) {
+  const env = opts.env ?? process.env;
+  const agent = AGENT_ENV.find(k => String(env[k] ?? "").trim());
+  if (agent) waveFail(`${what} is owner-only; it never runs from an agent (${agent} is set)`, "OWNER_ONLY", 403);
+  if (!okKey(opts)) waveFail(`${what} needs owner proof (no readable local token)`, "OWNER_ONLY", 403);
+}
+
+/**
+ * Owner-only: sets (or with `ok: null` clears) one unit's owner ok, `{ by, quote, at? }`. Reached only by the owner CLI
+ * (`vs scheduler wave ok`, assertOwnerShell + hasOwnerProof) and never by a worker route. Signed, see ownerOkValid.
+ */
+export async function setUnitOwnerOk(project, unitId, ok, opts = {}) {
+  assertOwner("setting a wave owner ok", opts);
+  let value = null;
+  if (ok !== null) {
+    if (!ok || typeof ok.by !== "string" || !ok.by.trim() || typeof ok.quote !== "string" || !ok.quote.trim() ||
+        ok.quote.length > QUOTE_MAX) waveFail("owner ok needs by and a quote");
+    value = { by: ok.by.trim(), at: typeof ok.at === "string" && ok.at ? ok.at : now(opts), quote: ok.quote };
+  }
+  const key = okKey(opts);
+  return updateJsonFile(wavePath(project, opts), wave => {
+    if (!wave?.units) waveFail("no wave for project", "NO_WAVE", 404);
+    const u = wave.units.find(x => x.id === unitId);
+    if (!u) waveFail("unknown unit", "UNKNOWN_UNIT", 404);
+    u.ownerOk = value && { ...value, sig: sign(key, okPayload(wave, u, value)) };
+    pushEvent(wave, { ts: now(opts), unit: u.id, event: value ? "owner-ok" : "owner-ok-cleared", by: value?.by ?? null });
+    return wave;
+  }, { fallback: null });
+}
+
+/**
+ * Owner-only: returns a parked / needs-owner unit to pending on a NEW branch name, with a fresh work record and worktree
+ * on the next tick. A new name is required: the old branch (and its worktree) is left as-is for the owner to inspect or
+ * delete (the loop never deletes), and reusing it would only hit STALE_BRANCH again once it has commits or the
+ * integration tip moved. The new branch must not exist yet. Other units whose dependsOnMerge names the old branch are not
+ * rewritten (that would void their signed oks): they keep waiting until the owner re-creates the wave. A valid owner ok is re-signed for the new branch (the owner
+ * is the caller); an invalid or missing one stays so and the unit waits for `wave ok`.
+ */
+export async function resetWaveUnit(project, unitId, opts = {}) {
+  assertOwner("resetting a wave unit", opts);
+  const newBranch = opts.branch;
+  const key = okKey(opts);
+  const prior = readWave(project, opts);
+  if (prior?.units && typeof newBranch === "string" && unitBranchOk(newBranch, prior.integrationBranch) &&
+      !prior.units.some(x => x.branch === newBranch || (x.priorBranches ?? []).includes(newBranch)) &&
+      refSha(gitIn(projectRepo(project, opts)), newBranch))
+    waveFail(`branch ${newBranch} already exists; reset needs a fresh branch name`, "BRANCH_EXISTS", 409);
+  return updateJsonFile(wavePath(project, opts), wave => {
+    const u = wave?.units?.find(x => x.id === unitId);
+    if (!u) waveFail("unknown unit", "UNKNOWN_UNIT", 404);
+    if (!["parked", "needs-owner"].includes(u.status)) waveFail(`unit is ${u.status}, not parked or needs-owner`, "UNIT_BUSY", 409);
+    if (!unitBranchOk(newBranch, wave.integrationBranch) || newBranch === u.branch ||
+        wave.units.some(x => x.branch === newBranch || (x.priorBranches ?? []).includes(newBranch)))
+      waveFail("reset needs a new, unused unit branch name (--branch <name>)", "INVALID_WAVE", 400);
+    const okWasValid = ownerOkValid(wave, u, opts);
+    u.priorBranches = [...(u.priorBranches ?? []), u.branch];
+    const oldBranch = u.branch;
+    u.branch = newBranch;
+    for (const k of ["workId", "worktree", "base", "reason", "failures", "waiting", "tip"]) delete u[k];
+    u.status = "pending";
+    if (okWasValid) u.ownerOk = { ...u.ownerOk, sig: sign(key, okPayload(wave, u, u.ownerOk)) };
+    pushEvent(wave, { ts: now(opts), unit: u.id, event: "reset", from: oldBranch, branch: newBranch });
+    return wave;
+  }, { fallback: null });
+}
+
+/**
+ * Owner-only wave start: creates `integration/<wave>` at the wave base if missing (never moves an existing one) and binds
+ * the wave to the project's controller-run id, minting one when none is stored. A later re-flip or revert-all makes the
+ * bound id stale and stops the loop until the owner starts the wave again.
+ */
+export async function startWave(project, opts = {}) {
+  assertOwner("starting a wave", opts);
+  const wave = readWave(project, opts);
+  if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
+  assertIntegrationBranch(wave.integrationBranch);
+  const repo = projectRepo(project, opts);
+  const git = gitIn(repo);
+  if (!refSha(git, wave.integrationBranch)) git("branch", "--no-track", wave.integrationBranch, wave.base);
+  const runId = storedRunId(readSchedulerState(opts), project) ?? await setControllerRun(project, "mint", { ...opts, reason: "wave-start" });
+  return updateJsonFile(wavePath(project, opts), w => {
+    w.runId = runId;
+    w.startedAt = now(opts);
+    pushEvent(w, { ts: w.startedAt, event: "start", runId });
+    return w;
+  });
+}
+
+// --- git ------------------------------------------------------------------------------------------------------------
+const gitIn = cwd => (...args) => execFileSync("git", args, {
+  cwd, encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+function refSha(git, branch) {
+  const line = git("for-each-ref", "--format=%(objectname) %(symref)", "refs/heads/" + branch);
+  const [sha, alias] = line.split(" ");
+  if (!line || line.includes("\n")) return null;
+  if (alias || !SHA_RE.test(sha)) waveFail(`branch ${branch} is not a plain branch`, "INVALID_BRANCH", 409);
+  return sha;
+}
+function isAncestor(git, a, b) {
+  try { git("merge-base", "--is-ancestor", a, b); return true; }
+  catch (e) { if (e.status === 1) return false; throw e; }
+}
+function worktreeOf(git, branch) {
+  const blocks = git("worktree", "list", "--porcelain").split(/\n\n+/);
+  const hit = blocks.find(b => b.split("\n").includes("branch refs/heads/" + branch));
+  return hit ? hit.split("\n")[0].slice("worktree ".length) : null;
+}
+
+function projectRepo(project, opts) {
+  const hit = resolveTeam(teams(opts), project);
+  const team = hit.kind === "found" ? hit.team : null;
+  const dir = team && laneWorkingDir(team.id, WAVE_LANE, opts.rootDir, [team]);
+  if (!dir) waveFail("project has no checkout", "OUTSIDE_REPO", 409);
+  return realpathSync.native(repoRoot({ cwd: dir }));
+}
+
+/** A clean checkout rooted at `path` with `branch` checked out at `sha`, else the refusal code. */
+function checkoutFault(path, branch, sha) {
+  if (typeof path !== "string" || !existsSync(path)) return "WORKTREE_ROOT_REQUIRED";
+  const real = realpathSync.native(path);
+  const git = gitIn(real);
+  if (realpathSync.native(git("rev-parse", "--show-toplevel")) !== real) return "WORKTREE_ROOT_REQUIRED";
+  if (git("branch", "--show-current") !== branch) return "STALE_BRANCH";
+  if (git("status", "--porcelain", "--untracked-files=normal")) return "DIRTY_CHECKOUT";
+  if (git("rev-parse", "HEAD") !== sha) return "STALE_BRANCH";
+  return null;
+}
+
+// --- default backend (real) -----------------------------------------------------------------------------------------
+export const defaultWaveBackend = {
+  /** `vs worktree create <branch> --base <sha>`: same managed sanctuary path and checks. */
+  createWorktree: ({ repoRoot: repo, branch, base }) => createManagedWorktree(repo, branch, { baseRef: base }),
+  /** The integration branch's existing worktree, else a managed one checked out as-is. */
+  integrationWorktree: ({ repoRoot: repo, branch }) => ({ path: worktreeOf(gitIn(repo), branch) ?? createManagedWorktree(repo, branch).path }),
+  createWork: (input, opts) => createWork(input, opts),
+  getWork: (workId, opts) => getWork(workId, opts),
+  retireWork: (workId, input, opts) => retireWork(workId, input, opts),
+  dispatch: (workId, input, opts) => dispatchUnit(workId, input, opts),
+  /** Fast-forward only, in the clean integration worktree. Never a merge commit, never forced. */
+  mergeFastForward: ({ cwd, branch, tip }) => {
+    const git = gitIn(cwd);
+    // Never a merge into anything but the checked-out integration branch (never master/main).
+    assertIntegrationBranch(branch);
+    if (git("symbolic-ref", "-q", "HEAD") !== "refs/heads/" + branch)
+      waveFail(`integration worktree is not on ${branch}`, "INTEGRATION_STALE_BRANCH", 409);
+    try { git("merge", "--ff-only", "--no-edit", tip); }
+    catch (e) { throw Object.assign(new Error("integration merge is not a fast-forward"), { code: "NON_FF", cause: e }); }
+    return git("rev-parse", "HEAD");
+  },
+};
+
+// --- tick -----------------------------------------------------------------------------------------------------------
+function pushEvent(wave, e) {
+  wave.events = [...(wave.events ?? []), e].slice(-MAX_EVENTS);
+}
+
+/**
+ * One tick for one project. Serialised per project by a tick lock with no age cutoff (holder pid + process start):
+ * a tick that finds another running, in this process or another, returns `{ skipped: "busy" }` and does nothing.
+ * opts: homeDir/rootDir like the scheduler, `backend` (dispatchUnit's runner backend), `spawnWorker`, `waveBackend`
+ * (fake for tests, see defaultWaveBackend), `maxUnits` (default: every runnable unit), `appendLog`.
+ */
+export async function tick(project, opts = {}) {
+  try {
+    return await withFileLock(tickLockPath(project, opts), () => runTick(project, opts),
+      { timeoutMs: 0, staleMs: Number.POSITIVE_INFINITY, checkProcessStart: true });
+  } catch (e) {
+    if (e?.code === LOCK_TIMEOUT) return { ok: true, project, skipped: "busy", events: [] };
+    throw e;
+  }
+}
+
+async function runTick(project, opts) {
+  const wb = { ...defaultWaveBackend, ...opts.waveBackend };
+  const events = [];
+  const log = async (e, persist = true) => {
+    const entry = { ts: now(opts), ...e };
+    events.push(entry);
+    if (persist) await updateJsonFile(wavePath(project, opts), w => { pushEvent(w, entry); return w; });
+    const text = `event=wave-${entry.event} project=${project}${entry.unit ? " unit=" + entry.unit : ""}` +
+      `${entry.code ? " code=" + entry.code : ""}${entry.workId ? " work=" + entry.workId : ""}`;
+    try { await (opts.appendLog ?? (await import("./brainstorm.mjs")).appendVsLogEntry)(
+      { type: "metric", teamId: project, laneId: WAVE_LANE, agent: "wave-loop", text }, { homeDir: home(opts) }); }
+    catch (err) { console.warn("wave-loop log failed", err?.message); }
+  };
+  const saveUnit = (unitId, patch) => updateJsonFile(wavePath(project, opts), w => {
+    const u = w.units.find(x => x.id === unitId);
+    // Loop-owned fields only: never ownerOk, goal, branch or dependencies.
+    for (const k of ["ownerOk", "goal", "branch", "files", "doneCheck", "dependsOnMerge", "id"]) delete patch[k];
+    Object.assign(u, patch, { updatedAt: now(opts) });
+    return w;
+  });
+  const stop = async (code, extra = {}) => {
+    await log({ event: "stop", code, ...extra });
+    return { ok: false, project, code, events };
+  };
+  const max = opts.maxUnits ?? Number.POSITIVE_INFINITY;
+
+  for (let ran = 0; ran < max;) {
+    // Re-read everything each unit: a revert-all, re-flip, hold or owner ok between units counts in this tick.
+    const wave = readWave(project, opts);
+    if (!wave) return { ok: true, project, idle: "no-wave", events };
+    assertIntegrationBranch(wave.integrationBranch);
+    const ctl = controllerFault(project, wave, opts);
+    if (ctl) return stop(ctl);
+    const repo = projectRepo(project, opts);
+    const git = gitIn(repo);
+    const intTip = refSha(git, wave.integrationBranch);
+    if (!intTip) return stop("INTEGRATION_MISSING");
+
+    let next = null;
+    for (const u of wave.units) {
+      if (!["pending", "running"].includes(u.status)) continue;
+      const waiting = !ownerOkValid(wave, u, opts) ? "waiting-ok"
+        : depsOf(u).some(d => { const sha = refSha(git, d); return !sha || !isAncestor(git, sha, intTip); }) ? "waiting-merge"
+          : null;
+      if (waiting) {
+        if (u.waiting !== waiting) {
+          await saveUnit(u.id, { waiting });
+          await log({ event: waiting, unit: u.id });
+        } else events.push({ ts: now(opts), event: waiting, unit: u.id });
+        continue;
+      }
+      next = u;
+      break;
+    }
+    if (!next) return { ok: true, project, idle: "no-runnable-unit", events };
+    if (next.waiting) await saveUnit(next.id, { waiting: null });
+    ran++;
+    const out = await runUnit(wave, next, intTip, { repo, git, wb, opts, log, saveUnit });
+    if (out?.stop) return stop(out.stop, { unit: next.id, at: out.at });
+  }
+  return { ok: true, project, events };
+}
+
+/** Controller re-read: the wave lane must be one-chat, the project not paused, and the bound run id still stored. */
+/**
+ * The wave's bound run id against a state snapshot. Refuses a null bound id too: checkRunId alone treats a null id as
+ * valid while no id is stored, which must never let an unstarted (or cleared) wave dispatch or merge.
+ */
+function requireRun(project, wave, state) {
+  if (!wave.runId) waveFail("wave has no bound run id", "CONTROLLER_STALE", 409);
+  assertRunId(project, wave.runId, { state });
+}
+
+function controllerFault(project, wave, opts) {
+  const cfg = teams(opts);
+  if (laneControllerOf(project, WAVE_LANE, cfg) !== "one-chat") return "CONTROLLER_CHANGED";
+  const state = readSchedulerState(opts);
+  if (!wave.runId || storedRunId(state, project) !== wave.runId) return "CONTROLLER_STALE";
+  if (projectPause(state, cfg, project).paused) return "PROJECT_PAUSED";
+  return null;
+}
+
+async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit }) {
+  const { project, integrationBranch: target } = wave;
+  const toOwner = async (status, reason) => {
+    await saveUnit(u.id, { status, reason });
+    if (u.workId) {
+      try { await wb.retireWork(u.workId, { outcome: status, reason }, opts); }
+      catch (e) { console.warn(`wave-loop: retire ${u.workId} failed: ${e?.message}`); }
+    }
+    await log({ event: status, unit: u.id, code: reason, workId: u.workId ?? null });
+  };
+
+  if (!u.workId) {
+    // A fresh unit starts exactly at the integration tip. A branch that already moved is never rebased.
+    if (refSha(git, u.branch) && refSha(git, u.branch) !== intTip) return toOwner("needs-owner", "STALE_BRANCH");
+    let path;
+    try { ({ path } = await wb.createWorktree({ repoRoot: repo, branch: u.branch, base: intTip })); }
+    catch (e) { return toOwner("needs-owner", e?.code ?? "WORKTREE_CREATE_FAILED"); }
+    const fault = checkoutFault(path, u.branch, intTip);
+    if (fault) return toOwner("needs-owner", fault);
+    let work;
+    try {
+      work = await wb.createWork({ project, lane: WAVE_LANE, kind: "deliver", state: "active",
+        promiseRef: u.promiseRef ?? wave.promiseRef, nextAction: u.goal,
+        directionRef: `wave:${wave.wave}/${u.id}` }, opts);
+    } catch (e) {
+      // No slot, a spend cap or a pause: not the unit's fault. Stop and try again next tick.
+      if (e?.status === 409 || e?.code === "SPEND_CAP") return { stop: e.code ?? "NO_CAPACITY", at: "create" };
+      return toOwner("needs-owner", e?.code ?? "CREATE_WORK_FAILED");
+    }
+    Object.assign(u, { workId: work.workId, worktree: realpathSync.native(path), base: intTip, failures: 0 });
+    await saveUnit(u.id, { status: "running", workId: u.workId, worktree: u.worktree, base: intTip, failures: 0, reason: null });
+    if (!work.authRevision || !work.targetSha || !intTip.startsWith(work.targetSha))
+      return toOwner("needs-owner", "PROMISE_UNAUTHORIZED");
+    await log({ event: "start-unit", unit: u.id, workId: u.workId });
+  } else if (u.base !== intTip) {
+    // The integration branch moved under a running unit: its base is stale. Never rebase it here.
+    return toOwner("needs-owner", "STALE_BRANCH");
+  }
+
+  for (;;) {
+    const at = u.failures ? "retry" : "dispatch";
+    // Dispatch and retry: the bound run id is re-read right before every call (dispatchGrant checks it again).
+    try { requireRun(project, wave, readSchedulerState(opts)); }
+    catch (e) { return { stop: e.code ?? "CONTROLLER_STALE", at }; }
+    let receipt = null, error = null;
+    try {
+      receipt = await wb.dispatch(u.workId, { cwd: u.worktree, targetBranch: target, retryCap: wave.retryCap ?? 1,
+        stakes: wave.stakes ?? "normal", stakesReason: wave.stakesReason ?? undefined, runId: wave.runId },
+      { ...opts, backend: opts.backend, spawnWorker: opts.spawnWorker });
+    } catch (e) { error = e; }
+    if (error && STOP_TICK.has(error.code)) return { stop: error.code, at };
+    if (error?.code === "RETRY_CAP") return toOwner("parked", "RETRY_CAP");
+    if (error && NEEDS_OWNER.has(error.code)) return toOwner("needs-owner", error.code);
+    if (!error && receipt?.ok) return mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwner });
+    u.failures = (u.failures ?? 0) + 1;
+    const reason = error?.code ?? (error ? "DISPATCH_FAILED" : "NO_RECEIPT");
+    await saveUnit(u.id, { failures: u.failures, reason });
+    await log({ event: "unit-failed", unit: u.id, code: reason, workId: u.workId });
+    if (u.failures >= WAVE_MAX_FAILURES) return toOwner("parked", reason);
+  }
+}
+
+async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwner }) {
+  const { project, integrationBranch: target } = wave;
+  const tip = refSha(git, u.branch);
+  if (receipt.branch !== u.branch || receipt.targetBranch !== target || receipt.base !== u.base || receipt.tip !== tip ||
+      receipt.workId !== u.workId) return toOwner("needs-owner", "RECEIPT_MISMATCH");
+  if (refSha(git, target) !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
+  if (!isAncestor(git, u.base, tip)) return toOwner("needs-owner", "NON_FF");
+  let path;
+  try { ({ path } = await wb.integrationWorktree({ repoRoot: projectRepo(project, opts), branch: target })); }
+  catch (e) { return { stop: "INTEGRATION_WORKTREE", at: "merge" }; }
+  const fault = checkoutFault(path, target, u.base);
+  if (fault) return { stop: "INTEGRATION_" + fault, at: "merge" };
+  // The merge runs under the scheduler state lock, right after the run-id check on a state read inside that same lock:
+  // a re-flip or revert-all (setControllerRun takes this lock) either lands before the check (stale: no merge) or waits
+  // until the ref has moved. That is why the git call must sit inside the lock. Kept short: one sync `merge --ff-only` in
+  // an already clean worktree (well under FILE_LOCK_STALE_MS), no network, nothing else under the lock.
+  // Lock order: the tick lock (held by the caller) -> the state lock. Nothing under the state lock takes the tick lock or
+  // the wave file lock, and dispatchUnit (which takes the state and per-project locks itself) never runs inside it.
+  let merged;
+  try {
+    merged = await withFileLock(stateFile(opts), lock => {
+      requireRun(project, wave, readSchedulerState(opts));
+      lock.assertOwned();
+      return wb.mergeFastForward({ cwd: realpathSync.native(path), branch: target, base: u.base, tip });
+    });
+  } catch (e) {
+    if (e?.code === "CONTROLLER_STALE") return { stop: "CONTROLLER_STALE", at: "merge" };
+    if (isFileLockError(e)) return { stop: "STATE_BUSY", at: "merge" };
+    if (e?.code === "AUTHORITY_REQUIRED" || String(e?.code ?? "").startsWith("INTEGRATION_")) return { stop: e.code, at: "merge" };
+    if (e?.code === "NON_FF") return toOwner("needs-owner", "NON_FF");
+    throw e;
+  }
+  if (merged !== tip || refSha(git, target) !== tip) return toOwner("needs-owner", "NON_FF");
+  await saveUnit(u.id, { status: "merged", tip, mergedAt: now(opts), reason: null });
+  try { await wb.retireWork(u.workId, { outcome: "merged", verificationSha: tip }, opts); }
+  catch (e) { console.warn(`wave-loop: retire ${u.workId} failed: ${e?.message}`); }
+  await log({ event: "merged", unit: u.id, workId: u.workId });
+}
+
+/** Read-only summary for status readers (CLI, Timeline): units with status/waiting and the integration tip. */
+export function waveStatus(project, opts = {}) {
+  const wave = readWave(project, opts);
+  if (!wave) return null;
+  return { ...wave, units: wave.units.map(u => ({ ...u, ownerOk: u.ownerOk && { by: u.ownerOk.by, at: u.ownerOk.at,
+    quote: u.ownerOk.quote, valid: ownerOkValid(wave, u, opts) } })) };
+}

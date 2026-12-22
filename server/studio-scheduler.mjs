@@ -708,6 +708,26 @@ export function createWork(input, opts = {}) {
   });
 }
 
+/**
+ * Feature waves F1: the wave loop retires a unit's work record once the unit leaves the loop, so it stops holding a
+ * Deliver slot: `merged` -> state done, `parked` / `needs-owner` -> state parked (the owner's reset makes a fresh record).
+ * Server-only (no route); the dispatch record and checkpoints stay for audit.
+ */
+export function retireWork(workId, { outcome, verificationSha = null, reason = null } = {}, opts = {}) {
+  if (!["merged", "parked", "needs-owner"].includes(outcome)) fail("invalid retire outcome");
+  return mutate("retire", { workId }, opts, (state, cfg, ts) => {
+    const w = findWork(state, workId);
+    if (w.state === "done") return w;
+    checkpoint(w, { actor: "wave-loop", summary: `wave unit ${outcome}${reason ? " " + reason : ""}`,
+      ...(outcome === "merged" && { verificationSha }) }, ts);
+    w.state = outcome === "merged" ? "done" : "parked";
+    if (w.state === "parked") w.parkedAt = ts;
+    w.retired = { outcome, reason, ts };
+    emit(state, "retire", ts, w.project, w);
+    return w;
+  });
+}
+
 // Records Release Desk progress only. A hold or a correction cannot undo an
 // external publish, so allow its outcome to be recorded against the original SHA.
 function recordPublish(w, { publishState, verificationSha }, ts, cfg, opts, state) {

@@ -57,7 +57,7 @@ async function main() {
   const log = console.log;
   if (json) console.log = console.error;
   try {
-    for (const name of scenario === "all" ? scenarioNames.filter(n => n !== "pilot" && n !== "routing") : [scenario]) {
+    for (const name of scenario === "all" ? scenarioNames.filter(n => n !== "pilot" && n !== "routing" && n !== "wave") : [scenario]) {
       const liveMs = mode === "live" ? (durationArg === undefined ? (name === "3h" ? 180 : 60) : duration) * 60_000 : undefined;
       try {
         const keepDir = keepRoot === undefined ? undefined

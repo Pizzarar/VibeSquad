@@ -393,7 +393,7 @@ export function parseArgs(argv) {
   ]);
   const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
-    "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes", "runId"]);
+    "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes", "runId", "quote", "by"]);
   const commitmentFields = new Set([
     "sourceMsgId", "sourceIndex", "state", "waitReason", "waitNext", "workId", "sha", "previewRef",
     "expectedRevision", "buildRevision", "stampCommit", "currentStampCommit", "by", "supersededBy",
@@ -745,6 +745,8 @@ Usage:
     One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
   vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
     Find the attempt with work show <id>. Reset preserves the retry cap. Exhaustion requires a new authorized revision.
+  vs scheduler wave status|create|start|tick <project> [--file <wave.json>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
+    Owner: feature-wave loop (F1). Units run one at a time on integration/<wave>, ff-only, never master; ok/unok/reset are owner-only; reset moves the unit to a new branch.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
@@ -4742,7 +4744,8 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
   const [action = "status", target, value, extra] = flags._;
   const base = "/__vibesquad/scheduler";
   const { reason, workId, idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha } = flags;
-  const usage = () => { throw new Error("usage: vs scheduler status|slots|allocate|caps|posture|hold|unhold|resume|work (vs --help)"); };
+  const usage = () => { throw new Error("usage: vs scheduler status|slots|allocate|caps|posture|hold|unhold|resume|work|wave (vs --help)"); };
+  if (action === "wave") return commandSchedulerWave(flags, ctx, out);
   if (extra || (workId && !["hold", "unhold"].includes(action))) usage();
   let result;
   function numbers(keys) {
@@ -4834,6 +4837,48 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     ];
     out((lines.join("\n") || "No scheduler work") + "\n");
   }
+  return 0;
+}
+
+// Feature waves F1: `vs scheduler wave ...`. Owner shell only (commandScheduler's assertOwnerShell) plus owner proof for
+// every write. The owner ok is set here and nowhere else; no worker route reaches server/wave-loop.mjs.
+async function commandSchedulerWave(flags, ctx, out) {
+  const [, sub = "status", project, unit, extra] = flags._;
+  const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick <project> [--file <wave.json>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
+  const withUnit = ["ok", "unok", "reset"].includes(sub);
+  if (!project || extra || Boolean(unit) !== withUnit) usage();
+  const wave = await import("../server/wave-loop.mjs");
+  const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
+  const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME, env: ctx.env };
+  if (sub !== "status" && !await hasOwnerProof(ctx)) throw new Error("vs scheduler wave requires owner proof");
+  let result;
+  if (sub === "status") result = wave.waveStatus(project, opts) ?? { project, wave: null };
+  else if (sub === "create") {
+    if (!flags.file) usage();
+    result = await wave.createWave({ ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project }, opts);
+  } else if (sub === "start") result = await wave.startWave(project, opts);
+  else if (sub === "ok") {
+    if (!flags.quote) usage();
+    result = await wave.setUnitOwnerOk(project, unit, { by: flags.by ?? "owner", quote: flags.quote }, opts);
+  } else if (sub === "unok") result = await wave.setUnitOwnerOk(project, unit, null, opts);
+  else if (sub === "reset") {
+    if (typeof flags.branch !== "string" || !flags.branch) usage();
+    result = await wave.resetWaveUnit(project, unit, { ...opts, branch: flags.branch });
+  }
+  else if (sub === "tick") {
+    result = await ctx.withBackend({ requireRunner: true }, async backend => {
+      if (!await backend.hookHost()) throw new Error("scheduler wave tick requires runner spawn guards");
+      return wave.tick(project, { ...opts, backend,
+        spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
+          "spawn_worker", args) });
+    });
+  } else usage();
+  if (flags.json) out(JSON.stringify(result) + "\n");
+  else if (result?.units) {
+    out([`${result.wave} ${result.project} -> ${result.integrationBranch} run ${result.runId ?? "none"}`,
+      ...result.units.map(u => `  ${u.id} ${u.status}${u.waiting ? " " + u.waiting : ""}${u.reason ? " " + u.reason : ""}` +
+        `${u.ownerOk ? " ok:" + u.ownerOk.by : ""} ${u.branch}`)].join("\n") + "\n");
+  } else out(JSON.stringify(result) + "\n");
   return 0;
 }
 
