@@ -1180,7 +1180,8 @@ for (const outcome of ["delivered", "already", "failed"]) {
     const notices = getAnswerNotices();
     if (outcome === "delivered") {
       assert.equal(getDecisionDrafts().drafts[item.id], undefined);
-      assert.equal(notices.length, 0);
+      // UX M3: the bar that would say "Sent" is gone, so the shared notices confirm it (only after the server did).
+      assert.deepEqual(notices.map((n) => [n.tone, n.text]), [["ok", 'Sent 1 answer: Name the tab? · reply "Overview"']]);
     } else if (outcome === "already") {
       assert.equal(getDecisionDrafts().drafts[item.id], undefined, "the ask closed");
       assert.match(notices[0]?.text ?? "", /^Not sent, already answered: Name the tab\? · reply "Overview"/);
@@ -1219,4 +1220,308 @@ test("R9: a delivered answer gets no row error next to a not-sent one (else-bind
   const banner = JSON.stringify(byId(render(), "boring-decision-banner"));
   assert.match(banner, /Sent 1 answer\. Not sent, already answered: B\? · reply \\"two\\"/);
   assert.doesNotMatch(banner, /failed/);
+});
+
+
+// ---- desk169 (idea-3424 part 1): H1 drafts outlive the feed, send safety, focus, notices ---------------------------
+const M = await import(pathToFileURL(join(dir, "BoringDecisionDesk.mjs")).href);
+
+/** A desk instance with its own hook slots (so two surfaces can be mounted at once under the stub hooks). */
+function mount(props) {
+  const own = { slots: [], i: 0 };
+  const render = (extra = {}) => {
+    const saved = globalThis.__hs;
+    globalThis.__hs = own;
+    own.i = 0;
+    try { return M.BoringDecisionDesk({ ...props, ...extra }); } finally { globalThis.__hs = saved; }
+  };
+  const unmount = () => { for (const s of own.slots) if (s && typeof s.cleanup === "function") s.cleanup(); own.slots = []; };
+  return { render, unmount };
+}
+const settle = async (until, n = 40) => { for (let i = 0; i < n && !until(); i++) await new Promise((r) => setTimeout(r, 5)); };
+
+/** Feed + answer stubs; never touches a live server. */
+function stubFeed(t, state) {
+  state.posts = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, status: 200, json: async () => ({ items: state.open }) };
+    if (url === "/__vibesquad/decisions/answer") {
+      const body = JSON.parse(options.body);
+      state.posts.push(body);
+      if (state.fail) return { ok: false, status: 500, json: async () => ({ error: "Answer service unavailable (500)" }) };
+      const results = body.answers.map((a) => state.already?.has(a.id)
+        ? { id: a.id, choice: a.choice, status: "rejected", already: true, error: "already answered" }
+        : { id: a.id, choice: a.choice, status: "delivered" });
+      state.open = state.open.filter((i) => !results.some((r) => r.id === i.id));
+      return { ok: true, status: 200, json: async () => ({ ok: true, results }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+}
+const ask = (id, text, extra = {}) => ({ id, kind: "answer", ask: text, squad: "alpha", lane: "desk", ts: Date.now(), ...extra });
+const goneNotices = () => M.getAnswerNotices().filter((n) => n.id.startsWith("gone:"));
+
+test("H1: a typed draft whose ask leaves the feed is kept and shown in a notice that never says already answered", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("h1", "Name the tab?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, h1: { choice: "reply", text: "Overview" } }));
+  st.open = [];
+  await M.refreshDecisions();
+  assert.deepEqual(M.getDecisionDrafts().drafts.h1, { choice: "reply", text: "Overview" }, "typed text is not dropped");
+  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your draft is kept here: Name the tab? · reply "Overview"']);
+  assert.doesNotMatch(goneNotices()[0].text, /already answered/, "the feed only says the ask is gone, not answered");
+  await M.refreshDecisions();
+  assert.equal(goneNotices().length, 1, "the next poll does not stack a second notice");
+  M.dismissAnswerNotice(goneNotices()[0].key);
+  await M.refreshDecisions();
+  assert.equal(goneNotices().length, 0, "closed stays closed");
+});
+
+test("H1: the ask comes back: its draft is still there and the gone notice goes away", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const item = ask("h1b", "Ship it?");
+  const st = { open: [item] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, h1b: { choice: "reply", text: "Tonight" } }));
+  st.open = [];
+  await M.refreshDecisions();
+  assert.equal(goneNotices().length, 1);
+  st.open = [item];
+  await M.refreshDecisions();
+  assert.deepEqual(M.getDecisionDrafts().drafts.h1b, { choice: "reply", text: "Tonight" });
+  assert.equal(goneNotices().length, 0);
+});
+
+test("H1: a pick with no text is dropped, and a notice says so; an untouched auto lean drops quietly", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("p1", "Pick one?", { alts: ["Red", "Blue"] }), ask("p2", "Lean?", { kind: "yesno", lean: "Go" })] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, p1: { choice: "alt:1" } }));
+  M.updateDecisionDrafts((cur) => ({ ...cur, p2: { choice: "lean" } }), { auto: true });
+  assert.equal(M.isAutoDraft("p2"), true);
+  st.open = [];
+  await M.refreshDecisions();
+  assert.equal(M.getDecisionDrafts().drafts.p1, undefined);
+  assert.equal(M.getDecisionDrafts().drafts.p2, undefined);
+  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your pick was dropped: Pick one? · option 2 "Blue"']);
+});
+
+test("H1: answered elsewhere says already answered (send result), and the owner's own delivered answer raises no notice", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("own", "Mine?"), ask("else", "Theirs?")], already: new Set(["else"]) };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, own: { choice: "reply", text: "yes" }, else: { choice: "reply", text: "no" } }));
+  const d = mount({ views: [squad("alpha", "Alpha")], now: Date.now(), scope: M.useDecisionScope([squad("alpha", "Alpha")], [], null), undoMs: 10_000 });
+  t.after(() => d.unmount());
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  byId(d.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => M.getDecisionDrafts().locked.size === 0 && st.posts.length > 0);
+  await M.refreshDecisions(); // the feed no longer lists either ask
+  assert.equal(st.posts.length, 1);
+  assert.equal(goneNotices().length, 0, "no 'no longer open' notice for the owner's own send");
+  assert.match(JSON.stringify(byId(d.render(), "boring-decision-banner")), /Not sent, already answered: Theirs\? · reply \\"no\\"/);
+});
+
+test("whole-request failure keeps the draft and says so on the mounted bar (m3)", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("w1", "Ship?")], fail: true };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, w1: { choice: "reply", text: "now" } }));
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d.unmount());
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  byId(d.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => M.getDecisionDrafts().locked.size === 0 && st.posts.length > 0);
+  assert.equal(st.posts.length, 1);
+  assert.deepEqual(M.getDecisionDrafts().drafts.w1, { choice: "reply", text: "now" }, "the draft survives a 500");
+  const tree = d.render();
+  assert.match(JSON.stringify(byId(tree, "boring-decision-banner")), /Not sent \(Answer service unavailable \(500\)\), kept as a draft: Ship\? · reply \\"now\\"/);
+  assert.equal(byId(tree, "boring-decision-send-btn").props.disabled, false, "it can be sent again");
+  // m2: the bar message has a Close.
+  byId(tree, "boring-decision-banner-close").props.onClick();
+  assert.equal(byId(d.render(), "boring-decision-banner"), null);
+});
+
+test("M3: close during the undo window with a whole-request failure: not-sent notice, draft kept", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("c1", "Close me?")], fail: true };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, c1: { choice: "reply", text: "kept" } }));
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  d.unmount();
+  await settle(() => M.getDecisionDrafts().locked.size === 0 && st.posts.length > 0);
+  assert.equal(st.posts.length, 1);
+  assert.deepEqual(M.getDecisionDrafts().drafts.c1, { choice: "reply", text: "kept" });
+  assert.deepEqual(M.getAnswerNotices().map((n) => [n.tone, n.text]), [["warn", 'Not sent (Answer service unavailable (500)), kept as a draft: Close me? · reply "kept"']]);
+});
+
+test("owning surface changes mid-send: exactly one POST; the other surface's row reads Sending (m1)", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("o1", "Who owns?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, o1: { choice: "reply", text: "column" } }));
+  const views = [squad("alpha", "Alpha")];
+  const scope = M.useDecisionScope(views, [], null);
+  const queue = mount({ views, now: Date.now(), scope, undoMs: 30 });
+  t.after(() => queue.unmount());
+  byId(queue.render(), "boring-decision-send-btn").props.onClick();
+  // The column (rank 0) mounts during the undo window and now owns the ask.
+  const column = mount({ views, now: Date.now(), scope, undoMs: 30, cardsOnly: true });
+  t.after(() => column.unmount());
+  const colTree = column.render();
+  assert.equal(M.getAnswerOwners().get("o1")?.kind, "column");
+  const colSend = byId(colTree, "boring-decision-send-btn");
+  if (colSend) colSend.props.onClick();
+  const qTree = queue.render();
+  const jump = walk(qTree, (n) => n.type?.name === "AnswerJumpRow" && n.props.item.id === "o1")[0];
+  assert.ok(jump, "the queue shows a jump row to the column's card");
+  assert.match(JSON.stringify(byId(jump.type(jump.props), "boring-decision-compact-staged-o1")), /Sending · Undo is in the bar/);
+  await settle(() => st.posts.length > 0 && M.getDecisionDrafts().locked.size === 0);
+  await new Promise((r) => setTimeout(r, 60));
+  column.render(); queue.render();
+  assert.equal(st.posts.length, 1, "one POST for one answer");
+});
+
+test("Undo then Send again: exactly one POST", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("u1", "Again?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, u1: { choice: "reply", text: "once" } }));
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 20 });
+  t.after(() => d.unmount());
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  byId(d.render(), "boring-decision-undo-btn").props.onClick();
+  assert.equal(M.getDecisionDrafts().locked.size, 0, "Undo frees the ask");
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  await settle(() => st.posts.length > 0 && M.getDecisionDrafts().locked.size === 0);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(st.posts.length, 1);
+  assert.equal(byId(d.render(), "boring-decision-send-btn")?.props.children, "Send", "m4: no 'Send 0 answers'");
+});
+
+test("L1: a throw after the locks are claimed still releases them and ends sending", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("l1", "Throw?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, l1: { choice: "reply", text: "x" } }));
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d.unmount());
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  const RealMap = globalThis.Map;
+  globalThis.Map = class extends RealMap { constructor(x) { if (globalThis.__throwMap) { globalThis.__throwMap = false; throw new Error("boom"); } super(x); } };
+  const sendNow = byId(d.render(), "boring-decision-send-now-btn").props.onClick;
+  globalThis.__throwMap = true;
+  let rejected = null;
+  try {
+    const p = sendNow();
+    await Promise.resolve(p).catch((e) => { rejected = e; });
+  } finally { globalThis.Map = RealMap; globalThis.__throwMap = false; }
+  await settle(() => M.getDecisionDrafts().locked.size === 0);
+  assert.equal(rejected, null, "the send does not reject unhandled");
+  assert.equal(M.getDecisionDrafts().locked.size, 0, "locks released");
+  assert.equal(st.posts.length, 0);
+  assert.deepEqual(M.getDecisionDrafts().drafts.l1, { choice: "reply", text: "x" });
+  const tree = d.render();
+  assert.match(JSON.stringify(byId(tree, "boring-decision-banner")), /Send stopped \(boom\)/);
+  assert.equal(byId(tree, "boring-decision-send-btn").props.disabled, false, "not stuck in sending");
+});
+
+test("L2: an edit to an ask in a send is refused and reported, and its input is disabled", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("l2", "Locked?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, l2: { choice: "reply", text: "a" } }));
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d.unmount());
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  assert.deepEqual(M.updateDecisionDrafts((cur) => ({ ...cur, l2: { choice: "reply", text: "ab" } })), ["l2"]);
+  assert.equal(byId(d.render(), "boring-decision-input-l2").props.disabled, true);
+  assert.deepEqual(M.updateDecisionDrafts((cur) => ({ ...cur, other: { choice: "dismiss" } })), [], "unrelated edits are not refused");
+});
+
+// UX M2: focus goes to Undo on Send, back to the bar when the window ends or Undo is pressed, never stolen.
+function fakeDom() {
+  const body = { id: "body" };
+  const doc = { body, activeElement: body };
+  const el = (id, disabled = false) => ({ id, disabled, focus() { doc.activeElement = this; } });
+  const parts = { undo: el("undo"), send: el("send"), status: el("status") };
+  const bar = {
+    contains: (x) => Object.values(parts).includes(x),
+    querySelector: (sel) => sel.includes("undo-btn") ? parts.undo : sel.includes("send-btn") ? (parts.send.disabled ? null : parts.send) : sel.includes("bar-status") ? parts.status : null,
+  };
+  return { doc, bar, parts };
+}
+async function focusCase(t, { moveAway = false, undo = false } = {}) {
+  M.resetDecisionStoreForTest();
+  t.after(() => { M.resetDecisionStoreForTest(); delete globalThis.document; });
+  const st = { open: [ask("f1", "Focus?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, f1: { choice: "reply", text: "k" } }));
+  const { doc, bar, parts } = fakeDom();
+  globalThis.document = doc;
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 20 });
+  t.after(() => d.unmount());
+  const first = d.render();
+  byId(first, "boring-decision-bar").ref.current = bar;
+  doc.activeElement = parts.send; // keyboard on Send
+  byId(first, "boring-decision-send-btn").props.onClick();
+  doc.activeElement = moveAway ? { id: "elsewhere" } : doc.body; // the pressed button left the DOM (or the owner moved on)
+  d.render();
+  return { d, doc, parts, st };
+}
+test("M2: Send focuses Undo; when the window ends focus returns to the bar status", async (t) => {
+  const { d, doc, parts, st } = await focusCase(t);
+  assert.equal(doc.activeElement, parts.undo);
+  await settle(() => st.posts.length > 0 && M.getDecisionDrafts().locked.size === 0);
+  d.render();
+  assert.equal(doc.activeElement, parts.status);
+});
+test("M2: Undo returns focus to Send", async (t) => {
+  const { d, doc, parts } = await focusCase(t);
+  byId(d.render(), "boring-decision-undo-btn").props.onClick();
+  doc.activeElement = doc.body;
+  d.render();
+  assert.equal(doc.activeElement, parts.send);
+});
+test("M2: focus is not stolen when the owner moved elsewhere", async (t) => {
+  const { d, doc, st } = await focusCase(t, { moveAway: true });
+  assert.equal(doc.activeElement.id, "elsewhere");
+  await settle(() => st.posts.length > 0 && M.getDecisionDrafts().locked.size === 0);
+  d.render();
+  assert.equal(doc.activeElement.id, "elsewhere");
+});
+
+test("m4: an empty batch reads Send; hidden or note labels keep their counts", () => {
+  assert.equal(M.formatSendButtonLabel(0), "Send");
+  assert.equal(M.formatSendButtonLabel(1), "Send 1 answer");
+  assert.equal(M.formatSendButtonLabel(0, "", " · +1 hidden (VibeSquad)"), "Send 0 answers · +1 hidden (VibeSquad)");
 });
