@@ -246,7 +246,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await older.getByRole("button", { name: "Older choice" }).waitFor();
     const olderHead = older.getByRole("button", { name: "Older choice" });
     if (await olderHead.getAttribute("aria-expanded") !== "true") await olderHead.click();
-    assert.equal(await olderHead.getAttribute("aria-expanded"), "true");
+    // Rail unfolds from a window event (state update, then paint): wait for the DOM condition, don't sample it once.
+    await older.locator('button[aria-expanded="true"]').filter({ hasText: "Older choice" }).waitFor({ timeout: 10_000 });
     await older.getByTestId("decision-more").click();
     const alt = older.getByRole("button", { name: "Hold the first path" });
     await alt.click();

@@ -328,8 +328,8 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.she
 .decision-sticky-stack {
   display: flex;
   flex-direction: column;
-  flex: 0 1 auto;
-  min-height: min-content;
+  flex: 0 1000 auto; /* gives way before the transcript does (floor below) */
+  min-height: 76px; /* the toggle plus one 44px control */
   min-width: 0;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
@@ -358,6 +358,62 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.she
 
 @media (min-width: 1025px) {
   .decision-sticky-body { max-height: min(30dvh, 240px); }
+}
+
+/* idea-3238: beside docked decisions the transcript keeps 240px, or 40% of the chat column when that is smaller.
+   It is a flex basis, so the stack yields first and only a composer that needs the room can take more.
+   --chat-head is the Plan / Tasks line, which sits in flow above the messages. The rail chat has its own floors. */
+html[data-vibe="boring"] .drawer:has(> .decision-sticky-stack) {
+  --chat-floor: min(240px, 40%);
+  --chat-head: 0px;
+}
+html[data-vibe="boring"] .drawer:has(> .decision-sticky-stack):has(.tl-pinned-todo) { --chat-head: 41px; }
+html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-sticky-stack) > .drawer-shell {
+  flex: 1 1 calc(var(--chat-floor) + var(--chat-head));
+}
+html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-sticky-stack) .tl-pinned-todo-body { max-height: min(30dvh, 240px); overflow-y: auto; }
+
+/* Short windows: every docked decision folds to one line; opening its options shows the full card. */
+@media (max-height: 940px) {
+  html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-sticky-stack) {
+    .tl-head { padding-top: 0; }
+    .tl-pinned-todo-body { max-height: 84px; }
+    &:has(.tl-pinned-todo) { --chat-head: 29px; }
+    &:has(.tl-pinned-todo-body) { --chat-head: 117px; }
+    /* Same trade as the rail: only an open decision may take the transcript down. */
+    &:has(.decision-sticky-stack .dc-more[aria-expanded="true"]) { --chat-floor: min(120px, 40%); }
+
+    > .decision-sticky-stack { flex-direction: row; align-items: flex-start; min-height: 45px; }
+    .decision-sticky-toggle { flex: none; min-height: 44px; }
+    .decision-sticky-body { flex: 1 1 0; min-width: 0; align-self: stretch; padding-bottom: 0; }
+
+    .decision-card.pin { max-height: none; max-inline-size: none; margin: 0; padding: 0 8px 0 0; border-radius: 0; background: none; }
+    .decision-card.pin:not(:has(.dc-more[aria-expanded="true"])) {
+      flex-flow: row wrap;
+      align-items: center;
+      gap: 0 8px;
+      > .dc-summary { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      &.dc-full > .dc-summary { flex-basis: 100%; white-space: normal; } /* tapped: the whole question, buttons below */
+      > .dc-decides { display: none; }
+      > .dc-actions { flex: 0 1 auto; flex-flow: row nowrap; max-width: 60%; }
+      /* 44px to tap, 36px to look at, so stacked lines stay apart. */
+      > .dc-actions > .btn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-block: 0; border: solid transparent; border-width: 4px 0; background-clip: padding-box; }
+      > .dc-actions > :is(.dc-more, .dc-dismiss) { flex: none; }
+      > :is(.dc-note, .dc-err) { flex: 0 0 100%; }
+    }
+  }
+}
+
+/* Phones: the line keeps the question readable; the recommended fix waits behind "options". */
+@media (max-height: 940px) and (max-width: 600px) {
+  html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer > .decision-sticky-stack {
+    .decision-sticky-toggle { padding-inline: 8px; }
+    .dc-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .btn { position: relative; }
+    .dc-more { text-transform: capitalize; } /* "options (3)" stands alone here */
+    .dc-dismiss::before { content: "✕"; }
+    .decision-card.pin:not(:has(.dc-more[aria-expanded="true"])) > .dc-actions > :is(.dc-primary[data-testid="decision-do"], .dc-riff) { display: none; }
+  }
 }
 
 /* One Chat provider switch: status line above the composer row, and why a switch can't start. */

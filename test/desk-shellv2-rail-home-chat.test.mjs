@@ -51,6 +51,18 @@ for (const [width, height] of [[1280, 720], [1600, 900]]) {
         });
         const area = page.locator("#shell-v2-overlord-chat textarea").first();
         await area.waitFor({ timeout: 15_000 });
+        // waitFor only says the textarea is visible; the rail/grid can still be sizing it while demo data lands. Wait for the laid-out
+        // size (a DOM condition), then assert on the settled box so a slow first paint isn't read as a collapsed composer.
+        await area.evaluate(el => new Promise((resolve, reject) => {
+          const deadline = Date.now() + 10_000;
+          const check = () => {
+            const r = el.getBoundingClientRect();
+            if (r.width > 150 && r.height > 20) return resolve();
+            if (Date.now() > deadline) return resolve();
+            requestAnimationFrame(check);
+          };
+          check();
+        }));
         const box = await area.boundingBox();
         assert.ok(box && box.width > 150 && box.height > 20, `composer usable: ${JSON.stringify(box)}`);
         assert.ok(box.y + box.height <= height && box.x + box.width <= width, "composer inside the viewport");

@@ -296,6 +296,19 @@ for (const theme of ["dark", "light"]) {
       // Sticky mode (5066a6fd): the dismissed question stays in the transcript as decision-card-history, so only the docked pin is expected to go.
       const qc = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: question });
       await qc.first().waitFor();
+      // Phones cut the question to one line; a tap shows all of it, another folds it. The ✕ is still called Dismiss.
+      await page.setViewportSize({ width: 320, height: 844 });
+      const summary = qc.first().getByTestId("decision-summary");
+      const cut = () => summary.evaluate(el => el.scrollWidth > el.clientWidth);
+      await summary.scrollIntoViewIfNeeded();
+      assert.equal(await cut(), true, "the question is truncated at rest");
+      await summary.click();
+      assert.equal(await cut(), false, "a tap shows the whole question");
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the full question does not widen the page");
+      await summary.click();
+      assert.equal(await cut(), true, "a second tap folds it");
+      assert.equal(await qc.first().getByRole("button", { name: "Dismiss", exact: true }).count(), 1);
+      await page.setViewportSize({ width: 1920, height: 1080 });
       await qc.first().getByRole("button", { name: "Dismiss" }).click();
       await qc.first().waitFor({ state: "detached" });
       assert.equal(await qc.count(), 0, "answer card is gone after Dismiss");
@@ -349,7 +362,23 @@ for (const theme of ["dark", "light"]) {
         if (viewport.width === 320) {
           await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34 } });
         }
+        // idea-3238: the pins and the Plan / Tasks line sit in flow, one line each, and leave the transcript a readable height.
+        const layout = () => page.evaluate(() => {
+          const pinCard = [...document.querySelectorAll('[data-testid="decision-card-pin"]')].find(el => el.getClientRects().length);
+          const drawer = pinCard.closest(".drawer");
+          const box = selector => drawer.querySelector(selector).getBoundingClientRect();
+          const [stack, todo, transcript, composer] = [".decision-sticky-stack", ".tl-pinned-todo", ".timeline", ".composer"].map(box);
+          return { transcript: transcript.height, floor: Math.min(240, drawer.clientHeight * 0.4), pin: pinCard.querySelector(".dc-actions").getBoundingClientRect().bottom - pinCard.getBoundingClientRect().top, todo: todo.height,
+            inFlow: stack.bottom <= todo.top + 1 && todo.bottom <= transcript.top + 1 && transcript.bottom <= composer.top + 1 };
+        });
+        const size = `${viewport.width}×${viewport.height}`;
+        const rest = await layout();
+        assert.ok(rest.transcript >= rest.floor - 1, `transcript keeps its floor at ${size}: ${JSON.stringify(rest)}`);
+        assert.ok(rest.pin <= 45 && rest.todo <= 32, `pins fold to one line at ${size}: ${JSON.stringify(rest)}`);
+        assert.equal(rest.inFlow, true, `nothing overlays the transcript at ${size}: ${JSON.stringify(rest)}`);
         await pin.getByTestId("decision-more").click();
+        const opened = await layout();
+        assert.ok(opened.inFlow && opened.transcript >= 119, `an open decision leaves 120px at ${size}: ${JSON.stringify(opened)}`);
         await pin.getByRole("button", { name: `Apply ${BOTH}`, exact: true }).click();
         assert.equal(await focusedApply(), BOTH, "the pin's option focuses the fence's Apply card");
         assert.equal(await focusedTestId(), "proposal-apply-btn");
@@ -363,6 +392,18 @@ for (const theme of ["dark", "light"]) {
       await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, bottom: 0 } });
       await cdp.detach();
       await page.setViewportSize({ width: 1920, height: 1080 });
+      // Desk99 M1: an open Plan / Tasks list is capped only beside docked decisions.
+      const todoCap = async drawer => {
+        const todo = drawer.getByTestId("tl-pinned-todo");
+        await todo.click();
+        const cap = await todo.locator(".tl-pinned-todo-body").evaluate(el => ({
+          docked: !!el.closest(".drawer").querySelector(":scope > .decision-sticky-stack"),
+          maxHeight: getComputedStyle(el).maxHeight, overflowY: getComputedStyle(el).overflowY,
+        }));
+        await todo.click();
+        return cap;
+      };
+      assert.deepEqual(await todoCap(page.locator(".drawer:has(> .decision-sticky-stack)")), { docked: true, maxHeight: "240px", overflowY: "auto" });
       await pin.getByTestId("decision-more").click();
       await pin.getByRole("button", { name: `Skip review and apply ${NOCARD}` }).click();
       await page.waitForTimeout(300);
@@ -389,6 +430,9 @@ for (const theme of ["dark", "light"]) {
       await right.locator(card(BOTH)).getByTestId("proposal-apply-btn").waitFor();
       assert.equal(await survivorHeader.evaluate(el => el.isConnected), true, "the same drawer receives ownership");
       assert.equal(await card(BOTH).count(), 1, "the surviving drawer takes ownership");
+      for (const drawer of [left, right]) {
+        assert.deepEqual(await todoCap(drawer), { docked: false, maxHeight: "none", overflowY: "visible" }, "no docked decisions, no cap");
+      }
     });
   });
 }

@@ -42,7 +42,7 @@
   box-sizing: border-box;
 }
 
-.dc-compact-pin .dc-summary {
+.dc-compact-pin:not(.dc-full) .dc-summary {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
