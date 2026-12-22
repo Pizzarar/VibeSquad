@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { workingSignalState, type RunnerLink } from "./workingSignal";
-import { DEMO, usePaseo } from "./paseo";
+import { DEMO } from "./paseo";
+import { getRunnerLink, onRunnerLinkChange } from "./runnerBridge";
 import "./workingSignal.css";
 
 const QUERY = "(prefers-reduced-motion: reduce)";
@@ -14,8 +15,8 @@ const read = () => typeof window !== "undefined" && !!window.matchMedia && windo
 
 /** Runner link for the signal. Demo has no runner, so it counts as up. */
 export function useRunnerLink(): RunnerLink {
-  const { runnerConn } = usePaseo();
-  return DEMO ? "up" : runnerConn;
+  const link = useSyncExternalStore(onRunnerLinkChange, getRunnerLink, () => "unknown" as RunnerLink);
+  return DEMO ? "up" : link;
 }
 
 export function useWorkingSignal(running: number | null | undefined) {
