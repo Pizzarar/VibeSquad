@@ -46,7 +46,8 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     failHits = false;
     await hits.getByRole("button", { name: "Retry" }).click();
     await hits.getByText("No hits yet.", { exact: false }).waitFor({ state: "attached" });
-    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "false");
+    // Retry opens the panel (ShellV2RightStack retry(): setOpen(true) outside a decision peek, afd706fa/88b14dc9).
+    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "true");
     await openTry.click();
     const monitor = page.getByTestId("shell-v2-try-monitor");
     const preview = monitor.frameLocator("iframe");
