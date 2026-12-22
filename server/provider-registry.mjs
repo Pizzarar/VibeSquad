@@ -1339,6 +1339,14 @@ const OPUS_56_RE = /(?:^|\/)claude-opus-5-6(?=$|-|\[)/i;
 export function leadRequestOnlyModel(model) {
   return OPUS_56_RE.test(String(model ?? "").trim());
 }
+// 12-22 owner Lead 5.6 default: the provider whose stock Lead row upgrades to the Lead-only model (lead-handoff, agent-duties).
+const LEAD_DEFAULT_PROVIDER = "claude";
+export function leadDefaultProvider() {
+  return LEAD_DEFAULT_PROVIDER;
+}
+export function isLeadUpgradeProvider(providerId) {
+  return normalizeProviderFamily(providerId) === LEAD_DEFAULT_PROVIDER;
+}
 const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
 
 // Stored orders may include retired pools. Keep custom providers and unknown user models,

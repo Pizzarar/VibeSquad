@@ -48,9 +48,9 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, normalizeProviderFamily, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
-import { PROVIDERS, leadRequestOnlyModel } from "./provider-registry.mjs";
+import { PROVIDERS, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
@@ -1071,16 +1071,16 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
 export function currentLeadModel(profile, opts = {}) {
   const shipped = currentShippedLeadModel(profile);
   if (shipped) return shipped;
-  if (normalizeProviderFamily(profile?.provider) !== "claude" || (profile?.role && profile.role !== "lead")) return "";
+  if (!isLeadUpgradeProvider(profile?.provider) || (profile?.role && profile.role !== "lead")) return "";
   const name = String(profile?.name ?? "").trim().toLowerCase();
   // The Opus row only (Lead - Claude), never a lane variant such as Lead - Sonnet.
   if (name !== defaultClaudeCoordinatorProfile("lead").toLowerCase()) return "";
-  const def = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === "claude" && p.name.toLowerCase() === name);
+  const def = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === name);
   if (!def || String(profile?.model ?? "").trim().split("/").pop() !== def.model) return "";
   if (profile?.modeId && def.modeId && profile.modeId !== def.modeId) return "";
-  const target = PROVIDERS.claude?.models?.find((m) => m.status === "active" && m.preferredFor?.includes("lead") && leadRequestOnlyModel(m.id))?.id;
+  const target = PROVIDERS[leadDefaultProvider()]?.models?.find((m) => m.status === "active" && m.preferredFor?.includes("lead") && leadRequestOnlyModel(m.id))?.id;
   if (!target || target === def.model) return "";
-  return effectiveModelMode("claude", target, opts) === "active" && availableSpawnModel("claude", target, profile?.thinkingOptionId) !== null ? target : "";
+  return effectiveModelMode(leadDefaultProvider(), target, opts) === "active" && availableSpawnModel(leadDefaultProvider(), target, profile?.thinkingOptionId) !== null ? target : "";
 }
 
 /** Successor label naming the profile a failed-over lead was meant to run; the next handoff resolves that one first. */

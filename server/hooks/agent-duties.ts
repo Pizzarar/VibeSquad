@@ -142,6 +142,7 @@ import {
   UI_PHASE_LABEL,
   isUiPhaseLabel,
   automaticRung,
+  isLeadUpgradeProvider,
   isWeakestReviewLine,
   crossLineProviderOf,
   isRegionGated,
@@ -3282,7 +3283,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           !((routeOverride?.model || ownerCallerModel) && await leadPinTrustedNow());
         if (leadDefaultOn && matchedProfile) {
           const cur = currentLeadModel(matchedProfile);
-          if (cur && normalizeProviderFamily(matchedProfile.provider) === "claude") {
+          if (cur && isLeadUpgradeProvider(matchedProfile.provider)) {
             const m = String(matchedProfile.model ?? "");
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
           }
@@ -3840,7 +3841,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               matchedProfile = fo.profile;
               // 12-22 owner Lead 5.6 default: a Lead request failing over onto the stock Lead - Claude row runs the Lead default
               // too (same claude pool admission already judged; 5.6 only while active and advertised).
-              const foCur = leadDefaultOn && normalizeProviderFamily(fo.profile.provider) === "claude" ? currentLeadModel(fo.profile) : "";
+              const foCur = leadDefaultOn && isLeadUpgradeProvider(fo.profile.provider) ? currentLeadModel(fo.profile) : "";
               if (foCur && !String(fo.profile.model ?? "").includes("/")) matchedProfile = { ...fo.profile, model: foCur };
               legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
