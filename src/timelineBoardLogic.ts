@@ -266,6 +266,8 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     else lane(NO_LANE_ID, "No lane")[item.bucket].push({ ...item, lane: NO_LANE_ID });
   }
   for (const [id, entry] of lanes) {
+    // Finished rows never show in a hidden lane, even when other work keeps the lane on the board.
+    if (!visible(id)) entry.recentlyFinished = [];
     if (!visible(id) && !entry.active.length && !entry.blocked.length && !entry.coming.length) { lanes.delete(id); continue; }
     if (!visible(id)) { entry.hidden = true; entry.name = registry.get(id)?.name ?? entry.name; }
     entry.quiet = !entry.active.length && !entry.blocked.length && !entry.coming.length;

@@ -882,6 +882,147 @@ test("Board rework: blocked and needs-you cards wrap whole, long lane names stop
   });
 });
 
+// ---- T2b round 3: tab return, cold stall, selection by key, Exploring order, Coming wrap ----
+// A page clock the test can move: Date.now() = real time + window.__skew (ms).
+const skewInit = "const __now = Date.now.bind(Date); window.__skew = 0; Date.now = () => __now() + window.__skew;";
+const swapRoute = (routes, part, fn) => routes.map(r => r[0].includes(part) ? [r[0], fn] : r);
+
+test("R4: returning to the tab refreshes BOTH feeds and the clock, one request each even when focus and visibilitychange fire together", { timeout: 120_000, skip: browserSkip }, async t => {
+  const hits = { scheduler: 0, proposals: 0 };
+  const routes = swapRoute(boardRoutes(), "proposals/find", route => { hits.proposals++; return route.fulfill({ json: { ok: true, items: [] } }); });
+  // The shell has its own scheduler-status consumer; count only the board's request (fetch with cache: "no-store").
+  const countInit = `${skewInit} const __f = window.fetch.bind(window); window.__boardSched = 0; window.fetch = (i, o) => { if (String(i).includes("scheduler/status") && o && o.cache === "no-store") window.__boardSched++; return __f(i, o); };`;
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page, board } = await openBoard(openPage, baseUrl, { routes, init: countInit });
+    await board.getByText("Open attempt only").waitFor();
+    await page.waitForTimeout(1300); // past the de-dupe gap after the first load
+    const sched = () => page.evaluate(() => window.__boardSched);
+    const before = { ...hits, scheduler: await sched() };
+    const ghost = board.locator('[data-item^="work:"]', { hasText: "Open attempt only" });
+    await ghost.click(); // its details carry the clock-based "Dispatched 6m ago"
+    const detail = board.getByLabel("Selected item");
+    assert.match(await detail.innerText(), /Dispatched 6m ago/);
+    // Baseline: one plain focus. The shell's cockpit has its own proposals hook, so two requests can be two hooks; what must hold is that
+    // focus + visibilitychange together cost no more than focus alone, and that the board's scheduler request is exactly one.
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForTimeout(600);
+    const one = { scheduler: await sched() - before.scheduler, proposals: hits.proposals - before.proposals };
+    assert.equal(one.scheduler, 1, "one board scheduler request per return");
+    assert.ok(one.proposals >= 1, "a return refreshes the proposals feed, not only the scheduler");
+    await page.waitForTimeout(1300);
+    const mid = { scheduler: await sched(), proposals: hits.proposals };
+    // The tab was in the background for 10 minutes: the interval did not run. Returning fires focus and visibilitychange together.
+    await page.evaluate(() => { window.__skew = 10 * 60_000; window.dispatchEvent(new Event("focus")); document.dispatchEvent(new Event("visibilitychange")); });
+    await page.waitForFunction(() => /Dispatched 16m ago/.test(document.querySelector('[aria-label="Selected item"]')?.textContent ?? ""), null, { timeout: 5000 });
+    await page.waitForTimeout(500);
+    assert.equal(await sched() - mid.scheduler, 1, "focus + visibilitychange: still one scheduler request");
+    assert.equal(hits.proposals - mid.proposals, one.proposals, "focus + visibilitychange: no more proposal requests than focus alone");
+    // The clock caught up from the same return event (16m = the 6m ago row plus 10 minutes), without waiting for the 30 s interval.
+  });
+});
+
+test("R4: a first load that never answers reaches the partial board with Retry instead of loading forever", { timeout: 120_000, skip: browserSkip }, async t => {
+  let hang = true;
+  const routes = swapRoute(boardRoutes(), "scheduler/status", route => hang ? new Promise(() => {}) : route.fulfill({ json: boardStatus }));
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
+      contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript: boardInit(skewInit), routeHandlers: routes, defaultTimeout: 10_000 });
+    const board = page.getByTestId("timeline-board");
+    await board.getByText("Loading the board…").waitFor();
+    await page.evaluate(() => { window.__skew = 130_000; window.dispatchEvent(new Event("focus")); });
+    const notice = board.locator(".tb-notice");
+    await notice.waitFor();
+    assert.match(await notice.innerText(), /Some work couldn't load\. Active and Blocked counts may be incomplete, and upcoming work may be missing\./);
+    assert.ok(await board.locator(".tb-lane").count() > 0, "the roster's rows are on the partial board");
+    hang = false;
+    await notice.getByRole("button", { name: "Retry" }).click();
+    await board.getByText("Dock rework").waitFor();
+    await notice.waitFor({ state: "detached" });
+  });
+});
+
+test("R5: details follow the current board: a refreshed reason shows in Selected and in Ask about this; a vanished card closes the details", { timeout: 120_000, skip: browserSkip }, async t => {
+  let status = boardStatus;
+  const routes = swapRoute(boardRoutes(), "scheduler/status", route => route.fulfill({ json: status }));
+  const withReason = reason => ({ ...boardStatus, laneBlocked: { "vibesquad/shell": [{ id: "sh1", goal: "Dock rework", reason, needsOwner: true }, { id: "sh2", goal: "Splitters" }] } });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page, board } = await openBoard(openPage, baseUrl, { routes });
+    const card = board.locator('[data-item="blocked:shell:sh1"]');
+    await card.click();
+    const detail = board.getByLabel("Selected item");
+    assert.match(await detail.innerText(), /waits on owner budget/);
+    status = withReason("first changed reason");
+    await page.waitForTimeout(1300);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await board.locator('[data-item="blocked:shell:sh1"]', { hasText: "first changed reason" }).waitFor();
+    assert.match(await detail.innerText(), /first changed reason/, "Selected shows the refreshed reason");
+    assert.doesNotMatch(await detail.innerText(), /waits on owner budget/);
+    await board.getByRole("button", { name: "Ask about this", exact: true }).click();
+    assert.match(await page.getByPlaceholder("Steer Overlord").inputValue(), /reason: first changed reason/, "Ask uses the resolved item, not a saved copy");
+    // The card disappears: details close, nothing else opens.
+    status = { ...boardStatus, laneBlocked: { "vibesquad/shell": [{ id: "sh2", goal: "Splitters" }] }, laneBlockedTotal: {} };
+    await page.waitForTimeout(1300);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await detail.waitFor({ state: "detached" });
+    assert.equal(await board.locator('[data-item="blocked:shell:sh1"]').count(), 0);
+  });
+});
+
+test("R6: Exploring lists Needs you, then Running, then passive rows; +N more is a keyboard button that expands", { timeout: 120_000, skip: browserSkip }, async t => {
+  const many = Array.from({ length: 12 }, (_, i) => ({ id: `qa-${i}`, name: `Passive exploration ${i}` }));
+  const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...many] } : tm) };
+  const routes = [...swapRoute(boardRoutes({ projects: {}, work: [{ workId: "p", project: "vibesquad", lane: "shell", state: "queued", nextAction: "Coming task" }] }), "/api/teams", r => r.fulfill({ json: reg })),
+    ["**/__vibesquad/proposals/stages", r => r.fulfill({ json: { stages: { vibesquad: Object.fromEntries(many.map(l => [l.id, { stage: "exploring" }])) } } })]];
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
+      contextOptions: { viewport: { width: 1440, height: 900 } }, initScript: boardInit(), routeHandlers: routes, defaultTimeout: 8000 });
+    const list = page.getByRole("region", { name: "Exploring" });
+    const more = list.getByRole("button", { name: /^\+\d+ more$/ });
+    await more.waitFor();
+    const states = () => list.locator(".shell-v2-exploring-card").evaluateAll(rows => rows.map(r => r.dataset.state));
+    const first = await states();
+    const rank = s => s === "Needs you" ? 0 : s === "Running" ? 1 : 2;
+    assert.ok(first.some(s => s !== "Exploring"), `a live lane is in the visible rows: ${first}`);
+    assert.deepEqual(first, [...first].sort((a, b) => rank(a) - rank(b)), "Needs you first, then Running, then passive");
+    assert.equal(first.length, 8);
+    await more.focus();
+    await page.keyboard.press("Enter");
+    const all = await states();
+    assert.ok(all.length > 8, "Enter expands the list");
+    assert.deepEqual(all, [...all].sort((a, b) => rank(a) - rank(b)), "the order holds when expanded");
+    const fewer = list.getByRole("button", { name: "Show fewer" });
+    assert.equal(await fewer.getAttribute("aria-expanded"), "true");
+    await fewer.focus();
+    await page.keyboard.press("Space");
+    assert.equal((await states()).length, 8);
+  });
+});
+
+test("R7: the Coming filter wraps titles and lane names in full at 840, 1440 and 2560", { timeout: 150_000, skip: browserSkip }, async t => {
+  const lanes = Array.from({ length: 4 }, (_, i) => ({ id: `rl${i}`, name: `Regional rollout group ${i} for the new desktop project picker with a very long lane name` }));
+  const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...lanes] } : tm) };
+  const status = { ...boardStatus, work: lanes.map((l, i) => ({ project: "vibesquad", workId: `rw${i}`, lane: l.id, state: "queued", waveNumber: 1,
+    nextAction: `Verify the desktop project picker after restarting with the old workspace configuration, regional rollout group ${i}` })) };
+  const routes = swapRoute(boardRoutes(status), "/api/teams", r => r.fulfill({ json: reg }));
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const [width, height] of [[840, 900], [1440, 900], [2560, 1440]]) {
+      const { page, board } = await openBoard(openPage, baseUrl, { routes, viewport: { width, height }, theme: "light" });
+      await board.locator('.tb-lane[data-lane="rl0"]').waitFor();
+      await board.locator('.tb-tile[data-bucket="coming"]').click();
+      const clipped = await board.evaluate(root => {
+        const bad = [];
+        for (const el of root.querySelectorAll('.tb-lane .tb-it[data-bucket="coming"] b, .tb-lane .tb-name b, .tb-lane .tb-name code')) {
+          const cs = getComputedStyle(el);
+          if (cs.textOverflow === "ellipsis" || el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) bad.push(`${el.tagName} ${el.textContent.slice(0, 40)} ${cs.textOverflow} ${el.scrollWidth}/${el.clientWidth} ${el.scrollHeight}/${el.clientHeight}`);
+        }
+        return bad;
+      });
+      assert.deepEqual(clipped, [], `${width}: nothing is cut`);
+      await page.context().close();
+    }
+  });
+});
+
 test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
   mkdirSync(shotsOut, { recursive: true });
   const swap = (routes, fn) => routes.map(r => r[0].includes("scheduler/status") ? [r[0], fn] : r);
