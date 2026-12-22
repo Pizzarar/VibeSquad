@@ -46,7 +46,7 @@ Common to every fold: new test `test/desk-onechat-fold-<id>.test.mjs` (the old i
 | F8 | `CouncilAskModal.tsx:115` "Question" (council second model) | **V** `/council <question>`; modal keeps only the model/chair picker, opened by the verb with the question prefilled | `CouncilAskModal.tsx` |
 | F9 | `HandoffModal.tsx:161` "Initial prompt" (new agent first prompt) | **V** `/spawn <role> <prompt>`; modal keeps role/provider/model choice, no text box | `HandoffModal.tsx` |
 | F10 | `TeamFeed.tsx:156` "Post as owner…" (vs log) | **V** `/log <type> <text>` (types as `vs log`); feed becomes read-only | `TeamFeed.tsx` |
-| F11 | `IdeaInbox.tsx:731` "Type an idea or paste a dump" (Idea Inbox) | **V** `/idea <text>` (multi-line paste = one card per blank-line block, as the box does now); inbox keeps list + triage | `IdeaInbox.tsx` |
+| F11 | `IdeaInbox.tsx:731` "Type an idea or paste a dump" (Idea Inbox) | **V** `/idea <text>` (multi-line paste = one card per non-empty line (parity with the old box), as the box does now); inbox keeps list + triage | `IdeaInbox.tsx` |
 | F12 | `PinIdeas.tsx:450` "I just thought of…" (Idea Inbox / new team) | **V** `/idea` (same verb); "new team" branch = `/idea --new-team <name>`, else **P** draft | `PinIdeas.tsx` |
 | F13 | `CommandPalette.tsx:1284` palette send route (sendMessage) | **P** palette "Send…" row prefills One Chat instead of sending; palette search at `:735` stays | `CommandPalette.tsx` |
 | F14 | `BriefEditor.tsx:102` auto "Brief updated" ping | Editor stays. Ping becomes a one-line system note in the One Chat timeline + **P** draft chip "Tell agent brief changed" (not auto-sent); lean below | `BriefEditor.tsx` |
