@@ -92,6 +92,22 @@ const reasonOf = (raw: unknown) => {
   return RAW_ERROR.test(text) ? { reason: PROVIDER_ERROR_TEXT, reasonRecorded: true, rawReason: text } : { reason: text, reasonRecorded: true };
 };
 
+/** Bare status words the roster uses when no text was recorded: they say nothing, so the agent's last message is better. */
+const GENERIC_REASON = /^(error|attention|finished|permission|failed)$/i;
+export const REASON_CLIP = 110;
+/**
+ * Reason for a blocked agent card. A generic or missing reason falls back to the agent's last message (when the roster carries it),
+ * clipped for the card; the full text goes in rawReason, which the view shows in the tooltip.
+ */
+function agentReason(raw: unknown, lastMessage: unknown) {
+  const text = clean(raw);
+  const msg = clean(lastMessage).replace(/\s+/g, " ");
+  if (msg && (!text || GENERIC_REASON.test(text))) {
+    return { reason: msg.length > REASON_CLIP ? `${msg.slice(0, REASON_CLIP - 1).trimEnd()}…` : msg, reasonRecorded: true, ...(msg.length > REASON_CLIP ? { rawReason: msg } : {}) };
+  }
+  return reasonOf(raw);
+}
+
 /** The reason a hold or park recorded: the summary of the scheduler checkpoint written at that moment, never another one. */
 function holdReason(w: SchedulerWork, state: "held" | "parked"): string {
   const at = clean(state === "held" ? w.heldAt : w.parkedAt);
@@ -115,6 +131,14 @@ function namedAgent(work: SchedulerWork): string | null {
   const attempts = Array.isArray(work.dispatch?.attempts) ? work.dispatch!.attempts!.filter(Boolean) : [];
   const last = attempts.at(-1);
   return last?.agentId && !last.outcome ? last.agentId : null;
+}
+
+/** The one rule for a hidden or removed lane: what keeps it on the board. Used for items and for the feed's blockedMore count. */
+export function keepsHiddenLane(i: BoardItem): boolean {
+  // A blocked, held or parked scheduler row is real scheduler work. A blocked agent (errored, idle, worktree removed) or a lane-unit row is not.
+  return needsOwnerItem(i) || (i.bucket === "blocked" && i.source === "work") || (i.bucket === "active" && (i.source === "work" || i.source === "promise"))
+    // Coming in a hidden lane: only an authorized Promise waiting to start or a genuinely queued row. evidence-ready is stopped work.
+    || (i.bucket === "coming" && (i.source === "work" || i.source === "promise") && i.state === "queued");
 }
 
 export function buildTimelineBoard({ status, projectId, pending, views }: {
@@ -165,7 +189,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
       createdAt: clean(m.agent.createdAt) || undefined, startedAt: clean(m.agent.activeTurn?.startedAt) || undefined };
     if (needs || erroredLead) {
       const tone = m.attention?.tone;
-      const reason = reasonOf(m.attention?.reason ?? (erroredLead ? m.agent.lastError : ""));
+      const reason = agentReason(m.attention?.reason ?? (erroredLead ? m.agent.lastError : ""), m.agent.lastMessage);
       // A permission or needs-you flag waits on the owner. An agent error waits on a restart, not on an answer.
       const waitsOn: BoardWaitsOn = tone === "error" || (!tone && erroredLead) ? "other" : "owner";
       agentItems.set(m.agent.id, { ...base, key: `agent:${m.agent.id}`, bucket: "blocked", ...reason, waitsOn });
@@ -255,11 +279,9 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   coming.sort((a, b) => a.rank - b.rank);
   for (const { rank: _rank, ...item } of coming) items.push(item);
 
-  // Items in a hidden or removed lane: blocked work, owner asks, and active or queued scheduler work stay (the lane is tagged hidden);
-  // everything else (finished rows, roster-only running agents, lane units) is dropped. Items with no lane go to a "No lane" group.
-  const keepInHidden = (i: BoardItem) => i.bucket === "blocked" || needsOwnerItem(i) || (i.bucket === "active" && (i.source === "work" || i.source === "promise"))
-    // Coming in a hidden lane: only an authorized Promise waiting to start or a genuinely queued row. evidence-ready is stopped work.
-    || (i.bucket === "coming" && (i.source === "work" || i.source === "promise") && i.state === "queued");
+  // Items in a hidden or removed lane: only real owner asks and scheduler work (queued, active, blocked, held, parked) keep it on the board (the lane is tagged hidden).
+  // An errored or idle agent, a stale blocked row, finished rows and roster-only running agents are dropped. Items with no lane go to a "No lane" group.
+  const keepInHidden = keepsHiddenLane;
   const seen = new Set<string>();
   for (const item of items) {
     if (seen.has(item.key)) continue;
@@ -281,8 +303,10 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     if (!totalKey.toLowerCase().startsWith(prefix) || totalKey.length === prefix.length) continue;
     const id = totalKey.slice(prefix.length).toLowerCase();
     const more = Math.max(0, Math.floor(total) - (blockedListed.get(id) ?? 0));
-    const target = more ? lanes.get(id) ?? lane(totalKey.slice(prefix.length)) : undefined;
-    if (target && more) { target.blockedMore = more; target.quiet = false; if (!visible(id)) { target.hidden = true; target.name = registry.get(id)?.name ?? target.name; } }
+    // The feed's overflow count carries no owner ask or scheduler state: it never revives or pads a hidden lane (same rule as keepsHiddenLane).
+    if (!more || !visible(id)) continue;
+    const target = lanes.get(id) ?? lane(totalKey.slice(prefix.length));
+    target.blockedMore = more; target.quiet = false;
   }
   const list = [...lanes.values()];
   // Agents: one set of distinct roster ids. A second row naming an agent, or a lead on five rows, is still one agent with its one role.
