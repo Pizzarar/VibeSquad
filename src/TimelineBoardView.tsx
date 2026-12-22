@@ -13,9 +13,8 @@ export type BoardSelection = { item: BoardItem; laneName: string } | null;
 
 const clip = (text: string, max = 400) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
-function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lane: BoardLane; now: number; selected: boolean; onSelect: () => void }) {
+function ItemBar({ item, lane, now, selected, onSelect, live }: { item: BoardItem; lane: BoardLane; now: number; selected: boolean; onSelect: () => void; live: boolean }) {
   const review = item.role === "review";
-  const live = useRunnerLink() === "up";
   const ago = agoText(item.dispatchedAt, now);
   let kind: string;
   let tag: string | null = null;
@@ -28,10 +27,12 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
     kind = "blk";
     tag = review ? "REVIEW" : null;
     note = item.reasonRecorded ? item.reason ?? null : "No reason recorded";
+    if (!live) note = `last known: ${note}`;
   } else {
     kind = "com";
     // A lane unit marked "running" in a task file does not prove an agent is working: it stays Coming and says so.
     note = item.awaitingOwnerOk ? "awaiting your OK" : item.source === "laneNext" && item.state === "running" ? "marked running, no agent" : null;
+    if (!live && note) note = `last known: ${note}`;
     tag = item.source === "promise" ? "PROMISE" : item.source === "proposal" ? "PROPOSAL" : null;
   }
   const full = [item.title, tag, note, item.rawReason && item.rawReason !== note ? item.rawReason : null, item.waitsOn === "owner" ? "needs you" : null].filter(Boolean).join(" · ");
@@ -55,15 +56,15 @@ function FoldControl({ hidden, noAgent, expanded, noun, onToggle }: { hidden: nu
   </button>;
 }
 
-function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
-  lane: BoardLane; filter: BoardFilter; now: number; selectedKey: string | null; onSelect: (item: BoardItem) => void;
+function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }: {
+  live: boolean; lane: BoardLane; filter: BoardFilter; now: number; selectedKey: string | null; onSelect: (item: BoardItem) => void;
   /** Which folded sides of this lane the owner opened. */
   open: ReadonlySet<string>; onToggle: (side: string) => void;
 }) {
   const show = (bucket: BoardBucket) => !filter || filter === bucket;
   const finished = filter ? [] : lane.recentlyFinished;
   const shownFinished = finished.slice(0, 1);
-  const pick = (item: BoardItem) => <ItemBar key={item.key} item={item} lane={lane} now={now} selected={selectedKey === item.key} onSelect={() => onSelect(item)} />;
+  const pick = (item: BoardItem) => <ItemBar key={item.key} item={item} lane={lane} now={now} selected={selectedKey === item.key} onSelect={() => onSelect(item)} live={live} />;
   const needs = lane.blocked.some(i => i.waitsOn === "owner");
   // Owner waits lead the blocked list; the sort is stable so the feed's order holds inside each group.
   const blockedSorted = sortBlocked(lane.blocked);
@@ -72,7 +73,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
   const com = foldSide(lane.coming, open.has("coming"));
   const control = (side: string, hidden: number, noAgent: number, noun: string, total: number) => (hidden > 0 || (open.has(side) && total > 3)) &&
     <FoldControl hidden={hidden} noAgent={noAgent} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
-  const laneUnknown = useRunnerLink() !== "up";
+  const laneUnknown = !live;
   return <div className="tb-lane" data-unknown={laneUnknown || undefined} data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.length > 0 || lane.blockedMore > 0 || undefined}>
     <div className="tb-name" title={`${lane.name}${lane.laneId === NO_LANE_ID ? "" : ` · @${lane.laneId}`}${lane.hidden ? " · hidden lane" : ""}`}>
       <b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
@@ -206,7 +207,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       <div className="tb-axis" aria-hidden="true"><span>Active · recently finished</span><span>Blocked · coming next</span></div>
       <div className="tb-lanes">
         <div className="tb-now" aria-hidden="true"><span>NOW</span></div>
-        {layout.lanes.map(lane => <Lane key={lane.laneId} lane={lane} filter={filter} now={now} selectedKey={shownSelection?.item.key ?? null} onSelect={onSelect}
+        {layout.lanes.map(lane => <Lane key={lane.laneId} live={live} lane={lane} filter={filter} now={now} selectedKey={shownSelection?.item.key ?? null} onSelect={onSelect}
           open={new Set([...open].filter(k => k.startsWith(`${lane.laneId}|`)).map(k => k.slice(lane.laneId.length + 1)))} onToggle={side => toggleSide(lane.laneId, side)} />)}
         {!layout.lanes.length && <p className="tb-empty">{filter ? !live ? <UnknownNote text="Status unknown: cannot tell." /> : !fs.known[filter] ? `Cannot tell what is ${BUCKET_LABEL[filter].toLowerCase()}: part of the board did not load.`
           : filter === "coming" ? "Nothing is listed as coming yet. Upcoming work appears once the feed lists promises or next-up lane units." : `Nothing ${BUCKET_LABEL[filter].toLowerCase()} right now.`

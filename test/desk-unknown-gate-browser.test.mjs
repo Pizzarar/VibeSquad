@@ -45,7 +45,8 @@ const CONDITIONS = [
 ];
 const HEALTHY = { name: "healthy", sched: "up", link: "connected" };
 
-async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vibesquad&focus=1", wait = "shell-v2-build-timeline", shot = "", extraInit = "" }, body) {
+async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vibesquad&focus=1", wait = "shell-v2-build-timeline", shot = "", extraInit = "", work = WORK, refocus = false }, body) {
+  let flakyFail = false;
   const items = Array.from({ length: asks }, (_, i) => ask(i + 1));
   const events = link === "none" ? [] : [{ kind: link }];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
@@ -59,7 +60,7 @@ async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vi
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
-        ["**/__vibesquad/scheduler/status", r => sched === "down" ? r.fulfill({ status: 500, json: { error: "down" } }) : r.fulfill({ json: { projects: { vibesquad: { waveNumber: 1 } }, work: WORK, promises: [{ project: "vibesquad", proposalId: "p1", lane: "desk", title: "Ship the header", workIds: [] }] } })],
+        ["**/__vibesquad/scheduler/status", r => sched === "down" || (sched === "flaky" && flakyFail) ? r.fulfill({ status: sched === "flaky" ? 503 : 500, json: { error: "down" } }) : r.fulfill({ json: { projects: { vibesquad: { waveNumber: 1 } }, work, promises: [{ project: "vibesquad", proposalId: "p1", lane: "desk", title: "Ship the header", workIds: [] }] } })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/decisions", r => r.fulfill({ json: { items } })],
@@ -70,6 +71,8 @@ async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vi
     });
     if (wait) await page.getByTestId(wait).waitFor();
     await page.waitForTimeout(2200);
+    // "flaky": the first read succeeds (retained rows), a focus refresh then fails with 503 while the runner link stays up.
+    if (sched === "flaky") { flakyFail = true; await page.evaluate(() => window.dispatchEvent(new Event("focus"))); await page.waitForTimeout(1500); }
     await body(page);
     if (shot) await page.screenshot({ path: shot });
   });
@@ -244,5 +247,42 @@ test("unknown gate: healthy: Waves view keeps the plain Blocked label", { skip, 
   await visit(t, { ...HEALTHY, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
     await page.locator("[data-timeline-card][data-blocked]").first().click();
     assert.equal((await page.locator(".tl-inspector-head span").first().innerText()).trim(), "Blocked");
+  });
+});
+
+// desk118 (Grok review H1/H2/H3).
+test("unknown gate: board rows after a 503 refresh with the link up read last known, not BUILD/no agent running", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { sched: "flaky", link: "connected", width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" }, async page => {
+    const board = page.getByTestId("timeline-board");
+    assert.ok(await board.locator(".tb-tile[data-unknown]").count() > 0, "the tiles are unknown after the failed refresh");
+    const rows = board.locator(".tb-it:not([data-kind='fin'])");
+    const n = await rows.count();
+    assert.ok(n > 0, "retained rows are still drawn");
+    for (let i = 0; i < n; i++) assert.equal(await rows.nth(i).getAttribute("data-unknown"), "true", `row ${i} is marked unknown`);
+    const text = await board.innerText();
+    assert.doesNotMatch(text, /no agent running/i, "no live 'no agent running' claim");
+    assert.equal(await board.locator('.tb-it[data-kind="run"], .tb-it[data-kind="noagent"], .tb-it[data-kind="rev"]').count(), 0, "no live-kind rows");
+    assert.ok(await board.locator(".tb-lane[data-unknown]").count() > 0, "lanes are marked unknown");
+  });
+});
+test("unknown gate: Ready-only project under unknown lists the last-known Ready row, not 'no active or ready work'", { skip, timeout: 90_000 }, async t => {
+  const work = [{ workId: "r1", project: "vibesquad", lane: "hub", state: "ready", nextAction: "Wire the footer" }];
+  await visit(t, { sched: "up", link: "disconnected", width: 1440, height: 900, work }, async page => {
+    const flow = page.locator(".shell-v2-build-flow");
+    const text = await flow.innerText();
+    assert.match(text, /Wire the footer/, "the Ready row stays listed");
+    assert.match(text, /last known: ready/i);
+    assert.doesNotMatch(text, /no active or ready|No active, queued/i);
+    assert.doesNotMatch(await page.locator('[data-testid="shell-v2-build-timeline"]').innerText(), /no active or ready work/i);
+  });
+});
+test("unknown gate: Usage station with the scheduler down shows no Live badge", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { sched: "down", link: "connected", width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-track" }, async page => {
+    assert.equal(await page.locator(".shell-v2-station-badge", { hasText: /^Live$/ }).count(), 0, "no Live badge");
+  });
+});
+test("unknown gate: Usage station healthy keeps the Live badge", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { ...HEALTHY, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-track" }, async page => {
+    assert.ok(await page.locator(".shell-v2-station-badge", { hasText: /^Live$/ }).count() > 0, "Live badge when healthy");
   });
 });

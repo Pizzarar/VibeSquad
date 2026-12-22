@@ -1,4 +1,4 @@
-import { UnknownNote, WorkingSignal, reportStationSchedulerFresh, useRunnerLink } from "./WorkingSignal";
+import { UnknownNote, WorkingSignal, useRunnerLink } from "./WorkingSignal";
 import { agentsCopy, liveRunning, liveClaim, liveness, lastKnownText, type RunnerLink } from "./workingSignalLogic";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
@@ -637,7 +637,6 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const done = model.cards.filter(card => card.wave === "shipped").length;
   const runnerLink = useRunnerLink();
   const gate = liveness(runnerLink, !!scheduler.status && !scheduler.error);
-  useEffect(() => { reportStationSchedulerFresh(gate.known); return () => reportStationSchedulerFresh(true); }, [gate.known]);
   const building = liveRunning(timelineLiveAgents(model), runnerLink);
   const working = liveRunning(model.pulse.working, runnerLink);
   const blocked = model.cards.filter(card => card.blocked).length;
@@ -718,7 +717,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             onSelect={() => setSelection({ kind: "card", id: card.id })}
             onDragStart={event => { event.dataTransfer.setData("text/plain", card.id); event.dataTransfer.effectAllowed = "move"; setDragId(card.id); }} />;
         })}
-        {column === "shipped" && !space.cards.some(card => card.wave === "shipped") && <span className="tl-none">nothing yet</span>}
+        {column === "shipped" && !space.cards.some(card => card.wave === "shipped") && <span className="tl-none">{gate.known ? "nothing yet" : "Status unknown"}</span>}
       </div>)}
   </div>;
   };

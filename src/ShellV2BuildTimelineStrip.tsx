@@ -130,6 +130,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   // No scheduler snapshot (status unavailable) is as stale as a down link: neither may claim "Building".
   const isLive = link === "up" && !!status && !input.error;
   const nodes: BuildFlowNode[] = [];
+  // Original (pre-unknown) label per node: the Active/Ready list filters on it, then the unknown copy is applied.
+  const original = new Map<BuildFlowNode, string>();
   const shipped: BuildFlowNode[] = [];
   const needs: BuildNeed[] = [];
   const activeWorkLanes = new Set<string>();
@@ -137,6 +139,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
 
   for (const item of work) {
     const node = makeNode(item, laneName(item.lane));
+    original.set(node, node.label);
     if (!isLive && node.state === "active") node.label = "Status unknown";
     else if (!isLive && item.state !== "done") node.label = `last known: ${node.label.toLowerCase()}`;
     if (item.state === "done") {
@@ -231,9 +234,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   const rank: Record<BuildFlowState, number> = { gated: 0, active: 1, queued: 2 };
   nodes.sort((a, b) => rank[a.state] - rank[b.state]);
   const slices = nodes.filter(node => node.state === "active"
-    || (node.state === "queued" && ["Queued", "Ready"].includes(node.label)));
-  // Stale status makes no scheduler claim: queued rows must not say "Ready"/"Queued" either.
-  if (!isLive) for (const node of slices) if (node.state === "queued") node.label = "Status unknown";
+    || (node.state === "queued" && ["Queued", "Ready"].includes(original.get(node) ?? node.label)));
+  // Stale status makes no live claim: queued rows keep their place but read "last known: ready/queued" (set in the loop above).
   return {
     nodes,
     slices,

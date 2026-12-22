@@ -373,8 +373,7 @@ for (const theme of ["dark", "light"]) {
         });
         const size = `${viewport.width}×${viewport.height}`;
         const rest = await layout();
-        // desk99: the phone bar may wrap a long health word to a second line (~14px), so the floor allows that one line.
-        assert.ok(rest.transcript >= rest.floor - 15, `transcript keeps its floor at ${size}: ${JSON.stringify(rest)}`);
+        assert.ok(rest.transcript >= rest.floor - 1, `transcript keeps its floor at ${size}: ${JSON.stringify(rest)}`);
         assert.ok(rest.pin <= 45 && rest.todo <= 32, `pins fold to one line at ${size}: ${JSON.stringify(rest)}`);
         assert.equal(rest.inFlow, true, `nothing overlays the transcript at ${size}: ${JSON.stringify(rest)}`);
         await pin.getByTestId("decision-more").click();
