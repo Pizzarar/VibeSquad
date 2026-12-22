@@ -345,8 +345,8 @@ export function openWorkersTab() {
 }
 
 /** Sidebar worker row classes: selected, plus a red tint for active errors or amber for other attention. */
-const workerRowCls = (on: boolean, worker: Member) => {
-  const [item] = attentionItems([worker]);
+const workerRowCls = (on: boolean, worker: Member, peers: readonly Member[]) => {
+  const [item] = attentionItems([worker], undefined, peers);
   return ["boring-worker-row", on && "on", item?.kind === "error" ? "needs-err" : item && isCountedAttention(item) && "needs-attn"].filter(Boolean).join(" ");
 };
 
@@ -419,7 +419,7 @@ export function boringSidebarModel(view: TeamView | undefined, now = Date.now(),
       leadStatus: pin.lead?.agent.status ?? "none",
       needsYou: pinNeeds(pin),
       err: pinErr(pin),
-      workerNeedsYou: countedItems(attentionItems(pin.workers ?? [])).length,
+      workerNeedsYou: countedItems(attentionItems(pin.workers ?? [], undefined, view?.members ?? [])).length,
       running: pin.running,
       age: boringConversationAge(pin, now),
     }));
@@ -427,7 +427,7 @@ export function boringSidebarModel(view: TeamView | undefined, now = Date.now(),
   const deskErr = pinErr(zones.hub) || deskPins.some(pinErr) || core.overlord.err || core.riffbot.err;
   const projectErr = errorAgents.size > 0;
   // R8-6: Overlord and RiffBot render their own badges on always-visible rows, so the Desk header counts only the remaining Desk workers (header + rows == hubNeedsYou).
-  const deskWorkersNeedsYou = deskWorkers.filter(worker => isInNeedsYou(worker, now)).length;
+  const deskWorkersNeedsYou = deskWorkers.filter(worker => isInNeedsYou(worker, now, view?.members ?? [])).length;
   const deskWorkersErr = deskWorkers.some(worker => errorAgents.has(worker.agent.id));
   return { core, conversations, hubNeedsYou, totalNeedsYou, deskErr, projectErr, deskWorkersNeedsYou, deskWorkersErr };
 }
@@ -1229,7 +1229,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const openProjectOverview = (id: string) => { setOverviewTab("overview", id); openProject(id); };
   const isOn = (v: TeamView, key: string) => sel.rowKey === `${v.team.id}|${key}`;
   const workerRow = (v: TeamView, pin: Pin, laneId: string, w: Pin["workers"][number], testPrefix = "boring-worker") => (
-    <button key={w.agent.id} type="button" className={workerRowCls(isOn(v, "worker:" + w.agent.id), w)} data-testid={`${testPrefix}-${w.agent.id}`} aria-current={isOn(v, "worker:" + w.agent.id) ? "true" : undefined} onClick={() => openTarget(v, pin, laneId, { role: "worker", agentId: w.agent.id })}>
+    <button key={w.agent.id} type="button" className={workerRowCls(isOn(v, "worker:" + w.agent.id), w, v.members)} data-testid={`${testPrefix}-${w.agent.id}`} aria-current={isOn(v, "worker:" + w.agent.id) ? "true" : undefined} onClick={() => openTarget(v, pin, laneId, { role: "worker", agentId: w.agent.id })}>
       <span className={`boring-dot ${w.agent.status} ${glyphCls(glyphStatusOf(w.agent, now), w.attention?.tone)}`} />
       <span className="boring-row-label" title={w.agent.title ?? w.agent.id.slice(0, 8)}>{w.agent.title ?? w.agent.id.slice(0, 8)}</span>
       <span className="boring-conv-age">{formatTimestamp(w.agent.updatedAt, "relative")}</span>
@@ -1240,7 +1240,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     // A worker open in either split pane counts as on screen (R3.1), not only the selected one.
     const inPane = (id: string) => mode === "chat" && panes.split && (id === panes.leftActiveId || id === panes.rightActiveId);
     // R3.1: every worker Needs-you counts (permission, pick, error, stalled) gets its own row, so own rows == the lane badge.
-    const shown = workers.filter((w) => isOn(v, "worker:" + w.agent.id) || inPane(w.agent.id) || isInNeedsYou(w, now));
+    const shown = workers.filter((w) => isOn(v, "worker:" + w.agent.id) || inPane(w.agent.id) || isInNeedsYou(w, now, v.members));
     const rest = workers.filter((w) => !shown.includes(w));
     const fold = boringWorkerFold(rest, now);
     return (

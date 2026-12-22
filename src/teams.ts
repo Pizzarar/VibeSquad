@@ -1,7 +1,7 @@
 import type { AutonomyMode } from "../server/studio-autonomy-policy.mjs";
 import type { PaseoAgent } from "./agentTypes";
 import { useSyncExternalStore } from "react";
-import { kindOfAttention } from "./attentionItems.ts";
+import { errorRoutedToLead, kindOfAttention } from "./attentionItems.ts";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { getUserName, needsYouBadge } from "./userName.ts";
@@ -1172,8 +1172,11 @@ export function checkBuddyOverlap(
 export const shownLanesOf = (team: Pick<TeamDef, "lanes">): LaneDef[] => (team.lanes ?? []).filter((l) => l.state !== "removed");
 
 /** Counts toward a needs-you badge: open attention on a live (not archived, not closed) agent that is not a retired lead. */
-export const countsAsNeedsYou = (m: Member): boolean => {
+export const countsAsNeedsYou = (m: Member, peers?: readonly Member[] | number): boolean => {
   const kind = kindOfAttention(m);
+  // idea-3140 Q1: a worker error relayed to a live lead is the lead's, not the owner's. `peers` is the lane's members; as a bare
+  // `.filter(countsAsNeedsYou)` callback it is the index, so only an array counts (otherwise the worker is its own peer set: no lead, counted).
+  if (kind === "error" && errorRoutedToLead(m, Array.isArray(peers) ? peers : [m])) return false;
   return kind !== null && kind !== "finished" && m.kind !== "old-lead";
 };
 
@@ -1257,7 +1260,7 @@ export function buildTeamViews(members: Member[]): TeamView[] {
         team,
         members: mine,
         lanes,
-        needsYou: mine.filter(countsAsNeedsYou).length,
+        needsYou: mine.filter((m) => countsAsNeedsYou(m, mine)).length,
         running: mine.filter((m) => m.agent.status === "running").length,
         unsorted: mine.filter((m) => isUnsortedMember(m.agent)),
       };

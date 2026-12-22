@@ -5603,7 +5603,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 logProfileMetric(labels, agent.cwd, `fallback=quota result=deferred agent=${agent.id} provider=${quota.provider} pool=${quota.pool} family=${quota.family} resetAt=${quota.resetAt ?? "unknown"} checkpointPreserved=true taskBoundaryFallbackEligible=${quota.taskBoundaryFallbackEligible}`, [agent.id]);
                 return;
               }
-              return await handleFailure(paseo, agent, error ?? {});
+              const retrying = await handleFailure(paseo, agent, error ?? {});
+              // idea-3140 Q1: a worker whose failed turn is NOT being retried reaches its live lane lead (the owner's Needs-you skips it).
+              if (!retrying && !isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker") {
+                await relayWorkerFailure(paseo, agent, labels, String(error?.message ?? "")).catch((e) => log(`worker-failure relay failed: ${e}`));
+              }
+              return;
             }
             if (outcome.kind !== "completed") {
               // Cancelled / other non-completed outcomes produce no digest, but a lead's
@@ -5984,25 +5989,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // not only at turn_ended). confirmTakeover above stays here.
 
     // A4: transient network error retry with exponential backoff.
-    async function handleFailure(paseo: Paseo, agent: any, error: { message?: string; quota?: boolean; regionBlocked?: boolean; kind?: string; at?: number }) {
+    async function handleFailure(paseo: Paseo, agent: any, error: { message?: string; quota?: boolean; regionBlocked?: boolean; kind?: string; at?: number }): Promise<boolean> {
+      // Returns true when an A4 retry was scheduled or is already in flight (no final failure yet).
       const { quota, regionBlocked, at } = error;
       const message = String(error.message ?? "");
       const rateLimited = error.kind === "transient-rate-limit";
-      if (regionBlocked || REGION_BLOCKED_RE.test(message)) return;
-      if (quota || (!rateLimited && !TRANSIENT_ERROR.test(message))) return;
+      if (regionBlocked || REGION_BLOCKED_RE.test(message)) return false;
+      if (quota || (!rateLimited && !TRANSIENT_ERROR.test(message))) return false;
       const metric = (detail: string) => {
         if (rateLimited) logProfileMetric(agent.labels ?? {}, agent.cwd, `fallback=transient kind=transient-rate-limit agent=${agent.id} provider=${agent.provider} pool=${spawnFamily(agent.provider, agent.model)} ${detail}`, [agent.id]);
       };
-      if (rateLimited && at && Date.now() - at > UPSTREAM_RESPAWN_MAX_AGE_MS) return metric("result=skipped reason=stale");
+      if (rateLimited && at && Date.now() - at > UPSTREAM_RESPAWN_MAX_AGE_MS) return void metric("result=skipped reason=stale"), false;
       if (upstreamRespawnClaimed.has(agent.id)) {
         log(`transient error on ${agent.id}: no A4 retry, it was re-spawned after an upstream failure (idea-504)`);
-        return;
+        return true;
       }
       const n = retries.get(agent.id) ?? 0;
       if (n >= MAX_RETRIES) {
         metric(`result=exhausted attempts=${n + 1}`);
         log(`transient error on ${agent.id} persisted after ${n} retries: ${message}`);
-        return;
+        return false;
       }
       retries.set(agent.id, n + 1);
       const delay = Math.min(30_000, deps.retryBaseMs * 2 ** n);
@@ -6032,6 +6038,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           done();
         }
       }, delay);
+      return true;
+    }
+
+    /**
+     * idea-3140 Q1: a worker's turn failed for good. Wake its live lane lead with a [done]-type line through queueWake (the same primitive
+     * the former-lead relay uses) and stamp `vs.err-relayed` on the worker so the owner's Needs-you (attentionItems) skips it only when
+     * a lead really got it. No live lead, or an asleep Squad: no relay, no label, the owner row stays.
+     */
+    async function relayWorkerFailure(paseo: Paseo, agent: any, labels: Labels, message: string) {
+      const where = teamOf(labels, agent.cwd);
+      if (!where) return;
+      if (teamAsleep(where.team, where.lane, "lead")) return;
+      const lead = await findLead(paseo, where.team, where.lane);
+      if (!lead || lead.id === agent.id) return;
+      const text = `FAIL worker turn failed: ${agent.title || agent.id}${message ? ` (${message.slice(0, 200)})` : ""}`;
+      // Durable delivery first: the team log survives a lost in-memory wake (`vs log --since-me` recovers it). No append = no stamp.
+      try {
+        appendLog(where.team, { agent: String(agent.id), lane: where.lane, type: "done", text, refs: [String(agent.id)] });
+      } catch (e) {
+        log(`worker-failure log append failed for ${agent.id}: ${e}`);
+        return;
+      }
+      queueWake(where.team, {
+        ts: new Date().toISOString(),
+        agent: String(agent.id),
+        lane: where.lane,
+        type: "done",
+        text,
+        refs: [String(agent.id)],
+      });
+      await deps.setLabels(agent.id, { [ERR_RELAYED_LABEL]: new Date().toISOString() }).catch((e: unknown) => log(`err-relayed marker failed for ${agent.id}: ${e}`));
     }
 
     // ---- Hook 3: event-driven lead wakeups ---------------------------------
@@ -6067,6 +6104,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      */
     const doneReported = new Set<string>();
     const AUTO_ARCHIVED_LABEL = "vs.auto-archived";
+    const ERR_RELAYED_LABEL = "vs.err-relayed";
     const WORKER_CLOSE_GRACE_MS = 3000;
 
     /**
