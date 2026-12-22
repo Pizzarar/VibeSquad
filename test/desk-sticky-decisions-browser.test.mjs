@@ -73,23 +73,22 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     });
 
     const chat = page.getByRole("region", { name: "Overlord chat" });
-    const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Decisions" });
+    const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
     const stack = chat.getByTestId("decision-sticky-stack");
-    const count = stack.getByTestId("decision-sticky-count");
-    const toggle = stack.getByTestId("decision-sticky-toggle");
-    const cards = stack.getByTestId("decision-card-pin");
     const mirrors = needs.getByTestId("needs-you-chat-decision");
     const timeline = chat.locator(".timeline");
-    await count.getByText("2", { exact: true }).waitFor();
-    assert.deepEqual(await cards.getByTestId("decision-summary").allTextContents(), ["Newer choice", "Older choice"]);
+    // Desktop (L1): the Overlord's decisions are folded rows in the rail's Needs you, not a docked stack over the transcript.
+    await mirrors.first().waitFor();
+    assert.equal(await stack.count(), 0);
+    assert.deepEqual((await mirrors.locator(".shell-v2-right-fold-text").allTextContents()).sort(), ["Newer choice", "Older choice"]);
     assert.equal(await mirrors.count(), 2);
     assert.equal(await needs.getByText(log.ask).count(), 0);
     await timeline.evaluate(el => { el.scrollTop = 0; });
-    const y = (await stack.boundingBox()).y;
+    const rowsY = (await mirrors.first().boundingBox()).y;
     const scrollTop = await timeline.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop; });
     assert.ok(scrollTop > 0, "fixture has a scrollable transcript");
-    assert.equal((await stack.boundingBox()).y, y);
-    assert.ok(y < (await timeline.boundingBox()).y);
+    assert.equal((await mirrors.first().boundingBox()).y, rowsY, "the rows stay put while the transcript scrolls");
+    assert.ok(rowsY < (await timeline.boundingBox()).y);
 
     const badgeLayout = [];
     const safeAreaInsets = await page.context().newCDPSession(page);
@@ -133,16 +132,18 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await insets.evaluate(el => el.remove());
     await page.setViewportSize({ width: 1920, height: 1080 });
-    await count.getByText("2", { exact: true }).waitFor();
+    await mirrors.first().waitFor();
+    assert.equal(await mirrors.count(), 2);
 
-    await toggle.click();
-    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-    assert.ok(await count.isVisible());
-    assert.equal(await cards.first().isVisible(), false);
+    // A folded row opens in place to its card, and hiding the chat does not take the rows with it.
+    const olderRow = mirrors.filter({ hasText: "Older choice" });
+    const olderFold = olderRow.getByRole("button", { name: "Older choice" });
+    assert.equal(await olderFold.getAttribute("aria-expanded"), "false");
+    assert.equal(await olderRow.getByTestId("decision-card-pin").isVisible(), false);
     await chat.getByRole("button", { name: "Minimize chat" }).click();
-    await mirrors.getByText("Older choice").click();
-    assert.equal(await toggle.getAttribute("aria-expanded"), "true");
-    assert.ok(await cards.last().evaluate(el => el.parentElement === document.activeElement));
+    await olderFold.click();
+    assert.equal(await olderFold.getAttribute("aria-expanded"), "true");
+    await olderRow.getByTestId("decision-card-pin").waitFor();
 
     const direction = page.locator("#station-tab-direction");
     const center = page.locator(".shell-v2-cockpit-center");
@@ -197,7 +198,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body { padding-inline: 16px; padding-bottom: 20px; }" });
       for (const theme of ["dark", "light"]) {
         await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        const control = active.getByTestId("decision-do").first();
+        // Direction no longer carries answer controls: its queue cards link to the rail.
+        const control = active.getByTestId("decision-answer-in-rail").first();
         await control.click({ trial: true });
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport width ${width}, ${theme}`);
         const overflow = await active.locator(".boring-decision-desk").evaluate(el => {
@@ -233,19 +235,27 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       await safeArea.evaluate(el => el.remove());
     }
 
-    const older = panel.getByTestId("decision-card-queue").filter({ hasText: "Older choice" });
+    // Direction's card links to the rail; the answer itself (retry, delivery, history) happens in the rail row.
+    const directionOlder = panel.getByTestId("decision-card-queue").filter({ hasText: "Older choice" });
+    assert.equal(await directionOlder.getByTestId("decision-do").count(), 0, "no answer controls in Direction");
+    await directionOlder.getByTestId("decision-answer-in-rail").click();
+    const older = mirrors.filter({ hasText: "Older choice" });
+    await older.getByRole("button", { name: "Older choice" }).waitFor();
+    assert.equal(await older.getByRole("button", { name: "Older choice" }).getAttribute("aria-expanded"), "true");
     await older.getByTestId("decision-more").click();
     const alt = older.getByRole("button", { name: "Hold the first path" });
     await alt.click();
     await older.getByRole("alert").getByText(/Recipient offline/).waitFor();
-    assert.equal(await count.innerText(), "2");
+    assert.equal(await mirrors.count(), 2);
     await alt.evaluate(button => { button.click(); button.click(); });
     await directionBadge.getByText("2", { exact: true }).waitFor();
-    await count.getByText("1", { exact: true }).waitFor();
     await mirrors.getByText("Older choice").waitFor({ state: "detached" });
+    assert.equal(await mirrors.count(), 1);
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
 
-    await panel.getByTestId("decision-do").click();
+    const newer = mirrors.filter({ hasText: "Newer choice" });
+    if (await newer.getByRole("button", { name: "Newer choice" }).getAttribute("aria-expanded") !== "true") await newer.getByRole("button", { name: "Newer choice" }).click();
+    await newer.getByTestId("decision-do").click();
     await directionBadge.getByText("1", { exact: true }).waitFor();
     await stack.waitFor({ state: "detached" });
     await mirrors.first().waitFor({ state: "detached" });
