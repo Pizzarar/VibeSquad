@@ -364,7 +364,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       </li>;
       })}
     </ol> : <div className="shell-v2-build-flow-empty">
-      {model.unknown ? <UnknownNote text="Status unknown: no active or queued slices known." testId="shell-v2-build-flow-unknown" />
+      {model.unknown ? <UnknownNote text="Status unknown: cannot tell what is active or queued." testId="shell-v2-build-flow-unknown" />
         : <span>No active, queued, or gated slices.</span>}
     </div>}
   </section>;

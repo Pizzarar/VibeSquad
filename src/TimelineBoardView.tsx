@@ -87,7 +87,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }
       })}
       {finished.length > shownFinished.length && <span className="tb-more">+{finished.length - shownFinished.length} earlier</span>}
       {show("active") && <div className="tb-run">{act.shown.map(pick)}</div>}
-      {show("active") && control("active", act.hidden, act.hiddenNoAgent, "active", lane.active.length)}
+      {show("active") && control("active", act.hidden, live ? act.hiddenNoAgent : 0, "active", lane.active.length)}
     </div>
     <div className="tb-right">
       {show("blocked") && blk.shown.map(pick)}

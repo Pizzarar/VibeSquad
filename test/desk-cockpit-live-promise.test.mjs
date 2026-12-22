@@ -417,6 +417,9 @@ test("live lane with 0 workers shows inspector, error details, and Open lane lin
     ...props, project: null, projectLabel: id => id, canOpenLane: () => false,
   }));
   assert.doesNotMatch(hiddenOpen, /data-testid="shell-v2-live-lane-open"/);
+  // The dead link is replaced by a disabled button that says why.
+  assert.match(hiddenOpen, /data-testid="shell-v2-live-lane-open-disabled"[^>]*disabled/);
+  assert.match(hiddenOpen, /No conversation for this lane yet\./);
 });
 
 test("live lane deduplicates identical blocker reason and error lines", async () => {

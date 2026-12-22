@@ -51,7 +51,7 @@ function BuildOverview({ model, projectId, onOpenLane }: {
         </li>)}
       </ul> : <p className="shell-v2-build-empty">{idleWithAgents
         ? `Nothing scheduled · ${model.running} ${model.running === 1 ? "agent" : "agents"} running`
-        : model.unknown ? <UnknownNote text="Status unknown: no active or ready work to show." /> : "Nothing active or ready."}</p>}
+        : model.unknown ? <UnknownNote text="Status unknown: cannot tell what is active or ready." /> : "Nothing active or ready."}</p>}
     </section>
 
     <details className="shell-v2-build-shipped" data-testid="shell-v2-build-shipped">

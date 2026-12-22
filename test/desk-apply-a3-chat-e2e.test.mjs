@@ -247,7 +247,7 @@ for (const theme of ["dark", "light"]) {
       // 6. Narrow viewport: cards wrap without horizontal overflow.
       if (theme === "dark") {
         await page.setViewportSize({ width: 320, height: 800 });
-        await page.waitForTimeout(300);
+        await page.waitForFunction(() => innerWidth === 320 && document.documentElement.clientWidth <= 320);
         await page.screenshot({ path: join(shots, `chat-320x800-${theme}.png`), animations: "disabled" });
         const narrow = await card(DEC).evaluate(el => ({ card: el.scrollWidth <= el.clientWidth + 1, page: document.documentElement.scrollWidth <= window.innerWidth }));
         assert.deepEqual(narrow, { card: true, page: true }, "decision Apply card does not overflow at 320px");
@@ -276,7 +276,7 @@ for (const theme of ["dark", "light"]) {
       // The matching option focuses this card's own Apply, not the first slot on the page (DEC sits above it).
       await dc2.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
       await dc2.getByRole("button", { name: `Apply ${DEC2}`, exact: true }).click();
-      await page.waitForTimeout(300);
+      await page.waitForFunction(id => document.activeElement?.closest?.('[data-testid="proposal-apply-card"]')?.getAttribute("data-proposal-id") === id, DEC2);
       assert.equal(await focusedApply(), DEC2, "matching option focuses its own proposal's Apply");
       assert.equal(await dc2.getByTestId("decision-apply-missing").count(), 0, "the no-card note clears on a tap that finds its card");
       assert.equal(await boundary.count(), 0, "no error boundary after Apply option taps");
@@ -328,7 +328,7 @@ for (const theme of ["dark", "light"]) {
       await both.getByTestId("decision-more").click();
       await page.evaluate(() => document.activeElement?.blur?.());
       await both.getByRole("button", { name: `Apply ${BOTH}`, exact: true }).click();
-      await page.waitForTimeout(300);
+      await page.waitForFunction(id => document.activeElement?.closest?.('[data-testid="proposal-apply-card"]')?.getAttribute("data-proposal-id") === id, BOTH);
       assert.equal(await focusedApply(), BOTH, "the decision option focuses the fence's Apply card");
       assert.equal(await focusedTestId(), "proposal-apply-btn", "focus is on the real Apply button");
       const fenceApply = card(BOTH).getByTestId("proposal-apply-btn");
@@ -350,7 +350,7 @@ for (const theme of ["dark", "light"]) {
       // 8b. An un-negated "Skip review and apply prop-x" is an Apply option (m3): it sends nothing, and with no card on the page it says so.
       await both.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
       await both.getByRole("button", { name: `Skip review and apply ${NOCARD}` }).click();
-      await page.waitForTimeout(300);
+      await both.getByTestId("decision-apply-missing").waitFor();
       assert.match(await both.getByTestId("decision-apply-missing").innerText(), new RegExp(`No Apply card for ${NOCARD}`), "no card on the page: visible note, not a dead tap");
       assert.equal(await both.count(), 1, "the decision stays");
       // 8c. The pinned copy above the chat has no slot of its own either: same fallback, same note.
@@ -406,7 +406,7 @@ for (const theme of ["dark", "light"]) {
       assert.deepEqual(await todoCap(page.locator(".drawer:has(> .decision-sticky-stack)")), { docked: true, maxHeight: "240px", overflowY: "auto" });
       await pin.getByTestId("decision-more").click();
       await pin.getByRole("button", { name: `Skip review and apply ${NOCARD}` }).click();
-      await page.waitForTimeout(300);
+      await pin.getByTestId("decision-apply-missing").waitFor();
       assert.match(await pin.getByTestId("decision-apply-missing").innerText(), new RegExp(`No Apply card for ${NOCARD}`), "the pin says so too");
       assert.equal(sent.length, 0, `Apply options send nothing: ${sent}`);
       assert.equal(authorizations.filter(a => [BOTH, NOCARD].includes(a.proposalId)).length, 0, "option taps and Undo authorize nothing");
@@ -473,8 +473,10 @@ test("A3 Shell v2: the chat fence keeps one Apply card (the waiting row left the
       const card = page.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${OK}"]`);
       const apply = card.getByTestId("proposal-apply-btn");
       await apply.waitFor();
+      const answered = page.waitForResponse(r => /proposals\/find\?.*pending/.test(r.url()));
       releasePending();
-      await page.waitForTimeout(300);
+      await answered;
+      await page.waitForLoadState("networkidle");
       assert.equal(await card.count(), 1, "one Apply owner for the fence");
       const contextPanel = page.getByTestId("boring-context-panel");
       if (await contextPanel.getAttribute("data-open") === "true") {

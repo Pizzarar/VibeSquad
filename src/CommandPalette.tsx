@@ -1215,9 +1215,16 @@ export function CommandPaletteHost(props: {
       });
       return;
     }
-    // Cockpit guard: with the fold on but no One Chat mounted yet, the cockpit still never sends from the palette, it only stages a draft.
-    // The draft store is keyed by agent. The F13 "off" flag is the explicit opt-out back to direct send, and non-cockpit pages keep sending on Enter.
+    // Cockpit guard: with the fold on but no One Chat on screen, the cockpit grid still never sends from the palette, it only stages a draft.
+    // The draft store is keyed by agent, so a draft needs a recipient whose project has a One Chat to show it. An unresolved agent
+    // would hide the text under a key no chat reads, so that case keeps the ask in the box instead of staging it.
+    // The F13 "off" flag is the explicit opt-out back to direct send. Pages with neither a One Chat nor the cockpit grid (classic, Psycho, phone) send on Enter.
     if (route.kind === "send" && paletteFoldOn() && document.querySelector(".shell-v2-cockpit-grid")) {
+      const projectId = props.members.find((m) => m.agent.id === route.agentId)?.team.id ?? null;
+      if (!resolveRightChatTarget(props.views, projectId)?.agent) {
+        setFeedback({ text: `No ${route.recipientName} chat to draft in here. Nothing was sent.` });
+        return;
+      }
       prefillOverlordChat(route.agentId, route.text);
       setQ("");
       setFeedback({ text: `Added to the ${route.recipientName} chat draft. Nothing was sent.` });

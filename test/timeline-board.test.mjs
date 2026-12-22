@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildTimelineBoard, NO_REASON_RECORDED } from "../src/timelineBoardLogic.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
+import { itemContext } from "../src/timelineBoardLayout.ts";
 
 const P = "site";
 const agent = (id, over = {}) => ({ id, status: "running", title: `T-${id}`, createdAt: "2026-12-21T10:00:00Z", labels: {}, ...over });
@@ -266,4 +267,15 @@ test("a stale attempt never pulses the old lane: the agent now runs in another l
   const old = byLane(b, "old"), now = byLane(b, "new");
   assert.deepEqual(old.active.map(i => [i.agentId, i.noConfirmedAgent]), [[undefined, true]]);
   assert.deepEqual(now.active.map(i => i.agentId), ["mover"]);
+});
+
+test("itemContext: live=false says last known and never claims no agent confirmed running", () => {
+  const item = { key: "k", workId: "w", title: "Do it", bucket: "active", noConfirmedAgent: true };
+  const live = itemContext(item, "desk", "site", Date.now(), true);
+  assert.match(live, /Active, no agent confirmed running/);
+  const stale = itemContext(item, "desk", "site", Date.now(), false);
+  assert.match(stale, /Active \(last known\)/);
+  assert.doesNotMatch(stale, /no agent confirmed running/);
+  assert.match(itemContext({ ...item, bucket: "blocked" }, "desk", "site", Date.now(), false), /Blocked \(last known\)/);
+  assert.match(itemContext({ ...item, bucket: "coming" }, "desk", "site", Date.now(), false), /Coming \(last known\)/);
 });
