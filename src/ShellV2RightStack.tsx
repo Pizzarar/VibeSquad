@@ -24,6 +24,7 @@ import { resolveRightChatTarget } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
+import { useOneChatReceipts } from "./oneChatReceipts";
 import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
 
@@ -523,6 +524,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           {overlord
             ? <>
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
+              {(compact || chatClosed) && <LatestReceipt chatId={overlord.id} />}
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
                   chatOnly pinDecisions compactOverlordChat decisionsInRail={!hubFallback} compactTarget={isOverlord ? undefined : target.label}
@@ -549,4 +551,11 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
       </div></OpenRowsContext.Provider>}
     </aside>
   );
+}
+
+/** Where the transcript is hidden (compact drawer, minimized chat) the last verb receipt still shows, so a verb is never silent. */
+function LatestReceipt({ chatId }: { chatId: string }) {
+  const last = useOneChatReceipts(chatId, true).at(-1);
+  if (!last) return null;
+  return <div className="one-chat-receipt" role={last.tone === "err" ? "alert" : "status"} data-tone={last.tone} data-testid="one-chat-receipt">{last.text}</div>;
 }
