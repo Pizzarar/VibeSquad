@@ -152,7 +152,8 @@ test("role+override: model and provider overrides land as picked (not reverted),
           await assertModelOverride(h.spawn, key, g.provider, m);
         }
         if (!DEFAULT_TIER_LADDER[g.provider].top) continue;
-        const rung = await h.spawn(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }));
+        // The modal's SEAT follows the role row (12-22: a Lead row seated as a worker would keep Opus 5.5, r3 H3).
+        const rung = await h.spawn(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }), SEAT(key));
         assert.equal(rung.config.provider, runnerProviderOf(g.provider), `${key} ${g.provider} rung`);
         const expected = landingPick(role, DEFAULT_TIER_LADDER, "tierA-invariant", { roleKey: key, override: { provider: g.provider } });
         assert.equal(rung.config.model, expected.model, `${key} ${g.provider} rung model`);

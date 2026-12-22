@@ -140,7 +140,7 @@ test("idea-3109 r14 H2: successor handoff from a Gemini or Codex predecessor wit
   const noDisk = { cappedProviders: [], cappedProvidersPath: join(dirname(profilesPath), "no-caps.json") };
   for (const [provider, model] of [["antigravity-cli", "gemini-4-neon"], ["antigravity-cli", "gemini-4-hydrogen-medium"], ["codex", "gpt-6.2-sol"]]) {
     const { profileName, spawnCfg } = resolveLeadProfile({ provider, model, labels: { role: "lead", lane: "site-polish" } }, profilesPath, noDisk);
-    assert.deepEqual([profileName, spawnCfg.provider, spawnCfg.model], ["Lead - Claude", "claude", "claude-opus-5-5"], `${provider}/${model}`);
+    assert.deepEqual([profileName, spawnCfg.provider, spawnCfg.model], ["Lead - Claude", "claude", "claude-opus-5-6"], `${provider}/${model}`);
   }
 });
 

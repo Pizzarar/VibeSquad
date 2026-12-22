@@ -27,7 +27,7 @@ mkdirSync(TMP, { recursive: true });
 test("Lever 1 (updated idea-3109): Lead chain is Opus -> Sol -> Neon, keeping explicit overrides and other roles intact", () => {
   for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
     const def = resolveRoute({ role: "lead", lane: "vibesquad", stakes, ...HERMETIC });
-    assert.deepEqual([def.provider, def.model, def.effort], ["claude", "claude-opus-5-5", "medium"], `default lead/${stakes}`);
+    assert.deepEqual([def.provider, def.model, def.effort], ["claude", "claude-opus-5-6", "medium"], `default lead/${stakes}`);
     const codex = resolveRoute({ role: "lead", lane: "vibesquad", stakes, ...HERMETIC, caps: ["claude"] });
     assert.deepEqual([codex.provider, codex.model, codex.effort], ["codex", "gpt-6.2-sol", "medium"], `codex lead/${stakes}`);
     const agy = resolveRoute({ role: "lead", lane: "vibesquad", stakes, ...HERMETIC, caps: ["claude", "codex"] });
