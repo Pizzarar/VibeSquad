@@ -180,6 +180,29 @@ test("M2: after a confirmed spawn, Retry needs neither the packet endpoint nor t
   assert.deepEqual(kinds(), ["spawn", "update", "update", "send", "log"]);
 });
 
+test("M1 r2: a lead that starts running while the packet loads is not switched", async () => {
+  const f = fixture();
+  let release;
+  globalThis.fetch = () => new Promise(r => { release = () => r({ ok: true, status: 200, json: async () => ({ exists: true, path: "p.md" }) }); });
+  M.startOneChatSwap({ ...f, profileName });
+  await tick(() => !!release);
+  S.agents.set(f.agent.id, { ...f.agent, status: "running" });
+  release();
+  await tick(() => M.oneChatSwapFor(f.agent)?.phase === "failed");
+  assert.deepEqual(kinds(), [], "nothing spawned or retired");
+  assert.match(M.oneChatSwapFor(f.agent).error, /current turn finishes/);
+});
+
+test("H1 r2: Retry of a failed one-click switch replays it as one-click, whatever the picker and composer hold now", () => {
+  const key = "k";
+  const oneClick = { key, phase: "failed", fromDraft: false };
+  assert.equal(M.swapRetryAction(oneClick, { provider: "codex" }), "replay");
+  assert.equal(M.swapRetryAction(oneClick, null), "replay");
+  assert.equal(M.swapRetryAction({ ...oneClick, fromDraft: true }, { provider: "codex" }), "staged-send");
+  assert.equal(M.swapRetryAction({ ...oneClick, fromDraft: true }, null), "replay");
+  assert.equal(M.swapRetryAction({ ...oneClick, fromDraft: true, successorId: "n" }, { provider: "codex" }), "replay");
+});
+
 test("an unavailable pick fails instead of switching to another provider", async () => {
   const f = fixture();
   M.startOneChatSwap({ ...f, profileName: "Lead - Nobody" });

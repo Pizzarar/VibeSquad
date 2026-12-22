@@ -83,8 +83,10 @@ export async function runLeadSuccessor(opts: {
   spawnOnce: ReturnType<typeof createSuccessorSpawn>;
   onStep?: (step: string) => void;
   onSpawned?: (id: string) => void;
+  /** Runs right before a new successor is spawned (not on a repeat): throw to abort. */
+  beforeSpawn?: () => void;
 }): Promise<{ id: string }> {
-  const { plan, lead, profile, defaults, draft, initialProfileName, title, labels, prompt, packet, spawnOnce, onStep, onSpawned } = opts;
+  const { plan, lead, profile, defaults, draft, initialProfileName, title, labels, prompt, packet, spawnOnce, onStep, onSpawned, beforeSpawn } = opts;
   const { teamId, laneId } = plan;
   if (!packet?.exists) {
     onStep?.("Running vs handoff…");
@@ -96,9 +98,12 @@ export async function runLeadSuccessor(opts: {
     throw new Error("The selected Lead provider is unavailable.");
   }
   onStep?.("Spawning successor…");
-  const r = await spawnOnce((prompt) => spawnTeamAgent(successorSpawnRequest({
-    profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd, labels,
-  })), prompt, draft);
+  const r = await spawnOnce((prompt) => {
+    beforeSpawn?.();
+    return spawnTeamAgent(successorSpawnRequest({
+      profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd, labels,
+    }));
+  }, prompt, draft);
   onSpawned?.(r.id);
   await finishLeadSuccessor({ plan, lead, title, packet, successorId: r.id, onStep });
   return r;

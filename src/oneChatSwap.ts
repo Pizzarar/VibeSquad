@@ -120,9 +120,12 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
         return;
       }
       // The live agent, not the one captured at the click: a turn may have started since (or before a Retry).
-      const live = getPaseoState().agents.get(leadId) ?? lead.agent;
-      const blocked = swapBlockedReason(live, getQueued(leadId).length);
-      if (blocked) throw new Error(blocked);
+      const assertIdle = () => {
+        const live = getPaseoState().agents.get(leadId) ?? lead.agent;
+        const blocked = swapBlockedReason(live, getQueued(leadId).length);
+        if (blocked) throw new Error(blocked);
+      };
+      assertIdle();
       const { picked: profile } = successorCoordinatorChoice(getProfilesState(), lead.laneId ?? "", profileName);
       // No dialog shows the pick here, so never fall through to another provider's profile.
       if (!profile || profile.name !== profileName) throw new Error("The selected Lead provider is unavailable.");
@@ -133,6 +136,7 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
         title: plan.next.title,
         labels: { ...plan.next.labels, ...automaticPickLabels(profile.name, profileName) },
         prompt: plan.promptFor(packet.path), packet, spawnOnce,
+        beforeSpawn: assertIdle, // the packet load took time: the lead may be running by now
         onSpawned(id) {
           successorId = id;
           finish = () => finishLeadSuccessor({ plan, lead, title: plan.next.title, packet, successorId: id });
