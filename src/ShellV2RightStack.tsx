@@ -557,5 +557,6 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
 function LatestReceipt({ chatId }: { chatId: string }) {
   const last = useOneChatReceipts(chatId, true).at(-1);
   if (!last) return null;
-  return <div className="one-chat-receipt" role={last.tone === "err" ? "alert" : "status"} data-tone={last.tone} data-testid="one-chat-receipt">{last.text}</div>;
+  // The one live-region node; the transcript's own lines are plain rows, so a verb announces once.
+  return <div className="one-chat-receipt one-chat-receipt-latest" role={last.tone === "err" ? "alert" : "status"} data-tone={last.tone} data-testid="one-chat-receipt-latest"><time dateTime={last.ts}>{new Date(last.ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time> {last.text}</div>;
 }

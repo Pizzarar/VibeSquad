@@ -236,7 +236,7 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     const chat = page.locator("#shell-v2-overlord-chat");
     const area = chat.locator("textarea").first();
     const armed = chat.getByTestId("one-chat-armed");
-    const receipts = chat.getByTestId("one-chat-receipt");
+    const receipts = chat.locator("[data-testid^=one-chat-receipt]:visible");
     const error = chat.getByTestId("send-error");
     const sent = () => page.evaluate(() => globalThis.__sent ?? []);
     const shoot = async name => {
@@ -277,7 +277,9 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     inboxDown = false;
     await area.press("Enter");
     await receipts.first().waitFor();
-    assert.equal(await receipts.first().innerText(), "parked 1 idea → Inbox");
+    assert.match(await receipts.first().innerText(), /\bparked 1 idea → Inbox$/);
+    assert.equal(await chat.getByTestId("one-chat-receipt-latest").count() <= 1, true);
+    assert.equal(await chat.locator("[role=status].one-chat-receipt").count() <= 1, true, "one status node per verb");
     assert.equal(await area.inputValue(), "");
     assert.equal(await error.count(), 0);
     assert.deepEqual(parked, ["dark mode"]);
@@ -300,13 +302,28 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     await chat.getByTestId("send-retry").click();
     await armed.waitFor({ state: "detached" });
     assert.deepEqual(await sent(), [[other, "ship the header"]]);
-    assert.match(await receipts.last().innerText(), /^Sent to .*ship the header$/);
+    assert.match(await receipts.last().innerText(), /Sent to .*ship the header$/);
     assert.equal(await area.getAttribute("placeholder"), defaultPlaceholder);
     await page.evaluate(id => globalThis.__setStatus(id, "idle"), chatId);
     await area.fill("and you?");
     await area.press("Enter");
     await page.waitForFunction(() => globalThis.__sent.length === 2);
     assert.equal((await sent())[1][0], chatId, "one send only");
+
+    // A verb spends a one-send recipient too (M2).
+    await page.evaluate(id => globalThis.__arm.setOneChatRecipient(id), other);
+    await armed.waitFor();
+    await area.fill("/idea spend it");
+    await area.press("Enter");
+    await armed.waitFor({ state: "detached" });
+    assert.equal((await sent()).length, 2, "the verb sent nothing to the recipient");
+
+    // A long draft grows the composer; its second line is visible (F13).
+    await area.fill("line one\nline two");
+    assert.ok(await area.evaluate(el => el.scrollHeight <= el.clientHeight + 1 && el.clientHeight > 40), "two lines fit");
+    await area.fill("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+    assert.ok(await area.evaluate(el => el.clientHeight <= 140 && el.scrollHeight > el.clientHeight), "capped, then scrolls");
+    await area.fill("");
 
     // Reply chip: Esc and ✕ clear it, a verb leaves it, a send goes to its owner and nowhere else.
     const arm = () => page.evaluate(() => globalThis.__arm.setOneChatChip({ label: "Answering: which header?", payload: { send: async text => { globalThis.__reply = text; } } }));
@@ -337,6 +354,21 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     assert.equal(await page.evaluate(() => globalThis.__reply), "the new one");
     assert.equal((await sent()).length, 2);
 
+    // Fold flag off: no verbs offered, a verb is a plain message, as on base.
+    await page.evaluate(() => localStorage.setItem("vs.onechat.fold.f0", "off"));
+    await page.reload();
+    await area.waitFor({ timeout: 15_000 });
+    await area.pressSequentially("/");
+    assert.equal((await items.allInnerTexts()).some(x => /^\/(idea|log|council|spawn)\b/.test(x.trim())), false, "no verbs in the menu");
+    await area.fill("");
+    const parkedBefore = parked.length, sentBefore = (await sent()).length;
+    await page.evaluate(id => globalThis.__setStatus(id, "idle"), chatId);
+    await area.fill("/idea flag off");
+    await area.press("Enter");
+    await page.waitForFunction(n => (globalThis.__sent?.length ?? 0) > n, sentBefore);
+    assert.equal(parked.length, parkedBefore, "not intercepted");
+    await page.evaluate(() => localStorage.removeItem("vs.onechat.fold.f0"));
+
     // Every other composer: no verbs offered, none intercepted.
     const { page: classic } = await open(`/?demo=1&agent=${other}`, "classic");
     const box = classic.locator(".composer-row textarea").first();
@@ -351,4 +383,11 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     assert.deepEqual(await classic.evaluate(() => globalThis.__sent), [[other, "/idea stays a message"]]);
     assert.equal(parked.length, before);
   });
+});
+
+test("fold flag: only 0/off turn F0 off; receipts hide with it", () => {
+  const set = v => { globalThis.localStorage = { getItem: () => v }; };
+  try {
+    for (const [v, on] of [[null, true], ["1", true], ["0", false], ["off", false]]) { set(v); assert.equal(M.oneChatFoldOn("f0"), on, String(v)); }
+  } finally { delete globalThis.localStorage; }
 });

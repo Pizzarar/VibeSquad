@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { stopAgent, usePaseo } from "./paseo";
 import { vsListDirectory } from "./vsFiles";
@@ -29,7 +29,7 @@ import {
 } from "./projectContext";
 import { readableLeadTitle } from "./BoringAgentHeader";
 import { composerSendTitle, describeQueueWait } from "./oneChatQueueReason";
-import { setOneChatChip, setOneChatRecipient, useOneChatArmed } from "./oneChatPrefill";
+import { oneChatFoldOn, setOneChatChip, setOneChatRecipient, useOneChatArmed } from "./oneChatPrefill";
 import { ONE_CHAT_VERB_COMMANDS, verbInfo } from "./oneChatVerbs";
 import "./oneChat.css";
 
@@ -243,14 +243,24 @@ export function Composer({
   const origDraft = useRef("");
   const { agents, workspaces } = usePaseo();
   useTeams();
+  const foldOn = compactOverlordChat && oneChatFoldOn("f0");
   const armedNow = useOneChatArmed();
   const armedTo = compactOverlordChat && armedNow.recipient && armedNow.recipient !== agent.id ? agents.get(armedNow.recipient) : undefined;
   const armedName = armedTo ? composerTargetName(armedTo) : "an agent that is no longer running";
   /** One Chat: where the next send goes when it is not this chat's own agent. */
-  const armed = !compactOverlordChat ? null
+  const armed = !foldOn ? null
     : armedNow.chip ? { label: armedNow.chip.label, field: armedNow.chip.label, placeholder: "Type your reply" }
     : armedNow.recipient && armedNow.recipient !== agent.id ? { label: `To: ${armedName}`, field: `Message ${armedName}`, placeholder: `Message ${armedName}` }
     : null;
+  // One Chat grows with its draft up to ~6 lines (F13), then scrolls; an empty draft goes back to one line.
+  useLayoutEffect(() => {
+    const ta = taRef.current;
+    if (!compactOverlordChat || !ta) return;
+    ta.style.height = "auto";
+    const cap = 134;
+    ta.style.height = `${Math.min(Math.max(ta.scrollHeight + 2, 40), cap)}px`;
+    ta.style.overflowY = ta.scrollHeight + 2 > cap ? "auto" : "hidden";
+  }, [draft, compactOverlordChat]);
   const disarm = () => { setOneChatChip(null); setOneChatRecipient(null); taRef.current?.focus(); };
   const slashMenuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -266,7 +276,7 @@ export function Composer({
   const slash = dismissed ? null : slashToken(draft, caret);
   const mention = dismissed || slash ? null : mentionToken(draft, caret);
   // One Chat's own verbs come first, and only where they would run: at the start of the message.
-  const slashItems = !slash ? [] : compactOverlordChat
+  const slashItems = !slash ? [] : foldOn
     ? filterSlash([...(draft.slice(0, slash.start).trim() ? [] : ONE_CHAT_VERB_COMMANDS), ...cmds], slash.query, Infinity)
     : filterSlash(cmds, slash.query);
   const urlItem: MentionEntry | null = mention && isUrlMention(mention.query) ? { path: mention.query, kind: "file" } : null;
@@ -628,7 +638,7 @@ export function Composer({
               }}
             >
               {c}
-              {compactOverlordChat && verbInfo(c) && (
+              {foldOn && verbInfo(c) && (
                 <span className="one-chat-verb-hint"> {verbInfo(c)!.usage} <span>{verbInfo(c)!.hint}</span></span>
               )}
             </div>

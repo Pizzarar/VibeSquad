@@ -48,7 +48,7 @@ import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason
 import { BoringAgentHeader, readableLeadTitle } from "./BoringAgentHeader";
 import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { laneDisplayName } from "./boringLocation";
-import { getOneChatArmed, setOneChatChip, setOneChatRecipient } from "./oneChatPrefill";
+import { getOneChatArmed, oneChatFoldOn, setOneChatChip, setOneChatRecipient } from "./oneChatPrefill";
 import { addOneChatReceipt } from "./oneChatReceipts";
 import { parseOneChatVerb, runOneChatVerb } from "./oneChatVerbs";
 import { useAgentConfig } from "./useAgentConfig";
@@ -379,13 +379,18 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const lastBehavior = useRef<ActiveTurnBehavior | null>(null);
 
   /** One Chat only (idea-3240): a verb, an armed chip or a one-send recipient takes this send. False = send to the chat's own agent. */
-  const sendElsewhere = async (behavior: ActiveTurnBehavior): Promise<boolean> => {
-    const verb = parseOneChatVerb(draft);
+  // Sync decision (L2): the lock is taken before any await, so a second Enter cannot slip in.
+  const sendElsewhereWanted = (): boolean => {
     const { chip, recipient } = getOneChatArmed();
-    if (!verb && !chip && (!recipient || recipient === agent.id)) {
+    if (!parseOneChatVerb(draft) && !chip && (!recipient || recipient === agent.id)) {
       if (recipient) setOneChatRecipient(null);
       return false;
     }
+    return true;
+  };
+  const sendElsewhere = async (behavior: ActiveTurnBehavior): Promise<boolean> => {
+    const verb = parseOneChatVerb(draft);
+    const { chip, recipient } = getOneChatArmed();
     const typed = draft;
     const note = (text: string, tone?: "ok" | "err") => addOneChatReceipt(agent.id, text, tone);
     const preview = () => { const t = typed.trim(); return t.length > 140 ? `${t.slice(0, 139)}…` : t || "(files)"; };
@@ -404,9 +409,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       clear: () => {
         setBusy(true);
         clearDraft();
+        setOneChatRecipient(null); // a one-send recipient is spent by any send, a verb included
         if (verb) return; // an armed chip waits for the reply it was set for
         setOneChatChip(null);
-        setOneChatRecipient(null);
       },
       restore: () => {
         setDraft(restoredDraft(typed, draftRef.current));
@@ -432,6 +437,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           return kept === "keep" ? undefined : true;
         }
         if (chip) {
+          // The chip payload has no behavior field: Ctrl+Enter on a chip is a plain reply, `behavior` does not apply.
           await chip.payload.send(typed);
           note(`${chip.label} · sent: ${preview()}`);
           return true;
@@ -462,7 +468,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     if (sendLock.current.held) return;
     if (stagedSwapBlocked || (inPlaceSwap && oneChatSwapFor(agent)?.phase === "switching")) return;
     // Before the queue branch: a verb typed while the agent runs is handled now, not queued.
-    if (compactOverlordChat && overrideText === undefined && await sendElsewhere(behavior)) return;
+    if (compactOverlordChat && overrideText === undefined && oneChatFoldOn("f0") && sendElsewhereWanted() && await sendElsewhere(behavior)) return;
     const sentFiles = atts.items;
     const sentCtx = ctxSrc.items;
     const base = overrideText !== undefined ? overrideText : draft.trim() ? draft : imgs.images.length ? "(image)" : "";

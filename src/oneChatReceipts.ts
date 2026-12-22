@@ -1,6 +1,7 @@
 // One Chat fold F0 (idea-3240): one-line receipts for what the One Chat composer did besides messaging its own agent (a verb, a
 // reply-to chip, a one-send recipient). In memory only, keyed by the chat's agent id; the Timeline places them by time.
 import { useSyncExternalStore } from "react";
+import { oneChatFoldOn } from "./oneChatPrefill";
 
 export type OneChatReceipt = { id: string; ts: string; text: string; tone: "ok" | "err" };
 
@@ -21,6 +22,7 @@ export const getOneChatReceipts = (chatId: string): readonly OneChatReceipt[] =>
 
 /** `enabled` is false in every chat but One Chat, so no other timeline shows these. */
 export function useOneChatReceipts(chatId: string | undefined, enabled: boolean): readonly OneChatReceipt[] {
-  const get = () => (enabled && chatId ? getOneChatReceipts(chatId) : NONE);
+  const on = enabled && oneChatFoldOn("f0");
+  const get = () => (on && chatId ? getOneChatReceipts(chatId) : NONE);
   return useSyncExternalStore(subscribe, get, get);
 }
