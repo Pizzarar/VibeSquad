@@ -7,6 +7,10 @@
 // stops running, one last read settles it, and if the file still equals the snapshot the session says
 // the agent finished without touching it. The watch stays on until the session is dismissed, so a
 // late write still shows up.
+//
+// One Chat fold (idea-3240 F6, flag vs.onechat.fold.f6, default ON): with One Chat on screen there is no
+// prompt box. Ctrl+K puts the same message in the One Chat draft and opens the session as `drafted`; the
+// owner's Send there (seen in the pending-send store) starts the watch above.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { getPaseoState, sendMessage, subscribePaseo, usePaseo } from "./paseo";
@@ -16,7 +20,10 @@ import { getPanes } from "./panes";
 import { cleanTitle } from "./ui";
 import { openRightDockTab } from "./RightDock";
 import { undoHunk, undoHunks, type Hunk } from "./hunkUndo";
-import { buildInlineEditPrompt, diffHunks, editTargets, hunkStats, rangeLabel, sliceLines, snapshotHunkKey, type LineRange } from "./inlineEditLogic";
+import { getDraft } from "./drafts";
+import { getPending, subscribePending } from "./pendingSend";
+import { prefillOverlordChat } from "./prefillOverlordChat";
+import { buildInlineEditPrompt, diffHunks, EDIT_SLOT, editHead, editTargets, hunkStats, pathForAgent, rangeLabel, sliceLines, snapshotHunkKey, type LineRange } from "./inlineEditLogic";
 
 type Phase = "pending" | "changed" | "untouched" | "error";
 
@@ -33,6 +40,8 @@ export type InlineSession = {
   current: string;
   currentMtime: string;
   phase: Phase;
+  /** Still a One Chat draft: nothing was sent, so a change to the file isn't the agent's. */
+  drafted: boolean;
   agentDone: boolean;
   /** The user undid back to the snapshot (so "untouched" doesn't mean the agent skipped it). */
   undone: boolean;
@@ -92,6 +101,11 @@ async function refresh(key: string, id: number) {
     const { text, mtime } = await readText(s.cwd, s.path);
     const cur = sessions.get(key);
     if (!cur || cur.id !== id) return;
+    if (cur.drafted) {
+      // Not sent yet: this edit is someone else's. Move the baseline so the review never blames the agent for it.
+      if (text !== cur.snapshot) patch(key, id, { snapshot: text, current: text, currentMtime: mtime, error: "The file changed after this was drafted. Check the quoted lines in One Chat before you send." });
+      return;
+    }
     const changed = text !== cur.snapshot;
     patch(key, id, { current: text, currentMtime: mtime, phase: changed ? "changed" : cur.agentDone ? "untouched" : "pending", ...(changed ? { error: "" } : {}) });
   } catch (e) {
@@ -99,11 +113,10 @@ async function refresh(key: string, id: number) {
   }
 }
 
-/**
- * Snapshots the file, starts watching it and the agent, then sends the prompt through the composer's
- * send path. `viewText` is what the user selected in; if the disk copy differs the edit is refused.
- */
-export async function startInlineEdit(opts: { cwd: string; path: string; agentId: string; agentRel: string; agentTitle: string; range: LineRange; instruction: string; viewText: string }): Promise<string | null> {
+type EditOpts = { cwd: string; path: string; agentId: string; agentRel: string; agentTitle: string; range: LineRange; instruction: string; viewText: string };
+
+/** Reads the baseline and opens the session with its file and agent watches. A string = refused, null = a newer edit won. */
+async function openSession(opts: EditOpts, drafted: boolean): Promise<string | null | { key: string; id: number; sent: string; offs: (() => void)[]; settleSoon: () => void }> {
   const { cwd, path, range } = opts;
   const key = keyOf(cwd, path);
   dismissInlineEdit(cwd, path);
@@ -120,12 +133,12 @@ export async function startInlineEdit(opts: { cwd: string; path: string; agentId
   sessions.set(key, {
     id, cwd, path, agentId: opts.agentId, agentTitle: opts.agentTitle, range, sent,
     snapshot: snap.text, current: snap.text, currentMtime: snap.mtime,
-    phase: "pending", agentDone: false, undone: false, error: "", busy: false, kept: new Set(),
+    phase: "pending", drafted, agentDone: false, undone: false, error: "", busy: false, kept: new Set(),
   });
   listeners.forEach((l) => l());
-  if (DEMO) return null;
-
   const offs: (() => void)[] = [];
+  if (DEMO) return { key, id, sent, offs, settleSoon: () => {} };
+
   teardowns.set(key, () => offs.forEach((f) => f()));
   let released = false;
   offs.push(() => { released = true; });
@@ -142,7 +155,7 @@ export async function startInlineEdit(opts: { cwd: string; path: string; agentId
   const check = () => {
     const a = getPaseoState().agents.get(opts.agentId);
     const s = sessions.get(key);
-    if (!s || s.id !== id || s.agentDone) return;
+    if (!s || s.id !== id || s.agentDone || s.drafted) return;
     if (a?.status === "running") { sawRunning = true; return; }
     if (sawRunning || !a) {
       patch(key, id, { agentDone: true });
@@ -150,7 +163,25 @@ export async function startInlineEdit(opts: { cwd: string; path: string; agentId
     }
   };
   offs.push(subscribePaseo(check));
+  // An agent that finished before the store ever showed it running still settles. Counted from the
+  // send settling, so a slow send can't be mistaken for "finished without touching".
+  const settleSoon = () => {
+    const t = setTimeout(() => { sawRunning = true; check(); }, 15_000);
+    offs.push(() => clearTimeout(t));
+    check();
+  };
+  return { key, id, sent, offs, settleSoon };
+}
 
+/**
+ * Snapshots the file, starts watching it and the agent, then sends the prompt through the composer's
+ * send path. `viewText` is what the user selected in; if the disk copy differs the edit is refused.
+ */
+export async function startInlineEdit(opts: EditOpts): Promise<string | null> {
+  const s = await openSession(opts, false);
+  if (s === null || typeof s === "string") return s;
+  if (DEMO) return null;
+  const { key, id, sent, offs, settleSoon } = s;
   try {
     await sendMessage(opts.agentId, sent);
   } catch (e) {
@@ -163,12 +194,68 @@ export async function startInlineEdit(opts: { cwd: string; path: string; agentId
     }
     patch(key, id, { error: "The daemon was slow to confirm the send; still watching the file." });
   }
-  if (!alive(key, id)) return null;
-  // An agent that finished before the store ever showed it running still settles. Counted from the
-  // send settling, so a slow send can't be mistaken for "finished without touching".
-  const t = setTimeout(() => { sawRunning = true; check(); }, 15_000);
-  offs.push(() => clearTimeout(t));
-  check();
+  if (alive(key, id)) settleSoon();
+  return null;
+}
+
+// ---- One Chat fold ------------------------------------------------------------------------------
+
+/** Whether this shell has the docked One Chat at all (Classic and phone don't: they keep the prompt box). */
+export const oneChatHere = (): boolean => !!document.querySelector(".shell-v2-right-stack");
+
+/** Opens a folded or minimized One Chat and returns its recipient's id, or null when it has none. */
+async function openOneChat(): Promise<string | null> {
+  const panel = () => document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
+  if (!panel()) document.querySelector<HTMLButtonElement>('.shell-v2-right-toggle[aria-expanded="false"]')?.click();
+  for (let i = 0; i < 20 && !panel(); i++) await new Promise((r) => setTimeout(r, 25));
+  panel()?.querySelector<HTMLButtonElement>(':scope > header button[aria-expanded="false"]')?.click();
+  return panel()?.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId ?? null;
+}
+
+/** Selects the last "[what should change]" once the draft is in the One Chat box, so typing replaces it. */
+function selectSlot() {
+  const started = Date.now();
+  const tick = () => {
+    const box = document.querySelector<HTMLTextAreaElement>("#shell-v2-overlord-chat .composer textarea");
+    const at = box?.value.lastIndexOf(EDIT_SLOT) ?? -1;
+    if (box && at >= 0 && box.offsetParent !== null) {
+      box.focus({ preventScroll: true });
+      box.setSelectionRange(at, at + EDIT_SLOT.length);
+      box.scrollIntoView({ block: "nearest", inline: "nearest" }); // in a lane One Chat can open below the fold
+    } else if (Date.now() - started < 1500) window.setTimeout(tick, 50);
+  };
+  tick();
+}
+
+/** Ctrl+K with the fold on: the edit goes to the One Chat draft, never sent from here. Returns why not, or null. */
+export async function draftInlineEdit(opts: { cwd: string; path: string; range: LineRange; viewText: string }): Promise<string | null> {
+  const agentId = await openOneChat();
+  const agent = agentId ? getPaseoState().agents.get(agentId) : undefined;
+  if (!agentId || !agent) return "One Chat has no one to send this to. Start the Overlord there, then try again.";
+  const { range } = opts;
+  const open = sessions.get(keyOf(opts.cwd, opts.path));
+  // Ctrl+K again on lines that are already drafted: back to the draft, not a second copy.
+  if (open?.drafted && open.agentId === agentId && open.sent === buildInlineEditPrompt(pathForAgent(agent.cwd, opts.cwd, opts.path), range, EDIT_SLOT, sliceLines(opts.viewText, range))
+    && getDraft(`${agentId}:draft`).includes(editHead(open.sent))) { selectSlot(); return null; }
+  const s = await openSession({ ...opts, agentId, agentRel: pathForAgent(agent.cwd, opts.cwd, opts.path), agentTitle: cleanTitle(agent.title), instruction: EDIT_SLOT }, true);
+  if (s === null || typeof s === "string") return s;
+  const { key, id, sent, offs, settleSoon } = s;
+  const head = editHead(sent);
+  const before = new Set(getPending().map((p) => p.id));
+  let sendId = "";
+  let settled = false;
+  const onPending = () => {
+    const p = getPending().find((x) => (sendId ? x.id === sendId : x.agentId === agentId && !before.has(x.id) && x.text.includes(head)));
+    if (p && !sendId) {
+      sendId = p.id;
+      patch(key, id, { drafted: false, sent: p.text, error: "" });
+    }
+    // Delivered, or already matched to the chat's own copy and dropped. A failed send stays in One Chat with its own Retry, so keep watching.
+    if (sendId && !settled && (!p || p.delivered)) { settled = true; settleSoon(); }
+  };
+  offs.push(subscribePending(onPending));
+  prefillOverlordChat(agentId, sent);
+  selectSlot();
   return null;
 }
 
@@ -279,17 +366,18 @@ export function InlineEditReview({ session: s }: { session: InlineSession }) {
   const keep = (hs: Hunk[]) => patch(key, s.id, { kept: new Set([...s.kept, ...hs.map((h) => snapshotHunkKey(s.path, h))]) });
   const [showSent, setShowSent] = useState(false);
   const status =
-    s.phase === "pending" ? `${s.agentTitle} is working…`
+    s.drafted && s.phase === "pending" ? "In One Chat, not sent yet. Changes show here after you send it."
+    : s.phase === "pending" ? `${s.agentTitle} is working…`
     : s.phase === "untouched" ? (s.undone ? "All changes undone." : `${s.agentTitle} finished without touching this file.`)
     : s.phase === "error" ? s.error
     : live.length ? `${live.length} change${live.length === 1 ? "" : "s"} to review (+${stats.add} −${stats.del})`
     : s.agentDone ? "Nothing left to review." : "Nothing left to review yet; the agent is still working.";
 
   return (
-    <div className={`inline-edit-review phase-${s.phase}`} data-testid="inline-edit-review" data-phase={s.phase}>
+    <div className={`inline-edit-review phase-${s.phase}`} data-testid="inline-edit-review" data-phase={s.phase} data-drafted={s.drafted || undefined}>
       <div className="inline-edit-review-head">
         <span className="inline-edit-tag">✎ {rangeLabel(s.range)}</span>
-        <span className="inline-edit-status" data-testid="inline-edit-status">{s.phase === "pending" && <span className="inline-edit-spin" />}{status}</span>
+        <span className="inline-edit-status" data-testid="inline-edit-status">{s.phase === "pending" && !s.drafted && <span className="inline-edit-spin" />}{status}</span>
         <span className="spacer" />
         {live.length > 1 && (
           <>
@@ -298,7 +386,7 @@ export function InlineEditReview({ session: s }: { session: InlineSession }) {
           </>
         )}
         <button className="btn ghost small" data-testid="inline-edit-open-changes" onClick={() => openRightDockTab("Changes")} title="Review the whole working-tree diff">Open in Changes</button>
-        <button className="btn ghost small" data-testid="inline-edit-sent-toggle" onClick={() => setShowSent((v) => !v)} title="The message sent to the agent">{showSent ? "Hide prompt" : "Prompt"}</button>
+        <button className="btn ghost small" data-testid="inline-edit-sent-toggle" onClick={() => setShowSent((v) => !v)} title={s.drafted ? "The message drafted in One Chat" : "The message sent to the agent"}>{showSent ? "Hide prompt" : "Prompt"}</button>
         <button className="btn ghost small" data-testid="inline-edit-dismiss" onClick={() => dismissInlineEdit(s.cwd, s.path)} title="Close this review (changes stay in the file)">✕</button>
       </div>
       {s.error && s.phase !== "error" && <div className="stat-alert small" data-testid="inline-edit-review-error">{s.error}</div>}

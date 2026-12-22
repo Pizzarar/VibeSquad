@@ -178,6 +178,11 @@ test("slow sends: a send timeout keeps watching, and the idle fallback starts on
   const ie = src("InlineEdit.tsx");
   assert.match(ie, /if \(!\/timeout\/i\.test\(msg\)\)/, "only non-timeout send failures end the session");
   const send = ie.indexOf("await sendMessage(opts.agentId, sent)");
+  assert.ok(ie.includes("const t = setTimeout(() => { sawRunning = true; check(); }, 15_000)"), "fallback timer exists");
+  // The timer lives inside settleSoon (defined in openSession); it only starts when startInlineEdit calls it after the send.
+  const def = ie.indexOf("const settleSoon = () => {");
   const timer = ie.indexOf("const t = setTimeout(() => { sawRunning = true; check(); }, 15_000)");
-  assert.ok(send > 0 && timer > send, "fallback timer is armed after the send");
+  const call = ie.indexOf("settleSoon();", send);
+  assert.ok(def > 0 && timer > def && timer < ie.indexOf("return { key, id, sent, offs, settleSoon }"), "timer is armed inside settleSoon");
+  assert.ok(send > 0 && call > send, "settleSoon (the fallback timer) is called only after the send");
 });
