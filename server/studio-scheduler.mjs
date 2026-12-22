@@ -708,6 +708,26 @@ export function createWork(input, opts = {}) {
   });
 }
 
+/**
+ * Feature waves F1: the wave loop retires a unit's work record once the unit leaves the loop, so it stops holding a
+ * Deliver slot: `merged` -> state done, `parked` / `needs-owner` -> state parked (the owner's reset makes a fresh record).
+ * Server-only (no route); the dispatch record and checkpoints stay for audit.
+ */
+export function retireWork(workId, { outcome, verificationSha = null, reason = null } = {}, opts = {}) {
+  if (!["merged", "parked", "needs-owner"].includes(outcome)) fail("invalid retire outcome");
+  return mutate("retire", { workId }, opts, (state, cfg, ts) => {
+    const w = findWork(state, workId);
+    if (w.state === "done") return w;
+    checkpoint(w, { actor: "wave-loop", summary: `wave unit ${outcome}${reason ? " " + reason : ""}`,
+      ...(outcome === "merged" && { verificationSha }) }, ts);
+    w.state = outcome === "merged" ? "done" : "parked";
+    if (w.state === "parked") w.parkedAt = ts;
+    w.retired = { outcome, reason, ts };
+    emit(state, "retire", ts, w.project, w);
+    return w;
+  });
+}
+
 // Records Release Desk progress only. A hold or a correction cannot undo an
 // external publish, so allow its outcome to be recorded against the original SHA.
 function recordPublish(w, { publishState, verificationSha }, ts, cfg, opts, state) {
@@ -848,7 +868,55 @@ function refuseDispatch(code, reason = code) {
   throw Object.assign(new Error(reason), { code, status: 409, spawnRefused: true });
 }
 
-function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch) {
+// Feature waves F2: one controller-run id per project (state.projects[key].controllerRun), minted only server-side
+// (a lane flipping to one-chat via PATCH /api/teams, or a wave start) and cleared by revert-all. A caller holding an
+// older id, or none while one is stored, is a stale controller: CONTROLLER_STALE. No stored id and none supplied keeps
+// the pre-F2 behavior. Pure on `state`, so dispatchGrant runs it under the same state lock as the grant.
+export const storedRunId = (state, project) => {
+  const key = typeof project === "string" ? project.toLowerCase() : "";
+  const p = key && Object.hasOwn(state?.projects ?? {}, key) ? state.projects[key] : null;
+  return typeof p?.controllerRun?.runId === "string" ? p.controllerRun.runId : null;
+};
+function checkRunId(state, project, runId) {
+  if (runId != null && typeof runId !== "string") fail("invalid runId");
+  if ((runId ?? null) !== storedRunId(state, project)) refuseDispatch("CONTROLLER_STALE");
+}
+
+/**
+ * F2: throws CONTROLLER_STALE unless `runId` is the project's stored controller-run id. Without `opts.state` this is an
+ * UNLOCKED read of state.json, only advisory: a mint can land right after it returns. Any caller that acts on the
+ * answer (the F1 merge step) must pass a `state` read under the scheduler state lock (mutate) and act in that same lock.
+ */
+export function assertRunId(project, runId, opts = {}) {
+  checkRunId(opts.state ?? readSchedulerState(opts), project, runId);
+  return true;
+}
+
+/**
+ * F2: `action` "mint" stores a fresh crypto.randomUUID() run id for the project (any older id goes stale), "clear"
+ * removes it. One write under the scheduler state lock. Server-only: no worker API reaches it. Returns the run id or null.
+ */
+export function setControllerRun(project, action, opts = {}) {
+  if (typeof project !== "string" || !/^[\w-]+$/.test(project) || project.toLowerCase() === "__proto__") fail("invalid project");
+  if (!["mint", "clear"].includes(action)) fail("invalid controller-run action");
+  const file = stateFile(opts);
+  return withFileLock(file, lock => {
+    const state = readSchedulerState(opts);
+    const key = project.toLowerCase();
+    const saved = Object.hasOwn(state.projects, key) ? state.projects[key] : null;
+    if (action === "clear" && !saved?.controllerRun) return null;
+    const runId = action === "mint" ? randomUUID() : null;
+    const at = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+    const { controllerRun: _old, ...rest } = saved ?? {};
+    state.projects[key] = runId ? { ...rest, controllerRun: { runId, mintedAt: at, reason: opts.reason ?? "flip" } } : rest;
+    lock.assertOwned();
+    writeFileAtomic(file, JSON.stringify(state) + "\n");
+    return runId;
+  });
+}
+
+function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch, state, runId) {
+  checkRunId(state, w.project, runId);
   const gate = checkStudioSpawnGate({ ...opts, team: w.project, lane: w.lane, workId: w.workId,
     role: "worker", profile, tier: profile ? routeTierOf(profile, stakes) : undefined,
     kind: w.kind, promiseRef: w.promiseRef, action: "merge", targetBranch });
@@ -987,6 +1055,7 @@ export async function dispatchUnit(workId, input, opts) {
     refuseDispatch("AUTHORITY_REQUIRED");
   const targetBranch = input.targetBranch.replace(/^refs\/heads\//, "");
   if (typeof input.cwd !== "string" || !input.cwd.trim()) fail("missing unit checkout");
+  if (input.runId != null && typeof input.runId !== "string") fail("invalid runId");
   if (!Number.isSafeInteger(retryCap) || retryCap < 0 || retryCap > MAX_UNIT_RETRIES) fail("invalid retry cap");
   if (!STAKES_VALUES.includes(stakes) || (stakes.startsWith("tierA-") && !(stakesReason?.trim().length >= 8)))
     fail("invalid stakes or missing stakes reason");
@@ -1021,13 +1090,15 @@ export async function dispatchUnit(workId, input, opts) {
       const pending = last && !last.outcome;
       const replay = last?.outcome === "passed";
       const profile = pending ? last.profile : !last || last.outcome === "failed" ? "Implement" : "Review";
-      const auth = dispatchGrant(w, cfg, opts, replay ? null : profile, stakes, targetBranch);
+      const auth = dispatchGrant(w, cfg, opts, replay ? null : profile, stakes, targetBranch, state, input.runId);
       if (!w.nextAction?.trim()) fail("missing unit nextAction");
       const binding = { cwd, targetBranch, revision: w.authRevision, targetSha: auth.targetSha,
         retryCap, stakes, stakesReason, nextAction: w.nextAction };
       if (prev && Object.entries(binding).some(([k, v]) => prev[k] !== v)) refuseDispatch("DISPATCH_STALE");
       if (prev?.status === "needs-owner") refuseDispatch(prev.reason);
       if (pending && !last.agentId) refuseDispatch("SPAWN_UNCONFIRMED");
+      // F2 r1 (H1): resuming a pending or passed attempt needs the run it was granted under (pre-F2 steps: none).
+      if ((pending || replay) && (last.runId ?? null) !== (input.runId ?? null)) refuseDispatch("CONTROLLER_STALE");
       if (pending || replay) return { d: prev, step: last };
       const reset = w.dispatchReset;
       const sameGrant = reset?.revision === w.authRevision && reset.targetSha === auth.targetSha;
@@ -1043,9 +1114,12 @@ export async function dispatchUnit(workId, input, opts) {
       if (profile === "Review" && (!w.writerProvenance.length || w.writerProvenance.some(a => !a.family)))
         refuseDispatch("UNKNOWN_FAMILY");
       const d = w.dispatch ??= { ...binding, branch, base, priorRetries, attempts: [] };
-      const step = { id: randomUUID(), profile, tip, ts };
+      // F2 r1 (H1): the run id this attempt was granted under rides on the step (state) and the spawn labels, so the
+      // runner's pre-spawn recheck (checkStudioSpawnGate dispatchAttempt) and the receipt refuse a re-flipped run.
+      const step = { id: randomUUID(), profile, tip, ts, runId: input.runId ?? null };
       d.attempts.push(step);
-      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id };
+      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id,
+        ...(step.runId && { "vs.controller-run": step.runId }) };
       if (profile === "Review") {
         step.reviewBase = risk.elevated ? risk.base : base;
         Object.assign(labels, {
@@ -1121,7 +1195,9 @@ export async function dispatchUnit(workId, input, opts) {
     if (writer && resolveInRepo({ cwd })(tip, step.tip) !== tip) refuseDispatch("NO_UNIT_COMMIT");
     const receipt = await update((w, state, cfg, ts) => {
       const active = current(w);
-      dispatchGrant(w, cfg, opts, null, stakes, targetBranch);
+      dispatchGrant(w, cfg, opts, null, stakes, targetBranch, state, input.runId);
+      // F2 r1 (H1): the receipt binds to the run the attempt was granted under, not just the caller's current id.
+      if ((active.runId ?? null) !== storedRunId(state, w.project)) refuseDispatch("CONTROLLER_STALE");
       if (w.authRevision !== d.revision || w.targetSha !== d.targetSha || w.nextAction !== d.nextAction) refuseDispatch("DISPATCH_STALE");
       if (!writer && (!w.writerProvenance.length || w.writerProvenance.some(a =>
         !a.family || a.family === family || a.agentId === agent.id))) refuseDispatch("REVIEW_NOT_INDEPENDENT");
