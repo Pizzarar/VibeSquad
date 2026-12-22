@@ -1859,5 +1859,5 @@ test("idea-3172: an owner grant:<id> ref never authorizes a Review provider/mode
   const { grant } = mintGrant({ team, lane, caller: worker.id, cardId: "ny-00000000000000000009" });
   await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: `grant:${grant.id}` }), refused);
   assert.equal(posts.length, 0);
-  assert.ok(readdirSync(join(home, "teams", team, "override-grants")).includes(`${grant.id}.json`));
+  assert.ok(readdirSync(join(home, "override-grants", team)).includes(`${grant.id}.json`));
 });

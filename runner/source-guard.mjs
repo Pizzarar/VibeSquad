@@ -179,7 +179,7 @@ export function workerRecords(env = process.env) {
     }
   }
   return { files: files.filter(Boolean), dirs: [env.VS_RUNNER_AGENT_DIR, path.join(vs, 'runner', 'agents'), path.join(vs, 'logs'),
-    path.join(vs, 'review-waivers')].filter(Boolean) };
+    path.join(vs, 'review-waivers'), path.join(vs, 'override-grants') /* idea-3172 owner-minted Review cap grants */].filter(Boolean) };
 }
 
 // True when `dest` is `p` or inside it.

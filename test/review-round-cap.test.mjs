@@ -517,7 +517,7 @@ const { GRANT_TTL_MS, mintGrant } = await import("../server/review-override-gran
 const { readdirSync } = await import("node:fs");
 const deskTeams = [{ id: team, lanes: [{ id: team }, { id: lane }] }];
 const leadAgent = { id: lead.id, status: "idle", labels: { role: "lead", team, lane } };
-const grantDir = join(home, "teams", team, "override-grants");
+const grantDir = join(home, "override-grants", team);
 const liveGrants = () => { try { return readdirSync(grantDir).filter(n => /^[0-9a-f]{32}\.json$/.test(n)); } catch { return []; } };
 const clearGrants = () => { for (const n of (() => { try { return readdirSync(grantDir); } catch { return []; } })()) rmSync(join(grantDir, n), { force: true }); };
 const { rmSync } = await import("node:fs");

@@ -5,12 +5,22 @@
 // mint. A grant is bound to the card's logged agent asker, its lane and the card id, expires after 15 minutes and admits one
 // capped Review spawn: spawn_worker overrideAuthRef=grant:<id> (server/hooks/agent-duties.ts).
 //
-// Persistence: one JSON file per grant under <VIBESQUAD_HOME>/teams/<team>/override-grants/.
-//  - mint writes <id>.json via a temp file + rename, so a crash leaves either the whole grant or nothing (no half-written grant).
+// Persistence: under <VIBESQUAD_HOME>/override-grants/<team>/ (Sol r1 H1). That root is in the worker record guard
+// (runner/source-guard.mjs workerRecords().dirs, beside review-waivers/ and logs/), so a worker shell or file tool cannot
+// write it, and the dir is 0700 / files 0600.
+//  - card-<cardId>.json is the issuance ledger (Sol r1 H2): created with flag "wx" before the grant goes live, never pruned.
+//    A card mints at most one grant ever; a retry returns the same live grant, and a used or expired one is refused, even
+//    when the card reopens after a restart (its close was lost).
+//  - <id>.json is the live grant: written to a temp file, then renamed, so a crash leaves the whole grant or nothing.
 //  - consume renames <id>.json to used-<id>.json. rename(2) is atomic: of two overlapping spawns exactly one rename succeeds,
 //    the other gets ENOENT and is refused. A crash after the rename leaves the grant used; before it, still usable once.
+//  - redeem requires the grant file to match its card's ledger record field for field (team, lane, caller, card, expiry),
+//    so an edited grant file, or a forged one no ledger points to, is refused.
 //  - the id is 128 random bits (randomBytes), never a timestamp, so two grants minted in the same millisecond are distinct.
-//  - expired grants and used markers older than USED_RETENTION_MS are pruned on every mint and consume.
+//  - expired grants and used markers older than USED_RETENTION_MS are pruned on every mint and consume (ledgers stay).
+// Residual: no server secret exists that same-uid agent processes cannot read (local-token is read by the vs CLI), so the
+// records are not signed; a same-uid process outside the guarded shells/tools (e.g. a script run via node) could still
+// write both files. The guard closes the worker shell and file-tool paths only.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -24,7 +34,12 @@ const GRANT_ID_RE = /^[0-9a-f]{32}$/;
 const SAFE_SEGMENT = /[^A-Za-z0-9_-]+/g;
 
 const vsHome = (homeDir) => homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
-const grantDir = (team, homeDir) => join(vsHome(homeDir), "teams", String(team || "vibesquad").replace(SAFE_SEGMENT, "_"), "override-grants");
+/** The grant root for one Squad: <VIBESQUAD_HOME>/override-grants/<team> (guarded by runner/source-guard.mjs). */
+export const grantDir = (team, homeDir) => join(vsHome(homeDir), "override-grants", String(team || "vibesquad").replace(SAFE_SEGMENT, "_"));
+const CARD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const ledgerFile = (dir, cardId) => join(dir, `card-${cardId}.json`);
+const BOUND_FIELDS = ["id", "team", "lane", "caller", "cardId", "expiresAt"];
+const sameBinding = (a, b) => Boolean(a && b) && BOUND_FIELDS.every((k) => typeof a[k] === "string" && a[k] === b[k]);
 
 /** `grant:<id>` -> id, or "" when the ref is not a well-formed grant ref. */
 export function parseGrantRef(ref) {
@@ -55,6 +70,7 @@ export function pruneGrants(team, { now = Date.now(), homeDir } = {}) {
   for (const name of names) {
     const file = join(dir, name);
     try {
+      if (name.startsWith("card-")) continue; // the issuance ledger is permanent (one grant per card ever)
       if (name.startsWith("used-")) {
         if (now - statSync(file).mtimeMs >= USED_RETENTION_MS) rmSync(file, { force: true });
       } else if (name.startsWith(".tmp-")) {
@@ -67,37 +83,46 @@ export function pruneGrants(team, { now = Date.now(), homeDir } = {}) {
   }
 }
 
-/** The live (unexpired, unused) grant for a card, or null.
+/** The card's issuance ledger record, or null when the card never minted a grant.
  * @param {string} team
  * @param {string} cardId
- * @param {{ now?: number, homeDir?: string }} [opts] */
-export function activeGrantForCard(team, cardId, { now = Date.now(), homeDir } = {}) {
-  const dir = grantDir(team, homeDir);
-  let names;
-  try { names = readdirSync(dir); } catch { return null; }
-  for (const name of names) {
-    if (!/^[0-9a-f]{32}\.json$/.test(name)) continue;
-    const g = readGrant(join(dir, name));
-    if (g && g.cardId === cardId && Date.parse(g.expiresAt) > now) return g;
+ * @param {{ homeDir?: string }} [opts] */
+export function cardLedger(team, cardId, { homeDir } = {}) {
+  if (!CARD_ID_RE.test(String(cardId ?? ""))) return null;
+  return readGrant(ledgerFile(grantDir(team, homeDir), cardId));
+}
+
+/** The card's grant if it is still live (unexpired, unused, matching its ledger), else null. */
+function liveGrantOf(dir, rec, now) {
+  if (!rec || !GRANT_ID_RE.test(String(rec.id ?? ""))) return null;
+  const g = readGrant(join(dir, `${rec.id}.json`));
+  return sameBinding(g, rec) && Date.parse(g.expiresAt) > now ? g : null;
+}
+
+/** For a card that already minted: its live grant (a retry), or a throw (used, expired, or another binding). */
+function reuseOrRefuse(dir, rec, { lane, caller, now }) {
+  const live = liveGrantOf(dir, rec, now);
+  if (!live) {
+    throw Object.assign(new Error("this card already issued its one grant (used or expired); have the lane ask again"), { code: "GRANT_CARD_SPENT" });
   }
-  return null;
+  if (live.caller !== caller || live.lane !== lane) throw new Error("this card already holds a grant for another caller or lane");
+  return { grant: live, reused: true };
 }
 
 /**
- * Mints a grant for one card. Re-minting for a card that already holds a live grant returns that grant (a double click or a
- * retry after a failed delivery never opens a second window). Sync end to end, so one server process cannot interleave two mints.
+ * Mints the one grant a card may ever have. A retry for a card whose grant is still live returns that grant (a double click
+ * or a resend after a failed delivery never opens a second window); once it is used or expired the card is spent for good.
+ * Sync end to end, so one server process cannot interleave two mints; the "wx" ledger create also settles a cross-process race.
  * @param {{ team?: string, lane?: string, caller?: string, cardId?: string, issuer?: string, now?: number, homeDir?: string }} [opts]
  */
 export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = Date.now(), homeDir } = {}) {
   if (!team || !lane || !cardId) throw new Error("a grant needs a team, lane and card id");
+  if (!CARD_ID_RE.test(String(cardId))) throw new Error("a grant needs a plain card id");
   if (!String(caller ?? "").startsWith("rn-")) throw new Error("a grant binds to an agent caller (rn-...)");
   pruneGrants(team, { now, homeDir });
-  const held = activeGrantForCard(team, cardId, { now, homeDir });
-  if (held) {
-    if (held.caller !== caller || held.lane !== lane) throw new Error("this card already holds a grant for another caller or lane");
-    return { grant: held, reused: true };
-  }
   const dir = grantDir(team, homeDir);
+  const held = readGrant(ledgerFile(dir, cardId));
+  if (held) return reuseOrRefuse(dir, held, { lane, caller, now });
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const id = randomBytes(16).toString("hex");
   const grant = {
@@ -106,6 +131,14 @@ export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = 
   };
   const tmp = join(dir, `.tmp-${id}`);
   writeFileSync(tmp, JSON.stringify(grant), { mode: 0o600, flag: "wx" });
+  try {
+    // The ledger claims the card before the grant goes live: a crash after this leaves the card spent (fail closed).
+    writeFileSync(ledgerFile(dir, cardId), JSON.stringify(grant), { mode: 0o600, flag: "wx" });
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    if (e?.code !== "EEXIST") throw e;
+    return reuseOrRefuse(dir, readGrant(ledgerFile(dir, cardId)), { lane, caller, now });
+  }
   renameSync(tmp, join(dir, `${id}.json`));
   return { grant, reused: false };
 }
@@ -129,7 +162,10 @@ export function consumeGrant({ team, ref, caller, lane, now = Date.now(), homeDi
     try { statSync(used); wasUsed = true; } catch { /* unknown */ }
     return { ok: false, reason: wasUsed ? "grant already used (single use)" : "unknown or expired grant" };
   }
-  if (g.id !== id) return { ok: false, reason: "grant record mismatch" };
+  if (g.id !== id || g.team !== String(team ?? "") || !CARD_ID_RE.test(String(g.cardId ?? "")) ||
+      !sameBinding(g, readGrant(ledgerFile(dir, g.cardId)))) {
+    return { ok: false, reason: "grant record does not match its card's issuance ledger" };
+  }
   if (!(Date.parse(g.expiresAt) > now)) return { ok: false, reason: "grant expired" };
   if (!caller || g.caller !== caller) return { ok: false, reason: `grant is bound to ${g.caller}, not ${caller || "this caller"}` };
   if (!lane || g.lane !== lane) return { ok: false, reason: `grant is bound to lane ${g.lane}, not ${lane || "this lane"}` };
