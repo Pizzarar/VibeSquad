@@ -17,7 +17,7 @@ import { councilRiffBot, parseOneChatVerb, registerVerbUi } from "./oneChatVerbs
 import { getPaseoState } from "./paseo";
 import { oneChatOnScreen } from "./paletteOneChat";
 import { focusOneChat } from "./prefillOverlordChat";
-import { runnerHandle } from "./runnerClient";
+import { runnerHandle } from "./runnerBridge";
 import { watchSeats } from "./seatWatch";
 import { stripBootPreamble } from "./Timeline";
 import { coalesceReplies } from "./timelineFilter";
@@ -208,7 +208,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
 /** A snapshot of RiffBot's recent messages: read once, so what the owner ticks cannot shift under them. */
 async function riffBotMessages(agentId: string): Promise<ContextMsg[]> {
   const entries = DEMO ? demoTimeline(agentId)
-    : coalesceReplies((await runnerHandle(agentId).timeline.refetch({ direction: "tail", limit: 60, projection: "projected" })).entries as Parameters<typeof coalesceReplies>[0]);
+    : coalesceReplies((await runnerHandle(agentId).timeline.refetch({ limit: 60 })).entries as Parameters<typeof coalesceReplies>[0]);
   return contextMessages(entries, stripBootPreamble);
 }
 
