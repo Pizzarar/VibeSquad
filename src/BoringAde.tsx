@@ -1414,13 +1414,18 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     count: attentionRows.filter(({ item }) => isCountedAttention(item)).length + decisionScope.visibleItems.length + decisionScope.waitingProposals,
     hidden: Math.max(0, openAll.length - decisionScope.visibleItems.length) + Math.max(0, decisionScope.totalProposals - decisionScope.waitingProposals),
   };
+  const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
-      <BoringDecisionDesk views={allViews} scope={decisionScope} key={decisionProject ?? ""}
-        attention={<BoringInbox views={awakeViews} rows={shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention}
+      <BoringDecisionDesk views={allViews} scope={decisionScope} key={decisionProject ?? ""} cardsOnly={workspace}
+        attention={<BoringInbox views={awakeViews} rows={inboxRows} noDone={workspace}
           onOpen={openNeedsYou} now={now} showEveryRow showVignette={workspace} logDecisions={decisionScope.visibleItems}
           decisionCount={workspace ? decisionScope.visibleItems.length + decisionScope.waitingProposals : undefined} />}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />
+      {workspace && <DecisionDesk.WorkspaceNeedsMore>
+        <BoringDecisionDesk views={allViews} scope={decisionScope} now={now} inWorkspace embedded moreOnly onOpenAgent={openAgentIn} />
+        <BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} showEveryRow doneOnly />
+      </DecisionDesk.WorkspaceNeedsMore>}
     </div>
   );
   const wrapWorkspace = (content: ReactNode) => (

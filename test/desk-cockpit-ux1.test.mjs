@@ -79,8 +79,10 @@ test("Done recently ignores malformed log payloads and renders valid entries", {
       ],
     });
     const done = page.getByTestId("boring-recent-done-toggle");
-    await done.click({ timeout: 5000 });
-    await page.getByText(entry.text, { exact: true }).waitFor();
+    // With 0 asks the Needs-you column is folded away (hidden), so the list is read from the DOM, not clicked on screen.
+    await done.waitFor({ state: "attached" });
+    await done.evaluate(button => button.click());
+    await page.getByText(entry.text, { exact: true }).waitFor({ state: "attached" });
     assert.equal(await page.getByTestId("root-error").count(), 0);
   });
 });

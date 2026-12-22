@@ -525,6 +525,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
             {cockpit && projectId !== null && hiddenAsks > 0 && !scopeAll && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-show-all-projects"
               onClick={() => setAllScope(true)}>+{hiddenAsks} in other projects</button>}
             {scopeAll && allScope && projectCards.length > 0 && <button type="button" className="shell-v2-right-expand" onClick={() => setAllScope(false)}>This project only</button>}
+            {cockpit && more && showNeeds && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-more-toggle" aria-expanded={moreOpen}
+              aria-controls={`${needsId}-more`} onClick={() => setMoreOpen(value => !value)}>More</button>}
             <a href="?view=decisions" onClick={decideClick(onDecide)}>All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
@@ -544,11 +546,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
-          {cockpit && more && showNeeds && <div className="shell-v2-right-more" data-testid="needs-you-more">
-            <button type="button" aria-expanded={moreOpen} aria-controls={`${needsId}-more`} onClick={() => setMoreOpen(value => !value)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />More</button>
-            {moreOpen && <div id={`${needsId}-more`} className="shell-v2-right-more-body">{more}</div>}
-          </div>}
+          {cockpit && more && showNeeds && moreOpen && <div id={`${needsId}-more`} className="shell-v2-right-more-body" data-testid="needs-you-more">{more}</div>}
           {showNeeds && below > 0 && <button type="button" className="shell-v2-right-more-below" data-testid="needs-you-more-below"
             onClick={() => {
               if (moreDecisions > 0) return revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id);

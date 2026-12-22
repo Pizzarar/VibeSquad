@@ -25,3 +25,5 @@ html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace[data-no-needs]
 }
 html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-column[hidden] { display: none; }
 html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-station-panel { grid-area: 1 / 1 / 2 / -1; }
+.shell-v2-column-header:has(> .shell-v2-center-chip) { display: flex; align-items: baseline; }
+.shell-v2-column-header > .shell-v2-center-chip { margin-inline-start: 0; }

@@ -2,7 +2,7 @@ import { ContextChip } from "./ContextChip";
 import { openRailNeed } from "./shellV2CockpitNeeds";
 import { openContextAnswer } from "./chatContext";
 import { messageSource } from "./contextChipLogic";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { cardTypeLabel } from "./inboxCardType";
@@ -1728,12 +1728,23 @@ type PendingSend = {
   remainingSec: number;
 };
 
-export function WorkspaceTitle({ id, children }: { id: string; children: React.ReactNode }) {
+export function WorkspaceTitle({ id, children, aside }: { id: string; children: React.ReactNode; aside?: React.ReactNode }) {
   return (
     <header className="shell-v2-column-header">
-      <h2 id={id}>{children}</h2>
+      <h2 id={id}>{children}</h2>{aside}
     </header>
   );
+}
+
+/** The workspace Needs-you column's More: closed by default; holds filters, waivers, Live status and Done recently. */
+export function WorkspaceNeedsMore({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return <div className="shell-v2-right-more" data-testid="workspace-needs-more">
+    <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>
+      <span className="shell-v2-right-chevron" aria-hidden="true" />More</button>
+    {open && <div id={id} className="shell-v2-right-more-body">{children}</div>}
+  </div>;
 }
 
 export function DecisionDeskWorkspace({ active, attention, centerTitle, children, selected, asks, onShowHidden }: {
@@ -1746,7 +1757,7 @@ export function DecisionDeskWorkspace({ active, attention, centerTitle, children
   asks?: { count: number; hidden: number };
   onShowHidden?: () => void;
 }) {
-  const none = active && !!asks && asks.count + asks.hidden === 0;
+  const none = active && !!asks && asks.count === 0;
   const onlyHidden = active && !!asks && asks.count === 0 && asks.hidden > 0;
   const chip = active && asks && (
     asks.count + asks.hidden === 0
@@ -1766,7 +1777,7 @@ export function DecisionDeskWorkspace({ active, attention, centerTitle, children
       </section>
       <section className={active ? "shell-v2-column shell-v2-center" : "boring-frame-content"}
         aria-labelledby={active ? "shell-v2-center-title" : undefined}>
-        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}{chip && <span className="shell-v2-center-chip">{chip}</span>}</WorkspaceTitle>}
+        {active && <WorkspaceTitle id="shell-v2-center-title" aside={chip && <span className="shell-v2-center-chip">{chip}</span>}>{centerTitle}</WorkspaceTitle>}
         {children}
       </section>
       {active && selected}
@@ -1787,6 +1798,7 @@ export function BoringDecisionDesk({
   embedded = false,
   answerInRail = false,
   moreOnly = false,
+  cardsOnly = false,
 }: {
   views: TeamView[];
   now: number;
@@ -1802,6 +1814,8 @@ export function BoringDecisionDesk({
   answerInRail?: boolean;
   /** Needs-you panel's More: only the filters, summary, standing waivers and Live status; the cards and the batch bar live elsewhere. */
   moreOnly?: boolean;
+  /** Workspace Needs-you column with asks: just the cards (and the batch bar once an answer is queued). Filters, waivers and Live status sit behind More. */
+  cardsOnly?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
@@ -2345,7 +2359,7 @@ export function BoringDecisionDesk({
   return (
     <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk">
       {attention}
-      <header className="boring-decision-head">
+      {!cardsOnly && <header className="boring-decision-head">
         <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
           <span className="boring-decision-sub-label">Decisions · </span>
           <span data-testid="boring-decision-summary">
@@ -2445,7 +2459,7 @@ export function BoringDecisionDesk({
             )}
           </div>
         )}
-      </header>
+      </header>}
 
       {store.error && (
         <div className="boring-decision-alert err" role="alert" data-testid="boring-decision-error">
@@ -2464,7 +2478,7 @@ export function BoringDecisionDesk({
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
-        {!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+        {!DEMO && !cardsOnly && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && (
           <div className="boring-decision-card boring-owner-action">
             <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Sweep result</h3>
@@ -2633,7 +2647,7 @@ export function BoringDecisionDesk({
       )}
 
       {/* 3. Live Status Strip: one line per lane, grouped by Squad (after off-screen & scroll-capped < 1900px; right rail in .is-wide) */}
-      {(!embedded || moreOnly) && <section
+      {(!embedded || moreOnly) && !cardsOnly && <section
         ref={stripRef}
         className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
         data-testid="boring-decision-strip"

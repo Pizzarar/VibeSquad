@@ -193,7 +193,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       }
       await active.getByTestId("decision-card-queue").first().waitFor();
       if (width <= 390) {
-        assert.equal(await active.getByTestId("boring-decision-bar").evaluate(el => getComputedStyle(el).position), "static");
+        // Chat offers answer in the rail, so nothing is queued here: the batch box is absent instead of floating over the phone.
+        assert.equal(await active.getByTestId("boring-decision-bar").count(), 0);
         assert.equal(await active.getByRole("heading", { name: "Decisions", exact: true }).evaluate(el => getComputedStyle(el).whiteSpace), "nowrap");
       }
       const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body { padding-inline: 16px; padding-bottom: 20px; }" });
@@ -242,7 +243,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await directionOlder.getByTestId("decision-answer-in-rail").click();
     const older = mirrors.filter({ hasText: "Older choice" });
     await older.getByRole("button", { name: "Older choice" }).waitFor();
-    assert.equal(await older.getByRole("button", { name: "Older choice" }).getAttribute("aria-expanded"), "true");
+    // The reveal lands one effect after the row mounts.
+    await older.getByRole("button", { name: "Older choice", expanded: true }).waitFor({ timeout: 3000 });
     await older.getByTestId("decision-more").click();
     const alt = older.getByRole("button", { name: "Hold the first path" });
     await alt.click();
