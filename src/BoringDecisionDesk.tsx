@@ -18,6 +18,18 @@ import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
+  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest,
+  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useIsNoticeHost, useRegisterAnswerSurface,
+  type AnswerSurfaceKind, type StagedChoice,
+} from "./decisionDrafts";
+// Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
+export {
+  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
+  lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
+  useDecisionDrafts, useIsNoticeHost, useRegisterAnswerSurface,
+  type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
+} from "./decisionDrafts";
+import {
   applyActivePreset,
   applyAllPreset,
   buildDecisionPills,
@@ -114,12 +126,7 @@ export type DecisionItem = {
 
 export type DecisionRowType = "yesno" | "answer" | "offscreen" | "action";
 
-export type StagedChoice =
-  | { choice: "lean"; text?: string }
-  | { choice: `alt:${number}`; text?: string }
-  | { choice: "not"; text?: string }
-  | { choice: "reply"; text: string }
-  | { choice: "dismiss" };
+export type { StagedChoice } from "./decisionDrafts";
 
 export type AnswerPayloadItem = {
   id: string;
@@ -316,6 +323,12 @@ export function formatSentChoiceSummary(
     return "dismissed";
   }
   return text ? `${base} + reply ${quoteShortClient(text)}` : base;
+}
+
+/** A send whose Send bar is gone failed for this answer: it is still a draft, and this says what it held. */
+export function notSentFailedText(item: Pick<DecisionItem, "ask" | "lean" | "alts"> | undefined, ans: AnswerPayloadItem, error: string): string {
+  const what = item ? formatSentChoiceSummary(item, ans, Infinity) : ans.text ?? ans.choice;
+  return `Not sent (${error}), kept as a draft: ${item?.ask ?? ans.id} · ${what}`;
 }
 
 /** Plain-text excerpt rendered inside the `Show source` disclosure (never markdown or HTML). */
@@ -659,11 +672,51 @@ export function demoDecisionItems(now = Date.now()): DecisionItem[] {
   ];
 }
 
+// ---- One empty-state rule ----
+// One rule for "is it safe to say nothing is waiting?". Every surface that prints an empty state from decision data
+// (Needs-you column, Direction queue summary, the right rail) asks this function instead of deciding for itself.
+
+export type DecisionEmptyInput = {
+  /** A load of the decisions feed has completed (success or failure). */
+  loaded: boolean;
+  /** The last load failed or the link is down. */
+  error: boolean;
+  /** Asks the owner can see on this surface. */
+  visible: number;
+  /** Open asks the project filter hides. */
+  hidden: number;
+  /** Count from the last successful load; null until one has succeeded. */
+  lastKnown: number | null;
+};
+
+export type DecisionEmptyState =
+  | { kind: "checking" }
+  | { kind: "unknown"; lastKnown: number | null }
+  | { kind: "hidden"; hidden: number }
+  | { kind: "items" }
+  | { kind: "clear" };
+
+/** Precedence: unknown > checking > items > hidden > clear. Only "clear" may say "All clear" or "No open decisions". */
+export function decisionEmptyState(input: DecisionEmptyInput): DecisionEmptyState {
+  if (input.error) return { kind: "unknown", lastKnown: input.lastKnown };
+  if (!input.loaded) return { kind: "checking" };
+  if (input.visible > 0) return { kind: "items" };
+  if (input.hidden > 0) return { kind: "hidden", hidden: input.hidden };
+  return { kind: "clear" };
+}
+
+export const CHECKING_COPY = "Checking decisions…";
+/** The one wording for the unknown state; the raw error stays in a tooltip. */
+export const unknownCopy = (lastKnown: number | null) => `Status unknown. Can't reach decisions${lastKnown === null ? "" : ` (last known: ${lastKnown})`}.`;
+export const hiddenCopy = (hidden: number) => `${hidden} hidden by the filter`;
+
 // ---- Shared decision feed store (keeps sidebar `Decisions · N` badge synced with the page) ----
 
 type DecisionStoreState = {
   items: DecisionItem[];
   loaded: boolean;
+  /** A load has succeeded at least once (the count in the store is real, not a default). */
+  everOk?: boolean;
   loading: boolean;
   error: string | null;
   demoFallback: boolean;
@@ -691,45 +744,58 @@ export function resetDecisionStoreForTest() {
   storeState = { items: [], loaded: false, loading: false, error: null, demoFallback: false };
   inFlightFetch = null;
   filterOverrides = null;
+  decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
+  resetDecisionDraftsForTest();
 }
+
+/** The decisions feed answers in milliseconds; past this it counts as down. */
+export const DECISIONS_TIMEOUT_MS = 10_000;
+let decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
+export function setDecisionsTimeoutForTest(ms: number) { decisionsTimeoutMs = ms; }
+function raceTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`No answer from the decisions feed within ${Math.round(ms / 1000)}s`)), ms);
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
+
+type FeedRead = { ok: true; data: unknown } | { ok: false; status: number; body: { error?: string } };
 
 export async function refreshDecisions(): Promise<void> {
   if (inFlightFetch) return inFlightFetch;
   if (typeof fetch !== "function") return;
   setStore({ loading: true });
+  const abort = new AbortController();
+  // The whole request (headers AND body) sits under the timeout: a stalled body must end as "unknown" with a working Retry.
+  const read = async (): Promise<FeedRead> => {
+    const res = await fetch("/__vibesquad/decisions", { headers: { accept: "application/json" }, signal: abort.signal });
+    if (!res.ok) return { ok: false, status: res.status, body: await res.json().catch(() => ({})) };
+    return { ok: true, data: await res.json() };
+  };
+  const demoFallback = () => setStore({
+    items: storeState.demoFallback ? storeState.items : demoDecisionItems(),
+    loaded: true,
+    loading: false,
+    error: null,
+    demoFallback: true,
+  });
   inFlightFetch = (async () => {
     try {
-      const res = await fetch("/__vibesquad/decisions", { headers: { accept: "application/json" } });
-      if (!res.ok) {
-        if (DEMO) {
-          setStore({
-            items: storeState.demoFallback ? storeState.items : demoDecisionItems(),
-            loaded: true,
-            loading: false,
-            error: null,
-            demoFallback: true,
-          });
-          return;
-        }
-        const body = await res.json().catch(() => ({}));
-        setStore({ loaded: true, loading: false, error: body?.error || `Could not load decisions (${res.status})` });
+      const got = await raceTimeout(read(), decisionsTimeoutMs).catch((e) => { abort.abort(); throw e; });
+      if (!got.ok) {
+        if (DEMO) { demoFallback(); return; }
+        setStore({ loaded: true, loading: false, error: got.body?.error || `Could not load decisions (${got.status})` });
         return;
       }
-      const data = await res.json();
-      const items = Array.isArray(data?.items) ? (data.items as DecisionItem[]) : [];
-      setStore({ items, loaded: true, loading: false, error: null, demoFallback: false });
+      const data = got.data as { items?: unknown } | null;
+      // A 200 without a list is not "nothing open": it reads as unknown.
+      if (!Array.isArray(data?.items)) throw new Error("The decisions feed answered without a list");
+      const items = data.items as DecisionItem[];
+      setStore({ items, loaded: true, everOk: true, loading: false, error: null, demoFallback: false });
+      pruneDecisionDrafts(new Set(items.map((i) => i.id)));
     } catch (e) {
-      if (DEMO) {
-        setStore({
-          items: storeState.demoFallback ? storeState.items : demoDecisionItems(),
-          loaded: true,
-          loading: false,
-          error: null,
-          demoFallback: true,
-        });
-      } else {
-        setStore({ loaded: true, loading: false, error: String((e as Error)?.message ?? e) });
-      }
+      if (DEMO) demoFallback();
+      else setStore({ loaded: true, loading: false, error: String((e as Error)?.message ?? e) });
     } finally {
       inFlightFetch = null;
     }
@@ -772,6 +838,27 @@ const subscribeFilterOverrides = (f: () => void) => {
 export function useDecisionRefreshError(): boolean {
   return useSyncExternalStore(subscribeStore, () => Boolean(storeState.error), () => false);
 }
+
+/** Scroll to (and focus) the answerable card for an ask; opens its Deferred fold if needed. */
+export function jumpToAnswerColumnCard(itemId: string): void {
+  revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${itemId}`, () => {});
+}
+
+/** A decisions load has completed (success or failure). Until then no surface may claim "all clear". */
+export function useDecisionLoaded(): boolean {
+  return useSyncExternalStore(subscribeStore, () => storeState.loaded, () => false);
+}
+/** Open asks in the store, whatever the project filter hides. */
+export function useAllOpenDecisionCount(): number {
+  return useSyncExternalStore(subscribeStore, () => storeState.items.length, () => 0);
+}
+
+/** Last count the store holds while the decisions link is down (the unknown-gate "last known: N"). */
+export function useDecisionLastKnown(): number | null {
+  return useSyncExternalStore(subscribeStore, () => (storeState.everOk ? storeState.items.length : null), () => null);
+}
+/** "last known: N" tail, omitted until a load has succeeded (R7 C). */
+export const lastKnownTail = (n: number | null) => (n === null ? "" : ` (last known: ${n})`);
 
 export function useDecisionScope(views: TeamView[], folders: FolderDef[], initialProject: string | null) {
   const items = useOpenDecisions();
@@ -885,7 +972,10 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   if (!res.ok) return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
   const results = Array.isArray(body?.results) ? (body.results as AnswerResultItem[]) : [];
   const closed = new Set(results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id));
-  if (closed.size > 0) setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
+  if (closed.size > 0) {
+    setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
+    clearDecisionDrafts(closed);
+  }
   return { ok: Boolean(body?.ok), results };
 }
 
@@ -1390,18 +1480,24 @@ export function useOwnerActionItems(): DecisionItem[] {
  * Phone Decide surface with the shared OwnerActionCard approval flow.
  * The cockpit also shows the other open decisions counted by its tab badge.
  */
-export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false, showAllDecisions = false, decisions, queueSummary }: {
+export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAvailability, slideConfirm = false, showAllDecisions = false, decisions, queueSummary, queueHosted = false }: {
   onWaiverAvailability?: (available: boolean) => void;
   slideConfirm?: boolean;
   showAllDecisions?: boolean;
   decisions?: DecisionItem[];
   queueSummary?: React.ReactNode;
+  /** The caller renders the Direction queue itself (UX R5 C3), so this list shows no empty line of its own. */
+  queueHosted?: boolean;
   views?: TeamView[]; teamIds?: readonly string[]; nameOf?: (teamId: string) => string } = {}) {
   useDecisionRefresh();
   const proposalTotal = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
   const visibleIds = useMemo(() => new Set(teamIds.map((t) => t.toLowerCase())), [teamIds.join("|")]);  // eslint-disable-line react-hooks/exhaustive-deps
   const openDecisions = useOpenDecisions();
   const items = showAllDecisions ? (decisions ?? openDecisions) : openDecisions.filter((item) => classifyDecisionRow(item) === "action");
+  const phoneStore = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
+  // The one empty-state rule: never "No open decisions" before a load or while the feed is down.
+  const emptyState = decisionEmptyState({ loaded: phoneStore.loaded, error: Boolean(phoneStore.error), visible: items.length,
+    hidden: showAllDecisions ? Math.max(0, openDecisions.length - items.length) : 0, lastKnown: phoneStore.everOk ? phoneStore.items.length : null });
   const [lastGrant, setLastGrant] = useState<WaiverResult | null>(null);
   const [notes, setNotes] = useState<{ id: number; text: string; warn?: string }[]>([]);
   const note = (text: string, warn?: string) => setNotes((rows) => [...rows, { id: rows.length ? rows[rows.length - 1].id + 1 : 1, text, warn }]);
@@ -1419,7 +1515,12 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
       ))}
       {queueSummary}
       {teamIds.length > 0 && <BoringProposalsWaiting teamIds={teamIds} visibleIds={visibleIds} nameOf={nameOf} />}
-      {items.length === 0 && notes.length === 0 && proposalTotal === 0 && !queueSummary && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">{showAllDecisions ? "No open decisions." : "No owner actions waiting."}</div>}
+      {items.length === 0 && notes.length === 0 && proposalTotal === 0 && !queueSummary && !queueHosted && <div className="phone-actions-empty muted" data-testid="phone-actions-empty" data-empty-kind={emptyState.kind}>
+        {emptyState.kind === "unknown" ? <>{unknownCopy(emptyState.lastKnown)} <button type="button" className="boring-decision-pill-preset" data-testid="phone-actions-retry" onClick={() => void refreshDecisions()}>Retry</button></>
+          : emptyState.kind === "checking" ? CHECKING_COPY
+          : emptyState.kind === "hidden" ? hiddenCopy(emptyState.hidden)
+          : showAllDecisions ? "No open decisions." : "No owner actions waiting."}
+      </div>}
       {items.map((item) => {
         const rowType = classifyDecisionRow(item);
         return <article key={item.id} className="boring-decision-card" id={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-row-type={rowType}>
@@ -1760,6 +1861,38 @@ function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement |
   return card;
 }
 
+/** Answers a gone row or Send bar could not deliver ("Not sent, already answered: …"), listed once, by the highest-ranked
+ *  mounted answer surface, until the owner closes them. */
+export function AnswerNoticeList({ token, className = "boring-decision-notices" }: { token: symbol; className?: string }) {
+  const notices = useAnswerNotices();
+  const host = useIsNoticeHost(token);
+  if (!host || notices.length === 0) return null;
+  return (
+    <ul className={className} data-testid="answer-notices" aria-label="Answers not sent">
+      {notices.map((n) => (
+        <li key={n.key} role="alert" data-testid={`answer-notice-${n.id}`}>
+          <span>{n.text}</span>
+          <button type="button" className="boring-decision-pill-preset" aria-label={`Close: ${n.text}`} onClick={() => dismissAnswerNotice(n.key)}>Close</button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A queue or offscreen row whose ask another surface answers: the ask and a jump to that card. */
+function AnswerJumpRow({ item, where, staged, rowType }: { item: DecisionItem; where: AnswerSurfaceKind; staged: boolean; rowType: DecisionRowType }) {
+  const label = answerSurfaceLabel(where);
+  return (
+    <article className="boring-decision-card boring-decision-compact" data-testid={`boring-decision-compact-${item.id}`} data-row-type={rowType}>
+      <span className="boring-decision-ask">{item.ask}</span>
+      {staged && <span className="boring-decision-staged-mark" data-testid={`boring-decision-compact-staged-${item.id}`}>Staged in {label} · Send is in the bar</span>}
+      <button type="button" className="boring-decision-pill-preset" data-testid={`boring-decision-jump-${item.id}`} onClick={() => jumpToAnswerColumnCard(item.id)}>
+        Answer in {label} ↗
+      </button>
+    </article>
+  );
+}
+
 /** Pick the next unresolved bare-letter lean card id to jump to, cycling through the list (idea-1164). */
 export function nextNeedLookId(ids: readonly string[], lastId: string | null): string | null {
   if (ids.length === 0) return null;
@@ -1855,7 +1988,10 @@ export function BoringDecisionDesk({
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
   const [deferredOpen, setDeferredOpen] = useState(false);
-  const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
+  // Drafts are shared with every other surface showing the same ask (R9); `locked` = asks in a send anywhere.
+  const { drafts: staged, locked } = useDecisionDrafts();
+  const setStaged = updateDecisionDrafts;
+  const owners = useAnswerOwners();
   const [note, setNote] = useState("");
   const trimmedNote = note.trim();
   const [logsByTeam, setLogsByTeam] = useState<Record<string, FeedEntry[]>>({});
@@ -1878,6 +2014,12 @@ export function BoringDecisionDesk({
   const [flashCardId, setFlashCardId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sendingRef = useRef(false);
+  /** Asks this surface claimed for its pending or running send. */
+  const heldRef = useRef<string[]>([]);
+  /** The batch in this surface's undo window, if any (sent at once if the surface unmounts). */
+  const pendingSendRef = useRef<{ batch: AnswerPayloadItem[]; note: string } | null>(null);
+  const mountedRef = useRef(true);
+  const executeRef = useRef<(toSend: AnswerPayloadItem[], note?: string) => Promise<unknown>>(async () => {});
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRevealedHashRef = useRef("");
@@ -1923,19 +2065,37 @@ export function BoringDecisionDesk({
     return () => { live = false; };
   }, [teamKey, logRev]);
 
-  // Clean up timers on unmount.
-  useEffect(() => () => {
-    if (timerRef.current) clearTimeout(timerRef.current);
-    if (tickRef.current) clearInterval(tickRef.current);
-    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+  // Clean up timers on unmount. A send still in its undo window goes out now, once: the owner pressed Send, and the Undo
+  // bar that could stop it is gone. It keeps this surface's lock, so no other surface can send it again; anything it
+  // could not send stays a draft and is listed in the shared notices. A running send unlocks when it ends.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current) clearTimeout(timerRef.current);
+      if (tickRef.current) clearInterval(tickRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      const queued = pendingSendRef.current;
+      pendingSendRef.current = null;
+      if (timerRef.current && queued && !sendingRef.current) {
+        timerRef.current = null;
+        tickRef.current = null;
+        void executeRef.current(queued.batch, queued.note);
+      } else if (!sendingRef.current && heldRef.current.length) { unlockDecisionAsks(heldRef.current); heldRef.current = []; }
+    };
   }, []);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const proposalStatus = useProposalStatus();
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
+  // The one empty-state rule (decisionEmptyState); the queue summary and the empty block below both read it.
+  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + (hasQueueAttention ? 1 : 0),
+    hidden: Math.max(0, store.items.length - visibleItems.length), lastKnown: store.everOk ? store.items.length : null });
   const summaryText = (() => {
+    if (emptyState.kind === "unknown") return `Status unknown${emptyState.lastKnown === null ? "" : ` · last known: ${emptyState.lastKnown}`}`;
+    if (emptyState.kind === "checking") return CHECKING_COPY;
     if (hasQueueAttention && visibleItems.length === 0 && totalProposals === 0) return "";
-    const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);
+    const base = emptyState.kind === "hidden" ? "0 open in selected projects" : decisionSummary(visibleItems);
     if (totalProposals === 0 && proposalStatus === "loading" && visibleItems.length === 0) return "Checking for proposals…";
     if (proposalStatus === "error" && visibleItems.length === 0 && !hasQueueAttention) return `No open decisions · Couldn't check proposals`;
     if (proposalStatus === "error" && totalProposals === 0) return `${base} · Couldn't check proposals`;
@@ -1954,6 +2114,13 @@ export function BoringDecisionDesk({
   const squadFeed = useMemo(() => groupFeedBySquad(prominent), [prominent]);
   const deferredFeed = useMemo(() => groupFeedBySquad(deferred), [deferred]);
   const stagedDeferred = deferred.some((item) => Boolean(staged[item.id]));
+  // One answerable copy (R9): this surface publishes what it can answer; an ask a higher surface owns becomes a jump row here.
+  const surfaceToken = useRegisterAnswerSurface(cardsOnly ? "column" : "queue", !moreOnly,
+    useMemo(() => [...feedItems, ...offscreenItems].map((i) => i.id), [feedItems, offscreenItems]));
+  const elsewhere = (id: string) => answerElsewhere(owners, surfaceToken, id);
+  const ownedItems = useMemo(() => visibleItems.filter((i) => !answerElsewhere(owners, surfaceToken, i.id)), [visibleItems, owners, surfaceToken]);
+  const ownedFeed = useMemo(() => feedItems.filter((i) => !answerElsewhere(owners, surfaceToken, i.id)), [feedItems, owners, surfaceToken]);
+  const busy = (id: string) => Boolean(pending) || sending || locked.has(id);
   useEffect(() => {
     const revealHash = () => {
       const hash = window.location?.hash ?? "";
@@ -1969,18 +2136,21 @@ export function BoringDecisionDesk({
     return () => window.removeEventListener("hashchange", revealHash);
   }, [feedItems]);
   const stripGroups = useMemo(() => orderStripLikeFeed(statusGroups, squadFeed), [statusGroups, squadFeed]);
-  const batch = useMemo(() => buildAnswerBatch(visibleItems, staged), [visibleItems, staged]);
-  const hiddenStaged = useMemo(() => summarizeHiddenStaged(store.items, visibleIds, staged, pills.all), [store.items, visibleIds, staged, pills.all]);
+  // Only asks answered here and not already in a send (here or elsewhere) go in this bar's batch.
+  const batch = useMemo(() => buildAnswerBatch(ownedItems.filter((i) => !locked.has(i.id)), staged), [ownedItems, staged, locked]);
+  // A draft another surface shows with controls is staged there, not "hidden by the filter" here.
+  const stagedHere = useMemo(() => Object.fromEntries(Object.entries(staged).filter(([id]) => !locked.has(id) && !answerElsewhere(owners, surfaceToken, id))), [staged, locked, owners, surfaceToken]);
+  const hiddenStaged = useMemo(() => summarizeHiddenStaged(store.items, visibleIds, stagedHere, pills.all), [store.items, visibleIds, stagedHere, pills.all]);
   const hiddenStagedLabel = useMemo(() => formatHiddenStagedLabel(hiddenStaged), [hiddenStaged]);
   // L3 idea-1161: only sendable leans are batch-staged; bare letters no option defines are skipped (card button still works by hand).
   const unstagedLeanIds = useMemo(
-    () => feedItems.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id]).map((i) => i.id),
-    [feedItems, staged],
+    () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !locked.has(i.id)).map((i) => i.id),
+    [ownedFeed, staged, locked],
   );
   // S2 idea-1164: ordered by visual squadFeed order so repeat clicks cycle top-to-bottom.
   const needLookIds = useMemo(
-    () => squadFeed.flatMap((g) => g.items).filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && isUnresolvedBareLean(i) && !staged[i.id]).map((i) => i.id),
-    [squadFeed, staged],
+    () => squadFeed.flatMap((g) => g.items).filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && isUnresolvedBareLean(i) && !staged[i.id] && !elsewhere(i.id)).map((i) => i.id),
+    [squadFeed, staged, owners],
   );
 
   // Option (a) of UX R37 M1: auto-stage each lean once when its card first arrives (the owner can still toggle it off).
@@ -1997,21 +2167,28 @@ export function BoringDecisionDesk({
     });
   }, [feedItems]);
 
-  const cancelPending = () => {
+  const clearPendingTimers = () => {
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
     if (tickRef.current) { clearInterval(tickRef.current); tickRef.current = null; }
+    pendingSendRef.current = null;
     setPending(null);
+  };
+  /** Undo: the answers go back to plain drafts that any surface can send. */
+  const cancelPending = () => {
+    clearPendingTimers();
+    unlockDecisionAsks(heldRef.current);
+    heldRef.current = [];
   };
 
   const toggleChoice = (id: string, next: StagedChoice) => {
-    if (pending || sending) return;
+    if (pending || sending || locked.has(id)) return;
     setBanner(null);
     setBannerOpen(false);
     setStaged((cur) => applyChoiceToggle(cur, id, next));
   };
 
   const setReplyText = (id: string, text: string) => {
-    if (pending || sending) return;
+    if (pending || sending || locked.has(id)) return;
     setBanner(null);
     setBannerOpen(false);
     setStaged((cur) => applyReplyText(cur, id, text));
@@ -2040,9 +2217,16 @@ export function BoringDecisionDesk({
 
   const executeBatch = (toSend: AnswerPayloadItem[], noteToSend = "") =>
     runExclusive(sendingRef, () => executeBatchInner(toSend, noteToSend));
+  executeRef.current = executeBatch;
 
   const executeBatchInner = async (toSend: AnswerPayloadItem[], noteToSend = "") => {
-    cancelPending();
+    clearPendingTimers();
+    const ids = toSend.map((b) => b.id);
+    const mine = new Set(heldRef.current);
+    const claim = ids.filter((id) => !mine.has(id));
+    // Every ask in the send must be this surface's: one claimed by another surface's send is not sent twice.
+    if (claim.length && !lockDecisionAsks(claim)) { unlockDecisionAsks(heldRef.current); heldRef.current = []; return; }
+    heldRef.current = ids;
     setSending(true);
     setProgress(toSend.length > ANSWER_CHUNK_SIZE ? { sent: 0, total: toSend.length } : null);
     setBanner(null);
@@ -2054,15 +2238,26 @@ export function BoringDecisionDesk({
       const res = await sendAnswersInChunks(toSend, (chunk) => dispatchAnswerBatch(chunk, noteToSend), (sent, total) => setProgress({ sent, total }));
       if (res.error && res.results.length === 0) {
         setBanner({ tone: "err", text: res.error });
+        if (!mountedRef.current) for (const b of toSend) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error));
         return;
       }
       const nextErrs: Record<string, string> = {};
       const succeeded = new Set<string>();
       const sentDetails: SentAnswerSummary[] = [];
+      const notSent: string[] = [];
       let deliveredCount = 0;
       for (const r of res.results) {
         if (r.status === "delivered" || r.status === "dismissed" || r.already) succeeded.add(r.id);
         else nextErrs[r.id] = r.error || "Delivery failed";
+        // Someone answered first: the ask closes, but what the owner picked or typed is shown, never dropped silently.
+        if (r.already && r.status !== "delivered" && r.status !== "dismissed") {
+          const it = itemsById.get(r.id);
+          const pay = payloadById.get(r.id);
+          const text = notSentText(it?.ask ?? r.id, it && pay ? formatSentChoiceSummary(it, pay, Infinity) : pay?.text ?? r.choice, r.error);
+          notSent.push(text);
+          // This surface is gone (it unmounted in its undo window): its banner can't show it, the shared notices can.
+          if (!mountedRef.current) pushAnswerNotice(r.id, text);
+        }
         if (r.status === "delivered") deliveredCount++;
         if (r.status === "delivered" || r.status === "dismissed") {
           const it = itemsById.get(r.id);
@@ -2077,15 +2272,18 @@ export function BoringDecisionDesk({
         }
       }
       setRowErrors(nextErrs);
-      setStaged((cur) => {
-        const copy = { ...cur };
-        for (const id of succeeded) delete copy[id];
-        return copy;
-      });
+      clearDecisionDrafts(succeeded);
+      if (!mountedRef.current) {
+        for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) pushAnswerNotice(id, notSentFailedText(itemsById.get(id), b, err)); }
+        for (const b of res.unsent) if (!nextErrs[b.id]) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent"));
+      }
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
       setLastSent(okCount > 0 ? sentDetails : null);
-      if (res.error) {
+      if (notSent.length > 0) {
+        const head = okCount > 0 ? `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}. ` : "";
+        setBanner({ tone: "err", text: `${head}${notSent.join(" ")}${res.error ? ` ${res.error}` : failCount > 0 ? ` ${failCount} failed (kept open below).` : ""}` });
+      } else if (res.error) {
         setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
       } else if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
       else {
@@ -2095,6 +2293,8 @@ export function BoringDecisionDesk({
       await refreshDecisions();
       setLogRev((n) => n + 1);
     } finally {
+      unlockDecisionAsks(ids);
+      heldRef.current = [];
       setSending(false);
       setProgress(null);
     }
@@ -2103,9 +2303,12 @@ export function BoringDecisionDesk({
   const startSend = () => {
     if (batch.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
     const toSend = [...batch];
+    if (!lockDecisionAsks(toSend.map((b) => b.id))) return;
+    heldRef.current = toSend.map((b) => b.id);
     const noteSnapshot = trimmedNote;
     const deadline = Date.now() + undoMs;
     setBanner(null);
+    pendingSendRef.current = { batch: toSend, note: noteSnapshot };
     setPending({ batch: toSend, note: noteSnapshot, deadline, remainingSec: Math.max(1, Math.ceil(undoMs / 1000)) });
     tickRef.current = setInterval(() => {
       const left = Math.max(0, deadline - Date.now());
@@ -2219,6 +2422,9 @@ export function BoringDecisionDesk({
           const leanAlt = resolveLeanAlt(item);
           const leanStaged = sel?.choice === "lean" || (leanAlt >= 0 && sel?.choice === `alt:${leanAlt}`);
           const replyValue = sel && sel.choice !== "dismiss" ? (sel.text ?? "") : "";
+          // Another surface answers this ask (R9): a jump row; the draft, if any, shows on the owner's card.
+          const where = elsewhere(item.id);
+          if (where) return <AnswerJumpRow key={item.id} item={item} where={where} staged={isStaged} rowType={rowType} />;
           return (
             <article
               key={item.id}
@@ -2303,7 +2509,7 @@ export function BoringDecisionDesk({
                       className={`boring-decision-choice is-lean${leanStaged ? " selected staged" : " suggested"}`}
                       data-testid={`boring-decision-lean-${item.id}`}
                       aria-pressed={leanStaged}
-                      disabled={Boolean(pending) || sending}
+                      disabled={busy(item.id)}
                       onClick={() => toggleChoice(item.id, { choice: "lean" })}
                     >
                       <span className="boring-decision-choice-tag">{sel?.choice === "lean" ? "✓ Lean" : "Lean"}</span>
@@ -2322,7 +2528,7 @@ export function BoringDecisionDesk({
                         className={`boring-decision-choice${isLean ? " is-lean" : ""}${on ? " selected staged" : isLean ? " suggested" : ""}`}
                         data-testid={`boring-decision-alt-${item.id}-${idx}`}
                         aria-pressed={on}
-                        disabled={Boolean(pending) || sending}
+                        disabled={busy(item.id)}
                         onClick={() => toggleChoice(item.id, isLean && sel?.choice === "lean" ? { choice: "lean" } : { choice: key })}
                       >
                         {isLean && <span className="boring-decision-choice-tag">{on ? "✓ Lean" : "Lean"}</span>}
@@ -2336,7 +2542,7 @@ export function BoringDecisionDesk({
                       className={`boring-decision-choice is-not${sel?.choice === "not" ? " selected staged" : ""}`}
                       data-testid={`boring-decision-not-${item.id}`}
                       aria-pressed={sel?.choice === "not"}
-                      disabled={Boolean(pending) || sending}
+                      disabled={busy(item.id)}
                       onClick={() => toggleChoice(item.id, { choice: "not" })}
                     >
                       {notChoiceLabel(item)}
@@ -2352,7 +2558,7 @@ export function BoringDecisionDesk({
                   data-testid={`boring-decision-input-${item.id}`}
                   aria-label={`Answer for ${item.ask}`}
                   placeholder={hasOptions ? "Add a note or reply…" : "One-line answer…"}
-                  disabled={Boolean(pending) || sending}
+                  disabled={busy(item.id)}
                   value={replyValue}
                   onChange={(e) => setReplyText(item.id, e.target.value)}
                 />
@@ -2361,7 +2567,7 @@ export function BoringDecisionDesk({
                     type="button"
                     className={`boring-decision-dismiss${sel?.choice === "dismiss" ? " staged" : ""}`}
                     data-testid={`boring-decision-dismiss-${item.id}`}
-                    disabled={Boolean(pending) || sending}
+                    disabled={busy(item.id)}
                     onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
                   >
                     {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
@@ -2369,6 +2575,9 @@ export function BoringDecisionDesk({
                 )}
               </div>
 
+              {locked.has(item.id) && !pending && !sending && (
+                <div className="boring-decision-staged-mark" data-testid={`boring-decision-locked-${item.id}`}>Being sent · Undo is in the other Send bar</div>
+              )}
               {rowErrors[item.id] && (
                 <div className="boring-decision-row-err" role="alert">
                   {rowErrors[item.id]}
@@ -2383,7 +2592,7 @@ export function BoringDecisionDesk({
   ));
 
   return (
-    <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk">
+    <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
       {attention}
       {!cardsOnly && <header className="boring-decision-head">
         <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
@@ -2487,9 +2696,10 @@ export function BoringDecisionDesk({
         )}
       </header>}
 
-      {store.error && (
-        <div className="boring-decision-alert err" role="alert" data-testid="boring-decision-error">
-          {store.error}
+      {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && (
+        <div className="boring-decision-alert err" role="alert" data-testid="boring-decision-error" title={store.error}>
+          <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
+          <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
         </div>
       )}
 
@@ -2508,12 +2718,19 @@ export function BoringDecisionDesk({
         {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
         {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
-        {feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention && (
+        {feedItems.length === 0 && offscreenItems.length === 0 && !hasQueueAttention && emptyState.kind !== "items" && (
           <div className="boring-decision-empty" data-testid="boring-decision-empty">
-            {store.items.length > 0 ? (
+            {emptyState.kind === "unknown" ? (
+              <>
+                <span data-testid="boring-decision-unknown" title={store.error ?? undefined}>{unknownCopy(emptyState.lastKnown)}</span>
+                <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
+              </>
+            ) : emptyState.kind === "checking" ? (
+              <span data-testid="boring-decision-empty-loading">{CHECKING_COPY}</span>
+            ) : emptyState.kind === "hidden" ? (
               <>
                 <span>
-                  {`No open decisions in the selected projects (${store.items.length} ${store.items.length === 1 ? "item" : "items"} hidden by the filter).`}
+                  {`No open decisions in the selected projects (${emptyState.hidden} ${emptyState.hidden === 1 ? "item" : "items"} hidden by the filter).`}
                 </span>
                 <button
                   type="button"
@@ -2567,13 +2784,18 @@ export function BoringDecisionDesk({
           <div className="boring-decision-offscreen-list">
             {offscreenItems.map((item) => {
               const sel = staged[item.id];
+              const where = elsewhere(item.id);
+              if (where) return <AnswerJumpRow key={item.id} item={item} where={where} staged={Boolean(sel)} rowType="offscreen" />;
               const age = formatAge(item.ts, now);
               const askedByChip = formatAskedByChip(item);
               return (
                 <div
                   key={item.id}
+                  id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+                  tabIndex={-1}
                   className={`boring-decision-offscreen-row${sel ? " staged" : ""}`}
                   data-testid={`boring-decision-offscreen-${item.id}`}
+                  data-row-type="offscreen"
                 >
                   <div className="boring-decision-offscreen-main">
                     <div className="boring-decision-card-meta">
@@ -2611,7 +2833,7 @@ export function BoringDecisionDesk({
                       type="button"
                       className={`boring-decision-choice${sel?.choice === "reply" ? " selected staged" : ""}`}
                       data-testid={`boring-decision-done-${item.id}`}
-                      disabled={Boolean(pending) || sending}
+                      disabled={busy(item.id)}
                       onClick={() => toggleChoice(item.id, { choice: "reply", text: "Done off-screen" })}
                     >
                       {sel?.choice === "reply" ? "✓ Done" : "Mark done"}
@@ -2620,7 +2842,7 @@ export function BoringDecisionDesk({
                       type="button"
                       className={`boring-decision-dismiss${sel?.choice === "dismiss" ? " staged" : ""}`}
                       data-testid={`boring-decision-dismiss-${item.id}`}
-                      disabled={Boolean(pending) || sending}
+                      disabled={busy(item.id)}
                       onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
                     >
                       {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
@@ -2710,6 +2932,7 @@ export function BoringDecisionDesk({
         {!wide && <div className="boring-decision-strip-fade" data-testid="boring-decision-strip-fade" aria-hidden="true" />}
       </section>}
 
+      {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}
       {!moreOnly && (batch.length > 0 || hiddenStaged.total > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar">
         <div className="boring-decision-bar-status" role="status" aria-live="polite">

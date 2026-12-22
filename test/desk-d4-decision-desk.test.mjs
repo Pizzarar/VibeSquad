@@ -85,15 +85,29 @@ const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWa
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
+// Shared answer state (R9) lives in its own module; the desk imports it.
+writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
+  decisionEmptyState: f, unknownCopy, hiddenCopy,
   BoringDecisionDesk,
   DecisionDeskWorkspace,
   NewWaiver, ReviewWaivers, PhoneOwnerActions, grantStatus, waiverScope,
   useDecisionScope,
   refreshDecisions,
   resetDecisionStoreForTest,
+  setDecisionsTimeoutForTest,
+  useDecisionRefreshError,
+  useDecisionLoaded,
+  useOpenDecisions,
+  getDecisionDrafts,
+  updateDecisionDrafts,
+  lockDecisionAsks,
+  unlockDecisionAsks,
+  dispatchAnswerBatch,
+  notSentText,
+  getAnswerNotices,
   DECISION_DESK_DEFAULT_LANDING,
   DECISION_UNDO_MS,
   classifyDecisionRow,
@@ -640,6 +654,13 @@ test("Decision card IDs remain compatible with persisted pin card IDs", async ()
   assert.equal(decisionCardId("rn-successor", decision), decisionCardId("rn-author", decision));
 });
 
+// The desk's effects run inline under these stubs; its async log load must not land in the next component's hook slots.
+// Run its cleanups (the effects' "unmount") before rendering a card on its own.
+function unmountDesk() {
+  for (const slot of hs.slots) if (slot && typeof slot.cleanup === "function") slot.cleanup();
+  hs.slots = [];
+}
+
 test("sweep card lists the targets and requires explicit confirmation of each preview", async (t) => {
   const now = Date.now();
   const item = {
@@ -686,7 +707,7 @@ test("sweep card lists the targets and requires explicit confirmation of each pr
   const action = React.Children.toArray(card.props.children).find((node) => node.props?.onSweep);
   assert.ok(action);
 
-  hs.slots = [];
+  unmountDesk();
   const render = () => {
     hs.i = 0;
     return action.type({ ...action.props, onSweep: (result) => results.push(result) });
@@ -765,7 +786,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
   const card = byId(desk, `boring-decision-card-${item.id}`);
   const action = React.Children.toArray(card.props.children).find((node) => node.props?.onWaiver);
   assert.ok(action);
-  hs.slots = [];
+  unmountDesk();
   const render = () => {
     hs.i = 0;
     return action.type(action.props);
@@ -832,7 +853,7 @@ test("catch-up card presents the reviewed refs and WIP and keeps a paused action
   const card = byId(desk, `boring-decision-card-${item.id}`);
   const action = React.Children.toArray(card.props.children).find((node) => node.props?.onCatchUp);
   assert.ok(action);
-  hs.slots = [];
+  unmountDesk();
   function render() {
     hs.i = 0;
     return action.type({ ...action.props, onCatchUp: () => assert.fail("A paused catch-up must stay on its card") });
@@ -1046,4 +1067,156 @@ test("pending cards take priority until expiry is within an hour, opening and de
   assert.match(JSON.stringify(render()), /Could not verify revocation/);
   assert.equal(walk(render(), n => n.type === "li").length, 1);
   assert.equal(button("Revoke").disabled, false);
+});
+
+// idea-3424 R8: one rule for "All clear" (decisionEmptyState); every surface reads it.
+const base = { loaded: true, error: false, visible: 0, hidden: 0, lastKnown: null };
+const table = [
+  ["no load yet, no error", { loaded: false }, { kind: "checking" }],
+  ["no load yet, hidden count is not trusted", { loaded: false, hidden: 3 }, { kind: "checking" }],
+  ["error before any load", { loaded: true, error: true }, { kind: "unknown", lastKnown: null }],
+  ["error with an unfinished load", { loaded: false, error: true }, { kind: "unknown", lastKnown: null }],
+  ["error after a good load keeps last known", { error: true, lastKnown: 2 }, { kind: "unknown", lastKnown: 2 }],
+  ["unknown beats hidden", { error: true, hidden: 2, lastKnown: 2 }, { kind: "unknown", lastKnown: 2 }],
+  ["unknown beats items", { error: true, visible: 1, lastKnown: 1 }, { kind: "unknown", lastKnown: 1 }],
+  ["hidden by the filter", { hidden: 2 }, { kind: "hidden", hidden: 2 }],
+  ["items beat hidden", { visible: 1, hidden: 2 }, { kind: "items" }],
+  ["items", { visible: 3 }, { kind: "items" }],
+  ["loaded, nothing visible, nothing hidden", {}, { kind: "clear" }],
+];
+for (const [name, input, want] of table) test(`decisionEmptyState: ${name}`, () => assert.deepEqual(f({ ...base, ...input }), want));
+
+test("only clear can be all clear; copy has one unknown wording", () => {
+  const states = table.map(([, input]) => f({ ...base, ...input }).kind);
+  assert.deepEqual([...new Set(states)].sort(), ["checking", "clear", "hidden", "items", "unknown"]);
+  assert.equal(unknownCopy(null), "Status unknown. Can't reach decisions.");
+  assert.equal(unknownCopy(2), "Status unknown. Can't reach decisions (last known: 2).");
+  assert.equal(hiddenCopy(2), "2 hidden by the filter");
+});
+
+test("R9 item 4: a stalled body times out to unknown, and Retry runs a fresh request", async (t) => {
+  resetDecisionStoreForTest();
+  t.after(() => resetDecisionStoreForTest());
+  setDecisionsTimeoutForTest(50);
+  let calls = 0;
+  let aborted = false;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    calls++;
+    if (calls === 1) {
+      init?.signal?.addEventListener("abort", () => { aborted = true; });
+      return { ok: true, status: 200, json: () => new Promise(() => {}) }; // headers arrive, the body never does
+    }
+    return { ok: true, status: 200, json: async () => ({ items: [{ id: "ny-1", squad: "vs", lane: "hub", ask: "Ship?", ts: 1 }] }) };
+  });
+  await refreshDecisions();
+  assert.equal(useDecisionLoaded(), true);
+  assert.equal(useDecisionRefreshError(), true, "stalled body reads as unknown");
+  assert.equal(aborted, true, "the stalled request is aborted");
+  await refreshDecisions(); // Retry
+  assert.equal(calls, 2, "Retry starts a new request, not the stuck one");
+  assert.equal(useDecisionRefreshError(), false);
+  assert.deepEqual(useOpenDecisions().map((i) => i.id), ["ny-1"]);
+});
+
+test("R9 item 5: a 200 without an items array reads as unknown, not empty", async (t) => {
+  resetDecisionStoreForTest();
+  t.after(() => resetDecisionStoreForTest());
+  t.mock.method(globalThis, "fetch", async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+  await refreshDecisions();
+  assert.equal(useDecisionRefreshError(), true);
+});
+
+test("R9 item 1: shared drafts: a locked ask can't be claimed twice or edited; a failed send keeps the draft; a closed ask drops it", async (t) => {
+  resetDecisionStoreForTest();
+  t.after(() => resetDecisionStoreForTest());
+  updateDecisionDrafts((cur) => ({ ...cur, a: { choice: "reply", text: "typed" } }));
+  assert.equal(lockDecisionAsks(["a"]), true);
+  assert.equal(lockDecisionAsks(["a"]), false, "a second surface can't send the same ask");
+  updateDecisionDrafts((cur) => { const c = { ...cur }; delete c.a; return c; });
+  assert.deepEqual(getDecisionDrafts().drafts.a, { choice: "reply", text: "typed" }, "drafts in a send are frozen");
+  unlockDecisionAsks(["a"]);
+  t.mock.method(globalThis, "fetch", async () => ({ ok: false, status: 500, json: async () => ({ error: "boom" }) }));
+  await dispatchAnswerBatch([{ id: "a", choice: "reply", text: "typed" }]);
+  assert.deepEqual(getDecisionDrafts().drafts.a, { choice: "reply", text: "typed" }, "failed send keeps the draft");
+  t.mock.method(globalThis, "fetch", async () => ({ ok: true, status: 200, json: async () => ({ ok: true, results: [{ id: "a", choice: "reply", status: "rejected", already: true, error: "already answered" }] }) }));
+  await dispatchAnswerBatch([{ id: "a", choice: "reply", text: "typed" }]);
+  assert.equal(getDecisionDrafts().drafts.a, undefined, "a closed ask takes its draft with it");
+  assert.equal(notSentText("Ship?", "typed", "already answered"), "Not sent, already answered: Ship? · typed");
+});
+
+// R9 item 4: Send started, then its surface unmounts inside the undo window. The answer must go out exactly once
+// (the owner pressed Send and the Undo bar is gone), not be dropped; a delivered row gets no error.
+for (const outcome of ["delivered", "already", "failed"]) {
+  test(`R9 item 4: a surface that unmounts in its undo window sends once (${outcome})`, async (t) => {
+    const now = Date.now();
+    const item = { id: "q-unmount", kind: "answer", ask: "Name the tab?", squad: "alpha", lane: "desk", ts: now };
+    const posts = [];
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: posts.length && outcome !== "failed" ? [] : [item] }) };
+      if (url === "/__vibesquad/decisions/answer") {
+        posts.push(JSON.parse(options.body));
+        const r = outcome === "delivered" ? { id: item.id, choice: "reply", status: "delivered" }
+          : outcome === "already" ? { id: item.id, choice: "reply", status: "rejected", already: true, error: "already answered" }
+          : { id: item.id, choice: "reply", status: "failed", error: "lane closed" };
+        return { ok: true, json: async () => ({ ok: outcome !== "failed", results: [r] }) };
+      }
+      return { ok: true, json: async () => [] };
+    });
+    t.after(() => { unmountDesk(); resetDecisionStoreForTest(); });
+    resetDecisionStoreForTest();
+    hs.i = 0;
+    hs.slots = [];
+    const views = [squad("alpha", "Alpha")];
+    await refreshDecisions();
+    updateDecisionDrafts((cur) => ({ ...cur, [item.id]: { choice: "reply", text: "Overview" } }));
+    const render = () => { hs.i = 0; return BoringDecisionDesk({ views, now, scope: useDecisionScope(views, [], null) }); };
+    byId(render(), "boring-decision-send-btn").props.onClick();
+    assert.ok(getDecisionDrafts().locked.has(item.id), "the undo window holds the ask");
+    assert.equal(posts.length, 0, "nothing goes out inside the undo window");
+    unmountDesk();
+    for (let i = 0; i < 20 && getDecisionDrafts().locked.has(item.id); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(posts.length, 1, "sent exactly once after the unmount");
+    assert.equal(getDecisionDrafts().locked.has(item.id), false, "the lock ends with the send");
+    const notices = getAnswerNotices();
+    if (outcome === "delivered") {
+      assert.equal(getDecisionDrafts().drafts[item.id], undefined);
+      assert.equal(notices.length, 0);
+    } else if (outcome === "already") {
+      assert.equal(getDecisionDrafts().drafts[item.id], undefined, "the ask closed");
+      assert.match(notices[0]?.text ?? "", /^Not sent, already answered: Name the tab\? · reply "Overview"/);
+    } else {
+      assert.deepEqual(getDecisionDrafts().drafts[item.id], { choice: "reply", text: "Overview" }, "a failed send stays a draft");
+      assert.match(notices[0]?.text ?? "", /Not sent \(lane closed\), kept as a draft: Name the tab\?/);
+    }
+  });
+}
+
+test("R9: a delivered answer gets no row error next to a not-sent one (else-binding regression)", async (t) => {
+  const now = Date.now();
+  const a = { id: "q-a", kind: "answer", ask: "A?", squad: "alpha", lane: "desk", ts: now };
+  const b = { id: "q-b", kind: "answer", ask: "B?", squad: "alpha", lane: "desk", ts: now + 1 };
+  let open = [a, b];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: open }) };
+    if (url === "/__vibesquad/decisions/answer") {
+      open = [];
+      return { ok: true, json: async () => ({ ok: true, results: [{ id: a.id, choice: "reply", status: "delivered" }, { id: b.id, choice: "reply", status: "rejected", already: true }] }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  t.after(() => { unmountDesk(); resetDecisionStoreForTest(); });
+  resetDecisionStoreForTest();
+  hs.i = 0;
+  hs.slots = [];
+  const views = [squad("alpha", "Alpha")];
+  await refreshDecisions();
+  updateDecisionDrafts((cur) => ({ ...cur, [a.id]: { choice: "reply", text: "one" }, [b.id]: { choice: "reply", text: "two" } }));
+  const render = () => { hs.i = 0; return BoringDecisionDesk({ views, now, scope: useDecisionScope(views, [], null) }); };
+  byId(render(), "boring-decision-send-btn").props.onClick();
+  const pending = byId(render(), "boring-decision-send-now-btn");
+  pending.props.onClick();
+  for (let i = 0; i < 20 && getDecisionDrafts().locked.size; i++) await new Promise((r) => setTimeout(r, 5));
+  const banner = JSON.stringify(byId(render(), "boring-decision-banner"));
+  assert.match(banner, /Sent 1 answer\. Not sent, already answered: B\? · reply \\"two\\"/);
+  assert.doesNotMatch(banner, /failed/);
 });
