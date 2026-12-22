@@ -513,13 +513,17 @@ test("r3 M4: roster lookup error fails open with 0 team-log FAILs, but still enf
 // idea-3172: the owner's "Grant review override" button mints a single-use grant:<id>; answers never mint.
 const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
 const { answerDecisions, handleDecisionsGrantOverride, logItemId, resetDecisionStateForTest } = await import("../server/decisions.mjs");
-const { GRANT_TTL_MS, mintGrant } = await import("../server/review-override-grants.mjs");
+const grantsMod = await import("../server/review-override-grants.mjs");
+const { GRANT_TTL_MS, mintGrant } = grantsMod;
 const { readdirSync } = await import("node:fs");
 const deskTeams = [{ id: team, lanes: [{ id: team }, { id: lane }] }];
 const leadAgent = { id: lead.id, status: "idle", labels: { role: "lead", team, lane } };
 const grantDir = join(home, "override-grants", team);
-const liveGrants = () => { try { return readdirSync(grantDir).filter(n => /^[0-9a-f]{32}\.json$/.test(n)); } catch { return []; } };
-const clearGrants = () => { for (const n of (() => { try { return readdirSync(grantDir); } catch { return []; } })()) rmSync(join(grantDir, n), { force: true }); };
+const liveGrants = () => grantsMod._liveGrantsForTest().map(g => g.id); // live grants are server memory only (Sol r2 H1)
+const clearGrants = () => {
+  grantsMod._resetGrantsForTest();
+  for (const n of (() => { try { return readdirSync(grantDir); } catch { return []; } })()) rmSync(join(grantDir, n), { force: true });
+};
 const { rmSync } = await import("node:fs");
 
 function askOverride({ agent = lead.id, tagged = true, text = "Allow Review round 3 on this branch?", lean = "Allow one more Review round", alts = ["Split the branch instead"] } = {}) {
@@ -621,7 +625,7 @@ test("idea-3172: a grant for another caller or lane is refused and not burned; a
   assert.equal(liveGrants().length, 2); // refused uses do not consume
   const stale = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000003", now: Date.now() - GRANT_TTL_MS - 1 });
   await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${stale.grant.id}` }), err => {
-    assert.match(err.message, /unknown or expired grant/);
+    assert.match(err.message, /unknown, expired or revoked grant/);
     return true;
   });
   await assert.rejects(() => spawnReview({ overrideAuthRef: "grant:not-a-grant" }), /malformed grant ref/);
@@ -733,7 +737,7 @@ test("Sol r1 M2: redemption uses the caller's verified Squad, not the request's;
   const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000077" });
   await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${grant.id}` }), err => {
     assert.equal(err.code, "REVIEW_ROUND_CAP");
-    assert.match(err.message, /unknown or expired grant/);
+    assert.match(err.message, /unknown, expired or revoked grant/);
     return true;
   });
   assert.equal(posts.length, 0);

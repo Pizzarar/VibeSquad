@@ -1,10 +1,9 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { GRANT_TTL_MS, USED_RETENTION_MS, cardLedger, consumeGrant, grantDir, mintGrant, parseGrantRef, pruneGrants } from "../server/review-override-grants.mjs";
-import { workerToolRefusal } from "../runner/source-guard.mjs";
+import * as grants from "../server/review-override-grants.mjs";
 import { grantRefusal, grantReplyText } from "../server/decisions.mjs";
 import { mayGroup } from "../server/decision-assistant.mjs";
 import { validateNeedsYouFields } from "../server/needs-you-fields.mjs";
@@ -13,6 +12,8 @@ const home = process.env.VIBESQUAD_HOME;
 const team = "vibesquad";
 const lane = "bug-chaser";
 const dir = join(home, "override-grants", team);
+const { GRANT_TTL_MS, USED_RETENTION_MS, cardMinted, consumeGrant, grantDir, mintGrant, parseGrantRef, pruneGrants, revokeCardGrants } = grants;
+const liveIds = () => grants._liveGrantsForTest().map((g) => g.id);
 let card = 0;
 const nextCard = () => `ny-${String(++card).padStart(20, "0")}`;
 
@@ -48,29 +49,12 @@ test("refused uses (caller, lane, expiry, malformed) do not consume; expired gra
   assert.match(consumeGrant({ team, ref, caller: "", lane, now }).reason, /bound to rn-a/);
   assert.equal(consumeGrant({ team, ref: "grant:../../etc", caller: "rn-a", lane, now }).reason, "malformed grant ref");
   assert.equal(parseGrantRef("2026-12-22T00:00:00.000Z"), "");
-  assert.ok(existsSync(join(dir, `${grant.id}.json`)));
+  assert.ok(liveIds().includes(grant.id));
   const later = now + GRANT_TTL_MS;
-  assert.match(consumeGrant({ team, ref, caller: "rn-a", lane, now: later }).reason, /unknown or expired/);
-  assert.equal(existsSync(join(dir, `${grant.id}.json`)), false);
+  assert.match(consumeGrant({ team, ref, caller: "rn-a", lane, now: later }).reason, /unknown, expired or revoked/);
+  assert.equal(liveIds().includes(grant.id), false);
 });
 
-test("crash leftovers: a stray temp file is never a grant and is pruned; old used markers are pruned", () => {
-  const now = Date.now();
-  const { grant } = mintGrant({ team, lane, caller: "rn-a", cardId: nextCard(), now });
-  const tmp = join(dir, ".tmp-deadbeefdeadbeefdeadbeefdeadbeef");
-  writeFileSync(tmp, "{\"id\":\"deadbeefdeadbeefdeadbeefdeadbeef\"");
-  assert.match(consumeGrant({ team, ref: "grant:deadbeefdeadbeefdeadbeefdeadbeef", caller: "rn-a", lane, now }).reason, /unknown/);
-  assert.equal(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane, now }).ok, true);
-  const used = join(dir, `used-${grant.id}.json`);
-  assert.ok(existsSync(used));
-  const old = (now - USED_RETENTION_MS - 1000) / 1000;
-  utimesSync(used, old, old);
-  utimesSync(tmp, old, old);
-  pruneGrants(team, { now });
-  assert.equal(existsSync(used), false);
-  assert.equal(existsSync(tmp), false);
-  assert.ok(readdirSync(dir).every((n) => !n.startsWith(".tmp-")));
-});
 
 test("grantRefusal allowlist and reply text", () => {
   const agents = [{ id: "rn-a", status: "idle", labels: { role: "lead" } }];
@@ -93,62 +77,62 @@ test("reviewOverrideAsk field validation and no grouping", () => {
   assert.equal(mayGroup({ squad: "a", reviewOverrideAsk: true }, { squad: "a" }), false);
 });
 
-test("Sol r1 H1: the grant root is guarded from worker shells and file tools", () => {
-  assert.equal(grantDir(team, home), dir);
-  const { grant } = mintGrant({ team, lane, caller: "rn-a", cardId: nextCard() });
-  const env = { HOME: home, VIBESQUAD_HOME: home, VS_ROLE: "worker" };
-  const file = join(dir, `${grant.id}.json`);
-  for (const command of [`echo '{}' > ${file}`, `cp /dev/null ${join(dir, "card-ny-x.json")}`, `rm -f ${file}`]) {
-    assert.match(workerToolRefusal({ kind: "execute", rawInput: { command } }, home, env) ?? "", /cannot write routing, provenance or credential records/, command);
-  }
-  assert.match(workerToolRefusal({ kind: "edit", locations: [{ path: file }] }, home, env) ?? "", /cannot write/);
-});
 
-test("Sol r1 H1: an edited grant file or a forged one with no ledger record is refused and not consumed", () => {
+
+
+test("Sol r2 H1: grant and ledger files written to disk (by any lead/Buddy file tool) are never redeemable", () => {
   const now = Date.now();
-  const { grant } = mintGrant({ team, lane, caller: "rn-a", cardId: nextCard(), now });
-  const file = join(dir, `${grant.id}.json`);
-  // Edited: rebind to another caller.
-  writeFileSync(file, JSON.stringify({ ...grant, caller: "rn-evil" }));
-  assert.match(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-evil", lane, now }).reason, /issuance ledger/);
-  // Edited: stretch the expiry.
-  writeFileSync(file, JSON.stringify({ ...grant, expiresAt: new Date(now + 10 * GRANT_TTL_MS).toISOString() }));
-  assert.match(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane, now }).reason, /issuance ledger/);
-  assert.ok(existsSync(file), "a refused redeem does not consume");
-  // Forged: a well-formed grant no card ledger points to.
-  const fake = "f".repeat(32);
-  writeFileSync(join(dir, `${fake}.json`), JSON.stringify({ ...grant, id: fake, cardId: "ny-99999999999999999999" }));
-  assert.match(consumeGrant({ team, ref: `grant:${fake}`, caller: "rn-a", lane, now }).reason, /issuance ledger/);
-  // Forged: points at a real card whose ledger names another grant.
-  writeFileSync(join(dir, `${fake}.json`), JSON.stringify({ ...grant, id: fake }));
-  assert.match(consumeGrant({ team, ref: `grant:${fake}`, caller: "rn-a", lane, now }).reason, /issuance ledger/);
-  // Redeemed against another Squad's root: refused.
-  writeFileSync(file, JSON.stringify(grant));
-  assert.match(consumeGrant({ team: "other", ref: `grant:${grant.id}`, caller: "rn-a", lane, now }).reason, /unknown/);
-  assert.equal(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane, now }).ok, true);
+  const forged = { id: "e".repeat(32), team, lane, caller: "rn-a", cardId: "ny-forged0000000000000", issuer: "owner",
+    issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + GRANT_TTL_MS).toISOString() };
+  mkdirSync(dir, { recursive: true });
+  // The b6f41985 on-disk layout, field for field: a live grant file plus its matching issuance ledger.
+  writeFileSync(join(dir, `${forged.id}.json`), JSON.stringify(forged));
+  writeFileSync(join(dir, `card-${forged.cardId}.json`), JSON.stringify(forged));
+  const res = consumeGrant({ team, ref: `grant:${forged.id}`, caller: "rn-a", lane, now });
+  assert.equal(res.ok, false, "a file on disk carries no authority");
+  assert.match(res.reason, /unknown, expired or revoked/);
+  rmSync(join(dir, `${forged.id}.json`), { force: true });
 });
 
-test("Sol r1 H2: a card mints at most one grant ever; a reopened card after consume or expiry gets no second grant", () => {
+test("Sol r2 H1: a minted grant writes no redeemable file; only the card marker, whose content is never trusted", () => {
   const now = Date.now();
   const cardId = nextCard();
   const { grant } = mintGrant({ team, lane, caller: "rn-a", cardId, now });
-  assert.equal(cardLedger(team, cardId).id, grant.id);
+  assert.equal(grantDir(team, home), dir);
+  assert.equal(existsSync(join(dir, `${grant.id}.json`)), false);
+  const marker = JSON.parse(readFileSync(join(dir, `card-${cardId}.json`), "utf8"));
+  assert.deepEqual(Object.keys(marker).sort(), ["cardId", "mintedAt"]);
+  // Tampering with the marker cannot rebind or extend the live grant.
+  writeFileSync(join(dir, `card-${cardId}.json`), JSON.stringify({ ...grant, caller: "rn-evil", expiresAt: new Date(now + 99 * GRANT_TTL_MS).toISOString() }));
+  assert.match(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-evil", lane, now }).reason, /bound to rn-a/);
+  assert.match(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane, now: now + GRANT_TTL_MS }).reason, /unknown, expired or revoked/);
+});
+
+test("Sol r2 H1: a server restart drops live grants (fail closed); the card marker blocks a re-mint", () => {
+  const now = Date.now();
+  const cardId = nextCard();
+  const { grant } = mintGrant({ team, lane, caller: "rn-a", cardId, now });
+  grants._resetGrantsForTest(); // the restart
+  assert.match(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane, now }).reason, /server restart drops live grants/);
+  assert.ok(cardMinted(team, cardId));
+  assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId, now }), { code: "GRANT_CARD_SPENT" });
+});
+
+test("a card mints at most one grant ever: after consume, expiry or revoke it is spent; another Squad cannot redeem", () => {
+  const now = Date.now();
+  const cardId = nextCard();
+  const { grant } = mintGrant({ team, lane, caller: "rn-a", cardId, now });
+  assert.match(consumeGrant({ team: "other", ref: `grant:${grant.id}`, caller: "rn-a", lane, now }).reason, /unknown/);
   assert.equal(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane, now }).ok, true);
   assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId, now }), /already issued its one grant/);
-  // Even after the used marker ages out and a prune runs, the ledger keeps the card spent.
-  const used = join(dir, `used-${grant.id}.json`);
-  const old = (now - USED_RETENTION_MS - 1000) / 1000;
-  utimesSync(used, old, old);
-  pruneGrants(team, { now });
-  assert.equal(existsSync(used), false);
-  assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId, now }), /already issued its one grant/);
-  // Expired unused grant: also spent.
+  pruneGrants({ now: now + USED_RETENTION_MS });
+  assert.match(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane, now: now + USED_RETENTION_MS }).reason, /unknown/);
   const card2 = nextCard();
   mintGrant({ team, lane, caller: "rn-a", cardId: card2, now: now - GRANT_TTL_MS - 1 });
   assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId: card2, now }), /already issued its one grant/);
-  // A ledger left by a crash between ledger write and grant rename: spent, fail closed.
   const card3 = nextCard();
-  writeFileSync(join(dir, `card-${card3}.json`), JSON.stringify({ ...grant, id: "c".repeat(32), cardId: card3 }));
+  const g3 = mintGrant({ team, lane, caller: "rn-a", cardId: card3, now }).grant;
+  assert.equal(revokeCardGrants(card3, { team }), 1);
+  assert.match(consumeGrant({ team, ref: `grant:${g3.id}`, caller: "rn-a", lane, now }).reason, /revoked/);
   assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId: card3, now }), /already issued its one grant/);
-  assert.ok(JSON.parse(readFileSync(join(dir, `card-${cardId}.json`), "utf8")).id === grant.id);
 });
