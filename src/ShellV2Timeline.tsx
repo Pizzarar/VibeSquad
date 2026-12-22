@@ -745,7 +745,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
         feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onClose={() => setBoardPick(null)}
-        asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} />
+        asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} statusUnknown={!scheduler.status || !!scheduler.error} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
     {viewMode === "waves" && <>

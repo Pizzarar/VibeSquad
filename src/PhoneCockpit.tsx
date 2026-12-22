@@ -666,7 +666,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
             direction.canDecide && attentionAgent
               ? <><button type="button" className="btn" onClick={() => setAttentionAgentId(undefined)}>Back</button>
                   <AgentDrawer key={attentionAgent.id} agent={attentionAgent} chatOnly phoneChat onClose={() => setAttentionAgentId(undefined)} /></>
-              : <section className="shell-v2-direction-body" aria-label="Direction queue">
+              : <section className="shell-v2-direction-body" aria-label="Chat-only items">
                   <ShellV2DirectionQueue key={view?.team.id} queue={direction} onOpen={row => setAttentionAgentId(row.item.agent.id)} />
                 </section>
           )}

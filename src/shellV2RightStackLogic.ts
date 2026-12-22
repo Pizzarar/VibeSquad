@@ -31,10 +31,3 @@ export function rightStackAnswerError(id: string, response: { results: AnswerRes
   if (result?.status === "delivered" || result?.already) return null;
   return result?.error ?? response.error ?? "Could not send the decision.";
 }
-
-/** Decisions the rail would list for other projects: the same notice filters as the rail, rows whose project differs from the current one. */
-export function otherProjectDecisionCount(items: readonly DecisionItem[], projectId: string | null | undefined): number {
-  if (!projectId) return 0;
-  const project = projectId.toLowerCase();
-  return rightStackDecisions(items, null).filter(item => item.squad.toLowerCase() !== project).length;
-}

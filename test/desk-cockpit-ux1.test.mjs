@@ -10,7 +10,7 @@ const teams = ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]
 const live = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
 
 async function queueSummaryCount(panel) {
-  const summary = panel.getByText(/^\d+ items? in Direction queue$/);
+  const summary = panel.getByText(/^\d+ chat-only items?$/);
   return await summary.count() ? Number((await summary.first().textContent()).match(/^\d+/)[0]) : 0;
 }
 
@@ -170,7 +170,7 @@ test("phone Needs you matches desktop and Try retries into an empty state", { ti
     await loaded;
     await decide.click();
     // Demo agents still need attention, so the empty decision list gives way to the Direction-queue summary (BoringDecisionDesk queueSummary, ecdcbbb5/435646b4).
-    await panel.getByText(/^\d+ items? in Direction queue$/).waitFor();
+    await panel.getByText(/^\d+ chat-only items?$/).waitFor();
     assert.equal(await panel.locator("[data-row-type]").count(), 0);
     assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(await queueSummaryCount(panel)));
   });

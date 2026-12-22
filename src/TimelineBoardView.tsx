@@ -97,7 +97,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
   </div>;
 }
 
-export function TimelineBoardView({ board, projectName, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onOpenTry, onClose, asOf, viewToggle }: {
+export function TimelineBoardView({ board, projectName, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onOpenTry, onClose, asOf, viewToggle, statusUnknown = false }: {
   board: TimelineBoard;
   projectName: string;
   now: number;
@@ -118,6 +118,8 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   /** "as of 9:03 PM ET" text for the toolbar row, and the Board/Waves toggle that sits at its right end. */
   asOf?: string;
   viewToggle?: ReactNode;
+  /** No scheduler snapshot, or the last read failed: the Active tile makes no live claim (same rule as the strip and the header). */
+  statusUnknown?: boolean;
 }) {
   const layout = layoutBoard(board, filter);
   // Folded sides the owner opened, as "<laneId>|<side>". Filtering or refreshing keeps them; only the lane list decides what shows.
@@ -142,7 +144,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     });
   };
   // Roster counts are live claims: with the runner link not up they are shown as last known.
-  const live = runnerLink === "up";
+  const live = runnerLink === "up" && !statusUnknown;
   const activeParts = [notes.building && `${notes.building} building`, notes.review && `${notes.review} review`, notes.working && `${notes.working} lead/buddy`,
     ].filter((x): x is string => !!x).map(part => live ? part : `last known: ${part}`);
   // The headline is the project total of distinct running agents; the second line says how many have a row here.
@@ -150,8 +152,8 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   const partialTag = fs.partial ? "partial" : "not refreshed";
   const count = (bucket: BoardBucket) => bucket === "active" ? liveClaim(runnerLink, confirmed).n : board.totals[bucket];
   const tiles: { bucket: BoardBucket; note: string[]; warn?: string }[] = [
-    { bucket: "active", warn: !fs.waiting && live && notes.noAgent ? `${notes.noAgent} started, no agent running` : undefined,
-      note: fs.waiting ? ["loading"] : !live ? [liveClaim(runnerLink, 0).note, ...activeParts] : !fs.known.active && !confirmed ? ["unknown"]
+    { bucket: "active", warn: statusUnknown ? (confirmed > 0 ? `Status unknown · last known: ${confirmed}` : "Status unknown") : !fs.waiting && live && notes.noAgent ? `${notes.noAgent} started, no agent running` : undefined,
+      note: statusUnknown ? [] : fs.waiting ? ["loading"] : !live ? [liveClaim(runnerLink, 0).note, ...activeParts] : !fs.known.active && !confirmed ? ["unknown"]
         : [...(activeParts.length ? activeParts : ["nothing running"]),
           ...(notes.hiddenAgents ? [`${notes.visibleLanes} in visible lanes · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
@@ -171,7 +173,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
           title={`${dash(bucket) ? "—" : count(bucket)} ${label.toLowerCase()} · ${noteText}${warn ? ` · ${warn}` : ""}. ${filter === bucket ? "Click to show everything." : `Show only ${label}.`}`}
           onClick={() => onFilter(filter === bucket ? null : bucket)}>
           <b>{dash(bucket) ? "—" : count(bucket)}</b><span>{label}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>
-          {warn && <em className="tb-warn" data-testid="tb-active-noagent">{warn}</em>}
+          {warn && <em className="tb-warn" data-testid={statusUnknown && bucket === "active" ? "tb-active-unknown" : "tb-active-noagent"}>{warn}</em>}
         </button>;
       })}
       <span className="tb-spring" />

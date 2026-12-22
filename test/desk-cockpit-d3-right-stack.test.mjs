@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { otherProjectDecisionCount, rightStackAnswerError, rightStackDecisions } from "../src/shellV2RightStackLogic.ts";
+import { rightStackAnswerError, rightStackDecisions } from "../src/shellV2RightStackLogic.ts";
 
 test("right stack rows and their count use the same case-insensitive project scope", () => {
   const items = [{ id: "1", squad: "Studio" }, { id: "2", squad: "Other" }];
@@ -61,14 +61,4 @@ test("one-tap results require an acknowledgement for the selected decision", () 
   assert.equal(rightStackAnswerError("1", { results: [{ id: "2", status: "delivered" }] }), "Could not send the decision.");
   assert.equal(rightStackAnswerError("1", { results: [{ id: "1", status: "failed", error: "Recipient offline" }] }), "Recipient offline");
   assert.equal(rightStackAnswerError("1", { results: [], error: "Service offline" }), "Service offline");
-});
-
-test("other-projects count uses the rail's filters and only rows from other projects", () => {
-  const notice = { squad: "Studio", askerId: "plugin", lane: "usage", ask: "72% left, resets 5pm" };
-  const mine = { squad: "Studio", kind: "yesno", ask: "Ship?", lean: "Yes" };
-  const theirs = { squad: "Other", kind: "yesno", ask: "Ship?", lean: "Yes" };
-  assert.equal(otherProjectDecisionCount([notice], "studio"), 0, "a local-only notice is not an other-project row");
-  assert.equal(otherProjectDecisionCount([notice, mine], "studio"), 0);
-  assert.equal(otherProjectDecisionCount([mine, theirs, { ...notice, squad: "Other" }], "studio"), 1);
-  assert.equal(otherProjectDecisionCount([theirs], null), 0);
 });

@@ -185,8 +185,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
         // The phone has no Direction tab: reach the queue from the Needs you entry, in the project, not the all-projects desk.
         if (await panel.count()) await page.goto(cockpitUrl);
         await page.getByRole("tab", { name: /Needs you/ }).click();
-        await phone.getByRole("button", { name: "Open Direction queue" }).click();
-        active = phone.getByRole("region", { name: "Direction queue" });
+        await phone.getByRole("button", { name: "Open chat-only items" }).click();
+        active = phone.getByRole("region", { name: "Chat-only items" });
       } else {
         if (!await panel.count()) await page.goto(new URL("?view=decisions", page.url()).href);
         active = panel;
@@ -302,10 +302,11 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
     await phoneDecide.locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
     const actions = phone.getByTestId("phone-actions");
-    await actions.getByText("2 items in Direction queue", { exact: true }).waitFor();
+    await actions.getByText("2 chat-only items", { exact: true }).waitFor();
     assert.equal(await actions.getByText("No open decisions.", { exact: true }).count(), 0);
-    await actions.getByRole("button", { name: "Open Direction queue" }).click();
-    await phone.getByRole("region", { name: "Direction queue" }).getByText("Chat-only choice", { exact: true }).waitFor();
+    assert.equal(await phone.getByText(/Direction/).count(), 0, "the phone never says Direction, even with chat-only items");
+    await actions.getByRole("button", { name: "Open chat-only items" }).click();
+    await phone.getByRole("region", { name: "Chat-only items" }).getByText("Chat-only choice", { exact: true }).waitFor();
 
     await page.setViewportSize({ width: 1920, height: 1080 });
     openLogs.push(independent);

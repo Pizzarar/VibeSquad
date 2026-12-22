@@ -79,9 +79,9 @@ export function DirectionQueueSummary({ counts, projectId, onOpen }: {
   if (!target) return null;
   const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
   return <div className="boring-decision-card">
-    <span role="status">{total} {total === 1 ? "item" : "items"} in Direction queue</span>
+    <span role="status">{total} {total === 1 ? "chat-only item" : "chat-only items"}</span>
     <div className="boring-decision-choices">
-      <button type="button" className="btn" onClick={() => onOpen(target)}>Open Direction queue</button>
+      <button type="button" className="btn" onClick={() => onOpen(target)}>Open chat-only items</button>
     </div>
   </div>;
 }
