@@ -13,7 +13,7 @@ export function focusAtEnd(box: HTMLTextAreaElement, len = box.value.length): vo
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
 export function focusOneChat(targetId?: string, flash = false, minLen = 0): void {
   const started = Date.now();
-  let focused = false;
+  let focused: HTMLTextAreaElement | null = null;
   const tick = () => {
     // Only the docked One Chat counts, never an agent's own pane.
     const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
@@ -21,12 +21,12 @@ export function focusOneChat(targetId?: string, flash = false, minLen = 0): void
     const box = panel?.querySelector<HTMLTextAreaElement>(".composer textarea");
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
     if (ready && box) {
-      // We already took focus once; if the user moved it since (Esc to a station tab), a late tick must not steal it back.
-      if (focused && document.activeElement !== box) return;
+      // We already took focus on this very box (a remounted box is a new node and still gets focus); if the user moved it since (Esc to a station tab), a late tick must not steal it back.
+      if (focused === box && document.activeElement !== box) return;
       const waiting = box.value.length < minLen && Date.now() - started < 1500;
       if (waiting) {
         // Take focus once so early keystrokes land; the caret waits for the commit. Stop waiting if focus moved elsewhere.
-        if (!focused) { box.focus({ preventScroll: true }); focused = true; }
+        if (focused !== box) { box.focus({ preventScroll: true }); focused = box; }
         window.setTimeout(tick, 20);
         return;
       }
