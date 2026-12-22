@@ -322,6 +322,17 @@ export function failureVerdictLine(text) {
   return null;
 }
 
+/** idea-3381: the marker a NO-VERDICT digest carries before a reviewer's untyped FAIL line (`NO-VERDICT: untyped FAIL: <line>`). */
+export const UNTYPED_FAIL_TAG = "untyped FAIL (no PASS|FAIL H/M/L <target> line):";
+const UNTYPED_FAIL_DIGEST_RE = /^NO-VERDICT: untyped FAIL \(no PASS\|FAIL H\/M\/L <target> line\): (.+?)(?: — |$)/;
+
+/** idea-3381: the FAIL a reviewer wrote that the gate cannot type (no target, garbled, or a malformed FAIL beside a PASS), read
+ * from its final or from a NO-VERDICT digest that carries it; null when there is none. Display/watch only: never a gate input. */
+export function untypedFailLine(text) {
+  const s = stripUnverifiedPrefix(String(text ?? ""));
+  return failureVerdictLine(s) ?? UNTYPED_FAIL_DIGEST_RE.exec(s.trim())?.[1] ?? null;
+}
+
 /** The digest label for a worker FAIL line that a digest would otherwise drop: the line as-is when it already leads with the
  * uppercase FAIL word, else `FAIL: <line>`, so reportsFailure reads it as a failure even after truncation. */
 export function failureDigestLabel(line) {
@@ -485,6 +496,12 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
     return { text: rest ? `${stamped} — ${rest}` : stamped, verdictLine: line, mismatch, noVerdict: false };
   }
   if (reviewer) {
+    // idea-3381: a reviewer FAIL the gate cannot type (rn-b7f53029fa4f: `VERDICT: FAIL 4/3/0`, no target) stays a NO-VERDICT
+    // format failure, but its FAIL line rides along so neither the watch nor a reader sees it as a missing review.
+    const failLine = failureVerdictLine(workerText);
+    if (failLine) {
+      return { text: `NO-VERDICT: ${UNTYPED_FAIL_TAG} ${failLine}${summary ? ` — ${summary}` : ""}`, verdictLine: null, mismatch: false, noVerdict: true, failLine };
+    }
     return { text: `NO-VERDICT: ${summary || "reviewer's final message has no PASS|FAIL H/M/L <hash> line"}`, verdictLine: null, mismatch: false, noVerdict: true };
   }
   // rn-50c9aed38f39 M1: a non-reviewer's (plain worker, UX reviewer) unparsed FAIL attempt is never digested into a pass.
