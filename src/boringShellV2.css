@@ -796,6 +796,6 @@ html[data-vibe="boring"] .shell-v2-open-lane {
   text-underline-offset: 2px;
 }
 
-/* Desk shellv2 r4 m2: the Direction/Needs-you column is scrollable, so a reason shows the whole ask (5 lines) before any Show more. */
+/* Desk shellv2 r4 m2: the Direction/Needs-you column is scrollable, so the whole ask (e.g. a merge action) shows unclamped; no Show more is needed. */
 html[data-vibe="boring"] .shell-v2-center .boring-needs-reason:not(.expanded),
-html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-reason:not(.expanded) { -webkit-line-clamp: 5; line-clamp: 5; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-reason:not(.expanded) { display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }

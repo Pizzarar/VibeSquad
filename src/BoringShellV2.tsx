@@ -319,7 +319,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   onDecide?: () => void;
   onStartOverlord?: (view: TeamView) => void | Promise<unknown>;
   overlordBusy?: boolean;
-  overlordError?: string | null;
+  overlordError?: { squadId: string; message: string } | null;
   controllerFlip?: ReactNode;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;

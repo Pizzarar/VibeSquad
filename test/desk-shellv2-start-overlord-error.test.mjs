@@ -49,8 +49,19 @@ test("with no failure the button says Start Overlord and no error shows; busy hi
 
 test("the error reaches the fallback chat from App on every surface (one right stack) and the label names the recipient", () => {
   const stack = readFileSync(new URL("../src/ShellV2RightStack.tsx", import.meta.url), "utf8");
-  assert.match(stack, /<StartOverlordRecovery error=\{overlordError\}/);
-  assert.match(readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8"), /overlordError=\{overlordErr\?\.message \?\? null\}/);
+  assert.match(stack, /<StartOverlordRecovery error=\{startView && overlordError/);
+  assert.match(readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8"), /overlordError=\{overlordErr\}/);
   assert.match(stack, /data-chat-label=\{chatLabel\}/);
   assert.match(stack, /project-overlord" \? "Overlord chat" : `\$\{target\.label\.split/);
+});
+
+test("L1/M2/M3/M1: error is scoped to its Squad, landmark names the recipient, fallback keeps logged decisions, ask is unclamped", () => {
+  const stack = readFileSync(new URL("../src/ShellV2RightStack.tsx", import.meta.url), "utf8");
+  assert.match(stack, /overlordError\?\.squadId\.toLowerCase\(\) === startView\.team\.id\.toLowerCase\(\) \? overlordError\.message : null/);
+  assert.match(stack, /aria-label=\{overlord \? chatLabel : "Chat"\}/);
+  assert.doesNotMatch(stack, /className="shell-v2-right-chat-panel" aria-label="Overlord chat"/);
+  assert.match(stack, /hubFallback \? projectDecisions : withoutChatDecisionMirrors\(projectDecisions/);
+  const css = readFileSync(new URL("../src/boringShellV2.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /boring-needs-reason:not\(\.expanded\)[^}]*line-clamp: 5/);
+  assert.match(css, /shell-v2-attention-body \.boring-needs-reason:not\(\.expanded\) \{ display: block; -webkit-line-clamp: unset/);
 });

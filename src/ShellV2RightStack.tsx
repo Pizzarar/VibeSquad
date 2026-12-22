@@ -208,7 +208,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   onStartOverlord?: (view: TeamView) => void | Promise<unknown>;
   overlordBusy?: boolean;
   /** Why the last Overlord start failed (null when none); shown with a Retry in the no-recipient state. */
-  overlordError?: string | null;
+  overlordError?: { squadId: string; message: string } | null;
   /** A lane's own chat fills the centre, so the side column waits for the wider 1600px layout. */
   laneChat?: boolean;
   onOpenLane: (projectId: string, laneId: string) => void;
@@ -262,7 +262,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const openChatOffers = hubFallback ? [] : chatOffers.filter(offer => !offer.answered);
   // Chat offers belong to the resolved chat project (the hub on Home), so mirror-suppress against it, not the null route.
   const chatProjectId = chatView?.team.id ?? projectId;
-  const decisions = withoutChatDecisionMirrors(rightStackDecisions(items, projectId), chatProjectId, chatOffers);
+  // Only mirror-suppress when those chat offers are listed above; in a fallback chat they are not, so the logged entry must stay.
+  const projectDecisions = rightStackDecisions(items, projectId);
+  const decisions = hubFallback ? projectDecisions : withoutChatDecisionMirrors(projectDecisions, chatProjectId, chatOffers);
   const decisionCount = openChatOffers.length + decisions.length;
   const showNeeds = needsOpen ?? decisionCount > 0;
   const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
@@ -316,7 +318,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
         )} />}
-        <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label="Overlord chat">
+        <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label={overlord ? chatLabel : "Chat"}>
           <header>
             <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
             {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
@@ -345,7 +347,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               </div></>
             : <div role="status" className="shell-v2-right-chat-none" data-testid="shell-v2-right-chat-none">
               <p>To: <strong>nobody</strong> — hub Overlord isn't running and no lead is live, so there is no one to message.</p>
-              <StartOverlordRecovery error={overlordError} busy={overlordBusy} onStart={onStartOverlord && startView ? () => void onStartOverlord(startView) : undefined} />
+              <StartOverlordRecovery error={startView && overlordError?.squadId.toLowerCase() === startView.team.id.toLowerCase() ? overlordError.message : null} busy={overlordBusy} onStart={onStartOverlord && startView ? () => void onStartOverlord(startView) : undefined} />
             </div>}
         </section>
       </div>}

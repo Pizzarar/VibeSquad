@@ -540,7 +540,7 @@ type Props = {
   onSpinUpOverlord: (view: TeamView) => void | Promise<string | undefined>;
   overlordBusy?: boolean;
   /** Message of the last failed Overlord start, shown with Retry in the shell v2 fallback chat. */
-  overlordError?: string | null;
+  overlordError?: { squadId: string; message: string } | null;
   onAddBuddy: () => void;
   onNewSquad: () => void;
   onSettings: () => void;

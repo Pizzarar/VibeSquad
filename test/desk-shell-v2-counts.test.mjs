@@ -54,7 +54,7 @@ test("a hub chat offer suppresses its mirrored decision record on Home (resolved
   assert.deepEqual(withoutChatDecisionMirrors(items, "vibesquad", offers).map(i => i.id), ["d2"]);
   assert.equal(withoutChatDecisionMirrors(items, null, offers).length, 2, "null project mirrors nothing: the caller must pass the hub id");
   const stack = readFileSync(new URL("../src/ShellV2RightStack.tsx", import.meta.url), "utf8");
-  assert.match(stack, /withoutChatDecisionMirrors\(rightStackDecisions\(items, projectId\), chatProjectId, chatOffers\)/);
+  assert.match(stack, /withoutChatDecisionMirrors\(projectDecisions, chatProjectId, chatOffers\)/);
 });
 
 test("the All-projects / no-Overlord fallback chat only ever targets the hub Overlord, never another project's", async () => {
