@@ -42,6 +42,7 @@ export type FeatureTimelineInput = {
 };
 
 export const DONE_WINDOW = "every landed work row the scheduler still lists for this project";
+const NAME_MAX = 80;
 export const NO_REASON = "No reason recorded";
 
 type NameSource = FeatureRow["nameSource"];
@@ -53,7 +54,7 @@ const sameStr = (a?: string | null, b?: string | null) => typeof a === "string" 
 /** A worker name ("Desk160"), a raw id (rn-…, work-…, uuid, long hex, proposal:…) or a path/branch: never shown as a feature name. */
 function unshowable(text: string): boolean {
   return !text || /^[A-Za-z]+\d+$/.test(text) || /^(?:rn|work|wk|run|agent|promise|proposal|unit|idea)[-_:]/i.test(text)
-    || /[0-9a-f]{8}-[0-9a-f]{4}-/i.test(text) || /\b[0-9a-f]{10,}\b/i.test(text) || /[\\/]/.test(text);
+    || (!/\s/.test(text) && (/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(text) || /\b[0-9a-f]{10,}\b/i.test(text))) || (!/\s/.test(text) && /[\\/]/.test(text));
 }
 /** "close-shared-draft" -> "Close shared draft"; free text passes through. Returns "" when the text is not fit to show. */
 export function featureName(raw: unknown): string {
@@ -61,6 +62,8 @@ export function featureName(raw: unknown): string {
   if (text.includes("·")) text = text.slice(text.indexOf("·") + 1).trim();
   if (unshowable(text)) return "";
   if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(text)) text = text.replace(/[-_]+/g, " ");
+  text = text.replace(/\s+/g, " ");
+  if (text.length > NAME_MAX) text = `${text.slice(0, NAME_MAX - 1).trimEnd()}…`;
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -157,7 +160,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       const pt = promiseTitle(w); if (pt) a.cands.push({ source: "promise", text: pt });
       const pp = proposalTitle(w); if (pp) a.cands.push({ source: "proposal", text: pp });
       const u = units.get(low(w.workId)); if (u && featureName(u.goal)) a.cands.push({ source: "unit", text: featureName(u.goal) });
-      if (clean(w.nextAction) && featureName(w.nextAction) !== a.cands.find(c => c.source === "work")?.text) a.next = clean(w.nextAction);
+      const full = clean(w.nextAction).replace(/\s+/g, " ");
+      if (full && full !== a.cands.find(c => c.source === "work")?.text) a.next = full.length > 240 ? `${full.slice(0, 239).trimEnd()}…` : full;
       if (item.bucket === "active") {
         a.states.push({ state: item.noConfirmedAgent ? "idle" : "running" });
         if (item.noConfirmedAgent) { a.reason = "No running agent confirmed"; }
@@ -304,7 +308,10 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     comingOut.push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
   }
 
-  const done = board.lanes.filter(l => !l.hidden).reduce((n, l) => n + l.recentlyFinished.length, 0);
+  // The scheduler has never recorded a row as done, and the client holds no other finished-work record (laneNext lists open units only,
+  // promises are awaiting-start or in-progress). Zero landed rows is therefore "unknown", not "nothing shipped".
+  const landed = board.lanes.filter(l => !l.hidden).reduce((n, l) => n + l.recentlyFinished.length, 0);
+  const done = landed > 0 ? landed : null;
   const counts = known
     ? { now: shown.filter(r => r.state === "running").length, needsYou: shown.filter(r => r.state === "needs-owner").length, coming: comingOut.length, done }
     : { now: null, needsYou: null, coming: null, done: null };

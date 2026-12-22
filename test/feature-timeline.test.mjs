@@ -18,6 +18,8 @@ const attn = (tone, reason) => ({ tone, reason });
 test("names: slug is humanized, ids/branches/worker names are never shown", () => {
   assert.equal(featureName("close-shared-draft"), "Close shared draft");
   assert.equal(featureName("Desk160 · Timeline feature data"), "Timeline feature data");
+  assert.equal(featureName("Shell v2 (Carbon U1/U3/U4)"), "Shell v2 (Carbon U1/U3/U4)", "a title with spaces may contain slashes");
+  assert.ok(featureName("x ".repeat(100)).length <= 80);
   for (const bad of ["Desk160", "rn-051b6ec79eca", "work-1234", "proposal:abc", "feat/x-y", "8f3a2c9d1e7b4a"]) assert.equal(featureName(bad), "", bad);
 });
 
@@ -119,7 +121,7 @@ test("order: needs-owner, running, errored with dismiss; errored without one is 
   assert.deepEqual(err.dismissAgent, { id: "err", reason: "boom" });
   assert.equal(t.quiet.length, 1);
   assert.deepEqual([t.quiet[0].state, t.quiet[0].dismissAgent], ["errored", null]);
-  assert.deepEqual(t.counts, { now: 1, needsYou: 1, coming: 0, done: 0 });
+  assert.deepEqual(t.counts, { now: 1, needsYou: 1, coming: 0, done: null });
 });
 
 test("a worker error goes to its live lead, not the owner; without a lead the owner can dismiss it", () => {
@@ -147,7 +149,7 @@ test("hidden or removed lanes never appear anywhere", () => {
   ]);
   const s = status({ work: [w("x1", "h", "blocked", { blockReason: "stuck" }), w("x2", "h", "queued"), w("x3", "h", "done")], laneNext: { [`${P}/h`]: [{ id: "n1", goal: "hidden next", status: "open" }] } });
   const t = run(s, [v]);
-  assert.deepEqual([t.shown.length, t.quiet.length, t.coming.length, t.counts.done], [0, 0, 0, 0]);
+  assert.deepEqual([t.shown.length, t.quiet.length, t.coming.length, t.counts.done], [0, 0, 0, null]);
 });
 
 test("work: blocked on owner shows needs-owner; held too; blocked on other is quiet errored with reason", () => {
@@ -227,7 +229,7 @@ test("unknown stays unknown: null counts, known=false, no invented items", () =>
   assert.deepEqual(noTree.counts, { now: null, needsYou: null, coming: null, done: null });
   const ok = run(status(), [view([{ lane: L("a") }])]);
   assert.equal(ok.known, true);
-  assert.deepEqual(ok.counts, { now: 0, needsYou: 0, coming: 0, done: 0 });
+  assert.deepEqual(ok.counts, { now: 0, needsYou: 0, coming: 0, done: null }, "no landed row recorded: done is unknown, not 0");
 });
 
 test("client without cwd or labels still works", () => {
