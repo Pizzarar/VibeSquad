@@ -121,7 +121,7 @@ test("pin reply: One Chat recipient for one send; flag off, no chat or no recipi
 
       // A minimized chat opens for the reply (its button only shows with the right stack expanded). Esc cancels the recipient.
       const fold = ui.page.locator('.shell-v2-right-toggle[aria-expanded="false"]');
-      if (await fold.isVisible()) await fold.click(); // One Chat is already open from 1091px up
+      assert.equal(await fold.isVisible(), false, "the rail is open at 1440 (no visible folded toggle)");
       await ui.chat.getByRole("button", { name: "Minimize chat" }).click();
       const minimized = ui.chat.locator(".shell-v2-right-chat[data-minimized]");
       await minimized.waitFor();

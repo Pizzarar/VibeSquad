@@ -482,7 +482,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const published = usePublishedAttention();
   const decisionCount = canDecide && published ? Math.max(listed, published.total) : listed;
   const moreElsewhere = decisionCount - listed;
-  const extraTip = otherCards.length ? ` plus ${otherCards.length} more Needs you row${otherCards.length === 1 ? "" : "s"} (attention, blocked, proposals)` : "";
+  const extraTip = otherCards.length ? ` (including ${otherCards.length} attention, blocked or proposal row${otherCards.length === 1 ? "" : "s"})` : "";
   const showNeeds = needsOpen ?? (decisionCount > 0 || !!sweepResult || !!catchUpResult);
   // Cockpit: no asks anywhere means no Needs-you column, only the header chip.
   const collapsed = cockpit === true && decisionCount === 0 && !refreshError && !zeroOpen && !sweepResult && !catchUpResult; // an owner action's outcome outlives its row, so the column stays until it is closed

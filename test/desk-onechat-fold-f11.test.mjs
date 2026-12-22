@@ -101,7 +101,7 @@ run("live guard: a minimized One Chat still takes /idea; losing its composer bri
   await ui.hint.waitFor();
   // One Chat is open from 1091px up; a folded rail (narrow screens) still needs its toggle.
   const toggle = ui.page.locator('.shell-v2-right-toggle[aria-expanded="false"]');
-  if (await toggle.isVisible()) await toggle.click();
+  assert.equal(await toggle.isVisible(), false, "the rail is open at 1440 (no visible folded toggle)");
   await ui.chat.getByRole("button", { name: "Minimize chat" }).click();
   await ui.page.waitForTimeout(900); // two looks of useFoldReady
   assert.equal(await ui.hint.count(), 1, "the hint stays: the composer is still on screen");
