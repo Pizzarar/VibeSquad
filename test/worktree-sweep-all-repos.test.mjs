@@ -578,7 +578,7 @@ test("auto-sweep: dry run by default; with apply a lead's merge removes that uni
 
     const logs = [];
     let agents = [{ id: "w1", cwd: held, status: "idle" }];
-    const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, listAgents: async () => agents, log: (t) => logs.push(t) });
+    const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t) });
     const dryLogs = [];
     const dry = createWorktreeAutoSweep({ root: sanct, listAgents: async () => agents, log: (t) => dryLogs.push(t) });
     assert.deepEqual((await sweep.tick()).results, [], "first tick records tips only");

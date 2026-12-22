@@ -33,6 +33,7 @@ import {
   resolveManagedWorktreeRoot,
   sweepBases,
   sweepMergedWorktrees,
+  throttledHoldCwds,
   throttledLiveCwds,
 } from "./team-worktrees.mjs";
 
@@ -124,6 +125,12 @@ export const AUTOSWEEP_HEAVY = {
     if (!release) return { busy: true, results: [] };
     try {
       const results = [];
+      // idea-2797: on apply, re-read the roster right before EACH worktree removal (intervalMs 0: no cached snapshot), the
+      // same refreshLiveCwds/refreshHoldCwds hooks `vs worktree sweep --apply` passes. No reader (or an unreadable or empty
+      // roster) keeps the worktree (live-cwd-unknown / hold-cwd-unknown).
+      const reader = apply && refreshRoster && typeof readRoster === "function" ? readRoster : null;
+      const refreshLiveCwds = apply ? (reader ? throttledLiveCwds(reader, { intervalMs: 0 }) : () => null) : null;
+      const refreshHoldCwds = apply ? (reader ? throttledHoldCwds(reader, { intervalMs: 0 }) : () => null) : null;
       const scratchFilters = [];
       const generatedRepos = [];
       for (const { repo, def, moves } of groups) {
@@ -151,6 +158,8 @@ export const AUTOSWEEP_HEAVY = {
           now,
           only: (wt) => heads.has(wt.head) || Boolean(wt.branch && names.has(wt.branch)),
           heartbeat: apply ? release.beat : null,
+          refreshLiveCwds,
+          refreshHoldCwds,
         });
         for (const r of res.results) {
           const via = (heads.get(r.head) ?? names.get(r.branch) ?? "").slice(0, 8);
