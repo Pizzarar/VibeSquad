@@ -82,7 +82,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }
     <div className="tb-left">
       {shownFinished.map(f => {
         const ago = agoText(f.finishedAt, now);
-        return <span className="tb-it" data-kind="fin" key={f.workId} title={clip(`Finished · ${f.title}${ago ? ` · ${ago}` : ""}`)}>
+        return <span className="tb-it" data-kind="fin" data-unknown={!live || undefined} key={f.workId} title={clip(`Finished · ${f.title}${ago ? ` · ${ago}` : ""}`)}>
           <span aria-hidden="true">✓</span><b>{f.title}</b><small>{ago ?? "finished"}</small></span>;
       })}
       {finished.length > shownFinished.length && <span className="tb-more">+{finished.length - shownFinished.length} earlier</span>}

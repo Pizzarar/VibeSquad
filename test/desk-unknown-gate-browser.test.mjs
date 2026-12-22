@@ -191,7 +191,7 @@ for (const cond of CONDITIONS) {
       assert.doesNotMatch(await pulse.innerText() + await pulse.getAttribute("aria-label") + await pulse.getAttribute("title"), /Nothing building|lanes idle|quiet/i);
       assert.doesNotMatch(await page.locator(".tl-project-summary").innerText(), /counts last known/);
       const card = page.locator("[data-timeline-card][data-blocked]").first();
-      if (!await card.count()) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: no cards to select
+      if (!await card.count()) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: the scheduler feed is empty, so no cards render and there is nothing to select; the unknown assertions below need cards
       await card.click();
       assert.match(await page.locator(".tl-inspector-head span").first().innerText(), /Blocked · last known/);
       assert.match(await card.getAttribute("aria-label"), /Blocked · last known/);
@@ -215,7 +215,7 @@ for (const cond of CONDITIONS) {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
       const cards = page.locator("[data-timeline-card]");
       const count = await cards.count();
-      if (!count) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: no cards to select
+      if (!count) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: the scheduler feed is empty, so no cards render and there is nothing to select; the unknown assertions below need cards
       let notes = 0;
       for (let i = 0; i < count; i += 1) {
         await cards.nth(i).click();
@@ -280,6 +280,12 @@ test("unknown gate: board rows after a 503 refresh with the link up read last kn
     assert.doesNotMatch(text, /no agent running/i, "no live 'no agent running' claim");
     assert.equal(await board.locator('.tb-it[data-kind="run"], .tb-it[data-kind="noagent"], .tb-it[data-kind="rev"]').count(), 0, "no live-kind rows");
     assert.ok(await board.locator(".tb-lane[data-unknown]").count() > 0, "lanes are marked unknown");
+    const fin = board.locator(".tb-it[data-kind='fin']");
+    assert.ok(await fin.count() > 0, "a finished row is drawn");
+    for (let i = 0; i < await fin.count(); i++) {
+      assert.equal(await fin.nth(i).getAttribute("data-unknown"), "true", `fin row ${i} is marked unknown`);
+      assert.notEqual(await fin.nth(i).evaluate(el => getComputedStyle(el).color), "rgb(95, 227, 192)", `fin row ${i} is not the healthy teal`);
+    }
   });
 });
 test("unknown gate: Ready-only project under unknown lists the last-known Ready row, not 'no active or ready work'", { skip, timeout: 90_000 }, async t => {

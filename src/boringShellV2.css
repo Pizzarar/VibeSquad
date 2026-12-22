@@ -270,7 +270,7 @@ html[data-vibe="boring"] .shell-v2-track button.shell-v2-slot-toggle:has(.shell-
 html[data-vibe="boring"] .shell-v2-slot-toggle:has(.shell-v2-slot-chip [data-unknown]) .shell-v2-slot-title {
   display: -webkit-box; white-space: normal; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
 }
-html[data-vibe="boring"] .shell-v2-slot-chip:has([data-unknown]) { flex: 0 0 auto; max-width: 55%; white-space: normal; line-height: 1.2; }
+html[data-vibe="boring"] :is(.shell-v2-slot-chip, .shell-v2-slot-meta):has([data-unknown]) { flex: 0 0 auto; max-width: 55%; white-space: normal; line-height: 1.2; }
 html[data-vibe="boring"] .shell-v2-track-row:is([data-state="landed"], [data-state="queued"], [data-state="later"], [data-state="proposed"]) .shell-v2-slot-title {
   color: var(--text-2);
   font-weight: 500;

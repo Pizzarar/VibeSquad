@@ -285,6 +285,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const titleId = useId();
   const exploringTitle = useId();
   // Slot labels (Building, ready…) are cached scheduler states: without a confirmed link they are only "last known".
+  const slotLabelNode = (slot: { state: string; label: string }) => gate.known || slot.state === "proposed" ? slot.label : <UnknownNote text={`last known: ${slot.label}`} />;
   const slotLabel = (slot: { state: string; label: string }) => gate.known || slot.state === "proposed" ? slot.label : `last known: ${slot.label}`;
 
   return <aside id="shell-v2-track" className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
@@ -382,10 +383,10 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               aria-label={`${slot.title} · ${location} · ${slotLabel(slot)}`} title={`${slot.title} · ${location}`} onClick={toggle}>
               <span className="shell-v2-slot-number" aria-hidden="true">{index + 1}</span>
               <span className="shell-v2-slot-title">{slot.title}</span>
-              {expanded ? <span className="shell-v2-slot-chip">{slotLabel(slot)}</span>
+              {expanded ? <span className="shell-v2-slot-chip">{slotLabelNode(slot)}</span>
                 : slot.state === "proposed" ? <span className="shell-v2-slot-meta">{slot.cost === null ? "Cost —" : formatUsd(slot.cost)}</span>
                 : slot.state === "later" || slot.state === "held" || slot.state === "parked" || slot.state === "ready" || slot.state === "unknown" || !gate.known
-                  ? <span className="shell-v2-slot-meta">{slotLabel(slot)}</span>
+                  ? <span className="shell-v2-slot-meta">{slotLabelNode(slot)}</span>
                   : <>
                     {slot.now.map(row => <AgentMark key={row.agent} agent={row.agent} />)}
                     <Segments slot={slot} />
