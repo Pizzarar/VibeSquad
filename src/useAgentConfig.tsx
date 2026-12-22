@@ -47,9 +47,11 @@ export type UseAgentConfigArgs = {
   onStageSwitch?: (target: ProviderSwitchTarget | null) => void;
   /** Default true. false = fully inert: no model-list fetch and no Shift+Tab listener (a lifted instance that only serves one layout). */
   enabled?: boolean;
+  /** One Chat: why a provider switch cannot start now (it runs at once there, with no dialog). */
+  switchBlocked?: string | null;
 };
 
-export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch, enabled = true }: UseAgentConfigArgs) {
+export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch, enabled = true, switchBlocked = null }: UseAgentConfigArgs) {
   const profilesState = useProfiles();
   const agentLabels = (agent.labels ?? {}) as Record<string, string>;
   const laneId = agentLabels.lane || agentLabels.lead;
@@ -158,7 +160,8 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
         ...agentLabels,
         ...(nextProfile ? { profile: nextProfile } : {}),
       };
-      if (DEMO) {
+      // A Lead with a successor route takes it in demo too, so demo shows the real handoff.
+      if (DEMO && !(kindOf(agent) === "lead" && onSuccessor)) {
         upsertLocalAgent({
           ...agent,
           provider: target.provider,
@@ -199,9 +202,9 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     <button
       data-testid="drawer-switch-provider-btn"
       className="btn ghost small"
-      title={`Switch this ${kindOf(agent) || "agent"} from ${effectiveProv.name} to ${switchTarget.label}`}
+      title={switchBlocked ?? `Switch this ${kindOf(agent) || "agent"} from ${effectiveProv.name} to ${switchTarget.label}`}
       aria-label={`Switch to ${switchTarget.label}`}
-      disabled={switchBusy}
+      disabled={switchBusy || !!switchBlocked}
       onClick={() => void switchToProvider(switchTarget.provider)}
     >
       {switchBusy ? "…" : <>⇄ <span className="drawer-switch-verb">Switch to </span>{switchTarget.label}</>}
@@ -216,9 +219,9 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       className="drawer-provider-select"
       style={{ "--prov-color": effectiveProv.color } as React.CSSProperties}
       value={providerKnown ? effectiveProviderId : ""}
-      disabled={switchBusy || !!agent.archivedAt || (providerOptions.length === 0 && !staged)}
+      disabled={switchBusy || (!!switchBlocked && !staged) || !!agent.archivedAt || (providerOptions.length === 0 && !staged)}
       aria-label="Provider"
-      title={`Provider: ${effectiveProv.name}`}
+      title={switchBlocked ?? `Provider: ${effectiveProv.name}`}
       onChange={(e) => {
         const val = e.target.value;
         // Choosing the current provider again just clears any pending staged switch.

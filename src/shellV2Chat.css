@@ -291,6 +291,7 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-con
 
 html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.shell-v2-chat-send {
   flex: none;
+  margin-left: auto; /* stays put while a provider switch hides the config toggle */
   min-height: 40px;
   padding: 0 10px;
   border: 1px solid #59dec0;
@@ -355,4 +356,12 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row > .btn.she
 
 @media (min-width: 1025px) {
   .decision-sticky-body { max-height: min(30dvh, 240px); }
+}
+
+/* One Chat provider switch: status line above the composer row, and why a switch can't start. */
+.shell-v2-chat-swap {
+  padding: 2px 0 4px;
+  color: var(--st-attn);
+  font-size: 12px;
+  line-height: 1.35;
 }
