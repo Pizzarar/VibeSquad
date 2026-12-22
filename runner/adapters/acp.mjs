@@ -988,7 +988,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           while (r?.stopReason === 'cancelled' && turnRefusal && !cancelling && !stopped && sessionReprompts < MAX_REFUSAL_REPROMPTS) {
             const text2 = refusalReprompt(turnRefusal.cmd, turnRefusal.why, turnRefusal.kind);
             sessionReprompts++;
-            emit('warning', { message: `idea-3372: turn cancelled after refused command ${turnRefusal.cmd}; re-prompting (${sessionReprompts}/${MAX_REFUSAL_REPROMPTS})` });
+            emit('warning', { message: `idea-3372: turn cancelled after refused ${turnRefusal.kind && turnRefusal.kind !== "execute" ? "tool" : "command"} ${turnRefusal.cmd}; re-prompting (${sessionReprompts}/${MAX_REFUSAL_REPROMPTS})` });
             turnRefusal = null;
             r = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: text2 }] });
           }
