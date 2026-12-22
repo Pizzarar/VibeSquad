@@ -10,30 +10,65 @@ export function focusAtEnd(box: HTMLTextAreaElement, len = box.value.length): vo
   box.setSelectionRange(len, len);
 }
 
+let flashTimer: number | undefined;
+let flashBox: HTMLTextAreaElement | undefined;
+
+/** Brief ring on `box` so a kept draft's focus is not silent. A new flash replaces the previous one (no early clear of the new ring). */
+function flashPark(box: HTMLTextAreaElement): void {
+  if (flashTimer !== undefined) window.clearTimeout(flashTimer);
+  if (flashBox?.dataset) delete flashBox.dataset.parkFlash;
+  if (!box.dataset) return;
+  box.dataset.parkFlash = "1";
+  flashBox = box;
+  flashTimer = window.setTimeout(() => { delete box.dataset.parkFlash; flashTimer = undefined; flashBox = undefined; }, 900);
+}
+
+export type FocusOneChatOpts = {
+  /** Flash the box (an existing draft was kept). */
+  flash?: boolean;
+  /** Opt in to caret-at-end: wait until the box holds at least this many characters (React commit), then place the caret at the end. */
+  minLen?: number;
+  /** Place the caret at the end of the text. Only Park and prefill ask for it; other callers keep a plain focus. */
+  atEnd?: boolean;
+};
+
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
-export function focusOneChat(targetId?: string, flash = false, minLen = 0): void {
+export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): void {
+  const { flash = false, minLen = 0, atEnd = false } = opts;
   const started = Date.now();
-  let focused = false;
+  const startActive = document.activeElement;
+  // Focus is ours to take only while the user has not moved it somewhere else since the call.
+  const free = (box: HTMLElement) => {
+    const a = document.activeElement;
+    return !a || a === box || a === startActive || a === document.body;
+  };
+  let focusedBox: HTMLTextAreaElement | undefined;
   const tick = () => {
-    // Only the docked One Chat counts, never an agent's own pane.
+    // Only the docked One Chat counts, never an agent's own pane. Re-queried every tick: the box can remount while we wait.
     const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
     const to = panel?.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId;
     const box = panel?.querySelector<HTMLTextAreaElement>(".composer textarea");
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
+    const live = Date.now() - started < 1500;
     if (ready && box) {
-      const waiting = box.value.length < minLen && Date.now() - started < 1500;
-      if (waiting) {
+      if (!atEnd) { box.focus({ preventScroll: true }); return; }
+      if (box.value.length < minLen) {
+        if (!live) return; // gave up: leave focus alone
         // Take focus once so early keystrokes land; the caret waits for the commit. Stop waiting if focus moved elsewhere.
-        if (!focused) { box.focus({ preventScroll: true }); focused = true; }
-        else if (document.activeElement !== box) return;
+        if (focusedBox !== box) {
+          if (!free(box)) return;
+          box.focus({ preventScroll: true });
+          focusedBox = box;
+        } else if (document.activeElement !== box) return;
         window.setTimeout(tick, 20);
         return;
       }
+      if (!free(box)) return;
       focusAtEnd(box);
-      if (flash && box.dataset) { box.dataset.parkFlash = "1"; window.setTimeout(() => { delete box.dataset.parkFlash; }, 900); }
+      if (flash) flashPark(box);
       return;
     }
-    if (Date.now() - started < 1500) window.setTimeout(tick, 50);
+    if (live) window.setTimeout(tick, 50);
   };
   tick();
 }
@@ -44,18 +79,18 @@ export function prefillOverlordChat(overlordId: string, context: string): void {
   const draft = getDraft(key);
   const next = draft.trim() ? `${draft}\n${context}` : context;
   setDraft(key, next);
-  focusOneChat(overlordId, false, next.length);
+  focusOneChat(overlordId, { minLen: next.length, atEnd: true });
 }
 
-/** Empty "Park in Inbox": start an idea in the docked One Chat (`/idea ` in its draft, cursor there). False = no One Chat composer on screen. */
-export function draftIdeaInOneChat(): boolean {
-  const target = foldTarget("f11");
+/** Empty "Park in Inbox": start an idea in the docked One Chat (`/idea ` in its draft, cursor there; `inView`: only if the composer is not scrolled away). False = no One Chat composer on screen. */
+export function draftIdeaInOneChat(inView = false): boolean {
+  const target = foldTarget("f11", inView);
   if (!target) return false;
   const key = `${target}:draft`;
   const draft = getDraft(key);
   const next = draft.trim() ? draft : IDEA_STUB;
   setDraft(key, next);
   // Wait until React has committed the new value into the box, else the caret is set on a stale (empty) value and lands at 0.
-  focusOneChat(target, !!draft.trim(), next.length); // an existing draft is kept: flash the box so the focus is not silent
+  focusOneChat(target, { flash: !!draft.trim(), minLen: next.length, atEnd: true }); // an existing draft is kept: flash the box so the focus is not silent
   return true;
 }

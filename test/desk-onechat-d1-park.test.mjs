@@ -16,7 +16,7 @@ registerHooks({
   },
 });
 const { draftIdeaInOneChat } = await import("../src/prefillOverlordChat.ts");
-const { focusAtEnd, IDEA_STUB, prefillOverlordChat } = await import("../src/prefillOverlordChat.ts");
+const { focusAtEnd, IDEA_STUB, prefillOverlordChat, focusOneChat } = await import("../src/prefillOverlordChat.ts");
 const { getDraft, setDraft } = await import("../src/drafts.ts");
 
 // D1 (idea-3240): the duplicate "park an idea" box is gone from both agent headers; an empty Park drafts `/idea ` in One Chat, or is off with no One Chat.
@@ -30,8 +30,8 @@ function fakeDom({ withChat, visible = true, flash = false, value = "/idea " }) 
   const panel = {
     querySelector: (sel) => (sel === ".composer textarea" ? box : sel === "[data-target-id]" ? { dataset: { targetId: "ovl-1" } } : null),
   };
-  globalThis.document = { querySelector: (sel) => (withChat && sel === "#shell-v2-overlord-chat" ? panel : null) };
-  globalThis.window = { setTimeout, innerHeight: 900 };
+  globalThis.document = { activeElement: null, body: { tag: "body" }, querySelector: (sel) => (withChat && sel === "#shell-v2-overlord-chat" ? panel : null) };
+  globalThis.window = { setTimeout, clearTimeout, innerHeight: 900 };
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
   return focused;
 }
@@ -84,9 +84,10 @@ test("both headers dropped the popover box and its state", () => {
 test("classic shell (default): empty Park is never dead; it drafts /idea in its own composer", () => {
   assert.match(src("shellV2Logic.ts"), /getItem\(SHELL_KEY\) === "v2" \? "v2" : "classic"/);
   const comp = src("Composer.tsx");
-  assert.match(comp, /useFoldReady\("f11", isBs\)/);
-  assert.match(comp, /if \(oneChatReady && draftIdeaInOneChat\(\)\) return;\s*setDraft\(IDEA_STUB\);\s*setCaret\(IDEA_STUB\.length\);/);
-  assert.match(comp, /focusAtEnd\(taRef\.current, IDEA_STUB\.length\)/);
+  assert.ok(!comp.includes("useFoldReady"), "L7: no cached 400ms poll routes Park");
+  assert.match(comp, /if \(isBs && draftIdeaInOneChat\(true\)\) return;\s*setDraft\(IDEA_STUB\);\s*setCaret\(IDEA_STUB\.length\);/);
+  assert.match(comp, /ta\.value\.length < IDEA_STUB\.length/); // M1: caret waits for the commit
+  assert.match(comp, /focusAtEnd\(ta, IDEA_STUB\.length\)/);
   assert.ok(!comp.includes("Type an idea first"));
   assert.ok(!comp.includes("parkOff"));
   assert.match(comp, /disabled: parkBusy/);
@@ -138,4 +139,72 @@ test("prefillOverlordChat: caret waits for the appended context to commit over t
 test("Park flash ring survives the Normal-mode outline:none !important", () => {
   const css = readFileSync(resolve(ROOT, "src", "boring.css"), "utf8");
   assert.match(css, /html\[data-vibe="boring"\] \.composer textarea\[data-park-flash="1"\] \{ box-shadow:/);
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("L1: focus moved elsewhere while waiting: the caret never steals it back", async () => {
+  setDraft("ovl-1:draft", "");
+  fakeDom({ withChat: true, value: "" });
+  const box = globalThis.__box;
+  draftIdeaInOneChat();
+  const other = { name: "other" };
+  globalThis.document.activeElement = other;
+  box.value = "/idea ";
+  await sleep(100);
+  assert.equal(box.sel, null);
+  assert.equal(globalThis.document.activeElement, other);
+});
+
+test("L2: giving up (value never commits) does not take focus or set a caret", async () => {
+  fakeDom({ withChat: true, value: "" });
+  const box = globalThis.__box;
+  const real = Date.now; let t = real();
+  Date.now = () => t;
+  try {
+    focusOneChat("ovl-1", { minLen: 6, atEnd: true });
+    t += 2000;
+    await sleep(60);
+  } finally { Date.now = real; }
+  box.value = "/idea ";
+  await sleep(60);
+  assert.equal(box.sel, null);
+});
+
+test("L3: box remounts while waiting: the new element gets the caret", async () => {
+  const focused = fakeDom({ withChat: true, value: "" });
+  const first = globalThis.__box;
+  focusOneChat("ovl-1", { minLen: 6, atEnd: true });
+  const second = { ...first, dataset: {}, value: "/idea ", sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, focus() { globalThis.document.activeElement = second; } };
+  globalThis.document.querySelector = (sel) => (sel === "#shell-v2-overlord-chat" ? { querySelector: (q) => (q === ".composer textarea" ? second : { dataset: { targetId: "ovl-1" } }) } : null);
+  globalThis.document.activeElement = globalThis.document.body; // the old node is gone, so focus fell to body
+  await sleep(100);
+  assert.deepEqual(second.sel, [6, 6]);
+  assert.equal(first.sel, null);
+  assert.ok(focused.length >= 1);
+});
+
+test("L4: plain focusOneChat (other callers) only focuses; end-caret is opt-in", () => {
+  fakeDom({ withChat: true, value: "some text" });
+  focusOneChat("ovl-1");
+  assert.equal(globalThis.__box.sel, null);
+  fakeDom({ withChat: true, value: "some text" });
+  focusOneChat("ovl-1", { atEnd: true });
+  assert.deepEqual(globalThis.__box.sel, [9, 9]);
+});
+
+test("L6: overlapping flashes: the first timer cannot clear the second ring", async () => {
+  const real = setTimeout; const timers = [];
+  fakeDom({ withChat: true, value: "x" });
+  globalThis.window.setTimeout = (fn, ms) => { const h = real(fn, ms); timers.push(h); return h; };
+  globalThis.window.clearTimeout = (h) => clearTimeout(h);
+  const box = globalThis.__box;
+  focusOneChat("ovl-1", { flash: true, atEnd: true });
+  assert.equal(box.dataset.parkFlash, "1");
+  const firstTimerCount = timers.length;
+  focusOneChat("ovl-1", { flash: true, atEnd: true });
+  assert.equal(box.dataset.parkFlash, "1");
+  assert.ok(timers.length > firstTimerCount);
+  const src_ = src("prefillOverlordChat.ts");
+  assert.match(src_, /window\.clearTimeout\(flashTimer\)/);
 });
