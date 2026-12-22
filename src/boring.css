@@ -2607,9 +2607,10 @@ html[data-vibe="boring"] .boring-decision-notices > li.is-ok::before { content: 
 html[data-vibe="boring"] .boring-decision-notices > li > span { flex: 1 1 auto; min-width: 0; user-select: text; }
 html[data-vibe="boring"] .boring-decision-notices > li > button { flex: 0 0 auto; }
 
-/* Fallback host when no answer surface is mounted: bottom-right, inside the safe area, never wider than the screen. */
-html[data-vibe="boring"] .boring-decision-notice-dock { position: fixed; z-index: 60; right: max(8px, env(safe-area-inset-right)); bottom: max(8px, env(safe-area-inset-bottom));
-  width: min(420px, calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right))); max-height: 50vh; overflow-y: auto; box-sizing: border-box; }
+/* Fallback host when no answer surface is mounted. placeNoticeDock() sets left/top/width/max-height so it sits over the
+   centre column and never covers an input, the chat composer or the phone tabs; these values only hold until it runs. */
+html[data-vibe="boring"] .boring-decision-notice-dock { position: fixed; z-index: 60; left: 8px; bottom: max(8px, env(safe-area-inset-bottom));
+  width: min(420px, calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right))); max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; box-sizing: border-box; }
 html[data-vibe="boring"] .boring-decision-notice-dock .boring-decision-notices { margin: 0; }
 html[data-vibe="boring"] .boring-decision-notice-dock .boring-decision-notices > li { box-shadow: 0 4px 16px rgb(0 0 0 / 0.25); background: var(--surface-1); }
 

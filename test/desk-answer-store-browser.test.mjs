@@ -42,7 +42,7 @@ async function visit(t, items, body, width = 1440) {
 const activeTestId = page => page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? document.activeElement?.tagName);
 const waitActive = (page, id, timeout = 9000) => page.waitForFunction(want => document.activeElement?.getAttribute("data-testid") === want, id, { timeout });
 async function typeAnswer(page, id, text) {
-  const input = page.locator(`[data-testid="boring-decision-input-${id}"]`).first();
+  const input = page.locator(`[data-testid="boring-decision-input-${id}"]:visible`).first();
   await input.waitFor();
   await input.fill(text);
 }
@@ -58,7 +58,32 @@ async function noOverflow(page, label) {
     assert.ok(box.left >= 0 && box.right <= (await page.evaluate(() => window.innerWidth)), `${label}: a notice leaves the screen`);
   }
 }
-async function shots(page, name) {
+/** The dock never covers an input, the chat composer (and its Send buttons) or the phone tabs; it stays left of the
+ *  right rail, inside the screen, and its height is capped (the list scrolls). */
+async function dockClear(page, label) {
+  const m = await page.evaluate(() => {
+    const box = e => { if (!e || !e.getClientRects().length) return null; const r = e.getBoundingClientRect(); return r.width && r.height ? r.toJSON() : null; };
+    const dock = document.querySelector('[data-testid="answer-notice-dock"]');
+    const obstacles = [...document.querySelectorAll('footer.composer, textarea, input:not([type="hidden"]), [contenteditable="true"], nav.shell-v2-phone-tabs')]
+      .filter(e => !dock?.contains(e)).map(e => ({ what: e.tagName + "." + e.className, box: box(e) })).filter(o => o.box);
+    const cs = dock ? getComputedStyle(dock) : null;
+    return { dock: box(dock), rail: box(document.querySelector('[data-testid="shell-v2-right-stack"]')), obstacles, vw: innerWidth, vh: innerHeight,
+      scrollH: dock?.scrollHeight ?? 0, clientH: dock?.clientHeight ?? 0, overflowY: cs?.overflowY, composers: obstacles.filter(o => o.what.startsWith("FOOTER")).length };
+  });
+  assert.ok(m.dock, `${label}: the dock is shown`);
+  assert.ok(m.composers > 0, `${label}: a chat composer is on screen to check against`);
+  const d = m.dock;
+  for (const o of m.obstacles) {
+    const hit = d.left < o.box.right && o.box.left < d.right && d.top < o.box.bottom && o.box.top < d.bottom;
+    assert.ok(!hit, `${label}: the dock covers ${o.what} ${JSON.stringify(o.box)} (dock ${JSON.stringify(d)})`);
+  }
+  if (m.rail) assert.ok(d.right <= m.rail.left, `${label}: the dock reaches into the right rail`);
+  assert.ok(d.left >= 0 && d.right <= m.vw && d.top >= 0 && d.bottom <= m.vh, `${label}: the dock leaves the screen`);
+  assert.ok(d.height <= m.vh * 0.4 + 1, `${label}: the dock height is capped`);
+  if (m.scrollH > m.clientH + 1) assert.equal(m.overflowY, "auto", `${label}: a capped dock scrolls`);
+  return m;
+}
+async function shots(page, name, { dock = false } = {}) {
   for (const width of [320, 1440, 1920]) {
     await page.setViewportSize({ width, height: 900 });
     await page.waitForTimeout(100);
@@ -66,6 +91,7 @@ async function shots(page, name) {
     const shown = page.locator('[data-testid="answer-notices"] > li');
     await shown.first().waitFor({ timeout: 5000 });
     assert.ok(await shown.first().isVisible(), `${name} @${width}: the notice is on screen`);
+    if (dock) { await page.waitForTimeout(150); await dockClear(page, `${name} @${width}`); }
     for (const theme of ["light", "dark"]) {
       await page.evaluate(th => { document.documentElement.dataset.theme = th; }, theme);
       await page.waitForTimeout(50);
@@ -104,21 +130,34 @@ test("Undo returns focus to Send, and nothing is sent", { skip, timeout: 120_000
   });
 });
 
-test("leaving Decide during the countdown sends once and the Sent notice stays on screen", { skip, timeout: 120_000 }, async t => {
+const LONG = "Overview, with the release notes folded under it and the credits after them, so the owner can read the whole change list without opening a second tab or scrolling the rail";
+test("leaving Decide during the countdown sends once and the Sent notice stays on screen, clear of the chat composer", { skip, timeout: 120_000 }, async t => {
   await visit(t, [ask("a3", "Name the overview tab?")], async (page, state) => {
-    await typeAnswer(page, "a3", "Overview");
+    await typeAnswer(page, "a3", LONG);
     await keyboardSend(page);
     await waitActive(page, "boring-decision-undo-btn", 3000);
     await page.getByRole("button", { name: "Home", exact: true }).first().click();
     await page.waitForFunction(() => !location.search.includes("view=decisions"), null, { timeout: 5000 });
     const notice = page.locator('[data-testid="answer-notice-sent:a3"]');
     await notice.waitFor({ timeout: 5000 });
-    assert.match(await notice.innerText(), /Sent 1 answer: Name the overview tab\? · reply "Overview"/);
+    assert.match(await notice.innerText(), /Sent 1 answer: Name the overview tab\? · reply "Overview, with the release notes/);
     assert.equal(state.posts.length, 1, "sent exactly once");
     await page.waitForTimeout(5600);
     assert.equal(state.posts.length, 1, "the undo timer never sends it again");
     assert.equal(await notice.isVisible(), true, "still visible after the panel closed");
-    await shots(page, "sent-after-close");
+    const lines = await notice.locator(".boring-decision-notice-text").evaluate(e => Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)));
+    assert.ok(lines >= 3, `the long notice wraps to 3+ lines (got ${lines})`);
+    await shots(page, "sent-after-close", { dock: true });
+    // The right rail minimized: the dock follows its new edge and still clears the composer.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const minimize = page.getByRole("button", { name: /^Minimize chat/ }).first();
+    if (await minimize.count()) {
+      await minimize.click();
+      await page.waitForTimeout(1300);
+      const m = await dockClear(page, "rail minimized @1440");
+      if (m.rail) assert.ok(m.dock.right <= m.rail.left);
+      if (SHOTS) await page.screenshot({ path: join(SHOTS, "sent-after-close-1440-light-rail-minimized.png") });
+    }
     await notice.getByRole("button", { name: /^Close/ }).click();
     assert.equal(await notice.count(), 0);
   });
@@ -154,6 +193,30 @@ test("a typed draft whose ask leaves the feed is shown with its text; it is back
     await page.getByRole("button", { name: /^Decide/ }).first().click();
     await notice.waitFor({ timeout: 8000 });
     await shots(page, "gone-draft");
+    assert.equal(state.posts.length, 0);
+  });
+});
+
+test("three notices stack in the dock, capped and scrolling, clear of the composer at 320, 1440 and 1920", { skip, timeout: 120_000 }, async t => {
+  const items = ["b1", "b2", "b3"].map(id => ask(id, `Stacked ask ${id} about the release order and the credits line?`));
+  await visit(t, items, async (page, state) => {
+    await page.locator('[data-testid="boring-decision-input-b1"]:visible').first().waitFor();
+    // One creative ask shows; the rest wait in the Deferred fold: open it to type in each.
+    const fold = page.locator('[data-testid="boring-decision-deferred"]:visible').first();
+    if (await fold.count() && !(await fold.evaluate(d => d.open))) await fold.locator("summary").click();
+    for (const it of items) await typeAnswer(page, it.id, `${LONG} (${it.id})`);
+    state.items = [];
+    await page.getByRole("button", { name: "Home", exact: true }).first().click();
+    await page.waitForFunction(() => !location.search.includes("view=decisions"), null, { timeout: 5000 });
+    await page.getByRole("button", { name: /^Decide/ }).first().click();
+    await page.locator('[data-testid="answer-notice-gone:b3"]').waitFor({ timeout: 8000 });
+    // Leave Decide: no answer surface is mounted, so the shell's dock lists them.
+    await page.getByRole("button", { name: "Home", exact: true }).first().click();
+    await page.waitForFunction(() => !location.search.includes("view=decisions"), null, { timeout: 5000 });
+    const dock = page.getByTestId("answer-notice-dock");
+    await dock.waitFor({ timeout: 5000 });
+    assert.equal(await dock.locator("li").count(), 3);
+    await shots(page, "dock-stacked", { dock: true });
     assert.equal(state.posts.length, 0);
   });
 });
