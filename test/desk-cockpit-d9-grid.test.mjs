@@ -47,9 +47,9 @@ test("Build uses the new grid while station takeovers preserve the track and cha
     await timeline.waitFor();
     assert.equal(await grid.getAttribute("data-build"), "true");
     assert.equal(await track.count(), 0);
-    assert.equal(await splitter.count(), 0);
+    assert.equal(await splitter.count(), 1, "Build has the chat divider too");
     assert.deepEqual(await grid.locator(":scope > *").evaluateAll(nodes => nodes.map(node => node.className)), [
-      "shell-v2-rail-slot", "shell-v2-build-timeline", "shell-v2-cockpit-center", "shell-v2-right-stack",
+      "shell-v2-rail-slot", "shell-v2-build-timeline", "shell-v2-cockpit-center", "shell-v2-splitter shell-v2-chat-splitter", "shell-v2-right-stack",
     ]);
 
     const stationBar = page.locator(".shell-v2-station-bar");
@@ -128,7 +128,7 @@ test("Build uses the new grid while station takeovers preserve the track and cha
     const columns = await grid.locator(":scope > *").evaluateAll(nodes =>
       nodes.map(node => [node.className, node.getBoundingClientRect().left, node.getBoundingClientRect().right]));
     assert.deepEqual(columns.map(([name]) => name), [
-      "shell-v2-rail-slot", "shell-v2-track", "shell-v2-cockpit-center", "shell-v2-chat-splitter", "shell-v2-right-stack",
+      "shell-v2-rail-slot", "shell-v2-track", "shell-v2-splitter shell-v2-track-splitter", "shell-v2-cockpit-center", "shell-v2-splitter shell-v2-chat-splitter", "shell-v2-right-stack",
     ]);
     for (let i = 1; i < columns.length; i++) assert.ok(columns[i - 1][2] <= columns[i][1]);
 
