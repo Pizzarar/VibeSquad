@@ -50,7 +50,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   directionRequested: boolean;
   onDirectionOpened: () => void;
   openAttention: (row: NeedsYouRow) => void;
-  renderCockpit?: (controls: ReactNode, station: ReactNode) => ReactNode;
+  renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string) => ReactNode;
 }) {
   const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
@@ -278,7 +278,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
     artifactId={tab.id === route?.kind ? route?.artifactId : undefined} /> : null;
 
-  return renderCockpit ? renderCockpit(stripContent, panel) : <>
+  return renderCockpit ? renderCockpit(stripContent, panel, tab.id) : <>
     {stripContent}
     {panel && host?.isConnected && createPortal(panel, host)}
   </>;

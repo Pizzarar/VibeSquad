@@ -203,7 +203,8 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
   }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));
 }
 
-export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, canOpenLane }: {
+export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, canOpenLane, exploringExpanded = false }: {
+  exploringExpanded?: boolean;
   owner: boolean;
   project: { id: string; name: string } | null;
   pending: ReturnType<typeof usePendingPromises>;
@@ -223,6 +224,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const [exploringOpen, setExploringOpen] = useState(false);
+  const [exploringShown, setExploringShown] = useState(exploringExpanded);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const { hasScheduledWork, showSlots } = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
@@ -378,8 +380,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       })}
     </ol>}
     {exploring.length > 0 && <section className="shell-v2-exploring" aria-labelledby={exploringTitle}>
-      <h3 id={exploringTitle}>Exploring</h3>
-      <ul>
+      <h3 id={exploringTitle}><button type="button" className="shell-v2-exploring-head" aria-expanded={exploringShown}
+        onClick={() => setExploringShown(open => !open)}>Exploring · {exploring.length} <span aria-hidden="true">{exploringShown ? "▾" : "▸"}</span></button></h3>
+      {exploringShown && <ul>
         {visibleExploring.map(({ projectId, laneId, stage, state }) => {
           const key = exploringLaneKey(projectId, laneId);
           const name = laneLabel(projectId, laneId);
@@ -403,7 +406,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">
           <button type="button" aria-expanded={exploringOpen} onClick={() => setExploringOpen(open => !open)}>
             {exploringOpen ? "Show fewer" : `+${exploring.length - EXPLORING_VISIBLE} more`}</button></li>}
-      </ul>
+      </ul>}
     </section>}
     {showFooter && <footer className="shell-v2-track-spend">
       {hasTodayData && <>

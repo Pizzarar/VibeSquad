@@ -236,6 +236,7 @@ test("Selected Exploring lane keeps its stage and Open lane opens that lane, not
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       defaultTimeout: 8_000,
     });
+    await page.getByRole("button", { name: /^Exploring · \d+/ }).click(); // collapsed to a header line until opened (B5)
     const cards = page.locator(".shell-v2-exploring-card");
     await cards.first().waitFor();
     const exploringCount = await cards.count();
@@ -277,6 +278,7 @@ test("Exploring row for a legacy inbox lane (no registry entry) is selectable an
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       defaultTimeout: 8_000,
     });
+    await page.getByRole("button", { name: /^Exploring · \d+/ }).click(); // collapsed to a header line until opened (B5)
     const row = page.locator(".shell-v2-exploring-card").filter({ hasText: /legacy-inbox-lane/ });
     await row.waitFor();
     await row.click();
