@@ -299,6 +299,9 @@ test("Exploring row for a legacy inbox lane (no registry entry) is selectable an
     await card.waitFor();
     // No conversation/pin/lane view behind this lane: the inspector offers no Open lane link rather than a dead one.
     assert.equal(await card.getByRole("link", { name: "Open lane" }).count(), 0);
+    const disabled = card.getByTestId("shell-v2-exploring-open-disabled");
+    assert.equal(await disabled.isDisabled(), true);
+    assert.equal(await disabled.getAttribute("title"), "No conversation for this lane yet.");
   });
 });
 

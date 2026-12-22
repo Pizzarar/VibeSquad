@@ -50,7 +50,7 @@ test("right-stack Overlord composer gives the model and thinking controls room b
     for (const width of [1440, 2560, 1920]) {
       await page.setViewportSize({ width, height: 1080 });
       // One Chat is always open from 1091px up, so there is no fold toggle at 1440.
-      if (await toggle.isVisible()) await toggle.click();
+      assert.equal(await toggle.isVisible(), false, `no fold toggle at ${width}px: the rail stays open`);
       await checkComposer();
     }
 

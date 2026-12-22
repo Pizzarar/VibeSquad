@@ -133,7 +133,7 @@ run("fold ON: nothing ticked sends the question alone; a refusal keeps the picke
 run("fold ON: text already in One Chat becomes the question, and a second click does not stack verbs", async (session) => {
   const ui = await open(session);
   const fold = ui.page.locator('.shell-v2-right-stack > .shell-v2-right-toggle[aria-expanded="false"]');
-  if (await fold.isVisible()) await fold.click(); // One Chat is already open from 1091px up
+  assert.equal(await fold.isVisible(), false, "the rail is open at 1440 (no visible folded toggle)");
   await ui.box.fill("Half a thought");
   await ui.askButton();
   await ui.page.waitForFunction(() => document.activeElement?.matches("#shell-v2-overlord-chat .composer-row textarea"));

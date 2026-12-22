@@ -149,10 +149,14 @@ async function paletteNeverSends(t, { hideStack }) {
     else await palette.waitFor({ state: "hidden" });
     await page.waitForTimeout(900);
     assert.deepEqual(sends, [], "nothing posted");
-    const drafts = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith("vs.draft:")).map(([, v]) => v));
-    assert.ok(drafts.some(v => v.includes("status please")), `draft text landed: ${JSON.stringify(drafts)}`);
+    const drafts = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith("vs.draft:")));
+    const landed = drafts.filter(([, v]) => v.includes("status please"));
+    assert.equal(landed.length, 1, `draft text landed once: ${JSON.stringify(drafts)}`);
+    assert.ok(landed[0][0].includes("rn-beta"), `the draft sits under the chosen recipient's key, which has a chat to show it: ${landed[0][0]}`);
+    // The guard path (no One Chat on screen) says so; the hand-off path closes the palette instead.
+    if (hideStack) assert.equal(await palette.getByText(/Added to the .* chat draft\. Nothing was sent\./).count(), 1);
   });
 }
 
 test("palette drafts at 1024 with the rail collapsed and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: false }));
-test("palette fold-on guard: cockpit grid present, no One Chat on screen, drafts and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: true }));
+test("palette fold-on guard (CommandPalette staged-draft branch): cockpit grid present, One Chat stripped from the screen, drafts under the recipient and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: true }));
