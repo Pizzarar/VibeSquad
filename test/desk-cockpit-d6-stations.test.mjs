@@ -88,6 +88,11 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     await panel.waitFor({ state: "detached" });
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
+    await tryTab.evaluate(node => new Promise(resolve => {
+      const until = Date.now() + 2000;
+      const check = () => (document.activeElement === node || Date.now() > until ? resolve() : setTimeout(check, 25));
+      check();
+    }));
     assert.equal(await tryTab.evaluate(node => document.activeElement === node), true);
 
     // Resize the strip itself to the narrowest desktop fallback. A real phone uses PhoneCockpit.

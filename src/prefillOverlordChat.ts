@@ -21,11 +21,12 @@ export function focusOneChat(targetId?: string, flash = false, minLen = 0): void
     const box = panel?.querySelector<HTMLTextAreaElement>(".composer textarea");
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
     if (ready && box) {
+      // We already took focus once; if the user moved it since (Esc to a station tab), a late tick must not steal it back.
+      if (focused && document.activeElement !== box) return;
       const waiting = box.value.length < minLen && Date.now() - started < 1500;
       if (waiting) {
         // Take focus once so early keystrokes land; the caret waits for the commit. Stop waiting if focus moved elsewhere.
         if (!focused) { box.focus({ preventScroll: true }); focused = true; }
-        else if (document.activeElement !== box) return;
         window.setTimeout(tick, 20);
         return;
       }
