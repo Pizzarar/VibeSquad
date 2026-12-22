@@ -1,13 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { DiagnosticsModal } from "./DiagnosticsModal";
 import { fetchReturnDigest, type ReturnProject } from "./returnDigest";
 import { getTeams, isHubLane, useTeams } from "./teams";
 import { useStaleBuild } from "./userName";
 import { vsGitCommits, vsGitStatus, type VsCommitMeta } from "./vsGit";
-import { selectTryBuild, sendTryHit, tagTryPoint, TryHitError, TRY_HIT_TEXT_LIMIT, type TryBuild, type TryTag } from "./shellV2TryMonitorLogic";
+import { selectTryBuild, sendTryHit, tagTryPoint, TryHitError, type TryBuild, type TryTag } from "./shellV2TryMonitorLogic";
 import "./shellV2TryMonitor.css";
-
-const PRESETS = ["Looks wrong", "Doesn't click", "Too slow"];
 
 export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -165,12 +163,10 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
   const [phone, setPhone] = useState(false);
   const [tagging, setTagging] = useState(false);
   const [tag, setTag] = useState<TryTag | null>(null);
-  const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; failed?: boolean } | null>(null);
   const pending = useRef(false);
   const attempt = useRef<{ payload: string; id: string } | null>(null);
-  const input = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (tagging) picker.current?.focus(); }, [tagging]);
   const x = tag ? 100 * tag.clickedPoint.x / tag.viewport.w : 0;
@@ -178,30 +174,31 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
 
   function mark(event: MouseEvent<HTMLButtonElement>) {
     const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
+    if (pending.current) return;
     const point = event.detail === 0 ? tagTryPoint(width / 2, height / 2, width, height)
       : tagTryPoint(event.clientX - left, event.clientY - top, width, height);
     if (!point) return;
     setTag(point);
     setTagging(false);
-    input.current?.focus();
+    void pin(point);
   }
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (pending.current || loading || tagging || !text.trim()) return;
+  /** A tag IS the hit: it files a pinned hit with an auto text and no text box. A failed send keeps the tag for "Retry pin". */
+  async function pin(point: TryTag) {
+    if (pending.current || loading) return;
     pending.current = true;
     setSending(true);
     setFeedback(null);
     try {
-      const payload = JSON.stringify([text.trim(), tag]);
+      const text = `Pinned at ${Math.round(100 * point.clickedPoint.x / point.viewport.w)}% across, ${Math.round(100 * point.clickedPoint.y / point.viewport.h)}% down`;
+      const payload = JSON.stringify([text, point]);
       if (attempt.current?.payload !== payload) attempt.current = { payload, id: crypto.randomUUID() };
-      const result = await sendTryHit({ projectId, build, text, tag, clientReportId: attempt.current.id });
+      const result = await sendTryHit({ projectId, build, text, tag: point, clientReportId: attempt.current.id });
       attempt.current = null;
-      setText("");
-      setTag(null);
+      setTag(current => current === point ? null : current);
       setFeedback({ text: result.delivered ? "Hit sent to Bugs." : "Hit filed in the Bugs inbox. Delivery is pending." });
     } catch (cause) {
-      setFeedback({ text: cause instanceof TryHitError ? cause.message : "Could not confirm the hit. Send again to retry.", failed: true });
+      setFeedback({ text: cause instanceof TryHitError ? cause.message : "Pin not sent; it's kept. Press Retry pin.", failed: true });
     } finally {
       pending.current = false;
       setSending(false);
@@ -226,27 +223,23 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
         <div className="shell-v2-try-viewport" data-phone={phone || undefined}>
           <iframe key={revision} src={build.href} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock"
             referrerPolicy="no-referrer" inert={tagging} />
-          {tagging && <button ref={picker} className="shell-v2-try-picker" type="button" onClick={mark}
+          {tagging && !sending && <button ref={picker} className="shell-v2-try-picker" type="button" onClick={mark}
             aria-label="Tag a preview spot, or press Enter to tag the center"
-            onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTagging(false); input.current?.focus(); } }} />}
+            onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTagging(false); } }} />}
           {tag && <span className="shell-v2-try-marker" style={{ left: `${x}%`, top: `${y}%` }} aria-hidden="true" />}
         </div>
       </div>
-      {reportHits && <form className="shell-v2-try-hitbar" onSubmit={submit}>
+      {reportHits && <div className="shell-v2-try-hitbar">
         <button type="button" aria-pressed={tagging} disabled={loading || sending} onClick={() => setTagging(value => !value)}>
           {tagging ? "Cancel tag" : "Tag a spot"}
         </button>
-        {tag && <button type="button" disabled={sending} onClick={() => setTag(null)} title="Clear tag">
+        {tag && !sending && <button type="button" onClick={() => void pin(tag)}>Retry pin</button>}
+        {tag && !sending && <button type="button" onClick={() => { attempt.current = null; setTag(null); setFeedback(null); }} title="Clear tag">
           {Math.round(x)}% across · {Math.round(y)}% down ×
         </button>}
-        {PRESETS.map(preset => <button key={preset} type="button" disabled={sending} onClick={() => {
-          setText(current => current.trim() ? `${preset}. ${current}`.slice(0, TRY_HIT_TEXT_LIMIT) : preset);
-          input.current?.focus();
-        }}>{preset}</button>)}
-        <input ref={input} aria-label="Tell Bugs what's wrong here" placeholder="Tell Bugs what's wrong here"
-          maxLength={TRY_HIT_TEXT_LIMIT} value={text} disabled={sending} onChange={event => setText(event.target.value)} />
-        <button type="submit" disabled={sending || loading || tagging || !text.trim()}>{sending ? "Sending…" : "Send hit"}</button>
-      </form>}
+        {sending && <button type="button" disabled>Sending…</button>}
+        {tagging && !sending && <span className="shell-v2-try-armed">Click the preview to send a pin to Bugs.</span>}
+      </div>}
       {feedback && <p className="shell-v2-try-feedback" role={feedback.failed ? "alert" : "status"}>{feedback.text}</p>}
     </>
   );

@@ -29,7 +29,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
         const status = await new Promise(resolve => { answer = resolve; onSubmission(); });
         if (status === 200) cards.push({
           id: "ib-test", teamId: "vibesquad", source: "owner-playtest", intent: "apply",
-          text: "[Owner playtest]\nButton jumps\n\n**Telemetry**", createdAt: "2026-12-19T22:00:00Z",
+          text: "[Owner playtest]\nPinned at 40% across, 60% down\n\n**Telemetry**", createdAt: "2026-12-19T22:00:00Z",
           telemetry: { versionId: submissions.at(-1).telemetry.versionId },
         });
         await route.fulfill({ status, json: status === 200 ? { ok: true, cardId: "ib-test", delivered: false } : { ok: false } });
@@ -53,37 +53,37 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     await preview.getByRole("button", { name: "Real frame control" }).click();
     await monitor.getByRole("button", { name: "Phone", exact: true }).click();
     await monitor.getByRole("button", { name: "Tag a spot" }).click();
-    await monitor.getByRole("button", { name: /Tag a preview spot/ }).click({ position: { x: 40, y: 60 } });
-    const input = monitor.getByRole("textbox");
-    assert.equal(await input.evaluate(node => node === document.activeElement), true);
-    await input.fill("Button jumps");
-
-    const send = monitor.getByRole("button", { name: "Send hit" });
-    const sending = monitor.getByRole("button", { name: "Sending…" });
     const first = nextSubmission();
-    await send.click();
+    await monitor.getByRole("button", { name: /Tag a preview spot/ }).click({ position: { x: 40, y: 60 } });
     await first;
+    // No text box: the tag itself files the pinned hit with an auto text.
+    assert.equal(await monitor.getByRole("textbox").count(), 0);
+    assert.equal(await monitor.getByRole("button", { name: /Send hit|Looks wrong|Too slow/ }).count(), 0);
+    const sending = monitor.getByRole("button", { name: "Sending…" });
     await sending.waitFor();
     assert.equal(await sending.isDisabled(), true);
-    await input.evaluate(node => node.form.requestSubmit());
     assert.equal(await monitor.getByRole("button", { name: "Refresh" }).isDisabled(), true);
     assert.equal(submissions.length, 1);
     assert.equal(submissions[0].telemetry.versionId, "pv_d4test");
     assert.deepEqual(submissions[0].telemetry.clickedPoint, { x: 40, y: 60 });
+    assert.match(submissions[0].text, /^Pinned at \d+% across, \d+% down$/);
     answer(500);
     await monitor.getByRole("alert").waitFor();
-    assert.equal(await input.inputValue(), "Button jumps");
     assert.equal(await monitor.locator(".shell-v2-try-marker").count(), 1);
 
+    // Arm the picker, then retry: the picker must go away while the retry is pending so the marker cannot be swapped.
+    await monitor.getByRole("button", { name: "Tag a spot" }).click();
+    await monitor.getByRole("button", { name: /Tag a preview spot/ }).waitFor();
     const retry = nextSubmission();
-    await send.click();
+    await monitor.getByRole("button", { name: "Retry pin" }).click();
     await retry;
     await sending.waitFor();
+    assert.equal(await monitor.getByRole("button", { name: /Tag a preview spot/ }).count(), 0);
     assert.deepEqual(submissions[1], submissions[0]);
     answer(200);
     await monitor.getByText("Hit filed in the Bugs inbox. Delivery is pending.").waitFor();
-    assert.equal(await input.inputValue(), "");
     assert.equal(await monitor.locator(".shell-v2-try-marker").count(), 0);
+    await monitor.getByRole("button", { name: "Cancel tag" }).click();
 
     // Exercise the desktop monitor under the phone-width constraint, including simulated side insets.
     await page.addStyleTag({ content: ".shell-v2-try { width: 296px; margin-inline: 12px; }" });
@@ -95,7 +95,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     await monitor.waitFor({ state: "hidden" });
     assert.equal(await openTry.evaluate(node => node === document.activeElement), true);
     const hit = hits.getByRole("listitem");
-    await hit.getByText("Button jumps").waitFor();
+    await hit.getByText(/Pinned at \d+% across/).waitFor();
     assert.equal(await hit.getByText("5:00 PM ET").getAttribute("datetime"), "2026-12-19T22:00:00Z");
     assert.equal(await hit.getByText("pv_d4test").count(), 1);
     await openTry.click();
@@ -106,7 +106,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     await page.setViewportSize({ width: 700, height: 844 });
     const toggle = page.getByRole("button", { name: "Needs you, Bugs and Overlord" });
     await toggle.click();
-    await hit.getByText("Button jumps").waitFor();
+    await hit.getByText(/Pinned at \d+% across/).waitFor();
 
     const { page: phone } = await openPage({ routeHandlers, url, initScript, contextOptions: { viewport: { width: 320, height: 844 } } });
     await phone.getByTestId("phone-cockpit").waitFor();
