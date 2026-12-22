@@ -10,14 +10,13 @@ import { openBuddy } from "./phoneCockpitLogic";
 import { ChatProposalApplyCard, focusApplyControl } from "./ChatProposalApplyCard";
 import { applyProposalIn, decisionApplyProposal } from "./proposalChatLogic";
 import { findPinForAgent } from "./PinIdeas";
-import { openRailNeed } from "./shellV2CockpitNeeds";
 import { getDeviceRole, getLocalReadOnly, useDeviceRole, useLocalReadOnly } from "./userName";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 
 // E2: one-tap Overlord escalation. "pin" sits above the Overlord chat on the phone; "inline" replaces the raw fence in the Timeline.
 // Both share one dismissal id, so acting on either hides both (and on every device, via the dismissed-cards store).
 
-type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline" | "queue"; answered?: boolean; /** Shell v2 Direction: keep the decision and its context, but answer in the right rail. */ answerInRail?: boolean; /** false when another card in the timeline already shows this proposal (no two live cards). */ applyCard?: boolean };
+type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline" | "queue"; answered?: boolean; /** false when another card in the timeline already shows this proposal (no two live cards). */ applyCard?: boolean };
 
 export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAnswerId?: string; sticky?: boolean; decisionStates?: ReadonlyMap<string, boolean> }>({ hasHeader: false });
 
@@ -31,7 +30,7 @@ async function sendAndClear(agentId: string, text: string): Promise<void> {
   if (agent && ownerNeedsYouOf(agent)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
 }
 
-export function DecisionCard({ agentId, offer, variant = "pin", answered = false, applyCard = true, answerInRail = false }: Props) {
+export function DecisionCard({ agentId, offer, variant = "pin", answered = false, applyCard = true }: Props) {
   const { hasHeader, pinnedAnswerId, sticky, decisionStates } = useContext(ChatDecisionContext);
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const [hidden, setHidden] = useState(() => isDecisionDismissed(offer.id));
@@ -176,11 +175,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
       <p className="dc-summary" data-testid="decision-summary" title={compactPin ? offer.summary : undefined}
         onClick={variant === "pin" ? () => setFull(v => !v) : undefined}>{offer.summary}</p>
       {!compactPin && offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
-      {canAnswer && answerInRail && <div className="dc-actions">
-        <a href="#shell-v2-overlord-chat" className="btn dc-primary" data-testid="decision-answer-in-rail"
-          onClick={event => { event.preventDefault(); openRailNeed(offer.id); }}>Answer in the right rail</a>
-      </div>}
-      {canAnswer && !answerInRail && <div className="dc-actions">
+      {canAnswer && <div className="dc-actions">
         {isAnswer ? (
           <>
             <button type="button" className="btn dc-primary" title={offer.summary} onClick={answerInContext}>Answer<span className="dc-long"> in context</span></button>
