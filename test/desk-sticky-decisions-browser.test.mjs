@@ -158,7 +158,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     // C3: "All projects" is a scope switch inside the rail; the classic all-projects desk is reached by its own URL.
     await needs.getByRole("button", { name: "All projects" }).click();
     assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "All projects stays in the cockpit");
-    await page.goto(new URL("?view=decisions", page.url()).href);
+    const cockpitUrl = page.url();
+    await page.goto(new URL("?view=decisions", cockpitUrl).href);
     const panel = page.getByTestId("boring-decision-desk");
     await panel.waitFor();
     await panel.getByText(independent.ask, { exact: true }).waitFor();
@@ -182,11 +183,11 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       let active;
       if (width <= 390) {
         // The phone cockpit keeps its Direction tab; reach it from the project, not the all-projects desk.
-        if (await panel.count()) await page.goBack();
+        if (await panel.count()) await page.goto(cockpitUrl);
         await page.getByRole("tab", { name: /Direction/ }).click();
         active = phone.getByRole("region", { name: "Direction queue" });
       } else {
-        if (!await panel.count()) await page.goForward();
+        if (!await panel.count()) await page.goto(new URL("?view=decisions", page.url()).href);
         active = panel;
       }
       if (width <= 390) await active.getByTestId("decision-card-queue").first().waitFor();
@@ -237,7 +238,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     }
 
     // The answer (retry, delivery, history) happens on the Needs you card in the rail; back from the desk to the project.
-    if (await panel.count()) await page.goBack();
+    if (await panel.count()) await page.goto(cockpitUrl);
     await needs.waitFor();
     const older = mirrors.filter({ hasText: "Older choice" });
     await older.getByRole("button", { name: "Older choice" }).waitFor();
