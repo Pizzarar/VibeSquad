@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import { alternativeText, approvalText, chatDecisionStates, decisionFromEntries, type DecisionOffer } from "./decisionLogic";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
@@ -72,6 +73,14 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
     reopenHost.addEventListener("vs:reopen-apply", reopen);
     return () => reopenHost.removeEventListener("vs:reopen-apply", reopen);
   }, [notNow, reopenHost]);
+  // A short docked stack scrolls: bring the card whose options just opened into its view.
+  useLayoutEffect(() => {
+    const card = decisionRef.current;
+    const body = open && variant === "pin" ? card?.closest(".decision-sticky-body") : null;
+    if (!card || !body) return;
+    const [c, b] = [card.getBoundingClientRect(), body.getBoundingClientRect()];
+    if (c.bottom > b.bottom || c.top < b.top) body.scrollTop += c.top - b.top;
+  }, [open, variant]);
   // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
   const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
   const canAnswer = role === "owner" && !readOnly;
@@ -99,7 +108,8 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const onOption = (text: string, send: () => void) => {
     const id = applyProposalIn(text);
     if (!id) { send(); return; }
-    if (variant === "pin") setOpen(false);
+    // Fold the options first: the transcript gets their height back, and the Apply control must be centered in that final layout (idea-3238).
+    if (variant === "pin") flushSync(() => setOpen(false));
     showApply(id);
   };
   const act = async (text: string) => {
@@ -169,8 +179,8 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
       {canAnswer && !answerInRail && <div className="dc-actions">
         {isAnswer ? (
           <>
-            <button type="button" className="btn dc-primary" title={offer.summary} onClick={answerInContext}>Answer in context</button>
-            <button type="button" className="btn ghost small" onClick={dismiss}>Dismiss</button>
+            <button type="button" className="btn dc-primary" title={offer.summary} onClick={answerInContext}>Answer<span className="dc-long"> in context</span></button>
+            <button type="button" className="btn ghost small dc-dismiss" onClick={dismiss}><span className="dc-long">Dismiss</span></button>
           </>
         ) : <>
           <button type="button" className="btn dc-primary" data-testid="decision-do" title={`Do obvious fix: ${offer.action}`} disabled={busy} onClick={() => onOption(offer.action, () => void act(approvalText(offer)))}>
@@ -182,7 +192,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
             </button>
           )}
           <button type="button" className="btn ghost small dc-more" data-testid="decision-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-            {open ? "▴" : "▾"} Worse / other options ({offer.alternatives.length})
+            {open ? "▴" : "▾"} <span className="dc-long">Worse / other </span>options ({offer.alternatives.length})
           </button>
           {open && (
             <div className="dc-alts" data-testid="decision-alts">
@@ -244,7 +254,7 @@ export function DecisionStickyStack({ agentId, offers, focus }: {
   return <section className="decision-sticky-stack" data-testid="decision-sticky-stack" aria-label="Chat decisions">
     <button type="button" className="btn ghost decision-sticky-toggle" data-testid="decision-sticky-toggle"
       aria-expanded={open} aria-controls={bodyId} onClick={() => setCollapsed(open)}>
-      <span aria-hidden="true">{open ? "▾" : "▸"}</span> Decisions
+      <span aria-hidden="true">{open ? "▾" : "▸"}</span> <span className="dc-long">Decisions</span>
       <span className="badge" data-testid="decision-sticky-count">{offers.length}</span>
     </button>
     <div id={bodyId} className="decision-sticky-body" hidden={!open}>
