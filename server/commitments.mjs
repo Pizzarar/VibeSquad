@@ -7,7 +7,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { withFileLock } from "./file-lock.mjs";
 import { readReplyReceipt } from "./owner-replies.mjs";
-import { readPreview } from "./branch-preview.mjs";
+import { readPreview, shasMatch } from "./preview-read.mjs";
+export { shasMatch };
 
 export const COMMITMENT_SCHEMA_VERSION = 1;
 export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work"]);
@@ -139,15 +140,6 @@ function normalizeSha(value, { allowNull = false } = {}) {
     fail("Invalid git sha");
   }
   return value.trim().toLowerCase();
-}
-
-export function shasMatch(a, b) {
-  if (typeof a !== "string" || typeof b !== "string") return false;
-  const x = a.trim().toLowerCase();
-  const y = b.trim().toLowerCase();
-  if (!SHA_RE.test(x) || !SHA_RE.test(y)) return false;
-  if (x === y) return true;
-  return Math.min(x.length, y.length) >= 7 && (x.startsWith(y) || y.startsWith(x));
 }
 
 function checkId(id, name = "commitment id") {

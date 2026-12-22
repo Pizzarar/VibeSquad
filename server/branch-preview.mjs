@@ -10,6 +10,7 @@ import { createServer } from "node:net";
 import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
 import { COMMITMENT_ERROR_CODES, CommitmentError, commitmentLedgerPath, demoteStalePreviewCommitments, getCommitment, rollbackPreviewRefreshCommitments, shasMatch } from "./commitments.mjs";
+import { pinFile, previewSlug, readJson, readPreview, stateDir, stateFile } from "./preview-read.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
@@ -29,7 +30,7 @@ import { underTestRunner } from "./test-guard.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
-export { PreviewError, checkRef };
+export { PreviewError, checkRef, previewSlug, readPreview };
 
 const projectBuildHooks = new Map();
 const hookKey = (project) => scratchNameOf(project, "project").toLowerCase();
@@ -93,17 +94,11 @@ async function runBuildHook(hook, cwd, ctx) {
   return hook.distDir ?? null;
 }
 
-/** Collision-free key: url-safe encoding of the ref + a short hash of the EXACT ref (feat/x and feat-x differ). */
-export const previewSlug = (ref) => scratchNameOf(`preview-${checkRef(ref).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 60)}-${createHash("sha256").update(ref).digest("hex").slice(0, 10)}`, "unit");
-const stateDir = (project, home) => join(home ?? vibesquadHome(), "branch-previews", scratchNameOf(project, "project"));
-const stateFile = (project, ref, home) => join(stateDir(project, home), previewSlug(ref) + ".json");
 const serveCfgFile = (project, ref, home) => stateFile(project, ref, home).replace(/\.json$/, ".serve.json");
 // The pin lives in its OWN file: stop removes the running record, never the pin; only --refresh rewrites it.
-const pinFile = (project, ref, home) => stateFile(project, ref, home).replace(/\.json$/, ".pin.json");
-const readJson = (f) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return null; } };
 
 /** Backfill instance identity on running previews persisted before previewId was introduced. */
-function ensureRunningPreviewId(rec, home) {
+function previewIdIfRunning(rec, home) {
   if (!rec) return rec;
   const file = stateFile(rec.project, rec.ref, home);
   const stored = readJson(file);
@@ -139,20 +134,6 @@ export function isOurPreview(rec) {
   try { cmd = readFileSync(`/proc/${rec.pid}/cmdline`, "utf8").split("\0").join(" "); } catch { /* not Linux */ }
   if (cmd === null) { try { cmd = execFileSync("ps", ["-p", String(rec.pid), "-o", "command="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return false; } }
   return cmd.includes("branch-preview-serve.mjs") && cmd.includes(` ${rec.port} `) && Boolean(rec.cfg) && cmd.includes(rec.cfg);
-}
-
-/** Running record merged with the persistent pin; a stopped preview still reports its pin (pid null). */
-export function readPreview(project, ref, { home, forCommitmentSha } = {}) {
-  const rec = readJson(stateFile(project, ref, home)), pin = readJson(pinFile(project, ref, home));
-  if (!rec && !pin) return null;
-  const base = rec ?? { project, ref, branch: ref, pid: null, repoRoot: pin.repoRoot };
-  // A refreshing pin is provisional until the final state commit. Only commitment reconciliation
-  // validates an old-SHA record against the previous committed stamp; hit promotion still uses the new one.
-  const pinnedSha = pin?.provisionalFromSha && shasMatch(forCommitmentSha, pin.provisionalFromSha)
-    ? pin.provisionalFromSha
-    : pin?.pinnedSha;
-  const merged = pin ? { ...base, pinnedSha, pinnedAt: pin.pinnedAt, versionId: base.versionId ?? pin.versionId } : base;
-  return { ...merged, pinnedSha: merged.pinnedSha ?? merged.sha };
 }
 
 export function listPreviews(project, { home } = {}) {
@@ -252,7 +233,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
   const running = isOurPreview(prior);
   if (running) {
     if (prior.pinnedSha === sha) {
-      const reusedPreview = ensureRunningPreviewId(prior, home);
+      const reusedPreview = previewIdIfRunning(prior, home);
       await demoteStalePreviewCommitments(
         { teamId: project, previewRef: ref, previewSha: sha },
         { rootDir: home ?? vibesquadHome() },
@@ -618,7 +599,7 @@ async function _useCommitmentForMe({
       );
     }
     if (existing && isOurPreview(existing)) {
-      preview = ensureRunningPreviewId(existing, home);
+      preview = previewIdIfRunning(existing, home);
       targetVersionId = existing.versionId ?? null;
     } else if (repoRoot) {
       preview = await startPreview({
@@ -642,7 +623,7 @@ async function _useCommitmentForMe({
   if (!preview && targetVersionId) {
     const active = readPreview(proj, commitment.previewRef, { home });
     if (active?.versionId === targetVersionId && isOurPreview(active) && shasMatch(active.pinnedSha, commitment.sha)) {
-      preview = ensureRunningPreviewId(active, home);
+      preview = previewIdIfRunning(active, home);
     }
   }
   if (!targetVersionId) {

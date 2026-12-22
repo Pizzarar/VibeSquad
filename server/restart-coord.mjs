@@ -5,7 +5,7 @@
 // handshake rides the existing restart-feedback metric subtype (stored as type "metric", text "restart-feedback: ...").
 import { checkStampAgainstTip } from "./stale-runtime.mjs";
 import { reconcileCommitments } from "./commitments.mjs";
-import { readPreview } from "./branch-preview.mjs";
+import { readPreview } from "./preview-read.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
