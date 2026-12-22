@@ -572,3 +572,26 @@ test("Astra and Fable Review pins require authorization and an independent Tier 
     }, []);
   }
 });
+
+// idea-3379 (@bug, owner rule ny-4313066e): the live 13:20Z refusal. Claude-written, codex + antigravity capped, grok-sub and
+// opencode-go uncapped but with no UX Review rung: the hook grants the binding same-family review instead of refusing.
+test("idea-3379 hook: UX Review with only rung-less grok-sub/opencode-go up -> Claude same-family review; tierA-security still refused", async () => {
+  const CLAUDE_OPUS = { provider: "claude", model: "claude-opus-5-5" };
+  const up = [GROK_SUB_POOL, OPENCODE_GO_POOL].map(id => ({ id, status: "ok", usedPct: 10, remainingPct: 90, checkedAt: Date.now() }));
+  await withHook(CLAUDE_OPUS, async ({ create, metrics }) => {
+    const out = await create({}, { profile: "UX Review", stakes: "normal" });
+    assert.ifError(out.refused);
+    assert.equal(out.config.provider, "claude", JSON.stringify(out.config));
+    assert.match(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), /mode=(cross|self)/);
+    assert.ok(metrics().some(m => /review-writer: claude-cross mode=(cross|self)/.test(m)), metrics().join("\n"));
+  }, ["antigravity-cli", "agy-claude", "codex"], up);
+  // Every independent family capped: normal UX Review falls back, tierA-security Review keeps failing closed.
+  await withHook(CLAUDE_OPUS, async ({ create }) => {
+    const ux = await create({}, { profile: "UX Review", stakes: "normal" });
+    assert.ifError(ux.refused);
+    assert.equal(ux.config.provider, "claude");
+    const sec = await create({}, { profile: "Review", stakes: "tierA-security" }, { authorized: false });
+    assert.ok(sec.refused, JSON.stringify(sec.config ?? {}));
+    assert.match(sec.refused.message, /independent|review waits/i);
+  }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL, OPENCODE_GO_POOL]);
+});
