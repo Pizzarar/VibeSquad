@@ -275,12 +275,13 @@ export const SURFACES = [
 async function toBoringHome(page) {
   await reload(page);
   await page.locator(tid("boring-app")).waitFor({ timeout: 10000 });
-  await page.locator(tid("boring-sidebar")).waitFor({ timeout: 6000 });
+  await page.locator(tid("boring-home-view")).waitFor({ timeout: 6000 }); // idea-3367: the Home shell has no boring-sidebar; its landing is boring-home-view
   await sleep(500);
 }
 async function toBoringLane(page) {
-  await toBoringHome(page);
-  await click(page, tid("boring-worker-demo-aud")); // a live worker: opens its chat + timeline + context panel
+  // idea-3367: the Home shell has no sidebar worker rows (boring-worker-*); open a live worker's chat + timeline + context panel by URL (agent=, parseUrlState).
+  await reload(page, "&team=vibesquad&agent=demo-aud");
+  await page.locator(tid("boring-app")).waitFor({ timeout: 10000 });
   await page.locator(tid("boring-chat-column")).waitFor({ timeout: 8000 });
   await page.locator(".timeline").locator("visible=true").first().waitFor({ timeout: 8000 }).catch(() => {});
   await sleep(500);
@@ -571,7 +572,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       for (const k of r.known) console.log(`  known ${k.id}: ${k.status} [${k.sizes.join(",")}]`);
       console.log(`no mobile route: ${r.noMobileRoute.join(", ") || "-"}; skipped runs: ${r.skipped.length}`);
       console.log(`report: scratch/ui-overlap/report.md`);
-      process.exit(t.uniqueFailing > 0 && !flag("no-fail") ? 1 : 0);
+      // idea-3367: a skipped surface run is a failure (as in ui:clicks), not a silent pass.
+      process.exit((t.uniqueFailing > 0 || r.skipped.length > 0) && !flag("no-fail") ? 1 : 0);
     })
     .catch((e) => { console.error(e); process.exit(2); });
 }
