@@ -1,24 +1,60 @@
 // Conference B2: "Ask a second model" (docs/PLAN_CONFERENCE_ASK2_1213.md). Owner picks a guest seat, edits the question, ticks the
 // thread messages that go in the packet, watches the char/token meter, and sends. The server (council-ask.mjs) is the authority
 // on who may run; this modal only mirrors its limits so a refusal is explained before the wait.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import "./CouncilAsk.css";
 import {
-  COUNCIL_ASK_EVENT, buildPacket, fetchCouncilSeats, lastOwnerMessage, packetMeter, postCouncilAsk, sendBlocker, hasWebSearch, WEB_SEARCH_LABEL,
-  type ContextMsg, type CouncilSeatsReply,
+  COUNCIL_ASK_EVENT, buildPacket, contextMessages, fetchCouncilSeats, lastOwnerMessage, packetMeter, postCouncilAsk, sendBlocker, hasWebSearch, WEB_SEARCH_LABEL,
+  type ContextMsg, type CouncilAsk, type CouncilSeatsReply,
 } from "./councilAsk";
+import { demoTimeline } from "./demo";
+import { DEMO } from "./demoFlag";
+import { getDraft, setDraft } from "./drafts";
+import { openOneChat } from "./InlineEdit";
+import { oneChatFoldOn } from "./oneChatPrefill";
+import { councilRiffBot, parseOneChatVerb, registerVerbUi } from "./oneChatVerbs";
+import { getPaseoState } from "./paseo";
+import { oneChatOnScreen } from "./paletteOneChat";
+import { focusOneChat } from "./prefillOverlordChat";
+import { runnerHandle } from "./runnerClient";
 import { watchSeats } from "./seatWatch";
+import { stripBootPreamble } from "./Timeline";
+import { coalesceReplies } from "./timelineFilter";
 
 const seatKey = (s: { provider: string; model: string }) => `${s.provider}/${s.model}`;
 const clip = (s: string, n = 140) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
-export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { agentId: string; laneLabel: string; messages: ContextMsg[]; onClose: () => void }) {
+/** Default packet: the last owner message and the RiffBot reply before it (a riff's last exchange). */
+const lastExchange = (messages: ContextMsg[]) => new Set(messages.slice(-3).map((m) => m.id));
+
+type ModalProps = {
+  agentId: string;
+  laneLabel: string;
+  /** null = still loading. */
+  messages: ContextMsg[] | null;
+  /** The question typed as `/council <question>` in One Chat: shown, not editable here. Without it the modal has its own box. */
+  asked?: string;
+  /** `ask` is set when it went out (its status may be timeout or error); a cancel passes nothing. */
+  onClose: (ask?: CouncilAsk) => void;
+};
+
+export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, asked, onClose }: ModalProps) {
+  const messages = useMemo(() => loadedMessages ?? [], [loadedMessages]);
+  const loading = !loadedMessages;
   const [reply, setReply] = useState<CouncilSeatsReply | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [seatSel, setSeatSel] = useState<string | null>(null);
-  const [question, setQuestion] = useState(() => lastOwnerMessage(messages));
-  // Default packet: the last owner message and the RiffBot reply before it (a riff's last exchange).
-  const [picked, setPicked] = useState<Set<string>>(() => new Set(messages.slice(-3).map((m) => m.id)));
+  const [question, setQuestion] = useState(() => asked ?? lastOwnerMessage(messages));
+  const [picked, setPicked] = useState<Set<string>>(() => lastExchange(messages));
+  const wasLoading = useRef(loading);
+  useLayoutEffect(() => {
+    if (!wasLoading.current || loading) return;
+    wasLoading.current = false;
+    setPicked(lastExchange(messages));
+  }, [loading, messages]);
+  const dialog = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (asked !== undefined) dialog.current?.focus({ preventScroll: true }); }, [asked]);
   const [busy, setBusy] = useState(false);
   const [sendErr, setSendErr] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -43,9 +79,10 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
 
   const limits = reply?.limits ?? { maxPacketChars: 16_000, maxOutputChars: 2_500, maxQuestionChars: 2_000 };
   const seat = reply?.seats.find((s) => seatKey(s) === seatSel) ?? null;
-  const packet = useMemo(() => buildPacket(messages, picked), [messages, picked]);
+  // From One Chat the question can stand alone: with nothing ticked, it is the whole packet (the server needs one).
+  const packet = useMemo(() => buildPacket(messages, picked) || (asked ? buildPacket([{ id: "q", who: "owner", text: asked }], new Set(["q"])) : ""), [messages, picked, asked]);
   const meter = packetMeter(packet, limits);
-  const blocker = reply ? sendBlocker({ seat, packet, question, limits, busy }) : "Loading guest seats…";
+  const blocker = loading ? "Loading RiffBot's messages…" : reply ? sendBlocker({ seat, packet, question, limits, busy }) : "Loading guest seats…";
 
   const toggle = (id: string) => setPicked((cur) => { const n = new Set(cur); if (n.has(id)) n.delete(id); else n.add(id); return n; });
 
@@ -62,7 +99,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
     if (r.ask) {
       // timeout / error also return a record: the thread shows it as a card ("no answer (timed out)" / the error).
       window.dispatchEvent(new CustomEvent(COUNCIL_ASK_EVENT, { detail: { agentId, ask: r.ask } }));
-      onClose();
+      onClose(r.ask);
     } else {
       setSendErr(r.error ?? "The ask failed");
     }
@@ -70,12 +107,12 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
 
   return (
     <div className="modal-back" onMouseDown={() => !busy && onClose()}>
-      <div className="modal council-ask-modal" data-testid="council-ask-modal" role="dialog" aria-modal="true" aria-labelledby="council-ask-title" onMouseDown={(e) => e.stopPropagation()}>
+      <div ref={dialog} tabIndex={-1} className="modal council-ask-modal" data-testid="council-ask-modal" role="dialog" aria-modal="true" aria-labelledby="council-ask-title" onMouseDown={(e) => e.stopPropagation()}>
         <div className="council-head">
           <h3 id="council-ask-title" style={{ margin: 0 }}>Ask a second model</h3>
           <span className="chip council-lane-chip" data-testid="council-lane-chip" title="The lane this ask belongs to">{laneLabel}</span>
         </div>
-        <div className="muted small council-sub">One read-only answer from a guest model, shown in this thread. The guest can't take actions. RiffBot sees the answer as untrusted text.</div>
+        <div className="muted small council-sub">One read-only answer from a guest model, shown in {asked === undefined ? "this thread" : "RiffBot's chat"}. The guest can't take actions. RiffBot sees the answer as untrusted text.</div>
 
         <div className="council-body">
           <section aria-label="Guest">
@@ -110,7 +147,10 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
             </div>
           </section>
 
-          <section aria-label="Question">
+          {asked !== undefined ? <section aria-label="Question">
+            <div className="council-k">Question <span className="muted">(cancel to edit it in One Chat)</span></div>
+            <p className="council-asked" data-testid="council-asked">{asked}</p>
+          </section> : <section aria-label="Question">
             <label className="council-k" htmlFor="council-question">Question</label>
             <textarea
               id="council-question"
@@ -122,11 +162,11 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
               onChange={(e) => setQuestion(e.target.value)}
             />
             <div className={`council-count${question.length > limits.maxQuestionChars ? " over" : ""}`}>{question.length.toLocaleString()} / {limits.maxQuestionChars.toLocaleString()} chars</div>
-          </section>
+          </section>}
 
           <section aria-label="Context">
-            <div className="council-k">Context from this thread <span className="muted">(only ticked messages are sent)</span></div>
-            {messages.length === 0 && <div className="muted small">No messages yet in this thread.</div>}
+            <div className="council-k">Context from {asked === undefined ? "this thread" : "RiffBot's chat"} <span className="muted">(only ticked messages are sent)</span></div>
+            {messages.length === 0 && <div className="muted small">{loading ? "Loading messages…" : asked === undefined ? "No messages yet in this thread." : "No messages to add. Only the question is sent."}</div>}
             <ul className="council-msgs" data-testid="council-msgs">
               {messages.map((m) => (
                 <li key={m.id}>
@@ -155,10 +195,62 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
         <div className="council-foot">
           {blocker && !busy && reply && <span className="muted small council-why" data-testid="council-blocker">{blocker}</span>}
           <span style={{ flex: 1 }} />
-          <button type="button" className="btn ghost" data-testid="council-cancel" disabled={busy} onClick={onClose}>Cancel</button>
+          <button type="button" className="btn ghost" data-testid="council-cancel" disabled={busy} onClick={() => onClose()}>Cancel</button>
           <button type="button" className="btn" data-testid="council-send" disabled={!!blocker} onClick={() => void send()}>{busy ? "Asking…" : "Ask guest"}</button>
         </div>
       </div>
     </div>
   );
+}
+
+// ── One Chat fold F8 (idea-3240, flag vs.onechat.fold.f8, default ON): the question is typed as `/council <question>` ──
+
+/** A snapshot of RiffBot's recent messages: read once, so what the owner ticks cannot shift under them. */
+async function riffBotMessages(agentId: string): Promise<ContextMsg[]> {
+  const entries = DEMO ? demoTimeline(agentId)
+    : coalesceReplies((await runnerHandle(agentId).timeline.refetch({ direction: "tail", limit: 60, projection: "projected" })).entries as Parameters<typeof coalesceReplies>[0]);
+  return contextMessages(entries, stripBootPreamble);
+}
+
+type VerbAsk = { agentId: string; question: string; messages: ContextMsg[] | null; close: (ask?: CouncilAsk) => void };
+
+/** Mounted with the One Chat composer: answers `/council` with the guest picker. A cancel puts the typed line back. */
+export function CouncilVerbHost() {
+  const [open, setOpen] = useState<VerbAsk | null>(null);
+  useEffect(() => {
+    if (!oneChatFoldOn("f8")) return;
+    let cancel: (() => void) | null = null;
+    const off = registerVerbUi("council", async (question, ctx) => {
+      const agentId = councilRiffBot(question, ctx.teamId).id;
+      const ask = await new Promise<CouncilAsk | undefined>((resolve) => {
+        const close = (sent?: CouncilAsk) => { cancel = null; setOpen(null); resolve(sent); };
+        cancel = close;
+        setOpen({ agentId, question, messages: null, close });
+        const show = (messages: ContextMsg[]) => setOpen((cur) => (cur?.close === close ? { ...cur, messages } : cur));
+        riffBotMessages(agentId).then(show, () => show([]));
+      });
+      focusOneChat();
+      if (!ask) return "keep";
+      if (ask.status === "ok") ctx.note(`${ask.guest.label} answered "${question}". Read it in RiffBot's chat.`);
+      else ctx.note(`${ask.guest.label} ${ask.status === "timeout" ? "did not answer in time" : `failed: ${ask.error || "the ask failed"}`}. You asked: ${question}`, "err");
+    });
+    return () => { off(); cancel?.(); };
+  }, []);
+  // Out of the chat column, which clips and stacks below the rest of the cockpit.
+  return open && createPortal(
+    <CouncilAskModal agentId={open.agentId} laneLabel="RiffBot" messages={open.messages} asked={open.question} onClose={open.close} />, document.body);
+}
+
+/** "Ask a second model" with One Chat on screen: start `/council ` there. False = no One Chat for this project, so open the dialog itself. */
+export async function draftCouncilVerb(teamId: string): Promise<boolean> {
+  if (!oneChatFoldOn("f8") || !oneChatFoldOn("f0") || !oneChatOnScreen()) return false;
+  const targetId = await openOneChat();
+  // Another project's chat (the hub's, when this one has no Overlord) would ask that project's RiffBot.
+  if (!targetId || getPaseoState().agents.get(targetId)?.labels?.team !== teamId) return false;
+  const key = `${targetId}:draft`;
+  const draft = getDraft(key);
+  // A verb only runs at the start of the message, so text already in the box becomes the question.
+  if (parseOneChatVerb(draft)?.verb !== "council") setDraft(key, `/council ${draft.trimStart()}`);
+  focusOneChat(targetId);
+  return true;
 }

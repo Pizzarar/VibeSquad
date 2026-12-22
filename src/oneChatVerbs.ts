@@ -4,7 +4,7 @@ import { defaultSpawnConfigFor } from "./antigravity";
 import { bustRoleForAgent } from "./boringBusts";
 import { buildPacket, COUNCIL_ASK_EVENT, DEFAULT_LIMITS, fetchCouncilSeats, postCouncilAsk, type CouncilSeat } from "./councilAsk";
 import { parkIdeasInInbox } from "./IdeaInbox";
-import { getPaseoState, spawnTeamAgent } from "./paseo";
+import { getPaseoState, spawnTeamAgent, type PaseoAgent } from "./paseo";
 import { DEMO_LADDER, DEMO_ROLES, fetchRoles, visibleRoleKeys } from "./profiles";
 import { buildRoleSpawn } from "./roleSpawn";
 import { watchSeats } from "./seatWatch";
@@ -74,11 +74,17 @@ const firstSeat = () => new Promise<CouncilSeat>((resolve, reject) => {
   });
 });
 
-const council: VerbHandler = async (question, ctx) => {
+/** The RiffBot a `/council` question is asked through. Throws when the question is too long or nobody can ask it. */
+export function councilRiffBot(question: string, teamId: string): PaseoAgent {
   if (question.length > DEFAULT_LIMITS.maxQuestionChars) throw new Error(`That question is ${question.length} characters. The limit is ${DEFAULT_LIMITS.maxQuestionChars}.`);
   const riffBot = [...getPaseoState().agents.values()].find(a =>
-    !a.archivedAt && a.status !== "closed" && a.labels?.team === ctx.teamId && bustRoleForAgent(a) === "riffbot" && !isTopicBrainstorm(a));
+    !a.archivedAt && a.status !== "closed" && a.labels?.team === teamId && bustRoleForAgent(a) === "riffbot" && !isTopicBrainstorm(a));
   if (!riffBot) throw new Error("RiffBot isn't running in this project, so there is nobody to ask through.");
+  return riffBot;
+}
+
+const council: VerbHandler = async (question, ctx) => {
+  const riffBot = councilRiffBot(question, ctx.teamId);
   ctx.note(`Asking a second model: ${question}`);
   // An answer can take 90s: finish in the background so the composer stays usable.
   void (async () => {

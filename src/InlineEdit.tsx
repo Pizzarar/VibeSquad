@@ -204,7 +204,7 @@ export async function startInlineEdit(opts: EditOpts): Promise<string | null> {
 export const oneChatHere = (): boolean => !!document.querySelector(".shell-v2-right-stack");
 
 /** Opens a folded or minimized One Chat and returns its recipient's id, or null when it has none. */
-async function openOneChat(): Promise<string | null> {
+export async function openOneChat(): Promise<string | null> {
   const panel = () => document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
   if (!panel()) document.querySelector<HTMLButtonElement>('.shell-v2-right-toggle[aria-expanded="false"]')?.click();
   for (let i = 0; i < 20 && !panel(); i++) await new Promise((r) => setTimeout(r, 25));
