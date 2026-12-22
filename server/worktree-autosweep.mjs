@@ -25,6 +25,7 @@ import { Worker } from "node:worker_threads";
 import { sweepOwnerProject } from "./owner-action-sweep.mjs";
 import { listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { gitDirsFs, resolveRefsFs } from "./git-refs-fs.mjs";
+import { capCompileCache } from "./compile-cache-cap.mjs";
 import { defaultRunRemotePs, judgeRemoteScratch, scratchCandidateFilter, sweepRemoteScratchPhase, sweepScratch } from "./managed-scratch.mjs";
 import {
   acquireSweepLock,
@@ -113,6 +114,14 @@ export const AUTOSWEEP_HEAVY = {
   /** idea-2040: forge re-judgement of remote scratch candidates (judgeRemoteScratch), for sweepRemoteScratchPhase. */
   scratchJudge({ root, scratchRoot, keys, liveCwds, now, git = defaultGit }) {
     return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, now, git, worktreeRoot: root });
+  },
+  /**
+   * idea-3470 block B: node-compile-cache size cap (capCompileCache) over the tmp roots. Plain-data result only (no log
+   * callback across the worker boundary). dryRun is set by the caller from the autosweep apply switch.
+   */
+  compileCacheCap({ roots, dryRun = true, capBytes, minAgeMs }) {
+    const r = capCompileCache({ roots: roots ?? undefined, dryRun: dryRun !== false, capBytes, minAgeMs });
+    return { removed: r.removed.length, freedBytes: r.freedBytes, totalBefore: r.totalBefore, totalAfter: r.totalAfter, errors: r.errors.length };
   },
   /** Sanctuary repos and their default branch: [{ repo: { name, repoRoot }, def: { name, refs } }]. */
   repos({ root, git = defaultGit, discover = discoverSanctuaryRepos }) {
@@ -358,15 +367,18 @@ export function createWorktreeAutoSweep({
     const removed = res.results.filter((r) => r.action === "removed").length;
     const wouldRemove = res.results.filter((r) => r.action === "would-remove").length;
     const metric = passMetric(res.results, { apply, pass: backlog ? "backlog" : "merge" });
-    if (backlog || metric.considered) say(metric.text);
     if (backlog && typeof afterBacklog === "function") {
-      // Hook point (idea-3470 block B): the compile-cache cap runs here, after each backlog pass. Errors never fail the pass.
+      // Hook point (idea-3470 block B): the compile-cache cap runs here, after each backlog pass, before the metric line so
+      // its GB figures fold into it (a returned `text`). Errors never fail the pass; the metric line is logged either way.
       try {
-        await afterBacklog({ apply, metric });
+        const extra = await afterBacklog({ apply, metric, runHeavy: heavy });
+        if (typeof extra?.text === "string" && extra.text) metric.text += ` ${extra.text}`;
+        if (extra?.compileCache) metric.compileCache = extra.compileCache;
       } catch (e) {
         say(`worktree-autosweep after-backlog error: ${e?.message ?? e}`);
       }
     }
+    if (backlog || metric.considered) say(metric.text);
     const out = { apply, pass: metric.pass, removed, wouldRemove, kept: res.results.length - removed - wouldRemove, results: res.results, metric };
     if (!res.scratch) return out;
     if (res.scratch.error) say(`scratch-autosweep error: ${res.scratch.error}`);
@@ -471,6 +483,22 @@ export function passMetric(results, { apply, pass }) {
     `worktree-autosweep pass=${pass} mode=${apply ? "apply" : "report"} considered=${results.length} removed=${removed} ` +
     `would-remove=${wouldRemove} freed-gb=${gb(freed)} would-free-gb=${gb(wouldFree)} kept=${keptText || "none"}`;
   return { pass, apply, considered: results.length, removed, wouldRemove, freedBytes: freed, wouldFreeBytes: wouldFree, kept, text };
+}
+
+/**
+ * idea-3470 block B wiring: an afterBacklog hook that caps the compile caches after each backlog pass, in the worker
+ * (runHeavy). Deletes are owner-gated: it only removes with the autosweep apply switch (VS_WORKTREE_AUTOSWEEP=apply);
+ * report mode measures and logs would-free GB. Returns { text, compileCache } for the pass metric line.
+ */
+export function compileCacheAfterBacklog({ roots = null, capBytes, minAgeMs } = {}) {
+  return async ({ apply, runHeavy }) => {
+    const dryRun = !apply;
+    const r = await runHeavy("compileCacheCap", { roots, dryRun, capBytes, minAgeMs });
+    const text = dryRun
+      ? `cache-would-free-gb=${gb(r.freedBytes)} cache-gb=${gb(r.totalBefore)}`
+      : `cache-freed-gb=${gb(r.freedBytes)} cache-gb=${gb(r.totalAfter)}`;
+    return { text: r.errors ? `${text} cache-errors=${r.errors}` : text, compileCache: { ...r, dryRun } };
+  };
 }
 
 /**

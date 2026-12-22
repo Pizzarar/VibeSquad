@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
+import { AUTOSWEEP_HEAVY, compileCacheAfterBacklog, createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
 
 const git = (args, cwd) =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000 }).trim();
@@ -256,4 +256,62 @@ test("idea-3470 backlog cadence: daily by the injected clock; an unreadable rost
   clock += 24 * 60 * 60_000;
   assert.equal((await sweep.tick()).pass, "backlog");
   assert.ok(existsSync(wt), "report mode");
+});
+
+test("idea-3470 B: the backlog pass caps compile caches with dryRun=!apply and folds the GB into the metric line", async (t) => {
+  const { root, sanct, repo, elsewhere } = fixture(t, "vs-3470-cache-");
+  const wt = addWorktree(repo, sanct, "unit-k");
+  commitFile(wt, "k.txt", "k");
+  const cacheRoot = join(root, "tmp-roots"); // fixture roots only (TMPDIR), never the real ~/.cache roots
+  const entry = join(cacheRoot, "unit-x", "node-compile-cache", "v22.1.0-x64-abc123-1000");
+  writeFile(entry, "blob", "x".repeat(100_000));
+  const old = new Date(Date.now() - 2 * 60 * 60_000);
+  utimesSync(join(entry, "blob"), old, old);
+  utimesSync(entry, old, old);
+  const calls = [];
+  const hook = compileCacheAfterBacklog({ roots: [cacheRoot], capBytes: 0, minAgeMs: 0 });
+  const mk = (apply, logs, runHeavyOverride) =>
+    createWorktreeAutoSweep({
+      root: sanct,
+      apply,
+      listAgents: async () => elsewhere,
+      readRoster: () => elsewhere,
+      log: (x) => logs.push(x),
+      afterBacklog: (ctx) =>
+        hook({
+          ...ctx,
+          runHeavy:
+            runHeavyOverride ??
+            (async (name, args) => {
+              calls.push({ name, dryRun: args.dryRun, roots: args.roots });
+              return ctx.runHeavy(name, args);
+            }),
+        }),
+    });
+
+  const dryLogs = [];
+  const d = await mk(false, dryLogs).backlog();
+  assert.deepEqual(calls, [{ name: "compileCacheCap", dryRun: true, roots: [cacheRoot] }]);
+  assert.ok(existsSync(entry), "report mode deletes nothing");
+  assert.equal(d.metric.compileCache.dryRun, true);
+  assert.ok(d.metric.compileCache.freedBytes >= 100_000);
+  const dm = dryLogs.find((x) => x.startsWith("worktree-autosweep pass=backlog"));
+  assert.match(dm, /mode=report .* cache-would-free-gb=0\.00 cache-gb=0\.00$/, dm);
+
+  const logs = [];
+  const a = await mk(true, logs).backlog();
+  assert.deepEqual(calls[1], { name: "compileCacheCap", dryRun: false, roots: [cacheRoot] });
+  assert.equal(existsSync(entry), false, "apply mode removes the old cache entry");
+  assert.equal(a.metric.compileCache.removed, 1);
+  assert.ok(logs.some((x) => /^worktree-autosweep pass=backlog mode=apply .* cache-freed-gb=0\.00 cache-gb=0\.00$/.test(x)), logs.join("\n"));
+
+  // a failing cap never fails the pass: the metric line still logs, plus an error line
+  const errLogs = [];
+  const e = await mk(false, errLogs, async () => {
+    throw new Error("boom");
+  }).backlog();
+  assert.equal(e.pass, "backlog");
+  assert.ok(errLogs.some((x) => /^worktree-autosweep pass=backlog mode=report /.test(x) && !/cache-/.test(x)), errLogs.join("\n"));
+  assert.ok(errLogs.includes("worktree-autosweep after-backlog error: boom"), errLogs.join("\n"));
+  assert.equal(typeof AUTOSWEEP_HEAVY.compileCacheCap, "function");
 });

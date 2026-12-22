@@ -1073,5 +1073,5 @@ test("idea-2792: CLI gates removal before discovery and server removal requires 
   assert.match(cli, /if \(sub === "sweep"\) \{\s+if \(apply\) assertOwnerShell\("vs worktree sweep --apply"\)/);
   const serve = readFileSync(new URL("../server/serve.mjs", import.meta.url), "utf8");
   assert.match(serve, /if \(process\.env\.VS_WORKTREE_AUTOSWEEP !== "0"\)/);
-  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: process\.env\.VS_WORKTREE_AUTOSWEEP === "apply" \}\)/);
+  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: process\.env\.VS_WORKTREE_AUTOSWEEP === "apply", afterBacklog: compileCacheAfterBacklog\(\) \}\)/);
 });
