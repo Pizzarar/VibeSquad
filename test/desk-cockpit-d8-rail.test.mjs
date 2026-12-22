@@ -326,7 +326,7 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     const initial = rail.locator('[data-rail-project="escape"] .shell-v2-rail-initial');
     assert.equal(await initial.textContent(), "EF");
     assert.match(await initial.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
-    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /0px 0px 0px 2px rgb\(95, 255, 208\)/);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(95, 255, 208\) 0px 0px 0px 2px/);
     assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(42, 47, 78)");
     const activeIcon = active.locator(".shell-v2-rail-icon");
     assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");

@@ -56,7 +56,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
           ] } });
         }],
       ],
-      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&calm=1&focus=needs-you",
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=needs-you",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
@@ -65,7 +65,11 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     const disclosure = needs.getByRole("button", { name: /^Needs you/ });
     const option = needs.getByRole("button", { name: "B: Review layout" });
     // B4: the list holds every Needs-you card, so the decision row starts folded; open it to reach its answers.
-    await needs.getByRole("button", { name: "Which review goes first?" }).click();
+    // A lone card opens itself while the other rows are still loading, so fold state is read, not assumed.
+    const head = needs.getByRole("button", { name: "Which review goes first?" });
+    await head.waitFor();
+    await needs.getByRole("heading", { level: 2, name: "Needs you this project 6" }).waitFor();
+    if (await head.getAttribute("aria-expanded") !== "true") await head.click();
     await option.waitFor();
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
     assert.match(await needs.getByRole("listitem").first().innerText(), /Sets the next review in the queue/);
