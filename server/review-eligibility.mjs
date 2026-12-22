@@ -92,11 +92,16 @@ export function writerReviewAdmission(writerFamily, opts = {}) {
   return { eligible: [], reason: "", selfReview: true, independentReason: coverage.reason };
 }
 
-/** Writer families with independent Review capacity, including families selected by a model pin. */
+/**
+ * Writer families the spawn hook admits (the picker's mirror of writerReviewAdmission): independent Review capacity,
+ * including families selected by a model pin, or (idea-3379, owner ny-4313066e) a self-review-capable family below
+ * tierA-security. tierA-security lists independent coverage only, so the picker refuses exactly where the hook does.
+ */
 export function reviewableWriterFamilies(opts = {}) {
   const state = snapshot(opts);
   return Object.fromEntries(STAKES_VALUES.map(stakes => [
-    stakes, REVIEW_FAMILY_IDS.filter(family => !independent(family, stakes, state).reason),
+    stakes, REVIEW_FAMILY_IDS.filter(family => !independent(family, stakes, state).reason ||
+      (stakes !== "tierA-security" && selfReviewCapable(family))),
   ]));
 }
 
