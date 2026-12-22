@@ -7,7 +7,7 @@ import { readPreview } from "./branch-preview.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
-import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, LEAD_PROFILE_AUTO_LABEL, defaultClaudeCoordinatorProfile, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -48,9 +48,9 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
-import { PROVIDERS } from "./provider-registry.mjs";
+import { PROVIDERS, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
@@ -1049,7 +1049,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
   // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
-  const currentModel = auto || failover ? currentShippedLeadModel(profile) : "";
+  const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath }) : "";
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -1060,6 +1060,27 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     failover,
     auto,
   };
+}
+
+/** 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): the model a Lead REQUEST runs for a shipped Lead profile,
+ * else "". currentShippedLeadModel (legacy Codex / Gemini models), plus the stock Lead - Claude row (pack or saved, any effort)
+ * still on the pack model (Opus 5.5): it runs the registry's Lead-only Opus (5.6) while that is active AND advertised,
+ * else keeps its own model. Callers apply it to Lead requests only, never to an owner pick / owner pin.
+ * @param {{ name?: string, role?: string, provider?: string, model?: string, modeId?: string, thinkingOptionId?: string } | undefined} profile
+ * @param {{ profilesPath?: string }} [opts] */
+export function currentLeadModel(profile, opts = {}) {
+  const shipped = currentShippedLeadModel(profile);
+  if (shipped) return shipped;
+  if (!isLeadUpgradeProvider(profile?.provider) || (profile?.role && profile.role !== "lead")) return "";
+  const name = String(profile?.name ?? "").trim().toLowerCase();
+  // The Opus row only (Lead - Claude), never a lane variant such as Lead - Sonnet.
+  if (name !== defaultClaudeCoordinatorProfile("lead").toLowerCase()) return "";
+  const def = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === name);
+  if (!def || String(profile?.model ?? "").trim().split("/").pop() !== def.model) return "";
+  if (profile?.modeId && def.modeId && profile.modeId !== def.modeId) return "";
+  const target = PROVIDERS[leadDefaultProvider()]?.models?.find((m) => m.status === "active" && m.preferredFor?.includes("lead") && leadRequestOnlyModel(m.id))?.id;
+  if (!target || target === def.model) return "";
+  return effectiveModelMode(leadDefaultProvider(), target, opts) === "active" && availableSpawnModel(leadDefaultProvider(), target, profile?.thinkingOptionId) !== null ? target : "";
 }
 
 /** Successor label naming the profile a failed-over lead was meant to run; the next handoff resolves that one first. */

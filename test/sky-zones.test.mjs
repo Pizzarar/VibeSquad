@@ -351,7 +351,8 @@ test("idea-3109 r14 H2: Resume Overlord with no profile label takes the default 
     assert.equal(overlordProfile(view([member("buddy", "brainstorm"), prev(provider)]), all)?.name, "Lead - Claude", `${provider} all enabled`);
   }
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("claude")])), "Lead - Claude");
-  // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord picks Lead - Claude (claude-opus-5-5), never Sonnet.
+  // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord picks Lead - Claude (pack row claude-opus-5-5; the spawn hook
+  // launches Opus 5.6 for the Lead request, test/opus-56-routing.test.mjs), never Sonnet.
   const fresh = overlordProfile(view([member("buddy", "brainstorm")]), profileState);
   assert.deepEqual([fresh?.name, fresh?.provider, fresh?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
 });

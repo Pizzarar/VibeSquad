@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { automaticRung, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
-import { normalizeProviderFamily } from "./provider-failover.mjs";
+import { availableSpawnModel, normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
 import { STAKES_VALUES } from "./risk-classifier.mjs";
@@ -92,6 +92,16 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   let ineligible = false;
   if (scopedRole && stakesTier(s) === "top") {
     const eligible = (candidate) => candidate?.model && automaticRung(family, "top", scopedRole, candidate.model);
+    // 12-22 owner Lead 5.6 default: for a Lead request with no owner marker / trusted pin (opts.leadDefault, set by the spawn
+    // hook), the BUILT-IN Tier A rung (never one from stakes-ladder.json, whatever it pins) yields to the Lead role rung head
+    // (Opus 5.6 while it is active and advertised, else Opus 5.5). Every other request keeps the base rung.
+    if (scopedRole === "lead" && opts.leadDefault === true && rung?.model && rung === DEFAULT_STAKES_LADDER[family]?.[s]) {
+      const head = roleRungs(family, "top", "lead", DEFAULT_TIER_LADDER[family]?.top, {
+        stakes: s, ...(opts.routingModes ? { routingModes: opts.routingModes } : {}),
+        selectModel: (m, e) => (availableSpawnModel(family, m, e) === null ? null : m),
+      })[0];
+      if (head?.model && head.model !== rung.model) rung = { ...rung, model: head.model };
+    }
     // Preserve profile-only routes and effort-only overrides unless the legacy model is ineligible.
     const legacyRung = rung?.model ? rung : DEFAULT_STAKES_LADDER[family]?.[s];
     if (legacyRung?.model && !eligible(legacyRung)) {

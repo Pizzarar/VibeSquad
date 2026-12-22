@@ -123,7 +123,7 @@ test("a Buddy spawns its lane lead by the lead ROLE (profile 'lead'), labelled l
     assert.equal(creates[0].labels.role, "lead");
     assert.equal(creates[0].labels.lead, "feat");
     assert.equal(creates[0].config.provider, "claude");
-    assert.equal(creates[0].config.model, "claude-opus-5-5");
+    assert.equal(creates[0].config.model, "claude-opus-5-6");
     assert.equal(creates[0].config.thinkingOptionId, "medium");
   }
   {

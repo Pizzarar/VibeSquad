@@ -699,7 +699,7 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(roleSpawnConfig("Lead", { profiles: USER_PROFILES }), null, "bare Lead stays the old alias");
   const lead = roleSpawnConfig("lead", { profiles: USER_PROFILES });
   assert.equal(lead.profileName, "lead");
-  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [C, "claude-opus-5-5", "medium"]);
+  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [C, "claude-opus-5-6", "medium"]);
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
   assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "medium"]);
@@ -716,7 +716,7 @@ test(
     const noDisk = { cappedProvidersPath: join(vsHome, "none.json") };
     const fresh = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: [] });
     assert.equal(fresh.profileName, "lead");
-    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [C, "claude-opus-5-5", "medium"]);
+    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [C, "claude-opus-5-6", "medium"]);
 
     const capped = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     assert.equal(capped.profileName, "lead");
@@ -1165,7 +1165,7 @@ test("Claude coordinator spawns use the lane tier and honor named Opus profiles"
         ["usage", "claude-sonnet-5-5", "mid"],
         ["release-desk", "claude-opus-5-5", "top"],
       ]) {
-        const model = role === "lead" ? "claude-opus-5-5" : bsModel;
+        const model = role === "lead" ? "claude-opus-5-6" : bsModel;
         const tier = role === "lead" ? "top" : bsTier;
         const out = await h.spawn({ provider: C }, { labels: LABELS(role, { role, lane }) });
         assert.equal(out.config.model, model, `${role}/${lane}`);
@@ -1174,7 +1174,7 @@ test("Claude coordinator spawns use the lane tier and honor named Opus profiles"
       }
       const opusProfile = role === "lead" ? "Lead - Claude" : "Brainstorm - Claude";
       const pinned = await h.spawn({ provider: C }, { labels: LABELS(opusProfile, { role, lane: "usage" }) });
-      assert.equal(pinned.config.model, "claude-opus-5-5");
+      assert.equal(pinned.config.model, role === "lead" ? "claude-opus-5-6" : "claude-opus-5-5");
     }
   } finally {
     h.stop?.();
@@ -1292,7 +1292,9 @@ test("fuzzy failover applies the same provider and model that admission reserves
       labels: { role: "lead" },
     } });
     assert.equal(result.config.provider, C);
-    assert.equal(result.config.model, target.model);
+    // 12-22 owner Lead 5.6 default: a Lead failing over onto Claude runs the Lead rung head (Opus 5.6), not the tier rung.
+    assert.equal(target.model, "claude-opus-5-5");
+    assert.equal(result.config.model, "claude-opus-5-6");
     assert.equal(slots.state(C, "lead", true).count, 1);
     assert.equal(slots.state(A, "lead", true).count, 0);
   } finally { stop(); }
@@ -1752,9 +1754,12 @@ test("idea-3109 r11 H1: UI default Overlord launch (skyZonesLogic Lead - Claude 
     }],
   };
   const cases = [
-    [{ "claude-opus-5-5": "off" }, "codex", "gpt-6.2-sol"],
-    [{ "claude-opus-5-5": "manual-only" }, "codex", "gpt-6.2-sol"],
-    [{ "claude-opus-5-5": "off", "gpt-6.2-sol": "off" }, A, "gemini-4-neon"],
+    // 12-22 owner Lead 5.6 default: with only Opus 5.5 off the Lead runs Opus 5.6; with both Opus lines off it fails over.
+    [{ "claude-opus-5-5": "off" }, C, "claude-opus-5-6"],
+    [{ "claude-opus-5-5": "manual-only" }, C, "claude-opus-5-6"],
+    [{ "claude-opus-5-5": "off", "claude-opus-5-6": "off" }, "codex", "gpt-6.2-sol"],
+    [{ "claude-opus-5-5": "manual-only", "claude-opus-5-6": "manual-only" }, "codex", "gpt-6.2-sol"],
+    [{ "claude-opus-5-5": "off", "claude-opus-5-6": "off", "gpt-6.2-sol": "off" }, A, "gemini-4-neon"],
   ];
   for (const [modelModes, wantProvider, wantModel] of cases) {
     writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes } }), "utf8");
@@ -1798,13 +1803,13 @@ test("idea-3109 r11 H1 guard + r15 H2: an unmarked echo of Lead - Claude's Opus 
   }
 }));
 
-test("idea-3109 r12 M1: Lead - Sonnet with Sonnet off and Opus active dispatches claude/claude-opus-5-5 with no shadow mismatch at normal and Tier A", withEnv(async ({ profilesPath }) => {
+test("idea-3109 r12 M1: Lead - Sonnet with Sonnet off and Opus active dispatches claude/claude-opus-5-6 (12-22 Lead default) with no shadow mismatch at normal and Tier A", withEnv(async ({ profilesPath }) => {
   writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "claude-sonnet-5-5": "off", "claude-opus-5-5": "active" } } }), "utf8");
   const h = harness({ cappedProviders: {} });
   try {
     for (const stakes of ["normal", "tierA-security"]) {
       const out = await h.spawn({ provider: C }, { labels: LABELS("Lead - Sonnet", { role: "lead", stakes }) });
-      assert.equal(`${out.config.provider}/${out.config.model}`, `${C}/claude-opus-5-5`, `stakes=${stakes}`);
+      assert.equal(`${out.config.provider}/${out.config.model}`, `${C}/claude-opus-5-6`, `stakes=${stakes}`);
       assert.doesNotMatch(String(out.labels?.[ROUTE_LABEL] ?? ""), /shadow=/, `stakes=${stakes}: ${out.labels?.[ROUTE_LABEL]}`);
     }
   } finally {
@@ -2053,7 +2058,7 @@ for (const [off, firstName, firstProvider] of [[[C], "Lead - Codex", "codex"], [
       assert.deepEqual([start.labels.profile, start.config.provider], [firstName, firstProvider]);
       const resumeView = guardHubView([closedOverlord(start.labels, firstProvider)]);
       const resumed = await overlordLaunch(h, resumeView, overlordProfile(resumeView, await autoState()));
-      assert.deepEqual([resumed.labels.profile, pm(resumed)], ["Lead - Claude", `${C}/claude-opus-5-5`]);
+      assert.deepEqual([resumed.labels.profile, pm(resumed)], ["Lead - Claude", `${C}/claude-opus-5-6`]);
       // Owner-chosen profile (explicit override at Start) stays sticky on Resume.
       const owned = await overlordLaunch(h, guardHubView(), overlordProfile(guardHubView(), await autoState(), firstName));
       const ownedView = guardHubView([closedOverlord(owned.labels, firstProvider)]);
@@ -2382,8 +2387,14 @@ test("idea-3109 r5 H1: resolveLeadProfile re-resolves an effort-edited legacy Le
   const { currentShippedLeadModel } = await import("../server/coordinator-profiles.mjs");
   assert.equal(currentShippedLeadModel({ name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" }), "gpt-6.2-sol");
   assert.equal(currentShippedLeadModel({ name: "Lead - Gemini", role: "lead", provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "high" }), "gemini-4-neon");
+  // 12-22 owner Lead 5.6 default: currentShippedLeadModel leaves Lead - Claude alone; the Lead-request resolver
+  // (lead-handoff currentLeadModel) runs Opus 5.6 for the stock Opus 5.5 row, any effort, and never for Lead - Sonnet.
+  const { currentLeadModel } = await import("../server/lead-handoff.mjs");
+  assert.equal(currentShippedLeadModel({ name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" }), "");
+  assert.equal(currentLeadModel({ name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" }), "claude-opus-5-6");
+  assert.equal(currentLeadModel({ name: "Lead - Sonnet", role: "lead", provider: C, model: "claude-sonnet-5-5" }), "");
+  assert.equal(currentLeadModel({ name: "Lead - Claude", role: "worker", provider: C, model: "claude-opus-5-5" }), "");
   for (const p of [
-    { name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" },
     { name: "Lead - Sonnet", role: "lead", provider: C, model: "claude-sonnet-5-5", thinkingOptionId: "high" },
     { name: "My Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra" },
     { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "custom" },
