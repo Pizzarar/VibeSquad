@@ -1,60 +1,18 @@
-import { createSuccessorSpawn, handoffSpawnOverrides, successorSpawnRequest, type HandoffDraft } from "./handoffDraft";
-import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices";
+import { createSuccessorSpawn, handoffSpawnOverrides, type HandoffDraft } from "./handoffDraft";
+import { coordinatorProviderId, coordinatorProviderRows, nextProviderChoice, successorCoordinatorChoice, successorPreferredProfile } from "./coordinatorChoices";
 import { LEAD_PROFILE_OWNER_LABEL, automaticPickLabels } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
-import { sendMessage, spawnTeamAgent, updateAgent } from "./paseo";
-import { DEMO } from "./demoFlag";
-import { getProfilesState, useProfiles } from "./profiles";
-import { buildName, Field, Modal, TITLE_LIMIT } from "./TeamActions";
-import { postLog } from "./TeamFeed";
-import { fmtTok, isHubLaneId, ordOf, retiredLeadTitle, usedTokens, type Member, type TeamView } from "./teams";
+import { leadSuccessorPlan, packetPathFor, packetStatus, runLeadSuccessor, type Packet } from "./leadSuccessor";
+import { useProfiles } from "./profiles";
+import { Field, Modal, TITLE_LIMIT } from "./TeamActions";
+import { fmtTok, isHubLaneId, ordOf, usedTokens, type Member, type TeamView } from "./teams";
 import { agentDisplayName } from "./identity";
 import { providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 
-const PARENT = "vs.parent"; // the runner's one parent key (server/identity.mjs, lead-handoff repoint)
 const labelsOf = (m: Member) => (m.agent.labels ?? {}) as Record<string, string>;
-
-type Packet = { exists: boolean; path: string; running?: boolean; error?: string };
-
-const HANDOFF_POLL_MS = 1000;
-const HANDOFF_POLL_LIMIT_MS = 60_000;
-// The remote proxy strips `path` from JSON responses, so fall back to the conventional packet location.
-const packetPathFor = (team: string, lane: string) => `~/.vibesquad/teams/${team}/packet-${lane}.md`;
-
-async function packetStatus(team: string, lane: string): Promise<Packet> {
-  if (DEMO) return { exists: false, path: packetPathFor(team, lane) };
-  const res = await fetch(`/__vibesquad/handoff?team=${encodeURIComponent(team)}&lane=${encodeURIComponent(lane)}`);
-  if (!res.ok) throw new Error(`packet check failed (${res.status})`);
-  const p = (await res.json()) as Partial<Packet>;
-  return { ...p, exists: Boolean(p.exists), path: p.path ?? packetPathFor(team, lane) };
-}
-
-async function runHandoff(team: string, lane: string, agentId: string): Promise<Packet & { ran?: boolean; note?: string }> {
-  if (DEMO) return { exists: true, path: packetPathFor(team, lane), ran: true };
-  const res = await fetch("/__vibesquad/handoff", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ team, lane, agentId }),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error ?? `vs handoff failed (${res.status})`);
-  // 202: `vs handoff` is still running server-side (it can take up to 60 s); poll until the packet lands.
-  if (res.status === 202 || body.accepted || body.running) {
-    const deadline = Date.now() + HANDOFF_POLL_LIMIT_MS;
-    let status: Packet = { exists: false, path: packetPathFor(team, lane), running: true };
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, HANDOFF_POLL_MS));
-      status = await packetStatus(team, lane);
-      if (status.exists || !status.running) break;
-    }
-    if (status.error && !status.exists) throw new Error(`vs handoff failed: ${status.error}`);
-    return { ...status, ran: !status.running };
-  }
-  return { ...body, path: body.path ?? packetPathFor(team, lane) };
-}
 
 /** Spawn the ord+1 lead, retitle the old lead, re-parent its live lane workers, and log the handoff. */
 export function HandoffModal({ view, lead, initialProfileName, draft, pickProvider = false, onClose, onCreated }: {
@@ -91,29 +49,11 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
   const nextChoice = nextProviderChoice(choices, profile?.provider ?? "", choice => choice.profile.provider);
   const defaults = profile && defaultSpawnConfigFor(profile.provider);
   const effectiveSpawn = profile ? handoffSpawnOverrides(profile, defaults?.modeId, draft, initialProfileName) : null;
-  const next = buildName({
-    team: team.id,
-    laneId,
-    laneName,
-    role: "lead",
-    profile: profile?.name ?? "",
-    ord: String(ord + 1),
-    topic: "",
-    task: "",
-    job: "",
-  });
+  const plan = useMemo(() => leadSuccessorPlan(view, lead, profile?.name ?? ""), [view, lead, profile?.name]);
+  const { next, oldTitle, workers } = plan;
   // A staged provider pick (pickProvider) is the owner's choice (r18 H2: marked positively); otherwise a profile other than
   // the preferred one is automatic and the preferred one carries the owner marker forward.
   const pickLabels: Record<string, string> = !profile ? {} : pickProvider ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : automaticPickLabels(profile.name, preferred);
-  const oldTitle = retiredLeadTitle(laneName || laneId, laneId, ord, labelsOf(lead).job);
-
-  const workers = useMemo(
-    () =>
-      view.members.filter(
-        (m) => m.kind === "worker" && m.laneId === lead.laneId && !m.agent.archivedAt && m.agent.status !== "closed" && labelsOf(m)[PARENT] === lead.agent.id,
-      ),
-    [view, lead],
-  );
 
   const [title, setTitle] = useState(next.title);
   const [packet, setPacket] = useState<Packet | null>(null);
@@ -131,7 +71,7 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
   }, [team.id, laneId]);
 
   const packetPath = packet?.path ?? packetPathFor(team.id, laneId);
-  const defaultPrompt = `You are the successor lead for the ${laneName} lane (ord${ord + 1}). Read the handoff packet at ${packetPath} first, then continue the lane. The previous lead is now "${oldTitle}"; its live workers have been re-parented to you. Reply confirming takeover so the previous lead can be retired.`;
+  const defaultPrompt = plan.promptFor(packetPath);
   const prompt = promptDraft || defaultPrompt;
 
   const go = async () => {
@@ -140,35 +80,10 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
     setBusy(true);
     setErr("");
     try {
-      let p = packet;
-      if (!p?.exists) {
-        setStep("Running vs handoff…");
-        p = await runHandoff(team.id, laneId, lead.agent.id);
-        if (!p.exists) throw new Error(`Packet not found at ${p.path}. Run \`vs handoff\` from the lead first.`);
-      }
-      const available = coordinatorSwitchChoices(getProfilesState(), "lead", laneId, profile.name);
-      if (!available.some(choice => choice.name === profile.name && choice.profile.provider === profile.provider)) {
-        throw new Error("The selected Lead provider is unavailable.");
-      }
-      setStep("Spawning successor…");
-      const r = await spawnOnce((prompt) => spawnTeamAgent(successorSpawnRequest({
-        profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd,
+      const r = await runLeadSuccessor({
+        plan, lead, profile, defaults, draft, initialProfileName, title, prompt, packet, spawnOnce, onStep: setStep,
         labels: { ...next.labels, ...pickLabels },
-      })), prompt, draft);
-      setStep("Retiring old lead…");
-      await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord) } });
-      setStep(`Re-parenting ${workers.length} worker(s)…`);
-      for (const w of workers) {
-        await updateAgent(w.agent.id, { labels: { ...labelsOf(w), [PARENT]: r.id } });
-        await sendMessage(w.agent.id, `Report to ${title} (${r.id}).`).catch(() => {});
-      }
-      await postLog(team.id, {
-        type: "handoff",
-        agent: title,
-        lane: laneId,
-        text: `ord${ord} -> ord${ord + 1}: successor spawned (trigger=self), ${workers.length} worker(s) re-parented.`.slice(0, 240),
-        refs: [packetPath],
-      }).catch(() => {});
+      });
       clearPrompt();
       onCreated(r.id, profile.provider);
       onClose();

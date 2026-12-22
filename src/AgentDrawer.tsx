@@ -44,6 +44,7 @@ import { CouncilAskModal } from "./CouncilAskModal";
 import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
+import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, swapRetryAction, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
 import { BoringAgentHeader } from "./BoringAgentHeader";
 import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { laneDisplayName } from "./boringLocation";
@@ -181,7 +182,11 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     : null;
   const setStagedSwitch = (t: ProviderSwitchTarget | null) => {
     if (t) stagedSwitchByAgent.set(agent.id, t);
-    else stagedSwitchByAgent.delete(agent.id);
+    else {
+      stagedSwitchByAgent.delete(agent.id);
+      const failed = oneChatSwapFor(agent); // cancelling the switch also drops its failed attempt and Retry
+      if (failed?.fromDraft) dismissOneChatSwap(failed.key);
+    }
     setStagedSwitchState(t);
   };
   const [draft, setDraft, clearDraft] = useDraft(`${agent.id}:draft`);
@@ -351,9 +356,18 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     [agent, bsUsedTokens, clearDraft, laneId, restarting, teamId],
   );
 
+  // One Chat runs a Lead switch in place (no dialog): only from idle, and nothing is sent until it settles.
+  const inPlaceSwap = !!compactOverlordChat && !!onSuccessor && !isBs && kindOf(agent) === "lead";
+  const swap = useOneChatSwap(inPlaceSwap ? agent : null);
+  const swapping = swap?.phase === "switching";
+  const swapBlocked = inPlaceSwap ? unfinishedSwapReason(swap) ?? swapBlockedReason(agent, queuedItems.length, busy) : null;
+  const stagedSwapBlocked = inPlaceSwap && stagedSwitch
+    ? swapBlocked ?? (imgs.images.length ? "Images can't go with a switch. Remove them, or cancel the switch." : null)
+    : null;
+
   // B16: Normal mode owns one shared config instance for the header and the composer bar. `active` is gated so Psycho (whose
   // DrawerHeader has its own hook) never gets a second Shift+Tab listener from here.
-  const boringCfg = useAgentConfig({ agent, active: active && (boringChat || phoneChat), isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch: setStagedSwitch, enabled: boringChat || compactOverlordChat || phoneChat });
+  const boringCfg = useAgentConfig({ agent, active: active && (boringChat || phoneChat), isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch: setStagedSwitch, enabled: boringChat || compactOverlordChat || phoneChat, switchBlocked: swapBlocked, demoHandoff: inPlaceSwap });
 
   const sendLock = useRef(createSendLock());
   const draftRef = useRef(draft);
@@ -364,6 +378,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const sendWithBehavior = async (behavior: ActiveTurnBehavior, overrideText?: string, forceImmediate = false) => {
     if (!draft.trim() && !imgs.images.length && !atts.items.length && !ctxSrc.items.length && overrideText === undefined) return;
     if (sendLock.current.held) return;
+    if (stagedSwapBlocked || (inPlaceSwap && oneChatSwapFor(agent)?.phase === "switching")) return;
     const sentFiles = atts.items;
     const sentCtx = ctxSrc.items;
     const base = overrideText !== undefined ? overrideText : draft.trim() ? draft : imgs.images.length ? "(image)" : "";
@@ -435,6 +450,10 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
               text: snapshot.text,
               onSpawned() {
                 snapshot.onSpawned();
+                if (inPlaceSwap) { // inlined into the message above, so the new lead's composer must not get them again
+                  sentFiles.forEach(f => atts.remove(f.id));
+                  sentCtx.forEach(c => ctxSrc.remove(c.id));
+                }
                 if (stagedSwitchByAgent.get(agent.id) === switchTarget) setStagedSwitch(null);
               },
               ...(switchTarget.model ? { model: switchTarget.model } : {}),
@@ -508,7 +527,19 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const send = () => sendWithBehavior("steer");
   const sendInterrupt = () => sendWithBehavior("interrupt");
 
+  /** Before the new lead exists, a staged switch retries with what the composer holds now, not the first attempt's text. */
+  const retrySwap = () => {
+    if (!swap) return;
+    if (swapRetryAction(swap, stagedSwitch) === "replay") { retryOneChatSwap(swap.key); return; }
+    void sendWithBehavior("steer", composerEmpty ? "" : undefined);
+  };
+  const composerEmpty = !draft.trim() && !atts.items.length && !ctxSrc.items.length;
+  // The failed attempt's message is gone (deleted, or its staged switch is): nothing left to retry.
+  const canRetrySwap = !!swap && (!!swap.successorId || !swap.fromDraft || (!!stagedSwitch && !composerEmpty));
+  const swapRetryBlocked = swap?.successorId ? null : swap && swapRetryAction(swap, stagedSwitch) === "staged-send" ? stagedSwapBlocked ?? swapBlocked : swapBlocked;
+
   const sendQueuedNow = async () => {
+    if (swapping) return;
     const items = takeQueued(agent.id);
     if (!items.length) return;
     const combinedText = restoreText(items);
@@ -785,6 +816,16 @@ ${draft}`);
         </div>
       )}
 
+      {swap?.phase === "failed" && (
+        <div className="send-error" role="alert" data-testid="one-chat-swap-error">
+          Switch failed: {swap.error}
+          {canRetrySwap && <button className="btn small" data-testid="one-chat-swap-retry" style={{ marginLeft: 8 }} disabled={!!swapRetryBlocked} title={swapRetryBlocked ?? undefined} onClick={retrySwap}>
+            Retry
+          </button>}
+          {!swap.successorId && <button className="btn ghost small" style={{ marginLeft: 4 }} onClick={() => dismissOneChatSwap(swap.key)}>Dismiss</button>}
+        </div>
+      )}
+
       {!boringChat && contextAnswerForm}
       <Composer
         agent={agent}
@@ -806,6 +847,9 @@ ${draft}`);
         boringConfig={boringChat || compactOverlordChat || phoneChat ? boringCfg : undefined}
         compactOverlordChat={compactOverlordChat}
         compactTarget={compactTarget}
+        switching={swapping}
+        switchBlocked={swapBlocked}
+        sendBlocked={stagedSwapBlocked}
         phoneChat={phoneChat}
         prompts={composerPrompts}
         onAskSecondModel={isRiffBot ? () => setCouncilOpen(true) : undefined}

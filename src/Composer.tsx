@@ -188,6 +188,12 @@ type ComposerProps = {
   compactOverlordChat?: boolean;
   /** Recipient name for the compact chat's placeholder and label when it is not the Overlord. */
   compactTarget?: string;
+  /** One Chat: a provider switch is running, so Send and interrupt are off until it settles. */
+  switching?: boolean;
+  /** One Chat: why a provider switch cannot start now (shown beside the provider controls). */
+  switchBlocked?: string | null;
+  /** One Chat: why Send is off while a provider switch is staged. */
+  sendBlocked?: string | null;
   phoneChat?: boolean;
   prompts?: ReactNode;
   /** Conference B2: set only on the Squad's RiffBot; opens the "Ask a second model" modal. */
@@ -214,6 +220,9 @@ export function Composer({
   boringConfig,
   compactOverlordChat,
   compactTarget,
+  switching = false,
+  switchBlocked,
+  sendBlocked,
   phoneChat,
   prompts,
   onAskSecondModel,
@@ -379,7 +388,10 @@ export function Composer({
     if (all.length) void stageFiles(all, imgs, atts).then((note) => atts.setNotice(note));
   };
 
+  const sendOff = switching || !!sendBlocked;
+  const interrupt = () => { if (!sendOff) onInterrupt(); };
   const send = () => {
+    if (sendOff) return;
     if (draft.trim()) {
       const h = pushHistory(history, draft);
       setHistory(h);
@@ -450,13 +462,13 @@ export function Composer({
       const action = composerKeyAction(e, sendKey);
       if (action === "newline") return;
       e.preventDefault();
-      if (action === "interrupt") onInterrupt();
+      if (action === "interrupt") interrupt();
       else if (!e.repeat && !busy) send();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !isImeComposing(e)) {
       e.preventDefault();
-      onInterrupt();
+      interrupt();
       return;
     }
     if (shouldComposerSubmit(e)) {
@@ -719,6 +731,11 @@ export function Composer({
         />
       )}
       {prompts}
+      {(switching || sendBlocked) && (
+        <div className="shell-v2-chat-swap" role="status" data-testid="one-chat-swap-status">
+          {switching ? "Switching provider. You can keep typing; Send is back when it finishes." : sendBlocked}
+        </div>
+      )}
       <div className={boringConfig && !compactOverlordChat ? "composer-row boring-composer-row" : "composer-row"}>
         <textarea
           ref={taRef}
@@ -780,7 +797,7 @@ export function Composer({
           />
         ) : (
           <>
-        <ComposerMore
+        {!switching && <ComposerMore
           compact={compactOverlordChat}
           config={compactOverlordChat && boringConfig ? {
             provider: boringConfig.staged ? `→ ${boringConfig.effectiveProv.name}` : boringConfig.effectiveProv.name,
@@ -797,6 +814,7 @@ export function Composer({
                     Switching to {boringConfig.effectiveProv.name} on your next message
                   </div>
                 )}
+                {switchBlocked && !boringConfig.staged && <span className="shell-v2-chat-swap" data-testid="one-chat-swap-blocked">{switchBlocked}</span>}
                 {boringConfig.modelError && <span role="alert">{boringConfig.modelError}</span>}
                 {boringConfig.reloadError && <span role="status">{boringConfig.reloadError}</span>}
               </>
@@ -806,7 +824,7 @@ export function Composer({
           items={[
             ...(compactOverlordChat && running ? [
               { key: "stop", label: "Stop current turn", ariaLabel: "Stop", onSelect: stop },
-              { key: "interrupt", label: "Interrupt & send", title: interruptTitle, disabled: busy || draftEmpty, onSelect: onInterrupt },
+              { key: "interrupt", label: "Interrupt & send", title: interruptTitle, disabled: busy || draftEmpty || sendOff, onSelect: interrupt },
             ] : []),
             { key: "attach", label: "📎 Attach file or image", title: "Attach file or image", testid: "composer-attach-btn", onSelect: () => fileInput.current?.click() },
             {
@@ -833,9 +851,9 @@ export function Composer({
                 ]
               : []),
           ]}
-        />
-        <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty} onClick={send} title={running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
-          {running && !compactOverlordChat ? "Queue" : "Send"}
+        />}
+        <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty || sendOff} onClick={send} title={sendBlocked ? sendBlocked : running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
+          {switching ? "Switching…" : running && !compactOverlordChat ? "Queue" : "Send"}
         </button>
         {running && !compactOverlordChat && (
           <button
