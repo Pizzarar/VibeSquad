@@ -119,7 +119,7 @@ test("station strip offers scroll controls at 1280 and 700px", { timeout: 60_000
   });
 });
 
-test("phone Decide matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
+test("phone Needs you matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let digestFails = true;
     let useDemoDecisions = true;
@@ -144,10 +144,10 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
     const count = await desktop.textContent();
     await page.setViewportSize({ width: 320, height: 780 });
     const phone = page.getByTestId("phone-cockpit");
-    const decide = phone.getByRole("tab", { name: /Decide/ });
+    const decide = phone.getByRole("tab", { name: /Needs you/ });
     assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), count);
     await decide.click();
-    const panel = phone.getByRole("tabpanel", { name: /Decide/ });
+    const panel = phone.getByRole("tabpanel", { name: /Needs you/ });
     for (const [kind, ask] of [
       ["yesno", "Make Decision Desk the default Normal landing page?"],
       ["answer", "Which default timeout (ms) should idle worker health checks use?"],
@@ -176,7 +176,7 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
   });
 });
 
-test("phone Decide badge counts action decisions, other decisions, and pending proposals", { timeout: 60_000, skip }, async t => {
+test("phone Needs you badge counts action decisions, other decisions, and pending proposals", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const decisions = [
@@ -203,9 +203,9 @@ test("phone Decide badge counts action decisions, other decisions, and pending p
       ],
     });
     const phone = page.getByTestId("phone-cockpit");
-    const decide = phone.getByRole("tab", { name: /Decide/ });
+    const decide = phone.getByRole("tab", { name: /Needs you/ });
     await decide.click();
-    const panel = phone.getByRole("tabpanel", { name: /Decide/ });
+    const panel = phone.getByRole("tabpanel", { name: /Needs you/ });
     await panel.locator('[data-row-type="action"]').getByText(decisions[0].ask, { exact: true }).waitFor();
     await panel.locator('[data-row-type="yesno"]').getByText(decisions[1].ask, { exact: true }).waitFor();
     const proposals = panel.getByTestId("boring-proposals-waiting-row");

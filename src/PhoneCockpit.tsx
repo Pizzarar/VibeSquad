@@ -300,7 +300,9 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const controllerLaneId = shown === "buddy" ? buddyLane : shown === "bugs" ? bugs.laneId
     : shown === "overlord" || shown === "riffbot" ? zones.hub?.lane.id : null;
   const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
-  const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Decide" : "Chat");
+  // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
+  const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Needs" : "Chat");
+  const tabKey = activeTab === "Direction" ? "needs" : activeTab.toLowerCase();
   // idea-3109 r12 H1: same Lead default as desktop (Opus -> Sol -> Neon); the Buddy provider preference never steers the Overlord.
   const canStartOverlord = !!view && !!overlordProfile(view, profilesState);
   const restartState = host?.restartRequest?.state ?? null;
@@ -360,10 +362,10 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   };
   const pickShellTab = (next: ShellV2PhoneTab) => {
     setAttentionAgentId(undefined);
-    if (next === "Decide") pick("decide");
+    if (next === "Needs") pick("decide");
     else if (next === "Chat") pick(shown === "decide" ? "overlord" : shown);
     else {
-      setUtilityTab(next);
+      setUtilityTab(next as "Try" | "Projects");
       setMenu(false);
       setSquadMenu(false);
     }
@@ -638,22 +640,23 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
           {buddyLane && tab("buddy", `@${buddyLane}`)}
         </nav>}
         <div className="phone-chat" id={shellV2 ? "shell-v2-phone-panel" : undefined} role={shellV2 ? "tabpanel" : undefined}
-          aria-labelledby={shellV2 ? `shell-v2-phone-tab-${activeTab.toLowerCase()}` : undefined}>
+          aria-labelledby={shellV2 ? `shell-v2-phone-tab-${tabKey}` : undefined}>
           <PhoneProposalApprovalContext.Provider value={shellV2 ? {
             undoHost,
             renderConfirm: (label, onApply, onCancel) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
               disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
           } : null}>
-            <div key="decide" style={{ display: activeTab === "Decide" ? "flex" : "none", flexDirection: "column" }}>
+            <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>
               {shellV2 && !attention.canDecide
-                ? <p className="shell-v2-station-empty">Decide is available to the owner with editing enabled.</p>
+                ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
                 : <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={shellV2}
                     decisions={shellV2 ? attention.items : undefined} views={views} onWaiverAvailability={setHasWaivers}
                     teamIds={teamIds} nameOf={teamName}
                     queueSummary={shellV2 && attention.queueOnly.size > 0 ? <DirectionQueueSummary counts={attention.queueOnly}
                       projectId={view?.team.id} onOpen={id => {
                         if (id !== view?.team.id) onSquad(id);
-                        pickShellTab("Direction");
+                        setAttentionAgentId(undefined);
+                        setUtilityTab("Direction");
                       }} /> : undefined} />}
             </div>
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
@@ -661,7 +664,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
           </PhoneProposalApprovalContext.Provider>
           {shellV2 && activeTab === "Direction" && (
             direction.canDecide && attentionAgent
-              ? <><button type="button" className="btn" onClick={() => setAttentionAgentId(undefined)}>Back to Direction queue</button>
+              ? <><button type="button" className="btn" onClick={() => setAttentionAgentId(undefined)}>Back</button>
                   <AgentDrawer key={attentionAgent.id} agent={attentionAgent} chatOnly phoneChat onClose={() => setAttentionAgentId(undefined)} /></>
               : <section className="shell-v2-direction-body" aria-label="Direction queue">
                   <ShellV2DirectionQueue key={view?.team.id} queue={direction} onOpen={row => setAttentionAgentId(row.item.agent.id)} />
@@ -674,7 +677,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
       </div>
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={attention.total} directionCount={direction.count} />
+        <ShellV2PhoneTabs active={activeTab === "Direction" ? "Needs" : activeTab} onPick={pickShellTab} needsCount={attention.total} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
