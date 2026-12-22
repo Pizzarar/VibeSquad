@@ -155,6 +155,11 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
   return true;
 }
 
+/** What Retry does for a failed switch. A one-click switch always replays itself: it never reads the composer or the picker as they are now. */
+export function swapRetryAction(swap: Pick<OneChatSwap, "successorId" | "fromDraft">, stagedSwitch: unknown): "replay" | "staged-send" {
+  return swap.successorId || !swap.fromDraft || !stagedSwitch ? "replay" : "staged-send";
+}
+
 /** False = nothing retried. A first attempt's message is never sent again from here: start a new switch with the current one. */
 export function retryOneChatSwap(key: string): boolean {
   const retry = retries.get(key);

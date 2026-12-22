@@ -44,7 +44,7 @@ import { CouncilAskModal } from "./CouncilAskModal";
 import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
-import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
+import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, swapRetryAction, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
 import { BoringAgentHeader } from "./BoringAgentHeader";
 import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { laneDisplayName } from "./boringLocation";
@@ -530,13 +530,13 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   /** Before the new lead exists, a staged switch retries with what the composer holds now, not the first attempt's text. */
   const retrySwap = () => {
     if (!swap) return;
-    if (swap.successorId || !stagedSwitch) { retryOneChatSwap(swap.key); return; }
+    if (swapRetryAction(swap, stagedSwitch) === "replay") { retryOneChatSwap(swap.key); return; }
     void sendWithBehavior("steer", composerEmpty ? "" : undefined);
   };
   const composerEmpty = !draft.trim() && !atts.items.length && !ctxSrc.items.length;
   // The failed attempt's message is gone (deleted, or its staged switch is): nothing left to retry.
   const canRetrySwap = !!swap && (!!swap.successorId || !swap.fromDraft || (!!stagedSwitch && !composerEmpty));
-  const swapRetryBlocked = swap?.successorId ? null : stagedSwapBlocked ?? swapBlocked;
+  const swapRetryBlocked = swap?.successorId ? null : swap && swapRetryAction(swap, stagedSwitch) === "staged-send" ? stagedSwapBlocked ?? swapBlocked : swapBlocked;
 
   const sendQueuedNow = async () => {
     if (swapping) return;
