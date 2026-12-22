@@ -240,8 +240,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     assert.equal(await directionOlder.getByTestId("decision-do").count(), 0, "no answer controls in Direction");
     await directionOlder.getByTestId("decision-answer-in-rail").click();
     const older = mirrors.filter({ hasText: "Older choice" });
-    await older.getByRole("button", { name: "Older choice" }).waitFor();
-    assert.equal(await older.getByRole("button", { name: "Older choice" }).getAttribute("aria-expanded"), "true");
+    // The rail unfolds the row from a window event (state update, then paint): wait for the DOM condition, don't sample it once.
+    await older.locator('button[aria-expanded="true"]').filter({ hasText: "Older choice" }).waitFor({ timeout: 10_000 });
     await older.getByTestId("decision-more").click();
     const alt = older.getByRole("button", { name: "Hold the first path" });
     await alt.click();
