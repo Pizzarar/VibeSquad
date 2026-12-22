@@ -18,7 +18,11 @@ const chatRows = withDecision => [...(withDecision ? [row(decision, 0)] : []),
   ...Array.from({ length: 40 }, (_, i) => row("Chat update " + i + ": the quick brown fox jumps over the lazy dog.", i + 1))];
 const blocked = { workId: "gate-1", project: "vibesquad", lane: "release", state: "blocked", nextAction: "Approve the release gate", promiseRef: "Release only after the owner picks a channel" };
 
-async function open(openPage, baseUrl, { items = [], withChat = false, work = [], viewport, url = "/?team=vibesquad&focus=1", scheme = "dark" }) {
+const hitCards = [0, 1].map(i => ({ id: "hit" + i, teamId: "vibesquad", intent: "apply", status: "open", source: "owner-playtest",
+  createdAt: new Date(Date.now() - i * 3600e3).toISOString(), text: "owner\n" + ["Save button overlaps the footer", "Chat scroll jumps after sending"][i], telemetry: { buildId: "b-4c2e" + i } }));
+const stationUrl = "/?team=vibesquad&focus=1&agent=station%3Atimeline";
+
+async function open(openPage, baseUrl, { items = [], withChat = false, work = [], viewport, url = "/?team=vibesquad&focus=1", scheme = "dark", bugs = "hits" }) {
   const { page } = await openPage({
     contextOptions: { viewport, colorScheme: scheme },
     initScript: `
@@ -32,6 +36,7 @@ async function open(openPage, baseUrl, { items = [], withChat = false, work = []
       ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
       ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
       ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+      [/\/__vibesquad\/inbox(?:\?|$)/, route => bugs === "error" ? route.fulfill({ status: 500, json: { ok: false } }) : route.fulfill({ json: { ok: true, cards: hitCards } })],
       ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
       ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work, projects: {} } })],
       ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
@@ -54,7 +59,7 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
     await t.test("item 1: three folded rows fit at 1440x900 and 2560x1440; overflow says how many are below", async () => {
       const three = await open(openPage, baseUrl, { items: mk(3), viewport: { width: 1440, height: 900 } });
       await listBox(three).waitFor();
-      for (let i = 0; i < 3; i++) assert.ok(await inside(three, three.locator(`[data-need-id="ny-fix-${i}"]`)), `row ${i} fully visible at 1440x900`);
+      for (let i = 0; i < 3; i++) assert.ok(await inside(three, three.locator(`[data-need-id="ny-fix-${i}"]`)), `row ${i} fully visible at 1440x900 ${JSON.stringify(await three.evaluate(() => [...document.querySelectorAll(".shell-v2-right-panels, .shell-v2-right-panels > *")].map(e => [e.className.slice(0, 24), Math.round(e.getBoundingClientRect().top), Math.round(e.getBoundingClientRect().height), getComputedStyle(e).flex, getComputedStyle(e).minHeight])))}`);
       await three.setViewportSize({ width: 2560, height: 1440 });
       await three.waitForTimeout(200);
       for (let i = 0; i < 3; i++) assert.ok(await inside(three, three.locator(`[data-need-id="ny-fix-${i}"]`)), `row ${i} fully visible at 2560`);
@@ -123,6 +128,63 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
         await panel.getByTestId("boring-decision-rail-link-ny-fix-1").click();
         await page.waitForFunction(() => document.querySelector('[data-need-id="ny-fix-1"] .shell-v2-right-fold')?.getAttribute("aria-expanded") === "true");
       }
+    });
+
+    await t.test("rework 2: answers fully visible and uncovered, one-line count pill, ▾ on open rows, tiles name their decision", async () => {
+      for (const [width, height] of [[1440, 900], [1280, 800]]) for (const [pname, url] of [["build", "/?team=vibesquad&focus=1"], ["timeline", stationUrl]]) for (const bugs of ["hits", "error"]) {
+        const where = `${pname} ${width}x${height} bugs ${bugs}`;
+        for (const many of [false, true]) {
+          const page = await open(openPage, baseUrl, { items: mk(many ? 6 : 1), withChat: many, viewport: { width, height }, url, bugs });
+          const first = page.locator('[data-need-id="ny-fix-0"]');
+          await first.waitFor();
+          if (many) await first.locator(".shell-v2-right-fold").click();
+          await page.waitForTimeout(300);
+          const buttons = first.locator(".boring-decision-choice");
+          assert.ok(await buttons.count() >= 3, `${where}: three answers`);
+          const body = await listBox(page).boundingBox();
+          const covered = await page.evaluate(() => [...document.querySelectorAll('[data-need-id="ny-fix-0"] .boring-decision-choice')].flatMap((el, i) => {
+            const r = el.getBoundingClientRect(), bad = [];
+            for (const [x, y] of [[.5, .5], [0, 0], [1, 0], [0, 1], [1, 1]].map(([a, b]) => [r.left + 4 + (r.width - 8) * a, r.top + 4 + (r.height - 8) * b])) {
+              const hit = document.elementFromPoint(x, y);
+              if (!hit || !(el === hit || el.contains(hit))) bad.push(i + ":" + (hit?.className || hit?.tagName));
+            }
+            return bad;
+          }));
+          assert.deepEqual(covered, [], `${where}: nothing over the answers ${JSON.stringify(await page.evaluate(() => [...document.querySelectorAll(".shell-v2-right-actions, .shell-v2-right-actions button")].map(e => { const r = e.getBoundingClientRect(); return [e.tagName, Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]; })))}`);
+          for (let i = 0; i < await buttons.count(); i++) assert.ok(await inside(page, buttons.nth(i)), `${where}: answer ${i} inside the list (${JSON.stringify(await buttons.nth(i).boundingBox())} vs ${JSON.stringify(body)})`);
+          const composer = await page.locator(".shell-v2-right-stack .composer-row textarea").boundingBox();
+          const tl = await page.locator(".shell-v2-right-stack .timeline").boundingBox();
+          assert.ok(composer && composer.y + composer.height <= height, `${where}: composer on screen`);
+          assert.ok(tl.height >= 120, `${where}: transcript ${tl.height}px ${JSON.stringify(await page.evaluate(() => [...document.querySelectorAll(".shell-v2-right-stack, .shell-v2-right-toggle, .shell-v2-right-panels, .shell-v2-right-panels > section, .shell-v2-right-panels > section > .shell-v2-right-disclosure-body, .shell-v2-right-decision")].map(e => [e.getAttribute("aria-label") || e.className.slice(0,30), Math.round(e.getBoundingClientRect().top), Math.round(e.getBoundingClientRect().height)])))}`);
+          const more = page.getByTestId("needs-you-more-below");
+          if (many && await more.count()) {
+            const m = await more.boundingBox();
+            assert.ok(m.y >= body.y + body.height - 1, `${where}: count line under the list, not over it`);
+            const clash = await page.evaluate(() => { const el = document.querySelector('[data-testid="needs-you-more-below"]'), r = el.getBoundingClientRect();
+              return [[.5, .5], [0, 0], [1, 0], [0, 1], [1, 1]].map(([a, b]) => document.elementFromPoint(r.left + 4 + (r.width - 8) * a, r.top + 3 + (r.height - 6) * b))
+                .filter(hit => !hit || !(el === hit || el.contains(hit))).length; });
+            assert.equal(clash, 0, `${where}: count line is not covered, and covers nothing`);
+            const list = await page.evaluate(() => { const l = document.querySelector('section[aria-label="Needs you"] > .shell-v2-right-disclosure-body').getBoundingClientRect(), p = document.querySelector('[data-testid="needs-you-more-below"]').getBoundingClientRect();
+              return p.top >= l.bottom - 1 && p.height <= 40; });
+            assert.ok(list, `${where}: count line is one line under the list`);
+          }
+          const marker = await first.locator(".shell-v2-right-fold").evaluate(el => ({ open: el.getAttribute("aria-expanded"), mark: getComputedStyle(el.querySelector(".shell-v2-right-chevron"), "::before").content }));
+          assert.deepEqual(marker, { open: "true", mark: '"▾"' }, `${where}: open row marker`);
+          if (many) {
+            await first.locator(".shell-v2-right-fold").click();
+            assert.equal(await first.locator(".shell-v2-right-fold").evaluate(el => getComputedStyle(el.querySelector(".shell-v2-right-chevron"), "::before").content), '"▸"');
+          }
+        }
+      }
+    });
+
+    await t.test("rework 2: Build flow tiles show their own decision title", async () => {
+      const page = await open(openPage, baseUrl, { items: mk(3), viewport: { width: 1440, height: 900 } });
+      const tiles = page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-gated").locator("strong");
+      await tiles.first().waitFor();
+      const got = await tiles.evaluateAll(els => els.map(e => [e.textContent, e.getAttribute("title"), getComputedStyle(e).textOverflow]));
+      assert.deepEqual(got.map(g => g[0]).sort(), [0, 1, 2].map(i => `Decision number ${i}: which way do we go?`));
+      for (const g of got) assert.deepEqual([g[1], g[2]], [g[0], "ellipsis"]);
     });
   });
 });

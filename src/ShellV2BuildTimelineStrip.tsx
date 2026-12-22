@@ -10,7 +10,7 @@ import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
-/** Gated nodes the rail's Needs you already lists (decisions, blocked promises, proposals): the strip says "Needs you", never the ask. */
+/** Gated nodes the rail's Needs you already lists (decisions, blocked promises, proposals): their tiles open the rail row. */
 const railOwnsNode = (node: BuildFlowNode) => /^(decision|blocked|proposal):/.test(node.id);
 
 export type BuildFlowState = "active" | "queued" | "gated";
@@ -315,8 +315,7 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
         }
         const { node } = tile;
         const rail = railOwnsNode(node);
-        const title = rail ? "Needs you" : node.title;
-        return <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
+                return <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
         <button type="button" title={rail ? `${node.laneName} · ${node.title} — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
           aria-label={rail ? `${node.laneName} · ${node.title} · Gated — open in the right rail`
             : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
@@ -324,7 +323,7 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
           {node.state === "gated" ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">
             <span className="shell-v2-build-node-lane">{node.laneName}</span>
-            <strong>{title}</strong>
+            <strong title={node.title}>{node.title}</strong>
           </span>
           <span className="shell-v2-build-node-state">{node.label}</span>
         </button>

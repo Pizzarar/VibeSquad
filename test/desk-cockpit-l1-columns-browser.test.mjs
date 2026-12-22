@@ -121,12 +121,14 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
         if (name === "build") {
           const strip = page.getByTestId("shell-v2-build-timeline");
           await strip.waitFor();
-          assert.equal(await strip.getByText("Needs you", { exact: true }).count(), 2, "strip shows a generic Needs you label per gated Decision Desk item");
-          assert.equal(await strip.getByText(chatAsk).count() + await strip.getByText(items[0].ask).count(), 0, "strip does not repeat the asks");
+          assert.equal(await strip.getByText("Needs you", { exact: true }).count(), 0, "no generic Needs you label on the tiles");
+          assert.equal(await strip.getByText(items[0].ask, { exact: true }).count() + await strip.getByText(items[1].ask, { exact: true }).count(), 2, "each gated Decision Desk tile shows its own ask");
+          assert.equal(await strip.getByText(chatAsk).count(), 0, "chat decisions have no strip tile");
         }
         for (const ask of [chatAsk, items[0].ask, items[1].ask]) {
           const n = await page.getByText(ask, { exact: true }).evaluateAll(els => els.filter(e => e.getClientRects().length).length);
-          assert.equal(n, 1, `${name}: "${ask}" shown ${n} times`);
+          const tile = name === "build" && ask !== chatAsk ? 1 : 0; // the Build strip tile names its decision; the rail row is the other
+          assert.equal(n, 1 + tile, `${name}: "${ask}" shown ${n} times`);
         }
         if (name === "build") assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);
         // Follow output is in view and clickable without scrolling the rail; it never covers the last message.
