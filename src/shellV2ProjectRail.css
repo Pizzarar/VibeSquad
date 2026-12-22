@@ -386,7 +386,7 @@ html[data-vibe="boring"] .shell-v2-rail-gear:focus-visible { outline: 2px solid 
 html[data-vibe="boring"] .shell-v2-rail-plus-menu {
   position: absolute;
   z-index: 5;
-  inset: auto auto 0 calc(100% + 8px);
+  inset: 0 auto auto calc(100% + 8px);
   display: grid;
   gap: 2px;
   width: 210px;
@@ -415,3 +415,44 @@ html[data-vibe="boring"] .shell-v2-rail-plus-menu button:focus-visible { outline
 
 /* Cached "building" with the runner link not up: no mint dot, only a hollow marker (last known). */
 .shell-v2-project-rail button[data-state="stale"] .shell-v2-rail-dot { background: transparent; box-shadow: inset 0 0 0 1px var(--rail-muted); }
+
+/* Cockpit rail (mock polish): compact round initials badges, Discord-style, no labels. Names stay in aria-label/title. */
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] { gap: 10px; padding-top: 10px; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-projects { gap: 10px; padding-block: 4px; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-projects button {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+}
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-projects .shell-v2-rail-action { display: none; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-name,
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-state,
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-working-label { display: none; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-icon-wrap { margin: 0; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-icon,
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-initial {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-icon { background: none; border-width: 1px; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-initial {
+  font-size: 15px;
+  font-weight: 750;
+  letter-spacing: 0;
+}
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-projects button[aria-current="true"] {
+  background: none;
+  border-color: transparent;
+  box-shadow: 0 0 0 2px var(--rail-mint);
+}
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-dot { bottom: 1px; right: 1px; width: 10px; height: 10px; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-badge { top: -5px; inset-inline-end: -6px; }
+html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-folder-tile { border-radius: 50%; }
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus summary,
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-gear { width: 40px; height: 40px; border-radius: 50%; }
+/* The open + menu must paint above the station frame to its right. */
+html[data-vibe="boring"] .shell-v2-rail-slot:has(.shell-v2-rail-plus[open]) { position: relative; z-index: 30; }

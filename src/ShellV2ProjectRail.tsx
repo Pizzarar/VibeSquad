@@ -8,6 +8,7 @@ import { useTheme } from "./useBotFace";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
 import { nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
+import { railInitials } from "./shellV2RailInitials";
 import { UtilityIcon } from "./utilityIcons";
 import "./shellV2ProjectRail.css";
 
@@ -221,7 +222,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
     const state = live.state;
     const railRunning = project.state === "asleep" ? 0 : project.running;
     const color = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(project.color) ? project.color : "#b9a2ff";
-    const mark = marks.get(id.toLowerCase());
+    const mark = cockpit ? undefined : marks.get(id.toLowerCase());
     const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
     const status = live.text[0].toUpperCase() + live.text.slice(1);
     const title = `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
@@ -262,8 +263,9 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           <span className="shell-v2-rail-icon-wrap" aria-hidden="true">
             <span className="shell-v2-rail-icon" style={{ color }}>
               {mark ? <RailMark rows={mark} color={color} size={26} /> :
-                <span className="shell-v2-rail-initial" style={{ backgroundColor: color, color: inkFor(color) }}>
-                  {initials(name)}
+                <span className="shell-v2-rail-initial" data-testid={cockpit ? "rail-initials" : undefined}
+                  style={{ backgroundColor: color, color: inkFor(color) }}>
+                  {cockpit ? railInitials(name) : initials(name)}
                 </span>}
             </span>
             <span className="shell-v2-rail-dot" />
@@ -283,11 +285,13 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   return (
     <nav className="shell-v2-project-rail" aria-label="Projects" data-variant={variant}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(null); }}>
-      <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="var(--rail-accent)" size={32} /></span>
+      {!cockpit && <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="var(--rail-accent)" size={32} /></span>}
       <div className="shell-v2-rail-scroll" data-more-below={moreBelow || undefined}>
         <div className="shell-v2-rail-projects" ref={list}>
           {topLevel.map(renderProject)}
           {groups.map(({ folder, members }) => {
+            // Cockpit: an empty Sleep folder is just clutter; the + menu still sleeps a project.
+            if (cockpit && folder.asleep && members.length === 0) return null;
             const closed = isCollapsed(folder.name);
             const count = members.length;
             const attention = !folder.asleep && members.some(project => project.needsYou || project.state === "on hold");

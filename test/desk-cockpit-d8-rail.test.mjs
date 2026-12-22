@@ -110,10 +110,10 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await site.locator(".shell-v2-rail-badge").count(), 0);
     assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).filter), "saturate(0.25)");
 
-    const fallback = rail.getByRole("button", { name: /^Escape From The Workshop/ }).locator(".shell-v2-rail-icon").getByText("E", { exact: true });
+    const fallback = rail.getByRole("button", { name: /^Escape From The Workshop/ }).locator(".shell-v2-rail-icon").getByText("EF", { exact: true });
     assert.ok(await fallback.isVisible(), "an unmarked project must paint its fallback initial");
     assert.equal(await fallback.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(100, 95, 206)");
-    const missingColor = rail.getByRole("button", { name: /^Project 1,/ }).getByText("P", { exact: true });
+    const missingColor = rail.getByRole("button", { name: /^Project 1,/ }).getByText("P1", { exact: true });
     assert.equal(await missingColor.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(185, 162, 255)");
 
     // B1/B6: no Decide link in the cockpit rail and no Decide button in the cockpit header; the per-project badges carry the counts.
@@ -124,6 +124,12 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "cockpit header has no Decide button (B6)");
     const badgeTotal = (await rail.locator(".shell-v2-rail-badge").allInnerTexts()).reduce((sum, text) => sum + Number(text), 0);
     assert.equal(badgeTotal, mainCount + 2, "per-project rail badges sum to the whole Needs-you count");
+    // Compact round badges carry two-letter initials; the project name stays in the accessible name.
+    const vsBadge = rail.locator('[data-rail-project="vibesquad"] [data-testid="rail-initials"]');
+    assert.equal((await vsBadge.textContent())?.trim(), "VS");
+    assert.equal(await vsBadge.evaluate(el => getComputedStyle(el.closest("button")).borderRadius), "50%");
+    assert.equal(await rail.locator(".shell-v2-rail-logo").count(), 0, "no VibeSquad logo tile in the cockpit rail");
+    assert.equal(await page.getByRole("button", { name: "Settings", exact: true }).count(), 1, "exactly one Settings in the cockpit DOM");
     const gear = rail.getByRole("button", { name: "Settings", exact: true });
     assert.equal(await gear.count(), 1, "exactly one Settings control in the rail");
     assert.equal(await gear.getAttribute("title"), "Settings");
@@ -159,7 +165,7 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     await plus.press("Enter");
     await hint.dispatchEvent("pointerdown");
     assert.ok(await hint.isVisible(), "pressing inside the menu keeps it open");
-    await rail.locator(".shell-v2-rail-logo").dispatchEvent("pointerdown");
+    await page.locator("body").dispatchEvent("pointerdown");
     assert.equal(await hint.isVisible(), false);
 
     const shots = process.env.VS_TEST_RAIL_SHOTS;
@@ -176,16 +182,17 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
       .evaluateAll(nodes => nodes.map(node => {
         const { width, height, borderRadius } = getComputedStyle(node);
         return [width, height, borderRadius];
-      })), [["36px", "36px", "7px"], ["11px", "11px", "50%"], ["17px", "17px", "9px"]]);
-    assert.equal(await slime.evaluate(el => getComputedStyle(el).borderRadius), "6px");
+      })), [["44px", "44px", "50%"], ["10px", "10px", "50%"], ["17px", "17px", "9px"]]);
+    assert.equal(await slime.evaluate(el => getComputedStyle(el).borderRadius), "50%");
     assert.equal(await slime.locator(".shell-v2-rail-name").textContent(), "SlimeDrift");
     assert.match(await slime.getAttribute("title"), /^SlimeDrift \(Godot\): .+, 2 need you$/);
     assert.equal(await site.getAttribute("title"), "Studio site: Asleep");
     const longName = rail.getByRole("button", { name: /^Escape From The Workshop/ });
     assert.match(await longName.getAttribute("title"), /^Escape From The Workshop:/);
     assert.equal(await longName.locator(".shell-v2-rail-name").evaluate(el => getComputedStyle(el).webkitLineClamp), "2");
+    assert.equal(await longName.locator(".shell-v2-rail-name").evaluate(el => getComputedStyle(el).display), "none", "cockpit badges carry no text label; the name is in title/aria-label");
     assert.deepEqual(await rail.locator(".shell-v2-rail-name").evaluateAll(labels =>
-      labels.filter(label => {
+      labels.filter(label => getComputedStyle(label).display !== "none").filter(label => {
         const box = label.getBoundingClientRect();
         const button = label.closest("button").getBoundingClientRect();
         return box.left < button.left || box.right > button.right || getComputedStyle(label).overflow !== "hidden";
@@ -317,9 +324,9 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     const site = rail.getByRole("button", { name: /^Studio site, 1 need you, asleep$/ });
     await site.waitFor();
     const initial = rail.locator('[data-rail-project="escape"] .shell-v2-rail-initial');
-    assert.equal(await initial.textContent(), "E");
+    assert.equal(await initial.textContent(), "EF");
     assert.match(await initial.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
-    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(95, 255, 208\).*inset|inset.*rgb\(95, 255, 208\)/);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(95, 255, 208\)/);
     assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(42, 47, 78)");
     const activeIcon = active.locator(".shell-v2-rail-icon");
     assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");
@@ -343,10 +350,8 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     assert.deepEqual(await plus.evaluate(el => {
       const style = getComputedStyle(el);
       return [style.borderTopStyle, style.borderTopColor, style.color, style.width];
-    }), ["dashed", "rgb(46, 52, 84)", "rgb(166, 173, 210)", "44px"]);
-    const logoPaths = rail.locator(".shell-v2-rail-logo path");
-    assert.deepEqual(await logoPaths.evaluateAll(nodes => nodes.slice(0, 2).map(node => getComputedStyle(node).fill)),
-      ["rgb(185, 162, 255)", "rgb(244, 240, 255)"]);
+    }), ["dashed", "rgb(46, 52, 84)", "rgb(166, 173, 210)", "40px"]);
+    assert.equal(await rail.locator(".shell-v2-rail-logo").count(), 0, "cockpit rail has no logo tile");
 
     const shots = process.env.VS_TEST_RAIL_SHOTS;
     if (shots) {
@@ -370,12 +375,10 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     assert.deepEqual(await plus.evaluate(el => {
       const style = getComputedStyle(el);
       return [style.borderTopStyle, style.borderTopColor, style.color, style.width];
-    }), ["dashed", "rgb(189, 184, 214)", "rgb(87, 84, 124)", "44px"]);
+    }), ["dashed", "rgb(189, 184, 214)", "rgb(87, 84, 124)", "40px"]);
     assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(0, 138, 104\)/);
     assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(227, 223, 244)");
     assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");
-    assert.deepEqual(await logoPaths.evaluateAll(nodes => nodes.slice(0, 2).map(node => getComputedStyle(node).fill)),
-      ["rgb(91, 63, 196)", "rgb(18, 16, 31)"]);
     assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");
     if (shots) {
       await page.screenshot({ path: join(shots, "cockpit-light-2560x1369.png"), animations: "disabled" });
