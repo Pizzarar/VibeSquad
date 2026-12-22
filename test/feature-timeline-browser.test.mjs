@@ -23,7 +23,7 @@ const WORK = [
   { workId: "w-quiet", project: "vibesquad", lane: "desk", state: "active", nextAction: "quiet-fold-rule", dispatch: { attempts: [{ agentId: "rn-run1" }] } },
   { workId: "w-held", project: "vibesquad", lane: "art", state: "blocked", nextAction: "Palette swap", blockReason: "PROMISE_UNAUTHORIZED" },
 ];
-const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list", state: "ready" }, { id: "unit-b", goal: "Ideas footer polish", state: "ready" }] };
+const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list", status: "todo" }, { id: "unit-b", goal: "Ideas footer polish", state: "ready" }] };
 const PROPOSALS = [{ id: "prop-1", teamId: "vibesquad", title: "Lane-free detail pane", status: "pending", createdAt: new Date(NOW - 3600_000).toISOString() }];
 
 async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true, promises = [], work = [], find = [] }, body) {
@@ -97,6 +97,8 @@ test("rows, tiles, Coming list (count = rows), Quiet expand, keyboard, Ideas foo
     assert.ok(n >= 2, `coming rows ${n}`);
     assert.equal((await tile.locator("b").innerText()).trim(), String(n), "tile count = rows");
     assert.equal(await fx.locator("ol.fx-coming").count(), 1, "ordered list");
+    // Raw lane status never reaches the owner: these units carry the default "todo", which shows no word at all.
+    for (const text of await rows.allInnerTexts()) assert.doesNotMatch(text, /\btodo\b|\bqueued\b|\bready\b/i, `raw status in "${text}"`);
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/test-1440-light-coming.png` });
     await page.keyboard.press("Enter");
     assert.equal(await fx.getByTestId("fx-tile-now").getAttribute("aria-pressed"), "true", "second press goes back to Now");

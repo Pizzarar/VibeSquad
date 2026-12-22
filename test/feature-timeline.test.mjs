@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFeatureTimeline, featureName, managedWorktree, DONE_WINDOW, NO_REASON } from "../src/featureTimelineLogic.ts";
+import { buildFeatureTimeline, comingStateLabel, featureName, managedWorktree, DONE_WINDOW, NO_REASON } from "../src/featureTimelineLogic.ts";
 
 const P = "site";
 const NOW = 2_000_000_000_000;
@@ -351,4 +351,11 @@ test("running laneNext units: not coming, no invented row, name a running row by
   assert.equal(none.shown.length + none.quiet.length, 0);
   const named = run(status({ laneNext: ln }), [view([{ lane: L("a"), members: [member(agent("w1", { labels: { unit: "u-run" } }))] }])]);
   assert.deepEqual([named.shown[0].name, named.shown[0].nameSource], ["Running goal", "unit"]);
+});
+
+test("coming state: plain words only, never the raw lane status", () => {
+  for (const raw of ["todo", "TODO", "queued", "ready", "proposed", "awaiting-start", "", undefined, "weird_enum"]) assert.equal(comingStateLabel(raw), "", String(raw));
+  assert.equal(comingStateLabel("blocked"), "Blocked");
+  assert.equal(comingStateLabel("evidence-ready"), "Ready for review");
+  assert.equal(comingStateLabel(" In-Progress "), "Started");
 });

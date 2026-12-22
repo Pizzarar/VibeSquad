@@ -3,7 +3,7 @@
 // a needs-you row jumps to the answerable copy that is already on the page (right stack or Decision desk).
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { UnknownNote } from "./WorkingSignal";
-import type { ComingRow, FeatureRow, FeatureTimeline } from "./featureTimelineLogic";
+import { comingStateLabel, type ComingRow, type FeatureRow, type FeatureTimeline } from "./featureTimelineLogic";
 import type { WorkState } from "./quietFold";
 import { explainCode } from "./timelineBoardLogic";
 import { dismissLocal, isLocallyHidden, subscribeAttentionLocal } from "./attentionLocal";
@@ -250,7 +250,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           <span className="fx-num" aria-hidden="true">{i + 1}</span>
           <span className="fx-cname">{c.name}</span>
           <em className="fx-src">{SOURCE_LABEL[c.source]}</em>
-          {c.awaitingOwnerOk ? <span className="fx-await" data-testid="fx-await">waiting for your OK</span> : c.state ? <small>{c.state}</small> : null}
+          {c.awaitingOwnerOk ? <span className="fx-await" data-testid="fx-await">waiting for your OK</span> : comingStateLabel(c.state) ? <small data-testid="fx-cstate">{comingStateLabel(c.state)}</small> : null}
         </li>)}
       </ol>{approvedGroup}</>;
     }

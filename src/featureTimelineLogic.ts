@@ -29,6 +29,15 @@ export type FeatureRow = {
   stopped: boolean;
 };
 export type ComingRow = { key: string; name: string; source: "promise" | "work" | "proposal" | "laneNext"; state: string; awaitingOwnerOk: boolean; laneId: string };
+/** Plain words for a Coming row's recorded state. Every Coming row is not started yet, so "todo", "queued" and the like add nothing and
+ *  show no word; a state not listed here shows nothing rather than a raw value. */
+const COMING_STATE_LABEL: Record<string, string> = {
+  blocked: "Blocked", held: "On hold", parked: "Parked", "evidence-ready": "Ready for review", review: "In review",
+  "in-review": "In review", "in-progress": "Started", started: "Started",
+};
+export function comingStateLabel(state: string | undefined): string {
+  return COMING_STATE_LABEL[(state ?? "").trim().toLowerCase()] ?? "";
+}
 export type FeatureTimeline = {
   known: boolean;
   shown: FeatureRow[]; quiet: FeatureRow[]; coming: ComingRow[];
