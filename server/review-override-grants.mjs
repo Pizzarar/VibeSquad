@@ -45,7 +45,9 @@ function readGrant(file) {
   }
 }
 
-/** Drops expired grants and old used markers. Never throws. */
+/** Drops expired grants and old used markers. Never throws.
+ * @param {string} team
+ * @param {{ now?: number, homeDir?: string }} [opts] */
 export function pruneGrants(team, { now = Date.now(), homeDir } = {}) {
   const dir = grantDir(team, homeDir);
   let names;
@@ -65,7 +67,10 @@ export function pruneGrants(team, { now = Date.now(), homeDir } = {}) {
   }
 }
 
-/** The live (unexpired, unused) grant for a card, or null. */
+/** The live (unexpired, unused) grant for a card, or null.
+ * @param {string} team
+ * @param {string} cardId
+ * @param {{ now?: number, homeDir?: string }} [opts] */
 export function activeGrantForCard(team, cardId, { now = Date.now(), homeDir } = {}) {
   const dir = grantDir(team, homeDir);
   let names;
@@ -81,6 +86,7 @@ export function activeGrantForCard(team, cardId, { now = Date.now(), homeDir } =
 /**
  * Mints a grant for one card. Re-minting for a card that already holds a live grant returns that grant (a double click or a
  * retry after a failed delivery never opens a second window). Sync end to end, so one server process cannot interleave two mints.
+ * @param {{ team?: string, lane?: string, caller?: string, cardId?: string, issuer?: string, now?: number, homeDir?: string }} [opts]
  */
 export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = Date.now(), homeDir } = {}) {
   if (!team || !lane || !cardId) throw new Error("a grant needs a team, lane and card id");
@@ -107,6 +113,8 @@ export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = 
 /**
  * Redeems `grant:<id>` for one capped Review. Returns { ok: true, grant } or { ok: false, reason }. A caller or lane mismatch
  * or an expired grant is refused without consuming it (another agent cannot burn the owner's grant).
+ * @param {{ team?: string, ref?: string, caller?: string, lane?: string, now?: number, homeDir?: string }} [opts]
+ * @returns {{ ok: true, grant: any } | { ok: false, reason: string }}
  */
 export function consumeGrant({ team, ref, caller, lane, now = Date.now(), homeDir } = {}) {
   const id = parseGrantRef(ref);
