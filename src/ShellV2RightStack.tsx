@@ -420,7 +420,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const extraTip = otherCards.length ? ` plus ${otherCards.length} more Needs you row${otherCards.length === 1 ? "" : "s"} (attention, blocked, proposals)` : "";
   const showNeeds = needsOpen ?? (decisionCount > 0 || !!sweepResult || !!catchUpResult);
   // Cockpit: no asks anywhere means no Needs-you column, only the header chip.
-  const collapsed = cockpit === true && decisionCount === 0 && !refreshError && !zeroOpen;
+  const collapsed = cockpit === true && decisionCount === 0 && !refreshError && !zeroOpen && !sweepResult && !catchUpResult; // an owner action's outcome outlives its row, so the column stays until it is closed
   useEffect(() => {
     if (!cockpit || !canDecide) return publishNeedsChip(null);
     publishNeedsChip({ count: decisionCount, hidden: scopeAll ? 0 : hiddenAsks });
@@ -433,7 +433,10 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     return () => publishRailNeeds(null);
   }, [canDecide, projectId, decisionCount]);
   useEffect(() => {
-    const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); if (decisionCount === 0 && hiddenAsks === 0) { setZeroOpen(true); setMoreOpen(true); } };
+    const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); if (decisionCount === 0 && hiddenAsks === 0) { setZeroOpen(true); setMoreOpen(true); }
+      // The chip revealed the rail: focus lands on the Needs you header (the keyboard owner is not left on a button that has just moved the view).
+      requestAnimationFrame(() => requestAnimationFrame(() => stack.current?.querySelector<HTMLElement>('section[aria-label="Needs you"] .shell-v2-right-disclosure')?.focus({ preventScroll: true })));
+    };
     window.addEventListener(NEEDS_CHIP_OPEN_EVENT, open);
     return () => window.removeEventListener(NEEDS_CHIP_OPEN_EVENT, open);
   }, [hiddenAsks, decisionCount]);
