@@ -28,20 +28,39 @@ export const getDecisionDrafts = (): DraftState => draftState;
 export function useDecisionDrafts(): DraftState {
   return useSyncExternalStore(subscribeDrafts, getDecisionDrafts, getDecisionDrafts);
 }
-/** Change drafts; asks in a send are left as they are. */
-export function updateDecisionDrafts(fn: (cur: Readonly<Record<string, StagedChoice>>) => Record<string, StagedChoice>): void {
-  const next = { ...fn(draftState.drafts) };
+/**
+ * Change drafts; asks in a send are left as they are. Returns the ids whose edit was refused because the ask is locked,
+ * so a caller never loses typed text silently: every UI path must disable an ask's inputs while `locked` has it.
+ */
+export function updateDecisionDrafts(
+  fn: (cur: Readonly<Record<string, StagedChoice>>) => Record<string, StagedChoice>,
+  opts: { auto?: boolean } = {},
+): string[] {
+  const prev = draftState.drafts;
+  const next = { ...fn(prev) };
+  const refused: string[] = [];
   for (const id of draftState.locked) {
-    if (draftState.drafts[id]) next[id] = draftState.drafts[id];
+    if (next[id] !== prev[id]) refused.push(id);
+    if (prev[id]) next[id] = prev[id];
     else delete next[id];
   }
+  // Which drafts the app staged itself (auto leans) vs the owner: a changed value takes the origin of this update.
+  for (const id of new Set([...Object.keys(prev), ...Object.keys(next)])) {
+    if (next[id] === prev[id]) continue;
+    if (opts.auto && next[id]) autoDrafts.add(id);
+    else autoDrafts.delete(id);
+  }
   setDraftState({ drafts: next });
+  return refused;
 }
+/** Drafts the app staged by itself (the auto lean) and the owner has not touched since. */
+const autoDrafts = new Set<string>();
+export const isAutoDraft = (id: string) => autoDrafts.has(id);
 /** Drop drafts once their answers landed (or the ask closed). */
 export function clearDecisionDrafts(ids: Iterable<string>): void {
   const next = { ...draftState.drafts };
   let changed = false;
-  for (const id of ids) if (id in next) { delete next[id]; changed = true; }
+  for (const id of ids) { orphaned.delete(id); autoDrafts.delete(id); if (id in next) { delete next[id]; changed = true; } }
   if (changed) setDraftState({ drafts: next });
 }
 /** Claim asks for a send; false (nothing claimed) if any is already being sent elsewhere. */
@@ -55,10 +74,44 @@ export function unlockDecisionAsks(ids: Iterable<string>): void {
   for (const id of ids) next.delete(id);
   setDraftState({ locked: next });
 }
-/** Drafts for asks no longer open are dropped after a good load (an ask that closes takes its draft with it). */
-export function pruneDecisionDrafts(openIds: ReadonlySet<string>): void {
-  const gone = Object.keys(draftState.drafts).filter((id) => !openIds.has(id) && !draftState.locked.has(id));
-  if (gone.length) clearDecisionDrafts(gone);
+/** Typed text a draft holds (a reply, or the note on a pick); "" for a plain pick or a dismiss. */
+export function draftTypedText(d: StagedChoice | undefined): string {
+  return d && "text" in d && typeof d.text === "string" ? d.text.trim() : "";
+}
+/** Asks whose typed draft outlived the ask (kept, with a notice). Cleared when the ask comes back. */
+const orphaned = new Set<string>();
+const goneNoticeId = (id: string) => `gone:${id}`;
+/** "No longer open" notice for a draft whose ask left the feed (the feed does not say it was answered, so this never does). */
+export function goneDraftText(ask: string, answer: string, typed: boolean): string {
+  return typed
+    ? `No longer open, your draft is kept here: ${ask} · ${answer}`
+    : `No longer open, your pick was dropped: ${ask} · ${answer}`;
+}
+/**
+ * After a good load: drafts for asks that left the feed. Never silent (H1): a draft holding typed text stays in the store
+ * (so it is back if the ask returns) and a notice shows the text with a Close; a pick with no text is dropped, and a
+ * notice says so. A lean the app staged by itself (never touched by the owner) is dropped without a notice. An ask in a send is left alone (its send clears it). `describe` gives the ask and the answer wording.
+ * An answer this app delivered clears its draft first (dispatchAnswerBatch), so it never reaches here.
+ */
+export function pruneDecisionDrafts(openIds: ReadonlySet<string>, describe?: (id: string, d: StagedChoice) => { ask: string; answer: string }): void {
+  for (const id of [...orphaned]) {
+    if (!openIds.has(id)) continue;
+    orphaned.delete(id);
+    const n = notices.find((x) => x.id === goneNoticeId(id));
+    if (n) dismissAnswerNotice(n.key);
+  }
+  const gone = Object.keys(draftState.drafts).filter((id) => !openIds.has(id) && !draftState.locked.has(id) && !orphaned.has(id));
+  const drop: string[] = [];
+  for (const id of gone) {
+    const d = draftState.drafts[id];
+    const typed = draftTypedText(d);
+    if (!typed && autoDrafts.has(id)) { drop.push(id); continue; }
+    const what = describe?.(id, d) ?? { ask: id, answer: typed || d.choice };
+    if (typed) orphaned.add(id);
+    else drop.push(id);
+    pushAnswerNotice(goneNoticeId(id), goneDraftText(what.ask, what.answer, Boolean(typed)));
+  }
+  if (drop.length) clearDecisionDrafts(drop);
 }
 
 // ---- One answerable copy per ask --------------------------------------------------------------------------------------
@@ -126,14 +179,15 @@ export function useRegisterAnswerSurface(kind: AnswerSurfaceKind, active: boolea
 export function notSentText(ask: string, answer: string, reason?: string): string {
   return `Not sent, ${reason && reason !== "already answered" ? `already answered (${reason})` : "already answered"}: ${ask} · ${answer}`;
 }
-export type AnswerNotice = { key: number; id: string; text: string };
+/** `ok`: a confirmation ("Sent 1 answer: …"); `warn`: something the owner must see (not sent, no longer open). */
+export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn" };
 let notices: readonly AnswerNotice[] = [];
 let noticeSeq = 0;
 const noticeSubs = new Set<() => void>();
 const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
-/** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. */
-export function pushAnswerNotice(id: string, text: string): void {
-  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text }]);
+/** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
+export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn"): void {
+  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone }]);
 }
 export function dismissAnswerNotice(key: number): void {
   setNotices(notices.filter((n) => n.key !== key));
@@ -149,4 +203,6 @@ export function resetDecisionDraftsForTest(): void {
   ownerSnapshot = new Map();
   noticeHost = null;
   notices = [];
+  orphaned.clear();
+  autoDrafts.clear();
 }
