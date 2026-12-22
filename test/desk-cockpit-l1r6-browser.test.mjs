@@ -20,11 +20,12 @@ const blocked = { workId: "gate-1", project: "vibesquad", lane: "release", state
 
 const hitCards = [0, 1].map(i => ({ id: "hit" + i, teamId: "vibesquad", intent: "apply", status: "open", source: "owner-playtest",
   createdAt: new Date(Date.now() - i * 3600e3).toISOString(), text: "owner\n" + ["Save button overlaps the footer", "Chat scroll jumps after sending"][i], telemetry: { buildId: "b-4c2e" + i } }));
-async function open(openPage, baseUrl, { items = [], withChat = false, work = [], viewport, url = "/?team=vibesquad&focus=1", scheme = "dark", bugs = "hits" }) {
+async function open(openPage, baseUrl, { items = [], withChat = false, work = [], viewport, url = "/?team=vibesquad&focus=1", scheme = "dark", bugs = "hits", ownBox = false }) {
   const { page } = await openPage({
     contextOptions: { viewport, colorScheme: scheme },
     initScript: `
       localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+      ${ownBox ? 'localStorage.setItem("vs.onechat.fold.f1", "0");' : ""} // the row's own reply box; the One Chat path: desk-onechat-fold-f1
       window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
         setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: [${JSON.stringify(agent)}] }); }, 0); } close() {} };
     `,
@@ -119,7 +120,7 @@ test("L1 r6: long answers with 12 decisions, reply beside options, Retry keeps t
     });
 
     await t.test("2: a decision with options also has a reply box and Send, sent as a custom answer", async () => {
-      const page = await open(openPage, baseUrl, { items: [optionsAnswer], viewport: { width: 1440, height: 900 } });
+      const page = await open(openPage, baseUrl, { items: [optionsAnswer], viewport: { width: 1440, height: 900 }, ownBox: true });
       const bodies = [];
       await page.route("**/__vibesquad/decisions/answer", async route => { bodies.push(route.request().postDataJSON()); await route.fulfill({ json: { ok: true, results: [{ id: "ny-opts", choice: "reply", status: "delivered" }] } }); });
       const row = page.locator('[data-need-id="ny-opts"]');
