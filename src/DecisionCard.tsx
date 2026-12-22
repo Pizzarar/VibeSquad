@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import { alternativeText, approvalText, chatDecisionStates, decisionFromEntries, type DecisionOffer } from "./decisionLogic";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
@@ -35,11 +36,13 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const [hidden, setHidden] = useState(() => isDecisionDismissed(offer.id));
   const [open, setOpen] = useState(false);
+  const [full, setFull] = useState(false); // touch has no title tooltip: tapping a pin's one-line question shows all of it
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   useEffect(() => {
     setHidden(isDecisionDismissed(offer.id));
     setOpen(false);
+    setFull(false);
     setErr("");
     setMissing("");
   }, [offer.id, dv]);
@@ -63,6 +66,15 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   };
   useEffect(() => { if (focusTick && applyId) revealApply(applyId); }, [focusTick]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => pendingFocus.current?.(), []);
+  // A short docked stack scrolls: bring the card whose options just opened into its view.
+  useLayoutEffect(() => {
+    const card = decisionRef.current;
+    const body = open && variant === "pin" ? card?.closest(".decision-sticky-body") : null;
+    if (card && body) {
+      const [c, b] = [card.getBoundingClientRect(), body.getBoundingClientRect()];
+      if (c.bottom > b.bottom || c.top < b.top) body.scrollTop += c.top - b.top;
+    }
+  }, [open, variant]);
   // Sticky mode keeps only the Apply slot in the transcript. After "Not now" the docked pin's Apply option reopens it through the same vs:reopen-apply event the promise fence uses (focusApplyControl).
   // The host is state, not a ref object: it unmounts while applyId is empty or the decision is answered, and the listener must follow the new node (idea-3257).
   const [reopenHost, setReopenHost] = useState<HTMLDivElement | null>(null);
@@ -99,7 +111,8 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const onOption = (text: string, send: () => void) => {
     const id = applyProposalIn(text);
     if (!id) { send(); return; }
-    if (variant === "pin") setOpen(false);
+    // Fold the options first: the transcript gets their height back, and the Apply control must be centered in that final layout (idea-3238).
+    if (variant === "pin") flushSync(() => setOpen(false));
     showApply(id);
   };
   const act = async (text: string) => {
@@ -158,9 +171,10 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   };
 
   return (
-    <section ref={decisionRef} className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
+    <section ref={decisionRef} className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}${full ? " dc-full" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
       {agent && !hasHeader && <AgentContextChip agent={agent} />}
-      <p className="dc-summary" data-testid="decision-summary" title={compactPin ? offer.summary : undefined}>{offer.summary}</p>
+      <p className="dc-summary" data-testid="decision-summary" title={compactPin ? offer.summary : undefined}
+        onClick={variant === "pin" ? () => setFull(v => !v) : undefined}>{offer.summary}</p>
       {!compactPin && offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
       {canAnswer && answerInRail && <div className="dc-actions">
         <a href="#shell-v2-overlord-chat" className="btn dc-primary" data-testid="decision-answer-in-rail"
@@ -169,8 +183,8 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
       {canAnswer && !answerInRail && <div className="dc-actions">
         {isAnswer ? (
           <>
-            <button type="button" className="btn dc-primary" title={offer.summary} onClick={answerInContext}>Answer in context</button>
-            <button type="button" className="btn ghost small" onClick={dismiss}>Dismiss</button>
+            <button type="button" className="btn dc-primary" title={offer.summary} onClick={answerInContext}>Answer<span className="dc-long"> in context</span></button>
+            <button type="button" className="btn ghost small dc-dismiss" aria-label="Dismiss" onClick={dismiss}><span className="dc-long">Dismiss</span></button>
           </>
         ) : <>
           <button type="button" className="btn dc-primary" data-testid="decision-do" title={`Do obvious fix: ${offer.action}`} disabled={busy} onClick={() => onOption(offer.action, () => void act(approvalText(offer)))}>
@@ -182,7 +196,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
             </button>
           )}
           <button type="button" className="btn ghost small dc-more" data-testid="decision-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-            {open ? "▴" : "▾"} Worse / other options ({offer.alternatives.length})
+            {open ? "▴" : "▾"} <span className="dc-long">Worse / other </span>options ({offer.alternatives.length})
           </button>
           {open && (
             <div className="dc-alts" data-testid="decision-alts">
@@ -244,7 +258,7 @@ export function DecisionStickyStack({ agentId, offers, focus }: {
   return <section className="decision-sticky-stack" data-testid="decision-sticky-stack" aria-label="Chat decisions">
     <button type="button" className="btn ghost decision-sticky-toggle" data-testid="decision-sticky-toggle"
       aria-expanded={open} aria-controls={bodyId} onClick={() => setCollapsed(open)}>
-      <span aria-hidden="true">{open ? "▾" : "▸"}</span> Decisions
+      <span aria-hidden="true">{open ? "▾" : "▸"}</span> <span className="dc-long">Decisions</span>
       <span className="badge" data-testid="decision-sticky-count">{offers.length}</span>
     </button>
     <div id={bodyId} className="decision-sticky-body" hidden={!open}>
