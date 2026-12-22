@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   acquireSweepLock, cwdHoldsWorktree, discoverSanctuaryRepos, holdAgentCwds,
-  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepMergedWorktrees,
+  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepMergedWorktrees, worktreeInUse,
 } from "./team-worktrees.mjs";
 import { assertManagedScratchPath, LOCAL_HOST, sweepScratch } from "./managed-scratch.mjs";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
@@ -84,6 +84,10 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
       const worktrees = sweepMergedWorktrees(repoRoot, {
         apply, only: matches, sanctuaryRoot: worktreeRoot, sizes: !apply, prune: false,
         liveCwds: roster.sweepLive, holdCwds: roster.hold, refreshHoldCwds, heartbeat: release?.beat,
+        // idea-3484 M2: idle workers no longer hold by roster cwd, so on apply keep a tree a live process sits in (a
+        // background shell) or with a git op under way. activityMs 0: the approval pins head/branch (approveRemoval), and the
+        // owner just reviewed the target, so recent git activity alone does not veto it.
+        inUseProbe: apply ? (p) => worktreeInUse(p, { activityMs: 0 }) : null,
         // This callback runs with the runner's create/unarchive lock held.
         approveRemoval: apply ? (wt) => {
           const current = listRepoWorktrees(repoRoot).find((entry) => entry.path === wt.path);

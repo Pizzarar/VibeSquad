@@ -1170,7 +1170,11 @@ function squashPatchMatch(repoRoot, head, ref, git, cache) {
   return false;
 }
 
-/** How long a recently archived run can hold its checkout. */
+/**
+ * How long a recently archived run can hold its checkout (idea-2682 follow-up window). For merged, clean worktrees the
+ * sweep deliberately overrides this with the shorter idea-3484 idle rule (SWEEP_IDLE_WORKER_MS, sweepLiveAgentCwds): a
+ * worker resumed after its tree was swept gets the graceful `worktree removed` refusal (410), not a broken run.
+ */
 export const ZERO_COMMIT_HOLD_MS = 24 * 60 * 60_000;
 
 function withinArchiveHold(agent, now, holdMs) {
@@ -1181,6 +1185,8 @@ function withinArchiveHold(agent, now, holdMs) {
 /**
  * CWDs held by live or resumable agents, including auto-archived workers during their follow-up window (idea-2682).
  * Lost agents still hold their CWD: the roster represents them as closed with `lost: true`.
+ * The worktree sweep uses sweepLiveAgentCwds instead: past SWEEP_IDLE_WORKER_MS an idle finished worker no longer holds a
+ * merged clean tree, even inside this follow-up window (idea-3484 overrides idea-2682 there on purpose; see ZERO_COMMIT_HOLD_MS).
  */
 export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   const out = [];
@@ -1224,6 +1230,7 @@ export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdle
   if (agent.archivedAt || agent.archived) {
     if (!isAutoArchivedWorker(agent)) return false;
   } else if (agent.status !== "idle") return false;
+  if (agent.bgHeld) return false; // idea-631: a background shell still runs in the park (review M2)
   if (agent.openToolSince || !Array.isArray(agent.pendingPermissions) || agent.pendingPermissions.length) return false;
   const times = [agent.lastActivityAt, agent.lastProgressAt, agent.lastPromptAt, agent.updatedAt, agent.archivedAt].map(stamp).filter(Number.isFinite);
   if (!times.length) return false;
@@ -1379,8 +1386,12 @@ export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIV
   return null;
 }
 
-/** Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock. */
-export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [] } = {}) {
+/**
+ * Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock.
+ * `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch and R1
+ * retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
+ */
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], pick = liveAgentCwds } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
@@ -1390,10 +1401,11 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [] } 
     if (!release) return { reason: "live-cwd-busy" };
     const agents = listRunnerAgentsSync({ env, requireComplete: true });
     const now = Date.now();
-    const cwds = liveAgentCwds(agents, { now });
+    const cwds = pick(agents, { now });
+    if (!Array.isArray(cwds)) throw new Error("live cwd picker returned no list");
     const invalidCwd = cwds.find((cwd) => !isAbsolute(cwd));
     if (invalidCwd) {
-      const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && liveAgentCwds([a], { now }).length);
+      const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && pick([a], { now }).length);
       throw new Error(`relative cwd in ${agent.id}.jsonl`);
     }
     if (![wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) return { release };
@@ -1622,9 +1634,9 @@ function buildOutputTarget(wtPath, rel) {
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
-  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null } = {},
+  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null, livePick } = {},
 ) {
-  const guard = lockUnusedWorktree(wtPath, { env });
+  const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
   try {
     try {
@@ -1890,6 +1902,8 @@ function stepGit(git, step, clock = Date.now) {
  *   prune          false skips repo-wide worktree metadata pruning after a scoped apply.
  *   inUseProbe     optional (wtPath) => reason | null (worktreeInUse): checked last before a removal (and before a would-remove);
  *                  a reason keeps the tree, a throw keeps it ("in-use-unknown").
+ *   removalLivePick (agents, { now }) => cwds: the roster rule lockUnusedWorktree applies under the runner lock at removal
+ *                  (default sweepLiveAgentCwds, idea-3484: idle finished workers do not hold). Pass one with the caller's idleMs.
  * Returns { repoRoot, apply, defaultBranch, refs, results }. Branch refs are never deleted.
  */
 export function sweepMergedWorktrees(
@@ -1915,6 +1929,7 @@ export function sweepMergedWorktrees(
     approveRemoval = null,
     prune = true,
     inUseProbe = null,
+    removalLivePick = (agents, { now: t }) => sweepLiveAgentCwds(agents, { now: t }),
   } = {},
 ) {
   const repoRootAbs = resolve(repoRoot);
@@ -2037,7 +2052,7 @@ export function sweepMergedWorktrees(
       // The removal itself uses plain git (its own timeout): a `git worktree remove` killed half way would leave a half-deleted
       // tree that reads dirty forever. The build-output delete and link walk stop at the step deadline (nothing removed then).
       const res = removeSweptWorktree(repoRoot, wt.path, {
-        git, buildOutput: dirt.buildOutput, deadline: step.deadline,
+        git, buildOutput: dirt.buildOutput, deadline: step.deadline, livePick: removalLivePick,
         approveRemoval: approveRemoval && (() => approveRemoval(wt)),
       });
       if (res.removed) {

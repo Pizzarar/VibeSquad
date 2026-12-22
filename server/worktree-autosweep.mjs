@@ -186,6 +186,7 @@ export const AUTOSWEEP_HEAVY = {
           // idea-2253: keep a tree a live process sits in, or with a git op under way / recent git activity, even with no
           // roster cwd there (a lead whose roster cwd is the main checkout merging in a merge worktree). Unknown keeps.
           inUseProbe: (p) => worktreeInUse(p, { now: Date.now(), activityMs: gitActivityMs }),
+          removalLivePick: (agents, { now: t }) => sweepLiveAgentCwds(agents, { now: t, idleMs }), // idea-3484 H1
         });
         for (const r of res.results) {
           const via = (heads.get(r.head) ?? names.get(r.branch) ?? "").slice(0, 8);

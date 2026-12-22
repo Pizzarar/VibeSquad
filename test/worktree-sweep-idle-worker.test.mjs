@@ -5,11 +5,13 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
+import { listRunnerAgentsSync } from "../server/backend/runner-backend.mjs";
+import { sweepOwnerProject } from "../server/owner-action-sweep.mjs";
 import { formatLandOrDrop, landOrDropReport, sweepMergedWorktrees, idleFinishedWorker, liveAgentCwds, SWEEP_IDLE_WORKER_MS, sweepIdleWorkerMs, sweepLiveAgentCwds, throttledSweepLiveCwds } from "../server/team-worktrees.mjs";
 
 const git = (args, cwd) =>
@@ -86,6 +88,31 @@ function agent(id, cwd, { role = "worker", profile = "Implement", status = "idle
   };
 }
 
+/**
+ * Review M1: lockUnusedWorktree re-reads the real runner home under the runner lock right before removal, so apply tests
+ * must put each roster record there as runner jsonl too (an empty runner home hid H1). Returns the folded roster
+ * (listRunnerAgentsSync), the same rows production reads. `bgHeld` adds a park-held event; `ts` stays the record's age.
+ */
+let rnSeq = 0;
+function writeRunnerRoster(t, records) {
+  const dir = join(process.env.VIBESQUAD_HOME, "runner", "agents");
+  const files = [];
+  for (const r of records) {
+    const id = `rn-3484${String(++rnSeq).padStart(8, "0")}`;
+    const at = Number.isFinite(Date.parse(r.lastActivityAt ?? "")) ? Date.parse(r.lastActivityAt) : Date.now(); // unknown age: newest (fail safe)
+    const events = [
+      { type: "created", provider: "claude", model: null, cwd: r.cwd, meta: { labels: r.labels ?? {} } },
+      { type: "status", status: r.status },
+      ...(r.bgHeld ? [{ type: "park-held" }] : []),
+    ];
+    const f = join(dir, `${id}.jsonl`);
+    writeFileSync(f, events.map((e, seq) => JSON.stringify({ seq, ts: at, ...e })).join("\n") + "\n");
+    files.push(f);
+  }
+  t.after(() => { for (const f of files) try { unlinkSync(f); } catch {} });
+  return listRunnerAgentsSync({ requireComplete: true });
+}
+
 test("idea-3484 rule: idle finished worker drops out; running / lead / Buddy / young / unknown / mid-tool stay live", () => {
   const o = { now: NOW, idleMs: 6 * H };
   assert.equal(idleFinishedWorker(agent("w", "/x"), o), true, "idle worker, last turn 10h ago");
@@ -113,6 +140,7 @@ test("idea-3484 rule: idle finished worker drops out; running / lead / Buddy / y
   assert.equal(idleFinishedWorker(agent("w", "/x"), { now: NOW, idleMs: null }), false, "rule off");
   assert.equal(idleFinishedWorker(agent("w", "/x"), { now: NOW, idleMs: NaN }), false, "bad config = rule off");
   assert.equal(idleFinishedWorker(null, o), false);
+  assert.equal(idleFinishedWorker(agent("g", "/x", { bgHeld: true }), o), false, "review M2: background shell holds the park = live");
 });
 
 test("idea-3484 config: VS_SWEEP_IDLE_WORKER_HOURS default 6h, hours, 0/garbage = off", () => {
@@ -166,6 +194,8 @@ test("idea-3484 auto-sweep backlog (apply): idle finished merged clean worker tr
     agent("a-unmerged", wt.unmerged, { now }),
     agent("a-proc", wt.proc, { now }),
   ];
+  const runner = writeRunnerRoster(t, roster);
+  assert.equal(runner.length, roster.length, "runner fixture folded");
   let shell = null;
   if (process.platform === "linux") {
     const { spawn } = await import("node:child_process");
@@ -173,7 +203,9 @@ test("idea-3484 auto-sweep backlog (apply): idle finished merged clean worker tr
     t.after(() => shell.kill());
     await new Promise((r) => setTimeout(r, 200));
   }
-  const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: 6 * H, listAgents: async () => roster, readRoster: () => roster, log: () => {} });
+  // Snapshot and re-read both come from the runner home, as in production (unknown-age rides the synthetic snapshot).
+  const snap = runner.map((a) => (a.cwd === wt.unknown ? roster.find((r) => r.cwd === wt.unknown) : a));
+  const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: 6 * H, listAgents: async () => snap, readRoster: (o) => listRunnerAgentsSync(o), log: () => {} });
   const by = byBranch(await sweep.backlog());
   assert.equal(by["u-idle"].action, "removed", JSON.stringify(by["u-idle"]));
   assert.ok(!existsSync(wt.idle) && branchExists(repo, "u-idle"), "tree gone, branch kept");
@@ -186,7 +218,7 @@ test("idea-3484 auto-sweep backlog (apply): idle finished merged clean worker tr
   // rule off (VS_SWEEP_IDLE_WORKER_HOURS=0 -> idleMs null): the same idle worker holds its tree again
   const again = mk("u-idle2");
   age(again);
-  const r2 = [agent("a-idle2", again, { now })];
+  const r2 = writeRunnerRoster(t, [agent("a-idle2", again, { now })]);
   const off = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: null, listAgents: async () => r2, readRoster: () => r2, log: () => {} });
   assert.equal(byBranch(await off.backlog())["u-idle2"].reason, "live-cwd");
 });
@@ -199,7 +231,7 @@ test("idea-3484 auto-sweep: a worker that wakes between the snapshot and the rem
   merge(repo, "u-wake");
   age(p);
   const snap = [agent("w", p, { now })];
-  const woke = [agent("w", p, { now, status: "running", ageMs: 0 })];
+  const woke = writeRunnerRoster(t, [agent("w", p, { now, status: "running", ageMs: 0 })]);
   const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: 6 * H, listAgents: async () => snap, readRoster: () => woke, log: () => {} });
   const r = byBranch(await sweep.backlog())["u-wake"];
   assert.equal(r.reason, "live-cwd", JSON.stringify(r));
@@ -249,4 +281,73 @@ test("idea-3484 land-or-drop: kept unmerged + dirty trees by lane with ahead / a
   for (const p of [un, dirty, orphan, done]) assert.ok(existsSync(p), "report removes nothing");
   assert.equal(git(["status", "--porcelain"], dirty), "M d.txt");
   assert.deepEqual(landOrDropReport(null, null), { total: 0, lanes: [] });
+});
+
+test("idea-3484 review H1 repro: real runner jsonl, idle worker 10h, merged clean tree, auto-sweep apply -> removed", async (t) => {
+  const { sanct, repo } = fixture(t, "vs-3484r-");
+  const p = addWorktree(repo, sanct, "u-idle");
+  commitFile(p, "b.txt", "b");
+  merge(repo, "u-idle");
+  age(p);
+  const roster = writeRunnerRoster(t, [agent("w", p, { now: Date.now() })]);
+  assert.equal(liveAgentCwds(roster).length, 1, "full live set still holds it (scratch, R1 retention)");
+  assert.equal(sweepLiveAgentCwds(roster).length, 0);
+  const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, listAgents: async () => listRunnerAgentsSync({ requireComplete: true }), readRoster: (o) => listRunnerAgentsSync(o), log: () => {} });
+  const r = byBranch(await sweep.backlog())["u-idle"];
+  assert.equal(r.action, "removed", JSON.stringify(r));
+  assert.ok(!existsSync(p) && branchExists(repo, "u-idle"));
+});
+
+test("idea-3484 review M2: idle worker with a background shell (park-held) keeps its tree on apply", async (t) => {
+  const { sanct, repo } = fixture(t, "vs-3484g-");
+  const p = addWorktree(repo, sanct, "u-bg");
+  commitFile(p, "b.txt", "b");
+  merge(repo, "u-bg");
+  age(p);
+  const roster = writeRunnerRoster(t, [agent("w", p, { now: Date.now(), bgHeld: true })]);
+  assert.equal(roster[0].bgHeld, true, "fold carries bgHeld");
+  const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: 6 * H, listAgents: async () => roster, readRoster: (o) => listRunnerAgentsSync(o), log: () => {} });
+  const r = byBranch(await sweep.backlog())["u-bg"];
+  assert.equal(r.reason, "live-cwd", JSON.stringify(r));
+  assert.ok(existsSync(p));
+});
+
+test("idea-3484 review M2: owner sweep card apply probes worktreeInUse (live process keeps), then removes the idle worker's tree", { skip: process.platform !== "linux" && "needs /proc" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "vs-3484o-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const saved = { w: process.env.VIBESQUAD_WORKTREES_DIR, s: process.env.VIBESQUAD_SCRATCH_DIR };
+  t.after(() => {
+    for (const [k, v] of [["VIBESQUAD_WORKTREES_DIR", saved.w], ["VIBESQUAD_SCRATCH_DIR", saved.s]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const worktrees = join(root, "worktrees");
+  process.env.VIBESQUAD_WORKTREES_DIR = worktrees;
+  process.env.VIBESQUAD_SCRATCH_DIR = join(root, "scratch");
+  const repo = join(root, "repo");
+  initRepo(repo);
+  mkdirSync(join(worktrees, "P"), { recursive: true });
+  const p = join(worktrees, "P", "u-card");
+  git(["worktree", "add", "-q", "-b", "u-card", p, "HEAD"], repo);
+  commitFile(p, "c.txt", "c");
+  git(["merge", "-q", "--ff-only", "u-card"], repo);
+  age(p);
+  writeRunnerRoster(t, [agent("w", p, { now: Date.now() })]);
+  const readRoster = (o) => listRunnerAgentsSync(o);
+  const preview = sweepOwnerProject({ project: "P", readRoster });
+  const targets = preview.targets.filter((x) => x.path === p);
+  assert.equal(targets.length, 1, JSON.stringify(preview));
+  const { spawn } = await import("node:child_process");
+  const shell = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: p, stdio: "ignore" });
+  t.after(() => shell.kill());
+  await new Promise((r) => setTimeout(r, 200));
+  const held = sweepOwnerProject({ project: "P", approved: targets, readRoster });
+  assert.deepEqual(held.outcomes.map(({ action, reason }) => [action, reason]), [["kept", "live-process"]]);
+  assert.ok(existsSync(p));
+  shell.kill();
+  await new Promise((r) => shell.once("exit", r));
+  const done = sweepOwnerProject({ project: "P", approved: targets, readRoster });
+  assert.deepEqual(done.outcomes.map(({ path, action }) => [path, action]), [[p, "removed"]], JSON.stringify(done));
+  assert.ok(!existsSync(p) && branchExists(repo, "u-card"));
 });
