@@ -1,9 +1,14 @@
 import { useState } from "react";
 import { bustUrl } from "./boringBusts";
 import { DEMO } from "./demoFlag";
+import { getDraft } from "./drafts";
+import { foldTarget, useFoldReady } from "./oneChatFoldReady";
+import { oneChatFoldOn, setOneChatRecipient } from "./oneChatPrefill";
+import { openOneChat } from "./openOneChat";
+import { oneChatOnScreen } from "./paletteOneChat";
 import { isLive, pinsForSquad } from "./pins";
 import { getPaseoState, sendMessage } from "./paseo";
-import { prefillOverlordChat } from "./prefillOverlordChat";
+import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { StationTab } from "./stations/catalog";
 import { StationConceptCard } from "./stations/StationConceptCard";
@@ -12,6 +17,7 @@ import type { StationDescriptor } from "./stations/types";
 import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
 
 const pending = new Set<string>();
+const LANE_ASK = "Review this part of the station and draft a Promise for owner approval before building.";
 
 export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle }: {
   tab: StationTab;
@@ -31,6 +37,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<{ text: string; error?: boolean }>();
   const readOnly = useLocalReadOnly();
+  const inChat = useFoldReady("f15", menu);
   const zones = skyZonesFor(view);
   const overlord = zones.overlord.member;
   const pins = view ? pinsForSquad(view).pinned : [];
@@ -49,8 +56,31 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     : lanes.find(lane => lane.id === tab.id)?.agent;
   const agentName = member && ("agent" in member ? member.agent.title : member.title);
 
-  async function send(agentId: string, text: string, success: string) {
-    const message = `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n\n${text}`;
+  const laneMessage = `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n\n${LANE_ASK}`;
+
+  /** One Chat fold F15 (docs/PLAN_DESK_ONECHAT_FOLD.md, flag vs.onechat.fold.f15): the lane gets the next One Chat send and the
+   *  station context waits in the draft. Flag off, or no One Chat composer: the old direct send. */
+  async function toLane(agentId: string, lane: string) {
+    if (oneChatFoldOn("f0") && oneChatFoldOn("f15") && oneChatOnScreen()) await openOneChat();
+    const chatId = foldTarget("f15");
+    if (!chatId) {
+      // The menu said nothing would be sent, so a chat that closed since then never turns the click into a send.
+      if (inChat) { setResult({ text: "One Chat just closed. Nothing was sent. Pick the lane again.", error: true }); return; }
+      return send(agentId, laneMessage, `Sent to ${lane}.`);
+    }
+    const target = getPaseoState().agents.get(agentId);
+    if (!target || target.archivedAt || target.status === "closed") {
+      setResult({ text: "This agent is no longer available.", error: true });
+      return;
+    }
+    setOneChatRecipient(agentId);
+    // Picking another lane for the same spot moves the draft; it does not add a second copy.
+    if (getDraft(`${chatId}:draft`).includes(laneMessage)) focusOneChat(chatId);
+    else prefillOverlordChat(chatId, laneMessage);
+    setResult({ text: `Added to the One Chat draft for ${lane}. Nothing was sent.` });
+  }
+
+  async function send(agentId: string, message: string, success: string) {
     const key = JSON.stringify([agentId, message]);
     if (!canSend || getDeviceRole() !== "owner" || getLocalReadOnly() || pending.has(key)) return;
     const target = getPaseoState().agents.get(agentId);
@@ -90,6 +120,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
               // The One Chat is the only chat: its current recipient (the Overlord, or the lead it falls back to) takes the draft.
               const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId ?? overlord?.agent.id;
               if (!id) { setResult({ text: "No chat is open to add this to.", error: true }); return; }
+              setOneChatRecipient(null); // a lane picked in the menu does not take this one
               prefillOverlordChat(id, `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n`);
               setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
             }}>Ask Overlord</button>
@@ -100,10 +131,11 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
       </header>
       {menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
         {lanes.length === 0 && <span>No live lanes in this project.</span>}
+        {inChat && lanes.length > 0 && <span>Adds this to the One Chat draft. Nothing is sent. For:</span>}
         {lanes.map(({ id, label: lane, agent }) =>
           <button key={id} type="button" disabled={unavailable} onClick={() => {
             setMenu(false);
-            void send(agent.id, "Review this part of the station and draft a Promise for owner approval before building.", `Sent to ${lane}.`);
+            void toLane(agent.id, lane);
           }}>{lane}</button>)}
       </div>}
       {!displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
