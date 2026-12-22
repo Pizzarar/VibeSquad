@@ -40,7 +40,7 @@ import { setLastBrainstormProfile } from "./pinActions";
 import { useTimeline, Timeline, TimelineErrorBoundary, stripBootPreamble } from "./Timeline";
 import { PermissionCard } from "./PermissionCard";
 import { Composer, formatBtwPrompt, shouldQueueOnSend } from "./Composer";
-import { CouncilAskModal } from "./CouncilAskModal";
+import { CouncilAskModal, CouncilVerbHost, draftCouncilVerb } from "./CouncilAskModal";
 import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
@@ -943,8 +943,9 @@ ${draft}`);
         sendBlocked={stagedSwapBlocked}
         phoneChat={phoneChat}
         prompts={composerPrompts}
-        onAskSecondModel={isRiffBot ? () => setCouncilOpen(true) : undefined}
+        onAskSecondModel={isRiffBot ? () => void draftCouncilVerb(teamId).then((drafted) => { if (!drafted) setCouncilOpen(true); }) : undefined}
       />
+      {compactOverlordChat && <CouncilVerbHost />}
       {isRiffBot && councilOpen && <CouncilAskModal agentId={agent.id} laneLabel="RiffBot" messages={contextMessages(entries, stripBootPreamble)} onClose={() => setCouncilOpen(false)} />}
     </aside>
     </ChatDecisionContext.Provider>
