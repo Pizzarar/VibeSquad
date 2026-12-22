@@ -436,7 +436,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
         >
           {view?.team.name ?? "No Squad"}{views.length > 1 ? " ▾" : ""}
         </button>
-        <span className={`phone-health ${health.tone}`} data-testid="phone-health-dot" title={health.text} />
+        <span className={`phone-health ${health.tone}`} data-testid="phone-health-dot" title={health.text} role="img" aria-label={health.text} />
         <span className="phone-bar-spacer" />
         {bugSlot && <span className="phone-bug-slot" data-testid="phone-bug-slot">{bugSlot}</span>}
         {onSettings && <button type="button" className="phone-more phone-settings-btn" data-testid="phone-settings-btn" onClick={() => {

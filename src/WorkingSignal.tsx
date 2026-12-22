@@ -30,7 +30,8 @@ export function StatusUnknownState({ running, className }: { running: number | n
   const { lastKnown, n } = liveClaim("unknown", running);
   const count = Math.max(lastKnown, n);
   return <span className={className} data-state="unknown" data-warn data-testid="header-status-unknown" role="status"
-    title="No fresh scheduler snapshot: counts are last known, not live">
+    aria-label={`Status unknown${count > 0 ? ` · last known: ${count} ${count === 1 ? "agent" : "agents"}` : ""}`}
+    title={`Status unknown: no fresh scheduler snapshot, counts are last known, not live`}>
     Status unknown{count > 0 ? ` · last known: ${count} ${count === 1 ? "agent" : "agents"}` : ""}
   </span>;
 }

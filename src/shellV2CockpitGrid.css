@@ -310,6 +310,7 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
   font-size: 11px;
   font-weight: 700;
 }
+.shell-v2-build-count[data-unknown] { background: none; color: var(--text-3); font-weight: 400; cursor: default; }
 .shell-v2-build-overview ul { margin: 0; padding: 0; list-style: none; }
 .shell-v2-build-overview li + li { border-block-start: 1px solid var(--border); }
 .shell-v2-build-needs { border-color: color-mix(in srgb, var(--build-gated) 68%, var(--border)) !important; }

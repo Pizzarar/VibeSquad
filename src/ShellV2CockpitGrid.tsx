@@ -38,7 +38,7 @@ function BuildOverview({ model, projectId, onOpenLane }: {
     <section className="shell-v2-build-slices" aria-labelledby="shell-v2-build-slices-title">
       <header>
         <h2 id="shell-v2-build-slices-title">{idleWithAgents ? "Idle work" : "Active / Ready"}</h2>
-        {!idleWithAgents && <span className="shell-v2-build-count" data-testid="shell-v2-build-slices-count" title={model.loading ? "Status unknown" : undefined}>{model.loading ? "—" : model.slices.length}</span>}
+        {!idleWithAgents && <span className="shell-v2-build-count" data-testid="shell-v2-build-slices-count" title={model.unknown ? "Status unknown" : undefined} data-unknown={model.unknown || undefined}>{model.unknown ? "—" : model.slices.length}</span>}
       </header>
       {model.slices.length ? <ul>
         {model.slices.map(slice => <li key={slice.id} data-state={slice.state}>
@@ -50,7 +50,7 @@ function BuildOverview({ model, projectId, onOpenLane }: {
         </li>)}
       </ul> : <p className="shell-v2-build-empty">{idleWithAgents
         ? `Nothing scheduled · ${model.running} ${model.running === 1 ? "agent" : "agents"} running`
-        : model.loading ? "Status unknown: no active or ready work to show." : "Nothing active or ready."}</p>}
+        : model.unknown ? "Status unknown: no active or ready work to show." : "Nothing active or ready."}</p>}
     </section>
 
     <details className="shell-v2-build-shipped" data-testid="shell-v2-build-shipped">
