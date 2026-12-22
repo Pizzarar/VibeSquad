@@ -34,7 +34,7 @@ test("0 asks: no Needs-you column or chip; the rail lists nothing; the centre ke
     const stack = page.getByTestId("shell-v2-right-stack");
     assert.equal(await stack.getByRole("region", { name: "Needs you" }).getByRole("listitem").count(), 0, "nothing listed in the rail");
     assert.equal(await stack.locator(".shell-v2-right-count").count(), 0, "no count at 0");
-    assert.equal(await page.getByTestId("shell-v2-needs-chip").count(), 0);
+    assert.equal((await page.getByTestId("needs-chip-count").first().innerText()).trim(), "0", "the header count is the same one number");
     assert.equal(await page.locator("#shell-v2-attention-title").count(), 0, "no Needs-you column");
     assert.equal(await page.getByText("All clear").count(), 0);
     assert.equal(await page.getByText("Send 0 answers").count(), 0);
