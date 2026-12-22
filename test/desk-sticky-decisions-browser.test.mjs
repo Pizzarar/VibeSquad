@@ -183,12 +183,13 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       let active;
       if (width <= 390) {
         // The phone has no Direction tab: reach the queue from the Needs you entry, in the project, not the all-projects desk.
-        if (await panel.count()) await page.goto(cockpitUrl);
+        if (page.url().includes("view=decisions")) await page.goto(cockpitUrl);
         await page.getByRole("tab", { name: /Needs you/ }).click();
         await phone.getByRole("button", { name: "Open chat-only items" }).click();
         active = phone.getByRole("region", { name: "Chat-only items" });
       } else {
-        if (!await panel.count()) await page.goto(new URL("?view=decisions", page.url()).href);
+        // Decide by URL, not by the panel: the phone queue region embeds a decision-desk node that lingers for a frame after the resize.
+        if (!page.url().includes("view=decisions")) await page.goto(new URL("?view=decisions", cockpitUrl).href);
         active = panel;
       }
       if (width <= 390) await active.getByTestId("decision-card-queue").first().waitFor();
@@ -312,7 +313,9 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     openLogs.push(independent);
     localAccess = "read-only";
     await page.reload();
-    await needs.waitFor();
+    // Read-only owners get no Needs you list at all. The region can flash for a frame before the access flag arrives, so wait for it to be gone instead of for it to show.
+    await page.getByTestId("shell-v2-right-stack").waitFor();
+    await needs.waitFor({ state: "detached" });
     assert.equal(await page.locator("#station-tab-direction").count(), 0);
     assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0);
     assert.equal(await needs.getByRole("button", { name: /^(Allow|Deny|Approve|Hold)/ }).count(), 0, "read-only owners get no answer controls");
