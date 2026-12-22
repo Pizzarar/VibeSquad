@@ -1,0 +1,124 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { rolldown } from "rolldown";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+// idea-3166 FC2a: the Pitch composer is its own component. Draft text (drafts.ts, per room) and attached images
+// (owned by the parent) survive the composer unmounting, rooms never share them, and it is styled with no .conference ancestor.
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skipBrowser = browserSkipReason({ pw, exe }) || false;
+const src = readFileSync(new URL("../src/ConferenceRoom.tsx", import.meta.url), "utf8");
+
+test("Stop and Mark interrupted sit in the Relay Chat header, not the pitch form", () => {
+  const head = src.match(/<div className="conf-relay-head">[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? "";
+  assert.match(head, /<h2>Relay Chat<\/h2>/);
+  assert.match(head, /\{running && <button[^>]*data-testid="conf-stop"[\s\S]*?>Stop<\/button>\}/);
+  assert.match(head, /\{running && latest && room\.relayActive === false && <button[\s\S]*?Mark interrupted<\/button>\}/);
+  const composer = src.slice(src.indexOf("export function ConferencePitchComposer"), src.indexOf("function RoomWorkspace"));
+  assert.doesNotMatch(composer, />Stop<|Mark interrupted/);
+  assert.match(composer, />Pitch to Conference<\/button>/);
+});
+
+test("composer styles stand on .conf-composer, not the bare .conference scope", () => {
+  const css = readFileSync(new URL("../src/ConferenceRoom.css", import.meta.url), "utf8");
+  assert.match(css, /^\.conference, \.conf-composer \{/m);
+  assert.doesNotMatch(css, /\.conference \.conf-pitch-form/);
+});
+
+test("composer keeps text and images across unmount, never shares them between rooms, and renders styled outside .conference", { timeout: 60_000, skip: skipBrowser }, async (t) => {
+  const entry = fileURLToPath(new URL("./conf-composer-fc2a-harness.jsx", import.meta.url));
+  const bundle = await rolldown({
+    input: entry,
+    platform: "browser",
+    transform: { define: { "process.env.NODE_ENV": '"development"' } },
+    plugins: [{
+      name: "conf-composer-fixture",
+      resolveId(source) { if (source === entry) return entry; },
+      load(id) {
+        if (id.endsWith(".css")) return { code: "export {};", moduleType: "js" }; // rolldown does not bundle CSS; the real file is injected below
+        if (id !== entry) return;
+        return `
+          import { useState } from "react";
+          import { createRoot } from "react-dom/client";
+          import { ConferencePitchComposer } from "../src/ConferenceRoom.tsx";
+          const lineup = [{ provider: "claude", model: "opus", label: "Opus", family: "claude" }];
+          const images = { a: [{ id: "img-a", name: "a.png", mime: "image/png" }], b: [] };
+          function Harness() {
+            const [room, setRoom] = useState("a");
+            const [shown, setShown] = useState(true);
+            const [pending, setPending] = useState(images);
+            const sent = [];
+            return (
+              <div>
+                <button data-testid="toggle" onClick={() => setShown(!shown)}>toggle</button>
+                <button data-testid="room-a" onClick={() => setRoom("a")}>a</button>
+                <button data-testid="room-b" onClick={() => setRoom("b")}>b</button>
+                {shown && <ConferencePitchComposer key={room} roomId={room} lineup={lineup} seats={[]} pending={pending[room]}
+                  locked={false} imgBusy={false} imageError="" pitchError="" imageBlock={() => ""} onImageError={() => {}}
+                  onSaveDraft={() => {}} onPitch={t => { window.__sent = t; }}
+                  onAddImages={files => setPending(p => ({ ...p, [room]: [...p[room], { id: "n" + p[room].length, name: files[0].name, mime: "image/png" }] }))}
+                  onRemoveImage={() => {}} />}
+              </div>
+            );
+          }
+          createRoot(document.body.appendChild(document.createElement("div"))).render(<Harness />);
+        `;
+      },
+    }],
+  });
+  try {
+    const { output } = await bundle.generate({ format: "iife" });
+    const js = output.find(o => o.type === "chunk").code;
+    const css = readFileSync(new URL("../src/ConferenceRoom.css", import.meta.url), "utf8");
+    await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+      const { page } = await openPage({ routes: null });
+      // A real origin: about:blank denies localStorage, which drafts.ts and profiles read.
+      await page.route("http://fc2a.test/", route => route.fulfill({ contentType: "text/html", body: "<!doctype html><html><body></body></html>" }));
+      await page.goto("http://fc2a.test/");
+      await page.addStyleTag({ content: css });
+      await page.addScriptTag({ content: js });
+      const box = page.getByRole("textbox", { name: "Pitch", exact: true });
+      const thumbs = page.getByTestId("conf-pending-image");
+
+      // Styled with no .conference ancestor.
+      const form = page.getByTestId("conf-pitch-form");
+      assert.equal(await page.locator(".conference").count(), 0);
+      assert.equal(await form.evaluate(el => getComputedStyle(el).display), "grid");
+      assert.notEqual(await box.evaluate(el => getComputedStyle(el).borderTopWidth), "0px");
+      const send = page.getByRole("button", { name: "Pitch to Conference", exact: true });
+      assert.ok(await send.isDisabled());
+      assert.notEqual(await send.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
+
+      // Room a: text + an added image, then unmount and remount.
+      await box.fill("room a words");
+      await page.getByTestId("conf-image-input").setInputFiles({ name: "b.png", mimeType: "image/png", buffer: Buffer.from([1, 2, 3]) });
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-pending-image"]').length === 2);
+      await page.getByTestId("toggle").click();
+      assert.equal(await page.getByTestId("conf-pitch-form").count(), 0);
+      await page.getByTestId("toggle").click();
+      assert.equal(await box.inputValue(), "room a words");
+      assert.equal(await thumbs.count(), 2);
+
+      // Room b shares neither.
+      await page.getByTestId("room-b").click();
+      assert.equal(await box.inputValue(), "");
+      assert.equal(await thumbs.count(), 0);
+      await box.fill("room b words");
+      await page.getByTestId("room-a").click();
+      assert.equal(await box.inputValue(), "room a words");
+      assert.equal(await thumbs.count(), 2);
+      await page.getByTestId("room-b").click();
+      assert.equal(await box.inputValue(), "room b words");
+
+      // Send hands the text to the parent.
+      await send.click();
+      assert.equal(await page.evaluate(() => window.__sent), "room b words");
+    });
+  } finally {
+    await bundle.close();
+  }
+});
