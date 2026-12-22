@@ -58,6 +58,12 @@ const boringClick = async (p, id) => { await p.locator(tidq(id)).first().click({
 // idea-3367: the Home shell has no sidebar rows (boring-conv-*, boring-core-*, boring-desk-toggle, boring-project-header-*): reach each
 // route by its URL (parseUrlState in src/CommandPalette.tsx: team / slot / lane / role), then wait for the shell.
 const boringRoute = async (p, query, ready = "boring-app") => { await p.goto(`${baseUrlRef.v}/?demo=1&${query}`, { waitUntil: "domcontentloaded", timeout: 30000 }); await p.locator(tidq(ready)).first().waitFor({ timeout: 10000 }); await sleep(900); };
+// Usage / Settings live in .station-secondary: hidden until the More menu opens at narrow container widths, inline when wide.
+const boringSecondary = async (p, id) => {
+  const t = p.locator(tidq(id)).first();
+  if (!(await t.isVisible().catch(() => false))) await p.locator('[data-testid="boring-app"] .station-more-trigger').first().click({ timeout: 4000 });
+  await t.click({ timeout: 4000 }); await sleep(600);
+};
 const boringLaneTab = async (p, tab) => { await boringRoute(p, "team=vibesquad&lane=ui-bois", "boring-top-lead"); await boringClick(p, tab); };
 const BORING_SURFACES = [
   { id: "boring-home", setup: async () => {} },
@@ -67,7 +73,7 @@ const BORING_SURFACES = [
   { id: "boring-overlord", setup: (p) => boringRoute(p, "team=vibesquad&slot=overlord", "boring-chat-column") },
   { id: "boring-riffbot", setup: (p) => boringRoute(p, "team=vibesquad&slot=riffbot", "boring-chat-column") },
   { id: "boring-bugs", setup: (p) => boringRoute(p, "team=vibesquad&slot=bugs", "boring-chat-column") },
-  ...[["boring-usage", "boring-usage-btn"], ["boring-settings", "boring-settings-btn"]].map(([id, t]) => ({ id, setup: (p) => boringClick(p, t) })),
+  ...[["boring-usage", "boring-usage-btn"], ["boring-settings", "boring-settings-btn"]].map(([id, t]) => ({ id, setup: (p) => boringSecondary(p, t) })),
 ];
 
 // @Dra seat fix H2: the mock station (?mock) at every size (desktop and phone), backed by a routed mock-artifacts API so a

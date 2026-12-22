@@ -8,7 +8,7 @@
 // Kinds: overlap, text-overflow, text-outside-container, truncated, edge-clip, decor-line (geometric line/border/
 // pseudo box through text), compact-scroll (page/panel scrolls > 2x its height and past a viewport) and compact-menu (open menu
 // covers > 40% of the viewport or is taller than it): the owner's compact-by-default rule. contrast = failing. decor-suspect (pixel background step through text) = warn-only.
-// Exit 1 when any failing, non-allow-listed hit remains (use --no-fail to just write the report).
+// Exit 1 when any failing, non-allow-listed hit remains or any surface run was skipped (use --no-fail to just write the report).
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
