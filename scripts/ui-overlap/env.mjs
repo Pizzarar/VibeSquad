@@ -589,7 +589,8 @@ export async function withBrowserSession({
       baseUrl = served?.baseUrl ?? "";
     }
     applySnapSafeTmpdir(exe);
-    slot = await acquireBrowserSlot({ signal }); // outside any step(): queueing must not eat the launch/step deadlines
+    // Only a real Playwright BrowserType queues: the hang-guard tests inject fakes under 2s deadlines that a queue wait would eat.
+    if (typeof chromium?.name === "function") slot = await acquireBrowserSlot({ signal }); // outside any step(): queueing must not eat the launch/step deadlines
     preLaunchKids = activeChildHandles();
     const launchPromise = Promise.resolve().then(() => runWithSlotHeld(() =>
       chromium.launch({ executablePath: exe, headless, args, timeout: launchTimeoutMs }),
