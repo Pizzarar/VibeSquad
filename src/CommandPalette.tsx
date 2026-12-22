@@ -4,6 +4,8 @@ import { formatObjectRef } from "./objectRef";
 import { resolvePaletteDestination, routePaletteAsk, type PaletteTarget } from "./paletteRouting";
 import { hubPinForSquad, isLive, isRemovedLane } from "./pins";
 import { sendMessage } from "./paseo";
+import { draftInOneChat, oneChatOnScreen, paletteFoldOn } from "./paletteOneChat";
+import { resolveRightChatTarget } from "./skyZonesLogic";
 import { openBlueprint } from "./blueprintNavigation";
 import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
@@ -1183,15 +1185,25 @@ export function CommandPaletteHost(props: {
       recipientName: decision?.asker?.live ? cleanTitle(decision.asker.title) : undefined,
     };
     const recipients = paletteRecipients(props.views, props.members);
-    return { target, recipients, destination: resolvePaletteDestination(target, recipients) };
+    const destination = resolvePaletteDestination(target, recipients);
+    // F13: an ask is drafted in the One Chat of the object's project. Decision replies still go to the Decision Desk.
+    const projectId = target.squadId ?? props.members.find((m) => m.agent.id === bound.agentId)?.team.id ?? null;
+    const chat = destination?.kind === "send" && paletteFoldOn() && oneChatOnScreen() ? resolveRightChatTarget(props.views, projectId) : null;
+    return { target, recipients, destination, draft: chat?.agent ? { agentId: chat.agent.id, label: chat.label, projectId: projectId ?? chat.view.team.id } : null };
   }, [bound, cards, decisions, props.views, props.members]);
-  const recipientPreview = boundRouting?.destination?.recipientName;
+  const recipientPreview = boundRouting?.draft ? `Draft to ${boundRouting.draft.label}` : boundRouting?.destination?.recipientName;
 
   const submitAsk = async () => {
     if (!bound || pending.current || !q.trim()) return;
     const route = boundRouting && routePaletteAsk(boundRouting.target, q, boundRouting.recipients);
     if (!route) {
       setFeedback({ error: true, text: "No live recipient for this object." });
+      return;
+    }
+    const draft = boundRouting.draft;
+    if (route.kind === "send" && draft) {
+      setMode(null);
+      draftInOneChat(draft.agentId, route.text, () => props.onTeam(draft.projectId));
       return;
     }
     const openSession = session.current;
