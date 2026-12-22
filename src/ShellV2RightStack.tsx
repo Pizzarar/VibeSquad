@@ -4,7 +4,7 @@ import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
 import {
-  buildAnswerBatch, classifyDecisionRow, dispatchAnswerBatch, GrantOverrideButton, hasDecisionOptions, isUnresolvedBareLean,
+  buildAnswerBatch, CatchUpResultCard, classifyDecisionRow, OwnerActionCard, SweepResultCard, type CatchUpResult, type SweepResult, dispatchAnswerBatch, GrantOverrideButton, hasDecisionOptions, isUnresolvedBareLean,
   leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
@@ -12,6 +12,7 @@ import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { cockpitNeeds, CockpitNeedsContext, RAIL_REVEAL_EVENT, type CockpitNeedCard, type RailReveal } from "./shellV2CockpitNeeds";
 import { NEEDS_CHIP_OPEN_EVENT, publishNeedsChip } from "./shellV2NeedsChip";
 import { ApprovalDialog } from "./ShellV2PromiseTrack";
+import { publishRailNeeds } from "./shellV2AttentionCounts";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
@@ -85,12 +86,15 @@ function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undef
   return { folded, setFolded, row };
 }
 
-function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; onDecide?: () => void }) {
+const readViews = () => derived().views;
+type OwnerResults = { onSweep: (result: SweepResult) => void; onCatchUp: (result: CatchUpResult) => void };
+function DecisionRow({ item, defaultOpen, reveal, onDecide, results }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; onDecide?: () => void; results: OwnerResults }) {
   const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [reply, setReply] = useState("");
+  const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const restoreFocus = useRef<HTMLElement | null>(null);
   const hasChoices = hasDecisionOptions(item);
@@ -102,7 +106,10 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionIt
   const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? trimmedLean : undefined;
   const lean = leanAlt < 0 ? explicitLean : undefined;
   // A free-text decision (no options) takes its answer here: the rail is the one place to answer.
-  const freeText = !lean && alts.length === 0 && classifyDecisionRow(item) !== "action" && !item.action && !item.cardType;
+  const rowType = classifyDecisionRow(item);
+  const ownerAction = rowType === "action" && !!item.action;
+  // A yes/no without a lean has no options to show and no free-text meaning: it is not a textarea case.
+  const freeText = !lean && alts.length === 0 && rowType !== "action" && rowType !== "yesno" && !item.action && !item.cardType;
 
   // A decision with suggested options also takes a custom answer (Direction's reply box moved here): kind "answer" only; yes/no keeps its buttons.
   const replyable = freeText || (hasChoices && classifyDecisionRow(item) === "answer" && !item.action && !item.cardType);
@@ -160,8 +167,11 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionIt
           <button type="button" className="boring-decision-choice is-not" disabled={sending}
             onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts: alts.map(o => o.alt) })}</button>
         )}
-        {!lean && alts.length === 0 && !freeText && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
+        {!lean && alts.length === 0 && !freeText && !ownerAction && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
       </div>
+      {ownerAction && !folded && <OwnerActionCard views={views} item={item}
+        onSweep={result => { results.onSweep(result); void refreshDecisions(); }} onCatchUp={result => { results.onCatchUp(result); void refreshDecisions(); }}
+        onWaiver={() => void refreshDecisions()} />}
       {replyable && !folded && <form className="shell-v2-right-reply" onSubmit={event => {
         event.preventDefault();
         const text = reply.trim();
@@ -316,7 +326,6 @@ export function StartOverlordRecovery({ error, busy, onStart }: { error?: string
   </>;
 }
 
-const readViews = () => derived().views;
 export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError }: {
   projectId: string | null;
   /** Start the hub Overlord (for the selected project when there is one); the visible way out of the no-agent state. */
@@ -342,6 +351,14 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const [allScope, setAllScope] = useState(false);
   const [approving, setApproving] = useState(false);
   const [needsExpanded, setNeedsExpanded] = useState(false);
+  // An owner action's outcome (a sweep's kept/failed paths, a catch-up's refs) outlives its row: the row leaves the list once the action is done.
+  const [sweepResult, setSweepResult] = useState<SweepResult | null>(null);
+  const [catchUpResult, setCatchUpResult] = useState<CatchUpResult | null>(null);
+  const ownerResults = useRef<OwnerResults>({ onSweep: result => { setSweepResult(result); setCatchUpResult(null); setNeedsOpen(true); }, onCatchUp: result => { setCatchUpResult(result); setSweepResult(null); setNeedsOpen(true); } }).current;
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (sweepResult || catchUpResult) resultHeading.current?.focus({ preventScroll: true });
+  }, [sweepResult, catchUpResult]);
   const noteChatDecisions = useCallback((agentId: string, offers: ChatDecisionState[]) => {
     setChatDecisions({ agentId, offers });
   }, []);
@@ -399,7 +416,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const otherCards = needsCards.filter(card => !card.offer && !card.decision);
   const decisionCount = needsCards.length;
   const extraTip = otherCards.length ? ` plus ${otherCards.length} more Needs you row${otherCards.length === 1 ? "" : "s"} (attention, blocked, proposals)` : "";
-  const showNeeds = needsOpen ?? decisionCount > 0;
+  const showNeeds = needsOpen ?? (decisionCount > 0 || !!sweepResult || !!catchUpResult);
   // Cockpit: no asks anywhere means no Needs-you column, only the header chip.
   const collapsed = cockpit === true && decisionCount === 0 && !refreshError;
   useEffect(() => {
@@ -407,6 +424,12 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     publishNeedsChip({ count: decisionCount, hidden: scopeAll ? 0 : hiddenAsks });
   });
   useEffect(() => () => publishNeedsChip(null), []);
+  // The header Decide count (non-cockpit pages and the C1 link) reads the same number as this list.
+  useEffect(() => {
+    if (!canDecide) return;
+    publishRailNeeds({ projectId, count: decisionCount });
+    return () => publishRailNeeds(null);
+  }, [canDecide, projectId, decisionCount]);
   useEffect(() => {
     const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); };
     window.addEventListener(NEEDS_CHIP_OPEN_EVENT, open);
@@ -436,7 +459,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...otherCards.map(card => card.id)]);
 
   useLayoutEffect(() => {
-    const cockpit = stack.current?.parentElement?.classList.contains("shell-v2-cockpit-grid");
+    const host = stack.current?.parentElement;
+    const cockpit = host?.classList.contains("shell-v2-cockpit-grid") || host?.dataset.railWide === "1091";
     const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1600px)");
     const update = () => setWide(media.matches);
     update();
@@ -448,9 +472,11 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   useEffect(() => {
     const onReveal = (event: Event) => {
       const detail = (event as CustomEvent<RailReveal>).detail;
-      if (!detail?.id) return;
+      if (!detail) return;
       setExpanded(true);
       setNeedsOpen(true);
+      // No row named (a plain "open Needs you" link): expanding the stack and the list is the whole job.
+      if (!detail.id) return;
       setReveal(detail);
       // A decision past the list limit gets its row now, then opens like any other.
       if (!rowIds.current.has(detail.id)) setShowAll(true);
@@ -531,6 +557,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
           <div id={needsId} ref={listBody} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
+            {sweepResult && <SweepResultCard result={sweepResult} headingRef={resultHeading} onClose={() => setSweepResult(null)} />}
+            {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={resultHeading} onClose={() => setCatchUpResult(null)} />}
             {decisionCount > 0 ? <>
               <ul aria-label="Open decisions">
                 {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={decisionCount === 1} reveal={reveal}>
@@ -538,7 +566,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                     <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
                   </ChatDecisionContext.Provider>
                 </RailChatDecision>)}
-                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} onDecide={onDecide} />)}
+                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} onDecide={onDecide} results={ownerResults} />)}
                 {otherCards.map(card => <NeedCard key={card.id} card={card} reveal={reveal}
                   onOpen={openExtraNeed} onAttention={openAttention} onLane={openNeedLane && projectId ? laneId => openNeedLane(projectId, laneId) : undefined}
                   onApprove={proposal && card.kind === "proposal" ? () => setApproving(true) : undefined} />)}

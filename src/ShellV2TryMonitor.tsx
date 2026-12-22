@@ -198,7 +198,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
       setTag(current => current === point ? null : current);
       setFeedback({ text: result.delivered ? "Hit sent to Bugs." : "Hit filed in the Bugs inbox. Delivery is pending." });
     } catch (cause) {
-      setFeedback({ text: cause instanceof TryHitError ? cause.message : "Pin not sent; it's kept. Press Retry pin.", failed: true });
+      setFeedback({ text: cause instanceof TryHitError ? cause.message : "Couldn't confirm the pin was filed. Press Retry pin.", failed: true });
     } finally {
       pending.current = false;
       setSending(false);

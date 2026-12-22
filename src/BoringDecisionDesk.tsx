@@ -1006,14 +1006,14 @@ type OwnerActionResponse = {
   retryReason?: SweepRetryReason | "catch-up-paused";
 };
 
-type SweepResult = {
+export type SweepResult = {
   project: string;
   outcomes: SweepOutcome[];
   auditWarning?: boolean;
   retryReason?: SweepRetryReason;
 };
 
-type CatchUpResult = { target: CatchUpTarget; auditWarning: boolean; error?: string };
+export type CatchUpResult = { target: CatchUpTarget; auditWarning: boolean; error?: string };
 
 function sweepSize(bytes: number): string {
   let size = bytes;
@@ -1096,7 +1096,57 @@ function WaiverPreviewDetails({ preview, views }: { views: TeamView[]; preview: 
   );
 }
 
-function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false }: {
+/** The outcome of a sweep: counts, retry reason and the kept/failed paths. Shared by the Decision Desk and the cockpit rail. */
+export function SweepResultCard({ result, headingRef, onClose }: { result: SweepResult; headingRef?: React.Ref<HTMLHeadingElement>; onClose: () => void }) {
+  const followUp = result.outcomes.filter((row) => row.action !== "removed");
+  const kept = followUp.filter((row) => row.action === "kept").length;
+  return (
+    <div className="boring-decision-card boring-owner-action" data-testid="sweep-result">
+      <h3 className="boring-owner-result-title" tabIndex={-1} ref={headingRef}>Sweep result</h3>
+      <div role="status">
+        {result.project} · {result.outcomes.length - followUp.length} deleted · {kept} kept
+        {followUp.length > kept && ` · ${followUp.length - kept} failed`}
+      </div>
+      {result.retryReason && <span className="boring-decision-decides">
+        {result.retryReason === "sweep-lock-busy" ? "The sweep lock is busy." : "The live roster is unavailable."} Review the sweep again to retry.
+      </span>}
+      {followUp.length > 0 && (
+        <div>
+          <strong>Paths requiring follow-up</strong>
+          <ul className="boring-owner-targets" tabIndex={0} aria-label="Paths requiring follow-up">
+            {followUp.map((row) => (
+              <li key={row.path}>{row.path}<small>{row.reason ?? row.action}</small></li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {result.auditWarning && <div className="boring-owner-alert" role="alert">The sweep result could not be recorded. Ask the lead to check the squad log.</div>}
+      <div className="boring-decision-choices">
+        <button type="button" className="boring-decision-dismiss" onClick={onClose}>Close</button>
+      </div>
+    </div>
+  );
+}
+
+export function CatchUpResultCard({ result, headingRef, onClose }: { result: CatchUpResult; headingRef?: React.Ref<HTMLHeadingElement>; onClose: () => void }) {
+  return (
+    <div className="boring-decision-card boring-owner-action" data-testid="catch-up-result">
+      <h3 className="boring-owner-result-title" tabIndex={-1} ref={headingRef}>Catch-up result</h3>
+      {result.error ? <div role="status">{result.error}</div> : (
+        <dl className="boring-owner-git-refs" role="status">
+          <dt>Master</dt><dd><code>{result.target.targetSha}</code></dd>
+          <dt>Recovery branch</dt><dd><code>{result.target.recoveryRef}</code></dd>
+        </dl>
+      )}
+      {result.auditWarning && <div className="boring-owner-alert" role="alert">The catch-up result could not be recorded. Ask the lead to check the squad log.</div>}
+      <div className="boring-decision-choices">
+        <button type="button" className="boring-decision-dismiss" onClick={onClose}>Close</button>
+      </div>
+    </div>
+  );
+}
+
+export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false }: {
   slideConfirm?: boolean;
   views: TeamView[];
   item: DecisionItem;
@@ -1834,8 +1884,6 @@ export function BoringDecisionDesk({
   const [waiverResult, setWaiverResult] = useState<WaiverResult | null>(null);
   const [catchUpResult, setCatchUpResult] = useState<CatchUpResult | null>(null);
   const ownerResultHeading = useRef<HTMLHeadingElement>(null);
-  const sweepFollowUp = sweepResult?.outcomes.filter((row) => row.action !== "removed") ?? [];
-  const sweepKept = sweepFollowUp.filter((row) => row.action === "kept").length;
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
   const wide = useWideRail() && !inWorkspace;
@@ -2227,7 +2275,12 @@ export function BoringDecisionDesk({
                 {item.ask}
               </div>
               <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
-              {rowType === "action" ? (
+              {rowType === "action" && answerInRail ? (
+                <div className="boring-decision-choices">
+                  <a href="#shell-v2-overlord-chat" className="boring-decision-choice boring-decision-rail-link" data-testid={`boring-decision-rail-link-${item.id}`}
+                    onClick={(event) => { event.preventDefault(); openRailNeed(item.id); }}>Answer in the right rail</a>
+                </div>
+              ) : rowType === "action" ? (
                 <OwnerActionCard views={views} item={item} onSweep={(result) => {
                   setSweepResult(result);
                   setCatchUpResult(null);
@@ -2479,47 +2532,8 @@ export function BoringDecisionDesk({
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
         {!DEMO && !cardsOnly && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
-        {sweepResult && (
-          <div className="boring-decision-card boring-owner-action">
-            <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Sweep result</h3>
-            <div role="status">
-              {sweepResult.project} · {sweepResult.outcomes.length - sweepFollowUp.length} deleted · {sweepKept} kept
-              {sweepFollowUp.length > sweepKept && ` · ${sweepFollowUp.length - sweepKept} failed`}
-            </div>
-            {sweepResult.retryReason && <span className="boring-decision-decides">
-              {sweepResult.retryReason === "sweep-lock-busy" ? "The sweep lock is busy." : "The live roster is unavailable."} Review the sweep again to retry.
-            </span>}
-            {sweepFollowUp.length > 0 && (
-              <div>
-                <strong>Paths requiring follow-up</strong>
-                <ul className="boring-owner-targets" tabIndex={0} aria-label="Paths requiring follow-up">
-                  {sweepFollowUp.map((row) => (
-                    <li key={row.path}>{row.path}<small>{row.reason ?? row.action}</small></li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            {sweepResult.auditWarning && <div className="boring-owner-alert" role="alert">The sweep result could not be recorded. Ask the lead to check the squad log.</div>}
-            <div className="boring-decision-choices">
-              <button type="button" className="boring-decision-dismiss" onClick={() => setSweepResult(null)}>Close</button>
-            </div>
-          </div>
-        )}
-        {catchUpResult && (
-          <div className="boring-decision-card boring-owner-action">
-            <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Catch-up result</h3>
-            {catchUpResult.error ? <div role="status">{catchUpResult.error}</div> : (
-              <dl className="boring-owner-git-refs" role="status">
-                <dt>Master</dt><dd><code>{catchUpResult.target.targetSha}</code></dd>
-                <dt>Recovery branch</dt><dd><code>{catchUpResult.target.recoveryRef}</code></dd>
-              </dl>
-            )}
-            {catchUpResult.auditWarning && <div className="boring-owner-alert" role="alert">The catch-up result could not be recorded. Ask the lead to check the squad log.</div>}
-            <div className="boring-decision-choices">
-              <button type="button" className="boring-decision-dismiss" onClick={() => setCatchUpResult(null)}>Close</button>
-            </div>
-          </div>
-        )}
+        {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
+        {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
         {feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention && (
           <div className="boring-decision-empty" data-testid="boring-decision-empty">
@@ -2724,7 +2738,7 @@ export function BoringDecisionDesk({
       </section>}
 
       {/* 4. Sticky batch Send bar with 5s Undo */}
-      {!moreOnly && (batch.length > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar">
+      {!moreOnly && !answerInRail && (batch.length > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar">
         <div className="boring-decision-bar-status" role="status" aria-live="polite">
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">

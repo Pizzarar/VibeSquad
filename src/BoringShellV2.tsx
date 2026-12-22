@@ -15,6 +15,7 @@ import { ShellV2PromiseTrack, usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
+import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import {
   applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
@@ -26,6 +27,7 @@ import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
 import { ShellV2RightStack } from "./ShellV2RightStack";
+import { otherProjectDecisionCount } from "./shellV2RightStackLogic";
 
 const subscribeShell = (notify: () => void) => {
   window.addEventListener(SHELL_EVENT, notify);
@@ -377,6 +379,11 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
     awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} canOpenLane={canOpenLane} />;
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
+  // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
+  const railNeeds = usePublishedRailNeeds();
+  const decideCount = cockpit
+    ? (railNeeds && railNeeds.projectId === (project?.id ?? null) ? railNeeds.count : project ? attention.counts.get(project.id.toLowerCase()) ?? 0 : attention.total)
+    : attention.total;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
@@ -392,7 +399,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
     {cockpit && <ShellV2NeedsChip />}
-    {attention.canDecide && !cockpit && <ShellV2Decide items={attention.items} count={attention.total}
+    {attention.canDecide && !cockpit && <ShellV2Decide items={attention.items} count={decideCount} toRail={!!cockpit}
+      otherCount={cockpit ? otherProjectDecisionCount(attention.items, project?.id) : 0} onOpenAll={onDecide}
       queueOnly={attention.queueOnly} projectId={project?.id} onOpenQueue={id => {
         if (id !== project?.id) onProject(id);
         setDirectionRequested(true);

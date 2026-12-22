@@ -759,9 +759,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
       </span>
       <div className="tl-lenses" role="group" aria-label="Timeline filters">
         {TIMELINE_LENSES.map(item => {
-          const label = item === "needs" ? "Needs you" : item === "building" ? "Building cards" : item[0].toUpperCase() + item.slice(1);
+          const label = item === "needs" ? "Cards needing you" : item === "building" ? "Building cards" : item[0].toUpperCase() + item.slice(1);
           const count = item === "all" ? model.cards.length : item === "issues" ? issueCount : model.cards.filter(card => timelineLensMatch(item, card)).length;
           return <button type="button" key={item} className="tl-lens" data-lens={item} aria-pressed={lens === item}
+            title={item === "needs" ? "Cards that need you. The rail's Needs you counts open decisions, so the two can differ." : undefined}
             onClick={() => setLens(current => current === item ? "all" : item)}><span>{label}</span><b>{count}</b></button>;
         })}
       </div>

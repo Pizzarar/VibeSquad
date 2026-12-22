@@ -29,6 +29,7 @@ import { settingsPaletteItems, useKeyBindings } from "./prefs";
 import { FIXED_SHORTCUTS, KEY_COMMANDS, bindingLabel, comboFromEvent, firesWhileTyping, resolveCommand, type Bindings, type KeyScope } from "./keymap";
 import { openInFiles, QuickOpen, type NavAgent } from "./QuickOpen";
 import { FindInFiles } from "./FindInFiles";
+import { prefillOverlordChat } from "./prefillOverlordChat";
 import { bulkStopTargets, deleteGuard, getOpRequest, hardDeleteAgent, reloadAgent, requestAgentOp, runningCwds, stopAgents, subscribeOpRequest } from "./paseoAgentOps";
 
 // ---- pure helpers (mirrored in test/ade-batch-g.test.mjs) ---------------------------------
@@ -1192,6 +1193,15 @@ export function CommandPaletteHost(props: {
     const route = boundRouting && routePaletteAsk(boundRouting.target, q, boundRouting.recipients);
     if (!route) {
       setFeedback({ error: true, text: "No live recipient for this object." });
+      return;
+    }
+    // The right-side One Chat is the only chat: an ask aimed at the agent it is talking to goes into its draft (never sent here).
+    // Cockpit only: other pages (the non-cockpit Shell v2 stack, classic) keep sending on Enter, exactly as before.
+    // Whichever recipient is selected (even another project's Overlord), the cockpit only stages a draft; Send is explicit.
+    if (route.kind === "send" && document.querySelector(".shell-v2-cockpit-grid #shell-v2-overlord-chat")) {
+      prefillOverlordChat(route.agentId, route.text);
+      setQ("");
+      setFeedback({ text: `Added to the ${route.recipientName} chat draft. Nothing was sent.` });
       return;
     }
     const openSession = session.current;

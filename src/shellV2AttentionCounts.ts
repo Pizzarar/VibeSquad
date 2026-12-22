@@ -34,3 +34,18 @@ export function publishAttention(next: AttentionSnapshot | null) {
 
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
 export const usePublishedAttention = () => useSyncExternalStore(subscribe, () => current, () => null);
+
+/**
+ * The rail's Needs you number, published by the mounted rail so the cockpit header's "Decide N" can show the very same rows it
+ * links to (railNeedsCount, this project only). Null while no owner rail is mounted.
+ */
+export type RailNeedsSnapshot = { projectId: string | null; count: number };
+let railNeeds: RailNeedsSnapshot | null = null;
+const railListeners = new Set<() => void>();
+export function publishRailNeeds(next: RailNeedsSnapshot | null) {
+  if (railNeeds === next || (railNeeds && next && railNeeds.projectId === next.projectId && railNeeds.count === next.count)) return;
+  railNeeds = next;
+  railListeners.forEach(listener => listener());
+}
+const subscribeRail = (listener: () => void) => { railListeners.add(listener); return () => { railListeners.delete(listener); }; };
+export const usePublishedRailNeeds = () => useSyncExternalStore(subscribeRail, () => railNeeds, () => null);
