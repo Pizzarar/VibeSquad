@@ -2,7 +2,7 @@
 """U7 K1: render the ASCII grids in mascots.lua to PNG (dark/light, 1x/2x), check them, write review sheets.
   python3 art/ui/shell-v2/mascots/render.py export
   python3 art/ui/shell-v2/mascots/render.py check
-  python3 art/ui/shell-v2/mascots/render.py sheet|silrow <out.png> <role...>
+  python3 art/ui/shell-v2/mascots/render.py sheet|silrow <out.png> <role...>   (oversheet <out.png> <overlay...>)
 Same rules as build.lua (Aseprite): fills, then 1px 4-neighbour INK outline, '_' cells cleared."""
 import re, sys
 from pathlib import Path
@@ -14,6 +14,9 @@ N, INK = 20, 15
 KEY = {k: int(v) for k, v in re.findall(r'(\w)=(\d+)', re.search(r'M\.KEY = \{(.*?)\}', SRC)[1])}
 THIN = set(re.findall(r'(\w)=true', SRC))
 GRIDS = {n: g.strip('\n').split('\n') for n, g in re.findall(r'M\["([\w-]+)"\] = \[\[\n(.*?)\]\]', SRC, re.S)}
+OFFSETS = {r: {'corner': (int(a), int(b)), 'forehead': (int(c), int(d))} for r, a, b, c, d in re.findall(
+    r'\["([\w-]+)"\] = \{ corner=\{(-?\d+),(-?\d+)\}, forehead=\{(-?\d+),(-?\d+)\} \}', SRC)}
+ROLES = list(OFFSETS)
 BUST = {'coordinator': 'riffbot', 'implementer': 'worker', 'ui-designer': 'buddy', 'art-spatial': 'lead', 'reviewer': 'bugs', 'side-chores': 'mech'}
 MODES = ('dark', 'light')
 
@@ -41,20 +44,26 @@ def fname(name, mode, scale): return f'mascot-{name}-{mode}{"@2x" if scale == 2 
 
 def export():
     OUT.mkdir(parents=True, exist_ok=True)
+    c = 0
     for n in GRIDS:
+        if n.endswith('-f1'): continue
         for m in MODES:
-            for s in (1, 2): image(n, m, s).save(OUT / fname(n, m, s))
-    print('exported', len(GRIDS) * 4)
+            for s in (1, 2):
+                image(n, m, s).save(OUT / fname(n, m, s)); c += 1
+                if n + '-f1' in GRIDS:  # 2-frame strip; the plain file is frame 0 = the reduced-motion still
+                    st = Image.new('RGBA', (2 * N * s, N * s)); st.paste(image(n, m, s), (0, 0)); st.paste(image(n + '-f1', m, s), (N * s, 0))
+                    st.save(OUT / fname(n + '-anim', m, s)); c += 1
+    print('exported', c)
 
 def check():
     bad = 0
-    for n in GRIDS:
+    for n in sorted(p.name[7:-9] for p in OUT.glob('mascot-*-dark.png')):
         ims = {(m, s): Image.open(OUT / fname(n, m, s)).convert('RGBA') for m in MODES for s in (1, 2)}
         off = sum(1 for (m, s), im in ims.items() for p in im.get_flattened_data() if p[3] and (p[3] != 255 or p[:3] not in PAL[m]))
         idx = {m: [PAL[m].index(p[:3]) if p[3] else -1 for p in ims[m, 1].get_flattened_data()] for m in MODES}
         same = idx['dark'] == idx['light']
-        two = all(ims[m, 2].tobytes() == ims[m, 1].resize((40, 40), 0).tobytes() for m in MODES)
-        ok = off == 0 and same and two and ims['dark', 1].size == (20, 20)
+        two = all(ims[m, 2].tobytes() == ims[m, 1].resize((ims[m, 1].width * 2, 40), 0).tobytes() for m in MODES)
+        ok = off == 0 and same and two and ims['dark', 1].size == (40 if n.endswith('-anim') else 20, 20)
         bad += not ok
         print(f'{n}: off-palette={off} dark/light-same-index={same} 2x-exact={two} {"OK" if ok else "FAIL"}')
     names = [n for n in GRIDS if not n.startswith('overlay-')]
@@ -85,6 +94,32 @@ def sheet(out, names):
             im = image(n, 'dark', s, True); o.paste(im, (X2 + dx, y + 20), im)
     o.save(out); print(out, o.size)
 
+def combo(role, ov, mode, scale=1, sil=False):
+    im = image(role, mode, 1, sil)
+    im.alpha_composite(shift(image('overlay-' + ov, mode, 1, sil), OFFSETS[role]['forehead' if ov == 'reviewing' else 'corner']))
+    return im.resize((N*scale, N*scale), 0)
+
+def shift(im, d):
+    o = Image.new('RGBA', im.size); o.paste(im, d); return o
+
+def oversheet(out, ovs):
+    # per overlay: 6 roles x (dark 4x, dark 40/20, light 4x, light 40/20) + silhouettes
+    H = 340
+    o = Image.new('RGB', (1024, H * len(ovs)), (90, 90, 100))
+    for r, ov in enumerate(ovs):
+        for i, n in enumerate(ROLES):
+            x, y = 8 + i * 169, r * H + 8
+            for j, m in enumerate(MODES):
+                Y = y + j * 104
+                o.paste(PAL[m][1], (x, Y, x + 161, Y + 96))
+                for s, dx, dy in ((4, 4, 8), (2, 90, 8), (1, 136, 18)):
+                    im = combo(n, ov, m, s); o.paste(im, (x + dx, Y + dy), im)
+            Y = y + 208
+            o.paste((255, 255, 255), (x, Y, x + 161, Y + 116))
+            for s, dx, dy in ((4, 4, 8), (2, 90, 8), (1, 136, 18)):
+                im = combo(n, ov, 'dark', s, True); o.paste(im, (x + dx, Y + dy), im)
+    o.save(out); print(out, o.size)
+
 def silrow(out, names):
     o = Image.new('RGB', (1024, 150), (255, 255, 255))
     for i, n in enumerate(names):
@@ -96,5 +131,6 @@ if __name__ == '__main__':
     c = sys.argv[1]
     if c == 'export': export()
     elif c == 'check': check()
+    elif c == 'oversheet': oversheet(sys.argv[2], sys.argv[3:])
     elif c == 'silrow': silrow(sys.argv[2], sys.argv[3:])
     else: sheet(sys.argv[2], sys.argv[3:])
