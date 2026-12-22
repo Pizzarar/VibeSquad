@@ -1,5 +1,5 @@
 -- Turns pixels/*.txt (slot grids from paint.py) into indexed <name>.aseprite sources on the P0 dark palette.
--- NOT RUN YET: written 2026-12-22 while the Aseprite box (mediapp) was off the network.
+-- NOT RUN YET: written 2026-12-22 while the Aseprite box was off the network.
 --   aseprite -b --script-param root=<repo> --script art/ui/shell-v2/chrome/build.lua
 -- Index = P0 slot and 0 is transparent (same rule as art/cast/hypno/lib.lua), so no grid may use slot 0;
 -- export.py enforces that. The public PNGs come from export.py, not from here.

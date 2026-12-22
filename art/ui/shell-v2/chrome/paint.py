@@ -223,7 +223,7 @@ def eye(g, x, y):
 def mall():
     g, vx, vy = Grid(W, H), 39.5, 27
     bx0, bx1, by0, by1 = 32, 47, 20, 34  # end wall
-    shutters = {-1: [(1.25, 1.7)], 1: [(1.25, 1.7), (1.95, 2.6)]}  # depth spans per side wall
+    shutters = {-1: [(1.25, 1.7)], 1: [(1.25, 1.7)]}  # depth spans per side wall
 
     def bay(x, y):
         dx, dy = (x - vx) / 8, (y - vy) / 7.5
@@ -240,7 +240,7 @@ def mall():
             z = 1 / depth
             if abs(dy) >= abs(dx):
                 if dy < 0:  # ceiling with a run of light panels
-                    lit = abs(x - vx) / depth < 2 and int(z * 12) % 3 == 0
+                    lit = abs(x - vx) / depth < 2 and int(z * 12) % 3 == 0 and y > 8  # none inside the fade
                     g.set(x, y, MARBLE if lit else PANEL)
                 else:
                     u = math.floor((x - vx) / depth / 4)
@@ -258,10 +258,11 @@ def mall():
         for x in range(35, 45):
             edge = x in (35, 44) or y in (22, 31)
             g.set(x, y, INK if edge else ramp(x, y, (y - 23) / 7, [PINK, CORAL, AMBER]))
-    # its glow on the floor
-    for y in range(35, 52):
-        for x in range(36, 44):
-            if dither(x, y, 0.5 - (y - 35) * 0.03):
+    # its glow on the floor: solid at the wall base, widening, then thinning out
+    for y in range(by1 + 1, by1 + 12):
+        d = y - by1 - 1
+        for x in range(35 - d // 3, 45 + d // 3):
+            if d < 3 or dither(x, y, 0.5 if d < 7 else 0.25):
                 g.set(x, y, CORAL)
     # potted palm, plain silhouette
     g.art(58, 33, [
