@@ -4523,3 +4523,39 @@ test(
     }
   }),
 );
+
+test("idea-3380: a Review whose turn ended cancelled with no report stalls as ended-early (with the cause), not NO VERDICT; a new turn clears it", async () => {
+  const sb = sandbox();
+  try {
+    addWatch({ owner: "lead-1", stallMin: 15, items: [{ kind: "agent", ref: "w-1" }] }, { home: sb.home, now: T0 });
+    let text = "";
+    const { engine, delivered, clock } = engineFor(sb, { lastMessage: async () => text });
+    engine.onRunnerEvent(agentEv("w-1", "running", { labels: { role: "worker", profile: "Review" } }));
+    engine.onRunnerEvent({ kind: "turn_started", agentId: "w-1" });
+    engine.onRunnerEvent(agentEv("w-1", "idle", { labels: { role: "worker", profile: "Review" } }));
+    engine.onRunnerEvent({ kind: "turn_ended", agentId: "w-1", outcome: { kind: "cancelled", reason: "cancelled by refused command: git show a | sed -n 1p" } });
+    clock.t = T0 + MIN;
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /STALLED \(ended-early \(cancelled: cancelled by refused command: git show a \| sed -n 1p\)\)/);
+    assert.doesNotMatch(delivered[0].text, /NO VERDICT/);
+    // A completed follow-up turn with a typed verdict clears the early-exit mark.
+    addWatch({ owner: "lead-1", stallMin: 15, items: [{ kind: "agent", ref: "w-1" }] }, { home: sb.home, now: clock.t });
+    clock.t += MIN;
+    engine.onRunnerEvent({ kind: "turn_started", agentId: "w-1" });
+    engine.onRunnerEvent(agentEv("w-1", "running", { labels: { role: "worker", profile: "Review" } }));
+    text = "FAIL 1/0/0 ea0c2bc";
+    engine.onRunnerEvent(agentEv("w-1", "idle", { labels: { role: "worker", profile: "Review" } }));
+    engine.onRunnerEvent({ kind: "turn_ended", agentId: "w-1", outcome: { kind: "completed" } });
+    clock.t += MIN;
+    await engine.tick();
+    // A stall ping leaves its set armed, so both sets now complete on the new turn's verdict.
+    assert.deepEqual(delivered.map((d) => d.pingKey), ["stall-1", "done", "done"]);
+    for (const d of delivered.slice(1)) {
+      assert.match(d.text, /agent w-1: done — FAIL 1\/0\/0 ea0c2bc/);
+      assert.doesNotMatch(d.text, /ended-early/);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
