@@ -78,12 +78,12 @@ run("fold ON (default): One Chat on screen, so the dialog has no prompt box, onl
   }
 });
 
-run("1440: One Chat is folded beside a lane chat, so there is nowhere to type /spawn and the box stays", async (session) => {
-  const { page, context } = await open(session, { width: 1440 });
+run("1000: One Chat is a drawer (always-open rail starts at 1091px), so there is nowhere to type /spawn and the box stays", async (session) => {
+  const { page, context } = await open(session, { width: 1000 });
   assert.equal(await page.locator("#shell-v2-overlord-chat").count(), 0);
   await page.getByText("Initial prompt", { exact: true }).waitFor();
   assert.equal(await page.getByTestId("handoff-prompt-in-onechat").count(), 0);
-  await page.screenshot({ path: new URL("../docs/shots/desk-oc-f9/handoff-no-onechat-1440-dark.png", import.meta.url).pathname, animations: "disabled" });
+  await page.screenshot({ path: new URL("../docs/shots/desk-oc-f9/handoff-no-onechat-1000-dark.png", import.meta.url).pathname, animations: "disabled" });
   await context.close();
 });
 
