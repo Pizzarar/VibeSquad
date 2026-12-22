@@ -1,6 +1,7 @@
 // Timeline board screen (idea-3147 T2b, option A: one row per lane around a NOW line). Rendering only: the data comes from
 // buildTimelineBoard and the rules from timelineBoardLayout, so a three-column view can replace this file's body alone.
 import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
+import { liveClaim } from "./workingSignal";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
@@ -14,14 +15,15 @@ const clip = (text: string, max = 400) => (text.length > max ? `${text.slice(0, 
 
 function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lane: BoardLane; now: number; selected: boolean; onSelect: () => void }) {
   const review = item.role === "review";
+  const live = useRunnerLink() === "up";
   const ago = agoText(item.dispatchedAt, now);
   let kind: string;
   let tag: string | null = null;
   let note: string | null = null;
   if (item.bucket === "active") {
-    kind = item.noConfirmedAgent ? "noagent" : review ? "rev" : "run";
+    kind = !live ? "stale" : item.noConfirmedAgent ? "noagent" : review ? "rev" : "run";
     tag = item.role === "lead" ? "LEAD" : item.role === "buddy" ? "BUDDY" : review ? "REVIEW" : "BUILD";
-    note = item.noConfirmedAgent ? "no agent running" : ago ? `dispatched ${ago}` : null;
+    note = !live ? `last known${ago ? ` · dispatched ${ago}` : ""}` : item.noConfirmedAgent ? "no agent running" : ago ? `dispatched ${ago}` : null;
   } else if (item.bucket === "blocked") {
     kind = "blk";
     tag = review ? "REVIEW" : null;
@@ -145,10 +147,10 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   // The headline is the project total of distinct running agents; the second line says how many have a row here.
   const confirmed = notes.agents;
   const partialTag = fs.partial ? "partial" : "not refreshed";
-  const count = (bucket: BoardBucket) => bucket === "active" ? confirmed : board.totals[bucket];
+  const count = (bucket: BoardBucket) => bucket === "active" ? liveClaim(runnerLink, confirmed).n : board.totals[bucket];
   const tiles: { bucket: BoardBucket; note: string[]; warn?: string }[] = [
-    { bucket: "active", warn: !fs.waiting && notes.noAgent ? `${notes.noAgent} started, no agent running` : undefined,
-      note: fs.waiting ? ["loading"] : !fs.known.active && !confirmed ? ["unknown"]
+    { bucket: "active", warn: !fs.waiting && live && notes.noAgent ? `${notes.noAgent} started, no agent running` : undefined,
+      note: fs.waiting ? ["loading"] : !live ? [liveClaim(runnerLink, 0).note, ...activeParts] : !fs.known.active && !confirmed ? ["unknown"]
         : [...(activeParts.length ? activeParts : ["nothing running"]),
           ...(notes.hiddenAgents ? [`${notes.visibleLanes} in visible lanes · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
@@ -156,7 +158,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     { bucket: "coming", note: fs.waiting ? ["loading"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
         : board.totals.coming === 0 ? ["none queued yet"] : [`${notes.awaitingOk} need your OK`, ...(fs.known.coming ? [] : [partialTag])] },
   ];
-  const dash = (bucket: BoardBucket) => fs.waiting || (!fs.known[bucket] && count(bucket) === 0);
+  const dash = (bucket: BoardBucket) => fs.waiting || (bucket === "active" && !live) || (!fs.known[bucket] && count(bucket) === 0);
   const allKnown = fs.known.active && fs.known.blocked && fs.known.coming;
   return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board" data-filter={filter ?? undefined}>
     <div className="tb-counts" role="group" aria-label="Filter by status">
@@ -209,7 +211,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     </div>
     {shownSelection && <aside className="tb-detail" aria-label="Selected item">
       <div><strong title={shownSelection.item.title}>{shownSelection.item.title}</strong>
-        <span>{shownSelection.laneName} · {BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent ? " · no agent running" : ""}</span>
+        <span>{shownSelection.laneName} · {BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent && live ? " · no agent running" : ""}</span>
         {shownSelection.item.bucket === "blocked" && <p>{shownSelection.item.reason}{shownSelection.item.waitsOn === "owner" ? " · waits on you" : ""}</p>}
         {shownSelection.item.rawReason && <details><summary>Original error text</summary><p className="tb-raw">{clip(shownSelection.item.rawReason, 1200)}</p></details>}
         {agoText(shownSelection.item.dispatchedAt, now) && <p>Dispatched {agoText(shownSelection.item.dispatchedAt, now)}</p>}

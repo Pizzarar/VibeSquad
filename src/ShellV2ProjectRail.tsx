@@ -1,4 +1,5 @@
-import { WorkingSignal } from "./WorkingSignal";
+import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
+import { liveProjectState } from "./workingSignal";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
@@ -69,6 +70,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   /** "cockpit": one ghost + menu and a bottom Settings gear, no Decide link. Anything else keeps the classic utilities. */
   variant?: "cockpit";
 }) {
+  const link = useRunnerLink();
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);
   const list = useRef<HTMLDivElement>(null);
@@ -214,14 +216,16 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   };
 
   const renderProject = (project: RailProject) => {
-    const { id, name, needsYou, state } = project;
-    const railRunning = state === "asleep" ? 0 : project.running;
+    const { id, name, needsYou } = project;
+    const live = liveProjectState(link, project.state);
+    const state = live.state;
+    const railRunning = project.state === "asleep" ? 0 : project.running;
     const color = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(project.color) ? project.color : "#b9a2ff";
     const mark = marks.get(id.toLowerCase());
     const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
-    const status = state[0].toUpperCase() + state.slice(1);
+    const status = live.text[0].toUpperCase() + live.text.slice(1);
     const title = `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
-    const label = `${name}, ${needsYou} need you, ${state}`;
+    const label = `${name}, ${needsYou} need you, ${live.text}`;
     const targetFolder = folders.find(folder => folder.name === project.folder);
     return (
       <div className="shell-v2-rail-project" key={id}>
@@ -268,7 +272,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           </span>
           <span className="shell-v2-rail-name">{shortName}</span>
           <WorkingSignal marker="label" running={railRunning} className="shell-v2-rail-working-label" testId="rail-working-label" />
-          <span className="shell-v2-rail-state">{state}</span>
+          <span className="shell-v2-rail-state">{live.short}</span>
         </button>
         {canEdit && <button type="button" className="shell-v2-rail-action" aria-label={`Move ${name} to folder…`}
           title="Move to folder…" onClick={() => openDialog({ kind: "move", project })}>⋯</button>}
