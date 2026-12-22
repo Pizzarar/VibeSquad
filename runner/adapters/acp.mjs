@@ -613,7 +613,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });
             const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
             emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
-            if (rejected && why && reviewPolicy) turnRefusal = { cmd: refusedCommandName(toolName), why: String(why) };
+            if (rejected && why && reviewPolicy) {
+              const kind = reviewToolKind(m.params?.toolCall) ?? 'other';
+              turnRefusal = { cmd: kind === 'execute' ? refusedCommandName(toolName) : refusedToolName(toolName, kind), why: String(why), kind };
+            }
           }
           write({ id: m.id, result });
         }
@@ -983,7 +986,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           // parked with NO VERDICT. When that cancel follows our own refusal (not a cancel()/kill), re-prompt the same session with
           // the reason, at most MAX_REFUSAL_REPROMPTS times. No reject in the turn: no re-prompt.
           while (r?.stopReason === 'cancelled' && turnRefusal && !cancelling && !stopped && sessionReprompts < MAX_REFUSAL_REPROMPTS) {
-            const text2 = refusalReprompt(turnRefusal.cmd, turnRefusal.why);
+            const text2 = refusalReprompt(turnRefusal.cmd, turnRefusal.why, turnRefusal.kind);
             sessionReprompts++;
             emit('warning', { message: `idea-3372: turn cancelled after refused command ${turnRefusal.cmd}; re-prompting (${sessionReprompts}/${MAX_REFUSAL_REPROMPTS})` });
             turnRefusal = null;
@@ -1041,7 +1044,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const done = { stopReason: r?.stopReason };
           if (cancelledByRefusal) {
             done.cancelledByRefusedCommand = cancelledByRefusal;
-            done.note = `cancelled by refused command: ${cancelledByRefusal}`;
+            done.note = `cancelled by refused ${turnRefusal?.kind && turnRefusal.kind !== 'execute' ? 'tool' : 'command'}: ${cancelledByRefusal}`;
             emit('warning', { message: done.note });
           }
           if (reportedCost !== undefined) { costTotal = reportedCost; costKnown = true; }
@@ -1127,7 +1130,11 @@ export function acpMcpServer(spec, env = {}) {
 // idea-3372: re-prompt after Grok cancels the turn on our own refusal.
 export const MAX_REFUSAL_REPROMPTS = 5;
 export const refusedCommandName = (title) => String(title ?? '').replace(/^Execute\s+`?/, '').replace(/`$/, '').slice(0, 200) || 'a command';
-export const refusalReprompt = (cmd, why) => `Command ${cmd} was refused by the read-only policy: ${why}. Continue the review without it and end with your verdict line.`;
+// Any refused tool request (edit/write, sub-agent, other) is named with its kind and title (path included), never as a command.
+export const refusedToolName = (title, kind) => `${kind} request ${String(title ?? '').slice(0, 200) || '(untitled)'}`;
+export const refusalReprompt = (cmd, why, kind = 'execute') => (kind === 'execute'
+  ? `Command ${cmd} was refused by the read-only policy: ${why}. Continue the review without it and end with your verdict line.`
+  : `The tool ${cmd} was refused by the read-only policy: ${why}. Continue the review without it: do not retry it and do not start sub-agents; keep reading and searching directly, and end with your verdict line.`);
 export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not a person, answers your tool permission requests. `
   + `File edits, writes inside a checkout, git writes and any shell command off the read-only allowlist (${REVIEW_COMMANDS.join(', ')}; `
   + `no exec wrappers but xargs; no vs, unset, export or env) are rejected. A rejected call did not run: do not stop or ask about it; `
