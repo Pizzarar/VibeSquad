@@ -183,7 +183,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       } else {
         if (width === 1024) {
           await page.keyboard.press("Escape");
-          await page.locator(".shell-v2-cockpit-stations summary").click();
+          await page.locator(".shell-v2-cockpit-stations > summary").click();
           await direction.click();
         } else if (await direction.getAttribute("aria-pressed") !== "true") {
           await direction.click();

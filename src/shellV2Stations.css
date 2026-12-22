@@ -529,3 +529,38 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-
   .shell-v2-station-bar .shell-v2-station-reorder-label { display: none; }
   .shell-v2-station-bar .shell-v2-station-reorder-icon { display: inline; }
 }
+
+/* B3: cockpit strip keeps nine primary stations; the rest sit behind a keyboard-reachable More menu. */
+.shell-v2-station-scroll[data-more] { grid-template-columns: auto minmax(0, 1fr) auto auto auto; }
+.shell-v2-station-more { position: relative; }
+.shell-v2-station-more > summary {
+  list-style: none;
+  cursor: pointer;
+  min-height: 26px;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.shell-v2-station-more > summary::-webkit-details-marker { display: none; }
+.shell-v2-station-more[data-active] > summary,
+.shell-v2-station-more[open] > summary { background: var(--surface-3); border-color: var(--accent); }
+.shell-v2-station-more > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.shell-v2-station-more-menu {
+  position: absolute;
+  z-index: 5;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: 0;
+  display: grid;
+  gap: 4px;
+  min-width: 190px;
+  padding: 6px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+}
+.shell-v2-station-more-menu .shell-v2-station-tab { display: flex; }
+.shell-v2-station-more-menu .shell-v2-station-tab > button:first-child { flex: 1; justify-content: flex-start; }
