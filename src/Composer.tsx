@@ -186,6 +186,8 @@ type ComposerProps = {
   /** B16: Normal mode only. When set, the two-row composer bar replaces ComposerMore. */
   boringConfig?: ReturnType<typeof useAgentConfig>;
   compactOverlordChat?: boolean;
+  /** Recipient name for the compact chat's placeholder and label when it is not the Overlord. */
+  compactTarget?: string;
   phoneChat?: boolean;
   prompts?: ReactNode;
   /** Conference B2: set only on the Squad's RiffBot; opens the "Ask a second model" modal. */
@@ -211,6 +213,7 @@ export function Composer({
   onCancelQueued,
   boringConfig,
   compactOverlordChat,
+  compactTarget,
   phoneChat,
   prompts,
   onAskSecondModel,
@@ -721,11 +724,11 @@ export function Composer({
           ref={taRef}
           value={draft}
           rows={compactOverlordChat ? 1 : undefined}
-          aria-label={compactOverlordChat ? "Message Overlord" : undefined}
+          aria-label={compactOverlordChat ? `Message ${compactTarget ?? "Overlord"}` : undefined}
           aria-keyshortcuts={compactOverlordChat ? (sendKey === "ctrl-enter" ? "Control+Enter Control+Shift+Enter" : "Enter Control+Enter") : undefined}
           placeholder={
             compactOverlordChat
-              ? "Steer Overlord"
+              ? `Steer ${compactTarget ?? "Overlord"}`
               : phoneChat
                 ? `Message ${phoneTargetName(agent)}…`
                 : `Message ${composerTargetName(agent)}… (${sendKey === "ctrl-enter" ? "Ctrl+Enter to send, Ctrl+Shift+Enter to interrupt" : "Enter to send, Ctrl+Enter to interrupt"})`

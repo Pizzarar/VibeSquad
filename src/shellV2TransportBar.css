@@ -53,11 +53,6 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-transport-controls .shell-v2-
   padding-inline: 7px;
 }
 
-html[data-vibe="boring"] .shell-v2-frame .shell-v2-transport-controls [data-testid="shell-v2-ship-wave"] {
-  border-color: var(--border-strong);
-  font-weight: 600;
-}
-
 .shell-v2-transport-controls .shell-v2-hold-title {
   border: 1px solid var(--st-attn);
   border-radius: 4px;
@@ -213,20 +208,6 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-transport-controls [data-test
   overflow-wrap: anywhere;
 }
 
-.shell-v2-ship-dialog {
-  box-sizing: border-box;
-  width: min(28rem, calc(100% - 32px));
-  padding: 16px;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  background: var(--surface-1);
-  color: var(--text-1);
-}
-
-.shell-v2-ship-dialog::backdrop { background: #0008; }
-.shell-v2-ship-dialog h2 { margin: 0; font-size: 1.1em; }
-.shell-v2-ship-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-
 @container boring-shell (max-width: 52rem) {
   .shell-v2-transport-bar {
     flex-basis: 100%;
@@ -356,8 +337,10 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-exposure button {
   gap: 4px;
 }
 
-.shell-v2-station-bar > .shell-v2-cockpit-menu :is(.shell-v2-lift, .shell-v2-hold-error, .shell-v2-revert-note) {
+/* html[data-vibe] prefix: must outrank `.shell-v2-revert > .shell-v2-lift` (max-content, 40rem) so the confirmation fits the 17rem Navigate overlay at every width. */
+html[data-vibe="boring"] .shell-v2-station-bar > .shell-v2-cockpit-menu :is(.shell-v2-lift, .shell-v2-hold-error, .shell-v2-revert-note) {
   position: static;
+  inset-inline: auto;
   width: auto;
   max-width: 100%;
 }

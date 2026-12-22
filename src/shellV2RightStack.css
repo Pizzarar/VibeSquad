@@ -187,3 +187,22 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 @media (min-width: 1025px) {
   .shell-v2-right-disclosure-body { max-height: min(30dvh, 240px); }
 }
+
+.shell-v2-right-scope { margin-left: 0.4em; font-weight: 400; font-size: 0.85em; opacity: 0.7; }
+
+/* Below the side-column width the stack is a collapsed bottom drawer; keep just the Overlord composer in view so there is always a chat to talk in. */
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat-panel > header,
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat .timeline,
+.shell-v2-right-stack[data-compact] .shell-v2-right-prompts { display: none; }
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat { max-height: none; }
+
+/* A recipient line is shown only where the header is hidden (compact drawer) or the transcript is minimized. */
+.shell-v2-right-chat-to { display: none; margin: 0; font-size: var(--t-small); color: var(--muted); }
+.shell-v2-right-stack[data-compact] .shell-v2-right-chat-to, .shell-v2-right-chat-to[data-explicit] { display: block; }
+.shell-v2-right-chat-none { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0; font-size: var(--t-small); }
+.shell-v2-right-chat-none p { margin: 0; }
+.shell-v2-right-chat[data-minimized] .timeline,
+.shell-v2-right-chat[data-minimized] .shell-v2-right-prompts,
+.shell-v2-right-chat[data-minimized] .decision-sticky-stack { display: none; }
+.shell-v2-right-chat[data-minimized] { max-height: none; }
+.shell-v2-right-chat-panel:has(.shell-v2-right-chat[data-minimized]) .shell-v2-right-chat-to { display: block; }

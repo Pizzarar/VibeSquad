@@ -338,3 +338,16 @@ html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-action:foc
   font: inherit;
 }
 .shell-v2-rail-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; margin-top: 14px; }
+
+/* Outside the cockpit (Home, chat, Decide) on desktop the rail keeps a fixed left column. */
+html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-home-rail) { padding-inline-start: 66px; }
+html[data-vibe="boring"] .shell-v2-home-rail {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 66px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  z-index: 2;
+}

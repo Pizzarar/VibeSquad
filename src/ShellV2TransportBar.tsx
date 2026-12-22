@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { fetchLeaveDigest } from "./leaveDigest";
-import { type SchedulerStatus, formatTokens } from "./shellV2Logic";
+import { type SchedulerStatus, formatTokens, hasRecordedSpend } from "./shellV2Logic";
 import { recordedTokensPerMinute, tokenSample, transportMetrics, type TokenSample } from "./shellV2TransportBarLogic";
 import { useNowTick } from "./useNowTick";
 import { saveKeepBuilding } from "./teams";
@@ -67,27 +67,6 @@ function KeepBuilding({ projectId }: { projectId: string }) {
   </>;
 }
 
-function ShipWave({ projectName, waveNumber }: { projectName: string; waveNumber?: number }) {
-  const [open, setOpen] = useState(false);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const title = useId();
-  const detail = useId();
-  useEffect(() => { if (open) dialog.current?.showModal(); }, [open]);
-  return <>
-    <button type="button" aria-haspopup="dialog" data-testid="shell-v2-ship-wave"
-      onClick={() => setOpen(true)}>Ship wave{waveNumber ? ` ${waveNumber}` : ""}</button>
-    {open && <dialog ref={dialog} className="shell-v2-ship-dialog" aria-labelledby={title} aria-describedby={detail}
-      onClose={() => setOpen(false)}>
-      <h2 id={title}>Ship wave · {projectName}</h2>
-      <p id={detail}>Wave shipping is unavailable for this project.</p>
-      <div className="shell-v2-ship-actions">
-        <button type="button" onClick={() => dialog.current?.close()}>Cancel</button>
-        <button type="button" disabled>Confirm ship</button>
-      </div>
-    </dialog>}
-  </>;
-}
-
 function DueTimeLeft({ dueAt }: { dueAt: string }) {
   const now = useNowTick();
   const minutes = Math.ceil((Date.parse(dueAt) - now) / 60_000);
@@ -96,13 +75,12 @@ function DueTimeLeft({ dueAt }: { dueAt: string }) {
   return <span className="shell-v2-transport-time-left">{hours > 0 && `${hours}h `}{minutes % 60}m left</span>;
 }
 
-export function ShellV2TransportBar({ project, status, error, owner, cockpit, waveNumber, children }: {
+export function ShellV2TransportBar({ project, status, error, owner, cockpit, children }: {
   project: { id: string; name: string } | null;
   status: SchedulerStatus | null;
   error: boolean;
   owner: boolean;
   cockpit: boolean;
-  waveNumber?: number;
   children?: ReactNode;
 }) {
   const projectId = project?.id ?? null;
@@ -123,6 +101,7 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, wa
   }, [status, error, projectId]);
 
   const metrics = transportMetrics(status, projectId);
+  const recorded = hasRecordedSpend(status, projectId); // nothing recorded = no data: hide the readouts rather than show 0 / —
   const lit = rate === null ? 0 : Math.min(10, Math.ceil(rate / 2_000));
   const widthQuery = cockpit ? "(max-width: 60rem)" : "(max-width: 92rem)";
   const subscribe = useCallback((update: () => void) => subscribeToCompactMetrics(widthQuery, update), [widthQuery]);
@@ -133,36 +112,31 @@ export function ShellV2TransportBar({ project, status, error, owner, cockpit, wa
   );
   const readouts = (
     <div className="shell-v2-transport-metrics" role="group" aria-label="Run metrics">
-      <span className="shell-v2-transport-rate" title="Scheduler-recorded tokens per minute between status reads">
+      {recorded && <span className="shell-v2-transport-rate" title="Scheduler-recorded tokens per minute between status reads">
         <span className="shell-v2-transport-vu" aria-hidden="true">
           {Array.from({ length: 10 }, (_, index) => <i key={index} data-lit={index < lit || undefined} />)}
         </span>
         <span>{rate === null ? "—" : formatTokens(rate)} tok/min</span>
-      </span>
-      <span className="shell-v2-transport-spend" title="Recorded scheduler spend and configured cap">
+      </span>}
+      {recorded && <span className="shell-v2-transport-spend" title="Recorded scheduler spend and configured cap">
         <span>{cockpit ? "" : "Spend "}{metrics.spendLabel}</span>
         {metrics.spendFraction !== null && <progress aria-label="Spend against cap" aria-valuetext={metrics.spendLabel}
           value={metrics.spendFraction} max={1} />}
-      </span>
-      <span className="shell-v2-transport-due" title={metrics.dueTitle}>
+      </span>}
+      {metrics.dueAt && <span className="shell-v2-transport-due" title={metrics.dueTitle}>
         <span className="shell-v2-transport-due-value"><span>{cockpit ? "Due" : "Next due"}</span>{" "}{metrics.dueAt
           ? <time dateTime={metrics.dueAt}>{metrics.dueLabel}</time> : "—"}</span>
-        {cockpit && metrics.dueAt && <DueTimeLeft dueAt={metrics.dueAt} />}
-      </span>
+        {cockpit && <DueTimeLeft dueAt={metrics.dueAt} />}
+      </span>}
     </div>
   );
   return <div className="shell-v2-transport-bar" data-testid="shell-v2-transport-bar">
     {owner && <div className="shell-v2-transport-controls" role="group" aria-label="Run controls">
       {children}
-      {project ? <>
-        <KeepBuilding key={project.id} projectId={project.id} />
-        <ShipWave key={project.id} projectName={project.name} waveNumber={cockpit ? waveNumber : undefined} />
-      </> : <>
-        <button type="button" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span></button>
-        <button type="button" disabled title="Open a project first">Ship wave</button>
-      </>}
+      {project ? <KeepBuilding key={project.id} projectId={project.id} />
+        : <button type="button" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span></button>}
     </div>}
-    {compactMetrics ? <details className="shell-v2-transport-overflow" onKeyDown={event => {
+    {compactMetrics ? (recorded || metrics.dueAt) && <details className="shell-v2-transport-overflow" onKeyDown={event => {
       if (event.key !== "Escape" || !event.currentTarget.open) return;
       event.stopPropagation();
       event.currentTarget.open = false;

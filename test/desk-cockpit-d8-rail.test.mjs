@@ -56,7 +56,7 @@ test("project creation opens from the cockpit rail and Home for owners", { timeo
     await page.keyboard.press("Escape");
     await modal.waitFor({ state: "detached" });
     await page.goto(baseUrl + "/?demo=1&view=home");
-    await page.getByRole("button", { name: "New project", exact: true }).click();
+    await page.getByTestId("boring-home-view").getByRole("button", { name: "New project", exact: true }).click();
     await modal.waitFor();
 
     const { page: reader } = await openCockpit("read-only");
