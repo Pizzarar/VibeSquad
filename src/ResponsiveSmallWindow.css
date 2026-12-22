@@ -49,6 +49,16 @@
   .composer { position: sticky; bottom: 0; flex-shrink: 0; }
 }
 
+/* idea-3398: below 1600px (RAIL_NARROW_CSS_PX) with BOTH rails opened by hand, a Lead / worker chat has the same narrow middle column:
+   the model select, settings menu, working chip and dock button ran past the edge and could not be reached. Same wrap as above. */
+@media (max-width: 1599px) {
+  .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar { height: auto; min-height: 44px; flex-wrap: wrap; row-gap: 2px; }
+  .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar .pin-focus-slot { flex: 1 1 360px; }
+  .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar .drawer-head-compact { flex-wrap: wrap; height: auto; min-height: 44px; row-gap: 8px; }
+  /* the subagent strip scrolls sideways: share the second row instead of taking a third */
+  .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar .drawer-subagents-bar { flex: 1 1 160px; }
+}
+
 @media (min-width: 2560px) {
   html { font-size: 125%; }
   .drawer, .panes-area { min-width: 0; width: 100%; max-width: none; }

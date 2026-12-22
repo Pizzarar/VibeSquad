@@ -10,7 +10,7 @@
   gap: 12px;
   margin-bottom: 24px;
 }
-.home-header h1 { margin: 0; font-size: 28px; }
+.home-header h1 { margin: 0; font-size: 28px; line-height: 1.25; } /* the page's 20px line-height is shorter than this text */
 .home-landing {
   display: inline-flex;
   align-items: center;
@@ -115,6 +115,8 @@
   overflow-wrap: anywhere;
 }
 .home-folder summary .home-badge { margin-inline-start: 4px; }
+/* A closed folder's content takes no box: otherwise it keeps a layout box below the summary, outside the folder. */
+.home-folder details:not([open]) > :not(summary) { display: none; }
 .home-folder-action { margin-block: 8px; }
 .home-project-card {
   display: grid;

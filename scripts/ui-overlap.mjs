@@ -63,7 +63,7 @@ async function reload(page, query = "") {
 }
 async function toSquadsHome(page) {
   await reset(page);
-  await page.getByRole("button", { name: "SQUADS", exact: true }).first().click({ timeout: 4000 });
+  await click(page, tid("breadcrumb-squads")); // idea-3398: the toolbar's SQUADS button is not mounted on the hub page or in a chat; the breadcrumb is on all of them
   await page.locator(tid("squads-home")).waitFor({ timeout: 6000 });
   await sleep(500);
 }
@@ -81,6 +81,20 @@ async function toHubPage(page) {
 async function expandSidebar(page) {
   const t = page.locator('[data-testid="sidebar-collapse-toggle"][aria-expanded="false"]').locator("visible=true").first();
   if (await t.count()) { await t.click({ timeout: 3000 }); await sleep(500); }
+}
+// idea-3398: the right rail also starts compact there, which hides the lane card (team tree, "⋯ More"). The choice is kept for the
+// session, so surfaces that expand it use resetPinRail as `after`: the next surfaces must still audit the default compact rail.
+async function expandPinRail(page) {
+  const t = page.locator('[data-testid="pin-rail-collapse-toggle"][aria-expanded="false"]').locator("visible=true").first();
+  if (await t.count()) { await t.click({ timeout: 3000 }); await sleep(500); }
+}
+async function resetPinRail(page) {
+  await page.evaluate(() => sessionStorage.removeItem("vibesquad.pinRailOpen.session")); // PIN_RAIL_SESSION_KEY, src/railCollapseLogic.ts
+  await reload(page);
+}
+async function toFocusRail(page) {
+  await toFocus(page);
+  await expandPinRail(page);
 }
 // PinMenu closes on ANY scroll or resize while open, and Playwright's click scrolls the target into view first: scroll it in, let the
 // sidebar settle, then open the menu with a DOM click so nothing scrolls after it opens (short viewports, e.g. 1280x720).
@@ -250,8 +264,8 @@ export const SURFACES = [
     after: async (p) => { await reload(p); },
     mobile: (p) => phoneBuddy(p, "vibesquad", "&bsUsed=115000"),
   },
-  { id: "focus-lead", setup: async (p) => { await toFocus(p); await click(p, tid("pin-team-lead")); await sleep(700); }, mobile: (p) => phoneTab(p, "overlord") },
-  { id: "focus-worker", setup: async (p) => { await toFocus(p); await click(p, tid("pin-team-worker-demo-art-o")); await sleep(700); }, mobile: (p) => phoneTab(p, "riffbot") },
+  { id: "focus-lead", setup: async (p) => { await toFocusRail(p); await click(p, tid("pin-team-lead")); await sleep(700); }, after: resetPinRail, mobile: (p) => phoneTab(p, "overlord") },
+  { id: "focus-worker", setup: async (p) => { await toFocusRail(p); await click(p, tid("pin-team-worker-demo-art-o")); await sleep(700); }, after: resetPinRail, mobile: (p) => phoneTab(p, "riffbot") },
   { id: "hub", setup: (p) => toHub(p), mobile: false },
   { id: "sky-idle", setup: (p) => toHub(p), mobile: false }, // no live RiffBot / Overlord: the "Spin Up" TVs
   { id: "sky-rest", setup: (p) => toHub(p, "&riff=1"), after: async (p) => { await reload(p); }, mobile: false },
@@ -263,7 +277,7 @@ export const SURFACES = [
   { id: "rail-squads-icon", setup: toFocus, roots: [tid("pin-focus-bar")], mobile: false },
   { id: "settings", setup: async (p) => { await reset(p); await click(p, tid("sidebar-settings-btn")); await p.locator(tid("settings-pane")).waitFor({ timeout: 6000 }); await sleep(600); }, mobile: false },
   { id: "menu-drawer-config", setup: async (p) => { await toFocus(p); await click(p, tid("drawer-config-menu-btn")); await sleep(400); }, mobile: false },
-  { id: "menu-drawer-more", setup: async (p) => { await toFocus(p); await click(p, tid("drawer-more-toggle")); await sleep(400); }, mobile: false },
+  { id: "menu-drawer-more", setup: async (p) => { await toFocusRail(p); await click(p, tid("drawer-more-toggle")); await sleep(400); }, after: resetPinRail, mobile: false },
   { id: "menu-pin-tile", setup: async (p) => { await toHubPage(p); await expandSidebar(p); await openSidebarPinMenu(p); await sleep(400); }, mobile: false }, // the sidebar pin menu
   { id: "sidebar-needs-hover", setup: toSidebarNeeds, check: checkSidebarNeedsRows, checkOnly: true, after: async (p) => { await reload(p); }, roots: [".sidebar .boring-needs-you"], mobile: false }, // Needs-you rows at rest / hover / menu-open
   { id: "modal-command-palette", setup: async (p) => { await reset(p); await p.keyboard.press("Control+k"); await p.locator(tid("command-palette")).waitFor({ timeout: 4000 }); await sleep(300); }, mobile: false },
