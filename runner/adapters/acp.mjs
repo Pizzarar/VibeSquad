@@ -426,6 +426,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let wakeModeCheck;
       let promptInFlight = false;
       let imageCapable = false;
+      let sessionReprompts = 0; // refusal re-prompts used by this session (cap MAX_REFUSAL_REPROMPTS)
+      let turnRefusal = null; // idea-3372: the last command our own policy refused (reject_once) in the running prompt turn
       let cancelling = false; // cancel() sent: the aborted prompt's rejection and a following exit are ours, never an upstream failure
       let stopped = false; // set by kill(): pump() must not start another turn after the child is being torn down
       const queue = [];
@@ -611,6 +613,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });
             const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
             emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
+            if (rejected && why && reviewPolicy) turnRefusal = { cmd: refusedCommandName(toolName), why: String(why) };
           }
           write({ id: m.id, result });
         }
@@ -974,7 +977,19 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
           pendingSystem = '';
           const ctxStart = ctxPrev;
-          const r = await request('session/prompt', { sessionId, prompt });
+          turnRefusal = null;
+          let r = await request('session/prompt', { sessionId, prompt });
+          // idea-3372: Grok 2.0.21 ends the whole turn (stopReason cancelled) right after a reject_once, on its own, so the Review
+          // parked with NO VERDICT. When that cancel follows our own refusal (not a cancel()/kill), re-prompt the same session with
+          // the reason, at most MAX_REFUSAL_REPROMPTS times. No reject in the turn: no re-prompt.
+          while (r?.stopReason === 'cancelled' && turnRefusal && !cancelling && !stopped && sessionReprompts < MAX_REFUSAL_REPROMPTS) {
+            const text2 = refusalReprompt(turnRefusal.cmd, turnRefusal.why);
+            sessionReprompts++;
+            emit('warning', { message: `idea-3372: turn cancelled after refused command ${turnRefusal.cmd}; re-prompting (${sessionReprompts}/${MAX_REFUSAL_REPROMPTS})` });
+            turnRefusal = null;
+            r = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: text2 }] });
+          }
+          const cancelledByRefusal = r?.stopReason === 'cancelled' && !cancelling && !stopped && turnRefusal ? turnRefusal.cmd : null;
           compacting = false;
           if (pool && (cancelling || stopped || r?.stopReason === 'cancelled')) {
             interruptMeter();
@@ -1024,6 +1039,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           // Plan usage draws on a subscription allowance, even when a list price exists.
           if (tok && !isPlanBilledModel(activeModel, provider)) turnCost = estimateCostUsd(activeModel, tok);
           const done = { stopReason: r?.stopReason };
+          if (cancelledByRefusal) {
+            done.cancelledByRefusedCommand = cancelledByRefusal;
+            done.note = `cancelled by refused command: ${cancelledByRefusal}`;
+            emit('warning', { message: done.note });
+          }
           if (reportedCost !== undefined) { costTotal = reportedCost; costKnown = true; }
           else if (turnCost !== null) { costTotal += turnCost; costKnown = true; done.costEstimated = true; } // price-table figure, not provider-billed
           if (costKnown) done.costUsd = costTotal;
@@ -1104,6 +1124,10 @@ export function acpMcpServer(spec, env = {}) {
 // idea-2913: first-turn note for a read-only worker that keeps its shell (Grok Review/Pre-check default mode). The runner
 // answers each refused request with reject_once, which Grok reports to the model as "The user rejected this action; stop
 // and ask": this says the rejection is the allowlist, so the reviewer continues instead of ending its turn.
+// idea-3372: re-prompt after Grok cancels the turn on our own refusal.
+export const MAX_REFUSAL_REPROMPTS = 5;
+export const refusedCommandName = (title) => String(title ?? '').replace(/^Execute\s+`?/, '').replace(/`$/, '').slice(0, 200) || 'a command';
+export const refusalReprompt = (cmd, why) => `Command ${cmd} was refused by the read-only policy: ${why}. Continue the review without it and end with your verdict line.`;
 export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not a person, answers your tool permission requests. `
   + `File edits, writes inside a checkout, git writes and any shell command off the read-only allowlist (${REVIEW_COMMANDS.join(', ')}; `
   + `no exec wrappers but xargs; no vs, unset, export or env) are rejected. A rejected call did not run: do not stop or ask about it; `
