@@ -443,7 +443,10 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
   line-height: 1.35;
 
   &[data-tone="blocking"] { --chip-tone: var(--st-attn); }
+  /* A chip that cannot send (its row is gone): a warning, not a target. */
+  &[data-tone="err"] { --chip-tone: var(--st-err); }
   > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  &[data-tone="err"] > span { color: var(--st-err); }
   > button { flex: none; min-width: 24px; min-height: 24px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); cursor: pointer; }
   > button:hover { background: var(--surface-3); color: var(--text); }
 }
@@ -464,13 +467,3 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
 .one-chat-receipt[data-tone="err"] { color: var(--st-err); }
 .one-chat-receipt > time { opacity: 0.7; margin-inline-end: 4px; font-variant-numeric: tabular-nums; }
 .one-chat-receipt > time::after { content: " · system"; }
-/* A chip that cannot send (its row is gone): a warning, not a target. */
-.one-chat-armed[data-tone="err"] {
-  margin: 2px 0 4px;
-  padding: 2px 4px 2px 8px;
-  border: 1px solid var(--st-err);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--st-err) 14%, transparent);
-
-  > span { color: var(--st-err); font-weight: 600; }
-}

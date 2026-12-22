@@ -22,6 +22,15 @@ const yesno = { ...base, id: "ny-yn", ask: "Ship tonight?", kind: "yesno", decid
 const chatRows = Array.from({ length: 12 }, (_, i) => ({ item: { type: "assistant_message", text: `Chat update ${i}: the release lane is on its way.` },
   timestamp: new Date(1700000000000 + i * 1000).toISOString(), seqStart: i + 1 }));
 
+/** The element is drawn in this theme colour. */
+const paintedAs = (el, token, prop = "borderTopColor") => el.evaluate((node, [name, key]) => {
+  const probe = node.appendChild(document.createElement("i"));
+  probe.style.color = `var(${name})`;
+  const want = getComputedStyle(probe).color;
+  probe.remove();
+  return getComputedStyle(node)[key] === want;
+}, [token, prop]);
+
 test("decision reply: One Chat chip resolves the decision; flag off or no composer keeps the box", { timeout: 280_000 }, async t => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable); // a skip is not a pass
@@ -101,8 +110,9 @@ test("decision reply: One Chat chip resolves the decision; flag off or no compos
       assert.equal(await ui.arm("ny-opts").innerText(), "Answering in One Chat");
       assert.equal(await ui.arm("ny-opts").getAttribute("aria-pressed"), "true");
       assert.deepEqual([idle.outline, (await look()).outline], ["none", "solid"], "armed looks different");
-      assert.match(await ui.hint("ny-opts").innerText(), /Esc cancels/);
-      assert.equal(await ui.armed.getAttribute("data-tone"), null);
+      assert.match(await ui.hint("ny-opts").innerText(), /Esc in that box cancels/);
+      assert.equal(await ui.armed.getAttribute("data-tone"), "blocking", "an agent waits on this answer");
+      assert.ok(await paintedAs(ui.armed, "--st-attn"), "amber");
       await ui.area.fill("  Nightly, then beta ");
       await ui.shoot("chip");
       await ui.area.press("Enter");
@@ -232,6 +242,8 @@ test("decision reply: One Chat chip resolves the decision; flag off or no compos
       await ui.row("ny-free").waitFor({ state: "detached", timeout: 25_000 });
       await ui.page.waitForFunction(() => /^No longer open here: What should the release be called\?/.test(document.querySelector("#shell-v2-overlord-chat [data-testid=one-chat-armed]")?.innerText));
       assert.equal(await ui.armed.getAttribute("data-tone"), "err", "a warning, not a normal chip");
+      assert.ok(await paintedAs(ui.armed, "--st-err"), "red border");
+      assert.ok(await paintedAs(ui.armed.locator("span"), "--st-err", "color"), "red text");
       await ui.shoot("closed");
       for (let i = 0; i < 2; i++) { // a second Enter is held too
         await ui.area.press("Enter");

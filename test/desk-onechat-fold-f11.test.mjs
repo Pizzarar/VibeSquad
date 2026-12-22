@@ -96,13 +96,27 @@ run("no One Chat on screen: the old box stays; a stale hidden draft never sends 
   await ui.context.close();
 });
 
-run("live guard: minimizing or closing One Chat brings the box back, reopening hides it again", async (session) => {
+run("live guard: a minimized One Chat still takes /idea; losing its composer brings the box back, reopening hides it again", async (session) => {
   const ui = await open(session);
   await ui.hint.waitFor();
-  await ui.page.evaluate(() => document.querySelector("#shell-v2-overlord-chat").setAttribute("data-minimized", ""));
+  // The button only shows with the right stack expanded.
+  await ui.page.locator('.shell-v2-right-toggle[aria-expanded="false"]').click();
+  await ui.chat.getByRole("button", { name: "Minimize chat" }).click();
+  await ui.page.waitForTimeout(900); // two looks of useFoldReady
+  assert.equal(await ui.hint.count(), 1, "the hint stays: the composer is still on screen");
+  assert.equal(await ui.oldBox.count(), 0);
+  await ui.box.fill("/idea while minimized");
+  await ui.box.press("Enter");
+  await ui.chat.getByTestId("one-chat-receipt-latest").waitFor();
+  assert.deepEqual(ui.posts.map(p => p.text), ["while minimized"]);
+  await ui.page.evaluate(() => { document.querySelector("#shell-v2-overlord-chat").style.display = "none"; });
   await ui.oldBox.waitFor();
   assert.equal(await ui.hint.count(), 0);
-  await ui.page.evaluate(() => document.querySelector("#shell-v2-overlord-chat").removeAttribute("data-minimized"));
+  // Back, but below the rail's edge (hiding it reset the rail's scroll): the box stays until the composer can be seen.
+  await ui.page.evaluate(() => { document.querySelector("#shell-v2-overlord-chat").style.display = ""; });
+  await ui.page.waitForTimeout(900);
+  assert.equal(await ui.oldBox.count(), 1);
+  await ui.box.scrollIntoViewIfNeeded();
   await ui.hint.waitFor();
   assert.equal(await ui.oldBox.count(), 0);
   await ui.context.close();

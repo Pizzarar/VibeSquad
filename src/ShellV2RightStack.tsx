@@ -168,7 +168,7 @@ function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide }: { item:
 
   function answerInOneChat() {
     if (!composerOnScreen(ONE_CHAT_COMPOSER)) { setOwn(true); return; }
-    chip.current ??= { label: `Answering: ${item.ask}`, payload: { send: typed => sendReply.current(typed) } };
+    chip.current ??= { label: `Answering: ${item.ask}`, tone: "blocking", payload: { send: typed => sendReply.current(typed) } };
     setOneChatChip(chip.current);
     // In the narrow drawer the composer can sit below the edge.
     document.querySelector(ONE_CHAT_COMPOSER)?.scrollIntoView({ block: "nearest" });
@@ -215,7 +215,7 @@ function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide }: { item:
       </div>
       {replyable && !folded && inChat && <div className="shell-v2-right-reply-chat">
         <button type="button" className="btn ok" data-testid="decision-answer-in-one-chat" aria-pressed={answering} disabled={sending} onClick={answerInOneChat}>{answering ? "Answering in One Chat" : "Answer in One Chat"}</button>
-        {answering && <span role="status" data-testid="decision-armed-hint">Type it in One Chat, then send. Esc cancels.</span>}
+        {answering && <span role="status" data-testid="decision-armed-hint">Type it in One Chat, then send. Esc in that box cancels.</span>}
       </div>}
       {replyable && !folded && !inChat && <form className="shell-v2-right-reply" onSubmit={event => {
         event.preventDefault();

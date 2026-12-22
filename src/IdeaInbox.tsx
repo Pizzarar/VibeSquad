@@ -5,7 +5,7 @@ import type { PaseoAgent } from "./agentTypes";
 import { DEMO } from "./demoFlag";
 import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { useDraft } from "./drafts";
-import { useOneChatHere } from "./oneChatHere";
+import { useFoldReady } from "./oneChatFoldReady";
 import { openAgentInTab } from "./panes";
 import { getTeams, useTeams } from "./teams";
 import { auditCardPin, laneDisplayName, type Pin } from "./pins";
@@ -352,9 +352,9 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   const laneStages = useLaneStages(open, stageRefreshTick);
   const [draft, setDraft, clearDraft] = useDraft("inbox:draft");
   // One Chat fold F11 (idea-3240, flag vs.onechat.fold.f11, default ON): with One Chat on screen ideas are parked by typing `/idea <text>`
-  // there, so the box is replaced by a hint. Live: One Chat opening or closing swaps the box back. A saved draft stays (flag-off undo) but
-  // the hidden box cannot send it.
-  const parkInOneChat = useOneChatHere("f11");
+  // there, so the box is replaced by a hint. Live: the box comes back when One Chat's composer leaves the screen (minimizing the chat keeps
+  // its composer, so the hint stays). A saved draft stays (flag-off undo) but the hidden box cannot send it.
+  const parkInOneChat = useFoldReady("f11", open);
   const [laneFilter, setLaneFilter] = useState<string>("all");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -733,7 +733,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
       {open && (
         <div className="inbox-body">
           {parkInOneChat ? (
-            <div className="inbox-onechat-hint muted small" data-testid="inbox-park-in-onechat">
+            <div className="muted small" data-testid="inbox-park-in-onechat">
               Park an idea: type <code>/idea &lt;text&gt;</code> in the chat box on the right. A pasted dump is split into cards just like the old box did.
             </div>
           ) : (
