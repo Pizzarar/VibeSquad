@@ -2,7 +2,9 @@
 
 Plan: `docs/PLAN_PROVIDER_MIX_LADDER_1221.md` (P1). Docs only: no registry, chain-set or `providers.disabled` change.
 Owner 12-21 final: "We aren't subbing to grok that's final. Gemini main provider with swap between Claude n gpt".
-Grok = review-only, manual-only (idea-3084), grok-sub capped by the lead (reversible). Not in the swap pool.
+Owner correction 12-21 ~7:25 PM ET: "grok isnt gone we jsut arent resubbing". Grok stays usable (review-only, manual-only, idea-3084)
+until the sub lapses; it stays in ladders/review chains until then, and only the lapse is planned. Not in the swap pool.
+The grok-sub cap set by the lead 12-21 23:59Z stays until the owner decides on clearing it.
 
 Sources. `BK` = `LEAD_BAKEOFF_1219.md` (commit d102d5f2, idea-2906). `RFM` = `ROLE_FIT_MAP.md`. `LADDER` = `vs profiles --roles --json`,
 read 12-21. `SPILL` = live route log lines in `~/.vibesquad/logs/vibesquad--model-agnostic-ops.jsonl`, 2026-12-21T23:52-23:59Z.
