@@ -672,6 +672,26 @@ export async function observeRunWorktrees(runs, activity, { git = defaultGit, br
   return out;
 }
 
+const OID_RE = /^[0-9a-f]{40,64}$/;
+
+/**
+ * idea-3392: true only when `sha` is a two-parent merge whose tree is exactly git's own merge of its parents
+ * (`merge-tree --write-tree`, clean): it carries no hand-written resolution, so it needs no writer run (a lead's
+ * `git merge --no-ff` batch). Octopus merges, conflicts, edited trees and any git error return false (fail closed).
+ */
+export async function isCleanMerge(cwd, sha, git = defaultGit) {
+  if (!OID_RE.test(String(sha))) return false;
+  const parents = (await git(cwd, ["rev-list", "--parents", "-n", "1", sha]))?.trim().split(/\s+/);
+  if (!parents || parents[0] !== sha || parents.length !== 3 || !parents.every(p => OID_RE.test(p))) return false;
+  const [tree, merged] = await Promise.all([
+    git(cwd, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]),
+    git(cwd, ["merge-tree", "--write-tree", "--no-messages", parents[1], parents[2]]),
+  ]);
+  const want = tree?.trim();
+  const got = merged?.split("\n")[0].trim();
+  return !!want && OID_RE.test(want) && got === want;
+}
+
 export async function reviewFork(cwd, tip, git = defaultGit) {
   return (await reviewForkScope(cwd, tip, git)).base;
 }

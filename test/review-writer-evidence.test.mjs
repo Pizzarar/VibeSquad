@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
-import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, isCleanMerge, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   CLAUDE_CROSS_LABEL,
   claudeCrossLabelText,
@@ -1096,6 +1096,91 @@ test("idea-2780: cap the unexplained commit list at five", withRepo(async ({ rep
   assert.match(message, /\nand 2 more\nHint: /);
 }));
 
+// idea-3392: a lead's batch `merge --no-ff` of reviewed worker branches has no writer run. A clean merge passes and names
+// no writer; a merge with an edited tree or a hand-written conflict resolution still needs one.
+const span = (cwd, run, from, to) => ({ ...run, cwd, labels: { ...run.labels, stakes: "tierA-security" },
+  createdAt: new Date(from).toISOString(), updatedAt: new Date(to).toISOString() });
+
+test("idea-3392: a clean lead batch merge passes; writer families come only from the non-merge commits",
+  withRepo(async ({ dir, repo, root }) => {
+    git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "storage.ts", T0);
+    const w2 = join(dir, "worktrees", "w2");
+    git(repo, ["worktree", "add", "-q", "-b", "w2", w2, root]);
+    commitFile(w2, "tokens.ts", T0 + 10 * MIN);
+    git(repo, ["merge", "-q", "--no-ff", "--no-edit", "w2"], T0 + 3 * 60 * MIN); // the lead's merge: no run covers it
+    const merge = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(repo, merge), true);
+    const agents = [span(repo, CLAUDE, T0 - MIN, T0 + MIN), span(w2, GEMINI, T0 + 9 * MIN, T0 + 11 * MIN)];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.deepEqual(await promiseWriters(repo, labels, review, agents), ["claude", "gemini"]);
+    // Without the Gemini worker's run its commit is unexplained: the clean merge never stands in for a writer.
+    await assert.rejects(promiseWriters(repo, labels, review, agents.slice(0, 1)), error =>
+      error.message.startsWith("Unexplained Tier A") && !error.message.includes(merge.slice(0, 8)));
+  }),
+);
+
+test("idea-3392: a lead merge with an edited tree still needs a writer run", withRepo(async ({ dir, repo, root }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  commitFile(repo, "storage.ts", T0);
+  const w2 = join(dir, "worktrees", "w2");
+  git(repo, ["worktree", "add", "-q", "-b", "w2", w2, root]);
+  commitFile(w2, "w2.txt", T0 + 10 * MIN);
+  git(repo, ["merge", "-q", "--no-ff", "--no-commit", "w2"], T0 + 3 * 60 * MIN);
+  const merge = commitFile(repo, "tokens.ts", T0 + 3 * 60 * MIN); // extra file added inside the merge commit
+  assert.equal(await isCleanMerge(repo, merge), false);
+  const agents = [span(repo, CLAUDE, T0 - MIN, T0 + MIN), span(w2, GEMINI, T0 + 9 * MIN, T0 + 11 * MIN)];
+  const message = await tierADiagnostic(repo, agents);
+  assert.match(message, new RegExp(`${merge.slice(0, 8)} \\([^)]*"tokens\\.ts"[^)]*\\) — merge commit not on origin`));
+}));
+
+test("idea-3392: a hand-resolved conflict merge still needs a writer run", withRepo(async ({ dir, repo, root }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  commitFile(repo, "storage.ts", T0);
+  const w2 = join(dir, "worktrees", "w2");
+  git(repo, ["worktree", "add", "-q", "-b", "w2", w2, root]);
+  commitFile(w2, "storage.ts", T0 + 10 * MIN); // same file, different content: conflicts
+  assert.throws(() => git(repo, ["merge", "-q", "--no-ff", "--no-edit", "w2"], T0 + 3 * 60 * MIN));
+  writeFileSync(join(repo, "storage.ts"), "hand-written resolution\n");
+  git(repo, ["add", "storage.ts"]);
+  git(repo, ["commit", "-q", "--no-edit"], T0 + 3 * 60 * MIN);
+  const merge = git(repo, ["rev-parse", "HEAD"]);
+  assert.equal(await isCleanMerge(repo, merge), false);
+  const agents = [span(repo, CLAUDE, T0 - MIN, T0 + MIN), span(w2, GEMINI, T0 + 9 * MIN, T0 + 11 * MIN)];
+  const message = await tierADiagnostic(repo, agents);
+  assert.ok(message.includes(`${merge.slice(0, 8)} (`), message);
+}));
+
+test("idea-3392: isCleanMerge fails closed on git errors, non-merges, octopus merges and bad ids", withRepo(async ({ repo, root }) => {
+  git(repo, ["checkout", "-q", "-b", "a"]);
+  commitFile(repo, "a.txt", T0);
+  git(repo, ["checkout", "-q", "-b", "b", root]);
+  commitFile(repo, "b.txt", T0 + MIN);
+  git(repo, ["checkout", "-q", "-b", "c", root]);
+  commitFile(repo, "c.txt", T0 + 2 * MIN);
+  git(repo, ["checkout", "-q", "a"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "b"], T0 + 3 * MIN);
+  const merge = git(repo, ["rev-parse", "HEAD"]);
+  assert.equal(await isCleanMerge(repo, merge), true);
+  assert.equal(await isCleanMerge(repo, git(repo, ["rev-parse", "HEAD^1"])), false); // not a merge
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "b", "c"], T0 + 4 * MIN); // octopus (b already merged: a + c)
+  const parents = git(repo, ["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ");
+  if (parents.length > 3) assert.equal(await isCleanMerge(repo, parents[0]), false);
+  assert.equal(await isCleanMerge(repo, "HEAD"), false); // only full object ids
+  // Any failing git step (null) refuses.
+  for (const failing of ["rev-list", "rev-parse", "merge-tree"]) {
+    const stub = async (cwd, args) => args[0] === failing ? null : defaultGit(cwd, args);
+    assert.equal(await isCleanMerge(repo, merge, stub), false, failing);
+  }
+  const otherTree = async (cwd, args) => args[0] === "merge-tree" ? `${"0".repeat(40)}\n` : defaultGit(cwd, args);
+  assert.equal(await isCleanMerge(repo, merge, otherTree), false);
+}));
+
 test("idea-2652: criss-cross review excludes both upstream parents but requires every unit writer",
   withRepo(async ({ repo, root }) => {
     git(repo, ["checkout", "-q", "-b", "side"]);
@@ -1172,10 +1257,13 @@ test("idea-2834 L1: Tier A verdict on a covered tip accepts the reviewed commit'
       await assert.rejects(verifyReview(wt, C, reviewer, async () => agents), /full-promise review of this individual tip/);
       await verifyReview(wt, C, reviewer, async () => agents, undefined, { reviewed: R });
 
-      // Fail closed: writer evidence is read on C (a run that ended before the merge leaves it unexplained) ...
-      const tooEarly = [{ ...writer, updatedAt: new Date(T0 + 7 * MIN).toISOString() }];
+      // Fail closed: writer evidence is read on C. idea-3392: the clean catch-up merge itself needs no run (one that ended
+      // before it still passes), but a run that ended before its own last commit leaves that commit unexplained ...
+      const beforeMerge = [{ ...writer, updatedAt: new Date(T0 + 7 * MIN).toISOString() }];
+      await verifyReview(wt, C, reviewer, async () => beforeMerge, undefined, { reviewed: R });
+      const tooEarly = [{ ...writer, updatedAt: new Date(T0 + 5 * MIN + 30_000).toISOString() }];
       await assert.rejects(verifyReview(wt, C, reviewer, async () => tooEarly, undefined, { reviewed: R }),
-        error => error.message.startsWith("Unexplained Tier A") && error.message.includes(C.slice(0, 8)));
+        error => error.message.startsWith("Unexplained Tier A") && error.message.includes(R.slice(0, 8)));
       // ... a `reviewed` that is not an ancestor of the tip, or that the stamp does not name, refuses.
       const up = git(wt, ["rev-parse", "upstream"]).trim();
       git(wt, ["checkout", "-q", "-b", "other", "master"]);
