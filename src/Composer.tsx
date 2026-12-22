@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { stopAgent, usePaseo } from "./paseo";
 import { vsListDirectory } from "./vsFiles";
@@ -29,6 +29,8 @@ import {
 } from "./projectContext";
 import { readableLeadTitle } from "./BoringAgentHeader";
 import { composerSendTitle, describeQueueWait } from "./oneChatQueueReason";
+import { oneChatFoldOn, setOneChatChip, setOneChatRecipient, useOneChatArmed } from "./oneChatPrefill";
+import { ONE_CHAT_VERB_COMMANDS, verbInfo } from "./oneChatVerbs";
 import "./oneChat.css";
 
 /** R4-7: in Normal mode the placeholder names the agent as the header does ("Main Game · Lead 75"), not the raw title. */
@@ -62,9 +64,9 @@ export function slashToken(text: string, caret: number): { start: number; query:
   return { start: caret - m[2].length - 1, query: m[2] };
 }
 
-export function filterSlash(cmds: string[], query: string): string[] {
+export function filterSlash(cmds: string[], query: string, max = 8): string[] {
   const q = query.toLowerCase();
-  return cmds.filter((c) => c.replace(/^\//, "").toLowerCase().startsWith(q)).slice(0, 8);
+  return cmds.filter((c) => c.replace(/^\//, "").toLowerCase().startsWith(q)).slice(0, max);
 }
 
 export type QueuedTurnItem = {
@@ -241,6 +243,30 @@ export function Composer({
   const origDraft = useRef("");
   const { agents, workspaces } = usePaseo();
   useTeams();
+  const foldOn = compactOverlordChat && oneChatFoldOn("f0");
+  const armedNow = useOneChatArmed();
+  const armedTo = compactOverlordChat && armedNow.recipient && armedNow.recipient !== agent.id ? agents.get(armedNow.recipient) : undefined;
+  const armedName = armedTo ? composerTargetName(armedTo) : "an agent that is no longer running";
+  /** One Chat: where the next send goes when it is not this chat's own agent. */
+  const armed = !foldOn ? null
+    : armedNow.chip ? { label: armedNow.chip.label, field: armedNow.chip.label, placeholder: "Type your reply" }
+    : armedNow.recipient && armedNow.recipient !== agent.id ? { label: `To: ${armedName}`, field: `Message ${armedName}`, placeholder: `Message ${armedName}` }
+    : null;
+  // One Chat grows with its draft up to ~6 lines (F13), then scrolls; an empty draft goes back to one line.
+  useLayoutEffect(() => {
+    const ta = taRef.current;
+    if (!ta) return;
+    if (!foldOn) { ta.style.height = ""; ta.style.overflowY = ""; return; } // flag off: no inline sizing
+    ta.style.height = "auto";
+    const cap = 134;
+    ta.style.height = `${Math.min(Math.max(ta.scrollHeight + 2, 40), cap)}px`;
+    ta.style.overflowY = ta.scrollHeight + 2 > cap ? "auto" : "hidden";
+  }, [draft, compactOverlordChat, foldOn]);
+  const disarm = () => { setOneChatChip(null); setOneChatRecipient(null); taRef.current?.focus(); };
+  const slashMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (compactOverlordChat) slashMenuRef.current?.children[sel]?.scrollIntoView({ block: "nearest" });
+  }, [sel, compactOverlordChat]);
   const ctx = useCtxSources(agent.id);
   const [terms, setTerms] = useState<Array<{ id: string; name: string }>>([]);
   const [ctxStatus, setCtxStatus] = useState<{ tone: "busy" | "fail"; text: string } | null>(null);
@@ -250,7 +276,10 @@ export function Composer({
 
   const slash = dismissed ? null : slashToken(draft, caret);
   const mention = dismissed || slash ? null : mentionToken(draft, caret);
-  const slashItems = slash ? filterSlash(cmds, slash.query) : [];
+  // One Chat's own verbs come first, and only where they would run: at the start of the message.
+  const slashItems = !slash ? [] : foldOn
+    ? filterSlash([...(draft.slice(0, slash.start).trim() ? [] : ONE_CHAT_VERB_COMMANDS), ...cmds], slash.query, Infinity)
+    : filterSlash(cmds, slash.query);
   const urlItem: MentionEntry | null = mention && isUrlMention(mention.query) ? { path: mention.query, kind: "file" } : null;
   const mentionItems: MentionEntry[] = urlItem ? [urlItem] : mention ? filterMentionEntries(files, mention.query) : [];
   const urlChips = urlMentions(draft);
@@ -435,6 +464,12 @@ export function Composer({
         return;
       }
     }
+    if (armed && e.key === "Escape" && !isImeComposing(e)) {
+      e.preventDefault();
+      e.stopPropagation(); // the chip took this Esc, not the page
+      disarm();
+      return;
+    }
     if (e.ctrlKey && e.key.toLowerCase() === "r" && !e.metaKey) {
       e.preventDefault();
       setSearching(true);
@@ -589,7 +624,7 @@ export function Composer({
         </div>
       )}
       {slashItems.length > 0 && (
-        <div className="composer-menu" style={MENU_STYLE} data-testid="composer-slash-menu" role="listbox">
+        <div ref={slashMenuRef} className="composer-menu" style={MENU_STYLE} data-testid="composer-slash-menu" role="listbox">
           {slashItems.map((c, i) => (
             <div
               key={c}
@@ -604,6 +639,9 @@ export function Composer({
               }}
             >
               {c}
+              {foldOn && verbInfo(c) && (
+                <span className="one-chat-verb-hint"> {verbInfo(c)!.usage} <span>{verbInfo(c)!.hint}</span></span>
+              )}
             </div>
           ))}
         </div>
@@ -736,15 +774,21 @@ export function Composer({
           {switching ? "Switching provider. You can keep typing; Send is back when it finishes." : sendBlocked}
         </div>
       )}
+      {armed && (
+        <div className="one-chat-armed" role="status" data-testid="one-chat-armed">
+          <span title={armed.label}>{armed.label}</span>
+          <button type="button" aria-label={`Clear “${armed.label}”`} title="Clear (Esc)" onClick={disarm}>✕</button>
+        </div>
+      )}
       <div className={boringConfig && !compactOverlordChat ? "composer-row boring-composer-row" : "composer-row"}>
         <textarea
           ref={taRef}
           value={draft}
           rows={compactOverlordChat ? 1 : undefined}
-          aria-label={compactOverlordChat ? `Message ${compactTarget ?? "Overlord"}` : undefined}
+          aria-label={armed ? armed.field : compactOverlordChat ? `Message ${compactTarget ?? "Overlord"}` : undefined}
           aria-keyshortcuts={compactOverlordChat ? (sendKey === "ctrl-enter" ? "Control+Enter Control+Shift+Enter" : "Enter Control+Enter") : undefined}
           placeholder={
-            compactOverlordChat
+            armed ? armed.placeholder : compactOverlordChat
               ? `Steer ${compactTarget ?? "Overlord"}`
               : phoneChat
                 ? `Message ${phoneTargetName(agent)}…`

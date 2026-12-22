@@ -1667,7 +1667,7 @@ test("R4-6/R4-7: Ctrl+J routes through BoringAde; composer placeholder uses the 
   assert.match(app, /vs:boring-open-agent/);
   assert.match(ade, /BORING_OPEN_AGENT_EVENT/);
   assert.match(ade, /const openNeedsYou = \(row: NeedsYouRow\) => openAgentIn\(/);
-  assert.match(comp, /placeholder=\{\s*compactOverlordChat\s*\? `Steer \$\{compactTarget \?\? "Overlord"\}`\s*: phoneChat\s*\? `Message \$\{phoneTargetName\(agent\)\}…`\s*: `Message \$\{composerTargetName\(agent\)\}/);
+  assert.match(comp, /placeholder=\{\s*(?:armed \? armed\.placeholder : )?compactOverlordChat\s*\? `Steer \$\{compactTarget \?\? "Overlord"\}`\s*: phoneChat\s*\? `Message \$\{phoneTargetName\(agent\)\}…`\s*: `Message \$\{composerTargetName\(agent\)\}/);
   assert.match(ade, /e\.type !== "metric"/);
 });
 

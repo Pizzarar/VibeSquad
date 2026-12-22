@@ -39,6 +39,7 @@ import { noteTimelineOffers, useLooksDoneId } from "./PinGrid";
 import { isDecisionDismissed, refreshDismissedCards, dismissedVersion, subscribeDismissed } from "./pinActions";
 import { CouncilGuestCard } from "./CouncilGuestCard";
 import { placeGuests, type CouncilAsk } from "./councilAsk";
+import { useOneChatReceipts, type OneChatReceipt } from "./oneChatReceipts";
 import { decodeChatTransfer, findContextEntry, messageSourceRef } from "./contextChipLogic";
 import { useContextAnswer } from "./chatContext";
 import { SourceChatChip } from "./ContextChip";
@@ -1739,6 +1740,11 @@ function TransferredChatText({ text }: { text: string }) {
   </div>;
 }
 
+/** One Chat: what a verb, a reply chip or a one-send recipient did. Plain text, never markdown. */
+const ReceiptLine = ({ receipt }: { receipt: OneChatReceipt }) => (
+  <div className="tl one-chat-receipt" data-tone={receipt.tone} data-testid="one-chat-receipt"><time dateTime={receipt.ts}>{new Date(receipt.ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time> {receipt.text}</div>
+);
+
 export function Timeline({
   agentId,
   entries,
@@ -1833,10 +1839,10 @@ export function Timeline({
     return next;
   });
   const blips = useMemo(() => recoveredBlips(base, agentStatus, formatToolError), [base, agentStatus]);
-  const guestSlots = useMemo(
-    () => placeGuests(shown.map((r) => Date.parse((r.kind === "run" ? r.entries[0]?.timestamp : r.entry.timestamp) ?? "")), guestAsks ?? []),
-    [shown, guestAsks],
-  );
+  const rowTimes = useMemo(() => shown.map((r) => Date.parse((r.kind === "run" ? r.entries[0]?.timestamp : r.entry.timestamp) ?? "")), [shown]);
+  const guestSlots = useMemo(() => placeGuests(rowTimes, guestAsks ?? []), [rowTimes, guestAsks]);
+  const receipts = useOneChatReceipts(agentId, compactOverlordChat);
+  const receiptSlots = useMemo(() => placeGuests(rowTimes, receipts), [rowTimes, receipts]);
   const slowFirstLoad = useDelayedBusy(!loaded && entries.length === 0);
   const slowMore = useDelayedBusy(loadingMore);
   const slowSearch = useDelayedBusy(searching);
@@ -1866,6 +1872,7 @@ export function Timeline({
     pendingHere.length,
     queuedAhead,
     guestAsks?.length ?? 0,
+    receipts.at(-1)?.id, // not the count: that stops growing at the cap
   ].join("|");
   const stickToBottom = () => {
     const el = timelineRef.current;
@@ -2241,6 +2248,7 @@ export function Timeline({
       <ProposalTimelineContext.Provider value={{ slots, openChips, setChip }}>
         {shown.flatMap((e, i) => [
           ...(guestSlots.before[i] ?? []).map((a) => <CouncilGuestCard key={a.askId} ask={a} />),
+          ...(receiptSlots.before[i] ?? []).map((r) => <ReceiptLine key={r.id} receipt={r} />),
           ...(agentTrafficRows.has(i) ? [] : [renderShownRow(e, i)]),
         ])}
         {agentTraffic.length > 0 && (
@@ -2257,6 +2265,7 @@ export function Timeline({
         )}
       </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
+      {receiptSlots.tail.map((r) => <ReceiptLine key={r.id} receipt={r} />)}
       {queuedAhead !== undefined && (
         <div className="tl tl-note info" data-testid="tl-queued">
           <Spinner label={`Queued, ${queuedAhead} ahead — starts when a slot frees`} />
