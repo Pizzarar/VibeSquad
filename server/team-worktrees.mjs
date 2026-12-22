@@ -3125,3 +3125,58 @@ function applyWip(dest, head, commit, git) {
     }
   }
 }
+
+/**
+ * idea-3484: the land-or-drop list. From a sweep report (sweepAllRepos / sweepMergedWorktrees results) and the full roster
+ * (archived rows too), the kept unmerged and dirty worktrees grouped by lane: branch, commits ahead of the default branch,
+ * last commit age, owner agent (the newest roster agent whose cwd is in the tree). Read-only: runs `git rev-list --count`
+ * and `git log -1` only. Lane comes from the owner's labels ("?" when no roster agent points at the tree).
+ * Returns { total, lanes: [{ lane, items: [...] }] }, lanes by item count, items by last commit age (oldest first).
+ */
+export function landOrDropReport(report, agents, { git = defaultGit, now = Date.now(), reasons = ["unmerged", "dirty"] } = {}) {
+  const want = new Set(reasons);
+  const index = indexAgentCwds(agents) ?? [];
+  const recent = (a) => Math.max(...[a.lastActivityAt, a.updatedAt, a.archivedAt, a.createdAt].map(stamp).filter(Number.isFinite), -Infinity);
+  const byLane = new Map();
+  let total = 0;
+  for (const repo of report?.repos ?? (report?.results ? [report] : [])) {
+    const base = (repo.refs ?? [])[0] ?? null;
+    for (const r of repo.results ?? []) {
+      if (r.action !== "kept" || !want.has(r.reason)) continue;
+      const p = normPath(r.path) ?? lexKey(r.path);
+      const holders = index.filter((x) => x.cwd === p || x.cwd.startsWith(p + "/")).map((x) => x.agent).sort((a, b) => recent(b) - recent(a));
+      const owner = holders[0] ?? null;
+      const ahead = base && r.head ? Number(tryGit(git, ["rev-list", "--count", `${base}..${r.head}`], repo.repoRoot)?.trim()) : NaN;
+      const ct = r.head ? Number(tryGit(git, ["log", "-1", "--format=%ct", r.head], repo.repoRoot)?.trim()) : NaN;
+      const lane = String(owner?.labels?.lane ?? "").trim() || "?";
+      const item = {
+        repo: repo.name ?? basename(repo.repoRoot ?? ""), path: r.path, branch: r.branch ?? null, reason: r.reason,
+        ahead: Number.isFinite(ahead) ? ahead : null,
+        lastCommitAgeH: Number.isFinite(ct) && ct > 0 ? Math.max(0, Math.round((now - ct * 1000) / 3_600_000)) : null,
+        owner: owner ? { id: owner.id ?? null, title: owner.title ?? null, role: owner.labels?.role ?? null, status: owner.archivedAt ? "archived" : owner.status ?? null } : null,
+      };
+      if (!byLane.has(lane)) byLane.set(lane, []);
+      byLane.get(lane).push(item);
+      total++;
+    }
+  }
+  const lanes = [...byLane].map(([lane, items]) => ({ lane, items: items.sort((a, b) => (b.lastCommitAgeH ?? -1) - (a.lastCommitAgeH ?? -1)) }));
+  lanes.sort((a, b) => b.items.length - a.items.length || a.lane.localeCompare(b.lane));
+  return { total, lanes };
+}
+
+/** idea-3484: landOrDropReport as short markdown (one table per lane). */
+export function formatLandOrDrop(rep) {
+  const cell = (v) => String(v ?? "?").replace(/\|/g, "/").replace(/[\r\n]+/g, " ");
+  const out = [`# Land or drop: ${rep.total} kept worktree(s) (unmerged / dirty)`, ""];
+  for (const { lane, items } of rep.lanes) {
+    out.push(`## @${lane} (${items.length})`, "", "| branch | why | ahead | last commit | owner |", "|---|---|---|---|---|");
+    for (const it of items) {
+      const age = it.lastCommitAgeH == null ? "?" : it.lastCommitAgeH < 48 ? `${it.lastCommitAgeH}h` : `${Math.round(it.lastCommitAgeH / 24)}d`;
+      const owner = it.owner ? `${it.owner.id} ${it.owner.title ?? ""} (${it.owner.status ?? "?"})`.trim() : "none";
+      out.push(`| ${cell(it.branch ?? basename(it.path))} | ${cell(it.reason)} | ${cell(it.ahead)} | ${age} | ${cell(owner)} |`);
+    }
+    out.push("");
+  }
+  return out.join("\n");
+}

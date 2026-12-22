@@ -95,6 +95,8 @@ import {
   sweepAllRepos,
   throttledLiveCwds,
   throttledSweepLiveCwds,
+  landOrDropReport,
+  formatLandOrDrop,
   throttledHoldCwds,
   worktreeInUse,
   liveAgentCwds,
@@ -439,6 +441,7 @@ export function parseArgs(argv) {
     "restart",
     "keepDevices",
     "sizes",
+    "keeps",
     "here",
     "summary",
     "catchUp",
@@ -4319,7 +4322,7 @@ function commandWorktree(flags) {
     process.stdout.write(
       "Usage:\n" +
       "  vs worktree create <unit> [<base-ref> | --base <ref>] [--json]\n" +
-      "  vs worktree sweep [--apply] [--here]\n" +
+      "  vs worktree sweep [--apply] [--here] [--keeps [--json]]\n" +
       "  vs worktree retention [--apply] [--days N] [--summary] [--here]\n" +
       "  vs worktree restore <unit> [--repo <path>]\n" +
       "  vs worktree cleanup-projects [--apply]\n" +
@@ -4387,6 +4390,7 @@ function commandWorktree(flags) {
   }
 
   if (sub === "sweep") {
+    if (apply && flags.keeps) throw new Error("worktree sweep: --keeps is a read-only report; drop --apply");
     if (apply) assertOwnerShell("vs worktree sweep --apply");
     // W1 (PLAN_DISK_LIFECYCLE_1121): every repo with worktrees in the sanctuary, each against its own default branch
     // (--here: only the cwd's repo). Merged = ancestor | git cherry | tree match; untracked build output is not dirt.
@@ -4395,8 +4399,10 @@ function commandWorktree(flags) {
     let wtLiveCwds = null;
     let holdCwds = null;
     let creatorCwds = null;
+    let roster = [];
     try {
       const agents = listRunnerAgentsSync();
+      roster = agents;
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
@@ -4428,7 +4434,7 @@ function commandWorktree(flags) {
       apply,
       liveCwds: wtLiveCwds,
       holdCwds,
-      scratchSweep: flags.here
+      scratchSweep: flags.here || flags.keeps
         ? null
         : ({ heartbeat, report }) =>
             sweepScratch({
@@ -4454,6 +4460,12 @@ function commandWorktree(flags) {
     });
     if (apply && !liveCwds) process.stderr.write("Warning: agent roster unreadable; nothing removed (live-cwd guard fails closed).\n");
     if (res.busy) process.stderr.write("Warning: another worktree sweep holds the sanctuary lock; nothing removed.\n");
+    if (flags.keeps) {
+      // idea-3484: the land-or-drop list (kept unmerged / dirty trees by lane). Read-only; removes nothing.
+      const rep = landOrDropReport(res, roster);
+      process.stdout.write(flags.json ? JSON.stringify(rep, null, 2) + "\n" : formatLandOrDrop(rep) + "\n");
+      return 0;
+    }
     return (async () => {
       if (res.scratch?.remote?.length && !res.busy) {
         if (!flags.quiet) process.stderr.write(`scratch: ${res.scratch.remote.length} remote unit dir(s) to check on host\n`);
