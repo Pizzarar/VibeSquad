@@ -114,15 +114,15 @@ export function sendBlocker(o: { seat: CouncilSeat | null; packet: string; quest
  * Where each guest card sits among the shown rows. `rowTs[i]` = row i's time (ms, NaN/null = unknown, then the previous known time
  * applies). A card goes before the first row that is strictly later than it; none later = the tail. `before[i]` is oldest first.
  */
-export function placeGuests(rowTs: ReadonlyArray<number | null>, asks: readonly CouncilAsk[]): { before: CouncilAsk[][]; tail: CouncilAsk[] } {
+export function placeGuests<T extends { ts: string }>(rowTs: ReadonlyArray<number | null>, asks: readonly T[]): { before: T[][]; tail: T[] } {
   const eff: number[] = [];
   let prev = -Infinity;
   for (const t of rowTs) {
     if (typeof t === "number" && Number.isFinite(t)) prev = t;
     eff.push(prev);
   }
-  const before: CouncilAsk[][] = rowTs.map(() => []);
-  const tail: CouncilAsk[] = [];
+  const before: T[][] = rowTs.map(() => []);
+  const tail: T[] = [];
   const sorted = [...asks].sort((a, b) => (Date.parse(a.ts) || 0) - (Date.parse(b.ts) || 0));
   for (const a of sorted) {
     const at = Date.parse(a.ts);

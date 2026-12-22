@@ -3,10 +3,14 @@
 // with no live Brainstorm the caller's onQuickStart(pin) decides what happens (src/pinActions.ts openPin).
 // FULL brings back the old plumbing view (agent cards, workers, handoff, folders, retired agents).
 import { AttentionBadge } from "./AttentionList";
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { getPaseoState, markAgentRead, sendMessage } from "./paseo";
 import { isRunnerId, runnerHandle } from "./runnerBridge";
 import { DEMO } from "./demoFlag";
+import { oneChatFoldOn, setOneChatRecipient } from "./oneChatPrefill";
+import { oneChatOnScreen } from "./paletteOneChat";
+import { openOneChat } from "./openOneChat";
+import { focusOneChat } from "./prefillOverlordChat";
 import { openContextMenu } from "./CommandPalette";
 import { demoTimeline } from "./demo";
 import { chipIconSrc, hasLooksDone, gridPinsForSquad, hubPinForSquad, isHubPin, liveBuddyDupes, liveBuddyId, looksDoneFor, LOOKS_DONE_MARKER, perfectionPin, pinsForSquad, quickBugsChipState, quickWorkflowsChipState, SEND_TO_MARKER, snapChipSize, topicOfBrainstorm, withoutSpinOffFence, type Pin } from "./pins";
@@ -517,7 +521,40 @@ export function usePreview(agentId: string | null): Line[] {
   return lines;
 }
 
-function QuickReply({ pin }: { pin: Pin }) {
+/** One Chat fold F5 (docs/PLAN_DESK_ONECHAT_FOLD.md, flag vs.onechat.fold.f5). F0 reads the recipient at send, so with F0 off
+ *  the message would go to the Overlord; a closed Buddy cannot be a One Chat recipient. Both keep the input. */
+const replyInOneChat = (pin: Pin): boolean => {
+  const buddy = pin.brainstorm?.agent;
+  return !!buddy && buddy.status !== "closed" && !buddy.archivedAt && oneChatFoldOn("f5") && oneChatFoldOn("f0") && oneChatOnScreen();
+};
+
+/** The tile's reply: with a One Chat on screen, a button that addresses its next send to this lane's Buddy; otherwise the input. */
+function PinReply({ pin }: { pin: Pin }) {
+  const [folded, setFolded] = useState(false);
+  const [noChat, setNoChat] = useState(false);
+  // Every commit, not once: the One Chat may mount with the tile, or come and go with the shell.
+  useLayoutEffect(() => setFolded(replyInOneChat(pin)));
+  if (!folded || noChat) return <QuickReply pin={pin} focus={noChat} />;
+  const reply = async () => {
+    if (!replyInOneChat(pin) || !(await openOneChat())) return setNoChat(true); // nobody to host the composer: the input is back
+    setOneChatRecipient(pin.brainstorm!.agent.id);
+    focusOneChat();
+  };
+  return (
+    <button
+      type="button"
+      className="pin-reply-chat"
+      data-testid={`pin-reply-chat-${pin.lane.id}`}
+      title="Your next One Chat message goes to this team's Brainstorm"
+      onClick={(e) => { e.stopPropagation(); void reply(); }}
+      onKeyDown={(e) => e.stopPropagation()}
+    >
+      Message {pin.lane.name}…
+    </button>
+  );
+}
+
+function QuickReply({ pin, focus }: { pin: Pin; focus?: boolean }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -548,6 +585,7 @@ function QuickReply({ pin }: { pin: Pin }) {
     >
       <input
         value={text}
+        autoFocus={focus}
         placeholder={`Message ${pin.lane.name}…`}
         disabled={busy}
         data-testid={`pin-reply-${pin.lane.id}`}
@@ -668,7 +706,7 @@ const PinTile = memo(function PinTile({ pin, onPin, onOpenAgent }: { pin: Pin; o
               <div className="pin-line muted">No messages yet</div>
             )}
           </div>
-          <QuickReply pin={pin} />
+          <PinReply pin={pin} />
         </>
       ) : (
         <div className="pin-tile-empty" data-testid={`pin-quickstart-${pin.lane.id}`}>

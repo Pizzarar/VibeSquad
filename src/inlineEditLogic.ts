@@ -47,6 +47,26 @@ export function buildInlineEditPrompt(file: string, r: LineRange, instruction: s
   return `Edit ${file} ${rangeLabel(r)}: ${ask}. Only change those lines unless needed. Here is the current selection:\n${fence}\n${selection}\n${fence}\n`;
 }
 
+// ---- One Chat fold (idea-3240 F6) ----------------------------------------------------------------
+
+/** Stands where the owner's instruction goes in the One Chat draft; it is selected, so typing replaces it. */
+export const EDIT_SLOT = "[what should change]";
+export const FOLD_KEY = "vs.onechat.fold.f6";
+
+/** Default ON. `"0"` brings the old prompt box back. */
+export function inlineEditFolds(read: (key: string) => string | null = (k) => localStorage.getItem(k)): boolean {
+  try { return read(FOLD_KEY) !== "0"; } catch { return true; }
+}
+
+/** The part of a drafted edit the owner has no reason to change: tells its send from any other message. */
+export const editHead = (prompt: string): string => prompt.slice(0, prompt.indexOf(EDIT_SLOT));
+
+/** The file as the One Chat agent sees it: relative to its folder, else absolute (e.g. a worktree). */
+export const pathForAgent = (agentCwd: string | null | undefined, cwd: string, rel: string): string => {
+  const abs = absPath(cwd, rel);
+  return (agentCwd && relativeTo(agentCwd, abs)) || abs;
+};
+
 // ---- which agents can take the edit -------------------------------------------------------------
 
 const norm = (p: string) => {

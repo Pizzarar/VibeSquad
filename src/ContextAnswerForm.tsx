@@ -1,10 +1,45 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { closeContextAnswer, useContextAnswer } from "./chatContext";
 import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
+import { getOneChatArmed, oneChatFoldOn, setOneChatChip, type OneChatChip } from "./oneChatPrefill";
+import { addOneChatReceipt } from "./oneChatReceipts";
 import { showPinToast } from "./PinIdeas";
+import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { usePref } from "./prefs";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { createSendLock, tryAcquire } from "./sendGuard";
+
+// One Chat fold F4 (idea-3240): the free text is typed in One Chat, behind this chip. The form keeps the question, the undo
+// countdown and its buttons. `vs.onechat.fold.f4` = "0", or no One Chat on screen, keeps the box here.
+const CHIP_LABEL = "Context question";
+const preview = (text: string) => text.length > 140 ? `${text.slice(0, 139)}…` : text;
+
+/** Who One Chat is addressed to, while its composer is showing and the fold is on. `inView`: only if it is not scrolled away
+ *  (under 1600px a lane keeps One Chat in a bottom drawer that can open below the fold). */
+function foldTarget(inView = false): string | null {
+  if (!oneChatFoldOn("f0") || !oneChatFoldOn("f4")) return null;
+  const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
+  const box = panel?.querySelector<HTMLElement>(".composer textarea");
+  if (!panel || !box?.offsetParent) return null;
+  if (inView) {
+    const { top, bottom } = box.getBoundingClientRect();
+    if (top < 0 || bottom > window.innerHeight) return null;
+  }
+  return panel.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId ?? null;
+}
+
+/** The rail can be folded, minimized or swapped while a question is open, so this keeps looking (only while a form is up).
+ *  Moving to One Chat takes a composer in view; scrolling it away afterwards does not move the reply back. */
+function useFoldReady(): boolean {
+  const [ready, setReady] = useState(() => foldTarget(true) !== null);
+  useLayoutEffect(() => {
+    const look = () => setReady(was => foldTarget(!was) !== null);
+    look();
+    const timer = setInterval(look, 400);
+    return () => clearInterval(timer);
+  }, []);
+  return ready;
+}
 
 export function ContextAnswerForm({ agentId }: { agentId: string }) {
   const answer = useContextAnswer(agentId);
@@ -19,10 +54,26 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
   const [busy, setBusy] = useState(false);
   const [remainingSec, setRemainingSec] = useState(0);
   const [sendKey] = usePref("chat.sendKey");
-  const pending = useRef<{ reply: string; timer: ReturnType<typeof setTimeout>; countdown: ReturnType<typeof setInterval> } | null>(null);
+  // Typed in this box: it stays here, even if One Chat shows up later.
+  const [own, setOwn] = useState(false);
+  const folded = useFoldReady() && !own;
+  // `via` = the One Chat (agent id) the reply came from; undefined = typed here.
+  const pending = useRef<{ reply: string; via?: string; timer: ReturnType<typeof setTimeout>; countdown: ReturnType<typeof setInterval> } | null>(null);
   const mounted = useRef(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const lock = useRef(createSendLock());
+
+  const fromChat = useRef<OneChatChip["payload"]["send"]>(() => {});
+  const chip = useRef<OneChatChip>({ label: `${CHIP_LABEL}: ${answer.question}`, payload: { send: reply => fromChat.current(reply) } });
+
+  /** An undone or failed One Chat reply goes back to where it was typed; to this box if that is gone. */
+  const giveBack = useCallback((reply: string) => {
+    const chat = foldTarget();
+    if (!chat) { setOwn(true); return; }
+    setText("");
+    setOneChatChip(chip.current);
+    prefillOverlordChat(chat, reply);
+  }, []);
 
   const clearPending = useCallback(() => {
     if (!pending.current) return;
@@ -31,7 +82,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     pending.current = null;
   }, []);
 
-  const deliver = useCallback(async (reply: string) => {
+  const deliver = useCallback(async (reply: string, via?: string) => {
     if (!tryAcquire(lock.current)) return;
     clearPending();
     if (mounted.current) {
@@ -41,52 +92,100 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     }
     try {
       await answer.send(reply);
+      if (via !== undefined) addOneChatReceipt(via, `${CHIP_LABEL} · sent: ${preview(reply)}`);
       closeContextAnswer(answer);
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : String(failure);
-      if (mounted.current) setError(message);
-      else showPinToast(`Could not send answer: ${message}`);
+      if (via !== undefined) addOneChatReceipt(via, `${CHIP_LABEL} · not sent (${message}): ${preview(reply)}`, "err");
+      if (mounted.current) {
+        setError(message);
+        if (via !== undefined) giveBack(reply);
+      } else showPinToast(`Could not send answer: ${message}`);
     } finally {
       lock.current.held = false;
       if (mounted.current) setBusy(false);
     }
-  }, [answer, clearPending]);
+  }, [answer, clearPending, giveBack]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       // Leaving the chat commits a queued answer and closes this request before it can be reopened.
-      if (pending.current) void deliver(pending.current.reply);
+      if (pending.current) void deliver(pending.current.reply, pending.current.via);
       if (lock.current.held) closeContextAnswer(answer);
     };
   }, [answer, deliver]);
 
-  const submit = () => {
-    const reply = text.trim();
-    if (!reply || lock.current.held || pending.current) return;
-    if (!answer.undoMs) {
-      void deliver(reply);
-      return;
+  // The chip lives as long as this form does, so a reply never goes to a question that is off screen.
+  useEffect(() => {
+    if (!folded) return;
+    const mine = chip.current;
+    if (!pending.current && !lock.current.held) {
+      setOneChatChip(mine);
+      focusOneChat();
     }
-    const deadline = Date.now() + answer.undoMs;
+    return () => { if (getOneChatArmed().chip === mine) setOneChatChip(null); };
+  }, [folded]);
+
+  const startCountdown = (reply: string, undoMs: number, via?: string) => {
+    const deadline = Date.now() + undoMs;
     const tick = () => setRemainingSec(Math.max(1, Math.ceil((deadline - Date.now()) / 1000)));
     setError("");
     tick();
     pending.current = {
       reply,
-      timer: setTimeout(() => void deliver(reply), answer.undoMs),
+      via,
+      timer: setTimeout(() => void deliver(reply, via), undoMs),
       countdown: setInterval(tick, 200),
     };
+  };
+
+  const submit = () => {
+    const reply = text.trim();
+    if (!reply || lock.current.held || pending.current) return;
+    if (answer.undoMs) startCountdown(reply, answer.undoMs);
+    else void deliver(reply);
+  };
+
+  // One Chat's send. With an undo window it is accepted now and delivered by the countdown; without one it goes straight out and
+  // a failure is One Chat's to show: it puts the text and the chip back, also after this form is gone.
+  fromChat.current = async typed => {
+    const reply = typed.trim();
+    if (pending.current || !tryAcquire(lock.current)) throw new Error("An answer is already on its way.");
+    setError("");
+    setText(reply);
+    if (answer.undoMs && mounted.current) {
+      lock.current.held = false;
+      startCountdown(reply, answer.undoMs, foldTarget() ?? "");
+      return `${CHIP_LABEL} · sending in ${Math.ceil(answer.undoMs / 1000)}s: ${preview(reply)}`;
+    }
+    setBusy(true);
+    try {
+      await answer.send(reply);
+      closeContextAnswer(answer);
+      return `${CHIP_LABEL} · sent: ${preview(reply)}`;
+    } catch (failure) {
+      setText("");
+      throw failure;
+    } finally {
+      lock.current.held = false;
+      setBusy(false);
+    }
   };
 
   const cancel = () => {
     if (lock.current.held) return;
     if (!pending.current) closeContextAnswer(answer);
     else {
+      const { reply, via } = pending.current;
       clearPending();
       setRemainingSec(0);
-      textarea.current?.focus();
+      if (via === undefined) textarea.current?.focus();
+      else {
+        addOneChatReceipt(via, `${CHIP_LABEL} · undone, not sent`);
+        giveBack(reply);
+      }
     }
   };
 
@@ -104,17 +203,19 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
         if (!event.repeat) submit();
       }
     }}>
-    <label>
+    {folded && !remainingSec && !busy ? <p className="vs-context-answer-ask">{answer.question}</p> : <label>
       {answer.question}
-      <textarea ref={textarea} autoFocus rows={2} value={text} onChange={event => setText(event.target.value)} readOnly={remainingSec > 0 || busy}
+      <textarea ref={textarea} autoFocus={!folded} rows={2} value={text} onChange={event => { setOwn(true); setText(event.target.value); }} readOnly={remainingSec > 0 || busy}
         placeholder={sendKey === "ctrl-enter" ? "Ctrl+Enter to send" : "Enter to send"} />
-    </label>
+    </label>}
     {remainingSec > 0 ? <>
       <span role="status">Sending in {remainingSec}s…</span>
       <button type="button" className="btn" onClick={cancel}>Undo</button>
-      <button type="button" className="btn" onClick={() => { if (pending.current) void deliver(pending.current.reply); }}>Send now</button>
+      <button type="button" className="btn" onClick={() => { if (pending.current) void deliver(pending.current.reply, pending.current.via); }}>Send now</button>
     </> : <>
-      <button type="submit" className="btn" disabled={busy || !text.trim()}>{busy ? "Sending…" : "Send answer"}</button>
+      {folded && !busy
+        ? <button type="button" className="btn" onClick={() => { setOneChatChip(chip.current); focusOneChat(); }}>Answer in One Chat</button>
+        : <button type="submit" className="btn" disabled={busy || !text.trim()}>{busy ? "Sending…" : "Send answer"}</button>}
       <button type="button" className="btn" disabled={busy} onClick={cancel}>Cancel</button>
     </>}
     {error && <span role="alert">{error}</span>}

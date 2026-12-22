@@ -73,9 +73,15 @@
   padding: 8px;
 }
 
-.vs-context-answer label {
+.vs-context-answer label,
+.vs-context-answer-ask {
   flex: 1 1 14rem;
   overflow-wrap: anywhere;
+}
+
+.vs-context-answer-ask {
+  margin: 0;
+  align-self: center;
 }
 
 .vs-context-answer textarea {

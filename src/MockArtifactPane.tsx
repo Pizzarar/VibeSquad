@@ -1,5 +1,8 @@
 // @Dra M3a: props-driven pane for a mock artifact. No server calls here; the host wires the callbacks (M3b).
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { focusOneChat } from "./prefillOverlordChat";
+import { armRiffChip, clearRiffChip, makeRiffChip, oneChatOnScreen, riffChipLabel } from "./mockRiffChip";
+import { oneChatFoldOn, type OneChatChip } from "./oneChatPrefill";
 import MockFrame from "./MockFrame";
 import { previousVersion, resolveSelected, type MockVersion } from "./mockArtifactView";
 
@@ -23,6 +26,33 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
   const [spec, setSpec] = useState("");
   const [riff, setRiff] = useState(initialRiff);
   const current = resolveSelected(versions, selectedVersion);
+  const [chatOn, setChatOn] = useState(oneChatOnScreen);
+  const riffRef = useRef(onRiff);
+  riffRef.current = onRiff;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const chipRef = useRef<OneChatChip | null>(null);
+  const folded = chatOn && oneChatFoldOn("f7");
+  const chipLabel = current ? riffChipLabel(current.title, current.version) : "";
+  // Live: a One Chat that mounts, unmounts or is minimized later flips the fold; losing the composer un-arms our chip.
+  useEffect(() => {
+    const check = () => { const on = oneChatOnScreen(); setChatOn(on); if (!on) { clearRiffChip(chipRef.current); chipRef.current = null; } };
+    check();
+    if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
+    let raf = 0;
+    const mo = new MutationObserver(() => { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; check(); }); });
+    mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-minimized"] });
+    return () => { mo.disconnect(); if (raf) cancelAnimationFrame(raf); };
+  }, []);
+  // Only this pane's own chip (by identity) is cleared on the way out.
+  useEffect(() => () => { clearRiffChip(chipRef.current); chipRef.current = null; }, []);
+  const armRiff = () => {
+    // The chip owns the route: the typed text goes to the same onRiff the old box used.
+    const chip = armRiffChip(makeRiffChip(chipLabel, () => busyRef.current, t => riffRef.current(t)));
+    if (!chip) { setChatOn(false); return; }
+    chipRef.current = chip;
+    focusOneChat();
+  };
   const prev = current ? previousVersion(versions, current.version) : null;
 
   if (!current) {
@@ -52,10 +82,16 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
       ) : null}
       <MockFrame html={current.html ?? ""} title={current.title ?? `Mock v${current.version}`} className="mock-artifact-frame" scripts={scriptsAllowed} />
       {error ? <div role="alert" data-testid="mock-error">{error}</div> : null}
+      {folded ? (
+        <div className="mock-artifact-riff" data-testid="mock-riff-folded">
+          <button type="button" data-testid="mock-riff-arm" disabled={busy} onClick={armRiff}>Riff in One Chat</button>
+        </div>
+      ) : (
       <div className="mock-artifact-riff">
         <textarea data-testid="mock-riff-input" aria-label="Riff" placeholder="Riff: what should change?" value={riff} onChange={e => setRiff(e.target.value)} />
         <button type="button" data-testid="mock-riff-send" disabled={busy || !riff.trim()} onClick={send}>Send</button>
       </div>
+      )}
     </div>
   );
 }
