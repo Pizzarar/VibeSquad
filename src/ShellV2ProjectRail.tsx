@@ -212,6 +212,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
 
   const renderProject = (project: RailProject) => {
     const { id, name, needsYou, state } = project;
+    const railRunning = state === "asleep" ? 0 : project.running;
     const color = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(project.color) ? project.color : "#b9a2ff";
     const mark = marks.get(id.toLowerCase());
     const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
@@ -259,10 +260,11 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
                 </span>}
             </span>
             <span className="shell-v2-rail-dot" />
-            <WorkingSignal running={state === "asleep" ? 0 : project.running} className="shell-v2-rail-working" testId="rail-working-signal" />
+            <WorkingSignal marker="dot" running={railRunning} className="shell-v2-rail-working" testId="rail-working-signal" />
             {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
           </span>
           <span className="shell-v2-rail-name">{shortName}</span>
+          <WorkingSignal marker="label" running={railRunning} className="shell-v2-rail-working-label" testId="rail-working-label" />
           <span className="shell-v2-rail-state">{state}</span>
         </button>
         {canEdit && <button type="button" className="shell-v2-rail-action" aria-label={`Move ${name} to folder…`}

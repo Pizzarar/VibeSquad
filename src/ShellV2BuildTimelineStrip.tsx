@@ -6,7 +6,7 @@ import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logi
 import { rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
-import { runningCopy, liveRunning } from "./workingSignal";
+import { runningCopy, liveRunning, lastKnownCopy, type RunnerLink } from "./workingSignal";
 import { useRunnerLink } from "./WorkingSignal";
 import { UtilityIcon } from "./utilityIcons";
 
@@ -38,6 +38,8 @@ export type BuildPageModel = {
   /** Runner-confirmed running agents (an agent count). */
   running: number;
   loading: boolean;
+  /** Runner link the model was built under; anything but "up" means scheduler state is last known, not live. */
+  link: RunnerLink;
 };
 
 type Lane = { id: string; name: string };
@@ -113,12 +115,13 @@ function attentionNeed(row: NeedsYouRow, laneName: (id: string) => string): Buil
   };
 }
 
-function modelFor(input: ModelInput, view: TeamView | undefined, decisions: readonly DecisionItem[], attention: NeedsYouRow[]): BuildPageModel {
+export function modelFor(input: ModelInput, view: TeamView | undefined, decisions: readonly DecisionItem[], attention: NeedsYouRow[], link: RunnerLink = "up"): BuildPageModel {
   const { projectId, status, lanes, proposal } = input;
   const project = projectId.toLowerCase();
   const { names, visible } = laneDefinitions(view, lanes);
   const laneName = (id: string) => names.get(id.toLowerCase()) || id;
   const work = (status?.work ?? []).filter(item => item.project.toLowerCase() === project && visible(item.lane));
+  const isLive = link === "up";
   const nodes: BuildFlowNode[] = [];
   const shipped: BuildFlowNode[] = [];
   const needs: BuildNeed[] = [];
@@ -127,6 +130,7 @@ function modelFor(input: ModelInput, view: TeamView | undefined, decisions: read
 
   for (const item of work) {
     const node = makeNode(item, laneName(item.lane));
+    if (!isLive && node.state === "active") node.label = "Last known: Building";
     if (item.state === "done") {
       shipped.push(node);
       continue;
@@ -163,7 +167,8 @@ function modelFor(input: ModelInput, view: TeamView | undefined, decisions: read
 
   for (const [key, state] of live) {
     const laneId = view?.lanes.find(item => item.lane.id.toLowerCase() === key)?.lane.id ?? key;
-    if (state.running > 0 && !activeWorkLanes.has(key)) {
+    // Cached roster members make no live claim once the runner link is not up.
+    if (isLive && state.running > 0 && !activeWorkLanes.has(key)) {
       nodes.push({
         id: `live:${key}`,
         laneId,
@@ -216,21 +221,23 @@ function modelFor(input: ModelInput, view: TeamView | undefined, decisions: read
     shipped: shipped.reverse(),
     needs,
     building: activeWorkLanes.size,
-    running: view?.running ?? 0,
+    running: isLive ? view?.running ?? 0 : 0,
     loading: !status,
+    link,
   };
 }
 
 export function useBuildPageModel(input: ModelInput): BuildPageModel {
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const openDecisions = useOpenDecisions();
+  const link = useRunnerLink();
   const project = input.projectId.toLowerCase();
   const view = views.find(item => item.team.id.toLowerCase() === project);
   const decisions = input.owner ? rightStackDecisions(openDecisions, input.projectId) : [];
   const attention = input.owner && view
     ? needsYouRows([view], Date.now()).filter(({ item }) => isCountedAttention(item))
     : [];
-  return modelFor(input, view, decisions, attention);
+  return modelFor(input, view, decisions, attention, link);
 }
 
 export function BuildStationIcon({ kind, size = 20 }: { kind: "broken-link" | "needs-you"; size?: 16 | 20 }) {
@@ -251,8 +258,10 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
 }) {
   const flowRef = useRef<HTMLOListElement>(null);
   const gatedCount = model.nodes.filter(node => node.state === "gated").length;
-  const runningNow = liveRunning(model.running, useRunnerLink());
+  const link = useRunnerLink();
+  const runningNow = liveRunning(model.running, link);
   const lanesBuilding = model.building;
+  const stale = link !== "up";
   useEffect(() => {
     const flow = flowRef.current;
     if (!flow) return;
@@ -275,11 +284,12 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
     <header className="shell-v2-build-timeline-header">
       <h2>Build flow</h2>
       <div className="shell-v2-build-status-actions">
-        <div className="shell-v2-build-presence" data-quiet={!model.loading && lanesBuilding === 0 && runningNow === 0 || undefined}
+        <div className="shell-v2-build-presence" data-quiet={!model.loading && !stale && lanesBuilding === 0 && runningNow === 0 || undefined}
+          data-offline={stale || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
-          <strong>{model.loading ? "Build status unavailable" : runningCopy(lanesBuilding, runningNow)}</strong>
-          {!model.loading && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
+          <strong>{model.loading ? "Build status unavailable" : stale ? lastKnownCopy(link, lanesBuilding) : runningCopy(lanesBuilding, runningNow)}</strong>
+          {!model.loading && !stale && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
         {gatedCount > 0 && <button type="button" className="shell-v2-build-gated-chip" onClick={onOpenDecide}>
           <UtilityIcon kind="warn" /> {gatedCount} gated <span aria-hidden="true">→</span> Decide

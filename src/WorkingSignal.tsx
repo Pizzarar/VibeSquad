@@ -25,10 +25,19 @@ export function useWorkingSignal(running: number | null | undefined) {
 }
 
 /** Renders nothing when nothing runs. `labelled` forces the text; reduced motion always shows it. */
-export function WorkingSignal({ running, labelled = false, className = "", testId }: {
+export function WorkingSignal({ running, labelled = false, marker, className = "", testId }: {
   running: number | null | undefined; labelled?: boolean; className?: string; testId?: string;
+  /** "dot": the live marker only (text stays screen-reader only). "label": the visible text only, shown in reduced motion; for a tile's text flow. */
+  marker?: "dot" | "label";
 }) {
   const s = useWorkingSignal(running);
+  if (marker === "label") return s.on && s.motion === "still"
+    ? <span className={`vs-working-signal vs-working-label-only ${className}`.trim()} data-working="on" data-motion="still" data-testid={testId ?? "working-signal-label"}>{s.label}</span>
+    : null;
+  if (marker === "dot") return s.on
+    ? <span className={`vs-working-signal ${className}`.trim()} data-working="on" data-motion={s.motion} data-testid={testId ?? "working-signal"}
+        role="status" title={`${s.running} running`}><i aria-hidden="true" /><span className="vs-working-text vs-working-sr">{s.label}</span></span>
+    : null;
   if (s.offline && labelled) return <span className={`vs-working-signal vs-working-offline ${className}`.trim()} data-working="offline" data-motion="off"
     data-testid={testId ?? "working-signal"} role="status"><i aria-hidden="true" /><span className="vs-working-text">{s.label}</span></span>;
   if (!s.on) return null;

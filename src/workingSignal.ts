@@ -11,12 +11,14 @@ export type WorkingSignalState = {
 
 export type RunnerLink = "up" | "down" | "unknown";
 
+const agents = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`;
+
 /** The signal moves only while a runner is connected: a stale cached roster never pulses. `offline` marks a known-down runner. */
 export function workingSignalState(running: number | null | undefined, reducedMotion: boolean, runner: RunnerLink = "up"): WorkingSignalState & { offline: boolean } {
   const count = typeof running === "number" && Number.isFinite(running) && running > 0 ? Math.floor(running) : 0;
   if (runner !== "up") return { on: false, motion: "off", running: 0, label: runner === "down" ? "Runner offline" : "Idle", offline: runner === "down" && count > 0 };
   if (count === 0) return { on: false, motion: "off", running: 0, label: "Idle", offline: false };
-  return { on: true, motion: reducedMotion ? "still" : "animated", running: count, label: reducedMotion ? "Running" : `${count} running`, offline: false };
+  return { on: true, motion: reducedMotion ? "still" : "animated", running: count, label: reducedMotion ? "Running" : `${agents(count)} running`, offline: false };
 }
 
 /** Running agents that may be shown: zero unless the runner is connected (the cached roster is stale otherwise). */
@@ -24,13 +26,11 @@ export function liveRunning(running: number | null | undefined, runner: RunnerLi
   return runner === "up" && typeof running === "number" && Number.isFinite(running) && running > 0 ? Math.floor(running) : 0;
 }
 
-const agents = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`;
-
 /** Build-flow chip: lanes (work slices) and agents are different units, so each is labelled. Never says zero while agents run. */
 export function runningCopy(buildingLanes: number, running: number): string {
   const lanes = `${buildingLanes} ${buildingLanes === 1 ? "lane" : "lanes"} building`;
-  if (running > 0 && buildingLanes > 0) return `${running} running · ${lanes}`;
-  if (running > 0) return `${running} running`;
+  if (running > 0 && buildingLanes > 0) return `${agents(running)} running · ${lanes}`;
+  if (running > 0) return `${agents(running)} running`;
   return buildingLanes > 0 ? lanes : "0 building · lanes idle";
 }
 
@@ -39,4 +39,10 @@ export function agentsCopy(building: number, working: number): string {
   if (building > 0) return `${agents(building)} building`;
   if (working > 0) return `${working} working · nothing building`;
   return "0 agents building · quiet";
+}
+
+/** Build-flow chip when the runner link is not up: no live claim, retained scheduler state is labelled last known. */
+export function lastKnownCopy(link: RunnerLink, buildingLanes: number): string {
+  const head = link === "down" ? "Runner offline" : "Runner status unknown";
+  return buildingLanes > 0 ? `${head} · last known: ${buildingLanes} ${buildingLanes === 1 ? "lane" : "lanes"} building` : head;
 }

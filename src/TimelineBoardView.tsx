@@ -1,6 +1,6 @@
 // Timeline board screen (idea-3147 T2b, option A: one row per lane around a NOW line). Rendering only: the data comes from
 // buildTimelineBoard and the rules from timelineBoardLayout, so a three-column view can replace this file's body alone.
-import { WorkingSignal } from "./WorkingSignal";
+import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
 import { useEffect, useRef, useState } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
@@ -118,6 +118,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   const rootRef = useRef<HTMLElement>(null);
   const fs = feedStatus(feed, now);
   const notes = countNotes(board);
+  const runnerLink = useRunnerLink();
   // The selected key is resolved against what the board draws now. A card that changed shows its new text; one that is gone,
   // filtered out or folded away closes the details, and nothing else opens in its place.
   const shownSelection: BoardSelection = resolveBoardSelection(selectedKey, layout.lanes, filter, open);
@@ -132,8 +133,10 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       (card ?? root?.querySelector<HTMLElement>(`.tb-tile[aria-pressed="true"]`) ?? root?.querySelector<HTMLElement>(".tb-tile"))?.focus();
     });
   };
+  // Roster counts are live claims: with the runner link not up they are shown as last known.
+  const live = runnerLink === "up";
   const activeParts = [notes.building && `${notes.building} building`, notes.review && `${notes.review} review`, notes.working && `${notes.working} lead/buddy`,
-    ].filter((x): x is string => !!x);
+    ].filter((x): x is string => !!x).map(part => live ? part : `last known: ${part}`);
   // The headline is the project total of distinct running agents; the second line says how many have a row here.
   const confirmed = notes.agents;
   const partialTag = fs.partial ? "partial" : "not refreshed";
