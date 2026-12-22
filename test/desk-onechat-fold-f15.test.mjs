@@ -17,7 +17,9 @@ const overlord = agent("rn-overlord", "Overlord", "hub");
 const release = agent("rn-release", "Release · Lead 3", "release");
 const art = agent("rn-art", "Art · Lead 2", "art");
 const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "release", name: "Release" }, { id: "art", name: "Art" }] }];
-const context = "Project: Project\nStation: Gallery\nLooking at: Gallery\n\nReview this part of the station and draft a Promise for owner approval before building.";
+// The ask comes first; "Looking at" shows only when it adds something to "Station".
+const ask = "Review this part of the station and draft a Promise for owner approval before building.";
+const context = `${ask}\nProject: Project\nStation: Gallery`;
 const count = (text, part) => text.split(part).length - 1;
 
 test("station Send to lane: retarget and draft, never a direct send; flag off or no composer sends as before", { timeout: 280_000 }, async t => {
@@ -75,11 +77,11 @@ test("station Send to lane: retarget and draft, never a direct send; flag off or
       };
     };
 
-    for (const scheme of ["dark", "light"]) await t.test(`retarget, draft, Enter sends the old payload to the lane (${scheme})`, async () => {
+    for (const scheme of ["dark", "light"]) await t.test(`retarget, draft, Enter sends the direct-send text to the lane (${scheme})`, async () => {
       const ui = await open({ scheme });
       await ui.area.waitFor();
       await ui.openMenu();
-      await ui.menu.getByText(/Nothing is sent/).waitFor();
+      await ui.menu.getByText("Nothing is sent until you press Send in One Chat.").waitFor();
       await ui.shoot("menu");
       await ui.pick("Release");
       await ui.focused();
@@ -87,13 +89,14 @@ test("station Send to lane: retarget and draft, never a direct send; flag off or
       assert.equal(await ui.armed.getAttribute("data-tone"), "neutral", "the owner started this: no needs-you amber");
       assert.equal(await ui.area.inputValue(), context);
       assert.equal(await ui.area.evaluate(el => el.selectionStart), context.length, "typing adds to the end");
-      assert.match(await ui.result.innerText(), /One Chat draft for Release\. Nothing was sent\./);
+      assert.match(await ui.result.innerText(), /One Chat draft for Release\. Nothing was sent\. Press Send in One Chat to send\.$/);
+      assert.equal(await ui.area.evaluate(el => el.scrollHeight <= el.clientHeight + 1), true, "the whole draft is readable without scrolling");
       assert.equal(await ui.menu.count(), 0);
       await ui.shoot("draft");
       assert.deepEqual(ui.sent, [], "a click never sends");
       await ui.area.press("Enter");
       await ui.armed.waitFor({ state: "detached" });
-      assert.deepEqual(ui.sent, [["rn-release", context]], "same agent and text as the old send");
+      assert.deepEqual(ui.sent, [["rn-release", context]], "same agent and text as the direct send");
       assert.equal(await ui.area.inputValue(), "");
 
       // One send only: the next message is the Overlord's again.
@@ -116,11 +119,12 @@ test("station Send to lane: retarget and draft, never a direct send; flag off or
       await ui.focused();
       assert.match(await ui.armed.innerText(), /^To: Art/);
       assert.equal(count(await ui.area.inputValue(), context), 1, "no second copy");
-      await ui.area.press("Escape");
-      assert.equal(await ui.armed.count(), 0);
+      // Real key presses on whatever has focus: locator.press would refocus the box and hide a lost focus.
+      await ui.page.keyboard.press("Escape");
+      await ui.armed.waitFor({ state: "detached" });
       assert.equal(await ui.panel.count(), 1, "that Esc did not close the station");
       assert.equal(count(await ui.area.inputValue(), context), 1);
-      await ui.area.press("Escape");
+      await ui.page.keyboard.press("Escape");
       await ui.panel.waitFor({ state: "detached" }); // with no chip, Esc closes the station as before
       await ui.page.getByTestId("shell-v2-station-strip").getByRole("button", { name: "Gallery", exact: true }).click();
       await ui.openMenu();
@@ -129,6 +133,39 @@ test("station Send to lane: retarget and draft, never a direct send; flag off or
       await ui.panel.getByRole("button", { name: "Ask Overlord", exact: true }).click();
       await ui.armed.waitFor({ state: "detached" });
       assert.deepEqual(ui.sent, []);
+    });
+
+    await t.test("Esc on a composer button closes the station; only the message box keeps it for the chip", async () => {
+      const ui = await open();
+      await ui.area.waitFor();
+      await ui.openMenu();
+      await ui.pick("Release");
+      await ui.focused();
+      await ui.armed.getByRole("button").focus();
+      await ui.page.keyboard.press("Escape");
+      await ui.panel.waitFor({ state: "detached" });
+      assert.match(await ui.armed.innerText(), /^To: Release/, "the lane stays picked");
+      assert.deepEqual(ui.sent, []);
+    });
+
+    await t.test("a pinned spot is named after the ask", async () => {
+      const ui = await open();
+      await ui.area.waitFor();
+      await ui.panel.getByRole("button", { name: "Pin a hit" }).click();
+      await ui.panel.getByRole("heading", { name: "Concept: coming later" }).click();
+      await ui.openMenu();
+      await ui.pick("Release");
+      await ui.focused();
+      const pinned = context.replace("\nProject:", "\nLooking at: Concept: coming later\nProject:");
+      assert.equal(await ui.area.inputValue(), pinned);
+      // Back on the station with no pin, the pinned draft is a different ask: it does not count as a copy of this one.
+      const strip = ui.page.getByTestId("shell-v2-station-strip");
+      await strip.getByRole("button", { name: "Usage", exact: true }).click();
+      await strip.getByRole("button", { name: "Gallery", exact: true }).click();
+      await ui.openMenu();
+      await ui.pick("Release");
+      await ui.result.waitFor();
+      assert.equal(await ui.area.inputValue(), `${pinned}\n${context}`);
     });
 
     await t.test("1920 and 1280 wide: the menu fits and the draft's box is on screen", async () => {

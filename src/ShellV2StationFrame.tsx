@@ -56,7 +56,10 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     : lanes.find(lane => lane.id === tab.id)?.agent;
   const agentName = member && ("agent" in member ? member.agent.title : member.title);
 
-  const laneMessage = `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n\n${LANE_ASK}`;
+  // The One Chat box shows about six lines: the ask goes first, and "Looking at" only when it says more than "Station".
+  // "Looking at" stays above "Project", so a draft without it is never part of a pinned one (the copy check in toLane).
+  const spot = `${lookingAt === label ? "" : `Looking at: ${lookingAt}\n`}Project: ${projectName}\nStation: ${label}`;
+  const laneMessage = `${LANE_ASK}\n${spot}`;
 
   /** One Chat fold F15 (docs/PLAN_DESK_ONECHAT_FOLD.md, flag vs.onechat.fold.f15): the lane gets the next One Chat send and the
    *  station context waits in the draft. Flag off, or no One Chat composer: the old direct send. */
@@ -77,7 +80,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     // Picking another lane for the same spot moves the draft; it does not add a second copy.
     if (getDraft(`${chatId}:draft`).includes(laneMessage)) focusOneChat(chatId);
     else prefillOverlordChat(chatId, laneMessage);
-    setResult({ text: `Added to the One Chat draft for ${lane}. Nothing was sent.` });
+    setResult({ text: `Added to the One Chat draft for ${lane}. Nothing was sent. Press Send in One Chat to send.` });
   }
 
   async function send(agentId: string, message: string, success: string) {
@@ -121,7 +124,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
               const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId ?? overlord?.agent.id;
               if (!id) { setResult({ text: "No chat is open to add this to.", error: true }); return; }
               setOneChatRecipient(null); // a lane picked in the menu does not take this one
-              prefillOverlordChat(id, `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n`);
+              prefillOverlordChat(id, `${spot}\n`);
               setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
             }}>Ask Overlord</button>
           <button type="button" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>
@@ -131,7 +134,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
       </header>
       {menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
         {lanes.length === 0 && <span>No live lanes in this project.</span>}
-        {inChat && lanes.length > 0 && <span>Adds this to the One Chat draft. Nothing is sent. For:</span>}
+        {inChat && lanes.length > 0 && <span>Adds this to the One Chat draft. Nothing is sent until you press Send in One Chat. For:</span>}
         {lanes.map(({ id, label: lane, agent }) =>
           <button key={id} type="button" disabled={unavailable} onClick={() => {
             setMenu(false);
