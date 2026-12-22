@@ -369,6 +369,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const projectDecisions = rightStackDecisions(items, projectId);
   const decisions = hubFallback ? projectDecisions : withoutChatDecisionMirrors(projectDecisions, chatProjectId, chatOffers);
   const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
+  const extraTip = extraNeeds.length ? ` plus ${extraNeeds.length} more Needs you row${extraNeeds.length === 1 ? "" : "s"} (Build)` : "";
   const showNeeds = needsOpen ?? decisionCount > 0;
   const [showAll, setShowAll] = useState(false);
   const focusNew = useRef<string | null>(null);
@@ -476,7 +477,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project. This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project. The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects. The Decide screen also counts agent alerts."}>{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project" + extraTip + ". This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project" + extraTip + ". The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects" + extraTip + ". The Decide screen also counts agent alerts."}>{decisionCount}</span>}
             </button></h2>
             {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
               onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}
@@ -522,7 +523,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
-                  chatOnly pinDecisions compactOverlordChat decisionsInRail compactTarget={isOverlord ? undefined : target.label}
+                  chatOnly pinDecisions compactOverlordChat decisionsInRail={!hubFallback} compactTarget={isOverlord ? undefined : target.label}
                   onSuccessor={onSuccessor ? (profileName, draft) => onSuccessor(overlord.id, profileName, draft) : undefined}
                   onChatDecisions={noteChatDecisions}
                   composerPrompts={canDecide && (
