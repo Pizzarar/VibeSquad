@@ -61,6 +61,30 @@ export function getDraft(key: string): string {
   return v;
 }
 
+// Durable "the owner has edited this draft" marker: a stored "" is removed from localStorage, so an
+// intentionally emptied draft would otherwise look like one that was never drafted.
+const TOUCHED = "vs.draft-touched:";
+const touchedMem = new Set<string>();
+const touchedGen = new Map<string, number>();
+/** Per-key edit generation: every markDraftTouched bumps it, so a send can tell whether the owner edited since submit. */
+export function draftEditGen(key: string): number { return touchedGen.get(key) ?? 0; }
+export function markDraftTouched(key: string): void {
+  touchedGen.set(key, draftEditGen(key) + 1);
+  if (touchedMem.has(key)) return;
+  touchedMem.add(key);
+  try { localStorage.setItem(TOUCHED + key, "1"); } catch { /* memory copy still works */ }
+}
+/** Forget the "owner edited this" marker (after a successful send; pass the generation captured at submit to skip it when edits landed meanwhile) so a later server draft can seed the room again. */
+export function clearDraftTouched(key: string, ifGen?: number): void {
+  if (ifGen !== undefined && draftEditGen(key) !== ifGen) return; // edited since submit (even to blank): the marker stays
+  touchedMem.delete(key);
+  try { localStorage.removeItem(TOUCHED + key); } catch { /* memory copy already cleared */ }
+}
+export function isDraftTouched(key: string): boolean {
+  if (touchedMem.has(key)) return true;
+  try { return localStorage.getItem(TOUCHED + key) === "1"; } catch { return false; }
+}
+
 export function setDraft(key: string, value: string): void {
   if (getDraft(key) === value) return;
   mem.set(key, value);

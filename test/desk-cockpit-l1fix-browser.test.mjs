@@ -88,11 +88,11 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
     await t.test("item 3: Reply myself reopens a hidden chat and focuses the composer (840px)", async () => {
       const page = await open(openPage, baseUrl, { withChat: true, viewport: { width: 840, height: 900 } });
       await page.locator(".shell-v2-right-toggle").click();
-      await page.getByRole("button", { name: "Hide chat" }).click();
-      await page.getByRole("button", { name: "Open chat" }).waitFor();
+      await page.getByRole("button", { name: "Minimize chat" }).click();
+      await page.getByRole("button", { name: "Expand chat" }).waitFor();
       await page.getByTestId("decision-more").click();
       await page.getByTestId("decision-reply").click();
-      await page.getByRole("button", { name: "Hide chat" }).waitFor();
+      await page.getByRole("button", { name: "Minimize chat" }).waitFor();
       await page.waitForFunction(() => document.activeElement?.matches(".composer-row textarea"));
     });
 

@@ -140,7 +140,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     const olderFold = olderRow.getByRole("button", { name: "Older choice" });
     assert.equal(await olderFold.getAttribute("aria-expanded"), "false");
     assert.equal(await olderRow.getByTestId("decision-card-pin").isVisible(), false);
-    await chat.getByRole("button", { name: "Hide chat" }).click();
+    await chat.getByRole("button", { name: "Minimize chat" }).click();
     await olderFold.click();
     assert.equal(await olderFold.getAttribute("aria-expanded"), "true");
     await olderRow.getByTestId("decision-card-pin").waitFor();

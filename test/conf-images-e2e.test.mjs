@@ -185,7 +185,7 @@ for (const phone of [false, true]) {
       const release = Promise.withResolvers();
       fx.gate.held = release.promise;
       await screen.getByRole("textbox", { name: "Pitch", exact: true }).fill("Look at these");
-      await screen.getByRole("button", { name: "Pitch", exact: true }).click();
+      await screen.getByRole("button", { name: "Pitch to Conference", exact: true }).click();
       const roundThumbs = screen.getByTestId("conf-round-image");
       await roundThumbs.first().waitFor();
       assert.equal(await roundThumbs.count(), 3);

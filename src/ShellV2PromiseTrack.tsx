@@ -7,7 +7,7 @@ import { ProposalApplyCard } from "./ProposalApplyCard";
 import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import { resolveQuickBugsLane } from "./pins";
 import type { WaitingRow } from "./proposalsWaiting";
-import { cockpitTrack, trackMode, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
+import { cockpitTrack, trackMode, parseExploringLaneKey, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
@@ -224,7 +224,25 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       return state === "Needs you" || state === "Running" ? [{ projectId: team.id, laneId: lane.id, state }] : [];
     });
   }) : [];
-  const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations) : [];
+  const selectedLane = parseExploringLaneKey(selected);
+  const selectedExists = !!selectedLane && views.some(({ team, lanes }) => team.id.toLowerCase() === selectedLane.projectId
+    && (!project || project.id.toLowerCase() === selectedLane.projectId)
+    && lanes.some(({ lane }) => {
+      const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
+      return lane.id.toLowerCase() === selectedLane.laneId && definition.state !== "removed" && !isHiddenLane(team, definition);
+    }));
+  // A lane the registry marks removed or hidden never returns through stale stage data. Lanes the registry doesn't know stay.
+  const laneGone = ({ projectId, laneId }: { projectId: string; laneId: string }) => {
+    const team = views.find(view => view.team.id.toLowerCase() === projectId.toLowerCase())?.team;
+    const definition = team?.lanes.find(item => item.id.toLowerCase() === laneId.toLowerCase());
+    return !!team && !!definition && (definition.state === "removed" || isHiddenLane(team, definition));
+  };
+  const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations,
+    selectedExists ? selectedLane : null, laneGone) : [];
+  // The selected row always gets one of the visible slots, even when it sorts below the cut.
+  const visibleExploring = exploring.slice(0, EXPLORING_VISIBLE);
+  const selectedRow = exploring.findIndex(lane => exploringLaneKey(lane.projectId, lane.laneId) === selected);
+  if (selectedRow >= EXPLORING_VISIBLE) visibleExploring[EXPLORING_VISIBLE - 1] = exploring[selectedRow];
   const liveLanes = owner && !showSlots ? liveLaneRows(project
     ? views.filter(({ team }) => team.id.toLowerCase() === project.id.toLowerCase())
     : awakeViews, projectLogs) : [];
@@ -236,7 +254,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const spendTop = track.agentSpend[0]?.usd || 1;
   const hasTodayData = track.today.some(value => value !== null);
   const hasSpendData = track.usd !== null || track.capUsd !== null || track.agentSpend.length > 0;
-  const showFooter = owner && !empty && (showSlots || hasTodayData || hasSpendData);
+  // Only numbers the feed really carries: unknown tiles and sections are hidden, a known zero still prints 0.
+  const showFooter = owner && (hasTodayData || hasSpendData);
   const titleId = useId();
   const exploringTitle = useId();
   return <aside id="shell-v2-track" className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
@@ -350,7 +369,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     {exploring.length > 0 && <section className="shell-v2-exploring" aria-labelledby={exploringTitle}>
       <h3 id={exploringTitle}>Exploring</h3>
       <ul>
-        {exploring.slice(0, EXPLORING_VISIBLE).map(({ projectId, laneId, stage, state }) => {
+        {visibleExploring.map(({ projectId, laneId, stage, state }) => {
           const key = exploringLaneKey(projectId, laneId);
           const name = laneLabel(projectId, laneId);
           const code = `@${laneId}`;
@@ -374,15 +393,16 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       </ul>
     </section>}
     {showFooter && <footer className="shell-v2-track-spend">
-      {(showSlots || hasTodayData) && <>
+      {hasTodayData && <>
         <h3>Today</h3>
-        <div className="shell-v2-tiles">{["Landed", "Hits fixed", "Decided"].map((label, index) =>
-          <Tile key={label} label={label} value={track.today[index]} />)}</div>
+        <div className="shell-v2-tiles">{["Landed", "Hits fixed", "Decided"].flatMap((label, index) =>
+          track.today[index] === null ? [] : [<Tile key={label} label={label} value={track.today[index]} />])}</div>
       </>}
-      {(showSlots || hasSpendData) && <>
-        <div className="shell-v2-spend-head"><h3>Spend</h3><span>
-          {track.usd === null ? "—" : formatUsd(track.usd)}{track.capUsd !== null && ` of ${formatUsd(track.capUsd)}`}
-        </span></div>
+      {hasSpendData && <>
+        <div className="shell-v2-spend-head"><h3>Spend</h3>
+          {(track.usd !== null || track.capUsd !== null) && <span>
+            {track.usd !== null ? formatUsd(track.usd) : "Cap"}{track.capUsd !== null && `${track.usd !== null ? " of" : ""} ${formatUsd(track.capUsd)}`}
+          </span>}</div>
         {track.agentSpend.length ? <div className="shell-v2-track-agents">
           {track.agentSpend.map(row => <div className="shell-v2-agent-spend" key={row.agent}>
             <AgentMark agent={row.agent} />
@@ -390,7 +410,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             <meter min={0} max={spendTop} value={row.usd} aria-label={`${row.agent} spend`} />
             <span className="shell-v2-agent-cost">{formatUsd(row.usd)}</span>
           </div>)}
-        </div> : showSlots ? <p>Per-agent spend unavailable</p> : null}
+        </div> : null}
       </>}
     </footer>}
     {approval && owner && <ApprovalDialog slot={approval} close={() => setApproval(null)}

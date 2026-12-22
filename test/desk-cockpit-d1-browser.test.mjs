@@ -52,7 +52,7 @@ test("D-1 uses zoom slots and the existing revision guard, and fits on desktop a
     assert.equal(await active.getAttribute("aria-expanded"), "true");
     assert.equal(await track.getByText("reviewer-91").count(), 1);
     assert.equal(await track.getByText("Wave —").count(), 1);
-    assert.equal(await track.getByText("Per-agent spend unavailable").count(), 1);
+    assert.equal(await track.getByText("Per-agent spend unavailable").count(), 0);
     const bounds = await track.boundingBox();
     assert.equal(bounds.width, 304);
     assert.ok(bounds.x + bounds.width <= (await page.locator(".shell-v2-cockpit-center").boundingBox()).x);

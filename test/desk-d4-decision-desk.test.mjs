@@ -46,6 +46,7 @@ writeFileSync(join(dir, "urlSync.mjs"), transformSync("urlSync.ts", readFileSync
 const { urlSyncScreen, urlSyncDecision, deskLandingAtLoad, deskLandingGate } = await import(pathToFileURL(join(dir, "urlSync.mjs")).href);
 
 // Stubs for BoringDecisionDesk.tsx
+writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(join(ROOT, "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
@@ -159,9 +160,11 @@ stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } expo
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("shellV2Logic.mjs", `
 export const cockpitTrack = () => ({ slots: [] });
+export const slotStateLabel = () => undefined;
 export const exploringLanes = () => [];
 export const parseExploringLaneKey = () => null;
-export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
+export const resolveSelectedWork = () => null;
+export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");

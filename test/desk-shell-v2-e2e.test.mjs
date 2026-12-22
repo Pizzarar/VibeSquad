@@ -111,13 +111,15 @@ for (const theme of ["dark", "light"]) {
         if (viewport.width === 1440) {
           const tiles = id("shell-v2-track").locator(".shell-v2-tile");
           const heights = await tiles.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
-          assert.equal(heights.length, 7);
+          assert.equal(heights.length, 4, "Today tiles are hidden while the feed has no Today numbers");
           assert.ok(heights.every(height => height <= 46), `Track tiles should fit two lines at 1440px: ${heights}`);
         }
         async function checkSpend(label) {
           const metrics = frame.getByText("Metrics", { exact: true });
           if (await metrics.isVisible()) await metrics.click();
-          await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
+          // No recorded spend is no data: the readout is hidden, not shown as zero or a dash.
+          if (label === null) await frame.locator(".shell-v2-transport-spend").waitFor({ state: "detached" });
+          else await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
           if (await metrics.isVisible()) await metrics.click();
         }
         await checkSpend("$313 / $600");
@@ -208,7 +210,7 @@ for (const theme of ["dark", "light"]) {
         await idleLane.getByRole("button").click();
         await idleLane.getByTestId("shell-v2-live-lane-inspector").waitFor();
         await idleLane.getByTestId("shell-v2-live-lane-open").waitFor();
-        await checkSpend("—");
+        await checkSpend(null);
         await shot("v2-empty");
         await idleLane.getByTestId("shell-v2-live-lane-open").click();
         await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });

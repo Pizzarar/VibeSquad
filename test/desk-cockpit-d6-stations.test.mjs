@@ -59,7 +59,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
     assert.equal(await attention.isVisible(), true);
     assert.equal(await monitor.isVisible(), false);
-    for (const name of ["Release", "Playtest", "Phone play", "Dial Room", "Soundboard"]) {
+    for (const name of ["Playtest", "Phone play", "Dial Room", "Soundboard"]) {
       await strip.getByRole("button", { name, exact: true }).click();
       const body = panel.locator(".shell-v2-station-body");
       const card = body.getByTestId("station-concept");
@@ -144,5 +144,40 @@ test("project cockpit stations replace the Build workspace beneath the station s
     await panel.waitFor({ state: "detached" });
     await overview.waitFor();
     await timeline.waitFor();
+  });
+});
+
+test("registered Release station renders display-only: no send/ask/hit controls one GET to the log endpoint and zero writes (non-demo mocked feed)", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/log**", route => route.fulfill({ json: [{ ts: "2026-12-21T01:00:00Z", agent: "x", lane: "", type: "done", text: "release FAIL 3/3/0 abc1234" }, { ts: "2026-12-21T00:00:00Z", agent: "x", lane: "", type: "done", text: "release malformed ???" }] })],
+      ],
+      defaultTimeout: 8_000,
+    });
+    const writes = [];
+    const logGets = [];
+    page.on("request", request => { if (request.url().includes("/__vibesquad/log") && request.method() === "GET") logGets.push(request.url()); });
+    page.on("request", request => { if (request.method() !== "GET" && request.method() !== "HEAD") writes.push(request.method() + " " + request.url()); });
+    const strip = page.getByTestId("shell-v2-station-strip");
+    await strip.waitFor();
+    await page.waitForLoadState("networkidle");
+    const before = logGets.length; // the shell itself may read the feed; the station must add exactly one GET
+    await strip.getByRole("button", { name: "Release", exact: true }).click();
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await panel.getByTestId("release-station").waitFor();
+    for (const name of ["Ask Overlord", "Send to lane", "Send hit", "Pin a hit"]) {
+      assert.equal(await panel.getByRole("button", { name: new RegExp(name) }).count(), 0, name);
+    }
+    assert.equal(await panel.getByRole("textbox").count(), 0);
+    assert.equal(await panel.locator("form, button").count(), 0);
+    await panel.getByTestId("release-lines").getByText(/release FAIL 3\/3\/0 abc1234/).waitFor();
+    assert.equal(logGets.length - before, 1, logGets.join(" "));
+    assert.deepEqual(writes, []);
+    assert.doesNotMatch(await panel.getByTestId("release-station").innerText(), /Ready|Not ready|Handed off/);
   });
 });

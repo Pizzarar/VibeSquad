@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
 import { BoringDecisionDesk, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
@@ -54,6 +55,10 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
   const otherItems = items.filter(item => !projects.has(item.squad.toLowerCase())).length;
   const otherProposals = Object.entries(proposals).reduce((sum, [id, count]) => sum + (projects.has(id) ? 0 : count), 0);
   const total = canDecide ? [...counts.values()].reduce((sum, count) => sum + count, otherItems + otherProposals) : 0;
+  useEffect(() => {
+    publishAttention(canDecide ? { total, counts } : null);
+  });
+  useEffect(() => () => publishAttention(null), []);
   return { canDecide, counts, items, now, observers, projects, queueOnly, total };
 }
 

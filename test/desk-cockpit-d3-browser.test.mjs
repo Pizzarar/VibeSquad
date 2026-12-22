@@ -91,7 +91,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.equal(await hitsError.count(), 0);
     await option.click();
     await needs.getByRole("alert").filter({ hasText: "Recipient offline" }).waitFor();
-    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 1" }).count(), 1);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you this project 1" }).count(), 1);
     await option.click();
     await needs.getByText("No open decisions.").waitFor({ state: "attached" });
     assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
@@ -123,7 +123,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     if (await toggle.isVisible()) await toggle.click();
     await needs.getByRole("button", { name: "6 more", exact: true }).waitFor();
     assert.equal(await needs.getByRole("listitem").count(), 5);
-    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 11", exact: true }).count(), 1);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you this project 11", exact: true }).count(), 1);
     for (const alert of alerts) assert.equal(await needs.getByText(alert.ask).count(), 0);
     await needs.getByRole("heading", { name: action.ask }).waitFor();
     await needs.getByRole("heading", { name: proposal.ask }).waitFor();

@@ -66,14 +66,7 @@ test("transport controls fit, save once, retain saved settings and gate shipping
     await page.locator('[data-testid="shell-v2-keep-building"][aria-checked="true"]').waitFor();
     assert.deepEqual(writes, [true, true]);
 
-    const ship = page.getByTestId("shell-v2-ship-wave");
-    await ship.click();
-    const dialog = bar.getByRole("dialog", { name: "Ship wave · VibeSquad" });
-    await dialog.waitFor();
-    assert.equal(await dialog.getByRole("button", { name: "Confirm ship" }).isDisabled(), true);
-    await page.keyboard.press("Escape");
-    await dialog.waitFor({ state: "hidden" });
-    assert.equal(await ship.evaluate(button => document.activeElement === button), true);
+    assert.equal(await page.getByTestId("shell-v2-ship-wave").count(), 0, "dead Ship wave control is gone");
 
     await page.reload();
     await bar.waitFor();

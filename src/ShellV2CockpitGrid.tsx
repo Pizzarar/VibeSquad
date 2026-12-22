@@ -95,8 +95,8 @@ export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: C
   const gridRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
-    toggle?.setAttribute("aria-label", build ? "Needs you and Overlord chat" : "Needs you, Bugs and Overlord");
-  }, [build, center.projectId]);
+    toggle?.setAttribute("aria-label", build ? `Needs you and ${toggle.getAttribute("data-chat-label") ?? "Overlord chat"}` : "Needs you, Bugs and Overlord");
+  });
   const onOpenDecide = openDirectionQueue;
   const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, !build);
   const needs = useMemo(() => ({ extra: model.needs.filter(need => !isDecisionDeskNeed(need)), onOpen: onOpenDecide }), [model.needs]);
