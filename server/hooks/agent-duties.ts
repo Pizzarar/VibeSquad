@@ -3428,6 +3428,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           tips?: Record<string, string>;
           lines?: Record<string, { writerModels: string[]; records: string[][]; writerModelsKnown: boolean }>;
           unresolved?: boolean;
+          crossUnresolved?: boolean;
         } | null = null;
         const refuseTierAReviewModel = (model: string) => {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
@@ -3528,6 +3529,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             tips: got.tips ?? {},
             lines: got.lines ?? {},
             unresolved: got.unresolved === true,
+            crossUnresolved: (got as any).crossUnresolved === true,
           };
           if (got.scope) logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
           // r2 (rn-919b2d98d937 H2, U4 fail closed): an explicit writer token naming no known family ("mistral", "", the
@@ -3589,12 +3591,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           MODEL_FAMILIES[family]?.legacyCrossReview
             ? { writerModels: reviewWriter?.writerModels ?? [], records: reviewWriter?.records ?? [], writerModelsKnown: reviewWriter?.writerModelsKnown === true }
             : (reviewWriter?.lines?.[family] ?? { writerModels: [], records: [], writerModelsKnown: false });
+        // idea-3427: Tier A keeps the strict flag; below it a credit-corroborated scope may take the same-family line.
+        const crossUnresolvedNow = () => normalizeStakes(stakesRaw).startsWith("tierA")
+          ? reviewWriter?.unresolved === true : reviewWriter?.crossUnresolved === true;
         const crossJudge = (family: string, model: string, stakes = stakesRaw) => {
           const d = crossData(family);
           return crossLineVerdict({
             family, waived: Boolean(waiver),
             writers: reviewWriter!.families,
-            writersUnresolved: reviewWriter!.unresolved === true,
+            writersUnresolved: crossUnresolvedNow(),
             writerModels: d.writerModels,
             records: d.records,
             writerModelsKnown: d.writerModelsKnown,
@@ -3639,7 +3644,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               writerFamilies: reviewWriter?.families ?? [],
               crossLines: crossLinesArg(),
               allowSameFamily: Boolean(writerWaiver),
-              writersUnresolved: reviewWriter?.unresolved === true,
+              writersUnresolved: crossUnresolvedNow(),
               stakes: stakesRaw,
               kind: kindRaw,
               uiPhase: isUiPhaseLabel(reqLabels[UI_PHASE_LABEL]),
@@ -3916,7 +3921,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const roleReview = (): any => roleSpawnProfile(legacyReviewRole, {
             writerFamilies: reviewWriter.families,
             crossLines: crossLinesArg(),
-            writersUnresolved: reviewWriter.unresolved === true,
+            writersUnresolved: crossUnresolvedNow(),
             stakes: stakesRaw,
             kind: kindRaw,
             ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: legacyReviewRole }),
