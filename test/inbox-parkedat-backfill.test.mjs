@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,7 @@ const cards = [
 const source = '﻿{ "meta": {"cards":[]}, "cards": [\r\n' + cards.map(item => JSON.stringify(item)).join(",\r\n") + '\r\n] }\r\n';
 
 function fixture(t, raw = source) {
+  mkdirSync(root, { recursive: true });
   const home = mkdtempSync(join(root, "inbox-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = join(home, "inbox.json");
@@ -37,7 +38,7 @@ function fixture(t, raw = source) {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
-  return { home, file, read, run, ok };
+  return { file, read, run, ok };
 }
 
 test("dry-run counts old unstamped parks by lane without writing", (t) => {
@@ -86,4 +87,22 @@ test("missing or invalid cutoffs fail without writing", (t) => {
     assert.match(result.stderr, /cutoff/);
   }
   assert.equal(read(), source);
+});
+
+test("falsy stamps are backfilled and removed without reserializing other fields", (t) => {
+  const original = '[{"parkedAt":null, "id":"idea-falsy", "status":"parked", '
+    + '"createdAt":"2026-11-01T00:00:00.000Z", "exactNumber":9007199254740993}]';
+  const { read, ok } = fixture(t, original);
+  const { reversalFile, total } = ok("--apply", "--cutoff", "2026-11-30T19:00:00-05:00");
+  assert.equal(total, 1);
+  assert.equal(read(), original.replace("null", JSON.stringify(old)));
+  assert.deepEqual(ok("--revert", reversalFile), { reverted: 1, skipped: 0 });
+  assert.equal(read(), original.replace('"parkedAt":null,', ""));
+});
+
+test("apply refuses a corrupt inbox without changing its bytes", (t) => {
+  const broken = '["unfinished"';
+  const { read, run } = fixture(t, broken);
+  assert.equal(run("--apply", "--cutoff", cutoff).status, 1);
+  assert.equal(read(), broken);
 });

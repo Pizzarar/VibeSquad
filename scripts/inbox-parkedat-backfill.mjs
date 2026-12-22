@@ -97,7 +97,7 @@ function editExistingStamp(raw, newValue) {
     const colon = /^\s*:\s*/.exec(raw.slice(afterKey));
     if (!colon) continue;
     const start = afterKey + colon[0].length;
-    const value = /^(?:"(?:[^"\\]|\\.)*"|null|false|-?0(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}])/s.exec(raw.slice(start));
+    const value = /^(?:"(?:[^"\\]|\\.)*"|null|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}])/s.exec(raw.slice(start));
     if (field || !value) throw new Error("Ambiguous parkedAt field in inbox card");
     field = { key: index, start, end: start + value[0].length };
   }
@@ -124,7 +124,8 @@ function backfill(path, cutoff, cutoffTime, apply) {
     const cards = [];
     const replacements = new Map();
     for (const card of store.cards) {
-      if (card?.status !== "parked" || card.parkedAt || !(Date.parse(card.createdAt) < cutoffTime)) continue;
+      if (card.status !== "parked" || card.parkedAt || typeof card.createdAt !== "string"
+          || !(Date.parse(card.createdAt) < cutoffTime)) continue;
       const lane = card.laneId ?? "(unassigned)";
       lanes[lane] = (lanes[lane] ?? 0) + 1;
       // The cutoff and the stamp use the same historical timestamp. An edit
