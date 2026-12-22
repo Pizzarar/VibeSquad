@@ -295,8 +295,9 @@ test("exploration combines real lane stages with unscheduled activity and scopes
   ];
   assert.deepEqual(exploringLanes(status, "studio", stages, live)
     .map(({ laneId, stage, state }) => [laneId, stage, state]), [
-    ["ART", "exploring", "Running"],
+    // R6: Needs you first, then Running, then passive rows.
     ["notes", "unknown", "Needs you"],
+    ["ART", "exploring", "Running"],
   ]);
   assert.deepEqual(exploringLanes(null, null, null, []), []);
   const key = exploringLaneKey("Studio", "ART");
@@ -318,8 +319,9 @@ test("exploration omits synthetic lanes from stage summaries and live activity i
     { projectId: "other", laneId: "art", state: "Running" },
   ];
   assert.deepEqual(exploringLanes(null, null, stages, live), [
-    { projectId: "Studio", laneId: "art", stage: "exploring", state: "Exploring" },
+    // R6: a running lane sorts before a passive Exploring one.
     { projectId: "other", laneId: "art", stage: "unknown", state: "Running" },
+    { projectId: "Studio", laneId: "art", stage: "exploring", state: "Exploring" },
   ]);
   assert.deepEqual(exploringLanes(null, "Studio", null, live), []);
 });

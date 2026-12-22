@@ -107,8 +107,10 @@ export function layoutBoard(board: TimelineBoard, filter: BoardFilter): BoardLay
 
 /** A feed that has not refreshed this long is treated as stale: a stalled request leaves no error to show. */
 export const STALE_MS = 120_000;
+/** A first load with no answer after this long reaches the partial board with Retry. Known roster work should be on screen quickly. */
+export const FIRST_LOAD_MS = 20_000;
 export type BoardFeedState = {
-  /** startedAt: when the first load attempt began. Without a success, a first attempt older than STALE_MS counts as missing, not loading. */
+  /** startedAt: when the first load attempt began. Without a success, a first attempt older than FIRST_LOAD_MS counts as missing, not loading. */
   scheduler: { loadedAt: number | null; failed: boolean; loading: boolean; startedAt?: number | null };
   proposals: { loadedAt: number | null; failed: boolean; startedAt?: number | null };
 };
@@ -125,7 +127,7 @@ export type FeedStatus = {
   problems: string[];
 };
 function health(f: { loadedAt: number | null; failed: boolean; loading?: boolean; startedAt?: number | null }, now: number): FeedHealth {
-  if (f.loadedAt === null) return f.failed || (typeof f.startedAt === "number" && now - f.startedAt > STALE_MS) ? "missing" : "loading";
+  if (f.loadedAt === null) return f.failed || (typeof f.startedAt === "number" && now - f.startedAt > FIRST_LOAD_MS) ? "missing" : "loading";
   return f.failed || now - f.loadedAt > STALE_MS ? "stale" : "ok";
 }
 export function feedStatus(feed: BoardFeedState, now: number): FeedStatus {
@@ -155,8 +157,8 @@ export function countNotes(board: TimelineBoard) {
     needYou += l.blocked.filter(i => i.waitsOn === "owner").length;
     awaitingOk += l.coming.filter(i => i.awaitingOwnerOk).length;
   }
-  const { building, review, working, total, shown, hidden } = board.agents;
-  return { building, review, working, agents: total, shown, hiddenAgents: hidden, noAgent, needYou, awaitingOk, moreBlocked: more };
+  const { building, review, working, total, visibleLanes, hiddenLanes } = board.agents;
+  return { building, review, working, agents: total, visibleLanes, hiddenAgents: hiddenLanes, noAgent, needYou, awaitingOk, moreBlocked: more };
 }
 
 /** Plain-language context for the "Ask about this" prefill. */

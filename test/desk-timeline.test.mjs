@@ -577,7 +577,7 @@ test("fold button names what it hides: building, no agent running, or both count
   assert.equal(lab(7, 0), "+4 more building rows");
   assert.equal(lab(10, 4), "+7 more rows: 3 building, 4 no agent running", "mixed fold gives both counts");
   const board = { lanes: [{ blockedMore: 0, active: mk(5, 2), blocked: [], coming: [] }], totals: { active: 5, blocked: 0, coming: 0 },
-    agents: { total: 3, building: 3, review: 0, working: 0, shown: 3, hidden: 0 }, agentRoles: {} };
+    agents: { total: 3, building: 3, review: 0, working: 0, visibleLanes: 3, hiddenLanes: 0 }, agentRoles: {} };
   const n = countNotes(board);
   assert.equal(n.agents, 3, "the big number is the distinct confirmed-agent count");
   assert.equal(n.noAgent, 2);
@@ -929,7 +929,7 @@ test("R4: a first load that never answers reaches the partial board with Retry i
       contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript: boardInit(skewInit), routeHandlers: routes, defaultTimeout: 10_000 });
     const board = page.getByTestId("timeline-board");
     await board.getByText("Loading the board…").waitFor();
-    await page.evaluate(() => { window.__skew = 130_000; window.dispatchEvent(new Event("focus")); });
+    await page.evaluate(() => { window.__skew = 25_000; window.dispatchEvent(new Event("focus")); });
     const notice = board.locator(".tb-notice");
     await notice.waitFor();
     assert.match(await notice.innerText(), /Some work couldn't load\. Active and Blocked counts may be incomplete, and upcoming work may be missing\./);
@@ -938,6 +938,26 @@ test("R4: a first load that never answers reaches the partial board with Retry i
     await notice.getByRole("button", { name: "Retry" }).click();
     await board.getByText("Dock rework").waitFor();
     await notice.waitFor({ state: "detached" });
+  });
+});
+
+test("B: the first load stalls at 20 s, and a late first response completes the board by itself", { timeout: 120_000, skip: browserSkip }, async t => {
+  let release = null;
+  const held = new Promise(resolve => { release = resolve; });
+  const routes = swapRoute(boardRoutes(), "scheduler/status", async route => { await held; return route.fulfill({ json: boardStatus }).catch(() => {}); });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
+      contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript: boardInit(skewInit), routeHandlers: routes, defaultTimeout: 10_000 });
+    const board = page.getByTestId("timeline-board");
+    await board.getByText("Loading the board…").waitFor();
+    await page.evaluate(() => { window.__skew = 15_000; window.dispatchEvent(new Event("focus")); });
+    await page.waitForTimeout(1500);
+    assert.equal(await board.locator(".tb-notice").count(), 0, "15 s: still loading, no partial board");
+    await page.evaluate(() => { window.__skew = 25_000; window.dispatchEvent(new Event("focus")); });
+    await board.locator(".tb-notice").waitFor();
+    release();
+    await board.getByText("Dock rework").waitFor();
+    await board.locator(".tb-notice").waitFor({ state: "detached" });
   });
 });
 
@@ -1064,5 +1084,45 @@ test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: br
     const l = await openBoard(openPage, baseUrl, { routes, viewport: { width: 1440, height: 900 }, theme: "light" });
     await l.board.locator('.tb-lane[data-lane="l0"]').waitFor();
     await l.page.screenshot({ path: join(shotsOut, "long-names-1440-light.png"), animations: "disabled" });
+  });
+});
+
+test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
+  mkdirSync(shotsOut, { recursive: true });
+  const out = name => join(shotsOut, name);
+  const hiddenReg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes.map(l => l.id === "riffbot" ? { ...l, hidden: true } : l), { id: "sec-audit", name: "Security audit", hidden: true }] } : tm) };
+  const hiddenStatus = { ...boardStatus, work: [...boardStatus.work,
+    { project: "vibesquad", workId: "sec-run", lane: "sec-audit", state: "active", nextAction: "Audit token handling", dispatch: { attempts: [{ agentId: "nobody-sec", profile: "Implement", ts: new Date(Date.now() - 4 * 60_000).toISOString() }] } },
+    { project: "vibesquad", workId: "sec-next", lane: "sec-audit", state: "queued", nextAction: "Review key rotation" }] };
+  const hiddenRoutes = swapRoute(boardRoutes(hiddenStatus), "/api/teams", r => r.fulfill({ json: hiddenReg }));
+  const down = swapRoute(boardRoutes(), "scheduler/status", route => route.fulfill({ status: 503 }));
+  const many = Array.from({ length: 12 }, (_, i) => ({ id: `qa-${i}`, name: `Passive exploration ${i}` }));
+  const expReg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...many] } : tm) };
+  const expRoutes = [...swapRoute(boardRoutes(), "/api/teams", r => r.fulfill({ json: expReg })),
+    ["**/__vibesquad/proposals/stages", r => r.fulfill({ json: { stages: { vibesquad: Object.fromEntries(many.map(l => [l.id, { stage: "exploring" }])) } } })]];
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const [w, h, theme, name] of [[1440, 900, "dark", "normal-1440-dark"], [1440, 900, "light", "normal-1440-light"], [2560, 1440, "dark", "normal-2560-dark"]]) {
+      const n = await openBoard(openPage, baseUrl, { status: boardStatus, viewport: { width: w, height: h }, theme });
+      await n.board.locator(".tb-lane").first().waitFor();
+      await n.page.screenshot({ path: out(`${name}.png`), animations: "disabled" });
+    }
+    const hid = await openBoard(openPage, baseUrl, { routes: hiddenRoutes, viewport: { width: 1440, height: 900 }, theme: "dark" });
+    assert.match(await hid.board.locator('.tb-tile[data-bucket="active"] i').innerText(), /\d+ in visible lanes · \d+ in hidden lanes/, "A: the Active tile splits visible and hidden lanes");
+    await hid.page.screenshot({ path: out("hidden-lane-active-1440-dark.png"), animations: "disabled" });
+    await hid.board.locator('.tb-lane[data-lane="sec-audit"]').scrollIntoViewIfNeeded();
+    await hid.page.screenshot({ path: out("hidden-lane-active-1440-dark-scrolled.png"), animations: "disabled" });
+    const com = await openBoard(openPage, baseUrl, { status: boardStatus, viewport: { width: 840, height: 900 }, theme: "light" });
+    await com.board.locator(".tb-lane").first().waitFor();
+    await com.board.locator('.tb-tile[data-bucket="coming"]').click();
+    await com.page.screenshot({ path: out("coming-filter-840-light.png"), animations: "disabled" });
+    const ex = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" }, initScript: boardInit(), routeHandlers: expRoutes, defaultTimeout: 8000 });
+    await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^\+\d+ more$/ }).waitFor();
+    await ex.page.screenshot({ path: out("exploring-overflow-1440-dark.png"), animations: "disabled" });
+    const f = await openBoard(openPage, baseUrl, { routes: down, viewport: { width: 1440, height: 900 }, theme: "dark" });
+    await f.board.locator(".tb-notice").waitFor();
+    await f.page.screenshot({ path: out("first-load-failure-1440-dark.png"), animations: "disabled" });
+    const wv = await openTimeline(openPage, baseUrl, { viewport: { width: 1440, height: 900 }, theme: "dark" });
+    await (wv.page ?? wv).screenshot({ path: out("waves-1440-dark.png"), animations: "disabled" });
   });
 });

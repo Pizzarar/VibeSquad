@@ -145,7 +145,7 @@ test("hidden and removed lanes are dropped; unknown lanes are kept; totals match
   assert.equal(byLane(b, "ghost").blocked.length, 1);
   assert.deepEqual([b.totals.active, b.totals.blocked, b.totals.coming], [3, 1, 2], "active is the project's 3 distinct running agents");
   assert.deepEqual(sum(b), [1, 1, 2]);
-  assert.deepEqual(b.agents, { total: 3, building: 3, review: 0, working: 0, shown: 1, hidden: 2 });
+  assert.deepEqual(b.agents, { total: 3, building: 3, review: 0, working: 0, visibleLanes: 1, hiddenLanes: 2 });
 });
 
 test("recently finished from landed rows, newest first", () => {

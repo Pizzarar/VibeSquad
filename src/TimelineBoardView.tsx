@@ -141,7 +141,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     { bucket: "active", warn: !fs.waiting && notes.noAgent ? `${notes.noAgent} started, no agent running` : undefined,
       note: fs.waiting ? ["loading"] : !fs.known.active && !confirmed ? ["unknown"]
         : [...(activeParts.length ? activeParts : ["nothing running"]),
-          ...(notes.hiddenAgents ? [`${notes.shown} shown · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
+          ...(notes.hiddenAgents ? [`${notes.visibleLanes} in visible lanes · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
         : [`${notes.needYou} need you`, ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
     { bucket: "coming", note: fs.waiting ? ["loading"] : !fs.known.coming && !board.totals.coming ? ["unknown"]

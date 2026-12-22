@@ -52,10 +52,10 @@ function oracle(laneKind, row, agentKind, agentLane) {
   const agentHomeHidden = agentHome === "L" && hiddenLane;
   if (ownItem && !agentHomeHidden) exp[agentHome].active.push({ id: "ag", role, noAgent: false });
   const total = role ? 1 : 0;
-  const shown = role && (row === "active" || !agentHomeHidden) ? 1 : 0;
+  const inHidden = role && agentHomeHidden ? 1 : 0;
   return {
     exp, hiddenLane,
-    agents: { total, building: role === "building" ? 1 : 0, review: 0, working: role === "lead" ? 1 : 0, shown, hidden: total - shown },
+    agents: { total, building: role === "building" ? 1 : 0, review: 0, working: role === "lead" ? 1 : 0, visibleLanes: total - inHidden, hiddenLanes: inHidden },
     noAgentRows: row === "active" && !role ? 1 : 0,
   };
 }
@@ -93,7 +93,7 @@ for (const laneKind of LANES) for (const row of ROWS) for (const agentKind of AG
     const n = countNotes(b);
     assert.equal(n.agents, o.agents.total);
     assert.equal(n.building + n.review + n.working, n.agents, "the roles line adds up to the tile");
-    assert.equal(n.shown + n.hiddenAgents, n.agents, "shown + in hidden lanes is the tile");
+    assert.equal(n.visibleLanes + n.hiddenAgents, n.agents, "in visible lanes + in hidden lanes is the tile");
     assert.equal(b.totals.active, o.agents.total + o.noAgentRows);
     assert.equal(n.noAgent, o.noAgentRows);
   });
@@ -108,7 +108,7 @@ test("R2/R3: a lead on five open rows is one agent, one role (lead) on every row
   const work = Array.from({ length: 5 }, (_, i) => ({ workId: `k${i}`, project: P, lane: "a", state: "active", dispatch: { attempts: [{ profile: "Implement", agentId: "ld" }] } }));
   const b = buildTimelineBoard({ status: { projects: {}, work }, projectId: P, pending: [], views: [view] });
   assert.deepEqual(b.lanes[0].active.map(i => i.role), ["lead", "lead", "lead", "lead", "lead"]);
-  assert.deepEqual(b.agents, { total: 1, building: 0, review: 0, working: 1, shown: 1, hidden: 0 });
+  assert.deepEqual(b.agents, { total: 1, building: 0, review: 0, working: 1, visibleLanes: 1, hiddenLanes: 0 });
   assert.deepEqual(b.agentRoles, { ld: "lead" });
 });
 

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildTimelineBoard } from "../src/timelineBoardLogic.ts";
 import { cockpitTrack, parseSchedulerStatus, resolveSelectedWork } from "../src/shellV2Logic.ts";
-import { countNotes, feedStatus, layoutBoard, STALE_MS, visibleItemKeys } from "../src/timelineBoardLayout.ts";
+import { countNotes, feedStatus, layoutBoard, FIRST_LOAD_MS, STALE_MS, visibleItemKeys } from "../src/timelineBoardLayout.ts";
 
 const P = "site";
 const agent = (id, over = {}) => ({ id, status: "running", title: `T-${id}`, labels: {}, ...over });
@@ -61,7 +61,9 @@ test("M4: a hidden lane with a held row or an owner ask shows on the board, tagg
   assert.deepEqual(sec.blocked.map(i => i.workId ?? i.agentId).sort(), ["ask", "held1"], "held row and owner ask kept");
   assert.equal(sec.coming.length, 1, "the pending approval stays");
   assert.equal(sec.active.length, 0, "its ordinary running agent stays hidden");
-  assert.deepEqual([b.agents.total, b.agents.shown, b.agents.hidden], [2, 1, 1], "but the board counts it: project total 2, one shown, one in a hidden lane");
+  assert.deepEqual([b.agents.total, b.agents.visibleLanes, b.agents.hiddenLanes], [2, 1, 1], "but the board counts it: project total 2, one in a visible lane, one in a hidden lane");
+  const notes = countNotes(b);
+  assert.deepEqual([notes.agents, notes.visibleLanes, notes.hiddenAgents], [2, 1, 1], "A: the tile line reads 1 in visible lanes · 1 in hidden lanes");
   assert.equal(lane(b, "_nolane").active[0].agentId, "loose");
   assert.equal(b.totals.blocked, 2);
 });
@@ -85,6 +87,14 @@ test("M5: a missing, stale or failed feed never claims nothing; the two feeds ar
   assert.doesNotMatch(stalled.problems.join(" "), /out of date|loaded/, "never out of date beside a loaded time");
   const first = feedStatus({ scheduler: { loadedAt: null, failed: false, loading: true }, proposals: ok }, now);
   assert.equal(first.waiting, true);
+  // B: a first attempt with no answer is "loading" for 20 s, then the partial board with Retry.
+  const cold = (age) => feedStatus({ scheduler: { loadedAt: null, failed: false, loading: true, startedAt: now - age }, proposals: ok }, now);
+  assert.equal(FIRST_LOAD_MS, 20_000);
+  assert.equal(cold(FIRST_LOAD_MS - 1000).waiting, true, "19 s: still loading");
+  assert.equal(cold(FIRST_LOAD_MS + 1000).partial, true, "21 s: partial board");
+  // A refresh after a good load keeps the 120 s age limit: 60 s old is still fine.
+  assert.equal(feedStatus({ scheduler: { loadedAt: now - 60_000, failed: false, loading: false, startedAt: now - 60_000 }, proposals: ok }, now).partial, false);
+  assert.equal(feedStatus({ scheduler: { loadedAt: now - 60_000, failed: false, loading: false }, proposals: ok }, now).known.active, true, "60 s old refresh is not stale");
 });
 
 test("L2: laneNext status is lower-cased on read", () => {

@@ -64,9 +64,9 @@ export type BoardLane = {
 export type BoardTotals = { active: number; blocked: number; coming: number };
 /**
  * Running roster agents, counted once each by roster id for the whole project (hidden lanes included).
- * total = building + review + working; shown = agents with a row on the board; hidden = total - shown (running in hidden lanes with no scheduler row).
+ * total = building + review + working; visibleLanes / hiddenLanes = agents whose lane is visible / hidden (an agent with no lane counts as visible); they add up to total.
  */
-export type BoardAgents = { total: number; building: number; review: number; working: number; shown: number; hidden: number };
+export type BoardAgents = { total: number; building: number; review: number; working: number; visibleLanes: number; hiddenLanes: number };
 export type TimelineBoard = { lanes: BoardLane[]; totals: BoardTotals; agents: BoardAgents; agentRoles: Record<string, BoardRole> };
 
 const same = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
@@ -285,12 +285,11 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   // Agents: one set of distinct roster ids. A second row naming an agent, or a lead on five rows, is still one agent with its one role.
   const agentRoles: Record<string, BoardRole> = {};
   for (const item of agentItems.values()) if (item.bucket === "active" && item.agentId && item.role) agentRoles[item.agentId] = item.role;
-  const shownIds = new Set(list.flatMap(l => l.active.map(i => i.agentId).filter((x): x is string => !!x)));
   const roles = Object.values(agentRoles);
   const total = roles.length;
-  const shown = Object.keys(agentRoles).filter(id => shownIds.has(id)).length;
+  const hiddenLanes = Object.keys(agentRoles).filter(id => { const l = agentItems.get(id)?.lane; return !!l && !visible(l); }).length;
   const agents: BoardAgents = { total, building: roles.filter(r => r === "building").length, review: roles.filter(r => r === "review").length,
-    working: roles.filter(r => r === "lead" || r === "buddy").length, shown, hidden: total - shown };
+    working: roles.filter(r => r === "lead" || r === "buddy").length, visibleLanes: total - hiddenLanes, hiddenLanes };
   return { lanes: list, agents, agentRoles, totals: {
     // Confirmed agents (project total) plus started rows that no running agent confirms.
     active: total + list.reduce((n, l) => n + l.active.filter(i => i.noConfirmedAgent).length, 0),
