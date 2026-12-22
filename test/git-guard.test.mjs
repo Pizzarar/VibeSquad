@@ -491,8 +491,8 @@ test('adapter: --git-guard only for role=worker (even without a drain path); lea
   const drainFile = path.join(root, 'drain.json');
   const worker = start({ VS_ROLE: 'worker' }, drainFile).PreToolUse[0];
   assert.equal(worker.matcher, 'Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit');
-  assert.match(worker.hooks[0].command, /^node .*drain-hook\.mjs .*drain\.json --git-guard$/);
-  assert.match(start({ VS_ROLE: 'worker' }).PreToolUse[0].hooks[0].command, /^node .*drain-hook\.mjs - --git-guard$/);
+  assert.match(worker.hooks[0].command, /^node .*drain-hook\.mjs --suite-guard .*drain\.json --git-guard$/);
+  assert.match(start({ VS_ROLE: 'worker' }).PreToolUse[0].hooks[0].command, /^node .*drain-hook\.mjs --suite-guard - --git-guard$/);
   assert.match(start({ VS_ROLE: 'lead' }, drainFile).PreToolUse[0].hooks[0].command, /drain\.json"? --source-guard$/);
   assert.match(start({ VS_ROLE: 'brainstorm' }).PreToolUse[0].matcher, /Write/);
   assert.match(start({ VS_AGENT_ID: 'rn-roleless' }).PreToolUse[0].hooks[0].command, /--source-guard$/);
