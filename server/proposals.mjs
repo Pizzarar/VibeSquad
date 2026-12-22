@@ -614,3 +614,36 @@ export function revokeProposalBuild(teamId, laneId, input, actor, rootDir, baseD
     if (note !== undefined) auth.note = note;
   });
 }
+
+/**
+ * idea-3408 (feature waves): drafts one open deliver Promise for a wave, bound to the integration tip it starts from,
+ * in a single write. Never authorizes: the owner authorizes it once on the Desk (authorizeProposalBuild). Idempotent per
+ * id: an existing proposal with the same id is returned as it is (created: false), never rebound or revised.
+ */
+export function draftWavePromise(teamId, laneId, input, actor, rootDir, baseDir) {
+  checkObject(input, "wave promise");
+  const id = checkId(input.id);
+  if (actor?.kind !== "agent") fail("A wave Promise is drafted by the wave loop", "PROPOSAL_INVALID");
+  if (!isTargetSha(input.targetSha)) fail("Invalid target SHA");
+  const existing = readLaneProposals(teamId, laneId, rootDir, baseDir);
+  if (existing.unreadable) fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
+  const found = existing.proposals.find(p => p.id === id);
+  if (found) return { proposal: found, created: false };
+  try {
+    const { proposal } = mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+      if (records.some(p => p.id === id)) fail("Proposal exists", "PROPOSAL_EXISTS", 409);
+      const proposal = upsertDraft(records, { id }, author(actor), now);
+      applyFields(proposal, input, ["title", "summary"]);
+      proposal.status = "open";
+      proposal.kind = "deliver";
+      proposal.promise = promiseFrom({ ...input.promise, kind: "deliver" });
+      if (input.refs !== undefined) proposal.refs = refs(input.refs);
+      bindTarget(proposal, input.targetSha);
+      return { proposal };
+    });
+    return { proposal, created: true };
+  } catch (e) {
+    if (e?.code !== "PROPOSAL_EXISTS") throw e;
+    return { proposal: readLaneProposals(teamId, laneId, rootDir, baseDir).proposals.find(p => p.id === id), created: false };
+  }
+}

@@ -2,10 +2,10 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { waveFixture, WAVE_PROJECT } from "../scripts/wave-loop-scenario.mjs";
-import { createWave, removeWave, wavePath, WAVE_LANE } from "../server/wave-loop.mjs";
+import { createWave, removeWave, wavePath, waveStatus, WAVE_LANE } from "../server/wave-loop.mjs";
 import { existsSync, readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { setControllerRun, storedRunId } from "../server/studio-scheduler.mjs";
@@ -238,4 +238,146 @@ test("r1 L2: owner removing an unfinished wave closes the auto-opened lane and k
   // A fresh wave can be created after removal.
   await f.create();
   assert.equal(waveLane(f).controller, "one-chat");
+});
+
+// --- idea-3418 / idea-3410 (Tier A rn-7735430768e2) ----------------------------------------------------------------
+
+test("idea-3418: a wave whose lane was never opened stops LANE_NOT_OPEN with the start hint; tick never opens it", async t => {
+  const f = fixture(t, { units: 1 });
+  noWaveLane(f);
+  await f.create();
+  await okAndStart(f);
+  // A wave created + started before idea-3408: no laneOpen token, and the lane is classic.
+  const w = f.wave();
+  delete w.laneOpen;
+  writeFileSync(wavePath(WAVE_PROJECT, f.opts), JSON.stringify(w));
+  await patchTeamsRegistryAsync({ op: "setLaneController", teamId: WAVE_PROJECT, laneId: WAVE_LANE, controller: "classic" },
+    f.repo, teamsFile(f));
+  const rev = teamsRevision(teamsFile(f));
+  const out = await f.tick();
+  assert.equal(out.code, "LANE_NOT_OPEN", JSON.stringify(out));
+  assert.match(out.hint, /run vs scheduler wave start /);
+  assert.equal(f.calls.length, 0);
+  assert.equal(teamsRevision(teamsFile(f)), rev, "tick never opens (or closes) the lane");
+  assert.equal(waveLane(f).controller, "classic");
+  const st = waveStatus(WAVE_PROJECT, f.opts);
+  assert.equal(st.lastStop.code, "LANE_NOT_OPEN");
+  assert.match(st.lastStop.hint, /vs scheduler wave start/);
+  // The hinted fix works: start opens the lane, the next tick runs.
+  await f.start();
+  assert.equal(waveLane(f).controller, "one-chat");
+  assert.equal(waveStatus(WAVE_PROJECT, f.opts).lastStop, null, "a start clears the shown stop");
+  assert.equal((await f.tick()).idle, "wave-done");
+});
+
+test("idea-3418: an external flip after the lane opened is still CONTROLLER_CHANGED, not LANE_NOT_OPEN", async t => {
+  const f = fixture(t, { units: 1 });
+  noWaveLane(f);
+  await f.create();
+  await okAndStart(f);
+  await patchTeamsRegistryAsync({ op: "setLaneController", teamId: WAVE_PROJECT, laneId: WAVE_LANE, controller: "classic" },
+    f.repo, teamsFile(f), { controllerRun: (action, teamId) => setControllerRun(teamId, action, f.opts) });
+  const out = await f.tick();
+  assert.equal(out.code, "CONTROLLER_CHANGED");
+  assert.match(out.hint, /reopen/);
+});
+
+test("idea-3410 M1: createWave holds the tick lock; a wave removed mid-create is never recreated as a stub", async t => {
+  const f = fixture(t, { units: 1 });
+  noWaveLane(f);
+  let removeErr = null;
+  f.opts.waveHooks = { afterCreateLaneOpen: async () => {
+    try { await removeWave(WAVE_PROJECT, f.opts); } catch (e) { removeErr = e; }
+    // An unlocked removal (old behavior) moving the file aside in this window must not lead to a stub write.
+    renameSync(wavePath(WAVE_PROJECT, f.opts), wavePath(WAVE_PROJECT, f.opts) + ".aside");
+  } };
+  await assert.rejects(f.create(), { code: "WAVE_CHANGED" });
+  assert.equal(removeErr?.code, "TICK_BUSY", "removeWave overlapping a create is refused");
+  assert.equal(f.wave(), null, "no stub wave recreated");
+  // A tick overlapping a create is refused the same way.
+  renameSync(wavePath(WAVE_PROJECT, f.opts) + ".aside", wavePath(WAVE_PROJECT, f.opts));
+  let tickOut = null;
+  f.opts.waveHooks = { afterCreateLaneOpen: async () => { try { tickOut = await f.tick(); } catch (e) { tickOut = e; } } };
+  await f.create();
+  assert.equal(tickOut?.skipped, "busy", JSON.stringify(tickOut));
+  assert.equal(f.calls.length, 0);
+});
+
+test("idea-3410 M2: flip lands but the record fails; the retry restores, not adopts, the classic row at wave end", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  f.opts.waveHooks = { afterCreateLaneOpen: () => { throw Object.assign(new Error("record write failed"), { code: "EIO" }); } };
+  await assert.rejects(f.create(), { code: "EIO" });
+  assert.equal(waveLane(f).controller, "one-chat", "the flip landed");
+  assert.deepEqual(f.wave().laneOpenPre, { created: false, reopened: false, prev: "classic", adopted: false });
+  delete f.opts.waveHooks;
+  await f.create();
+  assert.deepEqual({ adopted: f.wave().laneOpen.adopted, prev: f.wave().laneOpen.prev, created: f.wave().laneOpen.created },
+    { adopted: false, prev: "classic", created: false }, "our own earlier flip, not an adoption");
+  assert.equal(f.wave().laneOpenPre, undefined);
+  await okAndStart(f);
+  assert.equal((await f.tick()).idle, "wave-done");
+  assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" }, "pre-wave classic row restored, not retired");
+});
+
+test("idea-3410 M2: removeWave in the flip/record window closes from the pre-flip token", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  f.opts.waveHooks = { afterCreateLaneOpen: () => { throw new Error("record write failed"); } };
+  await assert.rejects(f.create());
+  delete f.opts.waveHooks;
+  assert.equal(waveLane(f).controller, "one-chat");
+  const out = await removeWave(WAVE_PROJECT, f.opts);
+  assert.equal(out.laneClosed, true);
+  assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" });
+  const kept = JSON.parse(readFileSync(out.kept, "utf8"));
+  assert.ok(kept.laneOpen.closedAt);
+  assert.equal(kept.laneOpenPre, undefined);
+});
+
+test("idea-3410 M2: start retries a failed record the same way (pending token from create)", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  f.opts.waveHooks = { afterCreateLaneOpen: () => { throw new Error("record write failed"); } };
+  await assert.rejects(f.create());
+  delete f.opts.waveHooks;
+  await okAndStart(f);
+  assert.deepEqual({ adopted: f.wave().laneOpen.adopted, prev: f.wave().laneOpen.prev }, { adopted: false, prev: "classic" });
+  assert.equal((await f.tick()).idle, "wave-done");
+  assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" });
+});
+
+test("idea-3410 L1: wave usage names remove", () => {
+  const src = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
+  assert.match(src, /usage: vs scheduler wave status\|create\|start\|tick\|remove <project>/);
+});
+
+test("Stu16 M1: a concurrent one-chat set-lane before the flip is adopted from the locked open, not the unlocked pre token", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  f.opts.waveHooks = { beforeLaneFlip: async () => {
+    const r = await patchTeamsRegistryAsync({ op: "setLaneController", teamId: WAVE_PROJECT, laneId: WAVE_LANE, controller: "one-chat" },
+      f.opts.rootDir, teamsFile(f), { controllerRun: (action, id) => setControllerRun(id, action, { ...f.opts, reason: "owner" }) });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  } };
+  await f.create();
+  const open = f.wave().laneOpen;
+  assert.equal(open.adopted, true, "the locked open adopted the owner's one-chat lane");
+  assert.equal(open.prev, "one-chat", "the close token is the locked result, not the pre token (prev classic)");
+  assert.equal(f.wave().laneOpenPre, undefined);
+});
+
+test("Stu16 L1: a wave file that vanishes during the close is never recreated as a stub", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  await f.create();
+  const file = wavePath(WAVE_PROJECT, f.opts);
+  f.opts.waveHooks = { afterLaneClose: () => renameSync(file, file + ".aside") };
+  await assert.rejects(removeWave(WAVE_PROJECT, f.opts), { code: "WAVE_CHANGED" });
+  assert.equal(existsSync(file), false, "no stub written");
+  assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" }, "the registry close itself landed");
+});
+
+test("Stu16 L2: a WAVE_CHANGED record refusal after a successful flip closes the flip before refusing", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  const file = wavePath(WAVE_PROJECT, f.opts);
+  f.opts.waveHooks = { afterCreateLaneOpen: () => renameSync(file, file + ".aside") };
+  await assert.rejects(f.create(), { code: "WAVE_CHANGED" });
+  assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" }, "our flip was undone");
+  assert.equal(existsSync(file), false);
 });
