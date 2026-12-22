@@ -1,10 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import type { TeamDef } from "./teams";
 import { Ago } from "./ui";
-import { useDraft } from "./drafts";
+import { getDraft, setDraft as storeDraft, useDraft } from "./drafts";
 import { shouldComposerSubmit } from "./IdeaInbox";
+import { oneChatFoldOn } from "./oneChatPrefill";
+import { getPaseoState } from "./paseo";
+import { focusOneChat } from "./prefillOverlordChat";
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, useUserName } from "./userName";
 
 /** Legacy owner/needs types read as the canonical ones. */
@@ -16,8 +19,15 @@ export const UI_LOG_TYPES = ["you", "needs-you", "handoff", "metric", "decision"
 export type UiLogType = (typeof UI_LOG_TYPES)[number];
 const TYPES = ["you", "done", "decision", "blocker", "needs-you", "handoff", "metric"] as const;
 
+// Lines posted from this app show in an open feed right away, wherever they were typed (the feed itself or /log in One Chat).
+const posted = new Set<(team: string, entry: FeedEntry) => void>();
+const announce = (team: string, entry: FeedEntry): FeedEntry => {
+  posted.forEach((l) => l(team, entry));
+  return entry;
+};
+
 export async function postLog(team: string, entry: { type: UiLogType; text: string; agent?: string; lane?: string; refs?: string[] }): Promise<FeedEntry> {
-  if (DEMO) return { ts: new Date().toISOString(), agent: entry.agent ?? "you", lane: entry.lane ?? "", refs: [], ...entry };
+  if (DEMO) return announce(team, { ts: new Date().toISOString(), agent: entry.agent ?? "you", lane: entry.lane ?? "", refs: [], ...entry });
   const res = await fetch("/__vibesquad/log", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -25,7 +35,7 @@ export async function postLog(team: string, entry: { type: UiLogType; text: stri
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error ?? `log post failed (${res.status})`);
-  return body as FeedEntry;
+  return announce(team, body as FeedEntry);
 }
 
 export async function fetchLog(team: string): Promise<FeedEntry[]> {
@@ -59,6 +69,28 @@ function Ref({ r }: { r: string }) {
   );
 }
 
+// One Chat fold F10 (idea-3240, docs/PLAN_DESK_ONECHAT_FOLD.md): `/log` in One Chat replaces the feed's own input.
+/** The agent One Chat is addressed to, when its composer is on screen and `/log` there writes to this team's log; else null. */
+function oneChatFor(teamId: string): string | null {
+  const panel = document.getElementById("shell-v2-overlord-chat");
+  const id = panel?.querySelector(".composer textarea") && panel.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId;
+  // A project without an Overlord shows the hub's chat, where /log would write to the hub's log.
+  return id && getPaseoState().agents.get(id)?.labels?.team === teamId ? id : null;
+}
+// The chat comes and goes with the layout (drawer, lane chat, window width), outside this component's tree.
+function watchOneChat(onChange: () => void): () => void {
+  const seen = new MutationObserver(onChange);
+  seen.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-target-id"] });
+  return () => seen.disconnect();
+}
+
+/** Start a `/log` line in One Chat. Text already typed there is left alone. */
+function startLog(chatId: string) {
+  const key = `${chatId}:draft`;
+  if (!getDraft(key).trim()) storeDraft(key, "/log you ");
+  focusOneChat(chatId);
+}
+
 export const TeamFeed = memo(function TeamFeed({ team }: { team: TeamDef }) {
   const userName = useUserName();
   const [open, setOpen] = useState(true);
@@ -66,6 +98,9 @@ export const TeamFeed = memo(function TeamFeed({ team }: { team: TeamDef }) {
   const [error, setError] = useState("");
   const [draft, setDraft, clearDraft] = useDraft(`feed:${team.id}:draft`);
   const [busy, setBusy] = useState(false);
+  const chatId = useSyncExternalStore(watchOneChat, () => oneChatFor(team.id));
+  // `/log` itself is part of F0. Text left in the old input keeps it until that text is posted or cleared.
+  const foldedTo = !draft && oneChatFoldOn("f10") && oneChatFoldOn("f0") ? chatId : null;
 
   // Polls return the whole log; only re-render when it actually changed.
   const lastRaw = useRef("");
@@ -96,14 +131,21 @@ export const TeamFeed = memo(function TeamFeed({ team }: { team: TeamDef }) {
     };
   }, [load]);
 
+  useEffect(() => {
+    const add = (to: string, e: FeedEntry) => {
+      if (to === team.id) setEntries((cur) => (cur.some((x) => x.ts === e.ts && x.text === e.text) ? cur : [...cur, e]));
+    };
+    posted.add(add);
+    return () => void posted.delete(add);
+  }, [team.id]);
+
   const over = draft.length > LOG_LIMIT;
   const post = async () => {
     const text = draft.trim();
     if (!text || over) return;
     setBusy(true);
     try {
-      const e = await postLog(team.id, { type: "you", text });
-      setEntries((cur) => [...cur, e]);
+      await postLog(team.id, { type: "you", text });
       clearDraft();
     } catch (err) {
       setError(String(err));
@@ -155,28 +197,35 @@ export const TeamFeed = memo(function TeamFeed({ team }: { team: TeamDef }) {
             {listItems.length === 0 && !error && <div className="muted small">No log entries yet. Leads write with `vs log`.</div>}
             {listItems}
           </div>
-          <div className="feed-composer">
-            <textarea
-              className="inbox-input"
-              rows={draft.includes("\n") ? Math.min(3, draft.split(/\r?\n/).length) : 1}
-              style={{ flex: 1, background: "var(--navy)", color: "var(--text)", border: "1px solid var(--line)", padding: "5px 8px", font: "inherit", resize: "vertical" }}
-              value={draft}
-              placeholder="Post as owner (type=you), pinned for leads…"
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (shouldComposerSubmit(e)) {
-                  e.preventDefault();
-                  void post();
-                }
-              }}
-            />
-            <span className={`feed-count ${over ? "over" : ""}`}>
-              {draft.length}/{LOG_LIMIT}
-            </span>
-            <button className="btn ok" disabled={busy || !draft.trim() || over} onClick={post}>
-              Post as owner
-            </button>
-          </div>
+          {foldedTo ? (
+            <div className="feed-composer" data-testid="feed-log-hint">
+              <span className="muted small" style={{ flex: 1 }}>To add a line, type <code>/log &lt;type&gt; &lt;text&gt;</code> in One Chat.</span>
+              <button type="button" className="btn" onClick={() => startLog(foldedTo)}>Open /log</button>
+            </div>
+          ) : (
+            <div className="feed-composer">
+              <textarea
+                className="inbox-input"
+                rows={draft.includes("\n") ? Math.min(3, draft.split(/\r?\n/).length) : 1}
+                style={{ flex: 1, background: "var(--navy)", color: "var(--text)", border: "1px solid var(--line)", padding: "5px 8px", font: "inherit", resize: "vertical" }}
+                value={draft}
+                placeholder="Post as owner (type=you), pinned for leads…"
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (shouldComposerSubmit(e)) {
+                    e.preventDefault();
+                    void post();
+                  }
+                }}
+              />
+              <span className={`feed-count ${over ? "over" : ""}`}>
+                {draft.length}/{LOG_LIMIT}
+              </span>
+              <button className="btn ok" disabled={busy || !draft.trim() || over} onClick={post}>
+                Post as owner
+              </button>
+            </div>
+          )}
         </>
       )}
     </section>
