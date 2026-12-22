@@ -263,8 +263,18 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 1 1 auto; min-width: 0; overflow: hidden; } /* a 260px rail clips the h2 instead of letting the count run under Expand */
   /* The scope ("this project") gives way before the link and Expand do, so the header never overflows the rail. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { max-width: 100%; min-width: 0; }
+  /* At 260px the scope shrinks (ellipsis) before the count does, so the count never clips behind Expand. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure > .shell-v2-right-count { flex: none; }
+  /* A narrow rail (260px) hides the scope word so the count keeps its place before Expand; the count's tooltip says which scope it is. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { container-type: inline-size; }
+  @container (max-width: 300px) {
+    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { display: none; }
+    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 0 0 auto; }
+    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a:not(.shell-v2-right-disclosure) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a:not(.shell-v2-right-disclosure) { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > h2 { flex: none; white-space: nowrap; }
   .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > .shell-v2-right-chat-lanes { flex: 1 1 0; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"],
@@ -318,6 +328,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* A long answer takes at most three lines (its full text stays in the tooltip), so on a narrow rail the last answer and None of these stay in reach. */
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice {
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
+  }
+  /* Long options or a long queue scroll inside Needs you; the open decision's reply box sticks to the bottom of that list so it stays reachable without scrolling the rail. */
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reply {
+    position: sticky; bottom: 0; z-index: 1; padding-block: 4px; background: var(--panel, var(--bg, Canvas));
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;

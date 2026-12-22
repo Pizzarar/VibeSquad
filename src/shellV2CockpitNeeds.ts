@@ -47,3 +47,12 @@ export function revealRailNeedsYou(id?: string) {
   if (!open()) requestAnimationFrame(open);
   return true;
 }
+
+/**
+ * The one selector for the rail's Needs you number (idea-3189/3194). Scopes, deliberately not equal:
+ *  - rail Needs you (this): the selected project's open chat offers + logged decisions + Build needs. Counts decisions.
+ *  - header Decide (`attention.total`, shellV2AttentionCounts): every project plus agent alerts. It links to this list.
+ *  - Timeline "Cards needing you": cards on the board with an owner ask. Counts cards, so it can differ.
+ */
+export const railNeedsCount = (parts: { openChatOffers: readonly unknown[]; decisions: readonly unknown[]; extra: readonly unknown[] }) =>
+  parts.openChatOffers.length + parts.decisions.length + parts.extra.length;

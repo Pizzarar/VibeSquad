@@ -103,6 +103,14 @@ test("L1 r6: long answers with 12 decisions, reply beside options, Retry keeps t
       await page.waitForTimeout(400);
       if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/rail-260-1280x800.png` });
       assert.ok(Math.abs((await railBox(page)).width - 260) <= 2, "rail is 260px wide");
+      // Header h2 at 260px: the count stays inside the header (the scope gives way first), clear of Expand.
+      const head = await page.evaluate(() => {
+        const header = document.querySelector('section[aria-label="Needs you"] > header'), box = node => node?.getBoundingClientRect();
+        const count = box(header.querySelector(".shell-v2-right-count")), expand = box(header.querySelector(".shell-v2-right-expand")), h = box(header);
+        return { count, expand, h, overflow: header.scrollWidth > header.clientWidth + 1 };
+      });
+      assert.ok(head.count && head.count.width > 0 && (head.count.right <= head.expand.left + 1 || head.count.bottom <= head.expand.top + 1) && head.count.right <= head.h.right && head.count.left >= head.h.left, `count visible in header: ${JSON.stringify(head)}`);
+      assert.equal(head.overflow, false, "header does not overflow at 260px");
       const buttons = page.locator('[data-need-id="ny-long"] .boring-decision-choice');
       assert.ok(await buttons.count() >= 4);
       for (let i = 0; i < await buttons.count(); i++) assert.ok(await fullyVisible(page, buttons.nth(i)), `answer ${i} fully visible at 260px`);

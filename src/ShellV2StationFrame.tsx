@@ -81,11 +81,13 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           <button type="button" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>
             {pin ? "Click what’s wrong" : "Pin a hit"}
           </button>
-          <button type="button" disabled={unavailable || !overlord} title="Add this to the Overlord chat draft. Nothing is sent."
+          <button type="button" title="Add this to the right-side chat draft. Nothing is sent."
             onClick={() => {
               setMenu(false);
-              if (!overlord) return;
-              prefillOverlordChat(overlord.agent.id, `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n`);
+              // The One Chat is the only chat: its current recipient (the Overlord, or the lead it falls back to) takes the draft.
+              const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId ?? overlord?.agent.id;
+              if (!id) { setResult({ text: "No chat is open to add this to.", error: true }); return; }
+              prefillOverlordChat(id, `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n`);
               setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
             }}>Ask Overlord</button>
           <button type="button" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>

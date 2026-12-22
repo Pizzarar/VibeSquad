@@ -9,7 +9,7 @@ import {
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
-import { CockpitNeedsContext, RAIL_REVEAL_EVENT, type RailReveal } from "./shellV2CockpitNeeds";
+import { CockpitNeedsContext, RAIL_REVEAL_EVENT, railNeedsCount, type RailReveal } from "./shellV2CockpitNeeds";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
@@ -375,7 +375,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // Only mirror-suppress when those chat offers are listed above; in a fallback chat they are not, so the logged entry must stay.
   const projectDecisions = rightStackDecisions(items, projectId);
   const decisions = hubFallback ? projectDecisions : withoutChatDecisionMirrors(projectDecisions, chatProjectId, chatOffers);
-  const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
+  const decisionCount = railNeedsCount({ openChatOffers, decisions, extra: extraNeeds });
   const extraTip = extraNeeds.length ? ` plus ${extraNeeds.length} more Needs you row${extraNeeds.length === 1 ? "" : "s"} (Build)` : "";
   const showNeeds = needsOpen ?? decisionCount > 0;
   const [showAll, setShowAll] = useState(false);

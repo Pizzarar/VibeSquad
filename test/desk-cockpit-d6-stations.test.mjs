@@ -77,6 +77,13 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     // The pinned spot is the context that Ask Overlord drops into the One Chat draft.
     assert.equal(await panel.getAttribute("data-looking-at"), "Concept: coming later");
     assert.equal(await panel.getByRole("button", { name: /Send hit|Looks wrong|Tell Bugs/ }).count(), 0);
+    const ask = panel.getByRole("button", { name: "Ask Overlord", exact: true });
+    await ask.click();
+    const draft = page.locator("#shell-v2-overlord-chat .composer textarea");
+    await draft.waitFor();
+    const text = await draft.inputValue();
+    assert.match(text, /Station: .+/);
+    assert.match(text, /Looking at: Concept: coming later/);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
