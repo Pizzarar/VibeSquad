@@ -4559,3 +4559,113 @@ test("idea-3380: a Review whose turn ended cancelled with no report stalls as en
     sb.cleanup();
   }
 });
+
+// ---- idea-3453: a follow-up to an idle / auto-archived worker, then `vs watch add`: the previous final must not complete it ----
+
+test("idea-3453: idle auto-archived worker -> follow-up prompt -> watch add: no completion until the new turn ends", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 };
+    let text = "round 1 report";
+    const { engine, delivered } = engineFor(sb, { clock, lastMessage: async () => text });
+    // Round 1 runs and ends; the done-report path auto-archives the worker.
+    engine.onRunnerEvent({ kind: "turn_started", agentId: "w-1" });
+    engine.onRunnerEvent(agentEv("w-1", "running"));
+    engine.onRunnerEvent(agentEv("w-1", "idle"));
+    engine.onRunnerEvent({ kind: "turn_ended", agentId: "w-1" });
+    engine.onRunnerEvent({ kind: "remove", agentId: "w-1" });
+    // The lead's follow-up lands (unarchive + input) and only THEN does the lead run `vs watch add`. The watcher's cached status
+    // is still the archived idle one (a backend that swallowed the revived worker's roster events, rn-c3b50fd333a7 12-22).
+    clock.t = T0 + 10 * MIN;
+    engine.onRunnerEvent({ kind: "timeline", agentId: "w-1", type: "input", ts: clock.t });
+    clock.t += 100;
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "w-1" }] }, { home: sb.home, now: clock.t });
+    clock.t += 1000;
+    await engine.tick();
+    assert.equal(delivered.length, 0, JSON.stringify(delivered));
+    assert.equal(engine.get(id).items[0].state, "waiting", JSON.stringify(engine.get(id).items[0]));
+    assert.equal(engine.get(id).items[0].phase, "prompted");
+    clock.t += 10_000;
+    await engine.tick(); // a second set / tick 10 s later still waits (w-3e54f900)
+    assert.equal(delivered.length, 0);
+    // The follow-up's turn runs and ends: its reply completes the item.
+    clock.t += 5 * MIN;
+    engine.onRunnerEvent({ kind: "turn_started", agentId: "w-1" });
+    engine.onRunnerEvent(agentEv("w-1", "running"));
+    await engine.tick();
+    assert.equal(delivered.length, 0);
+    text = "round 2 report";
+    clock.t += MIN;
+    engine.onRunnerEvent(agentEv("w-1", "idle"));
+    engine.onRunnerEvent({ kind: "turn_ended", agentId: "w-1" });
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /round 2 report/);
+    assert.doesNotMatch(delivered[0].text, /round 1 report/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3453: snapshot only (no events): lastPromptAt newer than lastProgressAt keeps an idle worker's old final from completing", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 + 10 * MIN };
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "w-1" }, { kind: "agent", ref: "w-2" }] }, { home: sb.home, now: clock.t });
+    const iso_ = (ms) => new Date(ms).toISOString();
+    // w-1: archived, previous turn ended at T0, follow-up prompt just before the watch. w-2: idle (not archived), same shape.
+    const snaps = {
+      "w-1": { id: "w-1", status: "idle", archivedAt: iso_(T0), lastProgressAt: iso_(T0), lastPromptAt: iso_(clock.t - 200), labels: { role: "worker" } },
+      "w-2": { id: "w-2", status: "idle", lastProgressAt: iso_(T0), lastPromptAt: iso_(clock.t - 200), labels: { role: "worker" } },
+    };
+    const { engine, delivered } = engineFor(sb, { clock, getAgent: async (ref) => snaps[ref], lastMessage: async () => "round 1 report" });
+    clock.t += 1000;
+    await engine.tick();
+    assert.equal(delivered.length, 0, JSON.stringify(delivered));
+    const items = engine.get(id).items;
+    assert.deepEqual(items.map((i) => i.state), ["waiting", "waiting"], JSON.stringify(items));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3453: an already-idle archived worker with no newer input still completes at once with its final message", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 + 10 * MIN };
+    const iso_ = (ms) => new Date(ms).toISOString();
+    const snap = { id: "w-1", status: "idle", archivedAt: iso_(T0 + 1000), lastPromptAt: iso_(T0), lastProgressAt: iso_(T0 + 500), labels: { role: "worker" } };
+    const { engine, delivered } = engineFor(sb, { clock, getAgent: async () => snap, lastMessage: async (_r, o) => (o?.completedOnly ? "PASS 0/0/0 abc1234 old report" : "") });
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "w-1" }] }, { home: sb.home, now: clock.t });
+    clock.t += 1000;
+    await engine.tick();
+    assert.equal(engine.get(id).items[0].state, "done", JSON.stringify(engine.get(id).items[0]));
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /old report/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3453: a revived worker whose follow-up never runs stalls prompt-unanswered after stallMin, not done", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 };
+    const { engine, delivered } = engineFor(sb, { clock, lastMessage: async () => "round 1 report" });
+    engine.onRunnerEvent(agentEv("w-1", "idle"));
+    engine.onRunnerEvent({ kind: "turn_ended", agentId: "w-1" });
+    engine.onRunnerEvent({ kind: "remove", agentId: "w-1" });
+    clock.t += MIN;
+    engine.onRunnerEvent({ kind: "timeline", agentId: "w-1", type: "input", ts: clock.t });
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "w-1" }], stallMin: 15 }, { home: sb.home, now: clock.t + 50 });
+    await engine.tick();
+    clock.t += 16 * MIN;
+    await engine.tick();
+    const item = engine.get(id).items[0];
+    assert.equal(item.state, "stalled", JSON.stringify(item));
+    assert.equal(item.reason, "prompt-unanswered");
+    assert.ok(!delivered.some((d) => /round 1 report/.test(d.text)), JSON.stringify(delivered));
+  } finally {
+    sb.cleanup();
+  }
+});
