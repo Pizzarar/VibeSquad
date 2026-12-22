@@ -94,9 +94,11 @@ import {
   resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
+  throttledSweepLiveCwds,
   throttledHoldCwds,
   worktreeInUse,
   liveAgentCwds,
+  sweepLiveAgentCwds,
   holdAgentCwds,
   cleanupProjectsFolder,
   resolveManagedWorktreeRoot,
@@ -4390,6 +4392,7 @@ function commandWorktree(flags) {
     // (--here: only the cwd's repo). Merged = ancestor | git cherry | tree match; untracked build output is not dirt.
     // Branch refs are never deleted. --apply needs the agent roster for the live-cwd guard: unreadable roster, nothing removed.
     let liveCwds = null;
+    let wtLiveCwds = null;
     let holdCwds = null;
     let creatorCwds = null;
     try {
@@ -4397,6 +4400,8 @@ function commandWorktree(flags) {
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
+        // idea-3484: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch keeps liveCwds.
+        wtLiveCwds = sweepLiveAgentCwds(agents);
         creatorCwds = scratchCreatorCwds(agents);
         holdCwds = holdAgentCwds(agents); // idea-1043: + agents archived < 24h, for worktrees with no commit of their own
       }
@@ -4421,7 +4426,7 @@ function commandWorktree(flags) {
     const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null;
     const res = sweepAllRepos({
       apply,
-      liveCwds,
+      liveCwds: wtLiveCwds,
       holdCwds,
       scratchSweep: flags.here
         ? null
@@ -4438,7 +4443,7 @@ function commandWorktree(flags) {
       onProgress: progress,
       ...(stepTimeoutMs ? { stepTimeoutMs } : {}),
       // A full sweep runs for minutes: re-read the roster (at most every 30s) right before each removal.
-      refreshLiveCwds: apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null,
+      refreshLiveCwds: apply ? throttledSweepLiveCwds(() => listRunnerAgentsSync()) : null,
       // idea-1043: and the hold set (live + archived < 24h) before removing a tree with no commit of its own.
       refreshHoldCwds: apply ? throttledHoldCwds(() => listRunnerAgentsSync()) : null,
       // idea-2253: on apply, the same in-use probe as the server auto-sweep (live process cwd, git op in progress, recent

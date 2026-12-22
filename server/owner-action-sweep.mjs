@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   acquireSweepLock, cwdHoldsWorktree, discoverSanctuaryRepos, holdAgentCwds,
-  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepMergedWorktrees,
+  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepMergedWorktrees,
 } from "./team-worktrees.mjs";
 import { assertManagedScratchPath, LOCAL_HOST, sweepScratch } from "./managed-scratch.mjs";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
@@ -12,9 +12,11 @@ function rosterSnapshot(readRoster) {
     const agents = readRoster({ requireComplete: true });
     const live = liveAgentCwds(agents);
     const hold = holdAgentCwds(agents);
-    if (agents.length && live.every(isAbsolute) && hold.every(isAbsolute)) return { agents, live, hold };
+    // idea-3484: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch keeps `live`.
+    const sweepLive = sweepLiveAgentCwds(agents);
+    if (agents.length && live.every(isAbsolute) && hold.every(isAbsolute)) return { agents, live, hold, sweepLive };
   } catch {}
-  return { agents: [], live: null, hold: null };
+  return { agents: [], live: null, hold: null, sweepLive: null };
 }
 
 // Both managed roots use the same <project>/<unit> layout.
@@ -81,7 +83,7 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
       };
       const worktrees = sweepMergedWorktrees(repoRoot, {
         apply, only: matches, sanctuaryRoot: worktreeRoot, sizes: !apply, prune: false,
-        liveCwds: roster.live, holdCwds: roster.hold, refreshHoldCwds, heartbeat: release?.beat,
+        liveCwds: roster.sweepLive, holdCwds: roster.hold, refreshHoldCwds, heartbeat: release?.beat,
         // This callback runs with the runner's create/unarchive lock held.
         approveRemoval: apply ? (wt) => {
           const current = listRepoWorktrees(repoRoot).find((entry) => entry.path === wt.path);

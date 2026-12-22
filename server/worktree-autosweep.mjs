@@ -41,6 +41,9 @@ import {
   sweepMergedWorktrees,
   throttledHoldCwds,
   throttledLiveCwds,
+  throttledSweepLiveCwds,
+  sweepLiveAgentCwds,
+  sweepIdleWorkerMs,
   worktreeInUse,
 } from "./team-worktrees.mjs";
 
@@ -136,7 +139,7 @@ export const AUTOSWEEP_HEAVY = {
    * (throttledLiveCwds over `readRoster`, the sync runner roster: the worker injects listRunnerAgentsSync); a missing reader
    * or an unreadable roster keeps the dir (live-cwd-unknown).
    */
-  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null, forceScratch = false, gitActivityMs = GIT_ACTIVITY_HOLD_MS }) {
+  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null, forceScratch = false, gitActivityMs = GIT_ACTIVITY_HOLD_MS, worktreeLiveCwds = liveCwds, idleMs = sweepIdleWorkerMs() }) {
     const release = apply ? acquireSweepLock(root) : () => {};
     if (!release) return { busy: true, results: [] };
     try {
@@ -146,7 +149,8 @@ export const AUTOSWEEP_HEAVY = {
       // (worker: listRunnerAgentsSync) or the sync runner roster, read complete (worktree log dirs too, as lockUnusedWorktree
       // does). An unreadable (throw) or empty roster keeps the worktree (live-cwd-unknown / hold-cwd-unknown).
       const reader = typeof readRoster === "function" ? () => readRoster({ requireComplete: true }) : () => listRunnerAgentsSync({ requireComplete: true });
-      const refreshLiveCwds = apply ? throttledLiveCwds(reader, { intervalMs: 0 }) : null;
+      // idea-3484: worktrees use the sweep rule (sweepLiveAgentCwds); scratch keeps the full live set (liveCwds).
+      const refreshLiveCwds = apply ? throttledSweepLiveCwds(reader, { intervalMs: 0, idleMs }) : null;
       const refreshHoldCwds = apply ? throttledHoldCwds(reader, { intervalMs: 0 }) : null;
       const scratchFilters = [];
       const generatedRepos = [];
@@ -167,7 +171,7 @@ export const AUTOSWEEP_HEAVY = {
         }
         const res = sweepMergedWorktrees(repo.repoRoot, {
           apply,
-          liveCwds,
+          liveCwds: worktreeLiveCwds,
           holdCwds,
           git,
           sanctuaryRoot: root,
@@ -268,6 +272,7 @@ export function createWorktreeAutoSweep({
   runPs = defaultRunRemotePs,
   readRoster = null,
   gitActivityMs = GIT_ACTIVITY_HOLD_MS,
+  idleMs = sweepIdleWorkerMs(), // idea-3484: VS_SWEEP_IDLE_WORKER_HOURS; null = rule off
   backlogEveryMs = AUTOSWEEP_BACKLOG_MS,
   afterBacklog = null,
 } = {}) {
@@ -344,7 +349,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch, gitActivityMs });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), worktreeLiveCwds: sweepLiveAgentCwds(agents, { now: now(), idleMs }), idleMs, holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch, gitActivityMs });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };

@@ -1195,6 +1195,50 @@ export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_H
   return out;
 }
 
+/**
+ * idea-3484: a worker idle (or auto-archived in its follow-up window) for this long no longer holds its worktree for the
+ * sweep. Config: VS_SWEEP_IDLE_WORKER_HOURS (hours; 0/off disables the rule; anything unparseable disables it too).
+ */
+export const SWEEP_IDLE_WORKER_MS = 6 * 60 * 60_000;
+
+export function sweepIdleWorkerMs(env = process.env) {
+  const raw = String(env?.VS_SWEEP_IDLE_WORKER_HOURS ?? "").trim();
+  if (!raw) return SWEEP_IDLE_WORKER_MS;
+  const h = Number(raw);
+  return Number.isFinite(h) && h > 0 ? h * 60 * 60_000 : null;
+}
+
+const NON_WORKER_PROFILE = /^\s*(lead|brainstorm|buddy|overlord)\b/i;
+const stamp = (v) => (typeof v === "number" ? v : Date.parse(String(v ?? "")));
+
+/**
+ * idea-3484: is this roster record a worker that finished long ago (idle, or auto-archived), so its cwd should not keep its
+ * worktree for the sweep? Fail closed (false = still live): any non-worker role or Lead/Buddy/Overlord profile, any status
+ * but idle, an open tool or pending permission, no readable activity time, or activity newer than `idleMs`. Merged + clean
+ * is the sweep's own verdict afterwards (unmerged / dirty trees are kept whatever this says), and the worktreeInUse probe
+ * still keeps a tree a process sits in.
+ */
+export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdleWorkerMs() } = {}) {
+  if (!agent || !(Number.isFinite(idleMs) && idleMs > 0) || !Number.isFinite(now)) return false;
+  if (agent.labels?.role !== "worker" || NON_WORKER_PROFILE.test(String(agent.labels?.profile ?? ""))) return false;
+  if (agent.archivedAt || agent.archived) {
+    if (!isAutoArchivedWorker(agent)) return false;
+  } else if (agent.status !== "idle") return false;
+  if (agent.openToolSince || !Array.isArray(agent.pendingPermissions) || agent.pendingPermissions.length) return false;
+  const times = [agent.lastActivityAt, agent.lastProgressAt, agent.lastPromptAt, agent.updatedAt, agent.archivedAt].map(stamp).filter(Number.isFinite);
+  if (!times.length) return false;
+  return now - Math.max(...times) >= idleMs;
+}
+
+/**
+ * idea-3484: the live cwds the worktree sweep honours (CLI, server auto-sweep, owner sweep card): liveAgentCwds minus
+ * idleFinishedWorker records. Holds (holdAgentCwds) and the scratch sweep keep the full live set.
+ */
+export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  const list = Array.isArray(agents) ? agents : [];
+  return liveAgentCwds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
+}
+
 /** idea-1043: For worktrees with no own commit, hold CWDs for other kinds of recent archives as well. */
 export function holdAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   const out = liveAgentCwds(agents, { now, holdMs });
@@ -1779,6 +1823,11 @@ export function throttledLiveCwds(readAgents, { intervalMs = 30_000, clock = Dat
     }
     return cwds;
   };
+}
+
+/** idea-3484: throttledLiveCwds with the sweep's rule (sweepLiveAgentCwds: idle finished workers do not hold). */
+export function throttledSweepLiveCwds(readAgents, { intervalMs = 30_000, clock = Date.now, idleMs = sweepIdleWorkerMs() } = {}) {
+  return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => sweepLiveAgentCwds(agents, { now: clock(), idleMs }) });
 }
 
 /**
