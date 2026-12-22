@@ -23,7 +23,7 @@ import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registr
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
-const privateTeamsFile = opts => home(opts) !== vibesquadHome() ? join(home(opts), "teams.json") : undefined;
+export const privateTeamsFile = opts => home(opts) !== vibesquadHome() ? join(home(opts), "teams.json") : undefined;
 export const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const hex = () => randomBytes(3).toString("hex");
 export const createWorkId = () => `wrk_${Date.now().toString(36)}_${hex()}`;

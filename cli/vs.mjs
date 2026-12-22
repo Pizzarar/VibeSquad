@@ -745,7 +745,7 @@ Usage:
     One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
   vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
     Find the attempt with work show <id>. Reset preserves the retry cap. Exhaustion requires a new authorized revision.
-  vs scheduler wave status|create|start|tick <project> [--file <wave.json>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
+  vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
     Owner: feature-wave loop (F1). Units run one at a time on integration/<wave>, ff-only, never master; ok/unok/reset are owner-only; reset moves the unit to a new branch.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
@@ -4857,6 +4857,7 @@ async function commandSchedulerWave(flags, ctx, out) {
     if (!flags.file) usage();
     result = await wave.createWave({ ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project }, opts);
   } else if (sub === "start") result = await wave.startWave(project, opts);
+  else if (sub === "remove") result = await wave.removeWave(project, opts);
   else if (sub === "ok") {
     if (!flags.quote) usage();
     result = await wave.setUnitOwnerOk(project, unit, { by: flags.by ?? "owner", quote: flags.quote }, opts);
