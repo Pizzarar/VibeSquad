@@ -90,7 +90,7 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
     }
     await t.test("a saved width wider than the shrunk window gives way and keeps the center usable", async () => {
       const page = await open(t, openPage, baseUrl, stationUrl, { width: 2560, height: 1440 });
-      await page.evaluate(() => { localStorage.setItem("vs.cockpitChatWidth", "900"); localStorage.setItem("vs.desk.cols.track", "400"); });
+      await page.evaluate(() => { localStorage.setItem("vs.cockpitChatWidth.v2", "900"); localStorage.setItem("vs.desk.cols.track", "400"); });
       await page.reload();
       await page.getByRole("separator", { name: "Overlord chat width" }).waitFor();
       assert.equal(await val(page, "Overlord chat width"), 900);
