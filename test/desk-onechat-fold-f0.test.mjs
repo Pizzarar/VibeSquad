@@ -66,7 +66,7 @@ test("only the four verbs parse, and only at the start of the message", () => {
 test("/idea parks in the lane's inbox with the old dump payload", async () => {
   const h = harness({ inbox: { added: [{}], cards: [], summary: "parked 1 idea → Inbox" } });
   await h.run("/idea dark mode");
-  assert.deepEqual(h.posts, [["inbox", { text: "dark mode", splitDump: true, defaultLaneId: "desk", teamId: "sq", source: "brainstorm-dump", laneId: "desk" }]]);
+  assert.deepEqual(h.posts, [["inbox", { text: "dark mode", splitDump: true, defaultLaneId: "desk", teamId: "sq", source: "ui", laneId: "desk" }]]);
   assert.deepEqual(h.notes, [["ok", "parked 1 idea → Inbox"]]);
   const bad = harness();
   await assert.rejects(bad.run("/idea x"), /no route inbox/);

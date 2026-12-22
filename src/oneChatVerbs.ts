@@ -48,7 +48,7 @@ const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 const idea: VerbHandler = async (text, ctx) => {
-  const res = await parkIdeasInInbox({ text, splitDump: true, defaultLaneId: ctx.laneId, teamId: ctx.teamId, source: "brainstorm-dump" });
+  const res = await parkIdeasInInbox({ text, splitDump: true, defaultLaneId: ctx.laneId, teamId: ctx.teamId, source: "ui" });
   ctx.note(res.summary);
 };
 

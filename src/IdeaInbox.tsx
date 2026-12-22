@@ -734,7 +734,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
         <div className="inbox-body">
           {parkInOneChat ? (
             <div className="inbox-onechat-hint muted small" data-testid="inbox-park-in-onechat">
-              Park an idea in One Chat: type <code>/idea &lt;text&gt;</code>. A pasted dump is split into cards just like the old box did.
+              Park an idea: type <code>/idea &lt;text&gt;</code> in the chat box on the right. A pasted dump is split into cards just like the old box did.
             </div>
           ) : (
           <div className="inbox-composer">
@@ -796,7 +796,9 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
 
           {filteredCards.length === 0 ? (
             <div className="muted small inbox-empty">
-              No parked ideas in this filter. Type above or use [📥 Park in Inbox] in any brainstorm chat.
+              {parkInOneChat
+                ? "No parked ideas in this filter. Type /idea <text> in the chat box on the right, or use [📥 Park in Inbox] in any brainstorm chat."
+                : "No parked ideas in this filter. Type above or use [📥 Park in Inbox] in any brainstorm chat."}
             </div>
           ) : (
             <div className="inbox-card-list">
