@@ -72,20 +72,24 @@ export function drainDetachRefusalText(drain) {
 // idea-3396: a background Bash `npm test -- --queue` (or a full-suite `npm test` with no file args) the harness kills at its
 // default 30 min timeout loses the suite slot (Bug59). Refused unless `timeout` >= 2 h; foreground runs are untouched.
 export const SUITE_BG_MIN_TIMEOUT_MS = 7200000;
-const NPM_TEST = /(?:^|[;&|({]\s*|\bcd\s+\S+\s*&&\s*)(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b([^;&|\n)]*)/g;
-export function isFullSuiteCommand(command) {
-  const t = String(command ?? '').replace(HEREDOC, ' ').replace(BASH_STRIP, ' _ ').replace(COMMENT, '$1');
+// Command position: line start, after ; & | ( {, or after `cd X &&`; then optional `env` and VAR=value prefixes (Bug126 H1).
+const NPM_TEST = /(?:^|[;&|({]\s*|\bcd\s+\S+\s*&&\s*)(?:env\s+)?(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b([^;&|\n)]*)/g;
+const REDIRECT = /\d*[<>]+\s*\S*/g;
+export function isFullSuiteCommand(command, tool = 'Bash') {
+  // Quoted operands become a placeholder that counts as a file arg (Bug126 M1); the heredoc/comment strips match selfBackgrounds.
+  const strip = tool === 'PowerShell' ? PS_STRIP : BASH_STRIP;
+  const t = String(command ?? '').replace(HEREDOC, ' ').replace(strip, ' QUOTED ').replace(COMMENT, '$1');
   for (const m of t.matchAll(NPM_TEST)) {
-    const rest = m[1].replace(/^\s*--\s*/, ' ').trim();
-    const words = rest.split(/\s+/).filter((w) => w && !/^--?\w[\w-]*$/.test(w) && w !== '_');
+    const rest = m[1].replace(REDIRECT, ' ').replace(/^\s*--\s*/, ' ').trim();
+    const words = rest.split(/\s+/).filter((w) => w && !/^--?\w[\w-]*$/.test(w));
     if (/--queue\b/.test(rest) || words.length === 0) return true; // --queue with file args is still a long wait; bare/flags-only is the full suite
   }
   return false;
 }
 export function suiteBgRefusal(input) {
-  if (!DRAIN_TOOLS.has(input?.tool_name) || input?.tool_name !== 'Bash') return null;
+  if (input?.tool_name !== 'Bash' && input?.tool_name !== 'PowerShell') return null;
   const ti = input?.tool_input;
-  if (ti?.run_in_background !== true || !isFullSuiteCommand(ti?.command)) return null;
+  if (ti?.run_in_background !== true || !isFullSuiteCommand(ti?.command, input.tool_name)) return null;
   const to = Number(ti?.timeout);
   if (Number.isFinite(to) && to >= SUITE_BG_MIN_TIMEOUT_MS) return null;
   return `background \`npm test\` (full suite / --queue) needs \`timeout: ${SUITE_BG_MIN_TIMEOUT_MS}\` (2 h): the harness kills a background command at its default 30 min, ` +
