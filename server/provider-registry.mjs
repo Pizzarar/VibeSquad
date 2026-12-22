@@ -1269,7 +1269,10 @@ export function resolveModelRequest(want, available = [], effort = '', provider 
   if (ids.includes(want)) return want;
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
-  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
+  // An abbreviation expands to a live row first: watch/off rows only win when no active or trial row matches.
+  const liveRank = (i) => ['watch', 'off'].indexOf(rowsById.get(i.toLowerCase())?.status) >= 0 ? 1 : 0;
+  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`))
+    .sort((a, b) => liveRank(a) - liveRank(b));
   if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   if (dashEffort && variants.some((i) => EFFORT_SUFFIX.test(i) && i.lastIndexOf('-') === want.length)) return null;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
