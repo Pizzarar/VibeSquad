@@ -653,14 +653,20 @@ test("idea-3379 hook: tierA-invariant Claude self-review queues the spot-check; 
 test("idea-3384 hook: scheduler-attempt Review at tierA-invariant takes the same-family line; tierA-security still refused", async () => {
   const OPUS = { provider: "claude", model: "claude-opus-5-5" };
   const allCapped = ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL, OPENCODE_GO_POOL];
-  await withHook(OPUS, async ({ create }) => {
+  await withHook(OPUS, async ({ create, metrics }) => {
     // The fixture has no studio state, so an admitted attempt stops at the later studio gate (which runs after the
     // independence + claude-cross checks): reaching it proves the same-family line was granted.
+    // idea-3401 (Bug112 L1): a valid studio state needs a one-chat controller, an authorized promise and a pending dispatch
+    // attempt, so the grant is read from the hook's own metrics (route + claude-cross lines written before the studio gate).
     for (const stakes of ["tierA-invariant", "normal"]) {
+      const seen = metrics().length;
       const out = await create({}, { profile: "Review", stakes, stakesReason: "lock state machine", "vs.scheduler-attempt": "pending" });
       assert.ok(out.refused, stakes);
-      assert.notEqual(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY", `${stakes}: ${out.refused.message}`);
+      assert.equal(out.refused.code, "STUDIO_STATE_INVALID", `${stakes}: ${out.refused.message}`);
       assert.match(String(out.refused.message), /studio spawn refused/, stakes);
+      const fresh = metrics().slice(seen);
+      assert.ok(fresh.some(m => /^route: .*model=claude-/.test(m)), `${stakes}: ${fresh.join("\n")}`);
+      assert.ok(fresh.some(m => /^review-writer: claude-cross mode=(cross|self) reviewer=\S+\(claude-/.test(m)), `${stakes}: ${fresh.join("\n")}`);
     }
     const sec = await create({}, { profile: "Review", stakes: "tierA-security", "vs.scheduler-attempt": "pending" }, { authorized: false });
     assert.ok(sec.refused, JSON.stringify(sec.config ?? {}));
@@ -674,6 +680,47 @@ test("idea-3384 hook: scheduler-attempt Review with an unknown writer still wait
     const out = await create({}, { profile: "Review", stakes: "normal", "vs.scheduler-attempt": "pending" }, { authorized: false });
     assert.ok(out.refused, JSON.stringify(out.config ?? {}));
     assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY", out.refused.message);
-    assert.match(out.refused.message, /writer family unknown|Scheduler requires an independent reviewer/);
+    // idea-3401 (Bug112 L2): no writer run at all refuses at the earlier writer-family check, before routing.
+    assert.match(out.refused.message, /^refused Review spawn: writer family unknown\. /);
   }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL, OPENCODE_GO_POOL]);
+});
+
+// idea-3401 (Bug112 L2): an unresolved writer (a GPT id on opencode reads as codex, unverified) passes the early writer
+// check and routes, then stops at the scheduler clause (agent-duties.ts `vs.scheduler-attempt` + reviewWriter.unresolved).
+test("idea-3401 hook: scheduler-attempt Review with an unresolved writer waits at the scheduler clause", async () => {
+  await withHook({ provider: "opencode", model: "gpt-6" }, async ({ create, metrics }) => {
+    const out = await create({}, { profile: "Review", stakes: "normal", "vs.scheduler-attempt": "pending" });
+    assert.ok(out.refused, JSON.stringify(out.config ?? {}));
+    assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY", out.refused.message);
+    assert.equal(out.refused.message, "Scheduler requires an independent reviewer");
+    assert.ok(metrics().some(m => m.includes("review-writer=branch:codex")), metrics().join("\n"));
+    // Without the scheduler label the same spawn is admitted (the clause, not routing, refused it).
+    const plain = await create({}, { profile: "Review", stakes: "normal" });
+    assert.ifError(plain.refused);
+  }, ["claude", "agy-claude", OPENCODE_GO_POOL]);
+});
+
+// idea-3401 (Bug112 L3): a reviewer pin whose launch family does not resolve (`mystery/m-1`: reviewFamilyOf "" and every
+// family possible) waits at the final invariant (`!finalFam`): it may be the writer's own family, and at tierA-security it is
+// never independent. The scheduler clause's !finalFam arm is the same rule; a scheduler attempt refuses every pin earlier.
+test("idea-3401 hook: a Review pinned to an unresolved reviewer family waits, at normal and Tier A", async () => {
+  assert.equal(reviewFamilyOf("mystery", "m-1"), "");
+  assert.equal(writerFamiliesOfRun({ provider: "mystery", model: "m-1" }).unresolved, true);
+  await withHook({ provider: "claude", model: "claude-opus-5-5" }, async ({ create, metrics }) => {
+    for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
+      const seen = metrics().length;
+      const out = await create({}, { profile: "Review", stakes, stakesReason: "lock state machine", [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: "mystery", model: "m-1" }) });
+      assert.ok(out.refused, `${stakes}: ${JSON.stringify(out.config ?? {})}`);
+      assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY", `${stakes}: ${out.refused.message}`);
+      const refusedLines = metrics().slice(seen).filter(m => /^review-writer: refused /.test(m));
+      if (stakes === "tierA-security") {
+        // The final invariant's needsIndependent arm: no resolved reviewer family is never independent.
+        assert.match(out.refused.message, /^Tier A requires an independent reviewer \(writer=claude\)$/, stakes);
+      } else {
+        // The final invariant's unknown-family arm (finalFam "" and claude among its possible families).
+        assert.match(out.refused.message, /pinned provider "mystery\/m-1"/, stakes);
+        assert.deepEqual(refusedLines, ["review-writer: refused Review writer=claude source=branch final=mystery/m-1 reviewer-family-unknown maybe=claude"], stakes);
+      }
+    }
+  }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL]);
 });
