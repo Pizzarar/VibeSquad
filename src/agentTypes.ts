@@ -84,6 +84,8 @@ export type PaseoAgent = {
   };
   lastUsage?: AgentUsage;
   lastError?: string;
+  /** Optional: the agent's last assistant message, when the roster feed carries it. The Timeline uses it as a blocked reason. */
+  lastMessage?: string;
   /**
    * R4-1 (runner backend): the oldest tool call still in flight. Epoch ms it opened, or null when none; absent (undefined) is read as null.
    */

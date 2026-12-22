@@ -34,7 +34,7 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
     note = item.awaitingOwnerOk ? "awaiting your OK" : item.source === "laneNext" && item.state === "running" ? "marked running, no agent" : null;
     tag = item.source === "promise" ? "PROMISE" : item.source === "proposal" ? "PROPOSAL" : null;
   }
-  const full = [item.title, tag, note, item.waitsOn === "owner" ? "needs you" : null].filter(Boolean).join(" · ");
+  const full = [item.title, tag, note, item.rawReason && item.rawReason !== note ? item.rawReason : null, item.waitsOn === "owner" ? "needs you" : null].filter(Boolean).join(" · ");
   return <button type="button" className="tb-it" data-kind={kind} data-bucket={item.bucket} data-needs={needsOwner(item) || undefined} data-item={item.key} aria-pressed={selected}
     title={clip(`${full} (${lane.name})`)} onClick={onSelect}>
     <span className="tb-hd">
