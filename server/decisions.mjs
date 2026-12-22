@@ -1082,14 +1082,18 @@ function applyAssistCached(assistant, items) {
  * Closes and logs one source item after its bundle succeeded (or after a dismiss). Failed outcomes return untouched so every
  * item of a failed bundle stays open and unlogged.
  */
-async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, alsoCloses = []) {
+async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, alsoCloses = [], { grantDelivered = false } = {}) {
   if (!outcome || outcome.status === "failed") {
     return outcome ?? { status: "failed", error: "answer failed before delivery; see the server log" };
   }
   const deliveredTo = outcome.target ?? null;
   const via = outcome.via ?? null;
+  // idea-3172 Sol r3 M1: the one Desk close write. Every close (answer, dismiss, superseded ask) revokes the card's live grant,
+  // except the grant handler's own successful delivery (the grant is the answer). A grant left live after a failed delivery
+  // thus never outlives its card.
   closedHere.set(item.id, Date.now());
-  for (const id of alsoCloses) closedHere.set(id, Date.now());
+  if (!grantDelivered) revokeCardGrants(item.id);
+  for (const id of alsoCloses) { closedHere.set(id, Date.now()); revokeCardGrants(id); }
   notifyAnswered(item, ans);
   const summary = choiceLabel(item, ans);
   const text = deliveryLogSummary(item, ans, { deliveredTo, via });
@@ -1481,7 +1485,7 @@ export async function handleDecisionsGrantOverride(req, res, ctx) {
       console.warn(`[vibesquad] decisions grant: delivery to ${grant.caller} failed for ${id}: ${e?.message ?? e}`);
       outcome = { status: "failed", error: "delivery failed; the grant stays live until it expires, click again to resend it" };
     }
-    const result = { id, choice: "reply", ...(await finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName })) };
+    const result = { id, choice: "reply", ...(await finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, [], { grantDelivered: outcome.status === "delivered" })) };
     const results = [result];
     const delivered = result.status === "delivered";
     return sendJson(res, 200, {

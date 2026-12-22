@@ -791,6 +791,23 @@ test("Sol r2 M2: a resend whose asker retired since the first (failed) delivery 
   assert.deepEqual(liveGrants(), [], "the retired asker's grant is revoked");
 });
 
+for (const [label, ans] of [["dismiss", { choice: "dismiss" }], ["an ordinary answer", { choice: "lean" }]]) {
+  test(`Sol r3 M1: ${label} after a failed grant delivery revokes the live grant (no redeemable grant left)`, async t => {
+    const { posts, spawnReview } = capRig(t, `unit-grant-fail-${ans.choice}`);
+    const id = askOverride();
+    const first = await pressGrant(id, { send: async () => { throw new Error("runner down"); } });
+    assert.equal(first.body.ok, false, JSON.stringify(first.body));
+    const ref = first.body.grant.ref;
+    assert.equal(liveGrants().length, 1, "a failed delivery leaves the grant live for a resend");
+    const backend = { listAgents: async () => [leadAgent], sendAgentPrompt: async () => {} };
+    const [res] = await answerDecisions([{ id, altIndex: null, text: "", ...ans }], { backend, teams: deskTeams, appendLog: appendVsLogEntry, pickLiveAgent: () => null });
+    assert.ok(["dismissed", "delivered"].includes(res.status), JSON.stringify(res));
+    assert.deepEqual(liveGrants(), [], "the closed card's grant is revoked");
+    await assert.rejects(() => spawnReview({ overrideAuthRef: ref }), { code: "REVIEW_ROUND_CAP" });
+    assert.equal(posts.length, 0);
+  });
+}
+
 test("Sol r2 M3: an unpinned Review naming a decoy Squad in labels/env is still capped by the caller's own Squad's FAILs", async t => {
   // The caller is verified in `team` (2 FAILs on the branch); its request names squad-b, where the branch has none.
   const decoy = (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane }, env: { ...req.env, VS_TEAM: "squad-b", VS_LANE: lane } });
