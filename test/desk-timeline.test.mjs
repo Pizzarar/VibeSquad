@@ -36,6 +36,7 @@ async function loadTimelineModule() {
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
+    "./workingSignal": new URL("../src/workingSignal.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
     "./timelineBoardLogic": new URL("../src/timelineBoardLogic.ts", import.meta.url).href,
     "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
@@ -43,6 +44,7 @@ async function loadTimelineModule() {
     "./teams": moduleUrl("export const countsAsNeedsYou = member => !!member.attention, isHiddenLane = (_team, lane) => lane.hidden === true;"),
     "./userName": moduleUrl("export const useDeviceRole = () => 'owner', useLocalReadOnly = () => false;"),
     "./shellV2Timeline.css": empty,
+    "./WorkingSignal": moduleUrl("export const WorkingSignal = () => null, useRunnerLink = () => 'up';"),
   };
   const rewritten = code.replace(/from "([^"]+)"/g, (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)
     .replace(/import "([^"]+)";/g, (_match, id) => `import ${JSON.stringify(imports[id] ?? import.meta.resolve(id))};`);

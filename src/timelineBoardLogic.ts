@@ -197,7 +197,8 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     } else if (slot.state === "active") {
       const agent = namedAgent(w);
       const mine = agent ? agentItems.get(agent) : undefined;
-      if (mine && mine.bucket === "active") {
+      // The attempt only confirms the row while the agent still runs in that lane: a stale attempt never pulses the old lane.
+      if (mine && mine.bucket === "active" && (mine.lane ?? "").toLowerCase() === (w.lane ?? "").toLowerCase()) {
         // The row stays in its scheduler lane with its scheduler identity; the confirmed roster role and times come from the agent.
         // The first row naming the agent stands for it; a further row is shown but never counts the agent again.
         const first = !claimed.has(agent!);
