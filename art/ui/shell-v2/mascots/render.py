@@ -14,8 +14,7 @@ N, INK = 20, 15
 KEY = {k: int(v) for k, v in re.findall(r'(\w)=(\d+)', re.search(r'M\.KEY = \{(.*?)\}', SRC)[1])}
 THIN = set(re.findall(r'(\w)=true', SRC))
 GRIDS = {n: g.strip('\n').split('\n') for n, g in re.findall(r'M\["([\w-]+)"\] = \[\[\n(.*?)\]\]', SRC, re.S)}
-OFFSETS = {r: {'corner': (int(a), int(b)), 'forehead': (int(c), int(d))} for r, a, b, c, d in re.findall(
-    r'\["([\w-]+)"\] = \{ corner=\{(-?\d+),(-?\d+)\}, forehead=\{(-?\d+),(-?\d+)\} \}', SRC)}
+OFFSETS = {r: (int(a), int(b)) for r, a, b in re.findall(r'\["([\w-]+)"\] = \{ (-?\d+), (-?\d+) \}', SRC)}
 ROLES = list(OFFSETS)
 BUST = {'coordinator': 'riffbot', 'implementer': 'worker', 'ui-designer': 'buddy', 'art-spatial': 'lead', 'reviewer': 'bugs', 'side-chores': 'mech'}
 MODES = ('dark', 'light')
@@ -96,7 +95,7 @@ def sheet(out, names):
 
 def combo(role, ov, mode, scale=1, sil=False):
     im = image(role, mode, 1, sil)
-    im.alpha_composite(shift(image('overlay-' + ov, mode, 1, sil), OFFSETS[role]['forehead' if ov == 'reviewing' else 'corner']))
+    im.alpha_composite(shift(image('overlay-' + ov, mode, 1, sil), OFFSETS[role] if ov == 'reviewing' else (0, 0)))
     return im.resize((N*scale, N*scale), 0)
 
 def shift(im, d):
