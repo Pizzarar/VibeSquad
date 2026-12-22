@@ -162,7 +162,7 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
 .conference .conf-chip-actions button[aria-pressed="true"] { background: var(--conf-star-bg); border-color: var(--conf-star-border); color: var(--conf-star-ink); }
 .conf-slate { position: sticky; top: 0; z-index: 2; padding: 5px 8px; }
 .conf-slate form { margin: 6px 0 3px; }
-.conference textarea { width: 100%; resize: vertical; }
+.conference textarea, .conf-composer textarea { width: 100%; resize: vertical; }
 .conf-warning { color: var(--conf-warning-ink); background: var(--conf-warning-bg); border-radius: 5px; padding: 4px 8px; overflow-wrap: anywhere; }
 .conf-slate .conf-warning { margin-top: 6px; font-size: 13px; }
 .conf-relay { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
@@ -321,7 +321,7 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
 .conf-thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; padding: 0; list-style: none; }
 .conf-thumbs li { position: relative; }
 .conf-thumbs img { display: block; width: 72px; height: 72px; object-fit: cover; border-radius: 6px; border: 1px solid var(--conf-divider); }
-.conference .conf-thumb-x {
+.conference .conf-thumb-x, .conf-composer .conf-thumb-x {
   position: absolute; top: -6px; right: -6px; min-width: 24px; min-height: 24px; width: 24px; height: 24px;
   padding: 0; border-radius: 50%; line-height: 1; border: 1px solid var(--conf-divider);
   background: var(--conf-pitch); color: var(--conf-ink);
@@ -336,7 +336,7 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
   .conf-thumbs li { display: grid; justify-items: center; gap: 4px; }
   .conf-thumbs img { width: 56px; height: 56px; }
   .conf-composer .conf-add-image { min-width: 44px; min-height: 44px; }
-  .conference .conf-thumb-x { position: static; min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; }
+  :is(.conference, .conf-composer) .conf-thumb-x { position: static; min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; }
 }
 .conf-round-status[data-status="interrupted"] { color: var(--st-attn, #b45309); font-weight: 600; }
 .conf-mark-interrupted { font-size: 12px; opacity: .85; }

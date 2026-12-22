@@ -61,6 +61,20 @@ export function getDraft(key: string): string {
   return v;
 }
 
+// Durable "the owner has edited this draft" marker: a stored "" is removed from localStorage, so an
+// intentionally emptied draft would otherwise look like one that was never drafted.
+const TOUCHED = "vs.draft-touched:";
+const touchedMem = new Set<string>();
+export function markDraftTouched(key: string): void {
+  if (touchedMem.has(key)) return;
+  touchedMem.add(key);
+  try { localStorage.setItem(TOUCHED + key, "1"); } catch { /* memory copy still works */ }
+}
+export function isDraftTouched(key: string): boolean {
+  if (touchedMem.has(key)) return true;
+  try { return localStorage.getItem(TOUCHED + key) === "1"; } catch { return false; }
+}
+
 export function setDraft(key: string, value: string): void {
   if (getDraft(key) === value) return;
   mem.set(key, value);

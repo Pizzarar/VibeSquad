@@ -4,7 +4,8 @@ import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
 import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
-import { clearDraft, getDraft, setDraft, useDraft } from "./drafts";
+import { clearDraft, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
+import { seedConferenceDraft } from "./conferenceDraftSeed";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -426,6 +427,7 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
       <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
         onChange={e => {
           const next = e.target.value;
+          markDraftTouched(conferenceDraftKey(roomId));
           setMessage(next);
           clearTimeout(draftTimer.current);
           if (!locked) draftTimer.current = setTimeout(() => { draftTimer.current = undefined; onSaveDraft(next); }, 400);
@@ -496,8 +498,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
       const handedOver = consumePendingConferencePitch(room.id);
       savedDraft.current = room.draftPitch ?? "";
       const key = conferenceDraftKey(room.id);
-      if (handedOver) setDraft(key, handedOver);
-      else if (room.draftPitch && !getDraft(key)) setDraft(key, room.draftPitch);
+      const seeded = seedConferenceDraft({ local: getDraft(key), touched: isDraftTouched(key), server: room.draftPitch, handoff: handedOver });
+      if (seeded !== null) setDraft(key, seeded);
     }).catch(error => {
       if (!abort.signal.aborted && gen === roomGen.current) setError(errorText(error));
     });

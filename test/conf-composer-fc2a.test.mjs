@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { rolldown } from "rolldown";
+import { seedConferenceDraft } from "../src/conferenceDraftSeed.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 // idea-3166 FC2a: the Pitch composer is its own component. Draft text (drafts.ts, per room) and attached images
@@ -21,6 +22,19 @@ test("Stop and Mark interrupted sit in the Relay Chat header, not the pitch form
   const composer = src.slice(src.indexOf("export function ConferencePitchComposer"), src.indexOf("function RoomWorkspace"));
   assert.doesNotMatch(composer, />Stop<|Mark interrupted/);
   assert.match(composer, />Pitch to Conference<\/button>/);
+});
+
+test("draft seeding: local text wins; handoff appends; intentional empty is not refilled", () => {
+  // (a) handoff must not clobber non-empty local text: appended after a blank line.
+  assert.equal(seedConferenceDraft({ local: "my edits", touched: true, server: "old", handoff: "handed" }), "my edits\n\nhanded");
+  assert.equal(seedConferenceDraft({ local: "", touched: false, server: "old", handoff: "handed" }), "handed");
+  // (b) owner emptied the draft (touched, ""): the stale server draftPitch must not come back.
+  assert.equal(seedConferenceDraft({ local: "", touched: true, server: "old" }), null);
+  // never drafted locally: the server draft seeds; a non-empty local draft is never replaced.
+  assert.equal(seedConferenceDraft({ local: "", touched: false, server: "old" }), "old");
+  assert.equal(seedConferenceDraft({ local: "mine", touched: true, server: "old" }), null);
+  assert.equal(seedConferenceDraft({ local: "", touched: false, server: "" }), null);
+  assert.match(src, /markDraftTouched\(conferenceDraftKey\(roomId\)\)/);
 });
 
 test("composer styles stand on .conf-composer, not the bare .conference scope", () => {
@@ -92,6 +106,13 @@ test("composer keeps text and images across unmount, never shares them between r
       const send = page.getByRole("button", { name: "Pitch to Conference", exact: true });
       assert.ok(await send.isDisabled());
       assert.notEqual(await send.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
+
+      // Phone width, still no .conference ancestor: remove target is 44x44 and the textarea resizes vertically only.
+      await page.setViewportSize({ width: 360, height: 700 });
+      const x = page.getByRole("button", { name: "Remove a.png" });
+      const xb = await x.boundingBox();
+      assert.ok(xb.width >= 44 && xb.height >= 44, `remove target ${xb.width}x${xb.height}`);
+      assert.equal(await box.evaluate(el => getComputedStyle(el).resize), "vertical");
 
       // Room a: text + an added image, then unmount and remount.
       await box.fill("room a words");
