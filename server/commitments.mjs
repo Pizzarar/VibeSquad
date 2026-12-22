@@ -1251,11 +1251,12 @@ export async function reconcileCommitments(scope, opts = {}) {
       }
       if (record.state === "ready_to_try") {
         let reason = null;
+        const wasPreviewSource = record.buildSource === "preview";
         if (!record.sha || record.buildRevision < 1) {
           reason = "build_incomplete";
         } else if (record.buildRevision !== record.revision) {
           reason = "stale_revision";
-        } else if (record.buildSource === "preview") {
+        } else if (wasPreviewSource) {
           // Preview-verified commitments must match a live/pinned preview build stamp.
           const previewStamp = record.previewRef ? previewStampResolver(structuredClone(record)) : null;
           if (!previewStamp) {
@@ -1263,6 +1264,8 @@ export async function reconcileCommitments(scope, opts = {}) {
           } else if (!shasMatch(record.sha, previewStamp)) {
             reason = "stamp_mismatch";
           }
+        } else if (opts?.runtimeStampMismatch) {
+          reason = "stamp_mismatch";
         } else if (!stampCommit) {
           reason = "missing_stamp";
         } else if (!shasMatch(record.sha, stampCommit)) {
@@ -1271,7 +1274,10 @@ export async function reconcileCommitments(scope, opts = {}) {
         if (reason) {
           record.state = "building";
           delete record.buildSource;
-          delete record.sha;
+          // A runtime stamp mismatch demotes readiness, but the SHA still binds this build revision.
+          // Preview stamp mismatches clear record.sha so a restored pin or new preview build can
+          // markReady at the same revision without being trapped by a failed refresh SHA.
+          if (reason !== "stamp_mismatch" || wasPreviewSource) delete record.sha;
           if (record.buildRevision > record.revision) {
             record.buildRevision = 0;
           }

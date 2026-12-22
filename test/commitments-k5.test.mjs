@@ -5349,3 +5349,141 @@ test("s0 R2 M3 regression (idea-3109): HTTP propose_for_master reconciles active
   const updatedWork = getWork(workId, schedOpts);
   assert.notEqual(updatedWork.state, "active");
 });
+
+test("H3 regression (rn-d90e8f1ff564): runtime stamp mismatch retains build SHA and rejects a different SHA at the same revision", async (t) => {
+  const f = makeRepoFixture(t);
+  const { reconcileCommitments } = await import("../server/commitments.mjs");
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "H3 runtime reconciliation SHA binding",
+    sourceMsgId: "msg-h3-d90e-runtime",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c.id, "building");
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+  });
+
+  await reconcileCommitments(
+    { teamId: "vibesquad", laneId: "mod" },
+    { rootDir: f.home, currentStampCommit: f.masterSha },
+  );
+  const demoted = ledger.get(c.id);
+  assert.equal(demoted.state, "building");
+  assert.equal(demoted.sha, f.branchSha);
+  assert.equal(demoted.buildRevision, 1);
+
+  const wrongRuntime = await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.masterSha,
+    sha: f.masterSha,
+  });
+  assert.equal(wrongRuntime.ready, false);
+  assert.equal(wrongRuntime.reason, "stamp_mismatch");
+  assert.equal(ledger.get(c.id).state, "building");
+  assert.equal(ledger.get(c.id).sha, f.branchSha);
+
+  await ledger.revise(c.id, { title: "H3 runtime reconciliation SHA binding rebuilt" });
+  await ledger.hold(c.id);
+  await ledger.release(c.id, { state: "building" });
+  const rebuilt = await ledger.markReady(c.id, {
+    buildRevision: 2,
+    currentStampCommit: f.masterSha,
+    sha: f.masterSha,
+  });
+  assert.equal(rebuilt.ready, true);
+  assert.equal(ledger.get(c.id).sha, f.masterSha);
+});
+
+test("s1 R2 M1 regression (idea-3109): preview stamp_mismatch in reconcileCommitments clears sha so restored pin can markReady at same revision", async (t) => {
+  const f = makeRepoFixture(t);
+  const { reconcileCommitments } = await import("../server/commitments.mjs");
+  const failedSha = commit(f.repo, "failed.txt", "bad", "failed refresh sha");
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Preview mismatch clears failed SHA",
+    sourceMsgId: "msg-s1-r2-m1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: failedSha,
+    sha: failedSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  // Preview pin was restored to f.branchSha before rollback; restart reconciliation sees preview stamp mismatch.
+  await reconcileCommitments(
+    { teamId: "vibesquad", laneId: "mod" },
+    {
+      rootDir: f.home,
+      currentStampCommit: f.masterSha,
+      getPreviewStampCommit: () => f.branchSha,
+    },
+  );
+  const demoted = ledger.get(c.id);
+  assert.equal(demoted.state, "building");
+  assert.equal(demoted.sha, undefined);
+
+  // A build matching the restored pin must be able to markReady at the same revision (1).
+  const recovered = await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+  assert.equal(recovered.ready, true);
+  assert.equal(ledger.get(c.id).state, "ready_to_try");
+  assert.equal(ledger.get(c.id).sha, f.branchSha);
+});
+
+test("s1 H1 regression (idea-3109): reconcileRestartWithCommitments reports stamp_mismatch and retains sha on runtime mismatch", async (t) => {
+  const f = makeRepoFixture(t);
+  const { reconcileRestartWithCommitments } = await import("../server/restart-coord.mjs");
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "s1 H1 restart-coord stamp mismatch",
+    sourceMsgId: "msg-s1-h1",
+    sourceIndex: 0,
+  });
+  await ledger.transition(c.id, "building");
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+  });
+
+  // Restart expected f.masterSha, but runtime stamp is still f.branchSha -> stampMismatch = true.
+  const res = await reconcileRestartWithCommitments(
+    { team: "vibesquad", lane: "mod", tip: f.masterSha },
+    { homeDir: f.home, stamp: { commit: f.branchSha } },
+  );
+  assert.equal(res.stampMismatch, true);
+  assert.equal(res.demoted.length, 1);
+  assert.equal(res.demoted[0].reason, "stamp_mismatch");
+
+  const demoted = ledger.get(c.id);
+  assert.equal(demoted.state, "building");
+  assert.equal(demoted.sha, f.branchSha);
+
+  // Later markReady with a different SHA at the same revision must be rejected.
+  const wrongSha = await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.masterSha,
+    sha: f.masterSha,
+  });
+  assert.equal(wrongSha.ready, false);
+  assert.equal(wrongSha.reason, "stamp_mismatch");
+  assert.equal(ledger.get(c.id).state, "building");
+  assert.equal(ledger.get(c.id).sha, f.branchSha);
+});
