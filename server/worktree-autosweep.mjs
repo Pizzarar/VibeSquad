@@ -41,6 +41,7 @@ import {
 
 export const AUTOSWEEP_TICK_MS = 10 * 60_000;
 export const AUTOSWEEP_REPO_CACHE_TTL_MS = 60 * 60_000;
+export const AUTOSWEEP_BACKLOG_MS = 24 * 60 * 60_000;
 const CACHE_TTL_MS = AUTOSWEEP_REPO_CACHE_TTL_MS;
 const MAX_MERGES_PER_TICK = 200;
 
@@ -135,7 +136,7 @@ export const AUTOSWEEP_HEAVY = {
       const refreshHoldCwds = apply ? (reader ? throttledHoldCwds(reader, { intervalMs: 0 }) : () => null) : null;
       const scratchFilters = [];
       const generatedRepos = [];
-      for (const { repo, def, moves } of groups) {
+      for (const { repo, def, moves, all = false } of groups) {
         const heads = new Map();
         const names = new Map();
         for (const { prev, tip } of moves) {
@@ -144,8 +145,9 @@ export const AUTOSWEEP_HEAVY = {
             for (const b of m.branches) names.set(b, m.sha);
           }
         }
-        if (!heads.size && !names.size) continue;
-        if (scratchRoot) {
+        // idea-3470: a backlog group (`all`) judges every linked worktree of the repo, not only the merged units.
+        if (!all && !heads.size && !names.size) continue;
+        if (scratchRoot && (heads.size || names.size)) {
           scratchFilters.push(scratchCandidateFilter({ repoRoot: repo.repoRoot, heads, names, git }));
           generatedRepos.push({ project: repo.name, repoRoot: repo.repoRoot });
         }
@@ -158,7 +160,8 @@ export const AUTOSWEEP_HEAVY = {
           targetBranch: def.name,
           targetRefs: sweepBases(def),
           now,
-          only: (wt) => heads.has(wt.head) || Boolean(wt.branch && names.has(wt.branch)),
+          only: all ? null : (wt) => heads.has(wt.head) || Boolean(wt.branch && names.has(wt.branch)),
+          sizes: true, // idea-3470 metric: bytes measured before removal (would-free / freed GB)
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds,
           refreshHoldCwds,
@@ -251,6 +254,8 @@ export function createWorktreeAutoSweep({
   runPs = defaultRunRemotePs,
   readRoster = null,
   gitActivityMs = GIT_ACTIVITY_HOLD_MS,
+  backlogEveryMs = AUTOSWEEP_BACKLOG_MS,
+  afterBacklog = null,
 } = {}) {
   // In-process steps get `readRoster` (tests; null: a scratch removal on apply is kept, live-cwd-unknown); the worker
   // path loads listRunnerAgentsSync itself (worktree-autosweep-worker.mjs).
@@ -258,13 +263,19 @@ export function createWorktreeAutoSweep({
   const tips = new Map(); // `${repoRoot}|${ref}` -> last seen sha
   const pendingScratch = new Map(); // key -> last reported keep reason
   let repoCache = { at: -Infinity, repos: [] }; // discovery + default branch, refreshed every CACHE_TTL_MS
+  let backlogAt = -Infinity; // idea-3470: last backlog pass that ran
+  let ticked = false; // the baseline tick at start only records tips; the first backlog pass is the next tick (or a forced one)
   const say = (text) => {
     try {
       Promise.resolve(log(text)).catch(() => {});
     } catch {}
   };
 
-  async function tick({ forceScratch = false } = {}) {
+  async function tick({ forceScratch = false, backlog: forceBacklog = false } = {}) {
+    // idea-3470: once every backlogEveryMs (daily) and on the disk-low kick, walk every managed worktree (not just the merges
+    // seen since start) through the same sweepMergedWorktrees rules as `vs worktree sweep`; kept trees are retried each pass.
+    const backlog = forceBacklog || (ticked && now() - backlogAt >= backlogEveryMs);
+    ticked = true;
     if (now() - repoCache.at > CACHE_TTL_MS) repoCache = { at: now(), repos: await heavy("repos", { root }) };
     const byRepo = new Map(); // repoRoot -> { repo, def, moves }
     // Moved tips are committed only after a sweep ran: a skipped (roster unreadable, lock busy) or failed tick retries the
@@ -299,7 +310,14 @@ export function createWorktreeAutoSweep({
         byRepo.get(repo.repoRoot).moves.push({ ref, prev, tip });
       }
     }
-    if (!byRepo.size && !pendingScratch.size && !forceScratch) return { apply, removed: 0, wouldRemove: 0, kept: 0, results: [] };
+    if (backlog) {
+      for (const { repo, def } of repoCache.repos) {
+        if (!def.refs.length) continue;
+        if (!byRepo.has(repo.repoRoot)) byRepo.set(repo.repoRoot, { repo, def, moves: [] });
+        byRepo.get(repo.repoRoot).all = true;
+      }
+    }
+    if (!byRepo.size && !pendingScratch.size && !forceScratch && !backlog) return { apply, removed: 0, wouldRemove: 0, kept: 0, results: [] };
 
     let agents;
     try {
@@ -320,8 +338,12 @@ export function createWorktreeAutoSweep({
     if (!res.scratch?.error) {
       for (const [key, tip] of pending) tips.set(key, tip);
     }
+    if (backlog) backlogAt = now();
     for (const r of res.results) {
       const unit = r.branch ?? r.head?.slice(0, 8) ?? "?";
+      // A backlog pass judges hundreds of trees: per-unit lines only for merge-driven results and real removals; the
+      // metric line below carries the counts.
+      if (!r.via && r.action !== "removed") continue;
       say(
         r.action === "removed" || r.action === "would-remove"
           ? `worktree-autosweep ${r.action} repo=${r.repo} unit=${unit} merge=${r.via} ref=${r.refs} merged-by=${r.mergedBy} branch-kept`
@@ -330,7 +352,17 @@ export function createWorktreeAutoSweep({
     }
     const removed = res.results.filter((r) => r.action === "removed").length;
     const wouldRemove = res.results.filter((r) => r.action === "would-remove").length;
-    const out = { apply, removed, wouldRemove, kept: res.results.length - removed - wouldRemove, results: res.results };
+    const metric = passMetric(res.results, { apply, pass: backlog ? "backlog" : "merge" });
+    if (backlog || metric.considered) say(metric.text);
+    if (backlog && typeof afterBacklog === "function") {
+      // Hook point (idea-3470 block B): the compile-cache cap runs here, after each backlog pass. Errors never fail the pass.
+      try {
+        await afterBacklog({ apply, metric });
+      } catch (e) {
+        say(`worktree-autosweep after-backlog error: ${e?.message ?? e}`);
+      }
+    }
+    const out = { apply, pass: metric.pass, removed, wouldRemove, kept: res.results.length - removed - wouldRemove, results: res.results, metric };
     if (!res.scratch) return out;
     if (res.scratch.error) say(`scratch-autosweep error: ${res.scratch.error}`);
     if (res.scratch.error || res.scratch.skipped) return { ...out, scratch: [] };
@@ -402,7 +434,38 @@ export function createWorktreeAutoSweep({
     return { ...out, scratch };
   }
 
-  return { tick };
+  return { tick, backlog: () => tick({ backlog: true }) };
+}
+
+const gb = (bytes) => (bytes / 1e9).toFixed(2);
+
+/**
+ * idea-3470: one metric per sweep pass: considered / removed / would-remove / kept by reason, and GB freed (removed) or
+ * would free (report mode), from the sizes measured before removal.
+ */
+export function passMetric(results, { apply, pass }) {
+  const kept = {};
+  let removed = 0;
+  let wouldRemove = 0;
+  let freed = 0;
+  let wouldFree = 0;
+  for (const r of results) {
+    if (r.action === "removed") {
+      removed++;
+      freed += r.bytes ?? 0;
+    } else if (r.action === "would-remove") {
+      wouldRemove++;
+      wouldFree += r.bytes ?? 0;
+    } else kept[r.reason ?? "?"] = (kept[r.reason ?? "?"] ?? 0) + 1;
+  }
+  const keptText = Object.entries(kept)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([k, n]) => `${String(k).replace(/\s+/g, "_")}:${n}`)
+    .join(",");
+  const text =
+    `worktree-autosweep pass=${pass} mode=${apply ? "apply" : "report"} considered=${results.length} removed=${removed} ` +
+    `would-remove=${wouldRemove} freed-gb=${gb(freed)} would-free-gb=${gb(wouldFree)} kept=${keptText || "none"}`;
+  return { pass, apply, considered: results.length, removed, wouldRemove, freedBytes: freed, wouldFreeBytes: wouldFree, kept, text };
 }
 
 /**
@@ -416,7 +479,8 @@ export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...
   let queuedForce = false; // an alarm trigger that arrived mid-tick runs once after it, never alongside it
   const run = (opts = {}) => {
     if (running) {
-      if (opts.forceScratch) queuedForce = true;
+      if (opts.forceScratch || opts.backlog)
+        queuedForce = { forceScratch: Boolean(opts.forceScratch || queuedForce?.forceScratch), backlog: Boolean(opts.backlog || queuedForce?.backlog) };
       return;
     }
     running = true;
@@ -426,8 +490,9 @@ export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...
       .finally(() => {
         running = false;
         if (queuedForce) {
+          const next = queuedForce;
           queuedForce = false;
-          run({ forceScratch: true });
+          run(next);
         }
       });
   };
@@ -435,5 +500,5 @@ export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...
   const t = setInterval(() => run(), tickMs);
   t.unref?.();
   // `trigger` goes through the same `running` guard as the schedule; `tick` stays for callers that want the raw body.
-  return { stop: () => clearInterval(t), tick: sweep.tick, trigger: (opts = {}) => run({ forceScratch: Boolean(opts.forceScratch) }) };
+  return { stop: () => clearInterval(t), tick: sweep.tick, trigger: (opts = {}) => run({ forceScratch: Boolean(opts.forceScratch), backlog: Boolean(opts.backlog) }) };
 }

@@ -5,7 +5,7 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -52,7 +52,7 @@ const byBranch = (res) => Object.fromEntries((res.results ?? []).map((r) => [r.b
 function age(wt, ms = 3 * 24 * 60 * 60_000) {
   const t = new Date(Date.now() - ms);
   const gd = git(["rev-parse", "--absolute-git-dir"], wt);
-  for (const f of [join(wt, ".git"), join(gd, "HEAD"), join(gd, "index"), join(gd, "logs", "HEAD"), join(gd, "ORIG_HEAD")]) {
+  for (const f of [join(wt, ".git"), ...readdirSync(gd).map((n) => join(gd, n)), join(gd, "logs", "HEAD")]) {
     try {
       utimesSync(f, t, t);
     } catch {}
@@ -97,7 +97,7 @@ test("idea-2797: a live cwd that appears between the tick's roster snapshot and 
   const by = byBranch(await sweep.tick());
   assert.equal(by["unit-late"].action, "kept");
   assert.equal(by["unit-late"].reason, "live-cwd");
-  assert.equal(by["unit-go"].action, "removed");
+  assert.equal(by["unit-go"].action, "removed", JSON.stringify(by["unit-go"]));
   assert.ok(reads >= 2, `roster re-read before each removal (reads=${reads})`);
   assert.ok(existsSync(late) && !existsSync(go));
   assert.ok(branchExists(repo, "unit-go"), "branch survives removal");
@@ -170,4 +170,90 @@ test("idea-2253: worktreeInUse fails closed and sees git ops in progress", async
   assert.equal(readProcessCwds({ procRoot: join(sanct, "no-proc"), platform: "linux" }), null, "unreadable /proc = unknown");
   assert.deepEqual(readProcessCwds({ platform: "darwin" }), []);
   if (process.platform === "linux") assert.ok(readProcessCwds().includes(process.cwd()), "sees its own cwd");
+});
+
+test("idea-3470 backlog: report mode removes nothing but counts would-remove + would-free GB; apply removes an old merged clean tree never seen as a merge; branches survive", async (t) => {
+  const { sanct, repo, elsewhere } = fixture(t, "vs-3470-backlog-");
+  const old = addWorktree(repo, sanct, "unit-old");
+  commitFile(old, "o.txt", "o");
+  writeFile(old, "dist/big.bin", "x".repeat(50_000)); // untracked build output, counted in the freed bytes
+  const unmerged = addWorktree(repo, sanct, "unit-unmerged");
+  commitFile(unmerged, "u.txt", "u");
+  const pinned = addWorktree(repo, sanct, "unit-pinned");
+  commitFile(pinned, "p.txt", "p");
+  merge(repo, "unit-old"); // merged BEFORE the server (the auto-sweep) started: the merge-driven tick never sees it
+  merge(repo, "unit-pinned");
+  writeFile(pinned, ".vs-keep", "");
+  git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
+  for (const w of [old, unmerged, pinned]) age(w);
+
+  const dryLogs = [];
+  const dry = createWorktreeAutoSweep({ root: sanct, listAgents: async () => elsewhere, readRoster: () => elsewhere, log: (x) => dryLogs.push(x) });
+  assert.deepEqual((await dry.tick()).results, [], "baseline tick: tips only, no backlog");
+  const d = await dry.tick(); // first scheduled tick after start runs the backlog
+  assert.equal(d.pass, "backlog");
+  const dby = byBranch(d);
+  assert.equal(dby["unit-old"].action, "would-remove");
+  assert.ok(dby["unit-old"].bytes >= 50_000);
+  assert.equal(dby["unit-unmerged"].reason, "unmerged");
+  assert.equal(dby["unit-pinned"].reason, "pinned");
+  assert.equal(d.removed, 0);
+  assert.equal(d.metric.wouldRemove, 1);
+  assert.ok(d.metric.wouldFreeBytes >= 50_000);
+  assert.ok(existsSync(old) && existsSync(unmerged) && existsSync(pinned), "report mode removes nothing");
+  const m = dryLogs.find((x) => x.startsWith("worktree-autosweep pass=backlog"));
+  assert.match(m, /^worktree-autosweep pass=backlog mode=report considered=3 removed=0 would-remove=1 freed-gb=0\.00 would-free-gb=0\.\d\d kept=(pinned:1,unmerged:1|unmerged:1,pinned:1)$/, m);
+  assert.ok(!dryLogs.some((x) => /would-remove repo=/.test(x)), "no per-unit lines for backlog-only would-removes");
+  assert.equal((await dry.tick()).pass, undefined, "daily: no second backlog within the day");
+
+  let hookCalls = 0;
+  const logs = [];
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    apply: true,
+    listAgents: async () => elsewhere,
+    readRoster: () => elsewhere,
+    log: (x) => logs.push(x),
+    afterBacklog: ({ metric }) => {
+      hookCalls++;
+      assert.equal(metric.removed, 1);
+    },
+  });
+  const res = await sweep.backlog(); // the disk-low kick path: forced backlog, even on the first tick
+  const by = byBranch(res);
+  assert.equal(by["unit-old"].action, "removed", JSON.stringify(by["unit-old"]));
+  assert.equal(existsSync(old), false);
+  assert.ok(existsSync(unmerged) && existsSync(pinned));
+  for (const b of ["unit-old", "unit-unmerged", "unit-pinned"]) assert.ok(branchExists(repo, b), `branch ${b} kept`);
+  assert.equal(res.metric.removed, 1);
+  assert.ok(res.metric.freedBytes >= 50_000);
+  assert.equal(hookCalls, 1);
+  assert.ok(logs.some((x) => /^worktree-autosweep removed repo=repo unit=unit-old .*branch-kept$/.test(x)), logs.join("\n"));
+  assert.ok(logs.some((x) => /^worktree-autosweep pass=backlog mode=apply considered=3 removed=1 /.test(x)), logs.join("\n"));
+
+  // retried each pass: the pin comes off, the next backlog pass removes it
+  rmSync(join(pinned, ".vs-keep"));
+  age(pinned);
+  assert.equal(byBranch(await sweep.backlog())["unit-pinned"].action, "removed");
+  assert.ok(branchExists(repo, "unit-pinned"));
+});
+
+test("idea-3470 backlog cadence: daily by the injected clock; an unreadable roster skips and retries next tick", async (t) => {
+  const { sanct, repo, elsewhere } = fixture(t, "vs-3470-cadence-");
+  const wt = addWorktree(repo, sanct, "unit-c");
+  commitFile(wt, "c.txt", "c");
+  merge(repo, "unit-c");
+  age(wt);
+  let clock = 1_000_000;
+  let agents = null;
+  const sweep = createWorktreeAutoSweep({ root: sanct, now: () => clock, listAgents: async () => agents, log: () => {} });
+  await sweep.tick(); // baseline
+  assert.deepEqual(await sweep.tick(), { skipped: "agents-unreadable" });
+  agents = elsewhere;
+  assert.equal((await sweep.tick()).pass, "backlog", "retried after the skip");
+  clock += 60 * 60_000;
+  assert.equal((await sweep.tick()).pass, undefined);
+  clock += 24 * 60 * 60_000;
+  assert.equal((await sweep.tick()).pass, "backlog");
+  assert.ok(existsSync(wt), "report mode");
 });
