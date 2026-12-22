@@ -206,7 +206,8 @@ test("F1 source contracts: BoringAde passes allViews+folders, CSS scoped to .bor
   const dd = readSrc("BoringDecisionDesk.tsx");
   const css = readSrc("boring.css");
   assert.match(ade, /useDecisionScope\(allViews, folders, shownDecisionProject\)/);
-  assert.match(ade, /const decideCount = pendingAttention\.length \+ decisionScope\.portfolioItems\.length/);
+  assert.match(ade, /const localDecideCount = pendingAttention\.length \+ decisionScope\.portfolioItems\.length/);
+  assert.match(ade, /const decideCount = shellV2 \? decideBadgeCount\(publishedAttention, shellProject\?\.id \?\? null, localDecideCount\) : localDecideCount/);
   assert.match(ade, /attentionCount=\{decideCount\}/);
   assert.match(ade, /const awakeViews = filterAwakeViews\(allViews, folders\);/);
   assert.match(ade, /attention={<BoringInbox views=\{awakeViews\} rows=\{shownDecisionProject \? withoutDecisionAskers\(decisionScope\.visibleItems\) : portfolioAttention\}/);
