@@ -622,7 +622,7 @@ test('idea-3140 Q1: a failed worker turn (no retry) wakes the live lane lead and
 });
 
 // idea-3140 Q1 (Desk203 H1/L3/L2): the team log is the durable delivery; the stamp follows a successful append.
-const failRun = async (id, { message, labels = {}, role, breakLog = false, withLead = true } = {}) => {
+const failRun = async (id, { message, labels = {}, role, breakLog = false, withLead = true, turnId = 't1', error = {} } = {}) => {
   const lead = { id: `rn-lead-${id}`, title: 'Lead', cwd: CWD, provider: 'claude', status: 'idle', archivedAt: null, labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'lead' } };
   const f = fakeRunner([], id, { workerFinal: null, extraAgents: withLead ? [lead] : [], workerLabels: labels, ...(role ? { workerRole: role } : {}) });
   const stamped = [];
@@ -632,7 +632,7 @@ const failRun = async (id, { message, labels = {}, role, breakLog = false, withL
   const aside = `${LOG}.aside`;
   if (breakLog) { if (existsSync(LOG)) renameSync(LOG, aside); mkdirSync(LOG, { recursive: true }); }
   try {
-    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(id), turnId: 't1', outcome: { kind: 'failed', error: { message } } });
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(id), turnId, outcome: { kind: 'failed', error: { message, ...error } } });
     await sleep(500);
     return { sends: f.sends, stamped, lead };
   } finally {
@@ -656,20 +656,30 @@ test('idea-3140 Q1: log append failure = no stamp (owner row stays)', async () =
   assert.equal(r.sends.some((x) => /worker turn failed/.test(x.text)), false, 'no wake without a durable entry');
 });
 
-// rn-34151678335c H1: a stamp belongs to one failure. A later failure that is NOT relayed (append fails / no lead) clears the old stamp,
-// so the owner row comes back; a relayed one re-stamps after the clear.
-test('idea-3140 Q1: a later unrelayed failure clears a prior vs.err-relayed stamp (append fail, no lead)', async () => {
-  const stale = { 'vs.err-relayed': '2026-12-21T09:00:00.000Z' };
-  for (const [id, opts] of [['rn-w-restamp-bad', { breakLog: true }], ['rn-w-restamp-nolead', { withLead: false }]]) {
-    const r = await failRun(id, { message: 'tool exploded: again', labels: stale, ...opts });
-    const mine = r.stamped.filter(([aid, l]) => aid === id && 'vs.err-relayed' in l);
-    assert.deepEqual(mine.map(([, l]) => l['vs.err-relayed']), [''], `${id}: one clear, no new stamp`);
-  }
+// rn-34151678335c H1 / rn-611ac7156849 H1/M1/M2: a stamp belongs to one failed turn: its value is that turn's id (the owner side hides
+// the error only while the agent's errorTurnId equals it). No clear write is needed, so none can fail open; no turn id = no stamp.
+test('idea-3140 Q1: the relay stamps the failed turn id; a prior stamp is re-stamped with the new turn, never kept as-is', async () => {
+  const stale = { 'vs.err-relayed': 't0' };
   const ok = await failRun('rn-w-restamp-ok', { message: 'tool exploded: third', labels: stale });
   const seq = ok.stamped.filter(([aid, l]) => aid === 'rn-w-restamp-ok' && 'vs.err-relayed' in l).map(([, l]) => l['vs.err-relayed']);
-  assert.equal(seq.length, 2, JSON.stringify(seq));
-  assert.equal(seq[0], '', 'cleared first');
-  assert.ok(seq[1] && seq[1] !== stale['vs.err-relayed'], 'then stamped for this failure');
+  assert.deepEqual(seq, ['t1'], 'one write: this failed turn');
+  for (const [id, opts] of [['rn-w-restamp-bad', { breakLog: true }], ['rn-w-restamp-nolead', { withLead: false }]]) {
+    const r = await failRun(id, { message: 'tool exploded: again', labels: stale, ...opts });
+    assert.equal(r.stamped.some(([aid, l]) => aid === id && l['vs.err-relayed'] === 't1'), false, `${id}: unrelayed turn never stamped`);
+  }
+});
+
+test('idea-3140 Q1: a failed turn with no turn id is not stamped (owner row stays)', async () => {
+  const r = await failRun('rn-w-noturn', { message: 'tool exploded: anon', turnId: null });
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
+  assert.equal(failEntries('rn-w-noturn').length, 0);
+});
+
+test('idea-3140 Q1 (rn-611ac7156849 H1): a quota failure relays nothing and writes no stamp (its new turn id leaves an old stamp inert)', async () => {
+  const quotaExhausted = { provider: 'claude', pool: 'claude', family: 'claude', resetAt: null, taskBoundaryFallbackEligible: true };
+  const r = await failRun('rn-w-quota', { message: 'usage limit reached', labels: { 'vs.err-relayed': 't0' }, error: { quotaExhausted } });
+  assert.equal(failEntries('rn-w-quota').length, 0);
+  assert.equal(r.stamped.some(([, l]) => 'vs.err-relayed' in l), false);
 });
 
 test('idea-3140 Q1: A4 transient retry does not relay or stamp', async () => {

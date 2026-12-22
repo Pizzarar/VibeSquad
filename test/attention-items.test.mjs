@@ -247,7 +247,7 @@ test("idea-3140 Q1: a worker error routes to a live lead, not Needs you; no live
   const team = { id: "p", name: "P", lanes: [{ id: "ln" }, { id: "other" }, { id: "hh", hidden: true }] };
   const mk = (id, kind, laneId, extra = {}) => ({ ...member(agent(id, { status: "error", ...extra })), kind, team, laneId });
   const okLead = (id, laneId, extra = {}) => ({ ...member(agent(id, { status: "idle", ...extra })), kind: "lead", team, laneId });
-  const w = mk("w", "worker", "ln", { labels: { "vs.err-relayed": "2026-11-15T11:00:00Z" } });
+  const w = mk("w", "worker", "ln", { errorTurnId: "41", labels: { "vs.err-relayed": "41" } });
   // live lead: worker error stays off the list and the count (badges and rows agree)
   assert.deepEqual(attentionItems([w, okLead("l", "ln")], NOW).map((i) => i.id), []);
   assert.equal(needsYouCount([w, okLead("l", "ln")], NOW), 0);
@@ -279,4 +279,21 @@ test("idea-3140 Q1: a worker error routes to a live lead, not Needs you; no live
   assert.deepEqual([w].filter(countsAsNeedsYou).length, 1); // bare .filter callback (index as 2nd arg): no peers, counted
   // hidden-lane rule still wins over "no lead"
   assert.deepEqual(attentionItems([mk("hw", "worker", "hh")], NOW).map((i) => i.id), []);
+});
+
+// rn-611ac7156849 H1/M1/M2: the relay stamp names the failed turn it delivered (runner turn_ended id). A later failed turn (quota,
+// an A4 retry window, any failure after a clear that did not land) has a new errorTurnId, so the old stamp no longer hides it.
+test("idea-3140 Q1: a vs.err-relayed stamp hides only the failed turn it names; a later or unknown failed turn shows", () => {
+  resetAttentionLocal();
+  const team = { id: "p", name: "P", lanes: [{ id: "ln" }] };
+  const lead = { ...member(agent("l", { status: "idle" })), kind: "lead", team, laneId: "ln" };
+  const w = (errorTurnId, stamp) => ({ ...member(agent("w", { status: "error", ...(errorTurnId ? { errorTurnId } : {}), labels: stamp ? { "vs.err-relayed": stamp } : {} })), kind: "worker", team, laneId: "ln" });
+  const ids = (m) => attentionItems([m, lead], NOW).map((i) => i.id);
+  assert.deepEqual(ids(w("41", "41")), [], "same turn: the lead has it");
+  assert.deepEqual(ids(w("57", "41")), ["w"], "H1: a later (quota / unrelayed) failed turn keeps the old stamp -> owner row");
+  assert.deepEqual(ids(w(undefined, "41")), ["w"], "no errorTurnId (non-runner backend, not yet ended): fail closed");
+  assert.deepEqual(ids(w("41", "2026-12-21T09:00:00.000Z")), ["w"], "legacy timestamp stamp from an earlier build never matches");
+  assert.deepEqual(ids(w("", "")), ["w"], "empty stamp and turn never match");
+  assert.equal(countsAsNeedsYou(w("57", "41"), [w("57", "41"), lead]), true, "badge counts agree with the list");
+  assert.equal(countsAsNeedsYou(w("41", "41"), [w("41", "41"), lead]), false);
 });

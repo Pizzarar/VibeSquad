@@ -13,7 +13,7 @@ const P = "site";
 const team = { id: P, lanes: [{ id: "a" }] };
 const agent = (id, over = {}) => ({ id, status: "idle", title: `T-${id}`, createdAt: "2026-12-21T10:00:00Z", labels: {}, ...over });
 const errTone = { tone: "error", reason: "turn failed" };
-const worker = (relayed) => ({ agent: agent("w", { status: "error", labels: relayed ? { "vs.err-relayed": "2026-12-21T11:00:00Z" } : {}, attentionTimestamp: "2026-12-21T11:00:00Z" }), kind: "worker", agentType: "implement", attention: errTone, team, laneId: "a" });
+const worker = (relayed) => ({ agent: agent("w", { status: "error", errorTurnId: "41", labels: relayed ? { "vs.err-relayed": "41" } : {}, attentionTimestamp: "2026-12-21T11:00:00Z" }), kind: "worker", agentType: "implement", attention: errTone, team, laneId: "a" });
 const lead = { agent: agent("l"), kind: "lead", agentType: "lead", attention: null, team, laneId: "a" };
 const view = (members) => ({ team, lanes: [{ lane: { id: "a", name: "a" }, members }] });
 const board = (members) => buildTimelineBoard({ status: { projects: {}, work: [] }, projectId: P, pending: [], views: [view(members)] });

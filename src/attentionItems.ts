@@ -140,7 +140,10 @@ export function hasLiveLead(m: Member, peers: readonly Member[]): boolean {
  */
 export function errorRoutedToLead(m: Member, peers: readonly Member[]): boolean {
   const labels = (m.agent.labels ?? {}) as Record<string, string>;
-  return m.kind === "worker" && kindOfAttention(m) === "error" && !!labels["vs.err-relayed"] && hasLiveLead(m, peers);
+  // rn-611ac7156849 H1/M1/M2: the stamp names the failed turn it relayed; a different (later) failed turn is not delivered.
+  const stamp = labels["vs.err-relayed"];
+  const turn = (m.agent as { errorTurnId?: string }).errorTurnId;
+  return m.kind === "worker" && kindOfAttention(m) === "error" && !!stamp && !!turn && stamp === turn && hasLiveLead(m, peers);
 }
 
 export function attentionItems(members: Member[], now?: number, peers: readonly Member[] = members): AttentionItem[] {

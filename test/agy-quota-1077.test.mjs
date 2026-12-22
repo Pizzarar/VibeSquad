@@ -379,3 +379,73 @@ test("1080-L2: a read-only agy-claude worker that hit the quota mid-turn is resp
   assert.equal((await respawn("rn-1080c", [AGY_CLAUDE_FAMILY], shell)).length, 0, "a shell call may have changed files: the lead decides");
   assert.ok(teamLog().some((e) => e.type === "metric" && /result=skipped reason=tool-edits\(npm test\) agent=rn-1080c /.test(e.text)));
 });
+
+// idea-3140 Q1 (rn-611ac7156849 H1/M1/M2): the shown "error" names its failed turn (errorTurnId = the turn_ended id). The relay stamp
+// carries that id, so a later quota failure (no relay, no stamp write) shows a NEW errorTurnId and the old stamp cannot hide it.
+test("3140-Q1: errorTurnId follows each failed turn (a later quota turn gets a new id), cleared when a turn runs", async () => {
+  writeCaps({});
+  const ts = Date.now();
+  const agent = { id: "rn-q3140", provider: "antigravity-cli", model: "claude-sonnet-5-5-medium", status: "idle", cwd: CWD, labels: { role: "worker" } };
+  const first = [
+    { seq: 0, ts, type: "created", provider: agent.provider, model: agent.model },
+    { seq: 1, ts, type: "input", text: "go" },
+    { seq: 2, ts, type: "status", status: "running" },
+    { seq: 3, ts, type: "error", message: "tool exploded: boom" },
+    { seq: 4, ts, type: "status", status: "idle" },
+  ];
+  const second = quotaLog(agent.provider, agent.model, ts).slice(1).map((e) => ({ ...e, seq: e.seq + 10 }));
+  const ev = await backendEvents([...first, ...second], agent);
+  const ended = ev.filter((e) => e.kind === "turn_ended");
+  assert.equal(ended.length, 2);
+  assert.equal(ended[0].turnId, "4");
+  assert.equal(ended[0].agent.status, "error");
+  assert.equal(ended[0].agent.errorTurnId, "4", "the stamp the relay writes for turn 1");
+  const running = ev.filter((e) => e.kind === "agent" && e.agent.status === "running");
+  assert.ok(running.length && running.every((e) => e.agent.errorTurnId === undefined), "a running turn carries no errorTurnId");
+  assert.equal(ended[1].outcome.kind, "failed");
+  assert.equal(ended[1].agent.errorTurnId, ended[1].turnId);
+  assert.notEqual(ended[1].agent.errorTurnId, "4", "the quota turn is a different failure: a turn-1 stamp no longer matches");
+});
+
+test("3140-Q1: reduceTurn (pure): exit mid-turn names the failed turn; a resume clears it; completed sets none", () => {
+  const t = { status: "idle", errored: false };
+  reduceTurn(t, { type: "input" });
+  reduceTurn(t, { type: "status", status: "running" });
+  assert.equal(reduceTurn(t, { type: "exit", code: 1, error: "died", seq: 7 }).turnId, "7");
+  assert.equal(t.failedTurn, "7");
+  reduceTurn(t, { type: "status", status: "idle", resume: true });
+  assert.equal(t.failedTurn, undefined, "resume clears it with errored");
+  const c = { status: "idle", errored: false };
+  reduceTurn(c, { type: "input" });
+  reduceTurn(c, { type: "status", status: "running" });
+  assert.equal(reduceTurn(c, { type: "status", status: "idle", seq: 3 }).outcome.kind, "completed");
+  assert.equal(c.failedTurn, undefined);
+});
+
+test("3140-Q1: overlay() names the failed turn; no failed turn_ended = no field", () => {
+  const b = Object.create(RunnerBackend.prototype);
+  Object.defineProperty(b, "live", { value: { turn: new Map([["a", { status: "idle", errored: true, failedTurn: "9" }], ["b", { status: "idle", errored: true }]]) } });
+  assert.equal(b.overlay({ id: "a", status: "idle" }).errorTurnId, "9");
+  assert.equal(b.overlay({ id: "b", status: "idle" }).errorTurnId, undefined, "errored without a turn_ended: fail closed");
+  assert.equal(b.overlay({ id: "a", status: "running" }).errorTurnId, undefined);
+});
+
+test("3140-Q1: restart baseline (scanTail) keeps a failed last turn's error and errorTurnId; a later good turn clears it", async () => {
+  const { scanTail } = rb;
+  const ts = Date.now();
+  const failed = [
+    { seq: 0, ts, type: "created" }, { seq: 1, ts, type: "input" }, { seq: 2, ts, type: "status", status: "running" }, { seq: 3, ts, type: "status", status: "idle" },
+    { seq: 4, ts, type: "input" }, { seq: 5, ts, type: "status", status: "running" }, { seq: 6, ts, type: "error", message: "boom" }, { seq: 7, ts, type: "status", status: "idle" },
+    { seq: 8, ts, type: "status", status: "parked" },
+  ];
+  const f = path.join(tmp(), "a.jsonl");
+  writeFileSync(f, failed.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  const r = await scanTail(f);
+  assert.equal(r.t.errored, true, "the failed last turn survives the restart");
+  assert.equal(r.t.failedTurn, "7", "same id the relay stamped live");
+  const good = [...failed, { seq: 9, ts, type: "input" }, { seq: 10, ts, type: "status", status: "running" }, { seq: 11, ts, type: "status", status: "idle" }];
+  writeFileSync(f, good.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  const g = await scanTail(f);
+  assert.equal(g.t.errored, false);
+  assert.equal(g.t.failedTurn, undefined);
+});
