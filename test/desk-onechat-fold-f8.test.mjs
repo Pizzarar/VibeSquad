@@ -29,7 +29,10 @@ async function open({ openPage, baseUrl }, { fold, f0, shell = "v2", theme = "da
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
       ${fold ? `localStorage.setItem("vs.onechat.fold.f8", ${JSON.stringify(fold)});` : ""}
       ${f0 ? `localStorage.setItem("vs.onechat.fold.f0", ${JSON.stringify(f0)});` : ""}`,
-    routes: (ctx) => ctx.route("**/__vibesquad/council/**", (route) => {
+    routes: async (ctx) => {
+      // An explicit hub RiffBot lane, so the phone's RiffBot tab opens the demo RiffBot.
+      if (width < 500) await ctx.route("**/api/teams", (route) => route.fulfill({ json: { teams: [{ id: "vibesquad", name: "VibeSquad", color: "#b07cf5", paths: ["VibeSquad"], lanes: [{ id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] }, { id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"] }] }] } }));
+      await ctx.route("**/__vibesquad/council/**", (route) => {
       const path = new URL(route.request().url()).pathname;
       if (path.endsWith("/seats")) return route.fulfill({ json: { ok: true, seats: SEATS, preamble: "", limits: { maxPacketChars: 16000, maxOutputChars: 2500, maxQuestionChars: 2000 } } });
       if (path.endsWith("/asks")) return route.fulfill({ json: { ok: true, asks: [] } });
@@ -37,7 +40,8 @@ async function open({ openPage, baseUrl }, { fold, f0, shell = "v2", theme = "da
       posts.push(body);
       if (world.http !== 200) return route.fulfill({ status: world.http, json: { ok: false, error: "busy" } });
       return route.fulfill({ json: { ok: world.status === "ok", ask: { askId: `ask-${posts.length}`, agentId: body.agentId, guest: { ...body.guest, family: "claude", label: "Claude Sonnet 5.5" }, question: body.question, status: world.status, text: "Yes.", ts: new Date().toISOString() } } });
-    }),
+      });
+    },
   });
   const modal = page.getByTestId("council-ask-modal");
   const box = page.locator("#shell-v2-overlord-chat .composer-row textarea");
