@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName } from '../runner/adapters/acp.mjs';
+import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
 import { isReviewProfile, isReviewWorkerEnv, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
 
 function makeTempDir(t, prefix = 'vs-acp-review-policy-') {
@@ -520,4 +520,31 @@ test('a cancelled turn with no refusal is not re-prompted', async (t) => {
   assert.equal(r.prompts.length, 1);
   assert.equal(r.turnDones[0].stopReason, 'cancelled');
   assert.equal(r.turnDones[0].note, undefined);
+});
+
+// idea-3372 follow-up: Grok's own context compaction asks to Write under ~/.grok/agent-host/.../agent-transcripts/ (rn-da941d89070f seq 3196).
+const WRITE_REQ = { toolCall: { toolCallId: 'w1', kind: 'edit', title: 'Write `/h/.grok/agent-host/projects/p/agent-transcripts/s/compaction/segment_000.md`' } };
+const writeRun = (t, o) => runAcpPermissions(t, { provider: 'grok', requests: [WRITE_REQ], requestsEveryPrompt: false, ...o });
+
+test('refusalReprompt for a non-shell tool names the tool and path, forbids retry and sub-agents', () => {
+  const text = refusalReprompt(refusedToolName('Write `/x/segment_000.md`', 'edit'), 'refused a `edit` tool request', 'edit');
+  assert.match(text, /^The tool edit request Write `\/x\/segment_000\.md` was refused by the read-only policy: /);
+  assert.match(text, /do not retry it and do not start sub-agents/);
+  assert.match(text, /end with your verdict line\.$/);
+});
+
+test('cancel after a refused edit/Write re-prompts and reaches end_turn; the Write stays refused', async (t) => {
+  const r = await writeRun(t, { stopReasons: ['cancelled', 'end_turn'] });
+  assert.equal(r.prompts.length, 2);
+  assert.match(r.prompts[1], /^The tool edit request Write `.*segment_000\.md` was refused by the read-only policy: .*sub-agents.*verdict line\.$/);
+  assert.equal(r.turnDones.length, 1);
+  assert.equal(r.turnDones[0].stopReason, 'end_turn');
+  assert.equal(r.turnDones[0].cancelledByRefusedCommand, undefined);
+});
+
+test('a refused edit that keeps cancelling stops at the cap with a tool note', async (t) => {
+  const r = await writeRun(t, { stopReasons: ['cancelled'], requestsEveryPrompt: true });
+  assert.equal(r.prompts.length, 1 + MAX_REFUSAL_REPROMPTS);
+  assert.equal(r.turnDones[0].stopReason, 'cancelled');
+  assert.match(r.turnDones[0].note, /^cancelled by refused tool: edit request Write `/);
 });
