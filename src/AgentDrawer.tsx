@@ -182,7 +182,11 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     : null;
   const setStagedSwitch = (t: ProviderSwitchTarget | null) => {
     if (t) stagedSwitchByAgent.set(agent.id, t);
-    else stagedSwitchByAgent.delete(agent.id);
+    else {
+      stagedSwitchByAgent.delete(agent.id);
+      const failed = oneChatSwapFor(agent); // cancelling the switch also drops its failed attempt and Retry
+      if (failed?.fromDraft) dismissOneChatSwap(failed.key);
+    }
     setStagedSwitchState(t);
   };
   const [draft, setDraft, clearDraft] = useDraft(`${agent.id}:draft`);
@@ -527,9 +531,11 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const retrySwap = () => {
     if (!swap) return;
     if (swap.successorId || !stagedSwitch) { retryOneChatSwap(swap.key); return; }
-    const empty = !draft.trim() && !atts.items.length && !ctxSrc.items.length;
-    void sendWithBehavior("steer", empty ? "" : undefined);
+    void sendWithBehavior("steer", composerEmpty ? "" : undefined);
   };
+  const composerEmpty = !draft.trim() && !atts.items.length && !ctxSrc.items.length;
+  // The failed attempt's message is gone (deleted, or its staged switch is): nothing left to retry.
+  const canRetrySwap = !!swap && (!!swap.successorId || !swap.fromDraft || (!!stagedSwitch && !composerEmpty));
   const swapRetryBlocked = swap?.successorId ? null : stagedSwapBlocked ?? swapBlocked;
 
   const sendQueuedNow = async () => {
@@ -813,9 +819,9 @@ ${draft}`);
       {swap?.phase === "failed" && (
         <div className="send-error" role="alert" data-testid="one-chat-swap-error">
           Switch failed: {swap.error}
-          <button className="btn small" data-testid="one-chat-swap-retry" style={{ marginLeft: 8 }} disabled={!!swapRetryBlocked} title={swapRetryBlocked ?? undefined} onClick={retrySwap}>
+          {canRetrySwap && <button className="btn small" data-testid="one-chat-swap-retry" style={{ marginLeft: 8 }} disabled={!!swapRetryBlocked} title={swapRetryBlocked ?? undefined} onClick={retrySwap}>
             Retry
-          </button>
+          </button>}
           {!swap.successorId && <button className="btn ghost small" style={{ marginLeft: 4 }} onClick={() => dismissOneChatSwap(swap.key)}>Dismiss</button>}
         </div>
       )}

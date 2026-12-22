@@ -23,6 +23,8 @@ export type OneChatSwap = {
   error?: string;
   /** Set once the new lead exists: a retry only finishes the handoff, whatever the composer now holds. */
   successorId?: string;
+  /** Carried an owner message. Until the new lead exists that text may be edited or thrown away, so only a new send can retry it. */
+  fromDraft?: boolean;
 };
 
 const swaps = new Map<string, OneChatSwap>();
@@ -96,9 +98,10 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
 
   const spawnOnce = createSuccessorSpawn();
   const leadId = lead.agent.id;
+  const fromDraft = !!draft;
   let successorId: string | undefined;
   const run = async () => {
-    put(key, { phase: "switching", leadId, successorId });
+    put(key, { phase: "switching", leadId, successorId, fromDraft });
     try {
       // The live agent, not the one captured at the click: a turn may have started since (or before a Retry).
       const live = getPaseoState().agents.get(leadId) ?? lead.agent;
@@ -117,13 +120,13 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
         onSpawned(id) {
           successorId = id;
           moveComposer(leadId, id);
-          put(key, { phase: "switching", leadId, successorId });
+          put(key, { phase: "switching", leadId, successorId, fromDraft });
         },
       });
       moveComposer(leadId, id); // typed into the old composer before the chat moved over
       put(key, null);
     } catch (e) {
-      put(key, { phase: "failed", leadId, successorId, error: e instanceof Error ? e.message : String(e) });
+      put(key, { phase: "failed", leadId, successorId, fromDraft, error: e instanceof Error ? e.message : String(e) });
     }
   };
   retries.set(key, () => void run());
@@ -131,9 +134,11 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
   return true;
 }
 
+/** False = nothing retried. A first attempt's message is never sent again from here: start a new switch with the current one. */
 export function retryOneChatSwap(key: string): boolean {
   const retry = retries.get(key);
-  if (!retry || swaps.get(key)?.phase !== "failed") return false;
+  const swap = swaps.get(key);
+  if (!retry || swap?.phase !== "failed" || (swap.fromDraft && !swap.successorId)) return false;
   retry();
   return true;
 }

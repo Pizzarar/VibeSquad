@@ -86,6 +86,8 @@ test("swap starts from idle only, with a reason", async () => {
   assert.equal(M.swapBlockedReason({ status: "idle" }, 0), null);
   assert.match(M.swapBlockedReason({ status: "running" }, 0), /current turn/);
   assert.match(M.swapBlockedReason({ status: "initializing" }, 0), /current turn/);
+  assert.match(M.swapBlockedReason({ status: "error" }, 0) ?? "", /error/); // M3: idle means idle
+  assert.match(M.swapBlockedReason({ status: "closed" }, 0) ?? "", /closed/);
   assert.match(M.swapBlockedReason({ status: "idle", pendingPermissions: [{}] }, 0), /permission/);
   assert.match(M.swapBlockedReason({ status: "idle" }, 1), /queued/);
   const f = fixture();
@@ -120,6 +122,62 @@ test("a failed spawn keeps the draft and retry starts again; a failure after spa
   assert.equal(M.startOneChatSwap({ ...f, profileName }), true);
   await tick(() => !M.oneChatSwapFor(f.agent));
   assert.equal(kinds().filter(k => k === "spawn").length, 1);
+});
+
+test("H1: Retry before spawn never reuses the first attempt's draft; a fresh send carries only the new text", async () => {
+  const f = fixture();
+  const spawn = S.spawnTeamAgent;
+  S.spawnTeamAgent = async () => { throw new Error("spawn refused"); };
+  M.startOneChatSwap({ ...f, profileName, draft: { text: "discarded words", onSpawned() {} } });
+  await tick(() => M.oneChatSwapFor(f.agent)?.phase === "failed");
+  S.spawnTeamAgent = spawn;
+  const { key } = M.oneChatSwapFor(f.agent);
+  assert.equal(M.retryOneChatSwap(key), false, "the snapshot is not retried");
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(kinds(), []);
+  assert.equal(M.startOneChatSwap({ ...f, profileName, draft: { text: "new words", onSpawned() {} } }), true);
+  await tick(() => !M.oneChatSwapFor(f.agent));
+  const prompt = S.calls.find(c => c[0] === "spawn")[1].prompt;
+  assert.match(prompt, /new words/);
+  assert.doesNotMatch(prompt, /discarded words/);
+});
+
+test("M1: an unfinished handoff blocks a fresh switch from the successor and keeps its own Retry", async () => {
+  const f = fixture();
+  const update = S.updateAgent;
+  S.updateAgent = async (id, u) => { if (id === f.worker.agent.id) throw new Error("reassign failed"); return update(id, u); };
+  M.startOneChatSwap({ ...f, profileName });
+  await tick(() => M.oneChatSwapFor(f.agent)?.phase === "failed");
+  const next = { ...f.agent, id: `new-${f.agent.id}`, labels: { ...f.agent.labels, ord: "4" } };
+  const before = M.oneChatSwapFor(next);
+  assert.match(M.unfinishedSwapReason(before), /Retry/);
+  assert.equal(M.startOneChatSwap({ view: f.view, lead: { ...f.lead, agent: next }, profileName }), false);
+  assert.equal(M.oneChatSwapFor(next), before, "the lane's Retry state is untouched");
+  assert.equal(M.oneChatSwapFor({ ...next, id: "third-lead" }), before, "whoever leads the lane now can still finish it");
+  assert.equal(kinds().filter(k => k === "spawn").length, 1);
+  S.updateAgent = update;
+  assert.equal(M.retryOneChatSwap(before.key), true);
+  await tick(() => !M.oneChatSwapFor(next));
+  assert.deepEqual(S.calls.filter(c => c[0] === "update").at(-1).slice(1), [f.worker.agent.id, { labels: { "vs.parent": next.id } }]);
+  assert.equal(M.unfinishedSwapReason(undefined), null);
+});
+
+test("M2: after a confirmed spawn, Retry needs neither the packet endpoint nor the picked profile", async () => {
+  const f = fixture();
+  const update = S.updateAgent;
+  S.updateAgent = async () => { throw new Error("retire failed"); };
+  M.startOneChatSwap({ ...f, profileName });
+  await tick(() => M.oneChatSwapFor(f.agent)?.phase === "failed");
+  S.updateAgent = update;
+  globalThis.fetch = async () => { throw new Error("packet endpoint down"); };
+  const { profiles } = M.getProfilesState();
+  const saved = profiles.splice(0);
+  try {
+    M.retryOneChatSwap(M.oneChatSwapFor(f.agent).key);
+    await tick(() => M.oneChatSwapFor(f.agent)?.phase !== "switching");
+    assert.equal(M.oneChatSwapFor(f.agent)?.error, undefined);
+  } finally { profiles.push(...saved); }
+  assert.deepEqual(kinds(), ["spawn", "update", "update", "send", "log"]);
 });
 
 test("an unavailable pick fails instead of switching to another provider", async () => {
@@ -213,14 +271,43 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
     assert.equal(await area.inputValue(), "carry on with this");
     if (process.env.VS_TEST_SHOT_DIR) await page.screenshot({ path: join(process.env.VS_TEST_SHOT_DIR, "failed-1440.png") });
 
-    await chat.getByTestId("one-chat-swap-retry").click();
+    // H1: a staged switch's Retry goes with the composer. Emptied: no Retry. Cancelled: the failure is gone too.
+    const retry = chat.getByTestId("one-chat-swap-retry");
+    await retry.waitFor();
+    await chat.getByRole("button", { name: "Dismiss" }).click();
+    const picker = page.getByTestId("drawer-provider-select");
+    const openMore = async () => { if (!await picker.isVisible()) await chat.getByTestId("composer-more-btn").click(); await picker.waitFor(); };
+    await openMore();
+    const current = await picker.inputValue();
+    const other = await picker.locator("option").evaluateAll((os, cur) => os.map(o => o.value).find(v => v && v !== cur), current);
+    const stageAndFail = async text => {
+      await openMore();
+      await picker.selectOption(other);
+      await area.fill(text);
+      await area.press("Enter");
+      await page.waitForFunction(() => globalThis.__ok);
+      await page.evaluate(() => { const no = globalThis.__no; globalThis.__ok = null; no(new Error("packet failed")); });
+      await error.waitFor();
+    };
+    await stageAndFail("discard this");
+    assert.equal(await retry.count(), 1);
+    await area.fill("");
+    assert.equal(await retry.count(), 0, "deleted draft: nothing to retry");
+    assert.equal(await error.count(), 1, "the failure is still explained");
+    await area.fill("carry on with this");
+    assert.equal(await retry.count(), 1, "Retry is back for the new text");
+    await openMore();
+    await picker.selectOption(current);
+    await error.waitFor({ state: "detached" });
+    await stageAndFail("carry on with this");
+
+    await retry.click();
     await page.waitForFunction(() => globalThis.__ok);
     assert.equal(await send.isDisabled(), true);
     await page.evaluate(() => globalThis.__ok());
     await page.waitForFunction(id => document.querySelector('[data-testid="shell-v2-right-chat-to"]')?.dataset.targetId !== id, oldId);
     await page.waitForFunction(() => document.querySelector(".shell-v2-chat-send")?.textContent === "Send");
-    assert.equal(await area.inputValue(), "carry on with this", "the draft follows the chat to the new lead");
-    assert.equal(await send.isEnabled(), true);
+    assert.equal(await area.inputValue(), "", "the sent draft went with the switch, not into the new composer");
     assert.equal(await error.count(), 0);
 
     // Classic: the same route behind its dialog, from an idle lane lead's own page.
