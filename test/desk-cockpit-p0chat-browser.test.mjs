@@ -46,7 +46,7 @@ test("right-stack Overlord composer gives the model and thinking controls room b
       assert.deepEqual(overflowing, [], `${Math.round(bounds.width)}px stack: horizontal overflow`);
     }
 
-    const toggle = stack.getByRole("button", { name: "Decisions, Bugs and Overlord" });
+    const toggle = stack.getByRole("button", { name: "Needs you, Bugs and Overlord" });
     for (const width of [1440, 2560, 1920]) {
       await page.setViewportSize({ width, height: 1080 });
       if (width === 1440) await toggle.click();

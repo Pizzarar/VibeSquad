@@ -1,4 +1,4 @@
-import { type MouseEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { withoutChatDecisionMirrors } from "./attentionItems";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -8,6 +8,9 @@ import {
   leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
+import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
+import { CockpitNeedsContext, RAIL_REVEAL_EVENT, type RailReveal } from "./shellV2CockpitNeeds";
+import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
 import type { OpenSuccessor } from "./handoffDraft";
@@ -27,8 +30,8 @@ const pendingAnswers = new Set<string>();
 const overlordPrompts = [
   ["Status", "Give me a status update."],
   ["Cut scope", "What scope could we cut?"],
-  ["What's blocked?", "What's blocked?"],
-  ["Focus on hits", "Focus on the preview hits."],
+  ["Blocked?", "What's blocked?"],
+  ["Hits", "Focus on the preview hits."],
 ] as const;
 
 function addOverlordPrompt(agentId: string, prompt: string) {
@@ -36,6 +39,7 @@ function addOverlordPrompt(agentId: string, prompt: string) {
   const draft = getDraft(key);
   setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
 }
+
 
 /** Plain clicks route in-app (keeps demo/session state and the composer); modified clicks keep the link's native behaviour. */
 function decideClick(onDecide?: () => void) {
@@ -46,74 +50,165 @@ function decideClick(onDecide?: () => void) {
   } : undefined;
 }
 
-function DecisionRow({ item, onDecide }: { item: DecisionItem; onDecide?: () => void }) {
+/** Scrolls an opened row's title to the top of the Needs you list, so its first action is in view. */
+function scrollRowIntoList(row: HTMLElement | null) {
+  const list = row?.closest<HTMLElement>(".shell-v2-right-disclosure-body");
+  if (!row || !list) return;
+  list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+}
+
+/** Rows with answers tell the stack when they are open, so Bugs hits and the chat floor can give way to them. */
+const OpenRowsContext = createContext<(id: string, open: boolean) => void>(() => {});
+
+/** Fold state for one Needs you row: opens on first render when it is the only one, and when the rail reveals it (a Build or Direction link). */
+function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undefined) {
+  const [folded, setFolded] = useState(!defaultOpen);
+  const row = useRef<HTMLLIElement>(null);
+  const seen = useRef(0);
+  const noteOpen = useContext(OpenRowsContext);
+  useLayoutEffect(() => {
+    if (!folded) scrollRowIntoList(row.current);
+  }, [folded]);
+  useEffect(() => {
+    noteOpen(id, !folded);
+    return () => noteOpen(id, false);
+  }, [id, folded, noteOpen]);
+  useEffect(() => {
+    if (!reveal || reveal.id !== id || reveal.n === seen.current) return;
+    seen.current = reveal.n;
+    setFolded(false);
+    scrollRowIntoList(row.current);
+    row.current?.querySelector<HTMLElement>(".shell-v2-right-fold, .shell-v2-right-need-open")?.focus({ preventScroll: true });
+  }, [reveal, id]);
+  return { folded, setFolded, row };
+}
+
+function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; onDecide?: () => void }) {
+  const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
+  const [reply, setReply] = useState("");
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const restoreFocus = useRef<HTMLElement | null>(null);
   const hasChoices = hasDecisionOptions(item);
-  const alts = hasChoices ? item.alts ?? [] : [];
+  // Hide blank options but keep each one's ORIGINAL index: the server resolves `alt:N` against the unfiltered array.
+  const alts = hasChoices ? (item.alts ?? []).map((alt, index) => ({ alt, index })).filter(o => o.alt.trim()) : [];
   const letteredLean = resolveLeanAlt(item);
   const trimmedLean = item.lean?.trim();
-  const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : alts.findIndex(alt => alt.trim() === trimmedLean);
+  const leanAlt = letteredLean >= 0 || !trimmedLean ? letteredLean : (alts.find(o => o.alt.trim() === trimmedLean)?.index ?? -1);
   const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? trimmedLean : undefined;
   const lean = leanAlt < 0 ? explicitLean : undefined;
+  // A free-text decision (no options) takes its answer here: the rail is the one place to answer.
+  const freeText = !lean && alts.length === 0 && classifyDecisionRow(item) !== "action" && !item.action && !item.cardType;
 
-  async function choose(choice: StagedChoice, label: string) {
+  // A decision with suggested options also takes a custom answer (Direction's reply box moved here): kind "answer" only; yes/no keeps its buttons.
+  const replyable = freeText || (hasChoices && classifyDecisionRow(item) === "answer" && !item.action && !item.cardType);
+
+  async function choose(choice: StagedChoice, label: string): Promise<boolean> {
     const proposal = applyProposalIn(label);
     if (proposal) {
       setProposalId(proposal);
-      return;
+      return false;
     }
-    if (pendingAnswers.has(item.id)) return;
+    if (pendingAnswers.has(item.id)) return false;
     pendingAnswers.add(item.id);
+    const active = document.activeElement;
+    restoreFocus.current = active instanceof HTMLElement && row.current?.contains(active) ? active : null;
     setSending(true);
     setError("");
     try {
       const answer = buildAnswerBatch([item], { [item.id]: choice });
       const response = await dispatchAnswerBatch(answer);
-      setError(rightStackAnswerError(item.id, response) ?? "");
+      const failure = rightStackAnswerError(item.id, response);
+      setError(failure ?? "");
+      return !failure;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not send the decision.");
+      return false;
     } finally {
       pendingAnswers.delete(item.id);
       setSending(false);
     }
   }
 
+  // A failed send disables the focused control; once it is enabled again, focus returns to the textarea (free text) or the answer that was tried.
+  useEffect(() => {
+    if (sending || !error) return;
+    const target = textarea.current ?? restoreFocus.current;
+    restoreFocus.current = null;
+    if (target?.isConnected && !target.hasAttribute("disabled")) target.focus({ preventScroll: true });
+  }, [sending, error]);
+
   return (
-    <li className="shell-v2-right-decision" aria-busy={sending}>
-      <h3>{item.ask}</h3>
-      <p className="shell-v2-right-reason">{item.decides || item.lane || item.squadName || item.squad}</p>
+    <li ref={row} className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined} data-need-id={item.id}>
+      <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} title={item.ask} onClick={() => setFolded(value => !value)}>
+        <span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{item.ask}</span></button></h3>
+      <p className="shell-v2-right-reason" title={item.decides || undefined}>{item.decides || item.lane || item.squadName || item.squad}</p>
       <GrantOverrideButton item={item} className="boring-decision-choice is-grant" />
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
-        {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending}
+        {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending} title={lean}
           onClick={() => void choose(leanStage(item), lean)}>{lean}</button>}
-        {alts.map((alt, index) => (
+        {alts.map(({ alt, index }) => (
           <button key={index} type="button" className={index === leanAlt ? "boring-decision-choice is-lean suggested" : "boring-decision-choice"}
-            disabled={sending} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
+            disabled={sending} title={alt} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
         ))}
         {explicitLean && classifyDecisionRow(item) === "yesno" && (
           <button type="button" className="boring-decision-choice is-not" disabled={sending}
-            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts })}</button>
+            onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts: alts.map(o => o.alt) })}</button>
         )}
-        {!lean && alts.length === 0 && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
+        {!lean && alts.length === 0 && !freeText && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
       </div>
-      {proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
+      {replyable && !folded && <form className="shell-v2-right-reply" onSubmit={event => {
+        event.preventDefault();
+        const text = reply.trim();
+        if (text && !sending) void choose({ choice: "reply", text }, "").then(ok => { if (ok) setReply(""); });
+      }}>
+        <textarea ref={textarea} aria-label={`Answer: ${item.ask}`} rows={2} value={reply} disabled={sending} placeholder="Type your answer"
+          onChange={event => setReply(event.target.value)} />
+        <button type="submit" disabled={sending || !reply.trim()}>Send</button>
+      </form>}
+      {!folded && proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
         onDismiss={() => setProposalId(null)} />}
-      {error && <p role="alert" className="shell-v2-right-error">{error}</p>}
+      {!folded && error && <p role="alert" className="shell-v2-right-error">{error}</p>}
     </li>
   );
 }
 
-function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; openBugs: ReactNode }) {
+function ExtraNeedRow({ need, reveal, onOpen }: { need: BuildNeed; reveal?: RailReveal; onOpen: () => void }) {
+  const { row } = useRailRow(need.id, false, reveal);
+  return <li ref={row} className="shell-v2-right-decision shell-v2-right-need" data-testid="needs-you-other" data-need-id={need.id}>
+    <button type="button" className="shell-v2-right-need-open" title={`${need.laneName} · ${need.title} — open Decide`} onClick={onOpen}>
+      <strong>{need.title}</strong>
+      <span>{need.laneName} · {need.reason}</span>
+      <span className="shell-v2-right-need-go">Decide <span aria-hidden="true">→</span></span>
+    </button>
+  </li>;
+}
+
+/** A chat decision as a one-line row in Needs you; its card (answer, alternatives, reply, dismiss) opens in place. */
+function RailChatDecision({ offer, defaultOpen, reveal, children }: { offer: ChatDecisionState; defaultOpen: boolean; reveal?: RailReveal; children: ReactNode }) {
+  const { folded, setFolded, row } = useRailRow(offer.id, defaultOpen, reveal);
+  const bodyId = useId();
+  return <li ref={row} className="shell-v2-right-decision shell-v2-right-chat-decision" data-testid="needs-you-chat-decision" data-folded={folded || undefined} data-need-id={offer.id}>
+    <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} aria-controls={bodyId} title={offer.summary}
+      onClick={() => setFolded(value => !value)}><span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{offer.summary}</span></button></h3>
+    <div id={bodyId} className="shell-v2-right-chat-decision-body" hidden={folded}>{children}</div>
+  </li>;
+}
+
+function BugsHitsPanel({ projectId, openBugs, decisionOpen }: { projectId: string | null; openBugs: ReactNode; decisionOpen: boolean }) {
   const bugsId = useId();
   const [open, setOpen] = useState<boolean>();
+  // While a decision is open the panel is its one-line header unless the owner opens it; the owner's own choice (`open`) returns afterwards.
+  const [peek, setPeek] = useState<boolean>();
   const [data, setData] = useState<BugsHits | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
   function retry() {
-    setOpen(true);
+    // During a peek only the temporary peek opens: the owner's own closed/open choice stays.
+    if (decisionOpen) setPeek(true); else setOpen(true);
     setFailed(false);
     setAttempt(value => value + 1);
   }
@@ -142,13 +237,16 @@ function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; open
     };
   }, [projectId, attempt]);
 
-  const showHits = open ?? (failed || !!data?.hits.length);
+  useEffect(() => {
+    if (!decisionOpen) setPeek(undefined);
+  }, [decisionOpen]);
+  const showHits = decisionOpen ? peek ?? false : open ?? (failed || !!data?.hits.length);
 
   return (
     <section aria-label="Bugs hits">
       <header>
         <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showHits}
-          aria-controls={bugsId} onClick={() => setOpen(!showHits)}>
+          aria-controls={bugsId} onClick={() => decisionOpen ? setPeek(!showHits) : setOpen(!showHits)}>
           <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits
         </button></h2>
         {openBugs}
@@ -223,12 +321,17 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
   const [chatDecisions, setChatDecisions] = useState<{ agentId: string; offers: ChatDecisionState[] }>();
-  const [decisionFocus, setDecisionFocus] = useState<{ agentId: string; id: string }>();
+  const { extra: extraNeeds, onOpen: openExtraNeed } = useContext(CockpitNeedsContext);
+  const [needsExpanded, setNeedsExpanded] = useState(false);
   const noteChatDecisions = useCallback((agentId: string, offers: ChatDecisionState[]) => {
     setChatDecisions({ agentId, offers });
   }, []);
   const [needsOpen, setNeedsOpen] = useState<boolean>();
+  const [reveal, setReveal] = useState<RailReveal>();
+  const [below, setBelow] = useState(0);
+  const listBody = useRef<HTMLDivElement>(null);
   const needsId = useId();
+  const toggleCountId = useId();
   const stack = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
@@ -266,9 +369,31 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // Only mirror-suppress when those chat offers are listed above; in a fallback chat they are not, so the logged entry must stay.
   const projectDecisions = rightStackDecisions(items, projectId);
   const decisions = hubFallback ? projectDecisions : withoutChatDecisionMirrors(projectDecisions, chatProjectId, chatOffers);
-  const decisionCount = openChatOffers.length + decisions.length;
+  const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
+  const extraTip = extraNeeds.length ? ` plus ${extraNeeds.length} more Needs you row${extraNeeds.length === 1 ? "" : "s"} (Build)` : "";
   const showNeeds = needsOpen ?? decisionCount > 0;
-  const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
+  const [showAll, setShowAll] = useState(false);
+  const focusNew = useRef<string | null>(null);
+  // One click reveals every decision past the limit and moves focus to the first newly shown row.
+  const revealAll = useCallback((firstNewId: string | undefined) => {
+    focusNew.current = firstNewId ?? null;
+    setShowAll(true);
+  }, []);
+  const shownDecisions = showAll ? decisions : decisions.slice(0, RIGHT_STACK_DECISION_LIMIT);
+  const moreDecisions = decisions.length - shownDecisions.length;
+  const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
+  const noteRowOpen = useCallback((id: string, isOpen: boolean) => setOpenRows(rows => {
+    if (rows.has(id) === isOpen) return rows;
+    const next = new Set(rows);
+    if (isOpen) next.add(id); else next.delete(id);
+    return next;
+  }), []);
+  // A hidden list reports nothing open: closing Needs you gives Bugs hits and the transcript their room back.
+  const decisionOpen = showNeeds && openRows.size > 0;
+  const rowIds = useRef(new Set<string>());
+  const allIds = useRef(new Set<string>());
+  allIds.current = new Set(decisions.map(d => d.id));
+  rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...extraNeeds.map(n => n.id)]);
 
   useLayoutEffect(() => {
     const cockpit = stack.current?.parentElement?.classList.contains("shell-v2-cockpit-grid");
@@ -279,6 +404,59 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     return () => media.removeEventListener("change", update);
   }, []);
 
+  // A link elsewhere (Build strip, Direction) opens the rail at one decision, also from the collapsed narrow-layout stack.
+  useEffect(() => {
+    const onReveal = (event: Event) => {
+      const detail = (event as CustomEvent<RailReveal>).detail;
+      if (!detail?.id) return;
+      setExpanded(true);
+      setNeedsOpen(true);
+      setReveal(detail);
+      // A decision past the list limit gets its row now, then opens like any other.
+      if (!rowIds.current.has(detail.id)) setShowAll(true);
+      // No row to open (a mirrored decision): land on the Needs you header instead.
+      if (!rowIds.current.has(detail.id) && !allIds.current.has(detail.id)) requestAnimationFrame(() => {
+        const header = stack.current?.querySelector<HTMLElement>('section[aria-label="Needs you"] .shell-v2-right-disclosure');
+        header?.scrollIntoView({ block: "nearest" });
+        header?.focus({ preventScroll: true });
+      });
+    };
+    window.addEventListener(RAIL_REVEAL_EVENT, onReveal);
+    return () => window.removeEventListener(RAIL_REVEAL_EVENT, onReveal);
+  }, []);
+
+  useEffect(() => {
+    const id = focusNew.current;
+    if (!id || !showAll) return;
+    focusNew.current = null;
+    const row = [...(stack.current?.querySelectorAll<HTMLElement>("[data-need-id]") ?? [])].find(el => el.dataset.needId === id);
+    scrollRowIntoList(row ?? null);
+    row?.querySelector<HTMLElement>(".shell-v2-right-fold, .shell-v2-right-need-open")?.focus({ preventScroll: true });
+  }, [showAll]);
+
+  // "+N more": the rows the list's scroll area cuts off at its lower edge.
+  useEffect(() => {
+    const body = listBody.current;
+    if (!body) return setBelow(0);
+    const count = () => {
+      const edge = body.getBoundingClientRect().bottom + 1;
+      // Rows cut off by the list edge, plus the decisions past the list limit (their "N more" link sits at the bottom).
+      const cut = [...body.querySelectorAll<HTMLElement>(":scope > ul > li")].filter(li => li.getBoundingClientRect().top >= edge).length;
+      const tail = body.querySelector<HTMLElement>(":scope > p:last-child");
+      setBelow(body.hidden ? 0 : cut + (cut > 0 || (tail && tail.getBoundingClientRect().bottom > edge) ? Math.max(0, moreDecisions) : 0));
+    };
+    count();
+    const observer = new ResizeObserver(count);
+    observer.observe(body);
+    const list = body.querySelector("ul");
+    if (list) observer.observe(list);
+    body.addEventListener("scroll", count, { passive: true });
+    return () => {
+      observer.disconnect();
+      body.removeEventListener("scroll", count);
+    };
+  }, [showPanels, showNeeds, decisionCount, canDecide, needsExpanded, moreDecisions, showAll]);
+
   useEffect(() => {
     let active = true;
     void refreshDecisions().then(() => { if (active) setReady(true); });
@@ -288,35 +466,47 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   return (
     <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
-        onClick={() => setExpanded(value => !value)}>Decisions, Bugs and Overlord</button>
-      {(showPanels || compact) && <div className="shell-v2-right-panels">
-        {showPanels && canDecide && <section aria-label="Decisions">
+        aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
+        onClick={() => setExpanded(value => !value)}>
+        <span className="shell-v2-right-toggle-chevron" aria-hidden="true" />
+        <span className="shell-v2-right-toggle-label">Needs you, Bugs and Overlord</span>
+        {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
+          {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
+      </button>
+      {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels" data-decision-open={decisionOpen || undefined}>
+        {showPanels && canDecide && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Decisions <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project. This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project. The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects. The Decide screen also counts agent alerts."}>{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project" + extraTip + ". This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project" + extraTip + ". The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects" + extraTip + ". The Decide screen also counts agent alerts."}>{decisionCount}</span>}
             </button></h2>
+            {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
+              onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}
             <a href="?view=decisions" onClick={decideClick(onDecide)}>All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
-          <div id={needsId} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
+          <div id={needsId} ref={listBody} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
             {decisionCount > 0 ? <>
               <ul aria-label="Open decisions">
-                {openChatOffers.map(offer => <li key={offer.id} className="shell-v2-right-decision">
-                  <button type="button" className="boring-decision-choice" data-testid="needs-you-chat-decision"
-                    onClick={() => {
-                      if (!overlord) return;
-                      setChatClosed(false);
-                      setDecisionFocus({ agentId: overlord.id, id: offer.id });
-                    }}>{offer.summary}</button>
-                </li>)}
-                {decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(item => <DecisionRow key={item.id} item={item} onDecide={onDecide} />)}
+                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={decisionCount === 1} reveal={reveal}>
+                  <ChatDecisionContext.Provider value={{ hasHeader: true }}>
+                    <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
+                  </ChatDecisionContext.Provider>
+                </RailChatDecision>)}
+                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} onDecide={onDecide} />)}
+                {extraNeeds.map(need => <ExtraNeedRow key={need.id} need={need} reveal={reveal} onOpen={openExtraNeed} />)}
               </ul>
-              {moreDecisions > 0 && <p><a href="?view=decisions" onClick={decideClick(onDecide)}>{moreDecisions} more</a></p>}
+              {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
+          {showNeeds && below > 0 && <button type="button" className="shell-v2-right-more-below" data-testid="needs-you-more-below"
+            onClick={() => {
+              if (moreDecisions > 0) return revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id);
+              listBody.current?.scrollBy({ top: Math.max(40, listBody.current.clientHeight - 24), behavior: "smooth" });
+            }}>
+            +{below} more <span aria-hidden="true">↓</span></button>}
         </section>}
-        {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
+        {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={decisionOpen} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
         )} />}
         <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label={overlord ? chatLabel : "Chat"}>
@@ -334,13 +524,12 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
-                  chatOnly pinDecisions compactOverlordChat compactTarget={isOverlord ? undefined : target.label}
+                  chatOnly pinDecisions compactOverlordChat decisionsInRail={!hubFallback} compactTarget={isOverlord ? undefined : target.label}
                   onSuccessor={onSuccessor ? (profileName, draft) => onSuccessor(overlord.id, profileName, draft) : undefined}
                   onChatDecisions={noteChatDecisions}
-                  decisionFocus={decisionFocus?.agentId === overlord.id ? decisionFocus : undefined}
                   composerPrompts={canDecide && (
                     <div className="shell-v2-right-prompts" role="group" aria-label={isOverlord ? "Overlord prompts" : "Chat prompts"}>
-                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label}
+                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
                         onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
                     </div>
                   )}
@@ -351,7 +540,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               <StartOverlordRecovery error={startView && overlordError?.squadId.toLowerCase() === startView.team.id.toLowerCase() ? overlordError.message : null} busy={overlordBusy} onStart={onStartOverlord && startView ? () => void onStartOverlord(startView) : undefined} />
             </div>}
         </section>
-      </div>}
+      </div></OpenRowsContext.Provider>}
     </aside>
   );
 }
