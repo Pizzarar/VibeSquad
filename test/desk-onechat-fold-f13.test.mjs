@@ -97,17 +97,17 @@ run("fold ON (default): lane and card asks are drafted with unchanged text, noth
     await ui.input.fill("  What needs review? ");
     await ui.page.screenshot({ path: join(shots, `palette-ask-1440-${theme}.png`), animations: "disabled" });
     await ui.input.press("Enter");
-    await ui.drafted("rn-garden-ovl", "What needs review?");
+    await ui.drafted("rn-garden-ovl", "[lane: Seed Catalog] What needs review?");
     await ui.page.screenshot({ path: join(shots, `one-chat-draft-1440-${theme}.png`), animations: "disabled" });
     await ui.bind("idea-17", "Catalog Labels");
     await ui.input.fill("Update the labels.");
     await ui.input.press("Enter");
-    await ui.drafted("rn-garden-ovl", "What needs review?\n[idea-17] Update the labels.");
+    await ui.drafted("rn-garden-ovl", "[lane: Seed Catalog] What needs review?\n[idea-17] Update the labels.");
     assert.deepEqual(ui.sends, [], "no direct send");
     // The owner's own Send delivers it, once, to the One Chat's recipient.
     await ui.box.press("Enter");
     await ui.page.waitForFunction(() => !document.querySelector("#shell-v2-overlord-chat .composer-row textarea").value);
-    assert.deepEqual(ui.sends, [{ to: "rn-garden-ovl", text: "What needs review?\n[idea-17] Update the labels." }]);
+    assert.deepEqual(ui.sends, [{ to: "rn-garden-ovl", text: "[lane: Seed Catalog] What needs review?\n[idea-17] Update the labels." }]);
     await ui.context.close();
   }
   cleanupShotsDir(shots);
@@ -120,7 +120,7 @@ run("fold ON: an existing draft is kept, and a folded right stack opens beside a
   await ui.bind("Catalog Buddy", "Catalog Buddy");
   await ui.input.fill("Pause for now.");
   await ui.input.press("Enter");
-  await ui.drafted("rn-garden-ovl", "Half a thought\nPause for now.");
+  await ui.drafted("rn-garden-ovl", "Half a thought\n[agent: Catalog Buddy] Pause for now.");
   assert.deepEqual(ui.sends, []);
   await ui.context.close();
 });
@@ -132,7 +132,7 @@ run("fold ON: an ask about another project opens that project's One Chat, not th
     await ui.bind("Pear Trees", "Pear Trees");
     await ui.input.fill("Prune these?");
     await ui.input.press("Enter");
-    await ui.drafted("rn-orchard-ovl", "Prune these?");
+    await ui.drafted("rn-orchard-ovl", "[lane: Pear Trees] Prune these?");
     assert.equal(await ui.page.evaluate(() => localStorage.getItem("vs.draft:rn-garden-ovl:draft")), null);
     assert.deepEqual(ui.sends, []);
     await ui.context.close();

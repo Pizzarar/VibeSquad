@@ -28,3 +28,9 @@ export function draftInOneChat(targetId: string, text: string, openProject: () =
     window.setTimeout(() => { if (shownTargetId() !== targetId) openProject(); }, 0);
   }, 0);
 }
+
+/** A draft goes to the project's Overlord, so lane, agent and project asks say what they are about. Card and plan asks already carry `[idea-N] `. */
+export function draftContextPrefix(kind: string, label: string): string {
+  const tag = kind === "lane" ? "lane" : kind === "agent" ? "agent" : kind === "team" ? "project" : "";
+  return tag && label.trim() ? `[${tag}: ${label.trim()}] ` : "";
+}
