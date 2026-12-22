@@ -7,6 +7,8 @@ import {
 } from "react";
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
+import { FeatureTimelineView } from "./FeatureTimelineView";
+import { buildFeatureTimeline, type FeatureRow } from "./featureTimelineLogic";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
@@ -589,6 +591,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const [boardFilter, setBoardFilter] = useState<BoardFilter>(null);
   // Only the selected card's key is kept; the board resolves it against what it shows now.
   const [boardPick, setBoardPick] = useState<string | null>(null);
+  const [featurePick, setFeaturePick] = useState<string | null>(null);
   const [quietOpen, setQuietOpen] = useState(() => readQuietOpen(localStorageOrNull()));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -612,6 +615,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
   }), [scheduler.status, project, pending.rows, view, previewHits.hits, overrides]);
   const board = useMemo(() => buildTimelineBoard({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [] }),
     [scheduler.status, project, pending.rows, view]);
+  const features = useMemo(() => buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
+    [scheduler.status, project, pending.rows, view, now]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -668,6 +673,13 @@ export function ShellV2Timeline({ project }: { project: string }) {
     setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
   };
   const askAboutBoard = (pick: NonNullable<BoardSelection>) => askAbout(itemContext(pick.item, pick.laneName, view?.team.name ?? project, Date.now(), gate.known));
+  const laneName = (laneId: string) => view?.team.lanes?.find(lane => same(lane.id, laneId))?.name ?? laneId;
+  const askAboutFeature = (row: FeatureRow) => askAbout([
+    `Timeline feature: ${row.name} (${view?.team.name ?? project})`,
+    `State: ${gate.known && features.known ? row.state : `last known ${row.state}`}`,
+    row.next ? `Next: ${row.next}` : "", row.reasonCode ? `Reason code: ${row.reasonCode}` : row.reason ? `Reason: ${row.reason}` : "",
+    row.ask ? `Asks the owner: ${row.ask.text}` : "", row.laneIds.length ? `Lanes: ${row.laneIds.map(id => `@${id}`).join(", ")}` : "",
+  ].filter(Boolean).join("\n"));
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
   const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
   const boardFeed = {
@@ -676,6 +688,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   };
   const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); };
   const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
+    <button type="button" aria-pressed={viewMode === "features"} onClick={() => chooseView("features")}>Features</button>
     <button type="button" aria-pressed={viewMode === "board"} onClick={() => chooseView("board")}>Board</button>
     <button type="button" aria-pressed={viewMode === "waves"} onClick={() => chooseView("waves")}>Waves</button>
   </div>;
@@ -755,6 +768,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
+    {viewMode === "features" && <>
+      <FeatureTimelineView timeline={features} live={gate.known} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
+        onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} laneName={laneName}
+        asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
+        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
+        onRetry={retryAll} />
+      {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
+    </>}
     {viewMode === "board" && <>
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}

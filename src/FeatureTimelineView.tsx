@@ -1,0 +1,299 @@
+// Feature Timeline screen (idea-3140): features and their work state, not lanes. Rendering only: the data comes from
+// buildFeatureTimeline (featureTimelineLogic.ts). Lane names appear only in the detail pane. Answers are never taken here:
+// a needs-you row jumps to the answerable copy that is already on the page (right stack or Decision desk).
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { UnknownNote } from "./WorkingSignal";
+import type { ComingRow, FeatureRow, FeatureTimeline } from "./featureTimelineLogic";
+import type { WorkState } from "./quietFold";
+import { explainCode } from "./timelineBoardLogic";
+import { dismissLocal, isLocallyHidden, subscribeAttentionLocal } from "./attentionLocal";
+import { isInboxLoadedOnce, refreshInboxCards, useInboxCards } from "./IdeaInbox";
+import { bustUrl } from "./boringBusts";
+import { openAgent } from "./panes";
+
+export type FeatureList = "now" | "needs" | "coming" | "done";
+export const FEATURE_LISTS: readonly FeatureList[] = ["now", "needs", "coming", "done"];
+const LIST_LABEL: Record<FeatureList, string> = { now: "Now", needs: "Needs you", coming: "Coming", done: "Done" };
+const STATE_LABEL: Record<WorkState, string> = { running: "Now", "needs-owner": "Needs you", errored: "Errored", idle: "Idle", done: "Done", unknown: "Status unknown" };
+const STATE_KIND: Record<WorkState, string> = { running: "run", "needs-owner": "needs", errored: "err", idle: "idle", done: "done", unknown: "unknown" };
+const SOURCE_LABEL: Record<ComingRow["source"], string> = { promise: "Promise", work: "Work", proposal: "Proposal", laneNext: "Next up" };
+
+/** Answerable copies other surfaces render on the same page, by needs-you id. Order: right stack first, then the Decision desk. */
+export function answerTargetSelectors(id: string): string[] {
+  const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, "\\$&");
+  return [`[data-need-id="${esc}"]`, `#boring-decision-card-${esc}`];
+}
+function findAnswerTarget(id: string, own: Element | null): HTMLElement | null {
+  for (const sel of answerTargetSelectors(id)) {
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>(sel))) if (!own?.contains(el) && el.isConnected) return el;
+  }
+  return null;
+}
+/** Scroll to the existing answer copy and focus its first usable control. */
+export function jumpToAnswer(id: string, own: Element | null): boolean {
+  const target = findAnswerTarget(id, own);
+  if (!target) return false;
+  target.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  const control = target.querySelector<HTMLElement>("textarea:not([disabled]), input:not([disabled]), button:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])");
+  if (control) control.focus({ preventScroll: true });
+  else { if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1"); target.focus({ preventScroll: true }); }
+  return true;
+}
+
+/** Which ask ids have an answerable copy on the page right now; re-checked whenever the page changes. */
+function useAnswerTargets(ids: readonly string[], own: RefObject<HTMLElement | null>): ReadonlySet<string> {
+  const key = ids.join("\n");
+  const [present, setPresent] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    if (!ids.length || typeof document === "undefined") { setPresent(new Set()); return; }
+    let frame = 0;
+    const check = () => {
+      frame = 0;
+      const next = new Set(ids.filter(id => findAnswerTarget(id, own.current)));
+      setPresent(prev => prev.size === next.size && [...next].every(id => prev.has(id)) ? prev : next);
+    };
+    check();
+    const observer = new MutationObserver(() => { if (!frame) frame = window.requestAnimationFrame(check); });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => { observer.disconnect(); if (frame) window.cancelAnimationFrame(frame); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return present;
+}
+
+let dismissRev = 0;
+const bumpDismiss = (l: () => void) => subscribeAttentionLocal(() => { dismissRev++; l(); });
+function useDismissRev() { return useSyncExternalStore(bumpDismiss, () => dismissRev, () => 0); }
+const dismissedRow = (row: FeatureRow) => !!row.dismissAgent && row.state === "errored" && isLocallyHidden(row.dismissAgent.id, row.dismissAgent.reason);
+
+/** "1m 04s" since a tool call started; null for a missing or future time. */
+export function toolClock(since: number, now: number): string | null {
+  if (!Number.isFinite(since) || since <= 0) return null;
+  const sec = Math.max(0, Math.floor((now - since) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = String(sec % 60).padStart(2, "0");
+  return h ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m ${s}s`;
+}
+
+function Avatars({ n }: { n: number }) {
+  if (!n) return null;
+  return <span className="tl-avatars" aria-hidden="true">{Array.from({ length: Math.min(n, 3) }, (_, i) => <span className="tl-avatar" key={i}>
+    <img src={bustUrl("worker")} alt="" width={16} height={16} /><i />
+  </span>)}</span>;
+}
+
+function ReasonLine({ row, live }: { row: FeatureRow; live: boolean }) {
+  if (!row.reasonCode && !row.reason) return null;
+  const pre = live ? "" : "last known: ";
+  if (row.reasonCode) {
+    const code = row.reasonCode;
+    const rest = row.reason?.startsWith(`${code} · `) ? row.reason.slice(code.length + 3) : row.reason && row.reason !== code ? row.reason : explainCode(code);
+    return <div className="fx-next fx-reason" data-testid="fx-reason">{pre}<code>{code}</code> {rest}</div>;
+  }
+  return <div className="fx-next fx-reason" data-testid="fx-reason">{pre}{row.reason}</div>;
+}
+
+function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJump }: {
+  row: FeatureRow; live: boolean; clockNow: number; selected: boolean; onSelect: () => void; canJump: boolean; onJump: () => void;
+}) {
+  const kind = STATE_KIND[row.state];
+  const pill = !live ? row.state === "running" || row.state === "unknown" ? "Status unknown" : `last known: ${STATE_LABEL[row.state]}` : STATE_LABEL[row.state];
+  const clock = row.tool && live ? toolClock(row.tool.since, clockNow) : null;
+  const n = row.agentIds.length;
+  const agents = n ? `${n} ${n === 1 ? "agent" : "agents"}` : row.state === "running" ? "no agent confirmed" : "no agent running";
+  return <div className="fx-row" data-st={kind} data-unknown={!live || undefined} data-selected={selected || undefined} data-feature={row.key} data-testid="fx-row">
+    <span className="fx-state"><i aria-hidden="true" />{pill}</span>
+    <div className="fx-main">
+      <button type="button" className="fx-name" aria-pressed={selected} onClick={onSelect} title="Show details">{row.name}</button>
+      {row.next && <div className="fx-next"><b>Next:</b> {row.next}</div>}
+      {row.state !== "needs-owner" && <ReasonLine row={row} live={live} />}
+      {row.ask && <div className="fx-ask" data-testid="fx-ask">
+        <b>{row.ask.text}</b>
+        {canJump && row.ask.id && <button type="button" className="fx-btn pri" data-testid="fx-jump" onClick={onJump}
+          title="Scroll to the answer card on this page and focus it">Answer it ↘</button>}
+      </div>}
+      {row.state === "needs-owner" && !row.ask && <ReasonLine row={row} live={live} />}
+    </div>
+    <div className="fx-meta">
+      {clock && <span className="fx-clock" data-testid="fx-clock">{row.tool!.name} · {clock}</span>}
+      {!live && row.tool && <span className="fx-lastknown">last known: {row.tool.name}</span>}
+      {row.state === "errored" && row.dismissAgent
+        ? <button type="button" className="fx-btn" data-testid="fx-dismiss" onClick={() => dismissLocal(row.dismissAgent!.id, row.dismissAgent!.reason)}
+            title="Hide this error until it changes">Dismiss</button>
+        : <span className="fx-agents"><Avatars n={n} /> {live ? agents : `last known: ${agents}`}</span>}
+    </div>
+  </div>;
+}
+
+const QUIET_GLYPH: Record<WorkState, string> = { idle: "·", done: "✓", errored: "⚠", running: "•", "needs-owner": "!", unknown: "?" };
+
+export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, laneName, asOf, viewToggle, problems, onRetry, loading = false }: {
+  timeline: FeatureTimeline;
+  /** Scheduler snapshot fresh and runner link up. False: every count is a dash and every state is last known. */
+  live: boolean;
+  gateNote: string;
+  selectedKey: string | null;
+  onSelect: (key: string | null) => void;
+  onAsk: (row: FeatureRow) => void;
+  onOpenAgent?: (agentId: string) => void;
+  onOpenTry?: () => void;
+  laneName: (laneId: string) => string;
+  asOf?: string;
+  viewToggle?: ReactNode;
+  problems?: readonly string[];
+  onRetry?: () => void;
+  loading?: boolean;
+}) {
+  const rootRef = useRef<HTMLElement>(null);
+  const [list, setList] = useState<FeatureList>("now");
+  const [quietOpen, setQuietOpen] = useState(false);
+  useDismissRev();
+  const known = live && timeline.known;
+  const shown = timeline.shown.filter(row => !dismissedRow(row));
+  const quiet = timeline.quiet.filter(row => !dismissedRow(row));
+  const all = [...shown, ...quiet];
+  const running = shown.filter(row => row.state === "running").length;
+  // Live tool clocks tick each second, only while one is on screen and the data is live.
+  const ticking = known && shown.some(row => row.tool);
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!ticking) return;
+    setClockNow(Date.now());
+    const t = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [ticking]);
+  const askIds = useMemo(() => all.map(row => row.ask?.id).filter((id): id is string => !!id), [all.map(r => r.ask?.id ?? "").join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
+  const targets = useAnswerTargets(askIds, rootRef);
+  const selected = selectedKey ? all.find(row => row.key === selectedKey) ?? null : null;
+  useEffect(() => { if (selectedKey && !selected) onSelect(null); }, [selectedKey, selected, onSelect]);
+
+  const counts = timeline.counts;
+  // Coming: the tile counts the rows the list shows. Every count is a dash when unknown; never 0 from unknown data.
+  const tileCount = (which: FeatureList): string => {
+    if (!known) return "—";
+    if (which === "coming") return counts.coming === null ? "—" : String(timeline.coming.length);
+    const v = which === "now" ? counts.now : which === "needs" ? counts.needsYou : counts.done;
+    return v === null ? "—" : String(v);
+  };
+  const tileKeys = (e: KeyboardEvent<HTMLButtonElement>, which: FeatureList) => {
+    const i = FEATURE_LISTS.indexOf(which);
+    const next = e.key === "ArrowRight" ? FEATURE_LISTS[(i + 1) % 4] : e.key === "ArrowLeft" ? FEATURE_LISTS[(i + 3) % 4] : e.key === "Home" ? FEATURE_LISTS[0] : e.key === "End" ? FEATURE_LISTS[3] : null;
+    if (!next) return;
+    e.preventDefault();
+    rootRef.current?.querySelector<HTMLElement>(`.fx-tile[data-list="${next}"]`)?.focus();
+  };
+  const choose = (which: FeatureList) => setList(current => current === which && which !== "now" ? "now" : which);
+  const rowProps = (row: FeatureRow) => ({
+    row, live: known, clockNow, selected: selectedKey === row.key, onSelect: () => onSelect(selectedKey === row.key ? null : row.key),
+    canJump: !!row.ask?.id && targets.has(row.ask.id), onJump: () => { if (row.ask?.id) jumpToAnswer(row.ask.id, rootRef.current); },
+  });
+
+  const quietByState = (s: WorkState) => quiet.filter(row => row.state === s).length;
+  const listBody = (() => {
+    if (loading && !timeline.known) return <p className="fx-empty" role="status">Loading the timeline…</p>;
+    if (list === "coming") {
+      if (!known || counts.coming === null) return <p className="fx-empty"><UnknownNote text="Status unknown: cannot tell what is coming." testId="fx-coming-unknown" /></p>;
+      if (!timeline.coming.length) return <p className="fx-empty" role="status" data-testid="fx-coming-empty">Nothing is recorded as next yet: no promise, proposal or next-up unit is listed.</p>;
+      return <ol className="fx-coming" data-testid="fx-coming-list" aria-label="Coming, in order">
+        {timeline.coming.map((c, i) => <li key={c.key} data-await={c.awaitingOwnerOk || undefined} data-testid="fx-coming-row">
+          <span className="fx-num" aria-hidden="true">{i + 1}</span>
+          <span className="fx-cname">{c.name}</span>
+          <em className="fx-src">{SOURCE_LABEL[c.source]}</em>
+          {c.awaitingOwnerOk ? <span className="fx-await" data-testid="fx-await">waiting for your OK</span> : c.state ? <small>{c.state}</small> : null}
+        </li>)}
+      </ol>;
+    }
+    if (list === "needs" || list === "done") {
+      const rows = all.filter(row => row.state === (list === "needs" ? "needs-owner" : "done"));
+      if (!known) return <p className="fx-empty"><UnknownNote text={`Status unknown: cannot tell what ${list === "needs" ? "needs you" : "is done"}.`} /></p>;
+      if (!rows.length) return <p className="fx-empty" role="status">{list === "needs" ? "No feature is waiting on you." : "No finished feature is listed yet."}</p>;
+      const more = list === "done" && counts.done !== null && counts.done > rows.length ? counts.done - rows.length : 0;
+      return <>{rows.map(row => <FeatureRowView key={row.key} {...rowProps(row)} />)}
+        {more > 0 && <p className="fx-note">{more} more finished {more === 1 ? "item is" : "items are"} counted but not listed.</p>}</>;
+    }
+    // Now: the shown rows, then one Quiet row that folds everything else.
+    if (!timeline.known && !shown.length) return <p className="fx-empty"><UnknownNote text="Status unknown: cannot tell what is running, waiting on you or coming." testId="fx-unknown" /></p>;
+    return <>
+      <div className="fx-sec">Shown · {shown.length}</div>
+      {!shown.length && <p className="fx-empty" role="status">{known ? "Nothing is running and nothing needs you right now." : <UnknownNote text="Status unknown: nothing confirmed running." />}</p>}
+      {shown.map(row => <FeatureRowView key={row.key} {...rowProps(row)} />)}
+      {quiet.length > 0 && <>
+        <div className="fx-sec">Everything else</div>
+        <div className="fx-quiet" data-testid="fx-quiet" data-open={quietOpen || undefined}>
+          <button type="button" aria-expanded={quietOpen} aria-controls="fx-quiet-list" onClick={() => setQuietOpen(v => !v)}>
+            <span className="moon" aria-hidden="true">☾</span>
+            <span><b>Quiet ({quiet.length})</b> <span className="why">{known ? "idle, done or errored with nothing to tap · nothing needs you" : "last known · status unknown"}</span></span>
+            <span className="chev" aria-hidden="true">{quietOpen ? "▾ Hide" : "▸ Show"}</span>
+          </button>
+          {quietOpen && <>
+            <div className="fx-note fx-qsum">{[["idle", "·", "idle"], ["done", "✓", "done"], ["errored", "⚠", "errored, no action"]].map(([s, g, label]) => {
+              const n = quietByState(s as WorkState);
+              return n ? <span key={s}>{g} {label} {n}</span> : null;
+            })}{!known && <span>last known</span>}</div>
+            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key}>
+              <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key} title={[row.name, STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
+                onClick={() => onSelect(selectedKey === row.key ? null : row.key)}><i aria-hidden="true">{QUIET_GLYPH[row.state]}</i>{row.name}
+                {row.reasonCode && <code className="fx-qcode">{row.reasonCode}</code>}</button>
+            </li>)}</ul>
+          </>}
+        </div>
+      </>}
+    </>;
+  })();
+
+  const pulse = !live ? gateNote : !timeline.known ? "Status unknown" : running ? `${running} ${running === 1 ? "feature" : "features"} running` : "Nothing running";
+  return <section className="fx" ref={rootRef} aria-label="Feature timeline" data-testid="feature-timeline" data-list={list} data-qopen={quietOpen || undefined} data-unknown={!known || undefined}>
+    <header className="tl-top fx-top">
+      <span className="fx-title"><img src={bustUrl("overlord")} alt="" width={22} height={22} />Timeline</span>
+      <span className="tl-build-pulse" data-active={known ? running > 0 : undefined} data-link={!known || undefined} role="status" aria-live="polite" data-testid="fx-pulse">
+        <i aria-hidden="true" /><strong>{pulse}</strong></span>
+      <div className="tl-lenses fx-tiles" role="group" aria-label="Timeline lists">
+        {FEATURE_LISTS.map(which => <button type="button" key={which} className="tl-lens fx-tile" data-list={which} data-lens={which === "now" ? "all" : which === "coming" ? "planned" : which === "done" ? "shipped" : "needs"}
+          data-unknown={!known || undefined} aria-pressed={list === which} aria-controls="fx-list" data-testid={`fx-tile-${which}`}
+          title={which === "now" ? "Show what is running and what needs you" : list === which ? "Back to Now" : which === "done" && timeline.doneWindow ? `Show Done · counts ${timeline.doneWindow}` : `Show ${LIST_LABEL[which]}`}
+          onKeyDown={e => tileKeys(e, which)} onClick={() => choose(which)}><span>{LIST_LABEL[which]}</span><b>{tileCount(which)}</b></button>)}
+      </div>
+      {asOf && <small className="fx-asof">{asOf}</small>}
+      {viewToggle}
+    </header>
+    {problems && problems.length > 0 && <div className="tl-notice" role="alert"><span>{problems.join(" ")}</span>{onRetry && <button type="button" onClick={onRetry}>Retry</button>}</div>}
+    <div className="fx-body">
+      <div className="fx-list" id="fx-list" role="region" aria-label={`${LIST_LABEL[list]} list`} data-testid="fx-list">
+        {list !== "now" && <div className="fx-sec">{LIST_LABEL[list]}{list === "coming" ? " · in order" : ""}</div>}
+        {listBody}
+      </div>
+      {selected && <aside className="tb-detail fx-detail" aria-label="Selected feature" data-testid="fx-detail">
+        <div><strong title={selected.name}>{selected.name}</strong>
+          <span>{known ? "" : "last known, "}{STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
+          {selected.next && <p><b>Next:</b> {selected.next}</p>}
+          {(selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
+          {selected.ask && <p>Asks you: {selected.ask.text}</p>}
+          {selected.tool && <p>{known ? "Running" : "Last known tool"}: {selected.tool.name}</p>}
+          {selected.laneIds.length > 0 && <small data-testid="fx-detail-lanes">Lanes: {selected.laneIds.map(id => `${laneName(id)} (@${id})`).join(", ")}</small>}
+        </div>
+        <div className="tb-detail-actions">
+          <button type="button" className="tb-ask" onClick={() => onAsk(selected)}>Ask about this</button>
+          {onOpenAgent && selected.agentIds.slice(0, 3).map((id, i) => <button type="button" key={id} onClick={() => onOpenAgent(id)}>{selected.agentIds.length > 1 ? `Open agent ${i + 1}` : "Open agent"}</button>)}
+          {onOpenTry && <button type="button" onClick={onOpenTry}>Open in Try</button>}
+        </div>
+        <button type="button" className="tb-detail-x" onClick={() => onSelect(null)} aria-label="Close details" title="Close">×</button>
+      </aside>}
+    </div>
+    <IdeasFooter />
+  </section>;
+}
+
+/** "✦ Ideas (N)": N = ideas accepted from triage and not started (status "accepted"); parked ones are counted apart. Opens the Inbox station. */
+export function IdeasFooter({ onOpen }: { onOpen?: () => void }) {
+  const cards = useInboxCards();
+  useEffect(() => { void refreshInboxCards(); }, []);
+  const loaded = isInboxLoadedOnce() || cards.length > 0;
+  const open = cards.filter(c => c.status === "accepted").length;
+  const parked = cards.filter(c => c.status === "parked").length;
+  const go = onOpen ?? (() => openAgent("station:inbox"));
+  return <div className="fx-ideas"><button type="button" data-testid="fx-ideas" onClick={go} title="Open the Idea inbox">
+    <span className="fx-spark" aria-hidden="true">✦</span>Ideas ({loaded ? open : "—"})
+    <span>{loaded ? `· not started, open to triage in the Idea inbox${parked ? ` (${parked.toLocaleString("en-US")} more parked)` : ""}` : "· Idea inbox not loaded yet"}</span>
+  </button></div>;
+}
