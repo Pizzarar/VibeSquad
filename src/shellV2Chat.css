@@ -371,7 +371,7 @@ html[data-vibe="boring"] .drawer:has(> .decision-sticky-stack):has(.tl-pinned-to
 html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-sticky-stack) > .drawer-shell {
   flex: 1 1 calc(var(--chat-floor) + var(--chat-head));
 }
-.tl-pinned-todo-body { max-height: min(30dvh, 240px); overflow-y: auto; }
+html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-sticky-stack) .tl-pinned-todo-body { max-height: min(30dvh, 240px); overflow-y: auto; }
 
 /* Short windows: every docked decision folds to one line; opening its options shows the full card. */
 @media (max-height: 940px) {

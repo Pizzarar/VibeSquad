@@ -379,6 +379,18 @@ for (const theme of ["dark", "light"]) {
       await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, bottom: 0 } });
       await cdp.detach();
       await page.setViewportSize({ width: 1920, height: 1080 });
+      // Desk99 M1: an open Plan / Tasks list is capped only beside docked decisions.
+      const todoCap = async drawer => {
+        const todo = drawer.getByTestId("tl-pinned-todo");
+        await todo.click();
+        const cap = await todo.locator(".tl-pinned-todo-body").evaluate(el => ({
+          docked: !!el.closest(".drawer").querySelector(":scope > .decision-sticky-stack"),
+          maxHeight: getComputedStyle(el).maxHeight, overflowY: getComputedStyle(el).overflowY,
+        }));
+        await todo.click();
+        return cap;
+      };
+      assert.deepEqual(await todoCap(page.locator(".drawer:has(> .decision-sticky-stack)")), { docked: true, maxHeight: "240px", overflowY: "auto" });
       await pin.getByTestId("decision-more").click();
       await pin.getByRole("button", { name: `Skip review and apply ${NOCARD}` }).click();
       await page.waitForTimeout(300);
@@ -405,6 +417,9 @@ for (const theme of ["dark", "light"]) {
       await right.locator(card(BOTH)).getByTestId("proposal-apply-btn").waitFor();
       assert.equal(await survivorHeader.evaluate(el => el.isConnected), true, "the same drawer receives ownership");
       assert.equal(await card(BOTH).count(), 1, "the surviving drawer takes ownership");
+      for (const drawer of [left, right]) {
+        assert.deepEqual(await todoCap(drawer), { docked: false, maxHeight: "none", overflowY: "visible" }, "no docked decisions, no cap");
+      }
     });
   });
 }
