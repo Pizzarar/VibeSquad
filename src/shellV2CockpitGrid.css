@@ -26,12 +26,14 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-cockpit-grid {
   --build-quiet: #a13b28;
   --build-shipped: #167349;
 }
-.shell-v2-cockpit-grid:not([data-build]) {
-  grid-template-columns: 66px clamp(218px, 16vw, 304px) minmax(0, 1fr) 12px var(--cockpit-chat-width, 260px);
+/* Track and chat widths come from useCockpitColumns (--cockpit-*-width); the fallbacks only cover the frame before it measures.
+   The html[data-vibe] prefix outranks the older fixed 304px track rule in boringShellV2.css. */
+html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) {
+  grid-template-columns: 66px var(--cockpit-track-width, clamp(218px, 16vw, 304px)) 12px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 22vw));
   grid-template-rows: minmax(0, 1fr);
 }
 html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] {
-  grid-template-columns: 66px minmax(0, 42fr) minmax(0, 58fr);
+  grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 22vw));
   grid-template-rows: 140px minmax(0, 1fr);
 }
 .shell-v2-rail-slot {
@@ -61,11 +63,12 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { displa
 }
 .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 2; }
 .shell-v2-cockpit-center > .shell-v2-station-panel { flex: 1; margin: 0; }
-.shell-v2-chat-splitter { display: none; }
+.shell-v2-splitter { display: none; }
+.shell-v2-cockpit-grid[data-build="true"] > .shell-v2-splitter { grid-area: 2 / 3; }
 
 /* The top strip is a flow, not the old full Promise backlog. */
 .shell-v2-build-timeline {
-  grid-area: 1 / 2 / 2 / 4;
+  grid-area: 1 / 2 / 2 / 5;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -204,6 +207,8 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
 }
 .shell-v2-build-node-copy { min-width: 0; }
 .shell-v2-build-node-copy > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Gate titles often share a prefix: let the title take three lines (full text in its tooltip) so the distinguishing part shows. */
+.shell-v2-build-node-copy > strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; white-space: normal; overflow-wrap: anywhere; line-height: 1.2; }
 .shell-v2-build-node-lane { color: var(--build-tone); font-size: 10px; font-weight: 700; }
 .shell-v2-build-node-copy strong { margin-block-start: 3px; font-size: 12px; }
 .shell-v2-build-node-state { color: var(--build-tone); font-size: 10px; font-weight: 700; }
@@ -298,6 +303,23 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
 .shell-v2-build-needs > header { background: color-mix(in srgb, var(--build-gated) 11%, var(--surface-1)); }
 .shell-v2-build-needs > header h2 { color: var(--build-gated); }
 .shell-v2-build-needs > header .shell-v2-build-count { background: var(--build-gated); color: var(--surface-0); }
+.shell-v2-build-needs > .shell-v2-build-needs-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  background: color-mix(in srgb, var(--build-gated) 11%, var(--surface-1));
+  color: var(--text-1);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.shell-v2-build-needs > .shell-v2-build-needs-link .shell-v2-build-need-copy { flex: 1; min-width: 0; }
+.shell-v2-build-needs > .shell-v2-build-needs-link:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--build-gated) 18%, var(--surface-1)); }
 .shell-v2-build-needs li > button {
   display: flex;
   align-items: center;
@@ -386,9 +408,9 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
 .shell-v2-cockpit-menu button { overflow-wrap: anywhere; }
 .shell-v2-cockpit-menu-settings { display: none; }
 
-/* Build's right column is the chat slot alone. Needs-you lives on the left; Bugs and logs stay in their stations. */
+/* Build's right column is Needs you (the one Needs-you surface) over the chat; Bugs and logs stay in their stations. */
 html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack {
-  grid-area: 2 / 3;
+  grid-area: 2 / 4;
   min-width: 0;
   min-height: 0;
   max-height: none;
@@ -398,11 +420,16 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   background: transparent;
 }
 .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: none; }
+/* An open decision takes the rail's full height (beside the Build flow strip) so its reason and every answer are readable without scrolling. */
+@media (min-width: 1091px) {
+  html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"]:has(.shell-v2-right-panels[data-decision-open]) > .shell-v2-right-stack { grid-area: 1 / 4 / 3 / 5; }
+  html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"]:has(.shell-v2-right-panels[data-decision-open]) > .shell-v2-build-timeline { grid-area: 1 / 2 / 2 / 4; }
+}
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels { height: 100%; padding: 0; }
-.shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > section:not(.shell-v2-right-chat-panel) { display: none; }
+.shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > section[aria-label="Bugs hits"] { display: none; }
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel,
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
-  --cockpit-chat-type: clamp(15px, calc(12px + .22vw), 18px);
+  --cockpit-chat-type: 14px;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
@@ -422,25 +449,26 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-chat > .drawer > .composer { padding: 10px 12px 12px; }
 
 @media (min-width: 1091px) {
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter {
+  .shell-v2-cockpit-grid .shell-v2-splitter {
     display: grid;
     place-items: stretch center;
     margin-inline: -6px;
     cursor: col-resize;
     touch-action: none;
   }
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter::after {
+  .shell-v2-cockpit-grid .shell-v2-splitter::after {
     content: "";
     width: 2px;
     border-radius: 2px;
     background: var(--border);
   }
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter:is(:hover, :focus-visible, [data-dragging])::after { background: var(--focus); }
-  .shell-v2-cockpit-grid:not([data-build]) .shell-v2-chat-splitter:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+  .shell-v2-cockpit-grid .shell-v2-splitter:is(:hover, :focus-visible, [data-dragging])::after { background: var(--focus); }
+  .shell-v2-cockpit-grid .shell-v2-splitter:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
 }
 
 @media (max-width: 1090px) {
-  .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: 64px minmax(150px, 24%) minmax(0, 1fr); overflow: auto; }
+  /* Same html[data-vibe] prefix as the wide template above, or the six-column one wins at narrow widths. */
+  html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: 64px minmax(150px, 24%) minmax(0, 1fr); overflow: auto; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] {
     grid-template-columns: 64px minmax(0, 1fr);
     grid-template-rows: 140px minmax(340px, auto) auto;
@@ -450,8 +478,10 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-build-timeline { grid-area: 1 / 2; }
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 2; overflow: visible; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack { grid-area: 3 / 2; overflow: auto; }
-  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: block; font-size: 0; }
-  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle::after { content: attr(data-chat-label); font-size: 13px; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: flex; font-size: 0; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle > :is(.shell-v2-right-toggle-chevron, .shell-v2-right-toggle-count) { font-size: 13px; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle > .shell-v2-right-toggle-label { flex: 0 0 0; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle::after { content: "Needs you and " attr(data-chat-label); font-size: 13px; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-right-stack { grid-column: 2 / -1; }
   .shell-v2-cockpit-center > .shell-v2-station-panel { min-height: 55dvh; }
   /* Desk shellv2 r4 m1: the stacked page scrolls, but the chat slot stays pinned at the bottom so a composer is in view on arrival. */
@@ -460,7 +490,7 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 }
 
 @media (max-width: 767px) {
-  .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: minmax(0, 1fr); }
+  html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) { grid-template-columns: minmax(0, 1fr); }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: 140px auto auto; }
   .shell-v2-cockpit-grid > .shell-v2-rail-slot { display: none; }
   .shell-v2-cockpit-menu-settings { display: inline-block; }

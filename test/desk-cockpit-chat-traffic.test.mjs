@@ -100,7 +100,10 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     await matchingBubbles.first().waitFor();
     assert.equal(await matchingBubbles.count(), 1);
     assert.ok(await chat.getByText("I’ll review the changes.").isVisible());
-    await chat.getByTestId("decision-card-pin").getByText("Review these changes?").waitFor();
+    // L1: the chat decision lives once, as a row in the rail's Needs you (open by default when it is the only ask).
+    const needsRow = page.getByRole("region", { name: "Needs you" }).getByTestId("needs-you-chat-decision");
+    await needsRow.getByRole("button", { name: "Review these changes?" }).waitFor(); // the row title is the summary; the card shows its answers
+    await needsRow.getByTestId("decision-card-pin").waitFor();
     assert.ok(await chat.getByText("Visible timeline error").isVisible());
     const work = chat.getByRole("button", { name: "Thinking & 2 tools", exact: true });
     const thinking = chat.getByTestId("tl-reasoning-row");
