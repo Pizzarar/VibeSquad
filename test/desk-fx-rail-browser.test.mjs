@@ -142,7 +142,8 @@ test("palette drafts at 1024 with the rail collapsed and never sends", { skip, t
     await input.press("Tab");
     await input.fill("status please");
     await input.press("Enter");
-    await palette.getByText(/chat draft\. Nothing was sent/).waitFor();
+    // F13: One Chat is on screen, so the palette hands the ask to its draft and closes; Send stays explicit.
+    await palette.waitFor({ state: "hidden" });
     await page.waitForTimeout(500);
     assert.deepEqual(sends, [], "nothing posted");
   });

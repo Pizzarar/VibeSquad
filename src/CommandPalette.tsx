@@ -1215,9 +1215,9 @@ export function CommandPaletteHost(props: {
       });
       return;
     }
-    // Cockpit guard: otherwise (fold flag off, rail chat unmounted) the cockpit still never sends from the palette, it only stages a draft.
-    // The draft store is keyed by agent, so this holds even when the rail's chat is not mounted. Non-cockpit pages keep sending on Enter.
-    if (route.kind === "send" && document.querySelector(".shell-v2-cockpit-grid")) {
+    // Cockpit guard: with the fold on but no One Chat mounted yet, the cockpit still never sends from the palette, it only stages a draft.
+    // The draft store is keyed by agent. The F13 "off" flag is the explicit opt-out back to direct send, and non-cockpit pages keep sending on Enter.
+    if (route.kind === "send" && paletteFoldOn() && document.querySelector(".shell-v2-cockpit-grid")) {
       prefillOverlordChat(route.agentId, route.text);
       setQ("");
       setFeedback({ text: `Added to the ${route.recipientName} chat draft. Nothing was sent.` });

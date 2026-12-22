@@ -181,7 +181,7 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
           [/\/runner\/agents\/rn-overlord\/input/, route => { sends.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true } }); }],
         ] });
         await page.locator("#shell-v2-overlord-chat [data-target-id]").waitFor({ state: "attached" });
-        if (!cockpit) await page.evaluate(() => document.querySelector(".shell-v2-cockpit-grid")?.classList.remove("shell-v2-cockpit-grid"));
+        if (!cockpit) await page.evaluate(() => { document.querySelector(".shell-v2-cockpit-grid")?.classList.remove("shell-v2-cockpit-grid"); document.querySelector(".shell-v2-right-stack")?.classList.remove("shell-v2-right-stack"); });
         await page.keyboard.press("Control+k");
         const palette = page.getByRole("dialog", { name: "Command palette" });
         const input = palette.getByTestId("command-palette-input");
@@ -193,7 +193,9 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
         await page.waitForTimeout(600);
         if (cockpit) {
           assert.equal(sends.length, 0, "cockpit: nothing sent");
-          await palette.getByText(/chat draft\. Nothing was sent/).waitFor();
+          // F13: the ask lands in One Chat's draft and the palette closes.
+          await palette.waitFor({ state: "hidden" });
+          assert.equal(await page.locator("#shell-v2-overlord-chat .composer-row textarea").inputValue(), "[agent: Overlord] status please");
         } else {
           assert.equal(sends.length, 1, "outside the cockpit: Enter sends as before");
         }
