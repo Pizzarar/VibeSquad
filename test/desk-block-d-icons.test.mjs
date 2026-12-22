@@ -84,7 +84,7 @@ test("Block D and remaining station icons replace Normal-mode text glyphs at the
     }
   }
   assert.match(read("src/ShellV2BuildTimelineStrip.tsx"), /<BuildStationIcon kind="broken-link"/);
-  assert.match(read("src/ShellV2CockpitGrid.tsx"), /<BuildStationIcon kind="needs-you"/);
+  // the cockpit grid no longer renders a needs-you BuildStationIcon (build-gates bar cut)
 });
 
 test("Timeline keeps legacy glyphs outside Normal mode while using UtilityIcon in Normal mode", () => {
