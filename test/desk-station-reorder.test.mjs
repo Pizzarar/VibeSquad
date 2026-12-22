@@ -19,7 +19,7 @@ import {
 } from "../src/shellV2StationOrder.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-// The cockpit strip: nine primary stations (plus the Direction seam until B4), the rest behind More.
+// The cockpit strip: nine primary stations, the rest behind More.
 const FULL_ORDER = cockpitDefaultOrder(stationTabs.map(tab => tab.id));
 const { primary: DEFAULT_ORDER, more: MORE_ORDER } = splitCockpitOrder(FULL_ORDER);
 const swapped = (order, a, b) => order.map(id => id === a ? b : id === b ? a : id);
@@ -132,7 +132,7 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       if (screenshots) await page.screenshot({ path: join(screenshots, `stations-${theme}-normal-2560x1369.png`), animations: "disabled" });
 
       await page.getByRole("button", { name: "Reorder", exact: true }).click();
-      assert.equal(await strip.getByRole("button", { name: "Move Direction queue left", exact: true }).isVisible(), true);
+      assert.equal(await strip.getByRole("button", { name: "Move Usage left", exact: true }).isVisible(), true);
       assert.equal(await strip.getByRole("button", { name: "Move Timeline left", exact: true }).isDisabled(), true);
       const more = page.locator("details.shell-v2-station-more");
       await more.locator("summary").click();
@@ -147,8 +147,8 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       await more.locator("summary").click();
       if (screenshots) await page.screenshot({ path: join(screenshots, `stations-${theme}-reorder-2560x1369.png`), animations: "disabled" });
 
-      await strip.getByRole("button", { name: "Move Direction queue left", exact: true }).click();
-      const arrowOrder = swapped(FULL_ORDER, "direction", "usage");
+      await strip.getByRole("button", { name: "Move Usage left", exact: true }).click();
+      const arrowOrder = swapped(FULL_ORDER, "usage", "conference");
       assert.deepEqual(await tabOrder(strip), splitCockpitOrder(arrowOrder).primary);
       assert.deepEqual(await storedOrder(page), arrowOrder);
       assert.equal(await strip.locator("#station-tab-try").getAttribute("aria-pressed"), "true", "moving a tab does not switch stations");

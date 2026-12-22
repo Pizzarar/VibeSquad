@@ -115,18 +115,21 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
       await page.waitForFunction(() => document.activeElement?.closest('[data-need-id="blocked:gate-1"]'));
     });
 
-    await t.test("item 6: Direction shows the decision but answers in the rail", async () => {
+    await t.test("item 6 (B6): no Direction tab; the rail card answers in place and All projects still opens the Decision Desk", async () => {
       for (const viewport of [{ width: 1440, height: 900 }, { width: 840, height: 900 }]) {
         const page = await open(openPage, baseUrl, { items: mk(2), withChat: true, viewport: { width: 1440, height: 900 } });
-        await page.locator("#station-tab-direction").click();
         await page.setViewportSize(viewport);
-        const panel = page.getByTestId("shell-v2-station-panel");
-        await panel.getByText("Decision number 1: which way do we go?").first().waitFor();
-        const live = await panel.locator("[data-testid^=boring-decision-alt-], [data-testid^=boring-decision-lean-], [data-testid^=boring-decision-not-], .boring-decision-answer-row").evaluateAll(els => els.map(e => e.textContent));
-        assert.deepEqual(live, [], "no live answer buttons in Direction");
-        assert.equal(await panel.getByTestId("decision-do").count(), 0);
-        await panel.getByTestId("boring-decision-rail-link-ny-fix-1").click();
-        await page.waitForFunction(() => document.querySelector('[data-need-id="ny-fix-1"] .shell-v2-right-fold')?.getAttribute("aria-expanded") === "true");
+        assert.equal(await page.locator("#station-tab-direction").count(), 0, "Direction tab is gone from the cockpit strip");
+        const tray = page.getByTestId("shell-v2-right-stack").locator(".shell-v2-right-toggle");
+        if (viewport.width < 1000 && await tray.getAttribute("aria-expanded") !== "true") await tray.click();
+        const card = page.locator('[data-need-id="ny-fix-0"]');
+        await card.waitFor();
+        if (await card.locator(".shell-v2-right-fold").getAttribute("aria-expanded") !== "true") await card.locator(".shell-v2-right-fold").click();
+        assert.ok(await card.locator(".boring-decision-choice").count() >= 3, "the answers live on the rail card");
+        await page.getByTestId("shell-v2-right-stack").getByRole("link", { name: "All projects" }).click();
+        const desk = page.getByTestId("boring-decision-desk");
+        await desk.getByText("Decision number 0: which way do we go?").first().waitFor();
+        assert.equal(await desk.getByTestId("decision-do").count(), 0);
       }
     });
 

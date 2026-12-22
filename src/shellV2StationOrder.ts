@@ -86,19 +86,19 @@ export function clearStationOrder(storage: StationOrderStorage | null = browserS
 
 /** Cockpit strip: the default primary row, then the tabs behind "More". Non-cockpit pages keep the catalog order. */
 export const COCKPIT_PRIMARY_IDS = ["timeline", "try", "storybook", "blueprint", "darkroom", "gallery", "wireframe", "conference", "usage"] as const;
-/** Seam for B4: Direction stays in the primary row until its panel moves to cards, then delete this and its tab. */
-export const COCKPIT_SEAM_IDS = ["direction"] as const;
+/** Direction queue items are Needs-you cards in the cockpit; the tab stays only on non-cockpit pages and ?view=decisions. */
+export const COCKPIT_HIDDEN_IDS = ["direction"] as const;
 export const COCKPIT_MORE_IDS = ["release", "playtest", "sound", "inbox", "squad", "phone", "dials"] as const;
 
 export function cockpitDefaultOrder(stationIds: readonly string[]): string[] {
   const live = new Set(stationIds);
-  const named = new Set<string>([...COCKPIT_PRIMARY_IDS, ...COCKPIT_SEAM_IDS, ...COCKPIT_MORE_IDS]);
-  return [...COCKPIT_PRIMARY_IDS, ...COCKPIT_SEAM_IDS, ...COCKPIT_MORE_IDS, ...stationIds.filter(id => !named.has(id))].filter(id => live.has(id));
+  const named = new Set<string>([...COCKPIT_PRIMARY_IDS, ...COCKPIT_HIDDEN_IDS, ...COCKPIT_MORE_IDS]);
+  return [...COCKPIT_PRIMARY_IDS, ...COCKPIT_MORE_IDS, ...stationIds.filter(id => !named.has(id))].filter(id => live.has(id));
 }
 
 /** Split one order into the primary row and the More menu; each keeps its relative order. */
 export function splitCockpitOrder(order: readonly string[]): { primary: string[]; more: string[] } {
-  const primary = new Set<string>([...COCKPIT_PRIMARY_IDS, ...COCKPIT_SEAM_IDS]);
+  const primary = new Set<string>(COCKPIT_PRIMARY_IDS);
   return { primary: order.filter(id => primary.has(id)), more: order.filter(id => !primary.has(id)) };
 }
 
