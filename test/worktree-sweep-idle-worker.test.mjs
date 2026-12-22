@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
-import { idleFinishedWorker, liveAgentCwds, SWEEP_IDLE_WORKER_MS, sweepIdleWorkerMs, sweepLiveAgentCwds, throttledSweepLiveCwds } from "../server/team-worktrees.mjs";
+import { formatLandOrDrop, landOrDropReport, sweepMergedWorktrees, idleFinishedWorker, liveAgentCwds, SWEEP_IDLE_WORKER_MS, sweepIdleWorkerMs, sweepLiveAgentCwds, throttledSweepLiveCwds } from "../server/team-worktrees.mjs";
 
 const git = (args, cwd) =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000 }).trim();
@@ -204,4 +204,49 @@ test("idea-3484 auto-sweep: a worker that wakes between the snapshot and the rem
   const r = byBranch(await sweep.backlog())["u-wake"];
   assert.equal(r.reason, "live-cwd", JSON.stringify(r));
   assert.ok(existsSync(p));
+});
+
+test("idea-3484 land-or-drop: kept unmerged + dirty trees by lane with ahead / age / owner; read-only", (t) => {
+  const { sanct, repo } = fixture(t, "vs-3484c-");
+  const now = Date.now();
+  const un = addWorktree(repo, sanct, "u-un");
+  commitFile(un, "a.txt", "a");
+  commitFile(un, "b.txt", "b");
+  const dirty = addWorktree(repo, sanct, "u-dirty");
+  commitFile(dirty, "d.txt", "d");
+  merge(repo, "u-dirty");
+  writeFile(dirty, "d.txt", "changed\n");
+  const orphan = addWorktree(repo, sanct, "u-orphan");
+  commitFile(orphan, "o.txt", "o");
+  const done = addWorktree(repo, sanct, "u-done");
+  commitFile(done, "x.txt", "x");
+  merge(repo, "u-done");
+  for (const p of [un, dirty, orphan, done]) age(p);
+  const roster = [
+    agent("old-un", un, { now, ageMs: 50 * H }),
+    { ...agent("new-un", un, { now, ageMs: 9 * H }), title: "Bug9 · fix", labels: { role: "worker", profile: "Implement", lane: "bug-chaser" } },
+    { ...agent("d", dirty, { now }), archivedAt: new Date(now - 7 * H).toISOString(), labels: { role: "worker", lane: "desk" } },
+  ];
+  const report = sweepMergedWorktrees(repo, { targetRefs: ["refs/remotes/origin/master"], sanctuaryRoot: sanct, liveCwds: sweepLiveAgentCwds(roster, { now, idleMs: 6 * H }) });
+  const rep = landOrDropReport(report, roster, { now });
+  assert.equal(rep.total, 3, JSON.stringify(rep));
+  const lanes = Object.fromEntries(rep.lanes.map((l) => [l.lane, l.items]));
+  assert.deepEqual(Object.keys(lanes).sort(), ["?", "bug-chaser", "desk"]);
+  const u = lanes["bug-chaser"][0];
+  assert.equal(u.branch, "u-un");
+  assert.equal(u.reason, "unmerged");
+  assert.equal(u.ahead, 2);
+  assert.equal(u.owner.id, "new-un", "newest holder is the owner");
+  assert.ok(u.lastCommitAgeH >= 0);
+  assert.equal(lanes.desk[0].reason, "dirty");
+  assert.equal(lanes.desk[0].owner.status, "archived");
+  assert.equal(lanes["?"][0].owner, null);
+  assert.ok(!JSON.stringify(rep).includes("u-done"), "merged clean is not a keep");
+  const md = formatLandOrDrop(rep);
+  assert.match(md, /Land or drop: 3 kept/);
+  assert.match(md, /## @bug-chaser \(1\)/);
+  assert.match(md, /\| u-un \| unmerged \| 2 \|/);
+  for (const p of [un, dirty, orphan, done]) assert.ok(existsSync(p), "report removes nothing");
+  assert.equal(git(["status", "--porcelain"], dirty), "M d.txt");
+  assert.deepEqual(landOrDropReport(null, null), { total: 0, lanes: [] });
 });
