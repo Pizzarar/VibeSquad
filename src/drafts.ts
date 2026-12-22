@@ -70,6 +70,11 @@ export function markDraftTouched(key: string): void {
   touchedMem.add(key);
   try { localStorage.setItem(TOUCHED + key, "1"); } catch { /* memory copy still works */ }
 }
+/** Forget the "owner edited this" marker (after a successful send) so a later server draft can seed the room again. */
+export function clearDraftTouched(key: string): void {
+  touchedMem.delete(key);
+  try { localStorage.removeItem(TOUCHED + key); } catch { /* memory copy already cleared */ }
+}
 export function isDraftTouched(key: string): boolean {
   if (touchedMem.has(key)) return true;
   try { return localStorage.getItem(TOUCHED + key) === "1"; } catch { return false; }

@@ -143,3 +143,25 @@ test("composer keeps text and images across unmount, never shares them between r
     await bundle.close();
   }
 });
+
+test("pitch success clears the touched marker so a later server draft seeds; failure keeps text and marker", async () => {
+  const { clearDraft, clearDraftTouched, getDraft, isDraftTouched, markDraftTouched, setDraft } = await import("../src/drafts.ts");
+  const key = "conf-marker-test-room";
+  // success path: type (touched), send (clearDraft + clearDraftTouched), then another browser saves a draft.
+  markDraftTouched(key); setDraft(key, "pitch text");
+  clearDraft(key); clearDraftTouched(key);
+  assert.equal(getDraft(key), "");
+  assert.equal(isDraftTouched(key), false);
+  assert.equal(seedConferenceDraft({ local: getDraft(key), touched: isDraftTouched(key), server: "from other browser" }), "from other browser");
+  // failure path: the marker is never cleared and the text is restored.
+  const bad = "conf-marker-test-room-fail";
+  markDraftTouched(bad); setDraft(bad, "keep me");
+  clearDraft(bad); setDraft(bad, "keep me"); // pitch() restores the draft in its catch
+  assert.equal(getDraft(bad), "keep me");
+  assert.equal(isDraftTouched(bad), true);
+  // wiring: only the success branch clears the marker, after conference.pitch resolves and before the catch.
+  const body = src.slice(src.indexOf("async function pitch("), src.indexOf("function resyncRoom") );
+  const ok = body.indexOf("await conference.pitch"), clr = body.indexOf("clearDraftTouched(draftKey)"), cat = body.indexOf("} catch");
+  assert.ok(ok > 0 && clr > ok && clr < cat, "clearDraftTouched sits in the success branch");
+  assert.equal(body.match(/clearDraftTouched/g).length, 1);
+});
