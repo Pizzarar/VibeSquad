@@ -4,6 +4,8 @@ import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
 import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
+import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
+import { seedConferenceDraft } from "./conferenceDraftSeed";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -368,6 +370,88 @@ function ContextShelf({ room, locked, mutate }: {
 
 const ROUND_IMAGE_BLOCK = "Wait for the round to finish before changing images.";
 
+export const conferenceDraftKey = (roomId: string) => `conference:${roomId}:draft`;
+
+/**
+ * The Pitch form. Draft text lives in drafts.ts (keyed per room) and attached images are owned by the caller,
+ * so unmounting this (a future Conference/Overlord switcher) loses neither. Styled by .conf-composer alone:
+ * it needs no .conference ancestor.
+ */
+export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked, imgBusy, imageError, pitchError, imageBlock, onImageError, onSaveDraft, onPitch, onAddImages, onRemoveImage }: {
+  roomId: string; lineup: Seat[]; seats: TraySeat[]; pending: RoomImage[]; locked: boolean; imgBusy: boolean;
+  imageError: string; pitchError: string; imageBlock: () => string;
+  onImageError: (text: string) => void; onSaveDraft: (text: string) => void; onPitch: (text: string) => void;
+  onAddImages: (files: File[]) => void; onRemoveImage: (image: RoomImage) => void;
+}) {
+  const [message, setMessage] = useDraft(conferenceDraftKey(roomId));
+  const [dragOver, setDragOver] = useState(false);
+  const imagePicker = useRef<HTMLInputElement>(null);
+  const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const latestMessage = useRef(message);
+  latestMessage.current = message;
+  const pitchErrorId = useId();
+  useEffect(() => { if (locked) clearTimeout(draftTimer.current); }, [locked]);
+  // Unmount flushes the server-side draft the debounce hadn't sent yet.
+  useEffect(() => () => {
+    if (draftTimer.current !== undefined) { clearTimeout(draftTimer.current); onSaveDraft(latestMessage.current); }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const imagesFull = pending.length >= MAX_ROOM_IMAGES;
+  // Seats the live tray says can't read images: named before Pitch, so nobody is surprised after.
+  const blind = pending.length && seats.length
+    ? lineup.filter(seat => seats.find(t => t.provider === seat.provider && t.model === seat.model)?.images !== true) : [];
+
+  function pasteImages(event: ClipboardEvent<HTMLElement>) {
+    const files = Array.from(event.clipboardData?.items ?? []).filter(i => i.kind === "file").map(i => i.getAsFile()).filter((f): f is File => !!f);
+    if (!files.length) return;
+    // Refused now: leave the paste alone (any text still lands) and say why, instead of swallowing it.
+    const blocked = imageBlock();
+    if (blocked) { onImageError(blocked); return; }
+    event.preventDefault();
+    onAddImages(files);
+  }
+
+  function dropImages(event: DragEvent<HTMLElement>) {
+    setDragOver(false);
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault(); // never let the browser navigate to a dropped file
+    onAddImages(Array.from(event.dataTransfer.files));
+  }
+
+  return (
+    <form className={dragOver ? "conf-composer conf-pitch-form conf-drag" : "conf-composer conf-pitch-form"} data-testid="conf-pitch-form"
+      onSubmit={e => { e.preventDefault(); clearTimeout(draftTimer.current); draftTimer.current = undefined; onPitch(message); }}
+      onPaste={pasteImages}
+      onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); if (!locked) setDragOver(true); } }}
+      onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false); }}
+      onDrop={dropImages}>
+      <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
+        onChange={e => {
+          const next = e.target.value;
+          markDraftTouched(conferenceDraftKey(roomId));
+          setMessage(next);
+          clearTimeout(draftTimer.current);
+          if (!locked) draftTimer.current = setTimeout(() => { draftTimer.current = undefined; onSaveDraft(next); }, 400);
+        }}
+        onBlur={() => { clearTimeout(draftTimer.current); draftTimer.current = undefined; onSaveDraft(message); }} />
+      {!!pending.length && <ImageStrip roomId={roomId} images={pending} testId="conf-pending-image" removeDisabled={imgBusy} onRemove={locked ? undefined : image => onRemoveImage(image)} />}
+      {blind.length > 0 && <p className="conf-hint" data-testid="conf-images-hint">
+        Text and file names only (can't see images): <strong>{blind.map(seat => seat.label).join(", ")}</strong>
+        {" "}· {blind.length} of {lineup.length} seats</p>}
+      {imageError && <p className="conf-warning" role="alert" data-testid="conf-image-error">{imageError}</p>}
+      {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
+      <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden data-testid="conf-image-input" aria-label="Add images"
+        onChange={e => { onAddImages(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
+      <div className="conf-pitch-actions">
+        <button type="button" className="conf-add-image" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>🖼 Add image</button>
+        {!!lineup.length && <span className="conf-hint conf-drop-cue" data-testid="conf-drop-cue">
+          {imagesFull ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Remove one to add another`
+            : pending.length ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Paste or drop images here` : "Paste or drop images here"}</span>}
+        <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch to Conference</button>
+      </div>
+    </form>
+  );
+}
+
 function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => void }) {
   const [room, setRoom] = useState<Room | null>(null);
   const roomGen = useRef(0);
@@ -378,15 +462,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [graduated, setGraduated] = useState(false);
   const [pitching, setPitching] = useState(false);
   const [stopping, setStopping] = useState(false);
-  const [message, setMessage] = useState("");
   const [pitchError, setPitchError] = useState("");
   const [imageError, setImageError] = useState("");
   const [imgBusy, setImgBusy] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
   const imgLock = useRef(false);
-  const imagePicker = useRef<HTMLInputElement>(null);
   const [slateError, setSlateError] = useState("");
-  const pitchErrorId = useId();
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
   const [slateOpen, setSlateOpen] = useState(() => !window.matchMedia("(max-width: 680px)").matches);
   const slateId = useId();
@@ -398,7 +478,6 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [rename, setRename] = useState<string | null>(null);
   const lock = useRef(false);
   const savedDraft = useRef<string | null>(null);
-  const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latest = room?.rounds.at(-1);
   const running = latest?.status === "running";
   const poll = running;
@@ -416,9 +495,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     conference.get(id, abort.signal).then(({ room }) => {
       if (abort.signal.aborted || gen !== roomGen.current) return;
       setRoom(room);
-      const pending = consumePendingConferencePitch(room.id) ?? room.draftPitch;
+      const handedOver = consumePendingConferencePitch(room.id);
       savedDraft.current = room.draftPitch ?? "";
-      if (pending) setMessage(current => current || pending);
+      const key = conferenceDraftKey(room.id);
+      const seeded = seedConferenceDraft({ local: getDraft(key), touched: isDraftTouched(key), server: room.draftPitch, handoff: handedOver });
+      if (seeded !== null) setDraft(key, seeded);
     }).catch(error => {
       if (!abort.signal.aborted && gen === roomGen.current) setError(errorText(error));
     });
@@ -502,10 +583,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const unlocked = !(running || pitching || stopping || busy);
   useEffect(() => {
     if (unlocked) setImageError(text => text === ROUND_IMAGE_BLOCK ? "" : text);
-    else clearTimeout(draftTimer.current);
   }, [unlocked]);
-
-  useEffect(() => () => clearTimeout(draftTimer.current), []);
 
   if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
   const { lineup, finalizer, finalizerPinned } = room;
@@ -564,7 +642,6 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   }
 
   function saveDraft(next: string) {
-    clearTimeout(draftTimer.current);
     if (!room || locked || lock.current || savedDraft.current === null) return;
     const normalized = next.trim() ? next : "";
     if (normalized === savedDraft.current) return;
@@ -580,22 +657,24 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     });
   }
 
-  async function pitch() {
+  async function pitch(message: string) {
     if (locked || lock.current || !lineup.length || !message.trim()) return;
-    clearTimeout(draftTimer.current);
+    const draftKey = conferenceDraftKey(id);
     lock.current = true;
     setGraduated(false);
     setPitching(true);
     setError("");
     setPitchError("");
-    setMessage("");
+    const editGen = draftEditGen(draftKey);
+    clearDraft(draftKey);
     try {
       const { room } = await conference.pitch(id, message.trim());
       roomGen.current += 1;
       savedDraft.current = "";
+      clearDraftTouched(draftKey, editGen);
       setRoom(room);
     } catch (error) {
-      setMessage(message);
+      if (!getDraft(draftKey)) setDraft(draftKey, message);
       setPitchError(errorText(error));
     }
     finally { setPitching(false); lock.current = false; }
@@ -663,23 +742,6 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     finally { setImgBusy(false); imgLock.current = false; }
   }
 
-  function pasteImages(event: ClipboardEvent<HTMLElement>) {
-    const files = Array.from(event.clipboardData?.items ?? []).filter(i => i.kind === "file").map(i => i.getAsFile()).filter((f): f is File => !!f);
-    if (!files.length) return;
-    // Refused now: leave the paste alone (any text still lands) and say why, instead of swallowing it.
-    const blocked = imageBlock();
-    if (blocked) { setImageError(blocked); return; }
-    event.preventDefault();
-    void addImages(files);
-  }
-
-  function dropImages(event: DragEvent<HTMLElement>) {
-    setDragOver(false);
-    if (!event.dataTransfer.files.length) return;
-    event.preventDefault(); // never let the browser navigate to a dropped file
-    void addImages(Array.from(event.dataTransfer.files));
-  }
-
   async function markInterrupted(roundId: string) {
     if (!window.confirm(MARK_INTERRUPTED_CONFIRM)) return;
     setStopping(true);
@@ -741,10 +803,6 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   }
 
   const pending = room.pendingImages ?? [];
-  const imagesFull = pending.length >= MAX_ROOM_IMAGES;
-  // Seats the live tray says can't read images: named before Pitch, so nobody is surprised after.
-  const blind = pending.length && seats.length
-    ? lineup.filter(seat => seats.find(t => t.provider === seat.provider && t.model === seat.model)?.images !== true) : [];
   const thinking = running && latest ? lineup[latest.replies.length] : undefined;
   return (
     <>
@@ -823,7 +881,13 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
           </section>
           <ContextShelf room={room} locked={locked} mutate={mutateDocs} />
           <section ref={relay} className="conf-panel conf-relay" aria-label="Relay chat">
-            <h2>Relay Chat</h2>
+            <div className="conf-relay-head">
+              <h2>Relay Chat</h2>
+              <div className="conf-relay-actions">
+                {running && <button type="button" data-testid="conf-stop" disabled={stopping} onClick={() => void stop()}>Stop</button>}
+                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="This round has no live relay (the server restarted)" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
+              </div>
+            </div>
             {room.rounds.map((round, index) => (
               <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
                 thinking={round === latest ? thinking : undefined}
@@ -835,40 +899,10 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               setShowJump(false);
               scrollToLatest();
             }}>Jump to latest ↓</button>}
-            <form className={dragOver ? "conf-pitch-form conf-drag" : "conf-pitch-form"} data-testid="conf-pitch-form"
-              onSubmit={e => { e.preventDefault(); void pitch(); }}
-              onPaste={pasteImages}
-              onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); if (!locked) setDragOver(true); } }}
-              onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false); }}
-              onDrop={dropImages}>
-              <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
-                onChange={e => {
-                  const next = e.target.value;
-                  setMessage(next);
-                  clearTimeout(draftTimer.current);
-                  if (!locked && !lock.current && savedDraft.current !== null) {
-                    draftTimer.current = setTimeout(() => saveDraft(next), 400);
-                  }
-                }}
-                onBlur={() => saveDraft(message)} />
-              {!!pending.length && <ImageStrip roomId={id} images={pending} testId="conf-pending-image" removeDisabled={imgBusy} onRemove={locked ? undefined : image => void removeImage(image)} />}
-              {blind.length > 0 && <p className="conf-hint" data-testid="conf-images-hint">
-                Text and file names only (can't see images): <strong>{blind.map(seat => seat.label).join(", ")}</strong>
-                {" "}· {blind.length} of {lineup.length} seats</p>}
-              {imageError && <p className="conf-warning" role="alert" data-testid="conf-image-error">{imageError}</p>}
-              {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
-              <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden data-testid="conf-image-input" aria-label="Add images"
-                onChange={e => { void addImages(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
-              <div className="conf-pitch-actions">
-                <button type="button" className="conf-add-image" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>🖼 Add image</button>
-                {!!lineup.length && <span className="conf-hint conf-drop-cue" data-testid="conf-drop-cue">
-                  {imagesFull ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Remove one to add another`
-                    : pending.length ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Paste or drop images here` : "Paste or drop images here"}</span>}
-                <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch</button>
-                {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
-                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="This round has no live relay (the server restarted)" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
-              </div>
-            </form>
+            <ConferencePitchComposer roomId={id} lineup={lineup} seats={seats} pending={pending} locked={locked} imgBusy={imgBusy}
+              imageError={imageError} pitchError={pitchError} imageBlock={imageBlock}
+              onImageError={setImageError} onSaveDraft={saveDraft} onPitch={message => void pitch(message)}
+              onAddImages={files => void addImages(files)} onRemoveImage={image => void removeImage(image)} />
           </section>
           <footer className="conf-usage">
             <UsageLine label="Latest round" rounds={latest ? [latest] : []} />

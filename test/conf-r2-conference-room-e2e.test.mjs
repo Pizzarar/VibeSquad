@@ -143,7 +143,7 @@ for (const phone of [false, true]) {
       assert.equal(await disabled.getByTestId("conf-seat-reason").textContent(), "disabled");
       assert.equal(await disabled.getAttribute("draggable"), "false");
       assert.ok(await disabled.getByRole("button").isDisabled());
-      assert.ok(await screen.getByRole("button", { name: "Pitch", exact: true }).isDisabled());
+      assert.ok(await screen.getByRole("button", { name: "Pitch to Conference", exact: true }).isDisabled());
 
       assert.equal(await screen.evaluate(element => getComputedStyle(element).colorScheme), theme);
       await screen.getByRole("heading", { name: "Lineup (0/8)", exact: true }).waitFor();
@@ -173,7 +173,7 @@ for (const phone of [false, true]) {
 
       const pitch = async message => {
         await screen.getByRole("textbox", { name: "Pitch", exact: true }).fill(message);
-        await screen.getByRole("button", { name: "Pitch", exact: true }).click();
+        await screen.getByRole("button", { name: "Pitch to Conference", exact: true }).click();
       };
       const rounds = screen.getByTestId("conf-round");
       const compose = screen.getByRole("textbox", { name: "Pitch", exact: true });
@@ -211,6 +211,7 @@ for (const phone of [false, true]) {
       assert.equal(await compose.inputValue(), "");
       assert.ok(await screen.getByRole("button", { name: "Remove seat 1" }).isDisabled());
       assert.ok(await screen.getByRole("button", { name: "Stop", exact: true }).isVisible());
+      assert.equal(await screen.getByRole("button", { name: "Stop", exact: true }).evaluate(el => !!el.closest(".conf-relay-head") && !el.closest("form")), true, "Stop lives in the Relay Chat header, not the pitch form");
       fixture.firstSeat.resolve();
       const replies = rounds.first().getByTestId("conf-reply");
       await replies.nth(2).waitFor();
@@ -484,7 +485,7 @@ for (const phone of [false, true]) {
 
       const pitch = async message => {
         await screen.getByRole("textbox", { name: "Pitch", exact: true }).fill(message);
-        await screen.getByRole("button", { name: "Pitch", exact: true }).click();
+        await screen.getByRole("button", { name: "Pitch to Conference", exact: true }).click();
       };
       const rounds = screen.getByTestId("conf-round");
       await pitch("First round with context");
@@ -681,7 +682,7 @@ for (const phone of [false, true]) {
       // Explicitly starting a round clears draftPitch on the server.
       fixture.firstSeat.resolve();
       await composer.fill("Explicit owner send");
-      await screen.getByRole("button", { name: "Pitch", exact: true }).click();
+      await screen.getByRole("button", { name: "Pitch to Conference", exact: true }).click();
       const reply = screen.getByTestId("conf-reply").first();
       await reply.getByRole("button").click();
       await reply.getByTestId("tl-guest-md").getByText(/vs:conference/).waitFor();

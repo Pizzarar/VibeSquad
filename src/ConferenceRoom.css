@@ -1,4 +1,4 @@
-.conference {
+.conference, .conf-composer {
   --conf-ink: #29213e;
   --conf-muted: #574b6b;
   --conf-border: #c6b7d4;
@@ -27,6 +27,9 @@
   --conf-table-inner: #f1e7f6;
   --conf-table-outer: #eee3f6;
   --guest-accent: var(--conf-accent);
+}
+
+.conference {
   position: fixed;
   inset: 0;
   overflow: auto;
@@ -38,7 +41,7 @@
   padding: 0 clamp(12px, 3vw, 44px) 24px;
 }
 
-html[data-theme="dark"] .conference {
+html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
   color-scheme: dark;
   --conf-ink: #f2eafa;
   --conf-muted: #c9b9d8;
@@ -69,7 +72,8 @@ html[data-theme="dark"] .conference {
   --conf-table-outer: #2b2035;
 }
 
-.conference button, .conference input, .conference select, .conference textarea {
+.conference button, .conference input, .conference select, .conference textarea,
+.conf-composer button, .conf-composer input, .conf-composer textarea {
   box-sizing: border-box;
   min-width: 0;
   border: 1px solid var(--conf-border);
@@ -80,16 +84,16 @@ html[data-theme="dark"] .conference {
   padding: 6px 10px;
 }
 
-.conference button { cursor: pointer; font-weight: 650; }
-.conference button:hover:not(:disabled) { border-color: var(--conf-accent); background: var(--conf-hover); }
-.conference button:disabled { cursor: default; background: var(--conf-disabled); color: var(--conf-disabled-ink); }
-.conference :is(input, textarea)::placeholder { color: var(--conf-muted); opacity: 1; }
-.conference :focus-visible { outline: 2px solid var(--conf-accent); outline-offset: 2px; }
-.conference h1, .conference h2, .conference h3, .conference p { margin: 0; }
+.conference button, .conf-composer button { cursor: pointer; font-weight: 650; }
+.conference button:hover:not(:disabled), .conf-composer button:hover:not(:disabled) { border-color: var(--conf-accent); background: var(--conf-hover); }
+.conference button:disabled, .conf-composer button:disabled { cursor: default; background: var(--conf-disabled); color: var(--conf-disabled-ink); }
+.conference :is(input, textarea)::placeholder, .conf-composer :is(input, textarea)::placeholder { color: var(--conf-muted); opacity: 1; }
+.conference :focus-visible, .conf-composer :focus-visible { outline: 2px solid var(--conf-accent); outline-offset: 2px; }
+.conference h1, .conference h2, .conference h3, .conference p, .conf-composer p { margin: 0; }
 .conference h1 { font-size: clamp(22px, 4vw, 34px); letter-spacing: -.035em; }
 .conference h2 { font-size: 17px; }
 .conference h3 { font-size: 15px; }
-.conf-header, .conf-rooms, .conf-room-tools, .conference form {
+.conf-header, .conf-rooms, .conf-room-tools, .conference form, .conf-composer {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -158,7 +162,7 @@ html[data-theme="dark"] .conference {
 .conference .conf-chip-actions button[aria-pressed="true"] { background: var(--conf-star-bg); border-color: var(--conf-star-border); color: var(--conf-star-ink); }
 .conf-slate { position: sticky; top: 0; z-index: 2; padding: 5px 8px; }
 .conf-slate form { margin: 6px 0 3px; }
-.conference textarea { width: 100%; resize: vertical; }
+.conference textarea, .conf-composer textarea { width: 100%; resize: vertical; }
 .conf-warning { color: var(--conf-warning-ink); background: var(--conf-warning-bg); border-radius: 5px; padding: 4px 8px; overflow-wrap: anywhere; }
 .conf-slate .conf-warning { margin-top: 6px; font-size: 13px; }
 .conf-relay { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
@@ -234,7 +238,7 @@ html[data-theme="dark"] .conference {
 @keyframes conf-thinking-pulse {
   to { opacity: .4; }
 }
-.conference button.conf-primary:not(:disabled) { background: var(--conf-primary-bg); color: var(--conf-primary-ink); }
+.conference button.conf-primary:not(:disabled), .conf-composer button.conf-primary:not(:disabled) { background: var(--conf-primary-bg); color: var(--conf-primary-ink); }
 .conf-usage { display: flex; flex-wrap: wrap; gap: 4px 20px; color: var(--conf-muted); }
 .conf-empty { padding: 12px; }
 
@@ -306,7 +310,7 @@ html[data-theme="dark"] .conference {
 
 /* idea-2700 I5: images in the pitch composer */
 /* .conference form is flex; the composer stacks textarea, thumbs and hints, with its buttons on one wrapping row. */
-.conference .conf-pitch-form { display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; gap: 6px; border-radius: 8px; }
+.conf-composer.conf-pitch-form { color: var(--conf-ink); font: 15px/1.45 system-ui, sans-serif; display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; gap: 6px; border-radius: 8px; }
 .conf-pitch-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .conf-drop-cue { flex: 1 1 12em; }
 .conf-img-note {
@@ -317,7 +321,7 @@ html[data-theme="dark"] .conference {
 .conf-thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; padding: 0; list-style: none; }
 .conf-thumbs li { position: relative; }
 .conf-thumbs img { display: block; width: 72px; height: 72px; object-fit: cover; border-radius: 6px; border: 1px solid var(--conf-divider); }
-.conference .conf-thumb-x {
+.conference .conf-thumb-x, .conf-composer .conf-thumb-x {
   position: absolute; top: -6px; right: -6px; min-width: 24px; min-height: 24px; width: 24px; height: 24px;
   padding: 0; border-radius: 50%; line-height: 1; border: 1px solid var(--conf-divider);
   background: var(--conf-pitch); color: var(--conf-ink);
@@ -331,8 +335,12 @@ html[data-theme="dark"] .conference {
   /* Phone: a 44px remove target under the thumbnail, never overlapping the thumbnail's open link. */
   .conf-thumbs li { display: grid; justify-items: center; gap: 4px; }
   .conf-thumbs img { width: 56px; height: 56px; }
-  .conference .conf-add-image { min-width: 44px; min-height: 44px; }
-  .conference .conf-thumb-x { position: static; min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; }
+  .conf-composer .conf-add-image { min-width: 44px; min-height: 44px; }
+  :is(.conference, .conf-composer) .conf-thumb-x { position: static; min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; }
 }
 .conf-round-status[data-status="interrupted"] { color: var(--st-attn, #b45309); font-weight: 600; }
 .conf-mark-interrupted { font-size: 12px; opacity: .85; }
+
+/* F2: Stop / Mark interrupted live in the Relay Chat header, beside the h2 */
+.conf-relay-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+.conf-relay-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
