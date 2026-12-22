@@ -349,7 +349,23 @@ for (const theme of ["dark", "light"]) {
         if (viewport.width === 320) {
           await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34 } });
         }
+        // idea-3238: the pins and the Plan / Tasks line sit in flow, one line each, and leave the transcript a readable height.
+        const layout = () => page.evaluate(() => {
+          const pinCard = [...document.querySelectorAll('[data-testid="decision-card-pin"]')].find(el => el.getClientRects().length);
+          const drawer = pinCard.closest(".drawer");
+          const box = selector => drawer.querySelector(selector).getBoundingClientRect();
+          const [stack, todo, transcript, composer] = [".decision-sticky-stack", ".tl-pinned-todo", ".timeline", ".composer"].map(box);
+          return { transcript: transcript.height, floor: Math.min(240, drawer.clientHeight * 0.4), pin: pinCard.getBoundingClientRect().height, todo: todo.height,
+            inFlow: stack.bottom <= todo.top + 1 && todo.bottom <= transcript.top + 1 && transcript.bottom <= composer.top + 1 };
+        });
+        const size = `${viewport.width}×${viewport.height}`;
+        const rest = await layout();
+        assert.ok(rest.transcript >= rest.floor - 1, `transcript keeps its floor at ${size}: ${JSON.stringify(rest)}`);
+        assert.ok(rest.pin <= 45 && rest.todo <= 32, `pins fold to one line at ${size}: ${JSON.stringify(rest)}`);
+        assert.equal(rest.inFlow, true, `nothing overlays the transcript at ${size}: ${JSON.stringify(rest)}`);
         await pin.getByTestId("decision-more").click();
+        const opened = await layout();
+        assert.ok(opened.inFlow && opened.transcript >= 119, `an open decision leaves 120px at ${size}: ${JSON.stringify(opened)}`);
         await pin.getByRole("button", { name: `Apply ${BOTH}`, exact: true }).click();
         assert.equal(await focusedApply(), BOTH, "the pin's option focuses the fence's Apply card");
         assert.equal(await focusedTestId(), "proposal-apply-btn");

@@ -395,7 +395,8 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
       > .dc-summary { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       > .dc-decides { display: none; }
       > .dc-actions { flex: 0 1 auto; flex-flow: row nowrap; max-width: 60%; }
-      > .dc-actions > .btn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      /* 44px to tap, 36px to look at, so stacked lines stay apart. */
+      > .dc-actions > .btn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-block: 0; border: solid transparent; border-width: 4px 0; background-clip: padding-box; }
       > .dc-actions > :is(.dc-more, .dc-dismiss) { flex: none; }
       > :is(.dc-note, .dc-err) { flex: 0 0 100%; }
     }
@@ -408,6 +409,7 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
     .decision-sticky-toggle { padding-inline: 8px; }
     .dc-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .btn { position: relative; }
+    .dc-more { text-transform: capitalize; } /* "options (3)" stands alone here */
     .dc-dismiss::before { content: "✕"; }
     .decision-card.pin:not(:has(.dc-more[aria-expanded="true"])) > .dc-actions > :is(.dc-primary[data-testid="decision-do"], .dc-riff) { display: none; }
   }
