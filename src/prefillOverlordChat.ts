@@ -1,6 +1,15 @@
 import { getDraft, setDraft } from "./drafts";
 import { foldTarget } from "./oneChatFoldReady";
 
+/** What an empty Park starts the draft with. */
+export const IDEA_STUB = "/idea ";
+
+/** Focus a textarea with the caret after its text (a programmatic draft leaves it at 0, so typing would land before it). */
+export function focusAtEnd(box: HTMLTextAreaElement, len = box.value.length): void {
+  box.focus({ preventScroll: true });
+  box.setSelectionRange(len, len);
+}
+
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
 export function focusOneChat(targetId?: string, flash = false): void {
   const started = Date.now();
@@ -9,7 +18,7 @@ export function focusOneChat(targetId?: string, flash = false): void {
     const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
     const to = panel?.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId;
     const box = panel?.querySelector<HTMLTextAreaElement>(".composer textarea");
-    if (box && to && (!targetId || to === targetId) && box.offsetParent !== null) { box.focus({ preventScroll: true }); if (flash && box.dataset) { box.dataset.parkFlash = "1"; window.setTimeout(() => { delete box.dataset.parkFlash; }, 900); } return; }
+    if (box && to && (!targetId || to === targetId) && box.offsetParent !== null) { focusAtEnd(box); if (flash && box.dataset) { box.dataset.parkFlash = "1"; window.setTimeout(() => { delete box.dataset.parkFlash; }, 900); } return; }
     if (Date.now() - started < 1500) window.setTimeout(tick, 50);
   };
   tick();
@@ -29,7 +38,7 @@ export function draftIdeaInOneChat(): boolean {
   if (!target) return false;
   const key = `${target}:draft`;
   const draft = getDraft(key);
-  setDraft(key, draft.trim() ? draft : "/idea ");
+  setDraft(key, draft.trim() ? draft : IDEA_STUB);
   focusOneChat(target, !!draft.trim()); // an existing draft is kept: flash the box so the focus is not silent
   return true;
 }

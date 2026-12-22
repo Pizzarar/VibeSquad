@@ -16,6 +16,7 @@ registerHooks({
   },
 });
 const { draftIdeaInOneChat } = await import("../src/prefillOverlordChat.ts");
+const { focusAtEnd, IDEA_STUB } = await import("../src/prefillOverlordChat.ts");
 const { getDraft, setDraft } = await import("../src/drafts.ts");
 
 // D1 (idea-3240): the duplicate "park an idea" box is gone from both agent headers; an empty Park drafts `/idea ` in One Chat, or is off with no One Chat.
@@ -24,7 +25,7 @@ const src = (f) => readFileSync(resolve(ROOT, "src", f), "utf8");
 
 function fakeDom({ withChat, visible = true, flash = false }) {
   const focused = [];
-  const box = { dataset: {}, offsetParent: visible ? {} : null, focus: () => focused.push(true), getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
+  const box = { dataset: {}, value: "/idea ", sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, offsetParent: visible ? {} : null, focus: () => focused.push(true), getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
   globalThis.__box = box;
   const panel = {
     querySelector: (sel) => (sel === ".composer textarea" ? box : sel === "[data-target-id]" ? { dataset: { targetId: "ovl-1" } } : null),
@@ -84,7 +85,8 @@ test("classic shell (default): empty Park is never dead; it drafts /idea in its 
   assert.match(src("shellV2Logic.ts"), /getItem\(SHELL_KEY\) === "v2" \? "v2" : "classic"/);
   const comp = src("Composer.tsx");
   assert.match(comp, /useFoldReady\("f11", isBs\)/);
-  assert.match(comp, /if \(oneChatReady && draftIdeaInOneChat\(\)\) return;\s*setDraft\("\/idea "\);\s*window\.setTimeout\(\(\) => taRef\.current\?\.focus\(\), 0\);/);
+  assert.match(comp, /if \(oneChatReady && draftIdeaInOneChat\(\)\) return;\s*setDraft\(IDEA_STUB\);\s*setCaret\(IDEA_STUB\.length\);/);
+  assert.match(comp, /focusAtEnd\(taRef\.current, IDEA_STUB\.length\)/);
   assert.ok(!comp.includes("Type an idea first"));
   assert.ok(!comp.includes("parkOff"));
   assert.match(comp, /disabled: parkBusy/);
@@ -99,4 +101,21 @@ test("Park button: visible label, action-matching accessible name, focusable whe
   const comp = src("Composer.tsx");
   assert.match(comp, /"Park: draft an idea" : "Park in Inbox"/);
   assert.match(comp, /Draft an idea/);
+});
+
+test("caret lands after `/idea ` so typing appends (own composer and One Chat)", () => {
+  const mk = () => { const b = { value: "/idea ", sel: null, focus() {}, setSelectionRange(a, z) { this.sel = [a, z]; } }; return b; };
+  const own = mk(); focusAtEnd(own, IDEA_STUB.length);
+  assert.deepEqual(own.sel, [6, 6]);
+  const chat = mk(); focusAtEnd(chat);
+  assert.deepEqual(chat.sel, [6, 6]);
+  setDraft("ovl-1:draft", "");
+  fakeDom({ withChat: true });
+  draftIdeaInOneChat();
+  assert.deepEqual(globalThis.__box.sel, [6, 6]);
+});
+
+test("Park flash ring survives the Normal-mode outline:none !important", () => {
+  const css = readFileSync(resolve(ROOT, "src", "boring.css"), "utf8");
+  assert.match(css, /html\[data-vibe="boring"\] \.composer textarea\[data-park-flash="1"\] \{ box-shadow:/);
 });

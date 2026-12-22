@@ -31,7 +31,7 @@ import { readableLeadTitle } from "./BoringAgentHeader";
 import { composerSendTitle, describeQueueWait } from "./oneChatQueueReason";
 import { oneChatFoldOn, setOneChatChip, setOneChatRecipient, useOneChatArmed } from "./oneChatPrefill";
 import { useFoldReady } from "./oneChatFoldReady";
-import { draftIdeaInOneChat } from "./prefillOverlordChat";
+import { draftIdeaInOneChat, focusAtEnd, IDEA_STUB } from "./prefillOverlordChat";
 import { ONE_CHAT_VERB_COMMANDS, verbInfo } from "./oneChatVerbs";
 import "./oneChat.css";
 
@@ -233,14 +233,15 @@ export function Composer({
   const oneChatReady = useFoldReady("f11", isBs);
   const parkEmpty = !draft.trim();
   const parkBusy = inboxParking;
-  const parkTitle = parkBusy ? "Parking\u2026" : parkEmpty ? "Draft an idea (starts /idea in the composer)" : "Park composer draft (1 or multiple newline-separated ideas) straight into Idea Inbox (0 tokens)";
+  const parkTitle = parkBusy ? "Parking\u2026" : parkEmpty ? "Draft an idea (starts /idea)" : "Park composer draft (1 or multiple newline-separated ideas) straight into Idea Inbox (0 tokens)";
   const parkAria = parkEmpty ? "Park: draft an idea" : "Park in Inbox";
   const parkDraft = () => {
     if (parkBusy) return;
     if (!parkEmpty) { onParkToInbox(draft, true); return; }
     if (oneChatReady && draftIdeaInOneChat()) return;
-    setDraft("/idea ");
-    window.setTimeout(() => taRef.current?.focus(), 0);
+    setDraft(IDEA_STUB);
+    setCaret(IDEA_STUB.length);
+    requestAnimationFrame(() => { if (taRef.current) focusAtEnd(taRef.current, IDEA_STUB.length); });
   };
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -901,7 +902,7 @@ export function Composer({
               ? [
                   {
                     key: "park",
-                    label: "📥 Park in Inbox",
+                    label: parkEmpty ? "📥 Draft an idea" : "📥 Park in Inbox",
                     title: parkTitle,
                     testid: "composer-park-inbox-btn",
                     disabled: parkBusy,
