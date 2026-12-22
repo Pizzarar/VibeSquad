@@ -186,5 +186,30 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
       assert.deepEqual(got.map(g => g[0]).sort(), [0, 1, 2].map(i => `Decision number ${i}: which way do we go?`));
       for (const g of got) assert.deepEqual([g[1], g[2]], [g[0], "ellipsis"]);
     });
+
+    await t.test("rework 3: Bugs hits is collapsed for real while a decision is open, and the owner's choice returns", async () => {
+      const page = await open(openPage, baseUrl, { items: mk(2), withChat: true, viewport: { width: 1440, height: 900 }, url: stationUrl });
+      const bugs = page.getByRole("region", { name: "Bugs hits" });
+      const toggle = bugs.getByRole("button", { name: /Bugs hits/ });
+      const hit = bugs.getByText("Save button overlaps the footer");
+      const fold = page.locator('[data-need-id="ny-fix-0"] .shell-v2-right-fold');
+      const state = async () => [await toggle.getAttribute("aria-expanded"), await hit.isVisible()];
+      await hit.waitFor();
+      assert.deepEqual(await state(), ["true", true], "default: hits open with nothing open");
+      await fold.click();
+      await page.waitForTimeout(200);
+      assert.deepEqual(await state(), ["false", false], "a decision opens: header only, aria matches");
+      await fold.click();
+      await page.waitForTimeout(200);
+      assert.deepEqual(await state(), ["true", true], "decision closed: the default comes back");
+      await toggle.click();
+      assert.deepEqual(await state(), ["false", false], "owner closes it");
+      await fold.click();
+      await toggle.click();
+      assert.deepEqual(await state(), ["true", true], "owner opens it while a decision is open: it opens");
+      await fold.click();
+      await page.waitForTimeout(200);
+      assert.deepEqual(await state(), ["false", false], "decision closed: the owner's closed choice returns");
+    });
   });
 });

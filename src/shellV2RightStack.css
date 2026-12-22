@@ -268,12 +268,17 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* The list gives up height before the transcript drops under its floor (below), so the chat never has to shrink past 120px. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] { flex: 0 1 auto; min-height: 0; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { flex: 0 1 auto; }
-  .shell-v2-cockpit-grid .shell-v2-right-chat .timeline { min-height: 120px; }
+  .shell-v2-cockpit-grid .shell-v2-right-chat .timeline { min-height: 180px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .timeline { min-height: 120px; } /* only an open decision may take it down */
   /* Repeated class names outrank the Build/chat-panel flex rules: the chat takes what is left, never less than its floor. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
     flex: 1 1 0;
-    min-height: 310px; /* header, prompts and composer (~185px) plus the 120px transcript */
+    min-height: 370px; /* header, prompts and composer (~190px) plus the 180px transcript; folded rows give way first */
   }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
+    min-height: 310px; /* an open decision keeps its answers on screen: the transcript may drop to 120px */
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { min-height: 58px; }
   /* The list keeps room for at least three folded rows and uses more of tall windows, then scrolls ("+N more" says how many are below);
      an open row switches it to the taller height so its answer buttons are reachable. The chat takes what is left. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > .shell-v2-right-disclosure-body:not([hidden]) {
@@ -287,17 +292,13 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   }
   .shell-v2-cockpit-grid .shell-v2-right-decision[data-folded]:not(.shell-v2-right-chat-decision) { padding-block: 4px; }
   .shell-v2-cockpit-grid .shell-v2-right-chat-decision[data-folded] > h3 { padding-block: 4px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"]:not([data-expanded]):has(.shell-v2-right-decision:not([data-folded])) > .shell-v2-right-disclosure-body:not([hidden]) {
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"]:not([data-expanded]):has(.shell-v2-right-decision:not([data-folded], .shell-v2-right-need)) > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: min(46dvh, 420px); /* title, context and every answer without scrolling; longer decisions scroll inside */
   }
   /* An open row is tight: every answer plus the transcript's floor fits in the shortest rail we support. */
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]):not(.shell-v2-right-chat-decision) { padding-block: 6px; }
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions { gap: 3px; margin-top: 4px; }
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice { min-height: 24px; padding-block: 2px; }
-  /* While a decision is open Bugs hits is its one-line header; the chat gives up the height. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels:has(> section[aria-label="Needs you"]:not([data-expanded]) .shell-v2-right-decision:not([data-folded])) > section[aria-label="Bugs hits"] > .shell-v2-right-disclosure-body {
-    display: none;
-  }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;
   }

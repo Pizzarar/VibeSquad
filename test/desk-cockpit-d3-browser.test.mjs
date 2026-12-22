@@ -71,6 +71,11 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     const hits = stack.getByRole("region", { name: "Bugs hits" });
     const hitsToggle = hits.getByRole("button", { name: "Bugs hits", exact: true });
     const hitsError = hits.getByRole("alert").filter({ hasText: "Could not load preview hits." });
+    // The open decision keeps Bugs hits to its header; opening it by hand shows the error.
+    await hitsToggle.waitFor();
+    assert.equal(await hitsToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await hitsError.isVisible(), false);
+    await hitsToggle.click();
     await hitsError.waitFor();
     assert.equal(await hitsToggle.getAttribute("aria-expanded"), "true");
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");

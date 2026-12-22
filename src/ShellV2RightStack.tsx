@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { withoutChatDecisionMirrors } from "./attentionItems";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -47,14 +47,22 @@ function scrollRowIntoList(row: HTMLElement | null) {
   list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
 }
 
+/** Rows with answers tell the stack when they are open, so Bugs hits and the chat floor can give way to them. */
+const OpenRowsContext = createContext<(id: string, open: boolean) => void>(() => {});
+
 /** Fold state for one Needs you row: opens on first render when it is the only one, and when the rail reveals it (a Build or Direction link). */
 function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undefined) {
   const [folded, setFolded] = useState(!defaultOpen);
   const row = useRef<HTMLLIElement>(null);
   const seen = useRef(0);
+  const noteOpen = useContext(OpenRowsContext);
   useLayoutEffect(() => {
     if (!folded) scrollRowIntoList(row.current);
   }, [folded]);
+  useEffect(() => {
+    noteOpen(id, !folded);
+    return () => noteOpen(id, false);
+  }, [id, folded, noteOpen]);
   useEffect(() => {
     if (!reveal || reveal.id !== id || reveal.n === seen.current) return;
     seen.current = reveal.n;
@@ -148,15 +156,18 @@ function RailChatDecision({ offer, defaultOpen, reveal, children }: { offer: Cha
   </li>;
 }
 
-function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; openBugs: ReactNode }) {
+function BugsHitsPanel({ projectId, openBugs, decisionOpen }: { projectId: string | null; openBugs: ReactNode; decisionOpen: boolean }) {
   const bugsId = useId();
   const [open, setOpen] = useState<boolean>();
+  // While a decision is open the panel is its one-line header unless the owner opens it; the owner's own choice (`open`) returns afterwards.
+  const [peek, setPeek] = useState<boolean>();
   const [data, setData] = useState<BugsHits | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
   function retry() {
     setOpen(true);
+    if (decisionOpen) setPeek(true);
     setFailed(false);
     setAttempt(value => value + 1);
   }
@@ -185,13 +196,16 @@ function BugsHitsPanel({ projectId, openBugs }: { projectId: string | null; open
     };
   }, [projectId, attempt]);
 
-  const showHits = open ?? (failed || !!data?.hits.length);
+  useEffect(() => {
+    if (!decisionOpen) setPeek(undefined);
+  }, [decisionOpen]);
+  const showHits = decisionOpen ? peek ?? false : open ?? (failed || !!data?.hits.length);
 
   return (
     <section aria-label="Bugs hits">
       <header>
         <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showHits}
-          aria-controls={bugsId} onClick={() => setOpen(!showHits)}>
+          aria-controls={bugsId} onClick={() => decisionOpen ? setPeek(!showHits) : setOpen(!showHits)}>
           <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits
         </button></h2>
         {openBugs}
@@ -262,6 +276,14 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
   const showNeeds = needsOpen ?? decisionCount > 0;
   const moreDecisions = decisions.length - RIGHT_STACK_DECISION_LIMIT;
+  const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
+  const noteRowOpen = useCallback((id: string, isOpen: boolean) => setOpenRows(rows => {
+    if (rows.has(id) === isOpen) return rows;
+    const next = new Set(rows);
+    if (isOpen) next.add(id); else next.delete(id);
+    return next;
+  }), []);
+  const decisionOpen = openRows.size > 0;
   const rowIds = useRef(new Set<string>());
   rowIds.current = new Set([...openChatOffers.map(o => o.id), ...decisions.slice(0, RIGHT_STACK_DECISION_LIMIT).map(d => d.id), ...extraNeeds.map(n => n.id)]);
 
@@ -332,7 +354,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
         {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
           {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
       </button>
-      {showPanels && <div className="shell-v2-right-panels">
+      {showPanels && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels" data-decision-open={decisionOpen || undefined}>
         {canDecide && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
@@ -362,7 +384,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
             onClick={() => listBody.current?.scrollBy({ top: Math.max(40, listBody.current.clientHeight - 24), behavior: "smooth" })}>
             +{below} more <span aria-hidden="true">↓</span></button>}
         </section>}
-        <BugsHitsPanel key={projectId} projectId={projectId} openBugs={bugs && view && (
+        <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={decisionOpen} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
         )} />
         <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label="Overlord chat">
@@ -389,7 +411,7 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
               </div>
             : <p>{projectId ? "No Overlord is running for this project." : "Choose a project to chat with its Overlord."}</p>}
         </section>
-      </div>}
+      </div></OpenRowsContext.Provider>}
     </aside>
   );
 }
