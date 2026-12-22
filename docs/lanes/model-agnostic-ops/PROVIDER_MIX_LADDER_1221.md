@@ -37,19 +37,22 @@ read 12-21. `SPILL` = live route log lines in `~/.vibesquad/logs/vibesquad--mode
 
 ## 2. Per-role table
 
-Columns: current ladder (**provider order** = the order rungs are tried, LADDER) | proposed first rung | Claude/GPT swap order | swap trigger |
-evidence | still unmeasured. Three different orders are kept apart below, and "Gemini-first" always names which one:
-**order** = rung position in LADDER; **rank** = capability rank from `vs profiles` (MODEL_RESEARCH_1216 L88/L83/L86), which picks
-the swap target by headroom; **eligibility** = trial/off status or a cap that removes a rung from both. Examples where they differ:
-Work Order lists opencode-go 4th in provider order with no rung or rank shown (per Mod28 r2 `rn-c5b9955d0c33`; the three-rung cell below
-omits it and was not re-verified against LADDER). Implement has Go Kimi (`kimi-k3.1-pro`, registry status `active`,
-`provider-registry.mjs:806`, default effort since it offers low/high/max/default, never medium) at rank 2, ahead of Claude at rank 3,
-although Claude is 2nd and Kimi 3rd by order. Pre-check is **Go-first by provider order but Gemini-first by rank**.
-"Gemini-first" in this doc means **first by provider order**, **except Pre-check**, where it holds by rank only.
+Columns: current ladder (**displayed provider order** = the order `vs profiles` shows, LADDER; **not** the try order) | proposed first rung |
+Claude/GPT swap order | swap trigger | evidence | still unmeasured.
+**Routing order = rank among eligible rungs.** When registry ordering applies, `role-route.mjs:461` (`rankRoleWalk`, gated by
+`useScores`) reranks the eligible candidates by registry rank (capability rank from `vs profiles`, MODEL_RESEARCH_1216 L88/L83/L86,
+plus headroom), so the displayed order is a starting list and the rank among eligible rungs decides what is tried. **Eligibility** =
+trial/off status or a cap removes a rung from both. Every "order" below means displayed order; "Gemini-first" means first in the
+displayed order unless it says "by rank". Examples where displayed order and rank differ: Implement has Go Kimi (`kimi-k3.1-pro`,
+registry status `active`, `provider-registry.mjs:806`, default effort since it offers low/high/max/default, never medium) at rank 2
+ahead of Claude at rank 3, although Claude is 2nd and Kimi 3rd displayed. Pre-check is Go-first displayed but Gemini-first by rank,
+so it is the exception to "Gemini-first". Work Order has a 4th provider, opencode-go, displayed with no rung or rank (per Mod28 r2/r3
+`rn-c5b9955d0c33`; not re-verified against LADDER), added to its row below.
 Swap triggers: **cap** = provider usage at or above the quota line. The default line is 95% (`QUOTA_FAILOVER_THRESHOLD`,
 `provider-failover.mjs:56`, R56 rule 6); agy-claude trips at 85% (`AGY_CLAUDE_FAILOVER_THRESHOLD`, `:73`); the 99% line
-(`PIN_AND_REVIEW_QUOTA_THRESHOLD`, `:57`, `quotaHardLine` `:790`) applies only to non-pool families at the default threshold: explicit picks,
-and Review/UX Review inside the review quota-reset window. Or status exhausted.
+(`PIN_AND_REVIEW_QUOTA_THRESHOLD`, `:57`, `quotaHardLine` `:790`) has two separate branches. Explicit picks get it only for non-pool
+families at the default threshold. Review/UX Review get it from the family's configured review reset window (`REVIEW_QUOTA_RESET_MS`), checked
+separately, without those two conditions. Or status exhausted.
 **spill** = B5 headroom spill; **stakes** = Tier A independence (Sec.3).
 
 | Role | Current ladder (order) | Proposed first rung | Claude/GPT swap order | Swap trigger | Evidence | Still unmeasured |
@@ -57,8 +60,8 @@ and Review/UX Review inside the review quota-reset window. Or status exhausted.
 | **Lead** | claude `opus-5-5/high` > antigravity `gemini-4-neon/high` > codex `gpt-6.2-sol/high` | **`gemini-4-neon/high`** (PROVISIONAL: gated on P2; today's order stays until then) | Claude Opus 5.5 (5.6 on top, Sec.4), then Sol/high. Lean: Claude first while "0/mo tier" is unresolved | cap on Gemini; spill (SPILL: antigravity 97% excluded -> claude); Tier A lane stakes keep an independent reviewer | BK Sec.1/Sec.4 (Hydrogen medium the only full 3/3 merger, Hydrogen high merged 2 units; Opus arms stopped, `rn-61fb68f75e4c`, `rn-498826230850`); RFM Neon row (27 runs, $6.58/run); owner idea-3109 (Opus > Sol > Neon default) | Neon-high as Lead: no arm. Opus vs Hydrogen cause of stop. Claude 0/mo tier scope (Sec.1 item 6). Sol as Lead: no Lead evidence (RFM Sol row `ROLE_FIT_MAP.md:20` scores game/VS use only) |
 | **Brainstorm** | claude `opus-5-5/high` > antigravity `gemini-4-neon/high` > codex `gpt-6.3-astra/high` | **`gemini-4-neon/high`** (PROVISIONAL: follows the Lead decision, **not tested by P2**; basis unmeasured) | Claude Opus 5.5, then Astra/high | cap; spill; no stakes tie. **Decision basis: not P2.** P2 tests Lead only; Brainstorm rides Lead's gate by policy choice (same rung, same pool), with no Brainstorm-specific measurement | RFM Neon "use" Planning/Buddy: 20 Buddy runs $4.82/run; Opus Buddy 238 runs $2.12/run (Hub/@bug/@rel); Routing Conf Sec.2/5 default non-Claude Buddy | Buddy quality head-to-head Neon vs Opus (**unmeasured**); Astra Buddy: no RFM Buddy evidence |
 | **Planner** | agy `neon` > agy-claude `sonnet-5-5-medium` > claude `sonnet-5-5/medium` > codex `sol/medium` | unchanged (`gemini-4-neon`) | Sonnet 5.5 (agy-claude, then claude), then Sol/medium | cap (SPILL 23:59:38Z `rn-cd73af1548b5`: agy 97%, agy-claude exhausted -> claude sonnet) | RFM Sonnet row (20 Planner runs, $0.79/run), Neon row (1 thin Planner run, $0.81) | Planner verdict quality (thin: 1 and 20 runs) |
-| **Work Order** (hidden) | agy `neon` > claude `sonnet-5-5/medium` > codex `sol/medium` | unchanged | Sonnet, then Sol | cap; spill | `vs profiles` capability rank: agy 1, claude 2, codex 3 (MODEL_RESEARCH_1216 L88/L83/L86) | Per-run work-order quality: rank only, no run data |
-| **Implement** | agy `hydrogen-medium/medium` > claude `sonnet-5-5/medium` > opencode-go `kimi-k3.1-pro` > codex `sol/medium` | unchanged (`gemini-4-hydrogen-medium`) | Sonnet 5.5, then Sol/medium (Go Kimi `active`, default effort, rank 2 ahead of Claude rank 3 but 3rd by order; see Sec.2 intro) | cap; spill (SPILL `rn-f196fde69385`: agy 97% + Go 100% -> claude sonnet medium, reason=failover); Tier A tops: Opus/Astra | BK Sec.3 (Sonnet medium $0.46/run vs high $1.06/run); `bk-b-t2` Hydrogen medium merged 3/3; RFM Sol "use (default)" 3/3 first-try PASS ($0.51 for 3 units, A1/A5) | Hydrogen-medium Implement first-try rate on normal VS work; Kimi: 0 VS runs (RFM Kimi row `ROLE_FIT_MAP.md:34`) |
+| **Work Order** (hidden) | agy `neon` > claude `sonnet-5-5/medium` > codex `sol/medium` > opencode-go (4th provider; no rung or rank displayed) | unchanged | Sonnet, then Sol | cap; spill | `vs profiles` capability rank: agy 1, claude 2, codex 3 (MODEL_RESEARCH_1216 L88/L83/L86) | Per-run work-order quality: rank only, no run data |
+| **Implement** | agy `hydrogen-medium/medium` > claude `sonnet-5-5/medium` > opencode-go `kimi-k3.1-pro` > codex `sol/medium` | unchanged (`gemini-4-hydrogen-medium`) | Sonnet 5.5, then Sol/medium (Go Kimi `active`, default effort, rank 2 ahead of Claude rank 3 but 3rd displayed; see Sec.2 intro) | cap; spill (SPILL `rn-f196fde69385`: agy 97% + Go 100% -> claude sonnet medium, reason=failover); Tier A tops: Opus/Astra | BK Sec.3 (Sonnet medium $0.46/run vs high $1.06/run); `bk-b-t2` Hydrogen medium merged 3/3; RFM Sol "use (default)" 3/3 first-try PASS ($0.51 for 3 units, A1/A5) | Hydrogen-medium Implement first-try rate on normal VS work; Kimi: 0 VS runs (RFM Kimi row `ROLE_FIT_MAP.md:34`) |
 | **Review** | agy `neon` > agy-claude `sonnet-5-5-medium` > claude `sonnet-5-5/medium` > Go `kimi-k3.1-pro` > codex `sol/medium` > grok-sub `grok-4.7/medium` | unchanged (`gemini-4-neon`) for normal; **Tier A needs a non-Gemini reviewer** (Sec.3) | Sol (Codex) or Claude Opus for Tier A; Sonnet for normal | stakes (Tier A + Gemini writer); cap | BK Sec.2 (Sol high: 378 runs, 12/348/18, $224.92; r6+ = 82.4% of tokens); RFM Neon row (1,782 reviews, 75% PASS, 4.2% overturned) | Neon Tier A recall on seeded bugs; Grok manual-only until idea-3084 |
 | **UX Review** | agy `neon` > agy-claude `sonnet` > claude `sonnet` > codex `sol/medium` | unchanged | Sonnet 5.5, then Sol/medium; Tier A UX Review first rung Opus 5.6 (R56 table) | cap; stakes | RFM Neon row (5 thin UX Review runs, $1.15/run); RFM Opus row (252 UX Review runs, $1.60/run) | Visual-quality comparison Neon vs Claude |
 | **Pre-check** | Go `deepseek-v4.1-flash/low` > agy `hydrogen-low` > codex `sol/low` > claude `haiku-5-5/low` | unchanged | Sol/low, then Haiku | cap/peak (SPILL: Go 100%); cheap-tier workaround on carbon-low is still open (TASKS `cheap-tier-final-pick`) | BK Sec.3 (Haiku Pre-check: 50 runs, 32/1/17, $0.005/run, 5.2M tokens, `bk-d-t1`) | Go/Hydrogen-low Pre-check hit rate: not measured (only Haiku data cited). Final cheap pick (routing study S4/S5) |
@@ -67,7 +70,7 @@ and Review/UX Review inside the review quota-reset window. Or status exhausted.
 | **digest** (not a `vs profiles` role) | cheap tier (Gemini carbon-low workaround, unit `mod-flash-gone`) | unchanged | Haiku 5.5 | cap | RFM Haiku row (2,324 digests, $0.006/run; 1213B) | Final cheap-tier pick (TASKS `cheap-tier-final-pick`) |
 
 Rows other than Lead/Brainstorm already put Gemini first **by provider order** (plan "Current ladder"), so the real delta is two roles.
-Pre-check is the exception: Go first by order (Gemini hydrogen-low 2nd), Gemini first only by rank. Work Order (Go 4th) and Implement (Go 3rd) keep Go behind Gemini by order.
+Pre-check is the exception: Go first displayed (Gemini hydrogen-low 2nd), Gemini first only by rank. Work Order (Go 4th) and Implement (Go 3rd) display Go behind Gemini; Implement ranks Kimi 2nd.
 
 ## 3. Tier A independence (hard rule, unchanged)
 
@@ -89,7 +92,7 @@ touch rung order in a way that breaks R56's `OPUS_56_RE` invariant (R56 A1) and 
 
 ## 5. P2 lean: run one Neon-high Lead arm on the frozen spec, T2 only
 
-**Cap status:** Gemini main pool (antigravity-cli) at 97% weekly until 2026-12-26 22:32Z (5:32 PM ET); P2 launches at that reset, and only after a passing boot probe. Until then failover lands per role on eligible rungs under role quota rules, not a blanket Claude/GPT swap: Implement/Planner/UX Review/Review -> `claude sonnet-5-5`, Pre-check -> `codex sol` (Mod34 `rn-22ee0c841e25`: 0 of 123 routes to antigravity-cli in 2h). (Ref: `vs cap list`, 12-22 00:05Z.)
+**Cap status:** Gemini main pool (antigravity-cli) at 97% weekly until 2026-12-26 22:32Z (5:32 PM ET); P2 launches at that reset, and only after a passing boot probe. Until then failover lands per role on eligible rungs under role quota rules, not a blanket Claude/GPT swap: Implement/Planner/UX Review/Review -> `claude sonnet-5-5`, Pre-check -> `codex sol` (these destinations are Mod34 `rn-22ee0c841e25` **resolver dry-run examples**: 0 of 123 routes to antigravity-cli in 2h; the same run notes a Claude-writer Review and a live UX Review (Claude lineage) landed on `codex sol`, so Review/UX Review do not always go to Claude). (Ref: `vs cap list`, 12-22 00:05Z.)
 
 **Lean: yes, run it, T2 only (single lane `bk-*-t2` shape). P2 tests Lead only, not Brainstorm.** Reasons: P3's Lead/Brainstorm flip has no data on Neon, T2 is the
 only task that produced merges (BK Sec.1), and the cost is small next to a wrong flip. Use the BK recommendations: compact/rotate the
@@ -103,15 +106,15 @@ $0.16/M (BK Sec.3).
 `bk-b-t2`: 24.7M x $2.84 / 6.7M = $10.47 replaces Lead $3.80 (`rn-d2d14456a8d5`), so $26.40 - $3.80 + $10.47 = **$33.07**. `bk-c-t2`:
 59.4M x $2.84 / 6.7M = $25.18 replaces Lead $14.88 (`rn-bef4e0d508dd`), so $50.17 - $14.88 + $25.18 = **$60.47** (BK Sec.4 rows).
 Lead alone is about $10.47-25.18.
-**$35-70 is a planning range with a $70 ceiling**, not a measurement: it rounds the $33-60 span outward for the single-run Neon price,
-the unmeasured Neon-high turn count, and a possible Review loop (BK `bk-c-t1 M1`). Tokens: 110-180M total for the lane (BK Sec.1), of
-which the Lead is 24.7M-59.4M.
+**$35-70 is a planning range with a $70 ceiling**, not a measurement: it raises both endpoints of the exact $33.07-$60.47 (to cover the
+single-run Neon price, the unmeasured Neon-high turn count, and a possible Review loop, BK `bk-c-t1 M1`). Tokens: 110-180M total for the
+lane (BK Sec.1), of which the Lead is 24.7M-59.4M.
 Gemini pool share: the 887M in the BK header is Gemini tokens **consumed since the 12-19 reset** (BK line 10: 365.2M of it on `bk-*`),
 **not a measured weekly ceiling**; no weekly cap figure is established here. So the arm's roughly 25-60M Gemini-pool tokens are 3-7% of
 what was consumed in that window, and the share of any real cap is unknown. The remainder falls on Claude Sonnet Implement and Codex Sol
 Review. All figures are estimates from other arms. Pass bar suggestion: merge >= 3/3 T2 units at >= 120/130 hidden tests with Lead <= ~25M
 tokens and under 80 turns, i.e. match `bk-b-t2` (`rn-d2d14456a8d5`).
-If it misses, keep Claude first for Lead/Brainstorm (today's order) and Gemini as the swap, which needs no registry change.
+If it misses, keep Claude first for Lead/Brainstorm (today's displayed order) and Gemini as the swap, which needs no registry change.
 
 ## 6. Still unmeasured (consolidated)
 
