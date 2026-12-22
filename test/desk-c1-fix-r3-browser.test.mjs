@@ -65,7 +65,10 @@ test("C1 fix r3", { skip, timeout: 280_000 }, async t => {
       await input.press("Tab");
       await input.fill("status please");
       await input.press("Enter");
-      await palette.getByText(/chat draft\. Nothing was sent/).waitFor();
+      // F13: the ask is drafted in that project's One Chat (the palette closes and the project opens); Send stays explicit.
+      await palette.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => new URL(location.href).searchParams.get("team") === "other");
+      await page.waitForFunction(() => /status please/.test(document.querySelector("#shell-v2-overlord-chat .composer-row textarea")?.value ?? ""));
       await page.waitForTimeout(500);
       assert.deepEqual(sends, [], "nothing posted");
     });
