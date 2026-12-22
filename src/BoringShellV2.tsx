@@ -17,6 +17,7 @@ import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
 import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
+import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
   applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
@@ -447,6 +448,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
+    <AnswerNoticeDock />
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
@@ -459,6 +461,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   </>} />;
 
   return <>{attention.observers}
+    <AnswerNoticeDock />
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
     {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} />)}{track}{right}{navigate}</>;

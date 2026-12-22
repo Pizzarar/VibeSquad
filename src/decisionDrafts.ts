@@ -144,6 +144,10 @@ let noticeHost: symbol | null = null;
 export function useIsNoticeHost(token: symbol): boolean {
   return useSyncExternalStore(subscribeOwners, () => noticeHost === token, () => noticeHost === token);
 }
+/** Whether any mounted answer surface lists the shared notices (else the shell's fallback dock does). */
+export function useHasNoticeHost(): boolean {
+  return useSyncExternalStore(subscribeOwners, () => noticeHost !== null, () => noticeHost !== null);
+}
 const subscribeOwners = (l: () => void) => { ownerListeners.add(l); return () => void ownerListeners.delete(l); };
 export const getAnswerOwners = (): AnswerOwners => ownerSnapshot;
 export function useAnswerOwners(): AnswerOwners {

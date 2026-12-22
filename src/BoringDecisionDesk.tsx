@@ -19,14 +19,14 @@ import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
   answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest,
-  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useIsNoticeHost, useRegisterAnswerSurface,
-  type AnswerSurfaceKind, type StagedChoice,
+  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
+  type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
   ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
   draftTypedText, goneDraftText, isAutoDraft, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
-  useDecisionDrafts, useIsNoticeHost, useRegisterAnswerSurface,
+  useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
 import {
@@ -1873,14 +1873,9 @@ function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement |
   return card;
 }
 
-/** Answers a gone row or Send bar could not deliver ("Not sent, already answered: …"), listed once, by the highest-ranked
- *  mounted answer surface, until the owner closes them. */
-export function AnswerNoticeList({ token, className = "boring-decision-notices" }: { token: symbol; className?: string }) {
-  const notices = useAnswerNotices();
-  const host = useIsNoticeHost(token);
-  if (!host || notices.length === 0) return null;
+function AnswerNoticeItems({ notices, className, testId }: { notices: readonly AnswerNotice[]; className: string; testId: string }) {
   return (
-    <ul className={className} data-testid="answer-notices" aria-label="Answer notices">
+    <ul className={className} data-testid={testId} aria-label="Answer notices">
       {notices.map((n) => (
         <li key={n.key} role={n.tone === "ok" ? "status" : "alert"} className={`is-${n.tone}`} data-testid={`answer-notice-${n.id}`}>
           <span className="boring-decision-notice-text">{n.text}</span>
@@ -1888,6 +1883,27 @@ export function AnswerNoticeList({ token, className = "boring-decision-notices" 
         </li>
       ))}
     </ul>
+  );
+}
+
+/** Shared answer notices (not sent, no longer open, sent after its bar closed), listed once, by the highest-ranked
+ *  mounted answer surface, until the owner closes them. Closing is the only way one goes away. */
+export function AnswerNoticeList({ token, className = "boring-decision-notices" }: { token: symbol; className?: string }) {
+  const notices = useAnswerNotices();
+  const host = useIsNoticeHost(token);
+  if (!host || notices.length === 0) return null;
+  return <AnswerNoticeItems notices={notices} className={className} testId="answer-notices" />;
+}
+
+/** The shell's fallback: when no answer surface is mounted (the Decide panel just closed), the notices show here. */
+export function AnswerNoticeDock() {
+  const notices = useAnswerNotices();
+  const hosted = useHasNoticeHost();
+  if (hosted || notices.length === 0) return null;
+  return (
+    <div className="boring-decision-notice-dock" data-testid="answer-notice-dock">
+      <AnswerNoticeItems notices={notices} className="boring-decision-notices" testId="answer-notices" />
+    </div>
   );
 }
 
