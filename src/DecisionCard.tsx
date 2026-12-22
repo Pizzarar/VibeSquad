@@ -68,6 +68,15 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const canAnswer = role === "owner" && !readOnly;
   const applySlot = canAnswer && applyId && applyTeam && !notNow &&
     <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
+  // Sticky mode keeps only the Apply slot in the transcript. After "Not now" the docked pin's Apply option reopens it through the same vs:reopen-apply event the promise fence uses (focusApplyControl).
+  const reopenHost = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const node = reopenHost.current;
+    if (!notNow || !node) return;
+    const reopen = () => { setNotNow(false); setFocusTick(t => t + 1); };
+    node.addEventListener("vs:reopen-apply", reopen);
+    return () => node.removeEventListener("vs:reopen-apply", reopen);
+  }, [notNow]);
   if (variant === "inline" && sticky && decisionStates?.has(offer.id)) {
     if (answered || hidden) {
       return <div className="dc-question-source" data-testid="decision-card-history">
@@ -76,7 +85,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
         <span className="muted">Answered</span>
       </div>;
     }
-    return applySlot || null;
+    return applyId ? <div ref={reopenHost} style={{ display: "contents" }} data-proposal-id={applyId} data-reopen-apply={notNow || undefined}>{applySlot}</div> : null;
   }
   if (variant === "inline" && isAnswer && (answered || hidden || pinnedAnswerId === offer.id)) {
     return <div className="dc-question-source">
