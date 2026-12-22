@@ -24,7 +24,7 @@ import {
   openCommitmentLedger,
   syncResolvedHitToCommitments,
 } from "../server/commitments.mjs";
-import { getJudgingSession, pinJudgingSession, registerVersion } from "../server/playable-versions.mjs";
+import { getJudgingSession, getVersion, pinJudgingSession, registerVersion } from "../server/playable-versions.mjs";
 import {
   addHit,
   listHits,
@@ -5486,4 +5486,550 @@ test("s1 H1 regression (idea-3109): reconcileRestartWithCommitments reports stam
   assert.equal(wrongSha.reason, "stamp_mismatch");
   assert.equal(ledger.get(c.id).state, "building");
   assert.equal(ledger.get(c.id).sha, f.branchSha);
+});
+
+test("H2 regression (rn-d90e8f1ff564): Use for me waits for refresh teardown and cannot pin the outgoing version", async (t) => {
+  const f = makeRepoFixture(t);
+  const { startPreview } = await import("../server/branch-preview.mjs");
+  const { pinJudgingSession } = await import("../server/playable-versions.mjs");
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+
+  const initial = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  const baseline = await registerVersion(
+    { project: "vibesquad", commit: f.masterSha, kind: "ref", branch: "master", label: "baseline" },
+    { homeDir: f.home },
+  );
+  await pinJudgingSession("vibesquad", baseline.versionId, { homeDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "bug",
+    title: "H2 outgoing version refresh race",
+    sourceMsgId: "msg-h2-d90e-refresh",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  const newSha = commit(f.repo, "fixed.txt", "ok", "refresh during Try");
+  let notifyBuildStarted;
+  const buildStarted = new Promise((resolve) => { notifyBuildStarted = resolve; });
+  let releaseBuild;
+  const buildGate = new Promise((resolve) => { releaseBuild = resolve; });
+  const refresh = startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    refresh: true,
+    root: f.scratch,
+    home: f.home,
+    build: async (cwd, ctx) => {
+      if (ctx.sha === newSha) {
+        notifyBuildStarted();
+        await buildGate;
+      }
+      await f.fakeBuild(cwd);
+    },
+    registerOpts: { homeDir: f.home },
+  });
+  await buildStarted;
+
+  const pendingUse = useCommitmentForMe({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    versionId: initial.versionId,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  releaseBuild();
+  await refresh;
+
+  await assert.rejects(
+    () => pendingUse,
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+  );
+  assert.equal(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, baseline.versionId);
+});
+
+
+test("M1 regression (r16): outgoing version is pruned before scratch removal and POST /versions/session/pin takes preview lock", async (t) => {
+  const f = makeRepoFixture(t);
+  const { startPreview } = await import("../server/branch-preview.mjs");
+  const { getJudgingSession, getVersion } = await import("../server/playable-versions.mjs");
+
+  const initial = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  commit(f.repo, "fixed.txt", "ok", "m1 refresh");
+
+  const api = createVibesquadMiddleware(f.base, {
+    homeDir: f.home,
+    repoRoot: f.repo,
+    scratchRoot: f.scratch,
+    previewBuild: f.fakeBuild,
+    backend: { listAgents: async () => [] },
+  });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const port = server.address().port;
+  const ownerHeaders = { "x-vibesquad-token": getLocalToken(), "content-type": "application/json" };
+
+  let markInBuild;
+  const inBuild = new Promise((resolve) => { markInBuild = resolve; });
+  let releaseBuild;
+  const buildGate = new Promise((resolve) => { releaseBuild = resolve; });
+  let outgoingStatusDuringBuild = null;
+
+  const refresh = startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    refresh: true,
+    root: f.scratch,
+    home: f.home,
+    registerOpts: { homeDir: f.home },
+    build: async (cwd) => {
+      outgoingStatusDuringBuild = getVersion("vibesquad", initial.versionId, { homeDir: f.home })?.status;
+      markInBuild();
+      await buildGate;
+      await f.fakeBuild(cwd);
+    },
+  });
+
+  await inBuild;
+  assert.equal(outgoingStatusDuringBuild, "pruned");
+
+  let pinSettled = false;
+  const pinResPromise = fetch(`http://127.0.0.1:${port}/__vibesquad/versions/session/pin`, {
+    method: "POST",
+    headers: ownerHeaders,
+    body: JSON.stringify({ project: "vibesquad", versionId: initial.versionId }),
+  }).then(async (res) => {
+    pinSettled = true;
+    return { status: res.status, body: await res.json() };
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(pinSettled, false);
+  releaseBuild();
+  const refreshed = await refresh;
+  const pinRes = await pinResPromise;
+
+  assert.equal(pinRes.status, 409);
+  assert.equal(pinRes.body.code, "VERSION_NOT_READY");
+  assert.equal(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, null);
+  assert.notEqual(refreshed.versionId, initial.versionId);
+});
+
+test("s2 H1 regression (idea-3109): useCommitmentForMe re-locks when commitment previewRef changes while waiting", async (t) => {
+  const f = makeRepoFixture(t);
+  git(f.repo, "checkout", "-q", "-b", "feat/k5-try-2");
+  const branch2Sha = commit(f.repo, "b2.txt", "branch2", "branch 2 commit");
+  git(f.repo, "checkout", "-q", "feat/k5-try");
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "s2 H1 ref-switch during lock wait",
+    sourceMsgId: "msg-s2-h1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  // Hold preview lock on feat/k5-try AND feat/k5-try-2 simultaneously.
+  let markInBuild1, releaseBuild1;
+  const inBuild1 = new Promise((r) => { markInBuild1 = r; });
+  const gate1 = new Promise((r) => { releaseBuild1 = r; });
+  const p1 = startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    registerOpts: { homeDir: f.home },
+    build: async (cwd) => { markInBuild1(); await gate1; await f.fakeBuild(cwd); },
+  });
+
+  let markInBuild2, releaseBuild2;
+  const inBuild2 = new Promise((r) => { markInBuild2 = r; });
+  const gate2 = new Promise((r) => { releaseBuild2 = r; });
+  const p2 = startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try-2",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    registerOpts: { homeDir: f.home },
+    build: async (cwd) => { markInBuild2(); await gate2; await f.fakeBuild(cwd); },
+  });
+
+  await Promise.all([inBuild1, inBuild2]);
+
+  // Start Try while feat/k5-try is locked; track whether startPreviewFn ran before gate2 opened.
+  let enteredWithRef2WhileLocked = false;
+  let gate2Released = false;
+  const tryPromise = useCommitmentForMe({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    startPreviewFn: async (args) => {
+      if (args.ref === "feat/k5-try-2" && !gate2Released) {
+        enteredWithRef2WhileLocked = true;
+      }
+      return startPreview({ ...args, build: f.fakeBuild });
+    },
+  });
+
+  // Give Try time to block on feat/k5-try's lock.
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Revise commitment to feat/k5-try-2 and mark ready while Try is waiting on feat/k5-try.
+  await ledger.revise(c.id, { previewRef: "feat/k5-try-2" });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try-2" });
+  await ledger.markReady(c.id, {
+    buildRevision: 2,
+    currentStampCommit: branch2Sha,
+    sha: branch2Sha,
+    previewRef: "feat/k5-try-2",
+    buildSource: "preview",
+  });
+
+  // Release feat/k5-try while feat/k5-try-2 is still locked.
+  releaseBuild1();
+  await p1;
+  await new Promise((r) => setTimeout(r, 60));
+
+  // Try must NOT have entered startPreviewFn for feat/k5-try-2 while p2 still holds its lock.
+  assert.equal(enteredWithRef2WhileLocked, false);
+
+  gate2Released = true;
+  releaseBuild2();
+  await p2;
+  const tried = await tryPromise;
+  assert.equal(tried.ok, true);
+  assert.equal(tried.commitment.previewRef, "feat/k5-try-2");
+});
+
+test("s2 H2 regression (idea-3109): stop -> advance branch -> refresh prunes outgoing version from persistent pin", async (t) => {
+  const f = makeRepoFixture(t);
+  const initial = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  await stopPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+  });
+
+  // Advance branch and refresh after stop removed the running state record.
+  commit(f.repo, "c.txt", "3", "advance after stop");
+  const refreshed = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    refresh: true,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+
+  assert.notEqual(refreshed.versionId, initial.versionId);
+  assert.equal(getVersion("vibesquad", initial.versionId, { homeDir: f.home }).status, "pruned");
+  await assert.rejects(
+    () => pinJudgingSession("vibesquad", initial.versionId, { homeDir: f.home }),
+    (err) => err?.code === "VERSION_NOT_READY",
+  );
+});
+
+test("s2 M1 regression (idea-3109): refresh pruning the currently pinned version does not leave a pruned undo target for Flip back", async (t) => {
+  const f = makeRepoFixture(t);
+  const initial = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  await pinJudgingSession("vibesquad", initial.versionId, { homeDir: f.home });
+  assert.equal(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, initial.versionId);
+
+  const nextSha = commit(f.repo, "c.txt", "3", "advance while pinned");
+  const refreshed = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    refresh: true,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+
+  // Outgoing version was pruned.
+  assert.equal(getVersion("vibesquad", initial.versionId, { homeDir: f.home }).status, "pruned");
+
+  // Next Try + Flip back must capture only a ready undo target and succeed cleanly (no VERSION_NOT_READY).
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "s2 M1 Try after refresh pruned pinned version",
+    sourceMsgId: "msg-s2-m1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: nextSha,
+    sha: nextSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  const tried = await useCommitmentForMe({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  });
+  assert.equal(tried.versionId, refreshed.versionId);
+  assert.notEqual(tried.previousPinnedVersionId, initial.versionId);
+
+  const flipped = await flipBackCommitment({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    previousVersionId: tried.previousPinnedVersionId,
+    expectedVersionId: tried.versionId,
+    expectedTryOpId: tried.tryOpId,
+    expectedPreviewId: tried.previewId,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+  });
+  assert.equal(flipped.pinRestored, true);
+  assert.equal(flipped.restoredVersionId, null);
+});
+
+test("s2 R2 H1 regression (idea-3109): Try uses checked snapshot for preview selection and rejects mid-lock ref swap at pin time", async (t) => {
+  const f = makeRepoFixture(t);
+  git(f.repo, "checkout", "-q", "-b", "feat/k5-b");
+  const branchBSha = commit(f.repo, "b2.txt", "branch-b", "branch b");
+  git(f.repo, "checkout", "-q", "feat/k5-try");
+
+  const previewA = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  const previewB = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-b",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-try", repoRoot: f.repo, root: f.scratch, home: f.home }));
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-b", repoRoot: f.repo, root: f.scratch, home: f.home }));
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Ref swap between lock check and selection",
+    sourceMsgId: "msg-s2-r2-h1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-try",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-try" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: f.branchSha,
+    sha: f.branchSha,
+    previewRef: "feat/k5-try",
+    buildSource: "preview",
+  });
+
+  // Simulate a concurrent revision changing previewRef A -> B right after the lock-time check
+  // and before _useCommitmentForMe runs.
+  const ledgerFile = commitmentLedgerPath({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  let teamIdReads = 0;
+  const opts = {
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  };
+  Object.defineProperty(opts, "teamId", {
+    enumerable: true,
+    get() {
+      teamIdReads += 1;
+      // 1: project fallback, 2: outer requireReadyCommitment, 3: inner requireReadyCommitment under ref A lock,
+      // 4: _useCommitmentForMe destructuring (between lock check and preview selection).
+      if (teamIdReads === 4) {
+        const doc = JSON.parse(readFileSync(ledgerFile, "utf8"));
+        const rec = doc.commitments.find((x) => x.id === c.id);
+        rec.revision = 2;
+        rec.buildRevision = 2;
+        rec.previewRef = "feat/k5-b";
+        rec.sha = branchBSha;
+        writeFileSync(ledgerFile, JSON.stringify(doc, null, 2));
+      }
+      return "vibesquad";
+    },
+  });
+
+  await assert.rejects(
+    () => useCommitmentForMe(opts),
+    (err) => err instanceof CommitmentError && err.code === COMMITMENT_ERROR_CODES.REVISION_MISMATCH,
+  );
+  assert.notEqual(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, previewB.versionId);
+  assert.notEqual(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, previewA.versionId);
+});
+
+test("s2 R2 M1 regression (idea-3109): Flip back unpins when caller saved previousVersionId was pruned after Try", async (t) => {
+  const f = makeRepoFixture(t);
+  git(f.repo, "checkout", "-q", "-b", "feat/k5-b");
+  const branchBSha = commit(f.repo, "b3.txt", "branch-b", "branch b");
+  git(f.repo, "checkout", "-q", "feat/k5-try");
+
+  const previewA = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  const previewB = await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-b",
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-try", repoRoot: f.repo, root: f.scratch, home: f.home }));
+  t.after(() => stopPreview({ project: "vibesquad", ref: "feat/k5-b", repoRoot: f.repo, root: f.scratch, home: f.home }));
+
+  // Pin previewA as ordinary pin before Try on previewB.
+  await pinJudgingSession("vibesquad", previewA.versionId, { homeDir: f.home });
+
+  const ledger = openCommitmentLedger({ teamId: "vibesquad", laneId: "mod" }, { rootDir: f.home });
+  const { commitment: c } = await ledger.add({
+    kind: "work",
+    title: "Undo target pruned after Try",
+    sourceMsgId: "msg-s2-r2-m1",
+    sourceIndex: 0,
+    previewRef: "feat/k5-b",
+  });
+  await ledger.transition(c.id, "building", { previewRef: "feat/k5-b" });
+  await ledger.markReady(c.id, {
+    buildRevision: 1,
+    currentStampCommit: branchBSha,
+    sha: branchBSha,
+    previewRef: "feat/k5-b",
+    buildSource: "preview",
+  });
+
+  const tried = await useCommitmentForMe({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+  });
+  assert.equal(tried.versionId, previewB.versionId);
+  assert.equal(tried.previousPinnedVersionId, previewA.versionId);
+
+  // Refresh previewA on a new commit -> prunes previewA.versionId.
+  commit(f.repo, "a2.txt", "next", "advance previewA");
+  await startPreview({
+    project: "vibesquad",
+    ref: "feat/k5-try",
+    repoRoot: f.repo,
+    refresh: true,
+    root: f.scratch,
+    home: f.home,
+    build: f.fakeBuild,
+    registerOpts: { homeDir: f.home },
+  });
+
+  // Flip back passing the caller's saved (now pruned) previousPinnedVersionId must unpin cleanly instead of failing VERSION_NOT_READY.
+  const flipped = await flipBackCommitment({
+    teamId: "vibesquad",
+    laneId: "mod",
+    commitmentId: c.id,
+    previousVersionId: tried.previousPinnedVersionId,
+    expectedVersionId: tried.versionId,
+    expectedTryOpId: tried.tryOpId,
+    expectedPreviewId: tried.previewId,
+    repoRoot: f.repo,
+    root: f.scratch,
+    home: f.home,
+  });
+  assert.equal(flipped.pinRestored, true);
+  assert.equal(flipped.restoredVersionId, null);
+  assert.equal(getJudgingSession("vibesquad", { homeDir: f.home }).pinnedVersionId, null);
 });
