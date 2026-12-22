@@ -724,12 +724,11 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const liveNow = runnerLink === "up" && building + working > 0;
   const boardSummary = `${lastKnownText(runnerLink, `${board.totals.active} active`)} · ${board.totals.blocked} blocked · ${board.totals.coming} coming`;
   // With no Promise cards the card pulse is all zeros. When the Board has live work, say that instead of "0 building".
-  const projectPulse = !gate.known ? `${gate.note === "Status unknown" ? "Status unknown" : gate.note} · counts last known`
+  const projectPulse = !gate.known ? `${gate.note}${model.cards.length ? " · counts last known" : ""}`
     : !model.cards.length && boardLive > 0 ? boardSummary
-    : runnerLink !== "up" ? `${liveClaim(runnerLink, 0).note} · ${attentionSpaces} blocked/needs-you`
     : `${agentsCopy(building, working)} · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
   const projectDetails = model.cards.length
-    ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
+    ? `${view?.team.name ?? project}: ${gate.known ? "" : "last known, "}${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
     : !gate.known ? "Status unknown: cannot tell what is active, blocked or coming. Promise cards appear here once work is scheduled or proposed."
     : boardLive > 0
       ? `No Promise cards yet, so the waves below are empty. The project has Board items (${boardSummary})${liveNow ? ", with agents running" : ""}; switch to Board to see it.`
@@ -737,7 +736,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const summary = selectedCard
     ? `${selectedCard.title} is ${selectedCard.blocked ? "blocked" : selectedCard.statusLabel.toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
     : selectedSpace
-      ? `${selectedSpace.name}: ${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
+      ? `${selectedSpace.name}: ${gate.known ? "" : "last known, "}${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
       : "";
 
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"

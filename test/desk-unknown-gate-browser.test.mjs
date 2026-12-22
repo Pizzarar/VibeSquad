@@ -15,11 +15,15 @@ const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "H
 const WORK = [
   { workId: "w1", project: "vibesquad", lane: "desk", state: "active", nextAction: "Build page layout" },
   { workId: "w2", project: "vibesquad", lane: "hub", state: "ready", nextAction: "Wire the footer" },
+  // Promise cards (done + blocked) so the Built %, Cards done/accepted and "N of M shipped" paths render.
+  { workId: "w3", project: "vibesquad", lane: "desk", state: "done", nextAction: "Ship the header", promiseRef: "p3" },
+  { workId: "w4", project: "vibesquad", lane: "desk", state: "blocked", nextAction: "Fix the rail", promiseRef: "p4" },
 ];
 const ask = n => ({ id: `ny-00000000000000000${n}`, kind: "yesno", ask: `Ask number ${n}: ship the change?`, squad: "vibesquad", lane: "hub", lean: "Yes", ts: Date.now() - n * 60000, structured: true });
 
 // The claim words the owner never wants to see about scheduler/runner state while it is unknown.
-const CLAIM = /\b0\b|No active|Nothing active|none queued|is empty|Idle\b|Ready\b|Building|building/i;
+// Non-zero counts too ("3 blocked", "2 of 5 shipped", "Built 40%", "2/5 done"): they pass only with a "last known" qualifier (see claims()).
+const CLAIM = /\b0\b|No active|Nothing active|none queued|is empty|Idle\b|Ready\b|Building|building|\b[1-9]\d* (?:blocked|active|coming|open|hits?|shipped|done)\b|\b\d+ of \d+ shipped|Built\s*\d+%|\b\d+\/\d+\b/i;
 // Allowlist (explicit): text that is NOT a scheduler/runner claim.
 //  - Needs-you asks counts (decisions API, not the scheduler): the header chip and the rail's Needs you section.
 //  - The Keep-building overnight switch (a setting named "Keep building", fed by /leave, not the scheduler).
@@ -30,6 +34,8 @@ const ALLOW = [
   '[data-testid^="shell-v2-keep-building"]', '.tb-legend', '.tl-map-foot',
   // Section headings name a section ("Active / Ready"); they are not a claim, the count beside them is gated.
   'h2',
+  // Usage station inbox counts come from the inbox API, not the scheduler.
+  '.usage-inbox-count',
 ];
 
 const CONDITIONS = [
@@ -53,7 +59,7 @@ async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vi
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
-        ["**/__vibesquad/scheduler/status", r => sched === "down" ? r.fulfill({ status: 500, json: { error: "down" } }) : r.fulfill({ json: { projects: { vibesquad: { waveNumber: 1 } }, work: WORK } })],
+        ["**/__vibesquad/scheduler/status", r => sched === "down" ? r.fulfill({ status: 500, json: { error: "down" } }) : r.fulfill({ json: { projects: { vibesquad: { waveNumber: 1 } }, work: WORK, promises: [{ project: "vibesquad", proposalId: "p1", lane: "desk", title: "Ship the header", workIds: [] }] } })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/decisions", r => r.fulfill({ json: { items } })],
@@ -78,6 +84,7 @@ const claims = (page) => page.evaluate(({ re, flags, allow }) => {
     const el = n.parentElement;
     const text = (n.nodeValue || "").trim();
     if (!el || !text || !rx.test(text)) continue;
+    if (/last known/i.test(text)) continue;
     if (["SCRIPT", "STYLE", "NOSCRIPT"].includes(el.tagName)) continue;
     const box = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
@@ -121,6 +128,8 @@ const SURFACES = [
   { id: "1024-cockpit", width: 1024, height: 800, url: "/?team=vibesquad&focus=1", wait: "shell-v2-build-timeline" },
   { id: "1440-timeline", width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" },
   { id: "1024-timeline", width: 1024, height: 800, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" },
+  // Promise track (Built / Cards / Scope tiles, Concept badge) lives beside the Usage station.
+  { id: "1440-track", width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-track" },
   { id: "390-phone", width: 390, height: 844, url: "/?team=vibesquad&focus=1", wait: "" },
 ];
 

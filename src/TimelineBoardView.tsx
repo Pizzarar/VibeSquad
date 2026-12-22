@@ -169,7 +169,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       {tiles.map(({ bucket, note, warn }) => {
         const noteText = note.join(" · ");
         const label = BUCKET_LABEL[bucket];
-        return <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} data-unknown={!live ? true : undefined} aria-pressed={filter === bucket}
+        return <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} data-zero={live && !dash(bucket) && count(bucket) === 0 ? true : undefined} data-unknown={!live ? true : undefined} aria-pressed={filter === bucket}
           title={`${dash(bucket) ? "—" : count(bucket)} ${label.toLowerCase()} · ${noteText}${warn ? ` · ${warn}` : ""}. ${filter === bucket ? "Click to show everything." : `Show only ${label}.`}`}
           onClick={() => onFilter(filter === bucket ? null : bucket)}>
           <b>{dash(bucket) ? "—" : count(bucket)}</b><span>{label}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>

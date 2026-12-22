@@ -61,10 +61,11 @@ test("cockpit: rail, header and Build Flow drop live claims when the runner disc
     assert.doesNotMatch(await rail.getAttribute("title"), /Building/);
     assert.doesNotMatch(await rail.getAttribute("aria-label"), /, building$/);
     assert.match(await rail.getAttribute("aria-label"), /last known: building/);
-    assert.equal(await header.getAttribute("data-state"), "stale");
-    assert.equal(await header.textContent(), "last known: building");
+    // The header shows the amber non-claiming "Status unknown" state on link down (statusUnknown in BoringShellV2), not a "stale" building label.
+    assert.equal(await header.getAttribute("data-state"), "unknown");
+    assert.equal(await header.textContent(), "Status unknown · last known: 2 agents");
     assert.equal(await page.locator('[data-testid="header-working-signal"][data-working="on"]').count(), 0);
-    assert.equal(await page.getByTestId("header-working-signal").getAttribute("data-working"), "offline");
+    assert.equal(await page.getByTestId("header-working-signal").count(), 0); // replaced by the amber Status unknown state
     const flow = await presence.textContent();
     assert.match(flow, /Runner offline/);
     assert.doesNotMatch(flow.replace(/last known:[^·]*/i, ""), LIVE_CLAIM);

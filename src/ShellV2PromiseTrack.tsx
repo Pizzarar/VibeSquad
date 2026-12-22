@@ -267,7 +267,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     : awakeViews, projectLogs) : [];
   const live = liveLanes.length > 0;
   const empty = !showSlots && !live;
-  const concept = owner && empty && !!feed.status && !feed.error;
+  const concept = owner && empty && !!feed.status && !feed.error && gate.known;
+  const unknownTrack = owner && !!feed.status && !feed.error && !gate.known;
   const loadError = owner && !live && feed.error && !feed.status;
   const kickoffLabel = `kickoff scope above, ${track.growth} added since`;
   const spendTop = track.agentSpend[0]?.usd || 1;
@@ -277,6 +278,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const showFooter = owner && (hasTodayData || hasSpendData);
   const titleId = useId();
   const exploringTitle = useId();
+  // Slot labels (Building, ready…) are cached scheduler states: without a confirmed link they are only "last known".
+  const slotLabel = (slot: { state: string; label: string }) => gate.known || slot.state === "proposed" ? slot.label : `last known: ${slot.label}`;
+
   return <aside id="shell-v2-track" className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
     data-read-only={!owner || undefined} data-empty={empty || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
     <div className="shell-v2-track-heading">
@@ -285,7 +289,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       {live || concept ? <span className="shell-v2-station-badge">{live ? "Live" : "Concept"}</span>
         : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
     </div>
-    {owner && feed.status && showSlots && <div className="shell-v2-tiles shell-v2-track-summary" role="group" aria-label="Wave summary">
+    {unknownTrack && showSlots && <UnknownNote text="Status unknown: Built, Cards and Scope are last known and hidden" />}
+    {owner && feed.status && showSlots && gate.known && <div className="shell-v2-tiles shell-v2-track-summary" role="group" aria-label="Wave summary">
       <Tile label="Built" title="Share of scheduled cards landed" value={track.accepted ? `${Math.round(track.done / track.accepted * 100)}%` : null} />
       <Tile label="Cards" value={`${track.done}/${track.accepted}`} />
       <Tile label="Scope" title={track.growth === null ? "Kickoff scope unavailable" : "Cards added since kickoff"}
@@ -295,7 +300,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     {concept ? <StationConceptCard description="Lane jobs and Promise cards will appear here as work is added." />
       : empty && <div className="shell-v2-track-empty">
         <span data-testid="shell-v2-track-empty">
-          {!owner ? "Promise progress is shown to the owner."
+          {unknownTrack ? <UnknownNote text="Status unknown: Promise cards appear here once the runner link is confirmed." /> : !owner ? "Promise progress is shown to the owner."
             : feed.error ? "Could not load Promise progress."
             : "Loading Promise progress…"}
         </span>
@@ -326,7 +331,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             <button type="button" className="shell-v2-slot-toggle" aria-pressed={pressed} title={name}
               onClick={() => setSelected(pressed ? null : key)}>
               <span className="shell-v2-slot-title">{name}</span>
-              <span className="shell-v2-slot-chip">{state}</span>
+              <span className="shell-v2-slot-chip">{gate.known ? state : <UnknownNote text={`last known: ${state}`} />}</span>
             </button>
             {(hasSummary || pressed) && <div className="shell-v2-live-lane-detail">
               {detail && <p title={detail}>{detail}</p>}
@@ -367,13 +372,13 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           <li className="shell-v2-track-row" data-state={slot.state}
             data-review={slot.state === "active" && slot.segments.some(segment => segment.tone === "review") || undefined} data-open={expanded || undefined}>
             <button type="button" className="shell-v2-slot-toggle" data-testid="shell-v2-promise-slot" aria-expanded={expanded}
-              aria-label={`${slot.title} · ${location} · ${slot.label}`} title={`${slot.title} · ${location}`} onClick={toggle}>
+              aria-label={`${slot.title} · ${location} · ${slotLabel(slot)}`} title={`${slot.title} · ${location}`} onClick={toggle}>
               <span className="shell-v2-slot-number" aria-hidden="true">{index + 1}</span>
               <span className="shell-v2-slot-title">{slot.title}</span>
-              {expanded ? <span className="shell-v2-slot-chip">{slot.label}</span>
+              {expanded ? <span className="shell-v2-slot-chip">{slotLabel(slot)}</span>
                 : slot.state === "proposed" ? <span className="shell-v2-slot-meta">{slot.cost === null ? "Cost —" : formatUsd(slot.cost)}</span>
                 : slot.state === "later" || slot.state === "held" || slot.state === "parked" || slot.state === "ready" || slot.state === "unknown"
-                  ? <span className="shell-v2-slot-meta">{slot.label}</span>
+                  ? <span className="shell-v2-slot-meta">{slotLabel(slot)}</span>
                   : <>
                     {slot.now.map(row => <AgentMark key={row.agent} agent={row.agent} />)}
                     <Segments slot={slot} />
