@@ -3687,6 +3687,8 @@ html, body, #root { overflow-x: hidden; }
 .pin-reply input { flex: 1; min-width: 0; background: var(--well); border: 1px solid var(--line); color: var(--text); padding: 5px 8px; font: inherit; font-size: 12px; }
 .pin-reply input:focus { border-color: var(--cyan); outline: none; }
 .pin-reply-err { flex-basis: 100%; }
+.pin-reply-chat { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; cursor: pointer; background: var(--well); border: 1px solid var(--line); color: var(--muted); padding: 5px 8px; font: inherit; font-size: 12px; }
+.pin-reply-chat:hover, .pin-reply-chat:focus-visible { border-color: var(--cyan); color: var(--text); outline: none; }
 .pin-grid-done { margin-top: 10px; }
 .pin-full-toggle { align-self: center; }
 
