@@ -1500,7 +1500,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           setShellCardId(undefined);
           focusClassic.current = true;
           setShell("classic");
-        }} onOpenLane={openShellLane} canOpenLane={canOpenShellLane} />}
+        }} onOpenLane={openShellLane} onOpenExploringLane={openSelectedLane} canOpenLane={canOpenShellLane} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (
         <dialog ref={returnDialog} className="boring-return-overlay" role="dialog" aria-modal="true"

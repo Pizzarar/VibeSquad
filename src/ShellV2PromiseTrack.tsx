@@ -83,7 +83,7 @@ function Segments({ slot, expanded = false }: { slot: Exclude<CockpitSlot, Propo
   </span>;
 }
 
-function SlotDetail({ slot, onApprove }: { slot: CockpitSlot; onApprove: (slot: ProposedSlot) => void }) {
+function SlotDetail({ slot, onApprove, openLane }: { slot: CockpitSlot; onApprove: (slot: ProposedSlot) => void; openLane?: () => void }) {
   if (slot.state === "proposed") {
     return <div className="shell-v2-slot-detail">
       <p>{capsText(slot.row.proposal.promise).join(" · ") || "Spending limits unavailable"}</p>
@@ -107,6 +107,8 @@ function SlotDetail({ slot, onApprove }: { slot: CockpitSlot; onApprove: (slot: 
       <AgentMark agent={row.agent} /><b>{row.agent}</b><span>{row.text}</span>
     </div>)
       : <p>{detail}</p>}
+    {openLane && <a className="shell-v2-open-lane" data-testid="shell-v2-slot-open" href={`?team=${encodeURIComponent(slot.work.project)}&lane=${encodeURIComponent(slot.work.lane)}`}
+      onClick={event => { event.preventDefault(); openLane(); }}>Open lane</a>}
   </div>;
 }
 
@@ -203,7 +205,7 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
   }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));
 }
 
-export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, canOpenLane, exploringExpanded = false }: {
+export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, onOpenExploringLane, canOpenLane, exploringExpanded = false }: {
   exploringExpanded?: boolean;
   owner: boolean;
   project: { id: string; name: string } | null;
@@ -219,6 +221,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   awakeViews?: readonly TeamView[];
   projectLogs?: Record<string, FeedEntry[]>;
   onOpenLane?: (projectId: string, laneId: string) => void;
+  /** Opens an Exploring lane's own chat (RiffBot/Overlord), not the Desk's attention/audit-worker routing. */
+  onOpenExploringLane?: (projectId: string, laneId: string) => void;
   canOpenLane?: (projectId: string, laneId: string) => boolean;
 }) {
   const [proposalKey, setProposalKey] = useState<string | null>(null);
@@ -376,7 +380,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
                     <Segments slot={slot} />
                   </>}
             </button>
-            {expanded && <SlotDetail slot={slot} onApprove={setApproval} />}
+            {expanded && <SlotDetail slot={slot} onApprove={setApproval}
+              openLane={slot.state !== "proposed" && onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) ? () => onOpenLane(projectId, laneId) : undefined} />}
           </li>
           {track.kickoffAfter === slot.key && <li className="shell-v2-kickoff">{kickoffLabel}</li>}
         </Fragment>;
@@ -408,7 +413,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               <p>{state}{stage !== "unknown" ? ` · ${explorationStages[stage]}` : ""}</p>
               {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-exploring-open"
                 href={`?team=${encodeURIComponent(projectId)}&lane=${encodeURIComponent(laneId)}`}
-                onClick={event => { event.preventDefault(); onOpenLane(projectId, laneId); }}>Open lane</a>}
+                onClick={event => { event.preventDefault(); (onOpenExploringLane ?? onOpenLane)?.(projectId, laneId); }}>Open lane</a>}
             </div>}
           </li>;
         })}

@@ -40,10 +40,11 @@ html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-station-
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) { min-height: 244px; }
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] .shell-v2-right-prompts { display: none; }
 }
-/* One Needs-you surface: outside the Decision Desk page the workspace is the center column alone (no Needs you or Selected card column). */
+/* One Needs-you surface: outside the Decision Desk page the workspace is the center column alone (no Needs you or Selected card column);
+   the Decision Desk page is the Needs you column plus the center. */
 html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace[data-no-needs] {
   grid-template-columns: minmax(0, 1fr);
 }
 html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace:not([data-no-needs]) {
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: clamp(220px, 28%, 390px) minmax(0, 1fr);
 }
