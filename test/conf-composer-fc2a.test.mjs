@@ -161,7 +161,29 @@ test("pitch success clears the touched marker so a later server draft seeds; fai
   assert.equal(isDraftTouched(bad), true);
   // wiring: only the success branch clears the marker, after conference.pitch resolves and before the catch.
   const body = src.slice(src.indexOf("async function pitch("), src.indexOf("function resyncRoom") );
-  const ok = body.indexOf("await conference.pitch"), clr = body.indexOf("clearDraftTouched(draftKey)"), cat = body.indexOf("} catch");
+  const ok = body.indexOf("await conference.pitch"), clr = body.indexOf("clearDraftTouched(draftKey, editGen)"), cat = body.indexOf("} catch");
   assert.ok(ok > 0 && clr > ok && clr < cat, "clearDraftTouched sits in the success branch");
   assert.equal(body.match(/clearDraftTouched/g).length, 1);
+});
+
+test("edits during a pending pitch (even emptying) keep the marker when the pitch succeeds", async () => {
+  const { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft } = await import("../src/drafts.ts");
+  const key = "conf-gen-test-room";
+  markDraftTouched(key); setDraft(key, "first pitch");
+  let resolve; const inflight = new Promise(r => { resolve = r; });
+  const editGen = draftEditGen(key); // pitch() captures at submit
+  clearDraft(key);
+  const run = inflight.then(() => clearDraftTouched(key, editGen));
+  // remounted composer: owner types, then deliberately empties the draft while the pitch is in flight
+  markDraftTouched(key); setDraft(key, "typed");
+  markDraftTouched(key); setDraft(key, "");
+  resolve(); await run;
+  assert.equal(isDraftTouched(key), true);
+  assert.equal(seedConferenceDraft({ local: getDraft(key), touched: isDraftTouched(key), server: "draft from another browser" }), null);
+  // uninterrupted send still clears
+  const calm = "conf-gen-test-room-calm";
+  markDraftTouched(calm); setDraft(calm, "x");
+  const g = draftEditGen(calm); clearDraft(calm); clearDraftTouched(calm, g);
+  assert.equal(isDraftTouched(calm), false);
+  assert.equal(seedConferenceDraft({ local: getDraft(calm), touched: isDraftTouched(calm), server: "later" }), "later");
 });

@@ -4,7 +4,7 @@ import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
 import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
-import { clearDraft, clearDraftTouched, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
+import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
 import { seedConferenceDraft } from "./conferenceDraftSeed";
 import "./ConferenceRoom.css";
 
@@ -665,12 +665,13 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     setPitching(true);
     setError("");
     setPitchError("");
+    const editGen = draftEditGen(draftKey);
     clearDraft(draftKey);
     try {
       const { room } = await conference.pitch(id, message.trim());
       roomGen.current += 1;
       savedDraft.current = "";
-      clearDraftTouched(draftKey);
+      clearDraftTouched(draftKey, editGen);
       setRoom(room);
     } catch (error) {
       if (!getDraft(draftKey)) setDraft(draftKey, message);
