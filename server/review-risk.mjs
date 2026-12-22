@@ -40,8 +40,11 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   if (elevateOnPaths) {
     names = narrowed ? await git("diff", "--name-only", "-z", "--no-renames", ...range, "--") : await changedPaths(scope.base, scope.range);
     // A narrower delta never lowers the risk of the branch it sits on (rn-3e2c7f16c1ab H2: landed endpoints too).
-    if (narrowed && names != null && scope.base) {
-      const branchNames = await changedPaths(scope.base, scope.range);
+    // rn-6bb883c49166 H1: classify the whole branch, found without the delta base (on a landed branch a later-round base
+    // makes the historical fork check return ""). No fork at all: changedPaths scans the tip's whole history, never only the delta.
+    if (narrowed && names != null) {
+      const branch = historicalRef ? await reviewScope(cwd, tip, "") : scope;
+      const branchNames = await changedPaths(branch.base, branch.range);
       names = branchNames == null ? null : names + branchNames;
     }
     if (names == null) throw new Error("Cannot inspect Review paths");

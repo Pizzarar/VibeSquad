@@ -5089,7 +5089,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           !("vs.review-base" in reqLabels || "vs.review-tip" in reqLabels) &&
           isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
         if (normalEvidence && risk && reviewWriter) {
-          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": "usage" };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": risk.narrowed ? "delta" : "usage" };
           if (config.labels) next.labels = nextReqLabels;
           changed = true;
         }
@@ -5117,6 +5117,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             : `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
+        }
+        // rn-6bb883c49166 H1: every narrowed review carries the hook-only delta stamp, whatever its stakes route, so a delta
+        // PASS never stands in for full-tip evidence (verdict.mjs matchesStamp).
+        if (risk?.narrowed && (nextReqLabels ?? reqLabels)["vs.review-evidence"] !== "delta") {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.review-evidence": "delta" };
+          if (config.labels) next.labels = nextReqLabels;
+          changed = true;
         }
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
         // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at

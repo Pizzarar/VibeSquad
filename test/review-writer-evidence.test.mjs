@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
-import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, loadWriterEvidence, readRunActivity, reviewScope } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
   cumulativeWriters,
@@ -2336,4 +2336,42 @@ test("rn-3e2c7f16c1ab H2: a landed endpoint never stands in for a live branch wi
   git(repo, ["checkout", "-q", UNIT]);
   const landed = await inspectReview(repo, { branch: UNIT, reviewRange: `${base}..${merge2}` });
   assert.deepEqual([landed.narrowed, landed.tip], [true, merge2]);
+}));
+
+// ---- rn-6bb883c49166 H1: a narrowed delta classifies the whole branch, and fails closed without a fork
+
+test("rn-6bb883c49166 H1 (a): an earlier auth commit + a later docs-only delta stays Tier A", withRepo(async ({ repo }) => {
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const auth = commitFile(repo, "auth.ts", T0);
+  commitFile(repo, "NOTES.md", T0 + 30 * MIN);
+  const labels = { branch: UNIT, stakes: "normal", reviewRange: `${auth}..HEAD` };
+  // No mainline at all: no fork can be resolved. The delta alone is docs-only.
+  git(repo, ["branch", "-q", "-D", "master"]);
+  assert.equal((await reviewScope(repo, git(repo, ["rev-parse", "HEAD"]))).base, "");
+  const noFork = await inspectReview(repo, labels);
+  assert.deepEqual([noFork.narrowed, noFork.elevated, noFork.base], [true, true, auth]);
+  assert.notEqual(noFork.stakes, "normal");
+  git(repo, ["update-ref", "refs/remotes/origin/master", `${auth}~1`]);
+  const withFork = await inspectReview(repo, labels);
+  assert.deepEqual([withFork.narrowed, withFork.elevated], [true, true]);
+  assert.notEqual(withFork.stakes, "normal");
+}));
+
+test("rn-6bb883c49166 H1 (b): a landed branch whose delta base hides the fork never classifies as normal", withRepo(async ({ repo }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const auth = commitFile(repo, "auth.ts", T0);
+  commitFile(repo, "NOTES.md", T0 + 30 * MIN);
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 40 * MIN);
+  const merge = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/master", merge]);
+  // The delta base (a later round) makes the historical fork check return "".
+  assert.equal(await reviewScope(repo, merge, auth).then(s => s.base), "");
+  for (const checkout of ["master", UNIT]) {
+    git(repo, ["checkout", "-q", checkout]);
+    const review = await inspectReview(repo, { stakes: "normal", reviewRange: `${auth}..${merge}` });
+    assert.deepEqual([review.narrowed, review.elevated, review.base, review.tip], [true, true, auth, merge], checkout);
+    assert.notEqual(review.stakes, "normal");
+  }
 }));

@@ -1206,6 +1206,30 @@ test("2802 L2: ambiguous branch writers exclude a family without attesting Usage
   }
 }));
 
+test("rn-6bb883c49166 H1: a narrowed normal-stakes Review carries the hook-only delta stamp and never attests a tip", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const tip = evCommit(repo, "notes.txt", EV_T0 + 30 * EV_MIN);
+  const deltaBase = evGit(repo, ["rev-parse", "HEAD~1"]);
+  for (const provider of ["opencode", "codex"]) {
+    const h = harness();
+    try {
+      await h.attachPaseo([{ ...agents[1], provider, model: "gpt-6" }]);
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", reviewRange: `${deltaBase}..HEAD` }),
+      });
+      assert.equal(out.labels.stakes, "normal", provider);
+      // Normal route, with (codex) or without (opencode) Usage writer evidence: always the delta stamp, never "usage".
+      assert.equal(out.labels["vs.review-evidence"], "delta", provider);
+      const agent = toAgent({ meta: { labels: out.labels } });
+      assert.equal(agent.labels["vs.review-evidence"], "delta");
+      assert.equal(evaluateVerdictGate({ agent: { ...out.config, ...agent, title: "Review" },
+        lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).ok, false, provider);
+    } finally {
+      h.stop?.();
+    }
+  }
+}));
+
 test("2802: non-merge authors and trailers only add exclusions, never a self-review", withEnv(async env => {
   const { repo } = evFixture(env);
   const base = evGit(repo, ["rev-parse", "HEAD"]);
