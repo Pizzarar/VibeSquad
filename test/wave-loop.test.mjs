@@ -1,12 +1,12 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runWaveDryRun, waveFixture, WAVE_PROJECT } from "../scripts/wave-loop-scenario.mjs";
-import { assertIntegrationBranch, createWave, defaultWaveBackend, ownerOkValid, resetWaveUnit, setUnitOwnerOk, tick, wavePath } from "../server/wave-loop.mjs";
-import { setControllerRun } from "../server/studio-scheduler.mjs";
-import { withFileLock } from "../server/file-lock.mjs";
+import { assertIntegrationBranch, createWave, defaultWaveBackend, MERGE_GIT_TIMEOUT_MS, ownerOkValid, resetWaveUnit, setUnitOwnerOk, tick, wavePath } from "../server/wave-loop.mjs";
+import { createWork, dispatchUnit, setControllerRun } from "../server/studio-scheduler.mjs";
+import { FILE_LOCK_STALE_MS, withFileLock } from "../server/file-lock.mjs";
 import { patchTeamsRegistryAsync } from "../server/teams-file.mjs";
 import { commandScheduler, parseArgs } from "../cli/vs.mjs";
 import { AGENT_WRITE_ALLOWLIST } from "../server/vibesquad-api.mjs";
@@ -393,4 +393,130 @@ test("never writes refs/heads/master: mainline unit branches, master receipts an
     { code: "INTEGRATION_STALE_BRANCH" });
   assert.equal(f.ref("master"), f.master, "master ref unchanged");
   assert.equal(f.git("reflog", "--format=%H", "refs/heads/master").split("\n").length, 1, "master never moved");
+});
+
+// --- review round 1 ---------------------------------------------------------------------------------------------------
+const workRows = f => Object.values(f.state().work);
+
+test("r1 M1: a failed retire stops the tick and is retried first next tick, so the Deliver slot frees", async t => {
+  const f = await fixture(t);
+  await ready(f);
+  const real = defaultWaveBackend.retireWork;
+  let failOnce = true;
+  f.opts.waveBackend.retireWork = async (id, input, o) => {
+    if (failOnce) { failOnce = false; throw Object.assign(new Error("state busy"), { code: "ELOCKTIMEOUT" }); }
+    return real(id, input, o);
+  };
+  const first = await f.tick();
+  assert.equal(first.code, "RETIRE_FAILED", JSON.stringify(first));
+  assert.equal(f.unit("u1").status, "merged");
+  assert.equal(f.unit("u1").retirePending, true);
+  assert.equal(f.unit("u2").status, "pending", "no next unit while u1 still holds the slot");
+  assert.deepEqual(workRows(f).map(w => w.state), ["active"]);
+  const second = await f.tick();
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.ok(second.events.some(e => e.event === "retired" && e.unit === "u1"));
+  assert.deepEqual(["u1", "u2", "u3"].map(id => f.unit(id).status), ["merged", "merged", "merged"]);
+  assert.deepEqual(workRows(f).map(w => w.state), ["done", "done", "done"]);
+});
+
+test("r1 M1: a parked unit whose retire failed is retired on the next tick too", async t => {
+  const f = await fixture(t, { units: 2 });
+  await ready(f);
+  f.behavior.set("u1", "fail");
+  const real = defaultWaveBackend.retireWork;
+  let failOnce = true;
+  f.opts.waveBackend.retireWork = async (id, input, o) => {
+    if (failOnce) { failOnce = false; throw new Error("boom"); }
+    return real(id, input, o);
+  };
+  assert.equal((await f.tick()).code, "RETIRE_FAILED");
+  assert.equal(f.unit("u1").status, "parked");
+  await f.tick();
+  assert.equal(f.unit("u2").status, "merged");
+  const u1Row = f.state().work[f.unit("u1").workId];
+  assert.equal(u1Row.state, "parked");
+  assert.equal(u1Row.retired.outcome, "parked");
+});
+
+test("r1 M2: a work row created but never saved on the unit is retired, not left holding the cap", async t => {
+  const f = await fixture(t, { units: 1 });
+  await ready(f);
+  let crashOnce = true;
+  f.opts.waveBackend.createWork = async (input, o) => {
+    const w = await createWork(input, o);
+    if (crashOnce) { crashOnce = false; throw Object.assign(new Error("crash after create"), { status: 409, code: "CRASH" }); }
+    return w;
+  };
+  const first = await f.tick();
+  assert.equal(first.ok, false);
+  assert.equal(f.unit("u1").workId, undefined, "the unit never recorded the row");
+  assert.deepEqual(workRows(f).map(w => w.state), ["active"]);
+  const second = await f.tick();
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.ok(second.events.some(e => e.event === "orphan-retired"));
+  assert.equal(f.unit("u1").status, "merged", JSON.stringify(f.unit("u1")));
+  const rows = workRows(f);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(w => w.state !== "active"), JSON.stringify(rows.map(w => w.state)));
+});
+
+test("r1 M3: the merge git budget fits inside the state-lock stale window", () => {
+  assert.ok(3 * MERGE_GIT_TIMEOUT_MS < FILE_LOCK_STALE_MS, `${MERGE_GIT_TIMEOUT_MS} vs ${FILE_LOCK_STALE_MS}`);
+});
+
+test("r1 M3: state lock lost during the merge -> needs-owner MERGE_LOCK_LOST, never merged", async t => {
+  const f = await fixture(t, { units: 2 });
+  await ready(f);
+  const lockFile = join(f.homeDir, "studio-scheduler", "state.json.lock");
+  t.after(() => rmSync(lockFile, { force: true }));
+  let once = true;
+  f.opts.waveBackend.mergeFastForward = a => {
+    const sha = defaultWaveBackend.mergeFastForward(a);
+    if (once) {
+      once = false;
+      // Another writer reaped us mid-merge and holds the lock now (already stale itself, so later writers can go on).
+      writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, startedAt: Date.now() - 10 * FILE_LOCK_STALE_MS, token: "other" }));
+    }
+    return sha;
+  };
+  const out = await f.tick({ maxUnits: 1 });
+  assert.equal(f.unit("u1").status, "needs-owner", JSON.stringify(out));
+  assert.equal(f.unit("u1").reason, "MERGE_LOCK_LOST");
+  assert.equal(f.unit("u1").tip, f.ref(f.integration), "records where the ref went");
+  assert.ok(!out.events.some(e => e.event === "merged"));
+  assert.equal(f.state().work[f.unit("u1").workId].state, "parked");
+});
+
+test("r1 L1: production dispatchUnit refuses a stale run id at grant (no spawn)", async t => {
+  const f = await fixture(t, { units: 1 });
+  await ready(f);
+  let spawns = 0;
+  const backend = { waitForFinish: async () => { throw new Error("no agent should run"); } };
+  const spawnWorker = async () => { spawns++; return { id: "rn-x" }; };
+  // Real dispatchUnit; the re-flip lands after the wave loop's own pre-dispatch check, so only the grant can catch it.
+  f.opts.waveBackend.dispatch = async (workId, input, o) => { await remint(f); return dispatchUnit(workId, input, o); };
+  const out = await f.tick({ backend, spawnWorker });
+  assert.equal(out.code, "CONTROLLER_STALE", JSON.stringify(out));
+  assert.equal(out.events.at(-1).at, "dispatch");
+  assert.equal(spawns, 0);
+  assert.equal(f.state().work[f.unit("u1").workId].dispatch, undefined, "no attempt was granted");
+  assert.equal(f.unit("u1").status, "running");
+});
+
+test("r1 L2: reset re-checks the new branch inside the wave-file lock", async t => {
+  const f = await fixture(t, { units: 1 });
+  await ready(f);
+  f.behavior.set("u1", "fail");
+  await f.tick();
+  assert.equal(f.unit("u1").status, "parked");
+  let pending;
+  await withFileLock(wavePath(WAVE_PROJECT, f.opts), async () => {
+    pending = resetWaveUnit(WAVE_PROJECT, "u1", { ...f.opts, branch: "wave/w1/u1-r2" });
+    pending.catch(() => {});
+    await new Promise(r => setTimeout(r, 50));
+    f.git("branch", "wave/w1/u1-r2", f.master); // created after reset started, before it takes the lock
+  });
+  await assert.rejects(pending, { code: "BRANCH_EXISTS" });
+  assert.equal(f.unit("u1").status, "parked");
 });

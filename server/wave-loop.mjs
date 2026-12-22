@@ -8,11 +8,11 @@ import { execFileSync } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { isFileLockError, LOCK_TIMEOUT, updateJsonFile, withFileLock } from "./file-lock.mjs";
+import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
-  assertRunId, createWork, dispatchUnit, getWork, projectPause, readSchedulerState, retireWork, setControllerRun,
+  assertRunId, createWork, dispatchUnit, getWork, listWork, projectPause, readSchedulerState, retireWork, setControllerRun,
   storedRunId, teams,
 } from "./studio-scheduler.mjs";
 import { laneControllerOf, vibesquadHome } from "./teams-file.mjs";
@@ -28,6 +28,14 @@ const MAX_UNITS = 50;
 const MAX_EVENTS = 200;
 const QUOTE_MAX = 2000;
 const SHA_RE = /^[0-9a-f]{40}$/;
+/**
+ * Per-call git timeout for the integration merge, which runs under the scheduler state lock (three git calls). Lock
+ * staleness is judged by the waiter with its own staleMs (every other state writer uses FILE_LOCK_STALE_MS), so the
+ * whole merge must finish well inside that: 3 x this < FILE_LOCK_STALE_MS. The holder re-checks ownership after the
+ * merge anyway (MERGE_LOCK_LOST).
+ */
+export const MERGE_GIT_TIMEOUT_MS = Math.floor(FILE_LOCK_STALE_MS / 4);
+const TERMINAL = new Set(["merged", "parked", "needs-owner"]);
 const NAME_RE = /^[A-Za-z0-9][\w.-]{0,63}$/;
 const BRANCH_RE = /^[\w-][\w.-]*(\/[\w-][\w.-]*)*$/;
 // dispatchUnit refusals that need an owner decision, never another automatic try.
@@ -189,11 +197,7 @@ export async function resetWaveUnit(project, unitId, opts = {}) {
   assertOwner("resetting a wave unit", opts);
   const newBranch = opts.branch;
   const key = okKey(opts);
-  const prior = readWave(project, opts);
-  if (prior?.units && typeof newBranch === "string" && unitBranchOk(newBranch, prior.integrationBranch) &&
-      !prior.units.some(x => x.branch === newBranch || (x.priorBranches ?? []).includes(newBranch)) &&
-      refSha(gitIn(projectRepo(project, opts)), newBranch))
-    waveFail(`branch ${newBranch} already exists; reset needs a fresh branch name`, "BRANCH_EXISTS", 409);
+  const git = gitIn(projectRepo(project, opts));
   return updateJsonFile(wavePath(project, opts), wave => {
     const u = wave?.units?.find(x => x.id === unitId);
     if (!u) waveFail("unknown unit", "UNKNOWN_UNIT", 404);
@@ -201,11 +205,14 @@ export async function resetWaveUnit(project, unitId, opts = {}) {
     if (!unitBranchOk(newBranch, wave.integrationBranch) || newBranch === u.branch ||
         wave.units.some(x => x.branch === newBranch || (x.priorBranches ?? []).includes(newBranch)))
       waveFail("reset needs a new, unused unit branch name (--branch <name>)", "INVALID_WAVE", 400);
+    // Checked inside the wave-file lock (r1 L2), so a branch created between a pre-check and the write still refuses.
+    if (refSha(git, newBranch))
+      waveFail(`branch ${newBranch} already exists; reset needs a fresh branch name`, "BRANCH_EXISTS", 409);
     const okWasValid = ownerOkValid(wave, u, opts);
     u.priorBranches = [...(u.priorBranches ?? []), u.branch];
     const oldBranch = u.branch;
     u.branch = newBranch;
-    for (const k of ["workId", "worktree", "base", "reason", "failures", "waiting", "tip"]) delete u[k];
+    for (const k of ["workId", "worktree", "base", "reason", "failures", "waiting", "tip", "retiredAt", "retirePending"]) delete u[k];
     u.status = "pending";
     if (okWasValid) u.ownerOk = { ...u.ownerOk, sig: sign(key, okPayload(wave, u, u.ownerOk)) };
     pushEvent(wave, { ts: now(opts), unit: u.id, event: "reset", from: oldBranch, branch: newBranch });
@@ -236,8 +243,8 @@ export async function startWave(project, opts = {}) {
 }
 
 // --- git ------------------------------------------------------------------------------------------------------------
-const gitIn = cwd => (...args) => execFileSync("git", args, {
-  cwd, encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+const gitIn = (cwd, timeout = 30000) => (...args) => execFileSync("git", args, {
+  cwd, encoding: "utf8", timeout, stdio: ["ignore", "pipe", "pipe"] }).trim();
 function refSha(git, branch) {
   const line = git("for-each-ref", "--format=%(objectname) %(symref)", "refs/heads/" + branch);
   const [sha, alias] = line.split(" ");
@@ -283,11 +290,12 @@ export const defaultWaveBackend = {
   integrationWorktree: ({ repoRoot: repo, branch }) => ({ path: worktreeOf(gitIn(repo), branch) ?? createManagedWorktree(repo, branch).path }),
   createWork: (input, opts) => createWork(input, opts),
   getWork: (workId, opts) => getWork(workId, opts),
+  listWork: (filter, opts) => listWork({ ...opts, ...filter }),
   retireWork: (workId, input, opts) => retireWork(workId, input, opts),
   dispatch: (workId, input, opts) => dispatchUnit(workId, input, opts),
   /** Fast-forward only, in the clean integration worktree. Never a merge commit, never forced. */
   mergeFastForward: ({ cwd, branch, tip }) => {
-    const git = gitIn(cwd);
+    const git = gitIn(cwd, MERGE_GIT_TIMEOUT_MS);
     // Never a merge into anything but the checked-out integration branch (never master/main).
     assertIntegrationBranch(branch);
     if (git("symbolic-ref", "-q", "HEAD") !== "refs/heads/" + branch)
@@ -339,6 +347,23 @@ async function runTick(project, opts) {
     Object.assign(u, patch, { updatedAt: now(opts) });
     return w;
   });
+  /**
+   * Retires a terminal unit's work record so it stops holding the project's Deliver slot. A failure is recorded on the
+   * unit (retirePending) and returns false: the caller stops the tick, and the next tick retries it first (r1 M1).
+   */
+  const retire = async u => {
+    const input = u.status === "merged" ? { outcome: "merged", verificationSha: u.tip ?? null }
+      : { outcome: u.status, reason: u.reason ?? null };
+    try { await wb.retireWork(u.workId, input, opts); }
+    catch (e) {
+      console.warn(`wave-loop: retire ${u.workId} failed: ${e?.message}`);
+      await saveUnit(u.id, { retirePending: true });
+      await log({ event: "retire-failed", unit: u.id, code: e?.code ?? "RETIRE_FAILED", workId: u.workId });
+      return false;
+    }
+    await saveUnit(u.id, { retiredAt: now(opts), retirePending: null });
+    return true;
+  };
   const stop = async (code, extra = {}) => {
     await log({ event: "stop", code, ...extra });
     return { ok: false, project, code, events };
@@ -356,6 +381,18 @@ async function runTick(project, opts) {
     const git = gitIn(repo);
     const intTip = refSha(git, wave.integrationBranch);
     if (!intTip) return stop("INTEGRATION_MISSING");
+
+    // r1 M1: a terminal unit whose work record is still live (an earlier retire failed, or a crash before it ran)
+    // holds the project's single Deliver slot. Retire it before anything else; a failure stops the tick.
+    for (const u of wave.units) {
+      if (!TERMINAL.has(u.status) || !u.workId || u.retiredAt) continue;
+      let row;
+      try { row = await wb.getWork(u.workId, opts); }
+      catch (e) { if (e?.status !== 404) throw e; row = null; }
+      if (!row || row.state === "done" || row.retired) { await saveUnit(u.id, { retiredAt: now(opts), retirePending: null }); continue; }
+      if (!(await retire(u))) return stop("RETIRE_FAILED", { unit: u.id, at: "retire" });
+      await log({ event: "retired", unit: u.id, workId: u.workId });
+    }
 
     let next = null;
     for (const u of wave.units) {
@@ -376,7 +413,7 @@ async function runTick(project, opts) {
     if (!next) return { ok: true, project, idle: "no-runnable-unit", events };
     if (next.waiting) await saveUnit(next.id, { waiting: null });
     ran++;
-    const out = await runUnit(wave, next, intTip, { repo, git, wb, opts, log, saveUnit });
+    const out = await runUnit(wave, next, intTip, { repo, git, wb, opts, log, saveUnit, retire });
     if (out?.stop) return stop(out.stop, { unit: next.id, at: out.at });
   }
   return { ok: true, project, events };
@@ -401,30 +438,44 @@ function controllerFault(project, wave, opts) {
   return null;
 }
 
-async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit }) {
+async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, retire }) {
   const { project, integrationBranch: target } = wave;
   const toOwner = async (status, reason) => {
     await saveUnit(u.id, { status, reason });
-    if (u.workId) {
-      try { await wb.retireWork(u.workId, { outcome: status, reason }, opts); }
-      catch (e) { console.warn(`wave-loop: retire ${u.workId} failed: ${e?.message}`); }
-    }
+    Object.assign(u, { status, reason });
     await log({ event: status, unit: u.id, code: reason, workId: u.workId ?? null });
+    if (u.workId && !(await retire(u))) return { stop: "RETIRE_FAILED", at: "retire" };
   };
 
   if (!u.workId) {
     // A fresh unit starts exactly at the integration tip. A branch that already moved is never rebased.
     if (refSha(git, u.branch) && refSha(git, u.branch) !== intTip) return toOwner("needs-owner", "STALE_BRANCH");
-    let path;
-    try { ({ path } = await wb.createWorktree({ repoRoot: repo, branch: u.branch, base: intTip })); }
-    catch (e) { return toOwner("needs-owner", e?.code ?? "WORKTREE_CREATE_FAILED"); }
+    // A tick that died after creating the worktree (branch still at the integration tip) left it in place: reuse it
+    // (checkoutFault still requires it clean, on the branch, at the tip) instead of failing on an existing branch.
+    let path = refSha(git, u.branch) ? worktreeOf(git, u.branch) : null;
+    if (!path) {
+      try { ({ path } = await wb.createWorktree({ repoRoot: repo, branch: u.branch, base: intTip })); }
+      catch (e) { return toOwner("needs-owner", e?.code ?? "WORKTREE_CREATE_FAILED"); }
+    }
     const fault = checkoutFault(path, u.branch, intTip);
     if (fault) return toOwner("needs-owner", fault);
+    // r1 M2: createWork and the unit save are two writes. A row for this unit that the unit never recorded (a crash or
+    // failed save in between) would hold the Deliver slot forever: retire it before creating the fresh one.
+    const directionRef = `wave:${wave.wave}/${u.id}`;
+    const orphans = (await wb.listWork({ project, lane: WAVE_LANE }, opts))
+      .filter(w => w.directionRef === directionRef && w.state !== "done" && !w.retired);
+    for (const o of orphans) {
+      try { await wb.retireWork(o.workId, { outcome: "needs-owner", reason: "ORPHANED" }, opts); }
+      catch (e) {
+        await log({ event: "retire-failed", unit: u.id, code: e?.code ?? "RETIRE_FAILED", workId: o.workId });
+        return { stop: "RETIRE_FAILED", at: "create" };
+      }
+      await log({ event: "orphan-retired", unit: u.id, workId: o.workId });
+    }
     let work;
     try {
       work = await wb.createWork({ project, lane: WAVE_LANE, kind: "deliver", state: "active",
-        promiseRef: u.promiseRef ?? wave.promiseRef, nextAction: u.goal,
-        directionRef: `wave:${wave.wave}/${u.id}` }, opts);
+        promiseRef: u.promiseRef ?? wave.promiseRef, nextAction: u.goal, directionRef }, opts);
     } catch (e) {
       // No slot, a spend cap or a pause: not the unit's fault. Stop and try again next tick.
       if (e?.status === 409 || e?.code === "SPEND_CAP") return { stop: e.code ?? "NO_CAPACITY", at: "create" };
@@ -454,7 +505,7 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit }) 
     if (error && STOP_TICK.has(error.code)) return { stop: error.code, at };
     if (error?.code === "RETRY_CAP") return toOwner("parked", "RETRY_CAP");
     if (error && NEEDS_OWNER.has(error.code)) return toOwner("needs-owner", error.code);
-    if (!error && receipt?.ok) return mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwner });
+    if (!error && receipt?.ok) return mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwner, retire });
     u.failures = (u.failures ?? 0) + 1;
     const reason = error?.code ?? (error ? "DISPATCH_FAILED" : "NO_RECEIPT");
     await saveUnit(u.id, { failures: u.failures, reason });
@@ -463,7 +514,7 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit }) 
   }
 }
 
-async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwner }) {
+async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwner, retire }) {
   const { project, integrationBranch: target } = wave;
   const tip = refSha(git, u.branch);
   if (receipt.branch !== u.branch || receipt.targetBranch !== target || receipt.base !== u.base || receipt.tip !== tip ||
@@ -478,7 +529,9 @@ async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwn
   // The merge runs under the scheduler state lock, right after the run-id check on a state read inside that same lock:
   // a re-flip or revert-all (setControllerRun takes this lock) either lands before the check (stale: no merge) or waits
   // until the ref has moved. That is why the git call must sit inside the lock. Kept short: one sync `merge --ff-only` in
-  // an already clean worktree (well under FILE_LOCK_STALE_MS), no network, nothing else under the lock.
+  // an already clean worktree (MERGE_GIT_TIMEOUT_MS per git call, well under FILE_LOCK_STALE_MS), no network, nothing
+  // else under the lock. Ownership is re-checked after the merge (r1 M3): a holder reaped mid-merge has moved the ref
+  // without the lock, so that is needs-owner MERGE_LOCK_LOST, never a success.
   // Lock order: the tick lock (held by the caller) -> the state lock. Nothing under the state lock takes the tick lock or
   // the wave file lock, and dispatchUnit (which takes the state and per-project locks itself) never runs inside it.
   let merged;
@@ -486,9 +539,16 @@ async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwn
     merged = await withFileLock(stateFile(opts), lock => {
       requireRun(project, wave, readSchedulerState(opts));
       lock.assertOwned();
-      return wb.mergeFastForward({ cwd: realpathSync.native(path), branch: target, base: u.base, tip });
+      const sha = wb.mergeFastForward({ cwd: realpathSync.native(path), branch: target, base: u.base, tip });
+      if (!lock.stillOwned())
+        throw Object.assign(new Error("scheduler state lock lost during the integration merge"), { code: "MERGE_LOCK_LOST", sha });
+      return sha;
     });
   } catch (e) {
+    if (e?.code === "MERGE_LOCK_LOST") {
+      await saveUnit(u.id, { tip: refSha(git, target) });
+      return toOwner("needs-owner", "MERGE_LOCK_LOST");
+    }
     if (e?.code === "CONTROLLER_STALE") return { stop: "CONTROLLER_STALE", at: "merge" };
     if (isFileLockError(e)) return { stop: "STATE_BUSY", at: "merge" };
     if (e?.code === "AUTHORITY_REQUIRED" || String(e?.code ?? "").startsWith("INTEGRATION_")) return { stop: e.code, at: "merge" };
@@ -497,9 +557,9 @@ async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwn
   }
   if (merged !== tip || refSha(git, target) !== tip) return toOwner("needs-owner", "NON_FF");
   await saveUnit(u.id, { status: "merged", tip, mergedAt: now(opts), reason: null });
-  try { await wb.retireWork(u.workId, { outcome: "merged", verificationSha: tip }, opts); }
-  catch (e) { console.warn(`wave-loop: retire ${u.workId} failed: ${e?.message}`); }
+  Object.assign(u, { status: "merged", tip, reason: null });
   await log({ event: "merged", unit: u.id, workId: u.workId });
+  if (!(await retire(u))) return { stop: "RETIRE_FAILED", at: "retire" };
 }
 
 /** Read-only summary for status readers (CLI, Timeline): units with status/waiting and the integration tip. */
