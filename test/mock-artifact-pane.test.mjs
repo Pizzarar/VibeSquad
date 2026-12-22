@@ -22,7 +22,7 @@ const compile = (name, outName, map) => {
 };
 const tsUrl = n => new URL(`../src/${n}`, import.meta.url).href;
 compile("MockFrame.tsx", "MockFrame.mjs", { mockFrameDoc: tsUrl("mockFrameDoc.ts") });
-compile("MockArtifactPane.tsx", "Pane.mjs", { MockFrame: pathToFileURL(path.join(dir, "MockFrame.mjs")).href, mockArtifactView: tsUrl("mockArtifactView.ts") });
+compile("MockArtifactPane.tsx", "Pane.mjs", { MockFrame: pathToFileURL(path.join(dir, "MockFrame.mjs")).href, mockArtifactView: tsUrl("mockArtifactView.ts"), prefillOverlordChat: "data:text/javascript,export const focusOneChat=()=>{}", oneChatPrefill: tsUrl("oneChatPrefill.ts"), mockRiffChip: tsUrl("mockRiffChip.ts") });
 const { default: Pane } = await import(pathToFileURL(path.join(dir, "Pane.mjs")).href);
 rmSync(dir, { recursive: true, force: true });
 
