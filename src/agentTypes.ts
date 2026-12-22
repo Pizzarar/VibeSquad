@@ -84,6 +84,8 @@ export type PaseoAgent = {
   };
   lastUsage?: AgentUsage;
   lastError?: string;
+  /** idea-3140 Q1: the failed turn (runner turn_ended id) this "error" status is; vs.err-relayed carries the relayed one. */
+  errorTurnId?: string;
   /** Optional: the agent's last assistant message, when the roster feed carries it. The Timeline uses it as a blocked reason. */
   lastMessage?: string;
   /**

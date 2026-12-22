@@ -163,10 +163,12 @@ test("U5: sidebar lanes are flat single rows (no caret, no lane children, no Lea
 test("U5: PinTeamRows hides non-running workers behind a collapsed Completed toggle", () => {
   const pg = srcOf("PinGrid.tsx");
   assert.match(pg, /useState\(false\)/);
-  assert.match(pg, /pin\.workers\.filter\(isActiveWorker\)/);
-  assert.match(pg, /pin\.workers\.filter\(\(w\) => !isActiveWorker\(w\)\)/);
-  const fn = pg.slice(pg.indexOf("const isActiveWorker"), pg.indexOf("export function PinTeamRows"));
-  for (const re of [/status === "running"/, /status === "initializing"/, /status === "error"/, /countsAsNeedsYou\(w\)/, /attention\.tone !== "finished"/]) assert.match(fn, re);
+  // rn-34151678335c L1: the helper moved to pins.ts and reads the pin roster (countsAsNeedsYou(w, peers)).
+  assert.match(pg, /pin\.workers\.filter\(\(w\) => isActivePinWorker\(w, peers\)\)/);
+  assert.match(pg, /pin\.workers\.filter\(\(w\) => !isActivePinWorker\(w, peers\)\)/);
+  const pins = srcOf("pins.ts");
+  const fn = pins.slice(pins.indexOf("export const isActivePinWorker"), pins.indexOf("export const briefPathFor"));
+  for (const re of [/status === "running"/, /status === "initializing"/, /status === "error"/, /countsAsNeedsYou\(w, peers\)/, /attention\.tone !== "finished"/]) assert.match(fn, re);
   assert.match(pg, /-completed-toggle/);
   assert.match(pg, /Completed \(\{completed\.length\}\)/);
 });

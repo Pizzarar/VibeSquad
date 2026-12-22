@@ -541,7 +541,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const requestedTeam = clean(labels.team);
   const requestedLane = clean(labels.lane);
   // Identity-affecting labels (everything effectiveAgentRole / resolveAgentIdentity read) are never caller-supplied.
-  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName"]) delete labels[k]; // idea-629: schedule marks are the server's
+  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName", "vs.err-relayed"]) delete labels[k]; // idea-629: schedule marks are the server's
   // Handoff bookkeeping is written only by the lead-handoff flow; a caller-supplied one could forge a takeover (demote the live lead).
   for (const k of Object.keys(labels)) if (/^(vs\.handoff|handoff-)/i.test(k)) delete labels[k];
   // A Buddy or hub lead may start a lane's lead. Any failed condition is an error, never a downgrade.

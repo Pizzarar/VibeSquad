@@ -276,13 +276,13 @@ test("X1a: POST /agents from an agent (via the VS server, idea-1214): lead spawn
     runner.updateMeta(ids.lead, { role: "former-lead" }); // the lane is now leadless
     // idea-1046: a digest label is refused (403, never a silent strip); the other server-stamped labels are stripped.
     assert.equal((await spawn(ids.buddy, { role: "lead", lane: "art", labels: { digestFor: "x" } })).status, 403, "digestFor from an agent");
-    const b = await spawn(ids.buddy, { role: "lead", lane: "art", team: "other-squad", labels: { ord: "9", "vs.parent": ids.foreign, "vs.handoff-from": "y", "vs.auto-archived": "1", job: "ship" } });
+    const b = await spawn(ids.buddy, { role: "lead", lane: "art", team: "other-squad", labels: { ord: "9", "vs.parent": ids.foreign, "vs.handoff-from": "y", "vs.auto-archived": "1", "vs.err-relayed": "2026-12-22T00:00:00Z", job: "ship" } });
     assert.equal(b.status, 201, b.text);
     const newLead = runner.status(b.body.id).meta;
     assert.equal(newLead.role, "lead");
     assert.equal(newLead.lane, "art");
     assert.equal(newLead.team, "sq", "team is the caller's, never the body's");
-    assert.deepEqual(newLead.labels, { role: "lead", lane: "art", team: "sq", "vs.parent": ids.buddy, job: "ship" }, "ord/handoff/auto-archived stripped, parent = Buddy");
+    assert.deepEqual(newLead.labels, { role: "lead", lane: "art", team: "sq", "vs.parent": ids.buddy, job: "ship" }, "ord/handoff/auto-archived/err-relayed stripped, parent = Buddy");
     assert.equal(newLead.ord, undefined);
     assert.equal((await spawn(ids.buddy, { role: "lead", lane: "art" })).status, 403, "the lane has a live lead again");
     runner.updateMeta(ids.other, { role: "former-lead" });
@@ -346,7 +346,7 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
     const { ids, runner } = s;
     const child = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "worker", labels: { "vs.parent": ids.overlord } } });
     const patches = [{ labels: null }, { model: "forged" }, { role: "lead" }, { labels: { role: "lead" } }, { lane: "sq" }, { team: "x" }, { ord: "1" }, { profile: "Lead" }, { labels: { digestFor: "rn-x" } }, { labels: { "vs.parent": ids.worker } },
-      { labels: { "vs.handoff-from": "rn-x" } }, { labels: { "handoff-flagged": "1" } }, { labels: { orphan: "" } }, { labels: { "vs.auto-archived": "" } }, { labels: { lead: ids.worker } }, { labels: { topic: "t" } }, { labels: { "paseo.parent-agent-id": "p" } },
+      { labels: { "vs.handoff-from": "rn-x" } }, { labels: { "handoff-flagged": "1" } }, { labels: { orphan: "" } }, { labels: { "vs.auto-archived": "" } }, { labels: { "vs.err-relayed": "2026-12-22T00:00:00Z" } }, { labels: { lead: ids.worker } }, { labels: { topic: "t" } }, { labels: { "paseo.parent-agent-id": "p" } },
       { labels: { "vs.route": "stakes=normal role=implement why=default" } }, { labels: { "vs.spawn-configured": "1" } }, // idea-1205, idea-1381
       { labels: { "vs.claude-cross": "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=b tip=abc1234" } }]; // idea-1798
     for (const key of ["branch", "unit", "vs.model", "vs.writer-family", "vs.writer-source"]) {
@@ -1324,11 +1324,12 @@ test("idea-2746: only the spawn hook can mark a Review as a shadow, including th
     const client = new RunnerClient({ home, env: {} });
     const caller = { id: s.ids.lead, token: s.runner.tokensById.get(s.ids.lead) };
     const keys = ["vs.shadow-trial", "vs.shadow", "shadow"];
-    const forged = Object.fromEntries(HOOK_ONLY_SPAWN_LABELS.map(key => [key, "forged"]));
+    // rn-34151678335c H2: vs.err-relayed (server failure-relay stamp) is dropped by the backend before the hook, like the hook-only stamps.
+    const forged = { ...Object.fromEntries(HOOK_ONLY_SPAWN_LABELS.map(key => [key, "forged"])), "vs.err-relayed": "forged" };
     const config = { provider: "claude", cwd: process.cwd(), title: "Review", labels: { profile: "Review", ...forged } };
     const spawn = async (labels, stamps, as) => {
       const hooks = { before: async (_name, { request }) => {
-        for (const key of HOOK_ONLY_SPAWN_LABELS) {
+        for (const key of [...HOOK_ONLY_SPAWN_LABELS, "vs.err-relayed"]) {
           assert.equal(request.labels?.[key], undefined, key);
           assert.equal(request.config.labels?.[key], undefined, key);
         }
@@ -1343,6 +1344,7 @@ test("idea-2746: only the spawn hook can mark a Review as a shadow, including th
     const ordinary = await spawn({}, {}, caller);
     const owner = await spawn({}, {});
     const shadow = await spawn({ profile: "Review", ...forged }, Object.fromEntries(keys.map(key => [key, "group-id"])), caller);
+    for (const record of [ordinary, owner, shadow]) assert.equal(record["vs.err-relayed"], undefined, "vs.err-relayed never caller-supplied");
     for (const record of [ordinary, owner]) {
       for (const key of HOOK_ONLY_SPAWN_LABELS) assert.equal(record[key], key === "vs.spawn-configured" ? "1" : undefined, key);
     }

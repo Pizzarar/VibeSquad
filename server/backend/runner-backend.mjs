@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
@@ -48,6 +48,7 @@ const STATUS = { starting: "initializing", queued: "initializing", running: "run
 function callerSpawnLabels(labels) {
   const copy = { ...labels };
   for (const key of HOOK_ONLY_SPAWN_LABELS) delete copy[key];
+  delete copy[ERR_RELAYED_LABEL]; // rn-34151678335c H2: server-only failure-relay stamp, never caller-supplied
   return copy;
 }
 
@@ -735,7 +736,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -752,6 +753,7 @@ export function reduceTurn(t, e) {
     if (t.status === "running") {
       t.errored = false; // next turn began
       t.error = undefined;
+      t.failedTurn = undefined;
       t.cancelled = false; t.cancelNote = undefined;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       return wasRunning ? null : { kind: "turn_started" };
@@ -760,6 +762,7 @@ export function reduceTurn(t, e) {
       t.awaiting = false;
       const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed") } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
       t.cancelNote = undefined;
+      if (outcome.kind === "failed") t.failedTurn = String(e.seq); // idea-3140 Q1: which failed turn the shown "error" is (errorTurnId)
       return { kind: "turn_ended", turnId: String(e.seq), outcome };
     }
     return null;
@@ -771,6 +774,7 @@ export function reduceTurn(t, e) {
     if (!inTurn) return null;
     const exitReason = e.signal && e.code == null ? `signal ${e.signal}` : `code ${e.code ?? "?"}`;
     const error = { message: String(e.error ?? `agent exited (${exitReason})`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}) };
+    t.failedTurn = String(e.seq);
     return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error } };
   }
   return null;
@@ -1140,7 +1144,7 @@ function readSeen(home) {
   } catch { return null; }
 }
 
-async function scanTail(file, limit = Infinity, cutoffTs = null) {
+export async function scanTail(file, limit = Infinity, cutoffTs = null) {
   const fh = await fs.promises.open(file, "r");
   try {
     const size = Math.min((await fh.stat()).size, limit); // `limit`: the size when the baseline began, so later appends stay live events
@@ -1174,9 +1178,21 @@ async function scanTail(file, limit = Infinity, cutoffTs = null) {
       const archived = evs.reduce((a, e) => (e.type === "archive" ? true : e.type === "unarchive" ? false : a), false);
       const ts = Number.isFinite(last?.ts) ? last.ts : null;
       if (b < 0) return { seq, ts, t: null, archived };
-      const e0 = evs[b];
+      // idea-3140 Q1: an idle boundary closes the last turn, which may have failed. Replay that turn from the boundary before it, so a
+      // restart keeps the "error" (and its errorTurnId, the same log seq) instead of dropping an unrelayed failure for everyone.
+      let start = b;
+      if (evs[b].type === "status") {
+        let b2 = -1;
+        for (let i = b - 1; i >= 0; i--) {
+          const e = evs[i];
+          if (e.type === "created" || e.type === "exit" || (e.type === "status" && e.status === "idle")) { b2 = i; break; }
+        }
+        if (b2 < 0 && len < size) continue; // the turn's start is not in this window: read more
+        if (b2 >= 0) start = b2;
+      }
+      const e0 = evs[start];
       const t = { status: e0.type === "created" ? "initializing" : e0.type === "exit" ? "closed" : "idle", errored: false };
-      for (let i = b + 1; i < evs.length; i++) reduceTurn(t, evs[i]);
+      for (let i = start + 1; i < evs.length; i++) reduceTurn(t, evs[i]);
       return { seq, ts, t, archived };
     }
   } finally {
@@ -1228,6 +1244,13 @@ export function scanLogProgress(file) {
 
 /** Shown status of a tracked agent: "error" while an errored turn has not been followed by a new one. */
 const viewStatus = (t) => (t.errored && t.status !== "running" ? "error" : t.status);
+/**
+ * idea-3140 Q1 (rn-611ac7156849 H1/M1/M2): the failed turn an "error" status belongs to (its turn_ended id, the runner log seq; stable
+ * across a lifecycle replay). The agent-duties relay stamps `vs.err-relayed` with this same id, and the owner's Needs-you skips the error
+ * only when the two match, so a stamp from an earlier failure can never hide a later one (quota, A4 retry, a failed clear). Absent = no
+ * failed turn_ended yet: never matches, the owner row shows (fail closed).
+ */
+const errorTurnFields = (t) => (t && viewStatus(t) === "error" && t.failedTurn ? { errorTurnId: t.failedTurn } : {});
 
 const ENSURE_COOLDOWN_MS = 30_000;
 
@@ -1939,7 +1962,8 @@ export class RunnerBackend {
 
   /** A listed agent with the in-memory "error" overlay (the runner log itself only knows running/idle). */
   overlay(agent) {
-    return this.live.turn.get(agent.id)?.errored && agent.status !== "running" ? { ...agent, status: "error" } : agent;
+    const t = this.live.turn.get(agent.id);
+    return t?.errored && agent.status !== "running" ? { ...agent, status: "error", ...(t.failedTurn ? { errorTurnId: t.failedTurn } : {}) } : agent;
   }
 
   /** Initial roster for one new listener (the stream's shared status map is seeded by seedRoster on open).
@@ -1996,7 +2020,8 @@ export class RunnerBackend {
       const next = new Map();
       for (const a of agents) {
         const prev = this.live.turn.get(a.id);
-        next.set(a.id, { status: a.status, errored: !!prev?.errored && a.status !== "running", queued: a.queued });
+        const errored = !!prev?.errored && a.status !== "running";
+        next.set(a.id, { status: a.status, errored, queued: a.queued, ...(errored && prev?.failedTurn ? { failedTurn: prev.failedTurn } : {}) });
       }
       this.live.turn = next;
     } else for (const a of agents) this.live.known.set(a.id, a);
@@ -2292,7 +2317,8 @@ export class RunnerBackend {
     // not running = no open tool; a known open set = its oldest; unknown (mid-turn at boot) = the runner's own fold (the fetch).
     const tracked = this.live.tools.get(id);
     const toolFields = to !== "running" ? openToolFields(null) : tracked ? openToolFields(oldestOpenTool(tracked)) : null;
-    const shown = { ...agentNoQueue, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}) };
+    const { errorTurnId: _fetchedErrTurn, ...agentNoErrTurn } = agentNoQueue; // the turn fold, never a fetch, names the failed turn
+    const shown = { ...agentNoErrTurn, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}), ...errorTurnFields(t) };
     this.emitEvent({ kind: "agent", agent: shown });
     if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown });
     const failedError = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" ? lifecycle.outcome.error : null;

@@ -3,7 +3,7 @@
 import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync, renameSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -592,4 +592,151 @@ test('M1: a second waitForFinish after a resend does not return on the previous 
   const tail = (await f.backend.fetchAgentTimeline(h.id)).entries.at(-1);
   assert.equal(tail.item.text, 'Logged.', 'returned only after turn 2 produced its reply');
   assert.deepEqual(f.archived, [], 'no autoArchive requested: the handle never archives');
+});
+
+// idea-3140 Q1: a worker turn that fails for good is relayed to its live lane lead (team-log `blocker` line + one wake) and stamped vs.err-relayed.
+test('idea-3140 Q1: a failed worker turn (no retry) wakes the live lane lead and stamps vs.err-relayed; no lead = no relay, no stamp', async () => {
+  const run = async (withLead) => {
+    const workerId = withLead ? 'rn-w-fail-lead' : 'rn-w-fail-nolead';
+    const lead = { id: `rn-lead-${withLead}`, title: 'Lead', cwd: CWD, provider: 'claude', status: 'idle', archivedAt: null, labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'lead' } };
+    const f = fakeRunner([], workerId, { workerFinal: null, extraAgents: withLead ? [lead] : [] });
+    const stamped = [];
+    f.backend.updateAgent = async (id, patch) => { stamped.push([id, patch?.labels ?? {}]); };
+    const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+    f.setHost(host);
+    try {
+      await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'failed', error: { message: 'tool exploded: boom' } } });
+      if (withLead) await until(() => f.sends.find((x) => x.id === lead.id && /worker turn failed/.test(x.text)), 3000, 'lead wake for the failed worker');
+      else await sleep(400);
+      return { sends: f.sends, stamped };
+    } finally {
+      host.dispose();
+    }
+  };
+  const a = await run(true);
+  assert.ok(a.sends.some((x) => /worker turn failed/.test(x.text) && /boom/.test(x.text)));
+  assert.ok(a.stamped.some(([id, l]) => id === 'rn-w-fail-lead' && l['vs.err-relayed']), 'worker stamped');
+  const b = await run(false);
+  assert.equal(b.sends.some((x) => /worker turn failed/.test(x.text)), false);
+  assert.equal(b.stamped.some(([, l]) => l['vs.err-relayed']), false, 'no stamp without a lead');
+});
+
+// idea-3140 Q1 (Desk203 H1/L3/L2): the team log is the durable delivery; the stamp follows a successful append.
+const failRun = async (id, { message, labels = {}, role, breakLog = false, withLead = true, turnId = 't1', error = {} } = {}) => {
+  const lead = { id: `rn-lead-${id}`, title: 'Lead', cwd: CWD, provider: 'claude', status: 'idle', archivedAt: null, labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'lead' } };
+  const f = fakeRunner([], id, { workerFinal: null, extraAgents: withLead ? [lead] : [], workerLabels: labels, ...(role ? { workerRole: role } : {}) });
+  const stamped = [];
+  f.backend.updateAgent = async (aid, patch) => { stamped.push([aid, patch?.labels ?? {}]); };
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  const aside = `${LOG}.aside`;
+  if (breakLog) { if (existsSync(LOG)) renameSync(LOG, aside); mkdirSync(LOG, { recursive: true }); }
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(id), turnId, outcome: { kind: 'failed', error: { message, ...error } } });
+    await sleep(500);
+    return { sends: f.sends, stamped, lead };
+  } finally {
+    host.dispose();
+    if (breakLog) { rmSync(LOG, { recursive: true, force: true }); if (existsSync(aside)) renameSync(aside, LOG); }
+  }
+};
+const failEntries = (id) => teamLog().filter((e) => e.type === 'blocker' && (e.refs ?? []).includes(id) && /worker turn failed/.test(e.text));
+
+test('idea-3140 Q1: relay writes a team-log entry (recoverable via vs log --since-me) before the stamp', async () => {
+  const r = await failRun('rn-w-log-ok', { message: 'tool exploded: kaboom' });
+  const e = failEntries('rn-w-log-ok');
+  assert.equal(e.length, 1);
+  assert.match(e[0].text, /kaboom/);
+  assert.ok(r.stamped.some(([id, l]) => id === 'rn-w-log-ok' && l['vs.err-relayed']));
+});
+
+test('idea-3140 Q1: log append failure = no stamp (owner row stays)', async () => {
+  const r = await failRun('rn-w-log-bad', { message: 'tool exploded: nope', breakLog: true });
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
+  assert.equal(r.sends.some((x) => /worker turn failed/.test(x.text)), false, 'no wake without a durable entry');
+});
+
+// rn-34151678335c H1 / rn-611ac7156849 H1/M1/M2: a stamp belongs to one failed turn: its value is that turn's id (the owner side hides
+// the error only while the agent's errorTurnId equals it). No clear write is needed, so none can fail open; no turn id = no stamp.
+test('idea-3140 Q1: the relay stamps the failed turn id; a prior stamp is re-stamped with the new turn, never kept as-is', async () => {
+  const stale = { 'vs.err-relayed': 't0' };
+  const ok = await failRun('rn-w-restamp-ok', { message: 'tool exploded: third', labels: stale });
+  const seq = ok.stamped.filter(([aid, l]) => aid === 'rn-w-restamp-ok' && 'vs.err-relayed' in l).map(([, l]) => l['vs.err-relayed']);
+  assert.deepEqual(seq, ['t1'], 'one write: this failed turn');
+  for (const [id, opts] of [['rn-w-restamp-bad', { breakLog: true }], ['rn-w-restamp-nolead', { withLead: false }]]) {
+    const r = await failRun(id, { message: 'tool exploded: again', labels: stale, ...opts });
+    assert.equal(r.stamped.some(([aid, l]) => aid === id && l['vs.err-relayed'] === 't1'), false, `${id}: unrelayed turn never stamped`);
+  }
+});
+
+test('idea-3140 Q1: a failed turn with no turn id is not stamped (owner row stays)', async () => {
+  const r = await failRun('rn-w-noturn', { message: 'tool exploded: anon', turnId: null });
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
+  assert.equal(failEntries('rn-w-noturn').length, 0);
+});
+
+test('idea-3140 Q1 (rn-611ac7156849 H1): a quota failure relays nothing and writes no stamp (its new turn id leaves an old stamp inert)', async () => {
+  const quotaExhausted = { provider: 'claude', pool: 'claude', family: 'claude', resetAt: null, taskBoundaryFallbackEligible: true };
+  const r = await failRun('rn-w-quota', { message: 'usage limit reached', labels: { 'vs.err-relayed': 't0' }, error: { quotaExhausted } });
+  assert.equal(failEntries('rn-w-quota').length, 0);
+  assert.equal(r.stamped.some(([, l]) => 'vs.err-relayed' in l), false);
+});
+
+test('idea-3140 Q1: A4 transient retry does not relay or stamp', async () => {
+  const r = await failRun('rn-w-retry', { message: 'read tcp: ECONNRESET' });
+  assert.equal(failEntries('rn-w-retry').length, 0);
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
+});
+
+test('idea-3140 Q1: a failed lead turn takes no worker relay path', async () => {
+  const r = await failRun('rn-lead-fail', { message: 'tool exploded: lead', labels: { role: 'lead' } });
+  assert.equal(failEntries('rn-lead-fail').length, 0);
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
+});
+
+// idea-3394 (rn-5765264dcfec H1/M1/L1): production runs the log watcher. The relay line must not be a `done` (noteWorkerDone ->
+// closeFinishedWorker archived the failed idle worker 3s later), and the lead gets ONE ping, also with its `vs watch` armed.
+const watcherFailRun = async (id, { watchOwner = '' } = {}) => {
+  const lead = { id: `rn-lead-${id}`, title: 'Lead', cwd: CWD, provider: 'claude', status: 'idle', archivedAt: null, labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'lead' } };
+  const f = fakeRunner([], id, { workerFinal: null, extraAgents: [lead] });
+  const stamped = [];
+  f.backend.updateAgent = async (aid, patch) => { stamped.push([aid, patch?.labels ?? {}]); };
+  f.backend.subscribeEvents = () => () => {};
+  const setId = watchOwner === 'lead' ? addWatch({ owner: lead.id, team: 'vibesquad', lane: 'bug-chaser', items: [{ kind: 'agent', ref: id }] }, { home: VS_HOME }).id : '';
+  const host = await createRunnerHookHost(f.backend, {
+    startWatcher: true,
+    deps: { debounceMs: 20, leadWakeCooldownMs: 40, watchIntervalMs: 30, doneSweepIntervalMs: 0, ...(setId ? { watchSets: { home: VS_HOME, retryMs: 0 } } : { watchSets: false }) },
+    pollMs: 20,
+  });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(id), turnId: 't1', outcome: { kind: 'failed', error: { message: 'tool exploded: watcher' } } });
+    await until(() => f.sends.find((x) => x.id === lead.id && /worker turn failed/.test(x.text)), 4000, 'lead ping for the failed worker');
+    await sleep(3600); // past WORKER_CLOSE_GRACE_MS (3s): a `done` line would have archived the worker by now
+    return { f, stamped, lead, setId, pings: f.sends.filter((x) => x.id === lead.id && /worker turn failed/.test(x.text)) };
+  } finally {
+    host.dispose();
+  }
+};
+
+test('idea-3394: watcher on -> failed worker stays unarchived, relay line is a blocker, lead pinged once', async () => {
+  const id = 'rn-w-watch-on';
+  const r = await watcherFailRun(id);
+  assert.deepEqual(r.f.archived, [], 'failed worker stays visible to its lead');
+  assert.equal(r.f.agents.get(id).archivedAt, null);
+  assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(id)).length, 0, 'no done line for a failure');
+  assert.equal(failEntries(id).length, 1, 'one durable blocker line');
+  assert.equal(r.pings.length, 1, 'one ping, not log-watcher + queueWake: ' + JSON.stringify(r.pings));
+  assert.equal(r.pings[0].text.match(/worker turn failed/g).length, 1, 'no duplicate folded into the ping: ' + r.pings[0].text);
+  assert.doesNotMatch(r.pings[0].text, /\+\d+ more/);
+  assert.ok(r.stamped.some(([aid, l]) => aid === id && l['vs.err-relayed']));
+});
+
+test('idea-3394: lead has a vs watch armed on the worker -> still one ping, worker not archived', async () => {
+  const id = 'rn-w-watch-armed';
+  const r = await watcherFailRun(id, { watchOwner: 'lead' });
+  assert.deepEqual(r.f.archived, [], 'failed worker stays visible to its lead');
+  assert.equal(r.pings.length, 1, 'one ping for the failure: ' + JSON.stringify(r.pings));
+  assert.equal(r.pings[0].text.match(/worker turn failed/g).length, 1, 'no duplicate folded into the ping: ' + r.pings[0].text);
+  assert.ok(r.stamped.some(([aid, l]) => aid === id && l['vs.err-relayed']));
 });

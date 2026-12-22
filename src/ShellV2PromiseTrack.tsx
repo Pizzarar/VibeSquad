@@ -146,7 +146,7 @@ export const liveLaneRunning = (members: LaneMembers) =>
 /** The one live-state rule for a lane: the track row, the Exploring row and the Selected card cannot disagree. */
 export function liveLaneState(members: LaneMembers): typeof laneUrgency[number] {
   const live = liveLaneMembers(members);
-  if (live.some(countsAsNeedsYou)) return "Needs you";
+  if (live.some((member) => countsAsNeedsYou(member, members))) return "Needs you";
   if (liveLaneRunning(members)) return "Running";
   return live.some(({ agent }) => agent.status === "error") ? "Error" : "Idle";
 }
@@ -166,7 +166,7 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
       const definition = team.lanes.find(item => item.id.toLowerCase() === lane.id.toLowerCase()) ?? lane;
       if (lane.id === "_other" || definition.state === "removed" || isHiddenLane(team, definition)) return [];
       const live = liveLaneMembers(members);
-      const blockers = live.filter(countsAsNeedsYou);
+      const blockers = live.filter((member) => countsAsNeedsYou(member, members));
       const workers = live.filter(({ kind, agent }) => kind === "worker" && agent.status === "running");
       const running = liveLaneRunning(members);
       const errorAgents = live.filter(({ agent }) => agent.status === "error");

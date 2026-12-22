@@ -181,7 +181,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   const agentItems = new Map<string, BoardItem>();
   for (const m of rosterMembers) {
     const laneId = laneOfMember.get(m.agent.id) ?? "";
-    const needs = countsAsNeedsYou(m);
+    const needs = countsAsNeedsYou(m, rosterMembers);
     const erroredLead = m.kind === "lead" && m.agent.status === "error";
     const running = m.agent.status === "running";
     if (!needs && !erroredLead && !running) continue;

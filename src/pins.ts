@@ -55,6 +55,23 @@ export type PinResolution =
   | { kind: "quick-start"; squadId: string; laneId: string; profile: string | null; briefPath: string };
 
 /** Lane briefs live in the VibeSquad repo for every squad (server/brainstorm.mjs reads them there). */
+/** A pin's lane roster: the lane's members when the pin carries them, else every member the pin holds (roster for countsAsNeedsYou). */
+export function pinMembers(pin: Pin): Member[] {
+  return (
+    (pin.lane as { members?: Member[] }).members ??
+    ([pin.brainstorm, pin.lead, ...(pin.workers ?? []), ...(pin.topicBrainstorms ?? []), ...(pin.duplicateBrainstorms ?? [])].filter(Boolean) as Member[])
+  );
+}
+
+/** Visible without opening "Completed": working, starting, erroring, or anything still asking for the owner. `peers` = the pin roster
+ *  (rn-34151678335c L1: same roster-aware countsAsNeedsYou call shape as the pin's needsYou count). */
+export const isActivePinWorker = (w: Member, peers: readonly Member[]): boolean =>
+  w.agent.status === "running" ||
+  w.agent.status === "initializing" ||
+  w.agent.status === "error" ||
+  countsAsNeedsYou(w, peers) ||
+  Boolean(w.attention && w.attention.tone !== "finished");
+
 export const briefPathFor = (laneId: string): string => `docs/brainstorm/${laneId}.md`;
 
 export const pinStateOf = (lane: LaneDef): PinState => {
@@ -113,7 +130,7 @@ export function pinsForSquad(view: TeamView, opts: { includeHidden?: boolean } =
         brainstorm,
         lead: isLive(l.lead) ? l.lead : null,
         workers,
-        needsYou: l.members.filter(countsAsNeedsYou).length,
+        needsYou: l.members.filter((m) => countsAsNeedsYou(m, l.members)).length,
         running: l.members.filter((m) => m.agent.status === "running").length,
         contextUsed: brainstorm ? brainstormUsedTokens(brainstorm.agent) : 0,
         topicBrainstorms: (l.topicBrainstorms ?? []).filter(isLive),
@@ -186,7 +203,7 @@ export function hubPinForSquad(view: TeamView | null | undefined): Pin | null {
     brainstorm,
     lead,
     workers,
-    needsYou: inHub.filter(countsAsNeedsYou).length,
+    needsYou: inHub.filter((m) => countsAsNeedsYou(m, inHub)).length,
     running: inHub.filter((m) => m.agent.status === "running").length,
     contextUsed: brainstorm ? brainstormUsedTokens(brainstorm.agent) : 0,
     topicBrainstorms,
