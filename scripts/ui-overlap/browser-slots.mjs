@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { accountHome } from "../../cli/fifo-queue.mjs";
+import { testLockDir } from "../../cli/fifo-queue.mjs";
 import { pidAlive, readLock, tryCreateLock } from "../../runner/lock.mjs";
 
 export const DEFAULT_BROWSER_SLOTS = 3;
@@ -36,8 +36,7 @@ export function browserSlotCount(env = process.env) {
 export function browserSlotsDir(env = process.env) {
   const o = String(env.VS_BROWSER_SLOTS_DIR ?? "").trim();
   if (o) return o;
-  // Not VIBESQUAD_TEST_LOCK_DIR: hermetic.mjs gives every test process its own, which would defeat a cross-process cap.
-  return path.join(accountHome(), ".cache", "vibesquad-test-lock", "browser-slots");
+  return path.join(testLockDir(env), "browser-slots");
 }
 
 /** Remove the slot file only if it is still ours: pid AND token match (a reaped holder must not free the reaper's slot). */
