@@ -77,7 +77,9 @@ test("the Promise track shows live lanes with no scheduled cards on cold focus l
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ status: 503 }));
     await page.reload();
-    await track.getByText("Live", { exact: true }).waitFor();
+    // Scheduler down: the track keeps its live lanes but the badge is "Last known" (the unknown gate), never "Live".
+    await track.getByText("Last known", { exact: true }).waitFor();
+    assert.equal(await track.getByText("Live", { exact: true }).count(), 0);
     assert.equal(await track.getByTestId("station-concept").count(), 0);
 
   });
@@ -276,6 +278,8 @@ async function loadPromiseTrack() {
     "./teams": moduleUrl("export const countsAsNeedsYou = member => Boolean(member.attention && member.attention.tone !== \"finished\" && member.kind !== \"old-lead\"), isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = (team, lane) => lane.hub === true || (lane.id != null && !team.lanes.some(l => l.hub === true) && lane.id === team.id), UNASSIGNED = { id: \"_unassigned\" };"),
     "./ui": moduleUrl("export const derived = () => ({ views: [] }), subscribeTree = () => {};"),
     "./utilityIcons": moduleUrl("export const UtilityIcon = () => null;"),
+    // The track reads the shared liveness gate; these renders model a live runner link with a fresh snapshot.
+    "./WorkingSignal": moduleUrl("export const UnknownNote = ({ text }) => text, useRunnerLink = () => 'up', useLiveness = () => ({ known: true, note: '' });"),
   };
   const { ShellV2PromiseTrack } = await import(moduleUrl(code.replace(/from "([^"]+)"/g,
     (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)));

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { UnknownNote } from "./WorkingSignal";
 import { useCockpitColumns } from "./ShellV2ChatSplitter";
 import { CockpitNeedsContext, publishCockpitExtras, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import {
@@ -50,13 +51,15 @@ function BuildOverview({ model, projectId, onOpenLane }: {
         </li>)}
       </ul> : <p className="shell-v2-build-empty">{idleWithAgents
         ? `Nothing scheduled · ${model.running} ${model.running === 1 ? "agent" : "agents"} running`
-        : model.unknown ? "Status unknown: no active or ready work to show." : "Nothing active or ready."}</p>}
+        : model.unknown ? <UnknownNote text="Status unknown: no active or ready work to show." /> : "Nothing active or ready."}</p>}
     </section>
 
     <details className="shell-v2-build-shipped" data-testid="shell-v2-build-shipped">
       <summary>
         <span>Recently shipped</span>
-        <span className="shell-v2-build-count">{model.shipped.length}</span>
+        {model.unknown
+          ? <span className="shell-v2-build-count" data-unknown="true" title="Status unknown: the shipped list may be out of date">{model.shipped.length ? `last known ${model.shipped.length}` : "— unknown"}</span>
+          : <span className="shell-v2-build-count">{model.shipped.length}</span>}
       </summary>
       {model.shipped.length ? <ul>
         {model.shipped.map(slice => <li key={slice.id}>
@@ -66,7 +69,8 @@ function BuildOverview({ model, projectId, onOpenLane }: {
             <span className="shell-v2-build-slice-state">Shipped</span>
           </button>
         </li>)}
-      </ul> : <p className="shell-v2-build-empty">No shipped slices in this scheduler snapshot.</p>}
+      </ul> : model.unknown ? <p className="shell-v2-build-empty"><UnknownNote text="Status unknown: shipped slices not known." /></p>
+        : <p className="shell-v2-build-empty">No shipped slices in this scheduler snapshot.</p>}
     </details>
   </div>;
 }

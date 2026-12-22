@@ -134,12 +134,13 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
   color: var(--build-gated);
 }
 .shell-v2-build-flow > li[data-stale] { --build-tone: var(--text-3); }
+/* Healthy but idle: neutral, never the red/salmon of a failure (red means Blocked on the timeline). */
 .shell-v2-build-presence[data-quiet] {
   min-height: 36px;
-  border: 2px solid var(--build-quiet);
+  border: 2px solid var(--border-strong, var(--border));
   border-radius: 7px;
-  background: color-mix(in srgb, var(--build-quiet) 19%, var(--surface-1));
-  color: var(--build-quiet);
+  background: var(--surface-2, var(--surface-1));
+  color: var(--text-1);
 }
 .shell-v2-build-presence[data-quiet] strong { font-size: 16px; letter-spacing: .01em; }
 .shell-v2-build-flow {
@@ -164,7 +165,8 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
 .shell-v2-build-flow:dir(rtl) { --flow-direction: to left; }
 .shell-v2-build-flow > li {
   position: relative;
-  flex: 0 0 clamp(190px, 18vw, 290px);
+  flex: 1 0 clamp(170px, 18vw, 290px);
+  max-width: 290px;
   min-width: 0;
 }
 .shell-v2-build-flow > li:not(:last-child)::after {
@@ -178,6 +180,8 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
 .shell-v2-build-flow > li[data-state="active"] { --build-tone: var(--build-active); }
 .shell-v2-build-flow > li[data-state="queued"] { --build-tone: var(--build-queued); }
 .shell-v2-build-flow > li[data-state="gated"] { --build-tone: var(--build-gated); }
+/* Status unknown: scheduler tiles are amber, never the teal Building or violet Ready look. */
+.shell-v2-build-flow > li[data-unknown]:not([data-state="gated"]) { --build-tone: var(--build-gated); }
 .shell-v2-build-flow button {
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr) auto;
@@ -405,6 +409,8 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
 .shell-v2-build-slice-copy b { flex: none; color: var(--build-tone, var(--build-shipped)); }
 .shell-v2-build-slice-copy > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .shell-v2-build-slice-state { color: var(--build-tone, var(--build-shipped)); font-size: 10px; font-weight: 700; }
+.shell-v2-build-shipped:has(.shell-v2-build-count[data-unknown]) { --build-tone: var(--build-gated); }
+.shell-v2-build-shipped:has(.shell-v2-build-count[data-unknown]) > summary { color: var(--build-gated); }
 .shell-v2-build-empty { margin: 0; padding: 12px; color: var(--text-2); font-size: 12px; }
 .shell-v2-build-shipped { --build-tone: var(--build-shipped); margin-block-start: auto; }
 .shell-v2-build-shipped > summary {

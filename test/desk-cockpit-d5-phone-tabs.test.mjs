@@ -7,6 +7,9 @@ import { transformSync } from "rolldown/utils";
 const source = readFileSync(new URL("../src/ShellV2PhoneTabs.tsx", import.meta.url), "utf8");
 const { code } = transformSync("ShellV2PhoneTabs.tsx", source, { lang: "tsx", jsx: { runtime: "automatic" } });
 const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/from "([^"]+)"/g, (_, specifier) => {
+  // ./WorkingSignal is stubbed: the liveness hooks are not under test here (desk99 added it to ShellV2PhoneTabs).
+  // LOAD-ONLY: the link is pinned 'up'. Never reuse this stub for unknown/liveness checks (see desk-unknown-gate-browser.test.mjs).
+  if (specifier === "./WorkingSignal") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const UnknownNote = ({ text }) => text; export const useRunnerLink = () => 'up';"))}`;
   const path = specifier === "./returnDigest" ? new URL("../src/returnDigest.ts", import.meta.url).href : import.meta.resolve(specifier);
   return `from ${JSON.stringify(path)}`;
 });

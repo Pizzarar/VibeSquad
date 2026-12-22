@@ -53,8 +53,8 @@ function KeepBuilding({ projectId }: { projectId: string }) {
     }
   }
 
-  if (error && enabled === null) return <button type="button" title={error}
-    onClick={() => { setError(""); setAttempt(attempt + 1); }}>Keep building unavailable · Retry</button>;
+  if (error && enabled === null) return <button type="button" title={`Keep building unavailable: ${error}`} aria-label="Keep building unavailable · Retry"
+    onClick={() => { setError(""); setAttempt(attempt + 1); }}>Retry</button>;
 
   return <>
     <button type="button" role="switch" data-testid="shell-v2-keep-building" aria-checked={enabled ?? false}
