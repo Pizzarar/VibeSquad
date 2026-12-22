@@ -7489,3 +7489,6 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
   min-width: 44px;
   min-height: 44px;
 }
+
+/* Park on a One Chat that already has a draft: brief ring so the focus is not silent. */
+.composer textarea[data-park-flash="1"] { outline: 2px solid var(--accent, #6aa9ff); outline-offset: 1px; }

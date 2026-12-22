@@ -22,9 +22,10 @@ const { getDraft, setDraft } = await import("../src/drafts.ts");
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const src = (f) => readFileSync(resolve(ROOT, "src", f), "utf8");
 
-function fakeDom({ withChat, visible = true }) {
+function fakeDom({ withChat, visible = true, flash = false }) {
   const focused = [];
-  const box = { offsetParent: visible ? {} : null, focus: () => focused.push(true), getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
+  const box = { dataset: {}, offsetParent: visible ? {} : null, focus: () => focused.push(true), getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
+  globalThis.__box = box;
   const panel = {
     querySelector: (sel) => (sel === ".composer textarea" ? box : sel === "[data-target-id]" ? { dataset: { targetId: "ovl-1" } } : null),
   };
@@ -64,13 +65,38 @@ test("fold flag off: empty Park has no host", () => {
   assert.equal(draftIdeaInOneChat(), false);
 });
 
-test("both headers dropped the popover box and its state; Composer disables an empty Park without One Chat", () => {
+test("existing One Chat draft: focus gets a brief flash marker", () => {
+  setDraft("ovl-1:draft", "half a thought");
+  const focused = fakeDom({ withChat: true, flash: true });
+  assert.equal(draftIdeaInOneChat(), true);
+  assert.equal(focused.length, 1);
+  assert.equal(globalThis.__box.dataset.parkFlash, "1");
+});
+
+test("both headers dropped the popover box and its state", () => {
   for (const f of ["DrawerHeader.tsx", "BoringAgentHeader.tsx", "AgentDrawer.tsx", "Composer.tsx", "skyZonesLogic.ts", "styles.css"]) {
     const s = src(f);
     for (const gone of ["brainstorm-inbox-popover", "inboxPopoverOpen", "InboxPopoverOpen", "onToggleInboxPopover", "brainstorm-park-inbox-btn", "One idea per line"]) assert.ok(!s.includes(gone), `${f} still has ${gone}`);
   }
+});
+
+test("classic shell (default): empty Park is never dead; it drafts /idea in its own composer", () => {
+  assert.match(src("shellV2Logic.ts"), /getItem\(SHELL_KEY\) === "v2" \? "v2" : "classic"/);
   const comp = src("Composer.tsx");
   assert.match(comp, /useFoldReady\("f11", isBs\)/);
-  assert.match(comp, /"Type an idea first"/);
-  assert.match(comp, /disabled: parkOff/);
+  assert.match(comp, /if \(oneChatReady && draftIdeaInOneChat\(\)\) return;\s*setDraft\("\/idea "\);\s*window\.setTimeout\(\(\) => taRef\.current\?\.focus\(\), 0\);/);
+  assert.ok(!comp.includes("Type an idea first"));
+  assert.ok(!comp.includes("parkOff"));
+  assert.match(comp, /disabled: parkBusy/);
+});
+
+test("Park button: visible label, action-matching accessible name, focusable when busy", () => {
+  const bar = src("BoringComposerBar.tsx");
+  assert.match(bar, /<span className="boring-composer-park-label">Park<\/span>/);
+  assert.match(bar, /aria-label=\{p\.parkAria \?\? "Park in Inbox"\}/);
+  assert.match(bar, /aria-disabled=\{p\.inboxParking \|\| undefined\}/);
+  assert.ok(!/data-testid="boring-composer-park-btn"[^>]*\sdisabled=/.test(bar));
+  const comp = src("Composer.tsx");
+  assert.match(comp, /"Park: draft an idea" : "Park in Inbox"/);
+  assert.match(comp, /Draft an idea/);
 });

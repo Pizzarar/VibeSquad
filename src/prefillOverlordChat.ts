@@ -2,14 +2,14 @@ import { getDraft, setDraft } from "./drafts";
 import { foldTarget } from "./oneChatFoldReady";
 
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
-export function focusOneChat(targetId?: string): void {
+export function focusOneChat(targetId?: string, flash = false): void {
   const started = Date.now();
   const tick = () => {
     // Only the docked One Chat counts, never an agent's own pane.
     const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
     const to = panel?.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId;
     const box = panel?.querySelector<HTMLTextAreaElement>(".composer textarea");
-    if (box && to && (!targetId || to === targetId) && box.offsetParent !== null) { box.focus({ preventScroll: true }); return; }
+    if (box && to && (!targetId || to === targetId) && box.offsetParent !== null) { box.focus({ preventScroll: true }); if (flash && box.dataset) { box.dataset.parkFlash = "1"; window.setTimeout(() => { delete box.dataset.parkFlash; }, 900); } return; }
     if (Date.now() - started < 1500) window.setTimeout(tick, 50);
   };
   tick();
@@ -30,6 +30,6 @@ export function draftIdeaInOneChat(): boolean {
   const key = `${target}:draft`;
   const draft = getDraft(key);
   setDraft(key, draft.trim() ? draft : "/idea ");
-  focusOneChat(target);
+  focusOneChat(target, !!draft.trim()); // an existing draft is kept: flash the box so the focus is not silent
   return true;
 }

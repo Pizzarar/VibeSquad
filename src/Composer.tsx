@@ -229,12 +229,19 @@ export function Composer({
   prompts,
   onAskSecondModel,
 }: ComposerProps) {
-  // An empty Park hands the idea to One Chat (`/idea `); with no One Chat composer on screen there is nowhere to type it, so it is off.
+  // Classic is the default shell (readShell) and has no docked One Chat, so an empty Park drafts `/idea ` in this composer; shell v2 drafts it in One Chat.
   const oneChatReady = useFoldReady("f11", isBs);
   const parkEmpty = !draft.trim();
-  const parkOff = inboxParking || (parkEmpty && !oneChatReady);
-  const parkTitle = parkEmpty && !oneChatReady ? "Type an idea first" : "Park composer draft (1 or multiple newline-separated ideas) straight into Idea Inbox (0 tokens)";
-  const parkDraft = () => (draft.trim() ? onParkToInbox(draft, true) : void draftIdeaInOneChat());
+  const parkBusy = inboxParking;
+  const parkTitle = parkBusy ? "Parking\u2026" : parkEmpty ? "Draft an idea (starts /idea in the composer)" : "Park composer draft (1 or multiple newline-separated ideas) straight into Idea Inbox (0 tokens)";
+  const parkAria = parkEmpty ? "Park: draft an idea" : "Park in Inbox";
+  const parkDraft = () => {
+    if (parkBusy) return;
+    if (!parkEmpty) { onParkToInbox(draft, true); return; }
+    if (oneChatReady && draftIdeaInOneChat()) return;
+    setDraft("/idea ");
+    window.setTimeout(() => taRef.current?.focus(), 0);
+  };
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -831,8 +838,9 @@ export function Composer({
             providerSwitchBtn={boringConfig.providerSwitchBtn}
             stagedHint={boringConfig.staged ? `Switching to ${boringConfig.effectiveProv.name} on your next message` : null}
             isBs={isBs}
-            inboxParking={parkOff}
+            inboxParking={parkBusy}
             parkTitle={parkTitle}
+            parkAria={parkAria}
             running={agent.status === "running"}
             sendDisabled={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}
             interruptDisabled={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}
@@ -896,7 +904,7 @@ export function Composer({
                     label: "📥 Park in Inbox",
                     title: parkTitle,
                     testid: "composer-park-inbox-btn",
-                    disabled: parkOff,
+                    disabled: parkBusy,
                     onSelect: parkDraft,
                   },
                 ]
