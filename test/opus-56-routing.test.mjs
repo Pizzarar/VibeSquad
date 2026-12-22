@@ -4,6 +4,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, isUiPhaseLabel, modelIdByKey, registryRow, automaticRung } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
+import { resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
+import { clearModelProbeCache } from "../server/providers-catalog.mjs";
+import { modelProbeCache } from "../server/model-advertisements.mjs";
+import { overlordProfile, spinUpOverlord } from "../src/skyZonesLogic.ts";
+import { spawnEnvFor } from "../src/spawn-env.ts";
+import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { USER_PROFILES } from "./helpers/route-golden.mjs";
 
 const O56 = "claude-opus-5-6";
 const route = (hint, stakes, extra = {}) => roleSpawnProfile(hint, { stakes, team: "t", lane: "l", callerRole: "lead", ...extra })?.route;
@@ -16,7 +29,7 @@ test("catalog: opus-5-6 is an active claude row keyed CLAUDE_OPUS_56_MODEL", () 
   assert.equal(r.pool, "claude");
 });
 
-test("ladder: opus-5-5 stays the first rung, 5-6 is the trial alternative (Lead default untouched)", () => {
+test("ladder: opus-5-5 stays the first rung, 5-6 is the trial alternative (the Lead default moved via the Lead role rung, not the ladder)", () => {
   for (const rung of [DEFAULT_TIER_LADDER.claude.top, DEFAULT_STAKES_LADDER.claude["tierA-invariant"], DEFAULT_STAKES_LADDER.claude["tierA-security"]]) {
     assert.equal(rung.model, "claude-opus-5-5");
     assert.deepEqual(rung.alternatives.map(a => a.model), [O56]);
@@ -57,11 +70,11 @@ test("M1 fallback: UX Review with the other chains capped keeps a Sonnet route (
   assert.equal(r.route.model, "claude-sonnet-5-5");
 });
 
-test("M2 automatic: 5-6 advertised without 5-5 -> Lead / Tier A Implement never auto-pick 5-6", () => {
+test("M2 automatic: 5-6 advertised without 5-5 -> Tier A Implement never auto-picks 5-6; Lead does (12-22 owner Lead default)", () => {
   const advertisedModels = adv([O56, "claude-sonnet-5-5"]);
   const lead = R("lead", { stakes: "normal", prefer: "claude", advertisedModels: adv([O56]) });
   assert.ok(lead?.route, "lead routes");
-  assert.notEqual(lead.route.model, O56, "Lead");
+  assert.equal(lead.route.model, O56, "Lead");
   for (const stakes of ["tierA-invariant", "tierA-security"]) {
     const impl = R("Implement", { stakes, prefer: "claude", advertisedModels });
     assert.ok(impl?.route, stakes);
@@ -69,8 +82,10 @@ test("M2 automatic: 5-6 advertised without 5-5 -> Lead / Tier A Implement never 
   }
 });
 
-test("automaticRung rejects 5-6 for every role; explicit and spatial pins stay available", () => {
-  for (const role of ["lead", "implement", "review"]) assert.equal(automaticRung("claude", "top", role, O56), false, role);
+test("automaticRung rejects 5-6 for every non-Lead role; explicit and spatial pins stay available", () => {
+  // 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): role=lead only.
+  assert.equal(automaticRung("claude", "top", "lead", O56), true, "lead");
+  for (const role of ["implement", "review", "brainstorm", "planner", "pre-check"]) assert.equal(automaticRung("claude", "top", role, O56), false, role);
   assert.equal(registryRow(O56).status, "active");
   const art = R("Art Director", { stakes: "normal", prefer: "claude", advertisedModels: adv([O56, "claude-sonnet-5-5"]) });
   assert.equal(art?.route?.provider, "claude");
@@ -100,6 +115,181 @@ test("fu2: uiPhase never pins explicit model, override, tierA, a capped claude, 
   assert.notEqual(R("Implement", { stakes: "normal", prefer: "claude", uiPhase: true, advertisedModels: adv(["claude-sonnet-5-5"]) })?.route?.model, O56, "5-6 not advertised");
   const capped = R("Implement", { stakes: "normal", prefer: "claude", uiPhase: true, caps: ["claude"], advertisedModels: a });
   assert.notEqual(capped?.route?.model, O56, "capped");
-  assert.notEqual(R("lead", { stakes: "normal", prefer: "claude", uiPhase: true, advertisedModels: a })?.route?.model, O56, "lead");
+  // Lead untouched by uiPhase: it runs its own Lead default (Opus 5.6 since 12-22), same as without the signal.
+  assert.equal(R("lead", { stakes: "normal", prefer: "claude", uiPhase: true, advertisedModels: a })?.route?.model,
+    R("lead", { stakes: "normal", prefer: "claude", advertisedModels: a })?.route?.model, "lead");
   assert.notEqual(R("Review", { stakes: "normal", uiPhase: true, advertisedModels: a })?.route?.model, O56, "review");
+});
+
+// ---- 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): Lead / Overlord default through the REAL spawn hook ----
+process.env.VS_DEFAULT_BACKEND = "paseo";
+delete process.env.VS_BACKEND;
+const HOOK_ENV = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+const HOOK_CWD = "/projects/VibeSquad/.worktrees/opus56-test";
+const O55 = "claude-opus-5-5";
+/** Saved = profiles.json carries the stock Lead - Claude row on Opus 5.5 (an old install); none = shipped pack rows only. */
+const PROFILE_SETS = { saved: USER_PROFILES, none: [] };
+
+async function withHook(profiles, fn, { modelModes, stakesLadder, advertised } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(vsHome, { recursive: true });
+  const teamsFile = join(vsHome, "teams.json");
+  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  const profilesPath = join(vsHome, "profiles.json");
+  writeFileSync(profilesPath, JSON.stringify({ profiles, ...(modelModes ? { providers: { modelModes } } : {}) }));
+  if (stakesLadder) writeFileSync(join(vsHome, "stakes-ladder.json"), JSON.stringify(stakesLadder));
+  if (advertised) modelProbeCache.set("claude", { at: Date.now(), value: { models: advertised.map((id) => ({ id, label: id })), source: "probe", at: Date.now() } });
+  const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile, VIBESQUAD_PROFILES_PATH: profilesPath,
+    VIBESQUAD_CAPPED_PROVIDERS_PATH: join(vsHome, "capped-providers.json") });
+  let before;
+  let now = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders: {},
+    setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
+  })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
+  const spawn = async (config, labels, env) => {
+    now++;
+    const req = { config: { cwd: HOOK_CWD, ...config }, labels: { team: "vibesquad", lane: "vibesquad", ...labels }, ...(env ? { env } : {}) };
+    if (/review/i.test(labels.profile)) req.env = { VS_WRITER_FAMILY: "glm", ...req.env };
+    return (await routingFixture(before)({ request: req })) ?? req;
+  };
+  try {
+    await fn({ spawn, profilesPath });
+  } finally {
+    stop();
+    clearModelProbeCache();
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const landedOn = (out) => `${out.config.provider}/${out.config.model}`;
+const tryLand = (p) => p.then(landedOn, (e) => `refused:${e.code ?? e.message}`);
+const hubView = (members = []) => ({
+  team: { id: "vibesquad", name: "VibeSquad", color: "#fff", lanes: [] }, lanes: [],
+  members: [{
+    agent: { id: "buddy", title: "buddy", status: "idle", updatedAt: "2026-12-22T00:00:00Z", archivedAt: null, labels: { lane: "vibesquad" }, createdAt: "2026-12-22T00:00:00Z", cwd: HOOK_CWD },
+    attention: null, kind: "brainstorm", agentType: "brainstorm", laneId: "vibesquad",
+  }, ...members],
+});
+const closedOverlord = (labels, provider) => ({
+  agent: { id: "old-ov", title: "Overlord", status: "closed", provider, updatedAt: "2026-12-22T01:00:00Z", archivedAt: null, labels, createdAt: "2026-12-22T00:00:00Z", cwd: HOOK_CWD },
+  attention: null, kind: "lead", agentType: "lead", laneId: "vibesquad",
+});
+async function overlordLaunch(spawn, view, profiles) {
+  const profile = overlordProfile(view, { profiles: profiles.length ? profiles : COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: false })) });
+  let out;
+  await spinUpOverlord(view, {
+    profile,
+    spawn: async (req) => {
+      const { labels, prompt: _p, approvalPolicy: _a, sandbox: _s, shareMcp: _m, ...config } = req;
+      out = await spawn(config, labels, spawnEnvFor(labels, req.provider));
+      return { id: "overlord" };
+    },
+  });
+  return out;
+}
+
+test("hook: a Lead by name, alias or role name lands Opus 5.6 at normal and Tier A (saved 5.5 row and no saved rows)", async () => {
+  for (const [set, profiles] of Object.entries(PROFILE_SETS)) {
+    await withHook(profiles, async ({ spawn }) => {
+      for (const profile of ["Lead - Claude", "Lead", "lead"]) {
+        for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+          const at = `${set} ${profile} ${stakes}`;
+          assert.equal(await tryLand(spawn({}, { profile, role: "lead", stakes })), `claude/${O56}`, at);
+          assert.equal(await tryLand(spawn({ provider: "claude" }, { profile, role: "lead", stakes })), `claude/${O56}`, `${at} provider=claude`);
+        }
+      }
+    });
+  }
+});
+
+test("hook: Start Overlord and Resume Overlord land Opus 5.6 (saved 5.5 row and no saved rows)", async () => {
+  for (const [set, profiles] of Object.entries(PROFILE_SETS)) {
+    await withHook(profiles, async ({ spawn }) => {
+      const start = await overlordLaunch(spawn, hubView(), profiles);
+      assert.equal(landedOn(start), `claude/${O56}`, `${set} start`);
+      const resumeView = hubView([closedOverlord(start.labels, "claude")]);
+      const resumed = await overlordLaunch(spawn, resumeView, profiles);
+      assert.equal(landedOn(resumed), `claude/${O56}`, `${set} resume`);
+    });
+  }
+});
+
+test("hook: a lead successor (resolveLeadProfile) launches Opus 5.6", async () => {
+  for (const [set, profiles] of Object.entries(PROFILE_SETS)) {
+    await withHook(profiles, async ({ profilesPath }) => {
+      const noDisk = { cappedProviders: [], cappedProvidersPath: join(profilesPath, "..", "no-caps.json") };
+      for (const labels of [{ role: "lead", profile: "lead" }, { role: "lead", "vs.profile-auto": "1", profile: "Lead - Claude" }]) {
+        const { spawnCfg } = resolveLeadProfile({ provider: "claude", labels }, profilesPath, noDisk);
+        assert.equal(`${spawnCfg.provider}/${spawnCfg.model}`, `claude/${O56}`, `${set} ${JSON.stringify(labels)}`);
+      }
+    });
+  }
+});
+
+test("hook r3 H3: a worker naming Lead - Claude keeps the base model (Opus 5.5), saved row or not", async () => {
+  for (const [set, profiles] of Object.entries(PROFILE_SETS)) {
+    await withHook(profiles, async ({ spawn }) => {
+      for (const config of [{}, { provider: "claude" }]) {
+        assert.equal(await tryLand(spawn(config, { profile: "Lead - Claude", role: "worker" })), `claude/${O55}`, `${set} ${JSON.stringify(config)}`);
+      }
+    });
+  }
+});
+
+test("hook: Lead - Sonnet stays on Sonnet; an owner-marked saved 5.5 Lead row stays 5.5", async () => {
+  await withHook([...USER_PROFILES, { name: "Lead - Sonnet", role: "lead", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" }], async ({ spawn }) => {
+    assert.equal(await tryLand(spawn({}, { profile: "Lead - Sonnet", role: "lead" })), "claude/claude-sonnet-5-5");
+    assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "lead", "vs.profile-owner": "1" })), `claude/${O55}`);
+  });
+});
+
+test("hook: no non-Lead role gets Opus 5.6 automatically (normal and Tier A, claude preferred)", async () => {
+  await withHook([], async ({ spawn }) => {
+    for (const profile of ["Implement", "Review", "Brainstorm", "Planner", "Pre-check", "Work Order", "Brainstorm - Claude"]) {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const role = profile.startsWith("Brainstorm") ? "brainstorm" : "worker";
+        const got = await tryLand(spawn({ provider: "claude" }, { profile, role, stakes }));
+        assert.doesNotMatch(got, /claude-opus-5-6/, `${profile} ${stakes}: ${got}`);
+      }
+    }
+  });
+});
+
+test("hook: a customised claude Tier A rung is left alone for a Lead", async () => {
+  const stakesLadder = { claude: { "tierA-security": { model: O55, effort: "medium" } } };
+  await withHook([], async ({ spawn }) => {
+    const out = await spawn({ provider: "claude" }, { profile: "lead", role: "lead", stakes: "tierA-security" });
+    assert.equal(landedOn(out), `claude/${O55}`);
+    // A per-stakes key customises the whole claude top tier (loadTierLadder), and a Lead runs the top tier at every stakes
+    // value: the owner's rung wins everywhere.
+    for (const stakes of ["tierA-invariant", "normal"]) {
+      assert.equal(await tryLand(spawn({ provider: "claude" }, { profile: "lead", role: "lead", stakes })), `claude/${O55}`, stakes);
+    }
+  }, { stakesLadder });
+});
+
+test("hook: Opus 5.6 off / manual-only / unadvertised: a Lead never errors (Opus 5.5 or Sol/Neon), normal and Tier A", async () => {
+  const cases = [
+    ["off", { modelModes: { [O56]: "off" } }],
+    ["manual-only", { modelModes: { [O56]: "manual-only" } }],
+    ["unadvertised", { advertised: [O55, "claude-sonnet-5-5", "claude-haiku-5-5"] }],
+  ];
+  const ok = new Set([`claude/${O55}`, "codex/gpt-6.2-sol", "antigravity-cli/gemini-4-neon"]);
+  for (const [tag, opts] of cases) {
+    for (const [set, profiles] of Object.entries(PROFILE_SETS)) {
+      await withHook(profiles, async ({ spawn }) => {
+        for (const profile of ["Lead - Claude", "Lead", "lead"]) {
+          for (const stakes of ["normal", "tierA-security"]) {
+            const got = await tryLand(spawn({}, { profile, role: "lead", stakes }));
+            assert.ok(ok.has(got), `${tag} ${set} ${profile} ${stakes}: ${got}`);
+          }
+        }
+        const start = await overlordLaunch(spawn, hubView(), profiles);
+        assert.ok(ok.has(landedOn(start)), `${tag} ${set} Overlord: ${landedOn(start)}`);
+      }, opts);
+    }
+  }
 });

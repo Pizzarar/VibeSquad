@@ -47,7 +47,7 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
     if (role === "lead") {
       // Owner idea-3109 pins Lead to claude -> codex (Sol) -> antigravity-cli (Neon) regardless of web priors.
       assert.deepEqual(ROLE_PROVIDER_CHAINS.lead, ["claude", "codex", gemini]);
-      assert.equal(resolveRoute({ role, lane: "vibesquad", now }).model, "claude-opus-5-5");
+      assert.equal(resolveRoute({ role, lane: "vibesquad", now }).model, "claude-opus-5-6"); // 12-22 owner Lead default
       assert.equal(resolveRoute({ role, lane: "vibesquad", now, caps: ["claude"] }).model, sol);
       continue;
     }
@@ -67,7 +67,7 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
   assert.equal(roleSpawnProfile("Pre-check", { now, caps }).profile.model, sol);
   assert.equal(roleLandingPick("pre-check", ROLE_TABLE["pre-check"], DEFAULT_TIER_LADDER, "normal", null, { capped: caps }).model, sol);
   for (const alias of ["Lead", "Brainstorm", "Buddy"]) {
-    const expected = alias === "Lead" ? "claude-opus-5-5" : sol;
+    const expected = alias === "Lead" ? "claude-opus-5-6" : sol;
     assert.equal(resolveRoute({ role: alias }).model, expected, alias);
     assert.equal(resolveProfileWithFailover(alias, DEFAULT_PACK_PROFILES, []).profile.model, expected, alias);
   }

@@ -107,7 +107,9 @@ test("a manual top model skips both transports and coordinator defaults without 
   for (const role of ["implement", "lead", "brainstorm"]) {
     const hit = roleSpawnProfile(role, { ...opts, prefer: direct, stakes: "tierA-invariant" });
     assert.ok(hit.profile);
-    assert.ok(![direct, hosted].includes(hit.route.provider));
+    // 12-22 owner Lead 5.6 default: a Lead stays on Claude Opus 5.6 while only the Opus 5.5 top rung is manual-only.
+    if (role === "lead") assert.notEqual(hit.route.model, top.model);
+    else assert.ok(![direct, hosted].includes(hit.route.provider));
   }
   const pick = tier => roleSpawnProfile("implement", { ...opts, tier, directClaude: true, prefer: direct });
   assert.equal(pick("mid").profile.model, mid.model);

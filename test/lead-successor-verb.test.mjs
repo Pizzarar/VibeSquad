@@ -646,7 +646,7 @@ test("idea-359: profile switches the successor's provider/model/mode; default st
     const n = t.calls.createAgent.length;
     await runAgentVerb("handoff_lead", { _: [], profile: "lead - claude" }, t.ctx);
     const req3 = t.calls.createAgent[n];
-    assert.deepEqual([req3.config.provider, req3.config.model, req3.config.modeId, req3.labels.profile], ["claude", "claude-opus-5-5", "auto", "Lead - Claude"]);
+    assert.deepEqual([req3.config.provider, req3.config.model, req3.config.modeId, req3.labels.profile], ["claude", "claude-opus-5-6", "auto", "Lead - Claude"]);
   } finally { t.cleanup(); }
 });
 

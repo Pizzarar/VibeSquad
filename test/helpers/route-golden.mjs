@@ -30,6 +30,11 @@ export const GOLDEN = [
 export const USER_PROFILES = GOLDEN.map((g) => ({ name: g.name, role: g.role, provider: g.provider, model: g.model, modeId: g.modeId, thinkingOptionId: g.effort }));
 
 export const row = (provider, model, effort, modeId) => ({ provider, model, effort, modeId });
+// 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): the shipped Lead - Claude (and a Lead name landing on
+// Claude Opus 5.5) runs Opus 5.6; the saved GOLDEN / USER_PROFILES row stays Opus 5.5 (a stored profiles.json copy).
+export const LEAD_OPUS = "claude-opus-5-6";
+/** The route a GOLDEN row resolves to today: its profile fields, with the Lead - Claude Opus 5.5 -> 5.6 delta. */
+export const goldenRow = (g) => row(g.provider, g.name === "Lead - Claude" && g.model === "claude-opus-5-5" ? LEAD_OPUS : g.model, g.effort, g.modeId);
 export const pick = (r) => r && { provider: r.provider, model: r.model, effort: r.effort, modeId: r.modeId };
 
 /** All 8 subsets of the three provider families. */
@@ -86,6 +91,7 @@ export function today(name, caps, stakes) {
   // medium-all r2 H2 (owner 12-19): a legacy writer / coordinator name at tierA-* drops the old ladder's /high to medium;
   // legacy Review names keep high.
   const tierAWriterHigh = isTierA && effort === "high" && !LEGACY_REVIEW_NAMES.has(name);
+  if (provider === C && model === "claude-opus-5-5" && LEAD_GEMINI_HOP_NAMES.has(name)) model = LEAD_OPUS;
   return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : model === "gemini-4-hydrogen-low" ? "low" : tierAWriterHigh ? "medium" : effort, modeId };
 }
 const LEAD_GEMINI_HOP_NAMES = new Set(["Lead", "Lead - Claude", "Lead - Gemini", "Lead - Opus", "Builder - Gemini"]);
@@ -124,9 +130,14 @@ const CODEX_COORDINATOR_NAMES = new Set([
 
 const CLAUDE_LEAD_NAMES = new Set(["Lead", "Lead - Claude", "Lead - Opus"]);
 
-/** Today's legacy spawn route with the coordinator and A2 fallback deltas. */
+/** Today's legacy spawn route with the coordinator and A2 fallback deltas, for a spawn labelled role=worker (the hook e2e
+ * rows): r3 H3 keeps a worker naming a Lead profile on the pre-5.6 model, so the Lead Opus 5.6 delta in today() is undone. */
 export function todayHook(name, caps, stakes) {
-  if (stakes === "mechanical" && LEAD_GEMINI_HOP_NAMES.has(name)) return todayHook(name, caps, "normal");
+  const r = todayHookRoute(name, caps, stakes);
+  return r.provider === C && r.model === LEAD_OPUS ? { ...r, model: "claude-opus-5-5" } : r;
+}
+function todayHookRoute(name, caps, stakes) {
+  if (stakes === "mechanical" && LEAD_GEMINI_HOP_NAMES.has(name)) return todayHookRoute(name, caps, "normal");
   const tierA = typeof stakes === "string" && stakes.startsWith("tierA-");
   const claudeLeadToCodex = CLAUDE_LEAD_NAMES.has(name) && caps.includes(C) && !caps.includes("codex") && stakes !== "mechanical";
   if ((claudeLeadToCodex || (CODEX_COORDINATOR_NAMES.has(name) && caps.includes(C) && caps.includes(A) && !caps.includes("codex")))

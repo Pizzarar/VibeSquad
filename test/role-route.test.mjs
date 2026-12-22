@@ -16,9 +16,10 @@ import {
   routeProviderFamily,
   stakesTier,
 } from "../server/stakes-ladder.mjs";
-import { A, C, CAP_SETS, GOLDEN, O, TODAY_FIXTURE, USER_PROFILES, pick, row, today } from "./helpers/route-golden.mjs";
+import { A, C, CAP_SETS, GOLDEN, LEAD_OPUS, O, TODAY_FIXTURE, USER_PROFILES, goldenRow, pick, row, today } from "./helpers/route-golden.mjs";
 
 const OPUS_MED = row(C, "claude-opus-5-5", "medium", "auto");
+const LEAD_OPUS_MED = row(C, LEAD_OPUS, "medium", "auto");
 const SOL_MED = row("codex", "gpt-6.2-sol", "medium", "default");
 const SONNET_MED = row(C, "claude-sonnet-5-5", "medium", "auto");
 const NEON_AE = row(A, "gemini-4-neon", "medium", "accept-edits");
@@ -31,7 +32,7 @@ const AGY = "agy-claude"; // R10: Claude on agy, walked just before direct claud
 const FAILOVER_GOLDEN = [
   ["Lead - Claude", [C], SOL_MED],
   ["Lead - Claude", [C, A], SOL_MED],
-  ["Lead - Gemini", [A], OPUS_MED],
+  ["Lead - Gemini", [A], LEAD_OPUS_MED],
   ["Lead - Gemini", [A, C], SOL_MED],
   ["Brainstorm - Claude", [C], NEON_AE],
   ["Brainstorm - Claude", [C, A], DSP],
@@ -62,7 +63,7 @@ test("golden: the 12 current profile names resolve to exactly today's provider/m
   for (const g of GOLDEN) assert.ok(tableNames.has(g.name), `golden name missing from LEGACY_ROUTES: ${g.name}`);
   for (const g of GOLDEN) {
     const r = resolveRoute({ role: g.name, stakes: "normal" });
-    assert.deepEqual(pick(r), g.provider === O ? SONNET_MED : row(g.provider, g.model, g.effort, g.modeId), g.name);
+    assert.deepEqual(pick(r), g.provider === O ? SONNET_MED : goldenRow(g), g.name);
     assert.deepEqual([r.reason, r.legacy, r.capped], ["legacy-name", g.name, false], g.name);
   }
 });
@@ -83,12 +84,12 @@ test("bare coordinator aliases follow role chain (Lead -> Claude, Brainstorm/Bud
     ["vibesquad", "Claude", "claude-opus-5-5"],
   ]) {
     const lead = resolveRoute({ role: "Lead", lane, stakes: "normal" });
-    assert.deepEqual(pick(lead), OPUS_MED, `Lead/${lane}`);
+    assert.deepEqual(pick(lead), LEAD_OPUS_MED, `Lead/${lane}`);
     assert.deepEqual([lead.reason, lead.legacy, lead.alias], ["legacy-name", "Lead - Claude", "Lead"]);
     assert.deepEqual(pick(resolveRoute({ role: "Lead", lane, caps: [C] })), SOL_MED, `Lead/${lane} claude capped`);
     // Regression (idea-3109 H1): normal-stakes lead role outside the 3 Opus lanes routes to Opus -> Sol -> Neon.
     const roleLead = resolveRoute({ role: "lead", lane, stakes: "normal" });
-    assert.deepEqual([roleLead.provider, roleLead.model, roleLead.tier], [C, "claude-opus-5-5", "top"], `lead/${lane}`);
+    assert.deepEqual([roleLead.provider, roleLead.model, roleLead.tier], [C, LEAD_OPUS, "top"], `lead/${lane}`);
     for (const alias of ["Brainstorm", "Buddy"]) {
       const r = resolveRoute({ role: alias, lane, stakes: "normal" });
       assert.deepEqual(pick(r), NEON_AE, alias);
@@ -96,10 +97,10 @@ test("bare coordinator aliases follow role chain (Lead -> Claude, Brainstorm/Bud
       assert.equal(resolveRoute({ role: alias, lane, caps: [A] }).model, model, suffix);
     }
   }
-  // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord / normal-stakes lead routes to claude-opus-5-5.
+  // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord / normal-stakes lead routes to Claude Opus (5.6 since 12-22).
   for (const lane of ["sq1", "sky-zones", "model-agnostic-ops", undefined]) {
     const r = resolveRoute({ role: "lead", lane, stakes: "normal" });
-    assert.deepEqual([r.provider, r.model, r.tier], [C, "claude-opus-5-5", "top"], `lead/${lane}`);
+    assert.deepEqual([r.provider, r.model, r.tier], [C, LEAD_OPUS, "top"], `lead/${lane}`);
   }
   assert.deepEqual(pick(resolveRoute({ role: "RiffBot" })), OPUS_MED);
 });
@@ -118,7 +119,7 @@ test("pinned today() fixture (b634cc9a, Sonnet L3) covers every old name + alias
     }
   }
   // No cap: each golden name lands on its own profile at normal stakes.
-  for (const g of GOLDEN) assert.deepEqual(today(g.name, [], "normal"), g.provider === O ? SONNET_MED : row(g.provider, g.model, g.effort, g.modeId), g.name);
+  for (const g of GOLDEN) assert.deepEqual(today(g.name, [], "normal"), g.provider === O ? SONNET_MED : goldenRow(g), g.name);
 });
 
 test("exhaustive: every legacy name and alias x every cap set x every stakes value == today's code", () => {
@@ -149,7 +150,7 @@ test("golden rows and hop pins match the shipped profile definitions", () => {
     assert.ok(p, name);
     assert.deepEqual(hop, row(p.provider, p.model, p.thinkingOptionId, p.modeId), name);
   }
-  for (const g of GOLDEN) assert.deepEqual(LEGACY_HOP_PROFILES[g.name], row(g.provider, g.model, g.effort, g.modeId), g.name);
+  for (const g of GOLDEN) assert.deepEqual(LEGACY_HOP_PROFILES[g.name], goldenRow(g), g.name);
 });
 
 test("Tier A Implement defers spill-last models when quota readings are all unknown", () => {
@@ -252,7 +253,7 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
   assert.equal(resolveRoute({ role: "Pre-check", stakes: "tierA-security" }).model, "gemini-4-neon");
   // idea-3109 r13 H2: Lead mechanical routes like normal (Opus -> Sol -> Neon), never the cheap tier.
   const lm = resolveRoute({ role: "lead", stakes: "mechanical" });
-  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier, lm.stakes], [C, "claude-opus-5-5", "medium", "top", "mechanical"]);
+  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier, lm.stakes], [C, LEAD_OPUS, "medium", "top", "mechanical"]);
   const lmC = resolveRoute({ role: "lead", stakes: "mechanical", caps: [C] });
   assert.deepEqual([lmC.provider, lmC.model, lmC.tier], ["codex", "gpt-6.2-sol", "top"]);
   const lmCX = resolveRoute({ role: "lead", stakes: "mechanical", caps: [C, "codex"], advertisedModels: {} });
@@ -606,11 +607,11 @@ test("idea-3109 r4 M1: legacy Lead diagnostic replay honors owner chain when Cla
   }
 });
 
-test("idea-3109 r12 M1: legacy Lead - Sonnet with Sonnet off and Opus active replays claude/claude-opus-5-5 at normal and Tier A", () => {
+test("idea-3109 r12 M1: legacy Lead - Sonnet with Sonnet off and Opus active replays claude/claude-opus-5-6 (12-22 Lead default) at normal and Tier A", () => {
   assert.deepEqual(LEGACY_ROUTES["Lead - Sonnet"].via, ["Lead - Sonnet", "Lead - Claude", "Lead - Codex", "Lead - Gemini"]);
   const routingModes = { modes: {}, modelModes: { "claude-sonnet-5-5": "off", "claude-opus-5-5": "active" } };
   for (const stakes of ["normal", "tierA-security"]) {
     const route = resolveRoute({ role: "Lead - Sonnet", stakes, routingModes });
-    assert.equal(`${route.provider}/${route.model}`, "claude/claude-opus-5-5", stakes);
+    assert.equal(`${route.provider}/${route.model}`, `claude/${LEAD_OPUS}`, stakes);
   }
 });
