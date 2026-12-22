@@ -47,18 +47,44 @@ const firstWord = (text: string): [string, string] => {
 const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s);
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** `--new-team <name> <text>` (F12): the name is one word or "quoted words"; with no text the name is the idea, as in the old box. */
-export function parseNewTeam(text: string): { name: string; idea: string } | null {
-  const m = /^--new-team(?=\s|$)\s*(?:"([^"]+)"|(\S+))?\s*([\s\S]*)$/.exec(text.trim());
-  if (!m) return null;
-  const name = (m[1] ?? m[2] ?? "").trim();
-  return { name, idea: m[3]!.trim() || name };
+/** `--new-team [--profile <id>] <name> <text>` (F12): the name is one word or "quoted words"; with no text the name is the idea, as in the old box.
+ * Throws on a malformed name (empty "", unclosed quote, a quote inside a word) rather than guessing where it ends. */
+export function parseNewTeam(text: string): { name: string; idea: string; profile?: string } | null {
+  const head = /^--new-team(?=\s|$)\s*([\s\S]*)$/.exec(text.trim());
+  if (!head) return null;
+  let rest = head[1]!;
+  let profile: string | undefined;
+  const pf = /^--profile(?=\s|$)\s*(?:"([^"]*)"|(\S*))\s*([\s\S]*)$/.exec(rest);
+  if (pf) {
+    const id = (pf[1] ?? pf[2] ?? "").trim();
+    if (!id || id.startsWith("-")) throw new Error('Name the Buddy profile: --profile <id> (use "quotes" for a name with spaces)');
+    profile = id;
+    rest = pf[3]!;
+  }
+  let name = "";
+  if (rest.startsWith('"')) {
+    const q = /^"([^"]*)"(?=\s|$)\s*([\s\S]*)$/.exec(rest);
+    if (!q) throw new Error('The team name has an unclosed or misplaced quote. Use "two words" with one pair of quotes around the name.');
+    name = q[1]!.trim();
+    if (!name) throw new Error('The team name in quotes is empty. Name the team: /idea --new-team "two words" <text>');
+    rest = q[2]!;
+  } else {
+    const w = /^(\S+)\s*([\s\S]*)$/.exec(rest);
+    if (w) {
+      if (w[1]!.includes('"')) throw new Error('The team name has a stray quote. Put the whole name in one pair of quotes, or use one word.');
+      name = w[1]!;
+      rest = w[2]!;
+    }
+  }
+  return { name, idea: rest.trim() || name, ...(profile ? { profile } : {}) };
 }
 
-/** The text the "Start it in chat" button leaves in the composer. */
-export const newTeamVerbDraft = (name: string): string => {
-  const n = name.trim();
-  return `/idea --new-team ${n ? (/\s/.test(n) ? `"${n}"` : n) + " " : ""}`;
+/** The text the "Start it in chat" button leaves in the composer. Carries the chosen Buddy profile so the verb starts the same Buddy the box would. */
+export const newTeamVerbDraft = (name: string, profile?: string): string => {
+  const n = name.replace(/"/g, " ").replace(/\s+/g, " ").trim();
+  const pr = (profile ?? "").replace(/"/g, " ").replace(/\s+/g, " ").trim();
+  const p = pr && !pr.startsWith("-") ? `--profile ${/\s/.test(pr) ? `"${pr}"` : pr} ` : "";
+  return `/idea --new-team ${p}${n ? (/\s/.test(n) ? `"${n}"` : n) + " " : ""}`;
 };
 
 const idea: VerbHandler = async (text, ctx) => {
@@ -68,9 +94,13 @@ const idea: VerbHandler = async (text, ctx) => {
     // The route the old "New idea" box used for a new team: pin it, then start its Buddy.
     // Loaded here: the pin modules need the browser, and most verbs never pin.
     const [{ createPin, getLastBrainstormProfile }, { spinUpPin }] = await Promise.all([import("./pinActions"), import("./pinFocus")]);
-    const profile = getLastBrainstormProfile("");
-    const pin = await createPin(ctx.teamId, nt.name, nt.idea, { lastProfile: profile || undefined });
-    ctx.note(`Pinned ${pin.lane.name}: ${nt.idea}`);
+    const profile = nt.profile || getLastBrainstormProfile("");
+    const fellBack: string[] = [];
+    const pin = await createPin(ctx.teamId, nt.name, nt.idea, { lastProfile: profile || undefined, onBriefFallback: id => fellBack.push(id) });
+    // The old box's toast also warned when the brief landed in the app folder; here the receipt carries it. (The old box's onQuickStart(pin)
+    // opened the Spin Up picker; the verb has already chosen a profile, so spinUpPin below is the only start.)
+    const warn = fellBack.length ? (await import("./PinIdeas")).briefFallbackWarning(fellBack) : "";
+    ctx.note([`Pinned ${pin.lane.name}: ${nt.idea}`, warn].filter(Boolean).join(" · "), warn ? "err" : "ok");
     await spinUpPin(pin, profile || undefined);
     return;
   }

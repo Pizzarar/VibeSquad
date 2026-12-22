@@ -52,7 +52,29 @@ test("--new-team parses one word, a quoted name, or a name alone (the name is th
   assert.equal(M.parseNewTeam("dark mode --new-team x"), null, "the flag only counts first");
 });
 
+test("--new-team rejects a malformed name instead of mis-splitting it", () => {
+  assert.throws(() => M.parseNewTeam('--new-team "" some idea'), /empty/);
+  assert.throws(() => M.parseNewTeam('--new-team "   " some idea'), /empty/);
+  assert.throws(() => M.parseNewTeam('--new-team "Dark mode some idea'), /quote/);
+  assert.throws(() => M.parseNewTeam('--new-team "Da"rk" idea'), /quote/);
+  assert.throws(() => M.parseNewTeam('--new-team Dark"mode idea'), /quote/);
+  assert.throws(() => M.parseNewTeam('--new-team "Dark"mode idea'), /quote/);
+});
+
+test("--new-team --profile carries the Buddy profile; a bare or flag-looking value throws", () => {
+  assert.deepEqual(M.parseNewTeam('--new-team --profile claude-buddy "Dark mode" idea'), { name: "Dark mode", idea: "idea", profile: "claude-buddy" });
+  assert.deepEqual(M.parseNewTeam("--new-team --profile p1 solo"), { name: "solo", idea: "solo", profile: "p1" });
+  assert.deepEqual(M.parseNewTeam('--new-team --profile "Claude Buddy" solo x'), { name: "solo", idea: "x", profile: "Claude Buddy" });
+  assert.equal(M.newTeamVerbDraft("n", "Claude Buddy"), '/idea --new-team --profile "Claude Buddy" n ');
+  assert.throws(() => M.parseNewTeam("--new-team --profile"), /profile/);
+  assert.throws(() => M.parseNewTeam("--new-team --profile --x name"), /profile/);
+  assert.equal(M.parseNewTeam("--new-team solo").profile, undefined);
+});
+
 test("the chat draft the button leaves", () => {
+  assert.equal(M.newTeamVerbDraft("Dark mode", "claude-buddy"), '/idea --new-team --profile claude-buddy "Dark mode" ');
+  assert.equal(M.newTeamVerbDraft('Say "hi"'), '/idea --new-team "Say hi" ', "quotes in the name cannot break the verb");
+  assert.deepEqual(M.parseNewTeam(M.newTeamVerbDraft("Dark mode", "p1").replace("/idea ", "") + "go"), { name: "Dark mode", idea: "go", profile: "p1" });
   assert.equal(M.newTeamVerbDraft("Dark mode"), '/idea --new-team "Dark mode" ');
   assert.equal(M.newTeamVerbDraft(" dark "), "/idea --new-team dark ");
   assert.equal(M.newTeamVerbDraft(""), "/idea --new-team ");
@@ -68,6 +90,19 @@ test("/idea --new-team pins through createPin, starts the Buddy, leaves a receip
   assert.deepEqual(S.calls, [["createPin", "sq", "Dark mode", "tabs too", "gemini-buddy"], ["spinUpPin", "Dark mode", "gemini-buddy"]]);
   assert.deepEqual(notes, [["ok", "Pinned Dark mode: tabs too"]]);
   assert.deepEqual(posts, [], "the Inbox route is not touched");
+});
+
+test("/idea --new-team --profile uses that profile for the pin and the Buddy, not the last-used one", async () => {
+  S.calls = []; S.fail = false;
+  await run("/idea --new-team --profile claude-buddy solo tabs", []);
+  assert.deepEqual(S.calls, [["createPin", "sq", "solo", "tabs", "claude-buddy"], ["spinUpPin", "solo", "claude-buddy"]]);
+});
+
+test("/idea --new-team with a malformed name rejects before pinning", async () => {
+  S.calls = [];
+  await assert.rejects(run('/idea --new-team "" x', []), /empty/);
+  await assert.rejects(run('/idea --new-team "oops x', []), /quote/);
+  assert.deepEqual(S.calls, []);
 });
 
 test("/idea --new-team failure paths: no name, createPin rejects (no receipt, no spin-up)", async () => {
@@ -129,6 +164,22 @@ guard("fold ON: the idea box is a hint with the verb syntax; the button refuses 
     assert.equal(await ui.chat.locator("textarea").inputValue(), "", "nothing drafted into another project's chat");
     await ui.context.close();
   }
+});
+
+guard("fold ON happy path: the button drafts the verb (with the selected profile) into that chat's draft key, focuses it and closes the box", async (session) => {
+  const ui = await open(session, { chat: true });
+  await ui.page.evaluate(() => {
+    document.querySelector("#shell-v2-overlord-chat [data-target-id]").dataset.targetId = "demo-bs-vs";
+  });
+  await ui.page.getByTestId("pin-idea-box").getByRole("textbox").first().fill("Dark mode").catch(() => {});
+  await ui.page.getByTestId("pin-idea-draft-in-chat").click();
+  await ui.page.getByTestId("pin-idea-box").waitFor({ state: "detached" });
+  const key = "vs.draft:demo-bs-vs:draft";
+  await ui.page.waitForFunction((k) => (localStorage.getItem(k) || "").startsWith("/idea --new-team"), key, { timeout: 5000 });
+  const draft = await ui.page.evaluate((k) => localStorage.getItem(k), key);
+  assert.match(draft, /^\/idea --new-team --profile ("[^"]+"|\S+) "Dark mode" $/);
+  await ui.page.waitForFunction(() => document.activeElement === document.querySelector("#shell-v2-overlord-chat textarea"), null, { timeout: 3000 });
+  await ui.context.close();
 });
 
 guard("fold OFF (f12 or f0) and classic shell (no One Chat): the old box is back", async (session) => {

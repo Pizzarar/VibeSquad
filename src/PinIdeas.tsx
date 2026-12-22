@@ -371,7 +371,7 @@ export function IdeaBox({
   const draftInChat = async () => {
     const targetId = await openOneChat();
     if (!targetId || getPaseoState().agents.get(targetId)?.labels?.team !== view.team.id) { setErr("One Chat is not on screen for this project. Turn the fold off or type the idea here."); return; }
-    const verb = newTeamVerbDraft(name);
+    const verb = newTeamVerbDraft(name, selectedProfile || undefined);
     const key = `${targetId}:draft`;
     const cur = getDraft(key);
     setDraft(key, cur.trim() ? `${cur}\n${verb}` : verb);
