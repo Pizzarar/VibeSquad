@@ -56,7 +56,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
           ] } });
         }],
       ],
-      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=needs-you",
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&calm=1&focus=needs-you",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });

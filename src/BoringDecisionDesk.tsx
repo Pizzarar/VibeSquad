@@ -2,7 +2,7 @@ import { ContextChip } from "./ContextChip";
 import { openRailNeed } from "./shellV2CockpitNeeds";
 import { openContextAnswer } from "./chatContext";
 import { messageSource } from "./contextChipLogic";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { cardTypeLabel } from "./inboxCardType";
@@ -1728,33 +1728,56 @@ type PendingSend = {
   remainingSec: number;
 };
 
-export function WorkspaceTitle({ id, children }: { id: string; children: React.ReactNode }) {
+export function WorkspaceTitle({ id, children, aside }: { id: string; children: React.ReactNode; aside?: React.ReactNode }) {
   return (
     <header className="shell-v2-column-header">
-      <h2 id={id}>{children}</h2>
+      <h2 id={id}>{children}</h2>{aside}
     </header>
   );
 }
 
-export function DecisionDeskWorkspace({ active, attention, centerTitle, children, selected }: {
+/** The workspace Needs-you column's More: closed by default; holds filters, waivers, Live status and Done recently. */
+export function WorkspaceNeedsMore({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return <div className="shell-v2-right-more" data-testid="workspace-needs-more">
+    <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>
+      <span className="shell-v2-right-chevron" aria-hidden="true" />More</button>
+    {open && <div id={id} className="shell-v2-right-more-body">{children}</div>}
+  </div>;
+}
+
+export function DecisionDeskWorkspace({ active, attention, centerTitle, children, selected, asks, onShowHidden }: {
   active: boolean;
   attention: React.ReactNode;
   centerTitle: string;
   children: React.ReactNode;
   selected: React.ReactNode;
+  /** Open asks (count) and asks the project filter hides. With neither, the Needs-you column folds away and a chip stays. */
+  asks?: { count: number; hidden: number };
+  onShowHidden?: () => void;
 }) {
+  const none = active && !!asks && asks.count === 0;
+  const onlyHidden = active && !!asks && asks.count === 0 && asks.hidden > 0;
+  const chip = active && asks && (
+    asks.count + asks.hidden === 0
+      ? <span className="shell-v2-needs-chip" data-testid="shell-v2-needs-chip" data-empty="true">Needs you · <b data-testid="needs-chip-count">0</b></span>
+      : <button type="button" className="shell-v2-needs-chip" data-testid="shell-v2-needs-chip" onClick={onShowHidden}
+          title={asks.hidden > 0 ? `${asks.hidden} hidden by the project filter. Click to show all projects.` : `${asks.count} waiting`}>
+          Needs you · <b data-testid="needs-chip-count">{asks.count}</b>{asks.hidden > 0 && <span className="shell-v2-needs-chip-hidden"> +{asks.hidden} hidden</span>}</button>
+  );
   return (
     // Keep the workspace subtree mounted as the frame adds or removes its columns.
     <div className={active ? "boring-decision-desk shell-v2-workspace" : "boring-frame-content"}
-      data-testid={active ? "shell-v2-workspace" : undefined}>
-      <section className={active ? "shell-v2-column" : "boring-frame-content"}
+      data-testid={active ? "shell-v2-workspace" : undefined} data-no-needs={none || undefined} data-only-hidden={onlyHidden || undefined}>
+      <section className={active ? "shell-v2-column" : "boring-frame-content"} hidden={none || undefined}
         aria-labelledby={active ? "shell-v2-attention-title" : undefined}>
         {active && <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>}
         <div className={active ? "shell-v2-attention-body" : "boring-frame-content"}>{attention}</div>
       </section>
       <section className={active ? "shell-v2-column shell-v2-center" : "boring-frame-content"}
         aria-labelledby={active ? "shell-v2-center-title" : undefined}>
-        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>}
+        {active && <WorkspaceTitle id="shell-v2-center-title" aside={chip && <span className="shell-v2-center-chip">{chip}</span>}>{centerTitle}</WorkspaceTitle>}
         {children}
       </section>
       {active && selected}
@@ -1774,6 +1797,8 @@ export function BoringDecisionDesk({
   inWorkspace = false,
   embedded = false,
   answerInRail = false,
+  moreOnly = false,
+  cardsOnly = false,
 }: {
   views: TeamView[];
   now: number;
@@ -1787,6 +1812,10 @@ export function BoringDecisionDesk({
   embedded?: boolean;
   /** Shell v2 Direction: show each decision and its context, but answer it in the right rail (one link instead of buttons). */
   answerInRail?: boolean;
+  /** Needs-you panel's More: only the filters, summary, standing waivers and Live status; the cards and the batch bar live elsewhere. */
+  moreOnly?: boolean;
+  /** Workspace Needs-you column with asks: just the cards (and the batch bar once an answer is queued). Filters, waivers and Live status sit behind More. */
+  cardsOnly?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
@@ -2330,7 +2359,7 @@ export function BoringDecisionDesk({
   return (
     <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk">
       {attention}
-      <header className="boring-decision-head">
+      {!cardsOnly && <header className="boring-decision-head">
         <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
           <span className="boring-decision-sub-label">Decisions · </span>
           <span data-testid="boring-decision-summary">
@@ -2350,7 +2379,7 @@ export function BoringDecisionDesk({
         <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
           {store.loading ? "Refreshing…" : "Refresh"}
         </button>
-        {!embedded && pills.all.length > 0 && (
+        {(!embedded || moreOnly) && pills.all.length > 0 && (
           <div className="boring-decision-pills" data-testid="boring-decision-pills" role="region" aria-label="Filter by project">
             <div className="boring-decision-pill-presets">
               <button
@@ -2430,7 +2459,7 @@ export function BoringDecisionDesk({
             )}
           </div>
         )}
-      </header>
+      </header>}
 
       {store.error && (
         <div className="boring-decision-alert err" role="alert" data-testid="boring-decision-error">
@@ -2444,12 +2473,12 @@ export function BoringDecisionDesk({
         nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
-      <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
+      {moreOnly ? (!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
         <div className="boring-decision-section-head">
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
-        {!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+        {!DEMO && !cardsOnly && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && (
           <div className="boring-decision-card boring-owner-action">
             <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Sweep result</h3>
@@ -2539,10 +2568,10 @@ export function BoringDecisionDesk({
             <div className="boring-decision-deferred-cards">{renderSquadFeed(deferredFeed, "boring-decision-deferred-squad")}</div>
           </details>
         )}
-      </section>
+      </section>}
 
       {/* 2. Off-screen strip: hands-on test, money/keys, release (follows feed in both stacked & tab order) */}
-      {offscreenItems.length > 0 && (
+      {!moreOnly && offscreenItems.length > 0 && (
         <section className="boring-decision-offscreen" data-testid="boring-decision-offscreen" aria-label="Off-screen items">
           <div className="boring-decision-section-head">
             <h2 className="boring-decision-section-title">Off-screen · Test, money &amp; release</h2>
@@ -2618,7 +2647,7 @@ export function BoringDecisionDesk({
       )}
 
       {/* 3. Live Status Strip: one line per lane, grouped by Squad (after off-screen & scroll-capped < 1900px; right rail in .is-wide) */}
-      {!embedded && <section
+      {(!embedded || moreOnly) && !cardsOnly && <section
         ref={stripRef}
         className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
         data-testid="boring-decision-strip"
@@ -2695,7 +2724,7 @@ export function BoringDecisionDesk({
       </section>}
 
       {/* 4. Sticky batch Send bar with 5s Undo */}
-      <footer className="boring-decision-bar" data-testid="boring-decision-bar">
+      {!moreOnly && (batch.length > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar">
         <div className="boring-decision-bar-status" role="status" aria-live="polite">
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">
@@ -2809,7 +2838,7 @@ export function BoringDecisionDesk({
             </>
           )}
         </div>
-      </footer>
+      </footer>}
     </div>
   );
 }

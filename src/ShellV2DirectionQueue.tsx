@@ -111,3 +111,16 @@ export function ShellV2DirectionQueue({ queue, onOpen }: {
       chat={{ offers, render: (offer, agentId) => <DecisionCard agentId={agentId} variant="queue" offer={offer} answerInRail /> }} />}
   />;
 }
+
+/** The Needs-you panel's More body: filters, standing waivers, Live status and Done recently. The cards themselves are the panel's. */
+export function ShellV2NeedsMore({ queue, onOpen }: {
+  queue: ReturnType<typeof useDirectionQueue>;
+  onOpen: (row: NeedsYouRow) => void;
+}) {
+  const { canDecide, views, scope, rows, now } = queue;
+  if (!views.length || !canDecide) return <p className="shell-v2-station-empty">Available to the owner with editing enabled.</p>;
+  return <div data-testid="needs-you-more-body">
+    <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded answerInRail moreOnly />
+    <BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow doneOnly />
+  </div>;
+}

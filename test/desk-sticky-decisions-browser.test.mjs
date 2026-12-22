@@ -189,7 +189,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       if (width <= 390) await active.getByTestId("decision-card-queue").first().waitFor();
       else await active.waitFor();
       if (width <= 390) {
-        assert.equal(await active.getByTestId("boring-decision-bar").evaluate(el => getComputedStyle(el).position), "static");
+        // Chat offers answer in the rail, so nothing is queued here: the batch box is absent instead of floating over the phone.
+        assert.equal(await active.getByTestId("boring-decision-bar").count(), 0);
         assert.equal(await active.getByRole("heading", { name: "Decisions", exact: true }).evaluate(el => getComputedStyle(el).whiteSpace), "nowrap");
       }
       const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body, .boring-decision-desk { padding-inline: 16px; padding-bottom: 20px; }" });

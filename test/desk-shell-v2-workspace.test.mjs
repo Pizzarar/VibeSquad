@@ -24,7 +24,9 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
       const { page, context } = await openPage({
         routeHandlers: [["**/__vibesquad/scheduler/status", route => route.fulfill({
           json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } },
-        })], ["**/__vibesquad/judgments", route => {
+        })], ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [
+          { id: "ws1", squad: "vibesquad", lane: "desk", ask: "Ship the layout?", kind: "yesno", decides: "Sets the next step.", lean: "Yes", alts: ["Yes", "No"], ts: Date.now() },
+        ] } })], ["**/__vibesquad/judgments", route => {
           writes.push(route.request().method());
           return route.fulfill({ json: { ok: true } });
         }]],
@@ -62,6 +64,9 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const bounds = await workspace.locator(":scope > *").evaluateAll(columns =>
             columns.map(column => ({ left: column.getBoundingClientRect().left, right: column.getBoundingClientRect().right })));
           assert.equal(bounds.length, 3);
+          // The batch box appears once an answer is queued.
+          assert.equal(await id("boring-decision-send-btn").count(), 0);
+          await workspace.getByTestId("boring-decision-desk").locator(".boring-decision-choice").first().click();
           const send = id("boring-decision-send-btn");
           await send.scrollIntoViewIfNeeded();
           const sendBounds = await send.boundingBox();

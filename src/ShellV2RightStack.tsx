@@ -10,6 +10,7 @@ import {
 } from "./BoringDecisionDesk";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { cockpitNeeds, CockpitNeedsContext, RAIL_REVEAL_EVENT, type CockpitNeedCard, type RailReveal } from "./shellV2CockpitNeeds";
+import { NEEDS_CHIP_OPEN_EVENT, publishNeedsChip } from "./shellV2NeedsChip";
 import { ApprovalDialog } from "./ShellV2PromiseTrack";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
@@ -336,7 +337,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
   const [chatDecisions, setChatDecisions] = useState<{ agentId: string; offers: ChatDecisionState[] }>();
-  const { extra: extraNeeds, onOpen: openExtraNeed, openAttention, onOpenLane: openNeedLane, proposal, onRefresh } = useContext(CockpitNeedsContext);
+  const { extra: extraNeeds, onOpen: openExtraNeed, openAttention, onOpenLane: openNeedLane, proposal, onRefresh, cockpit, more } = useContext(CockpitNeedsContext);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [allScope, setAllScope] = useState(false);
   const [approving, setApproving] = useState(false);
   const [needsExpanded, setNeedsExpanded] = useState(false);
   const noteChatDecisions = useCallback((agentId: string, offers: ChatDecisionState[]) => {
@@ -383,14 +386,32 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // One selector (cockpitNeeds) builds every card; this header count and the project's rail badge read the same list.
   // In a hub fallback the shown chat is not this project's: its offers stay in that chat and mirror nothing.
   const attentionRows = canDecide && view ? needsYouRows([view], Date.now()) : [];
-  const needsCards = cockpitNeeds({ decisions: items, projectId, offers: chatOffers, offersBelong: !hubFallback, offerAgentId: overlord?.id,
-    chatProjectId, attention: attentionRows, extra: extraNeeds });
+  const cardInput = { decisions: items, offers: chatOffers, offersBelong: !hubFallback, offerAgentId: overlord?.id,
+    chatProjectId, attention: attentionRows, extra: extraNeeds };
+  const projectCards = cockpitNeeds({ ...cardInput, projectId });
+  // Cockpit: asks in other projects are never "all clear". With none here the panel lists them; otherwise "+N other" widens it on demand.
+  const allCards = cockpit && projectId !== null ? cockpitNeeds({ ...cardInput, projectId: null }) : projectCards;
+  const hiddenAsks = Math.max(0, allCards.length - projectCards.length);
+  const scopeAll = cockpit === true && projectId !== null && hiddenAsks > 0 && (allScope || projectCards.length === 0);
+  const needsCards = scopeAll ? allCards : projectCards;
   const openChatOffers = needsCards.filter(card => card.offer).map(card => card.offer!);
   const decisions = needsCards.filter(card => card.decision).map(card => card.decision!);
   const otherCards = needsCards.filter(card => !card.offer && !card.decision);
   const decisionCount = needsCards.length;
   const extraTip = otherCards.length ? ` plus ${otherCards.length} more Needs you row${otherCards.length === 1 ? "" : "s"} (attention, blocked, proposals)` : "";
   const showNeeds = needsOpen ?? decisionCount > 0;
+  // Cockpit: no asks anywhere means no Needs-you column, only the header chip.
+  const collapsed = cockpit === true && decisionCount === 0 && !refreshError;
+  useEffect(() => {
+    if (!cockpit || !canDecide) return publishNeedsChip(null);
+    publishNeedsChip({ count: decisionCount, hidden: scopeAll ? 0 : hiddenAsks });
+  });
+  useEffect(() => () => publishNeedsChip(null), []);
+  useEffect(() => {
+    const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); };
+    window.addEventListener(NEEDS_CHIP_OPEN_EVENT, open);
+    return () => window.removeEventListener(NEEDS_CHIP_OPEN_EVENT, open);
+  }, [hiddenAsks]);
   const [showAll, setShowAll] = useState(false);
   const focusNew = useRef<string | null>(null);
   // One click reveals every decision past the limit and moves focus to the first newly shown row.
@@ -493,14 +514,19 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
       </button>
       {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels" data-decision-open={decisionOpen || undefined}>
-        {showPanels && canDecide && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
+        {showPanels && canDecide && !collapsed && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project" + extraTip + ". This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project" + extraTip + ". The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects" + extraTip + ". The Decide screen also counts agent alerts."}>{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId && !scopeAll ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project" + extraTip + ". This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project" + extraTip + ". The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects" + extraTip + ". The Decide screen also counts agent alerts."}>{decisionCount}</span>}
             </button></h2>
             {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
               onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}
+            {cockpit && projectId !== null && hiddenAsks > 0 && !scopeAll && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-show-all-projects"
+              onClick={() => setAllScope(true)}>+{hiddenAsks} in other projects</button>}
+            {scopeAll && allScope && projectCards.length > 0 && <button type="button" className="shell-v2-right-expand" onClick={() => setAllScope(false)}>This project only</button>}
+            {cockpit && more && showNeeds && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-more-toggle" aria-expanded={moreOpen}
+              aria-controls={`${needsId}-more`} onClick={() => setMoreOpen(value => !value)}>More</button>}
             <a href="?view=decisions" onClick={decideClick(onDecide)}>All projects</a>
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
@@ -520,6 +546,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
+          {cockpit && more && showNeeds && moreOpen && <div id={`${needsId}-more`} className="shell-v2-right-more-body" data-testid="needs-you-more">{more}</div>}
           {showNeeds && below > 0 && <button type="button" className="shell-v2-right-more-below" data-testid="needs-you-more-below"
             onClick={() => {
               if (moreDecisions > 0) return revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id);

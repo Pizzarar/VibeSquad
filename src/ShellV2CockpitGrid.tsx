@@ -75,8 +75,9 @@ function BuildOverview({ model, projectId, onOpenLane }: {
   </div>;
 }
 
-export function ShellV2CockpitGrid({ rail, track, right, station, stationId, ...center }: CockpitCenterProps & {
+export function ShellV2CockpitGrid({ rail, track, right, station, stationId, more, ...center }: CockpitCenterProps & {
   stationId?: string;
+  more?: ReactNode;
   rail: ReactNode;
   track: ReactNode;
   right: ReactNode;
@@ -96,8 +97,8 @@ export function ShellV2CockpitGrid({ rail, track, right, station, stationId, ...
   // The rail's cards cover decisions, chat offers and attention rows themselves; the model contributes blocked promises and the proposal.
   const extra = useMemo(() => model.needs.filter(need => need.id.startsWith("blocked:") || need.id.startsWith("proposal:")), [model.needs]);
   const { projectId, proposal, onRefresh, openAttention, onOpenLane } = center;
-  const needs = useMemo(() => ({ extra, onOpen: onOpenDecide, openAttention, onOpenLane, proposal, onRefresh }),
-    [extra, onOpenDecide, openAttention, onOpenLane, proposal, onRefresh]);
+  const needs = useMemo(() => ({ extra, onOpen: onOpenDecide, openAttention, onOpenLane, proposal, onRefresh, cockpit: true, more }),
+    [extra, onOpenDecide, openAttention, onOpenLane, proposal, onRefresh, more]);
   // The project's rail badge counts the same blocked/proposal cards the rail lists.
   useEffect(() => { publishCockpitExtras({ projectId, extra }); });
   useEffect(() => () => publishCockpitExtras(null), []);
