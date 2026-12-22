@@ -1642,3 +1642,24 @@ test("idea-2827: ~50k-char adversarial lines parse in well under 100 ms on every
   }
   assert.deepEqual(slow, []);
 });
+
+test("rn-3e2c7f16c1ab H1: a narrowed Tier A delta stamp never yields a merge-gating tip PASS (digest, runner record, vs verdict)", () => {
+  const tip = "ed4da6e6".padEnd(40, "0");
+  const base = "1a2b3c4d".padEnd(40, "0");
+  const stamp = { role: "worker", profile: "Review", stakes: "tierA-security", "vs.review-base": base, "vs.review-tip": tip, "vs.review-branch": "unit" };
+  const full = { id: "rn-full", provider: "gemini", title: "Review · unit", labels: stamp };
+  // The range label is not meta-protected: the hook-only delta stamp must hold on its own.
+  const delta = { ...full, id: "rn-delta", labels: { ...stamp, "vs.review-evidence": "delta" } };
+  const pass = `PASS 0/0/0 ${tip.slice(0, 8)}`;
+  assert.equal(evaluateVerdictGate({ agent: full, lastMessage: pass, tip }).code, GATE_EXIT.pass);
+  const gate = evaluateVerdictGate({ agent: delta, lastMessage: pass, tip });
+  assert.equal(gate.code, GATE_EXIT.staleHash);
+  assert.match(gate.reason, /delta review/);
+  assert.ok(attestedVerdict({ worker: full, workerText: pass }));
+  assert.equal(attestedVerdict({ worker: delta, workerText: pass }), null);
+  assert.equal(runnerRecordVerdict({ agent: full, lastMessage: pass, tip })?.verdict, "PASS");
+  assert.equal(runnerRecordVerdict({ agent: delta, lastMessage: pass, tip }), null);
+  // A delta FAIL still blocks (fail closed).
+  assert.equal(runnerRecordVerdict({ agent: delta, lastMessage: `FAIL 1/0/0 ${tip.slice(0, 8)}`, tip })?.verdict, "FAIL");
+  assert.equal(attestedVerdict({ worker: delta, workerText: `FAIL 1/0/0 ${tip.slice(0, 8)}` })?.line, `FAIL 1/0/0 ${tip.slice(0, 8)}`);
+});

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
-import { attestedVerdict, evaluateVerdictGate } from "../server/verdict.mjs";
+import { attestedVerdict, evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
@@ -2353,6 +2353,11 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     assert.equal(delta.labels["vs.review-base"], evGit(repo, ["rev-parse", "HEAD~1"]));
     assert.equal(delta.labels["vs.review-tip"], tip);
     assert.equal(delta.labels["review-range"], "HEAD~1..HEAD");
+    // rn-3e2c7f16c1ab H1: the hook-only delta stamp survives losing the range label; a full-promise stamp carries none.
+    assert.equal(delta.labels["vs.review-evidence"], "delta");
+    assert.equal(labels["vs.review-evidence"], undefined);
+    assert.equal(evaluateVerdictGate({ agent: { ...delta.config, title: "Review", labels: { ...delta.labels, "review-range": "" } },
+      lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).code, GATE_EXIT.staleHash);
     assert.match(delta.config.systemPrompt, /review of the delta .*not a full-promise verdict/);
     assert.match((await run(delta.labels, delta.config)).err, /full-promise/);
   } finally { h.stop?.(); }

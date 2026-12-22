@@ -5097,6 +5097,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
           // idea-3162/3148: a narrowed delta keeps its range label, so verifyReview never takes it as a full-promise attestation.
           if (!risk.narrowed) for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          // rn-3e2c7f16c1ab H1: range labels are not meta-protected. The hook-only delta stamp keeps any tip PASS of this run
+          // from gating a merge (verdict.mjs matchesStamp), even if the range label is later patched away.
+          if (risk.narrowed) nextReqLabels["vs.review-evidence"] = "delta";
+          else if (nextReqLabels["vs.review-evidence"] === "delta") delete nextReqLabels["vs.review-evidence"];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
           if (waived) {

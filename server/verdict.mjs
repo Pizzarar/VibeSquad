@@ -411,9 +411,13 @@ export function reviewVerdict(text) {
   return typedReview(effectiveVerdict(text));
 }
 
+const isDeltaStamp = (agent) => agent?.labels?.["vs.review-evidence"] === "delta";
+
 /** A reviewer stamped for a particular range cannot attest a different one. */
 function matchesStamp(agent, review) {
   if (review.kind === "plan") return true;
+  // idea-3162 / rn-3e2c7f16c1ab H1: a narrowed Tier A delta review (hook-only stamp) never attests a tip.
+  if (isDeltaStamp(agent)) return false;
   const tip = agent.labels?.["vs.review-tip"];
   const base = agent.labels?.["vs.review-base"];
   return (!tip || String(tip).startsWith(review.sha)) &&
@@ -532,6 +536,9 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
     const eq = !plan && typeof covers === "function" ? covers(review.sha, review.base ?? "") : null;
     if (!eq?.ok) return out(GATE_EXIT.staleHash, `hash mismatch (stale review): reviewed ${review.sha}, expected ${target.slice(0, 12)}${eq?.reason ? ` (${eq.reason})` : ""}`, review);
     covered = { sha: review.sha, path: eq.path ?? null };
+  }
+  if (review.kind === "code" && isDeltaStamp(agent)) {
+    return out(GATE_EXIT.staleHash, "delta review: a narrowed Tier A review cannot attest the tip; Tier A requires full-promise review of this individual tip", review);
   }
   if (!matchesStamp(agent, review)) {
     return out(GATE_EXIT.staleHash, "stale review: verdict differs from the assigned review range", review);
