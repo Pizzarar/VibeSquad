@@ -2167,10 +2167,79 @@ test("idea-2990: inspectReview elevateOnPaths=false skips path elevation on FF-l
   const ux = await inspectReview(repo, labels, "", { elevateOnPaths: false });
   assert.equal(ux.elevated, false);
   assert.equal(ux.stakes, "normal");
-  assert.equal(ux.base, "");
+  assert.equal(ux.base, root); // idea-3148: a review-range base on origin is honoured when no fork can be proved
   assert.equal(ux.tip, tip);
   // Explicit Tier A stakes or vs.min-stakes still require a verifiable full branch base even when elevateOnPaths=false.
   await assert.rejects(inspectReview(repo, { ...labels, stakes: "tierA-security" }, "", { elevateOnPaths: false }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { ...labels, "vs.min-stakes": "tierA-invariant" }, "", { elevateOnPaths: false }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { ...labels, "vs.min-stakes": "bogus" }, "", { elevateOnPaths: false }), /Invalid vs\.min-stakes/);
+}));
+
+// idea-3148 (cause idea-3370): f8574e348 landed as the side parent of 548d661f1, which reached master only as the SECOND
+// parent of the lane catch-up merge 7e6cd3010, then fast-forwarded. `--ancestry-path --first-parent` found no landing.
+function secondParentLanding(repo, root, { tierAFirst = false } = {}) {
+  const m1 = commitFile(repo, "m1.txt", T0);
+  git(repo, ["checkout", "-q", "-b", "lane", m1]);
+  commitFile(repo, "l1.txt", T0 + 1 * MIN);
+  git(repo, ["checkout", "-q", "-b", "feat", m1]);
+  const f1 = commitFile(repo, tierAFirst ? "auth.ts" : "f1.txt", T0 + 2 * MIN);
+  const f2 = commitFile(repo, "f2.txt", T0 + 3 * MIN);
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "feat"], T0 + 4 * MIN); // the landing merge (548d661f1)
+  const landing = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["checkout", "-q", "lane"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "master"], T0 + 5 * MIN); // lane catch-up (7e6cd3010)
+  const catchUp = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--ff-only", "lane"]); // fast-forwarded: master's first parents now run through the lane
+  git(repo, ["update-ref", "refs/remotes/origin/master", catchUp]);
+  git(repo, ["checkout", "-q", "--detach", f2]);
+  return { root, m1, f1, f2, landing, catchUp };
+}
+
+test("idea-3148: a tip landed through a fast-forwarded catch-up merge's side parent gets its fork as base", withRepo(async ({ repo, root }) => {
+  const { m1, f1, f2, landing, catchUp } = secondParentLanding(repo, root);
+  assert.equal(git(repo, ["rev-parse", `${catchUp}^2`]), landing);
+  // The pre-fix walk: no first-parent ancestry path from the tip.
+  assert.equal(git(repo, ["rev-list", "--ancestry-path", "--first-parent", `${f2}..origin/master`]), "");
+  const normal = await inspectReview(repo, { stakes: "normal" });
+  assert.deepEqual([normal.base, normal.elevated, normal.range], [m1, false, [`${m1}..${f2}`]]);
+  // A post-merge delta review: a review-range base on origin newer than the fork is honoured at normal stakes.
+  const delta = await inspectReview(repo, { stakes: "normal", reviewRange: `${f1}..${f2}` });
+  assert.deepEqual([delta.base, delta.elevated, delta.range], [f1, false, [`${f1}..${f2}`]]);
+  // A base older than the fork never widens past the proved fork; one off the tip's history is unverifiable.
+  assert.equal((await inspectReview(repo, { stakes: "normal", reviewRange: `${root}..${f2}` })).base, m1);
+  const off = git(repo, ["rev-parse", "lane~1"]);
+  await assert.rejects(inspectReview(repo, { stakes: "tierA-invariant", reviewRange: `${off}..${f2}` }), /verifiable full branch base/);
+  // Explicit Tier A gets the full proved base.
+  const tierA = await inspectReview(repo, { stakes: "tierA-invariant" });
+  assert.deepEqual([tierA.base, tierA.elevated], [m1, true]);
+}));
+
+test("idea-3148: a review-range base never shrinks a Tier A range; unprovable Tier A forks still fail closed", withRepo(async ({ repo, root }) => {
+  const { m1, f1, f2 } = secondParentLanding(repo, root, { tierAFirst: true });
+  // auth.ts (f1) is in the proved fork..tip range: the whole range is Tier A and the reviewer gets the full base.
+  const full = await inspectReview(repo, { stakes: "normal" });
+  assert.deepEqual([full.base, full.elevated], [m1, true]);
+  // A label base after the Tier A commit would hide it: refused, never narrowed.
+  await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${f1}..${f2}` }), /narrows the proved fork/);
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "review-base": f1 }), /narrows the proved fork/);
+  // `vs verdict` (expectedTip) judges a stamped base the same way.
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": f1 }, f2), /narrows the proved fork/);
+}));
+
+test("idea-3148: no provable fork (linear landing): label range judged only at admission; Tier A and verdict fail closed", withRepo(async ({ repo, root }) => {
+  commitFile(repo, "auth.ts", T0);
+  const safe = commitFile(repo, "a.txt", T0 + 1 * MIN);
+  const tip = commitFile(repo, "b.txt", T0 + 2 * MIN);
+  git(repo, ["update-ref", "refs/remotes/origin/master", tip]);
+  // Whole-history scan finds auth.ts: refused, as before.
+  await assert.rejects(inspectReview(repo, { stakes: "normal" }), /verifiable full branch base/);
+  // The label range (both ends on origin) holds no Tier A path: admitted at normal stakes with that base.
+  const delta = await inspectReview(repo, { stakes: "normal", reviewRange: `${safe}..${tip}` });
+  assert.deepEqual([delta.base, delta.elevated, delta.range], [safe, false, [`${safe}..${tip}`]]);
+  // A label range that holds the Tier A commit, explicit Tier A stakes, or a verdict check: no verifiable base.
+  await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${root}..${tip}` }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { stakes: "tierA-security", reviewRange: `${safe}..${tip}` }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": safe }, tip), /verifiable full branch base/);
 }));
