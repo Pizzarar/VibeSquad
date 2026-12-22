@@ -115,3 +115,64 @@ test("browserSlotsDir: two hermetic test processes resolve the same slots dir", 
   assert.equal(a.d, b.d);
   assert.ok(!a.d.startsWith(a.l));
 });
+
+test("idea-3367: launchPersistentContext and launchServer take a slot like launch, freed on close and on launch throw", async () => {
+  const { withDefaultBrowserExecutable } = await import("../scripts/ui-overlap/env.mjs");
+  const { EventEmitter } = await import("node:events");
+  const dir = mk();
+  const prev = { d: process.env.VS_BROWSER_SLOTS_DIR, n: process.env.VS_BROWSER_SLOTS };
+  process.env.VS_BROWSER_SLOTS_DIR = dir; process.env.VS_BROWSER_SLOTS = "2";
+  try {
+    const made = {};
+    const chromium = {
+      launch: async () => (made.launch = new EventEmitter()),
+      launchPersistentContext: async () => (made.persistent = new EventEmitter()),
+      launchServer: async () => (made.server = new EventEmitter()),
+    };
+    const wrapped = withDefaultBrowserExecutable({ chromium }, { exe: "/bin/true", applyTmpdir: () => {} }).chromium;
+    const held = () => fs.readdirSync(dir).length;
+    await wrapped.launchPersistentContext("/ud", {});
+    assert.equal(held(), 1, "persistent context holds a slot");
+    made.persistent.emit("close");
+    assert.equal(held(), 0, "freed on context close");
+    await wrapped.launchServer({});
+    assert.equal(held(), 1, "launchServer holds a slot");
+    made.server.emit("close");
+    assert.equal(held(), 0, "freed on server close");
+    await wrapped.launch({});
+    assert.equal(held(), 1, "launch still holds a slot");
+    made.launch.emit("disconnected");
+    assert.equal(held(), 0);
+    const boom = { chromium: { launch: async () => {}, launchServer: async () => { throw new Error("srv boom"); }, launchPersistentContext: async () => { throw new Error("ctx boom"); } } };
+    const w2 = withDefaultBrowserExecutable(boom, { exe: "/bin/true", applyTmpdir: () => {} }).chromium;
+    await assert.rejects(w2.launchServer({}), /srv boom/);
+    await assert.rejects(w2.launchPersistentContext("/ud", {}), /ctx boom/);
+    assert.equal(held(), 0, "slots freed after launch throw");
+  } finally {
+    for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("idea-3367: a browser crash or disconnect frees the slot (context/server close, browser disconnected), and a second event is harmless", async () => {
+  const { withDefaultBrowserExecutable } = await import("../scripts/ui-overlap/env.mjs");
+  const { EventEmitter } = await import("node:events");
+  const dir = mk();
+  const prev = { d: process.env.VS_BROWSER_SLOTS_DIR, n: process.env.VS_BROWSER_SLOTS };
+  process.env.VS_BROWSER_SLOTS_DIR = dir; process.env.VS_BROWSER_SLOTS = "3";
+  try {
+    const made = [];
+    const mkEm = () => { const e = new EventEmitter(); made.push(e); return e; };
+    const chromium = { launch: async () => mkEm(), launchPersistentContext: async () => mkEm(), launchServer: async () => mkEm() };
+    const wrapped = withDefaultBrowserExecutable({ chromium }, { exe: "/bin/true", applyTmpdir: () => {} }).chromium;
+    await wrapped.launch({}); await wrapped.launchPersistentContext("/ud", {}); await wrapped.launchServer({});
+    assert.equal(fs.readdirSync(dir).length, 3);
+    made[0].emit("disconnected"); // browser crash / connection drop
+    made[1].emit("close"); // persistent context closed under us
+    made[2].emit("close"); // BrowserServer process died
+    assert.equal(fs.readdirSync(dir).length, 0, "all three slots freed");
+    made[0].emit("disconnected"); made[1].emit("close");
+    assert.equal(fs.readdirSync(dir).length, 0, "repeat event is harmless");
+  } finally {
+    for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
