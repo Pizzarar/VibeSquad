@@ -59,7 +59,7 @@ test("buttons call their handlers; running swaps Send for Queue and adds Stop + 
   assert.equal(byId(tree, "boring-composer-send-btn").props.children, "Queue");
   assert.equal(byId(callBar(base()), "boring-composer-send-btn").props.children, "Send");
   assert.equal(byId(callBar(base({ sendDisabled: true })), "boring-composer-send-btn").props.disabled, true);
-  assert.equal(byId(callBar(base({ isBs: true, inboxParking: true })), "boring-composer-park-btn").props.disabled, true);
+  assert.equal(byId(callBar(base({ isBs: true, inboxParking: true })), "boring-composer-park-btn").props["aria-disabled"], true);
 });
 
 // ---- The REAL useAgentConfig, transformed with stubbed imports and a recording React shim (no mocks of its own output). ----

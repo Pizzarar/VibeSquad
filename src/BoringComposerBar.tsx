@@ -19,6 +19,8 @@ export type BoringComposerBarProps = {
   inboxParking: boolean;
   /** Overrides the park button tooltip (an empty draft with no One Chat to hand it to). */
   parkTitle?: string;
+  /** Accessible name for Park: states the action (draft an idea vs park the draft). */
+  parkAria?: string;
   running: boolean;
   sendDisabled: boolean;
   interruptDisabled: boolean;
@@ -52,8 +54,9 @@ export function BoringComposerBar(p: BoringComposerBarProps) {
           </button>
         )}
         {p.isBs && (
-          <button type="button" className="boring-composer-icon" data-testid="boring-composer-park-btn" title={p.parkTitle ?? "Park draft into Idea Inbox (0 tokens)"} aria-label="Park in Inbox" disabled={p.inboxParking} onClick={p.onPark}>
+          <button type="button" className="boring-composer-icon boring-composer-park" data-testid="boring-composer-park-btn" title={p.parkTitle ?? "Park draft into Idea Inbox (0 tokens)"} aria-label={p.parkAria ?? "Park in Inbox"} aria-disabled={p.inboxParking || undefined} onClick={() => { if (!p.inboxParking) p.onPark(); }}>
             <UtilityIcon kind="park" />
+            <span className="boring-composer-park-label">Park</span>
           </button>
         )}
       </div>
