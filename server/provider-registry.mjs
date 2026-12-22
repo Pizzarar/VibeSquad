@@ -1275,7 +1275,10 @@ export function resolveModelRequest(want, available = [], effort = '', provider 
     .sort((a, b) => liveRank(a) - liveRank(b));
   if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   if (dashEffort && variants.some((i) => EFFORT_SUFFIX.test(i) && i.lastIndexOf('-') === want.length)) return null;
-  return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
+  const live = variants.filter((i) => liveRank(i) === 0);
+  const rest = variants.filter((i) => liveRank(i) === 1);
+  const medium = (i) => /medium\]?$/.test(i);
+  return live.find(medium) ?? live[0] ?? rest.find(medium) ?? rest[0] ?? null;
 }
 
 /** Resolve before launch using the runner's registered catalog and keep the selected row with the id. */
