@@ -439,8 +439,8 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         }
         if (chip) {
           // The chip payload has no behavior field: Ctrl+Enter on a chip is a plain reply, `behavior` does not apply.
-          await chip.payload.send(typed);
-          note(`${chip.label} · sent: ${preview()}`);
+          const receipt = await chip.payload.send(typed);
+          note(receipt || `${chip.label} · sent: ${preview()}`);
           return true;
         }
         const to = getPaseoState().agents.get(recipient!);
