@@ -41,7 +41,7 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   if (deltaBase) {
     // Risk above is judged on the proved fork..tip range (or, with no fork, the label range): a caller-named base newer
     // than the fork narrows only a non-Tier-A review, never a Tier A one.
-    if (risk.elevated) throw new Error(`Tier A requires full-promise review from ${base.slice(0, 12)}: drop the review range base`);
+    if (risk.elevated) throw new Error(`Tier A requires a verifiable full branch base: review range base narrows the proved fork ${base.slice(0, 12)}`);
     return { ...risk, base: deltaBase, tip, branch, range: [`${deltaBase}..${tip}`] };
   }
   return { ...risk, base, tip, branch, range };

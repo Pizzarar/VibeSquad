@@ -2222,10 +2222,10 @@ test("idea-3148: a review-range base never shrinks a Tier A range; unprovable Ti
   const full = await inspectReview(repo, { stakes: "normal" });
   assert.deepEqual([full.base, full.elevated], [m1, true]);
   // A label base after the Tier A commit would hide it: refused, never narrowed.
-  await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${f1}..${f2}` }), /full-promise review/);
-  await assert.rejects(inspectReview(repo, { stakes: "normal", "review-base": f1 }), /full-promise review/);
+  await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${f1}..${f2}` }), /narrows the proved fork/);
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "review-base": f1 }), /narrows the proved fork/);
   // `vs verdict` (expectedTip) judges a stamped base the same way.
-  await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": f1 }, f2), /full-promise review/);
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": f1 }, f2), /narrows the proved fork/);
 }));
 
 test("idea-3148: no provable fork (linear landing): label range judged only at admission; Tier A and verdict fail closed", withRepo(async ({ repo, root }) => {
