@@ -146,12 +146,12 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
   // idea-3277: plain chromium.launch() callers occupy a browser slot when one is free (frees when the browser disconnects) so
   // withBrowserSession queuers see them, but never wait: their launch sits inside the caller's own step/hook deadline.
-  const withSlot = async (launch) => {
+  const withSlot = async (launch, closeEvent = "disconnected") => {
     if (slotAlreadyHeld()) return launch();
     const slot = await acquireBrowserSlot({ waitMs: 0 });
     try {
       const b = await launch();
-      if (typeof b?.on === "function") b.on("disconnected", () => slot.release());
+      if (typeof b?.on === "function") b.on(closeEvent, () => slot.release()); // Browser: "disconnected"; persistent context and launchServer: "close"
       else slot.release();
       return b;
     } catch (err) {
@@ -170,8 +170,8 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     get(target, prop) {
       if (prop === "executablePath") return () => exe;
       if (prop === "launch") return (options) => withSlot(() => target.launch(injectExe(options)));
-      if (prop === "launchPersistentContext") return (userDataDir, options) => target.launchPersistentContext(userDataDir, injectExe(options));
-      if (prop === "launchServer") return (options) => target.launchServer(injectExe(options));
+      if (prop === "launchPersistentContext") return (userDataDir, options) => withSlot(() => target.launchPersistentContext(userDataDir, injectExe(options)), "close");
+      if (prop === "launchServer") return (options) => withSlot(() => target.launchServer(injectExe(options)), "close");
       const v = Reflect.get(target, prop, target);
       return typeof v === "function" ? v.bind(target) : v;
     },
