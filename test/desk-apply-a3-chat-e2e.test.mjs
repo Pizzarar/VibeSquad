@@ -437,7 +437,7 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
-test("A3 Shell v2: waiting row and chat fence share one Apply card", { timeout: 45_000 }, async t => {
+test("A3 Shell v2: the chat fence keeps one Apply card (the waiting row left the workspace for the one Needs you rail)", { timeout: 45_000 }, async t => {
   const { chromium } = resolvePlaywright({ npx: false });
   const item = { ok: true, laneId: LANE, authorizationState: "none",
     proposal: { id: OK, title: "Fixture promise", status: "open", revision: 2, promise } };
@@ -470,22 +470,20 @@ test("A3 Shell v2: waiting row and chat fence share one Apply card", { timeout: 
     });
     try {
       await page.getByTestId("shell-v2-workspace").waitFor();
-      const row = page.getByTestId("boring-proposals-waiting-row");
       const card = page.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${OK}"]`);
       const apply = card.getByTestId("proposal-apply-btn");
       await apply.waitFor();
       releasePending();
-      await row.waitFor();
-      assert.equal(await card.count(), 1, "the waiting row shares the fence's Apply owner");
+      await page.waitForTimeout(300);
+      assert.equal(await card.count(), 1, "one Apply owner for the fence");
       const contextPanel = page.getByTestId("boring-context-panel");
       if (await contextPanel.getAttribute("data-open") === "true") {
         await contextPanel.getByTestId("boring-context-toggle").click();
       }
       await apply.click();
-      await row.getByRole("button", { name: `View ${OK}`, exact: true }).click();
       const undo = card.getByTestId("proposal-apply-undo");
-      assert.equal(await undo.evaluate(el => document.activeElement === el), true, "View focuses the sole Undo window");
-      await page.keyboard.press("Enter");
+      await undo.waitFor();
+      await undo.click();
       await apply.waitFor();
     } finally {
       releasePending();

@@ -337,6 +337,9 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
     await error.waitFor({ state: "detached" });
     await stageAndFail("carry on with this");
 
+    // The wide One Chat opens its controls popup over the failure row: close it before using Retry.
+    const closeMore = async () => { if (await picker.isVisible()) { await page.keyboard.press("Escape"); await picker.waitFor({ state: "hidden" }); } };
+    await closeMore();
     await retry.click();
     await page.waitForFunction(() => globalThis.__ok);
     assert.equal(await send.isDisabled(), true);
@@ -353,6 +356,7 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
     assert.match(await page.getByTestId("one-chat-swap-blocked").innerText(), /isn't finished/);
     if (process.env.VS_TEST_SHOT_DIR) await page.screenshot({ path: join(process.env.VS_TEST_SHOT_DIR, "unfinished-1440.png") });
     await page.evaluate(() => { globalThis.__retireFails = false; });
+    await closeMore();
     await retry.click();
     await error.waitFor({ state: "detached" });
     await page.waitForFunction(() => document.querySelector(".shell-v2-chat-send")?.textContent === "Send");

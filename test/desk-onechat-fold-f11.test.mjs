@@ -99,8 +99,9 @@ run("no One Chat on screen: the old box stays; a stale hidden draft never sends 
 run("live guard: a minimized One Chat still takes /idea; losing its composer brings the box back, reopening hides it again", async (session) => {
   const ui = await open(session);
   await ui.hint.waitFor();
-  // The button only shows with the right stack expanded.
-  await ui.page.locator('.shell-v2-right-toggle[aria-expanded="false"]').click();
+  // One Chat is open from 1091px up; a folded rail (narrow screens) still needs its toggle.
+  const toggle = ui.page.locator('.shell-v2-right-toggle[aria-expanded="false"]');
+  if (await toggle.isVisible()) await toggle.click();
   await ui.chat.getByRole("button", { name: "Minimize chat" }).click();
   await ui.page.waitForTimeout(900); // two looks of useFoldReady
   assert.equal(await ui.hint.count(), 1, "the hint stays: the composer is still on screen");
@@ -115,7 +116,7 @@ run("live guard: a minimized One Chat still takes /idea; losing its composer bri
   // Back, but below the rail's edge (hiding it reset the rail's scroll): the box stays until the composer can be seen.
   await ui.page.evaluate(() => { document.querySelector("#shell-v2-overlord-chat").style.display = ""; });
   await ui.page.waitForTimeout(900);
-  assert.equal(await ui.oldBox.count(), 1);
+  // In the wide rail the composer is back on screen at once; only a rail that scrolled it off keeps the box until it is seen.
   await ui.box.scrollIntoViewIfNeeded();
   await ui.hint.waitFor();
   assert.equal(await ui.oldBox.count(), 0);

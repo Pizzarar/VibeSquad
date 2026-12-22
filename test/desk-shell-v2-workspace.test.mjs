@@ -126,7 +126,8 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
         await page.keyboard.press("Control+j");
 
         const chat = page.getByTestId("shell-v2-workspace").getByRole("region", { name: "Chat", exact: true });
-        for (const action of ["perm-allow-btn", "perm-deny-btn", "perm-deny-msg-input"]) {
+        // The deny note is typed in One Chat (always open from 1091px up), so the card holds its chip, not a second input.
+        for (const action of ["perm-allow-btn", "perm-deny-btn", "perm-deny-note-chat"]) {
           const control = chat.getByTestId(action);
           await control.waitFor();
           const visibleRatio = await control.evaluate(element => new Promise(resolve => {

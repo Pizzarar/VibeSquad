@@ -14,7 +14,7 @@ const teams = [
 const stamp = new Date(1700000000000).toISOString();
 const offer = "```vs:decision\nsummary: Hub fallback choice\ndo: Take the hub path\nalt: Hold the hub path\n```";
 
-test("M1: a hub-fallback offer is answerable in the expanded fallback chat and is not counted for the project", {
+test("M1: a hub-fallback offer is answerable in the expanded fallback chat and is not listed as a project row", {
   skip: browserSkipReason({ pw, exe }), timeout: 120_000,
 }, async t => {
   const entries = [{ item: { type: "assistant_message", text: offer }, timestamp: stamp, seqStart: 1 }];
@@ -53,6 +53,10 @@ test("M1: a hub-fallback offer is answerable in the expanded fallback chat and i
     await sticky.waitFor();
     await sticky.getByText("Hub fallback choice").first().waitFor();
     assert.ok(await sticky.getByRole("button", { name: /Take the hub path/ }).count() > 0, "answer control is present in the fallback chat");
-    assert.equal(await stack.locator(".shell-v2-right-count").count(), 0, "the offer is not counted for this project");
+    // One number: the rail shows the portfolio Decide total. The hub offer is answered in the fallback chat above, not listed as a
+    // project row, so the rail says it waits "elsewhere" instead of counting it as this project's.
+    assert.deepEqual(await stack.locator(".shell-v2-right-count").allInnerTexts(), ["1"]);
+    assert.equal(await stack.getByTestId("needs-you-elsewhere").count(), 1, "the offer is not listed as a row of this project");
+    assert.equal(await stack.getByRole("list", { name: "Open decisions" }).count(), 0);
   });
 });

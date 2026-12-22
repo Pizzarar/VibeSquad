@@ -46,8 +46,8 @@ test("context answer: chip in One Chat, countdown in the form, old box without t
   };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
     const routeHandlers = [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]];
-    const wide = { width: 1920, height: 1080 }, narrow = { width: 1440, height: 900 };
-    // In a lane One Chat docks beside the chat from 1600px; narrower it is a closed bottom drawer. The context panel is closed: open (its
+    const wide = { width: 1920, height: 1080 }, narrow = { width: 1000, height: 900 };
+    // In a lane One Chat docks beside the chat from 1091px; narrower it is a closed bottom drawer. The context panel is closed: open (its
     // default from 1600px) it covers the lane chat and the form in it, fold or not.
     const open = async (shell, extra = "", viewport = wide) => (await openPage({
       url: `${baseUrl}/?demo=1&view=home`, routeHandlers,
