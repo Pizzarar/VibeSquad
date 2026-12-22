@@ -1,0 +1,207 @@
+// idea-3484: a worker idle past VS_SWEEP_IDLE_WORKER_HOURS (default 6h) no longer holds its worktree for the sweep
+// (sweepLiveAgentCwds, shared by the CLI sweep, the server auto-sweep and the owner sweep card). Leads / Buddies, running
+// workers, unknown ages, dirty or unmerged trees and a process sitting in the tree still keep it. Branches always survive.
+import "./setup/hermetic.mjs";
+import "./setup/worktree-runner.mjs";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
+import { idleFinishedWorker, liveAgentCwds, SWEEP_IDLE_WORKER_MS, sweepIdleWorkerMs, sweepLiveAgentCwds, throttledSweepLiveCwds } from "../server/team-worktrees.mjs";
+
+const git = (args, cwd) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000 }).trim();
+
+function initRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  git(["init", "-q", "-b", "master"], dir);
+  git(["config", "user.email", "t@example.invalid"], dir);
+  git(["config", "user.name", "t"], dir);
+  writeFile(dir, "README.md", "base\n");
+  git(["add", "."], dir);
+  git(["commit", "-q", "-m", "init"], dir);
+}
+function writeFile(dir, rel, text) {
+  const p = join(dir, rel);
+  mkdirSync(resolve(p, ".."), { recursive: true });
+  writeFileSync(p, text);
+}
+function commitFile(dir, rel, text) {
+  writeFile(dir, rel, text);
+  git(["add", rel], dir);
+  git(["commit", "-q", "-m", `edit ${rel}`], dir);
+}
+function addWorktree(repo, sanct, branch) {
+  const p = join(sanct, "repo", branch);
+  mkdirSync(join(sanct, "repo"), { recursive: true });
+  git(["worktree", "add", "-q", "-b", branch, p, "HEAD"], repo);
+  return p;
+}
+const branchExists = (repo, b) => {
+  try {
+    git(["rev-parse", "--verify", "--quiet", `refs/heads/${b}`], repo);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const byBranch = (res) => Object.fromEntries((res.results ?? []).map((r) => [r.branch, r]));
+/** Age a worktree's git metadata (its .git file and private git dir) so neither freshness nor recent git activity holds it. */
+function age(wt, ms = 3 * 24 * 60 * 60_000) {
+  const t = new Date(Date.now() - ms);
+  const gd = git(["rev-parse", "--absolute-git-dir"], wt);
+  for (const f of [join(wt, ".git"), ...readdirSync(gd).map((n) => join(gd, n)), join(gd, "logs", "HEAD")]) {
+    try {
+      utimesSync(f, t, t);
+    } catch {}
+  }
+}
+function fixture(t, prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sanct = join(root, "sanct");
+  const repo = join(root, "repo");
+  initRepo(repo);
+  git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
+  return { root, sanct, repo, elsewhere: [{ id: "other", status: "running", cwd: join(root, "elsewhere") }] };
+}
+const merge = (repo, branch) => {
+  git(["merge", "-q", "--no-ff", "-m", `Merge branch '${branch}'`, branch], repo);
+  git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
+};
+
+const H = 60 * 60_000;
+const NOW = Date.parse("2026-12-22T20:00:00Z");
+const iso = (ms) => new Date(ms).toISOString();
+/** A roster record shaped like listRunnerAgentsSync's rows. */
+function agent(id, cwd, { role = "worker", profile = "Implement", status = "idle", ageMs = 10 * H, now = NOW, ...extra } = {}) {
+  const at = iso(now - ageMs);
+  return {
+    id, cwd, status, resumable: false, lost: false, labels: { role, profile, lane: "bug-chaser" },
+    pendingPermissions: [], openToolSince: null, archivedAt: null,
+    createdAt: at, updatedAt: at, lastActivityAt: at, lastPromptAt: at, lastProgressAt: at, ...extra,
+  };
+}
+
+test("idea-3484 rule: idle finished worker drops out; running / lead / Buddy / young / unknown / mid-tool stay live", () => {
+  const o = { now: NOW, idleMs: 6 * H };
+  assert.equal(idleFinishedWorker(agent("w", "/x"), o), true, "idle worker, last turn 10h ago");
+  assert.equal(idleFinishedWorker(agent("w", "/x", { status: "running" }), o), false, "running worker");
+  assert.equal(idleFinishedWorker(agent("l", "/x", { role: "lead", profile: "Lead - Claude" }), o), false, "idle lead");
+  assert.equal(idleFinishedWorker(agent("f", "/x", { role: "former-lead", profile: "lead" }), o), false, "former lead");
+  assert.equal(idleFinishedWorker(agent("b", "/x", { role: "brainstorm", profile: "Brainstorm - Claude" }), o), false, "Buddy");
+  assert.equal(idleFinishedWorker(agent("o", "/x", { profile: "Lead - Gemini" }), o), false, "worker label but Lead profile");
+  assert.equal(idleFinishedWorker(agent("y", "/x", { ageMs: 5 * H }), o), false, "last turn 5h ago");
+  assert.equal(idleFinishedWorker(agent("e", "/x", { ageMs: 6 * H }), o), true, "boundary: exactly N hours is idle");
+  const unknown = agent("u", "/x", { lastActivityAt: null, lastPromptAt: undefined, lastProgressAt: "garbage", updatedAt: "", createdAt: null });
+  assert.equal(idleFinishedWorker(unknown, o), false, "no readable activity time = live");
+  assert.equal(idleFinishedWorker(agent("n", "/x", { labels: undefined }), o), false, "no role = live");
+  assert.equal(idleFinishedWorker(agent("t", "/x", { openToolSince: iso(NOW - 9 * H) }), o), false, "open tool");
+  assert.equal(idleFinishedWorker(agent("p", "/x", { pendingPermissions: [{ id: "x" }] }), o), false, "pending permission");
+  assert.equal(idleFinishedWorker(agent("q", "/x", { pendingPermissions: undefined }), o), false, "unknown permissions = live");
+  assert.equal(idleFinishedWorker(agent("c", "/x", { status: "closed", resumable: true }), o), false, "closed resumable");
+  assert.equal(idleFinishedWorker(agent("z", "/x", { ageMs: -2 * H }), o), false, "future timestamp");
+  const recentTouch = agent("r", "/x", { updatedAt: iso(NOW - 1 * H) });
+  assert.equal(idleFinishedWorker(recentTouch, o), false, "newest activity time wins");
+  // auto-archived worker inside its 24h follow-up hold: freed once its last turn is old enough; manual archive is not live anyway
+  const auto = agent("a", "/x", { archivedAt: iso(NOW - 8 * H), labels: { role: "worker", profile: "Implement", "vs.auto-archived": "1" } });
+  assert.equal(idleFinishedWorker(auto, o), true);
+  assert.equal(idleFinishedWorker({ ...auto, archivedAt: iso(NOW - 1 * H) }, o), false, "archived 1h ago");
+  assert.equal(idleFinishedWorker(agent("w", "/x"), { now: NOW, idleMs: null }), false, "rule off");
+  assert.equal(idleFinishedWorker(agent("w", "/x"), { now: NOW, idleMs: NaN }), false, "bad config = rule off");
+  assert.equal(idleFinishedWorker(null, o), false);
+});
+
+test("idea-3484 config: VS_SWEEP_IDLE_WORKER_HOURS default 6h, hours, 0/garbage = off", () => {
+  assert.equal(SWEEP_IDLE_WORKER_MS, 6 * H);
+  assert.equal(sweepIdleWorkerMs({}), 6 * H);
+  assert.equal(sweepIdleWorkerMs({ VS_SWEEP_IDLE_WORKER_HOURS: " " }), 6 * H);
+  assert.equal(sweepIdleWorkerMs({ VS_SWEEP_IDLE_WORKER_HOURS: "12" }), 12 * H);
+  assert.equal(sweepIdleWorkerMs({ VS_SWEEP_IDLE_WORKER_HOURS: "0.5" }), 0.5 * H);
+  assert.equal(sweepIdleWorkerMs({ VS_SWEEP_IDLE_WORKER_HOURS: "0" }), null);
+  assert.equal(sweepIdleWorkerMs({ VS_SWEEP_IDLE_WORKER_HOURS: "off" }), null);
+  assert.equal(sweepIdleWorkerMs({ VS_SWEEP_IDLE_WORKER_HOURS: "-3" }), null);
+});
+
+test("idea-3484 sweepLiveAgentCwds: per-agent filter, a second live holder of the same tree still holds it", () => {
+  const o = { now: NOW, idleMs: 6 * H };
+  const roster = [agent("old", "/wt/a"), agent("lead", "/wt/b", { role: "lead", profile: "lead" }), agent("old2", "/wt/c"), agent("busy", "/wt/c/sub", { status: "running" })];
+  assert.deepEqual(liveAgentCwds(roster, { now: NOW }), ["/wt/a", "/wt/b", "/wt/c", "/wt/c/sub"]);
+  assert.deepEqual(sweepLiveAgentCwds(roster, o), ["/wt/b", "/wt/c/sub"]);
+  assert.deepEqual(sweepLiveAgentCwds(roster, { now: NOW, idleMs: null }), liveAgentCwds(roster, { now: NOW }), "rule off = liveAgentCwds");
+  assert.deepEqual(sweepLiveAgentCwds(null, o), []);
+  let clock = NOW;
+  const refresh = throttledSweepLiveCwds(() => roster, { intervalMs: 0, clock: () => clock, idleMs: 6 * H });
+  assert.deepEqual(refresh(), ["/wt/b", "/wt/c/sub"]);
+  assert.equal(throttledSweepLiveCwds(() => [], { intervalMs: 0 })(), null, "empty roster = unknown");
+  assert.equal(throttledSweepLiveCwds(() => { throw new Error("x"); }, { intervalMs: 0 })(), null, "unreadable = unknown");
+});
+
+test("idea-3484 auto-sweep backlog (apply): idle finished merged clean worker tree removed; running / lead / young / unknown-age / dirty / unmerged / live-process kept; branches survive", async (t) => {
+  const { sanct, repo } = fixture(t, "vs-3484-");
+  const now = Date.now();
+  const mk = (b, { merged = true } = {}) => {
+    const p = addWorktree(repo, sanct, b);
+    commitFile(p, `${b}.txt`, b);
+    if (merged) merge(repo, b);
+    return p;
+  };
+  const wt = {
+    idle: mk("u-idle"), running: mk("u-running"), lead: mk("u-lead"), young: mk("u-young"), unknown: mk("u-unknown"),
+    dirty: mk("u-dirty"), unmerged: mk("u-unmerged", { merged: false }), proc: mk("u-proc"),
+  };
+  writeFile(wt.dirty, "edit.txt", "uncommitted\n");
+  git(["add", "edit.txt"], wt.dirty);
+  for (const p of Object.values(wt)) age(p);
+  const roster = [
+    agent("a-idle", wt.idle, { now }),
+    agent("a-running", wt.running, { now, status: "running" }),
+    agent("a-lead", wt.lead, { now, role: "lead", profile: "Lead - Claude" }),
+    agent("a-young", wt.young, { now, ageMs: 1 * H }),
+    agent("a-unknown", wt.unknown, { now, lastActivityAt: null, lastPromptAt: null, lastProgressAt: null, updatedAt: null }),
+    agent("a-dirty", wt.dirty, { now }),
+    agent("a-unmerged", wt.unmerged, { now }),
+    agent("a-proc", wt.proc, { now }),
+  ];
+  let shell = null;
+  if (process.platform === "linux") {
+    const { spawn } = await import("node:child_process");
+    shell = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: wt.proc, stdio: "ignore" });
+    t.after(() => shell.kill());
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: 6 * H, listAgents: async () => roster, readRoster: () => roster, log: () => {} });
+  const by = byBranch(await sweep.backlog());
+  assert.equal(by["u-idle"].action, "removed", JSON.stringify(by["u-idle"]));
+  assert.ok(!existsSync(wt.idle) && branchExists(repo, "u-idle"), "tree gone, branch kept");
+  for (const b of ["u-running", "u-lead", "u-young", "u-unknown"]) assert.equal(by[b].reason, "live-cwd", `${b}: ${JSON.stringify(by[b])}`);
+  assert.equal(by["u-dirty"].reason, "dirty");
+  assert.equal(by["u-unmerged"].reason, "unmerged");
+  if (shell) assert.equal(by["u-proc"].reason, "live-process", JSON.stringify(by["u-proc"]));
+  for (const k of ["running", "lead", "young", "unknown", "dirty", "unmerged", ...(shell ? ["proc"] : [])]) assert.ok(existsSync(wt[k]), k);
+
+  // rule off (VS_SWEEP_IDLE_WORKER_HOURS=0 -> idleMs null): the same idle worker holds its tree again
+  const again = mk("u-idle2");
+  age(again);
+  const r2 = [agent("a-idle2", again, { now })];
+  const off = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: null, listAgents: async () => r2, readRoster: () => r2, log: () => {} });
+  assert.equal(byBranch(await off.backlog())["u-idle2"].reason, "live-cwd");
+});
+
+test("idea-3484 auto-sweep: a worker that wakes between the snapshot and the removal keeps its tree (re-read uses the same rule)", async (t) => {
+  const { sanct, repo } = fixture(t, "vs-3484b-");
+  const now = Date.now();
+  const p = addWorktree(repo, sanct, "u-wake");
+  commitFile(p, "w.txt", "w");
+  merge(repo, "u-wake");
+  age(p);
+  const snap = [agent("w", p, { now })];
+  const woke = [agent("w", p, { now, status: "running", ageMs: 0 })];
+  const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, idleMs: 6 * H, listAgents: async () => snap, readRoster: () => woke, log: () => {} });
+  const r = byBranch(await sweep.backlog())["u-wake"];
+  assert.equal(r.reason, "live-cwd", JSON.stringify(r));
+  assert.ok(existsSync(p));
+});
