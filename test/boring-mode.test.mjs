@@ -225,6 +225,7 @@ const ago = (min) => new Date(NOW - min * 60000).toISOString();
 const mem = (id, status = "idle", updatedAt = ago(5), attention = null) => ({ agent: { id, status, updatedAt }, attention });
 const lanePin = (id, over = {}) => ({ lane: { id, name: `Lane ${id}`, code: id === "ade" ? "ade" : undefined }, brainstorm: mem(`${id}-bs`), lead: null, workers: [], needsYou: 0, running: 0, ...over });
 const zone = (member) => ({ agentId: member?.agent.id ?? null, member, agent: member?.agent });
+const wk = (id, status = "idle", tone = null, title = id.toUpperCase()) => ({ agent: { id, status, title, updatedAt: ago(4) }, attention: tone ? { tone } : null });
 const squad = (over = {}) => {
   const view = ({
   team: { id: "vs", name: "VibeSquad" },
@@ -1005,7 +1006,6 @@ test("Decide counts an agent label and its open decision once and keeps permissi
 });
 
 // ---- D2 2.3-2.5: breadcrumb, selection from the active agent, workers in the tree, header tabs ---------------
-const wk = (id, status = "idle", tone = null, title = id.toUpperCase()) => ({ agent: { id, status, title, updatedAt: ago(4) }, attention: tone ? { tone } : null });
 
 test("D2 breadcrumb: Project › Lane › Agent from selection, never the 'Conversation' fallback", () => {
   assert.deepEqual(boringBreadcrumb({ project: "VibeSquad", mode: "chat", laneLabel: "UI Lab", agentLabel: "Lead" }), [{ key: "project", label: "VibeSquad" }, { key: "lane", label: "UI Lab" }, { key: "agent", label: "Lead" }]);
