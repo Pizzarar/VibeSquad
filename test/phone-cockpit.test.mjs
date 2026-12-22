@@ -40,7 +40,7 @@ test("default surface is Overlord only with needs-you items", () => {
 
 test("host health line", () => {
   assert.deepEqual(hostHealthLine("up"), { text: "Home PC · Online", tone: "ok" });
-  assert.equal(hostHealthLine("down").tone, "bad");
+  assert.equal(hostHealthLine("down").tone, "warn");
   assert.equal(hostHealthLine("unknown").tone, "warn");
 });
 

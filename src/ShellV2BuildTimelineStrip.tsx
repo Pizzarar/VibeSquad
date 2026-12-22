@@ -8,7 +8,7 @@ import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
-import { useRunnerLink } from "./WorkingSignal";
+import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 
 const readViews = () => derived().views;
 /** Gated nodes the rail's Needs you already lists (decisions, blocked promises, proposals): their tiles open the rail row. */
@@ -317,6 +317,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       <div className="shell-v2-build-status-actions">
         <div className="shell-v2-build-presence" data-quiet={!model.loading && !stale && lanesBuilding === 0 && runningNow === 0 || undefined}
           data-offline={stale || undefined} data-warn={model.loading || stale || undefined}
+          data-unknown={model.loading || stale || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
           <strong>{model.loading ? statusUnknownCopy(model.building) : stale ? lastKnownCopy(link, lanesClaim.lastKnown) : runningCopy(lanesBuilding, runningNow)}</strong>
@@ -337,7 +338,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
         }
         const { node } = tile;
         const rail = railOwnsNode(node);
-                return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
+                return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-unknown={node.state !== "gated" && model.unknown || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
         <button type="button" title={rail ? `${node.laneName} · ${node.title} — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
           aria-label={rail ? `${node.laneName} · ${node.title} · Gated — open in the right rail`
             : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Needs you` : `${node.laneName} · ${node.title} · ${node.label}`}
@@ -352,7 +353,8 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       </li>;
       })}
     </ol> : <div className="shell-v2-build-flow-empty">
-      <span>{model.loading ? "No scheduler snapshot yet." : "No active, queued, or gated slices."}</span>
+      {model.unknown ? <UnknownNote text="Status unknown: no active or queued slices known." testId="shell-v2-build-flow-unknown" />
+        : <span>No active, queued, or gated slices.</span>}
     </div>}
   </section>;
 }

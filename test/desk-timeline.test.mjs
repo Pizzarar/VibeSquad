@@ -44,7 +44,7 @@ async function loadTimelineModule() {
     "./teams": moduleUrl("export const countsAsNeedsYou = member => !!member.attention, isHiddenLane = (_team, lane) => lane.hidden === true;"),
     "./userName": moduleUrl("export const useDeviceRole = () => 'owner', useLocalReadOnly = () => false;"),
     "./shellV2Timeline.css": empty,
-    "./WorkingSignal": moduleUrl("export const WorkingSignal = () => null, useRunnerLink = () => 'up';"),
+    "./WorkingSignal": moduleUrl("export const WorkingSignal = () => null, useRunnerLink = () => 'up', UnknownNote = ({ text }) => text;"),
   };
   const rewritten = code.replace(/from "([^"]+)"/g, (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)
     .replace(/import "([^"]+)";/g, (_match, id) => `import ${JSON.stringify(imports[id] ?? import.meta.resolve(id))};`);
@@ -823,7 +823,7 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     await good.board.locator(".tb-notice").waitFor();
     assert.match(await good.board.locator(".tb-notice").innerText(), /^Couldn't refresh\. Showing the last available work data\./);
     assert.ok(await good.board.getByText("Dock rework").isVisible(), "last good data stays on screen");
-    assert.notEqual(await good.board.locator('.tb-tile[data-bucket="blocked"] b').innerText(), "—");
+    assert.equal(await good.board.locator('.tb-tile[data-bucket="blocked"] b').innerText(), "—", "stale snapshot (refresh failed): no blocked count claim, the last good rows stay listed (desk99 unknown gate)");
     fail = false;
     await good.board.locator(".tb-notice").getByRole("button", { name: "Retry" }).click();
     await good.board.locator(".tb-notice").waitFor({ state: "detached" });

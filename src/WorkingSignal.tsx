@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { workingSignalState, liveProjectState, liveClaim, type RunnerLink } from "./workingSignalLogic";
+import { workingSignalState, liveProjectState, liveClaim, liveness, unknownText, type Liveness, type RunnerLink } from "./workingSignalLogic";
 import { DEMO } from "./paseo";
 import { getRunnerLink, onRunnerLinkChange } from "./runnerBridge";
 import "./workingSignal.css";
@@ -17,6 +17,17 @@ const read = () => typeof window !== "undefined" && !!window.matchMedia && windo
 export function useRunnerLink(): RunnerLink {
   const link = useSyncExternalStore(onRunnerLinkChange, getRunnerLink, () => "unknown" as RunnerLink);
   return DEMO ? "up" : link;
+}
+
+/** The one liveness read for components: scheduler snapshot fresh (present, no error) plus runner link up. */
+export function useLiveness(schedulerFresh: boolean): Liveness {
+  return liveness(useRunnerLink(), schedulerFresh);
+}
+
+/** THE renderer for the unknown state: amber, "Status unknown", with "last known N" when a retained count exists. Marked data-unknown so guards can find it. */
+export function UnknownNote({ lastKnown, unit, text, className = "", testId }: { lastKnown?: number | null; unit?: string; text?: string; className?: string; testId?: string }) {
+  const copy = text ?? unknownText(lastKnown, unit);
+  return <span className={`vs-unknown ${className}`.trim()} data-unknown="true" data-testid={testId} role="status" title="No fresh scheduler snapshot or the runner link is not up: counts are last known, not live">{copy}</span>;
 }
 
 /** Project state word ("building" etc.) that never claims live work while the runner link is not up. */

@@ -13,6 +13,7 @@ import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } 
 import { derived, subscribeTree } from "./ui";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { UtilityIcon } from "./utilityIcons";
+import { UnknownNote, useLiveness, useRunnerLink } from "./WorkingSignal";
 
 const readViews = () => derived().views;
 export const explorationStages = { captured: "Captured", exploring: "Exploring", authorized: "Authorized", unknown: "Stage unavailable" };
@@ -225,6 +226,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const [exploringOpen, setExploringOpen] = useState(false);
   const [exploringShown, setExploringShown] = useState(exploringExpanded);
+  const gate = useLiveness(!!feed.status && !feed.error);
+  const link = useRunnerLink();
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const { hasScheduledWork, showSlots } = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
@@ -287,7 +290,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       <Tile label="Cards" value={`${track.done}/${track.accepted}`} />
       <Tile label="Scope" title={track.growth === null ? "Kickoff scope unavailable" : "Cards added since kickoff"}
         value={track.growth === null ? null : track.growth ? `+${track.growth}` : "±0"} />
-      <Tile label="Live" title="Active cards" value={track.active} />
+      <Tile label="Live" title="Active cards" value={gate.known ? track.active : null} />
     </div>}
     {concept ? <StationConceptCard description="Lane jobs and Promise cards will appear here as work is added." />
       : empty && <div className="shell-v2-track-empty">
@@ -305,9 +308,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     {live && <>
       <div className="shell-v2-tiles">
         <Tile label="Lanes" value={liveLanes.length} />
-        <Tile label="Active" title="Lanes with running leads or workers" value={liveLanes.filter(lane => lane.running).length} />
-        <Tile label="Workers" title="Workers in flight" value={liveLanes.reduce((count, lane) => count + lane.workers.length, 0)} />
-        <Tile label="Blocked" title="Lanes that need you" value={liveLanes.filter(lane => lane.state === "Needs you").length} />
+        <Tile label="Active" title="Lanes with running leads or workers" value={gate.known ? liveLanes.filter(lane => lane.running).length : null} />
+        <Tile label="Workers" title="Workers in flight" value={gate.known ? liveLanes.reduce((count, lane) => count + lane.workers.length, 0) : null} />
+        <Tile label="Blocked" title="Lanes that need you" value={gate.known ? liveLanes.filter(lane => lane.state === "Needs you").length : null} />
       </div>
       <ol className="shell-v2-slots shell-v2-live-lanes" aria-label="Live lanes" onKeyDown={moveSlotFocus}>
         {liveLanes.map(({ projectId, laneId, slot, state, leadLabel, workers, errors, reasons, event }) => {
@@ -332,7 +335,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               {event && <p title={event.text}>{event.text}</p>}
               {pressed && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-live-lane-inspector">
                 {workerTitles ? <p>{workerTitles}</p>
-                  : <p>{`Status: ${state}`}{!leadLabel ? " · No active lead" : ""} · 0 workers in flight</p>}
+                  : <p>{`Status: ${state}`}{!leadLabel ? " · No active lead" : ""} · {link === "up" ? "0 workers in flight" : <UnknownNote text="workers: status unknown" />}</p>}
                 {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
                   href={slot
                     ? `?team=${encodeURIComponent(projectId)}&slot=${encodeURIComponent(slot)}`

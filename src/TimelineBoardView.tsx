@@ -1,7 +1,7 @@
 // Timeline board screen (idea-3147 T2b, option A: one row per lane around a NOW line). Rendering only: the data comes from
 // buildTimelineBoard and the rules from timelineBoardLayout, so a three-column view can replace this file's body alone.
-import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
-import { liveClaim } from "./workingSignalLogic";
+import { UnknownNote, WorkingSignal, useRunnerLink } from "./WorkingSignal";
+import { liveClaim, liveness } from "./workingSignalLogic";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
@@ -144,7 +144,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     });
   };
   // Roster counts are live claims: with the runner link not up they are shown as last known.
-  const live = runnerLink === "up" && !statusUnknown;
+  const live = liveness(runnerLink, !statusUnknown).known;
   const activeParts = [notes.building && `${notes.building} building`, notes.review && `${notes.review} review`, notes.working && `${notes.working} lead/buddy`,
     ].filter((x): x is string => !!x).map(part => live ? part : `last known: ${part}`);
   // The headline is the project total of distinct running agents; the second line says how many have a row here.
@@ -156,20 +156,20 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       note: statusUnknown ? [] : fs.waiting ? ["loading"] : !live ? [liveClaim(runnerLink, 0).note, ...activeParts] : !fs.known.active && !confirmed ? ["unknown"]
         : [...(activeParts.length ? activeParts : ["nothing running"]),
           ...(notes.hiddenAgents ? [`${notes.visibleLanes} in visible lanes · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
-    { bucket: "blocked", note: fs.waiting ? ["loading"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
-        : [`${notes.needYou} need you`, ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
+    { bucket: "blocked", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
+        : ["blocked agents", ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
     { bucket: "coming", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
         : board.totals.coming === 0 ? ["none queued yet"] : [`${notes.awaitingOk} need your OK`, ...(fs.known.coming ? [] : [partialTag])] },
   ];
-  const dash = (bucket: BoardBucket) => fs.waiting || ((bucket === "active" || bucket === "coming") && !live) || (!fs.known[bucket] && count(bucket) === 0);
-  const allKnown = fs.known.active && fs.known.blocked && fs.known.coming;
+  const dash = (bucket: BoardBucket) => fs.waiting || !live || (!fs.known[bucket] && count(bucket) === 0);
+  const allKnown = live && fs.known.active && fs.known.blocked && fs.known.coming;
   return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board" data-filter={filter ?? undefined}>
     <div className="tb-counts" role="group" aria-label="Filter by status">
       {asOf && <small className="tb-asof">{asOf}</small>}
       {tiles.map(({ bucket, note, warn }) => {
         const noteText = note.join(" · ");
         const label = BUCKET_LABEL[bucket];
-        return <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} data-unknown={(bucket === "active" || bucket === "coming") && !live ? true : undefined} aria-pressed={filter === bucket}
+        return <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} data-unknown={!live ? true : undefined} aria-pressed={filter === bucket}
           title={`${dash(bucket) ? "—" : count(bucket)} ${label.toLowerCase()} · ${noteText}${warn ? ` · ${warn}` : ""}. ${filter === bucket ? "Click to show everything." : `Show only ${label}.`}`}
           onClick={() => onFilter(filter === bucket ? null : bucket)}>
           <b>{dash(bucket) ? "—" : count(bucket)}</b><span>{label}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>
@@ -184,7 +184,8 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
         <li data-k="fin">Finished</li><li data-k="run">Building</li><li data-k="rev">Review</li><li data-k="blk">Blocked</li><li data-k="com">Coming</li>
       </ul>
       {!fs.waiting && layout.quiet.length > 0 && <div className="tb-quiet" data-open={quietOpen || undefined}>
-        <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"} hidden{!allKnown ? " (part of the board did not load)" : ""} ·</span>
+        {live ? <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"} hidden{!allKnown ? " (part of the board did not load)" : ""} ·</span>
+          : <UnknownNote text={`${layout.quiet.length} ${layout.quiet.length === 1 ? "lane" : "lanes"} hidden · status unknown ·`} />}
         <button type="button" aria-expanded={quietOpen} onClick={onQuietToggle}>{quietOpen ? "hide" : "show"}</button>
       </div>}
     </div>
@@ -196,7 +197,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     {fs.waiting && fs.problems.length === 0 && <p className="tb-note" role="status">Loading the board…</p>}
     {filter && <p className="tb-note" role="status">Showing only {BUCKET_LABEL[filter]} · {layout.hiddenByFilter} lanes have none.{" "}
       <button type="button" onClick={() => onFilter(null)}>Show everything</button></p>}
-    {!fs.waiting && fs.known.coming && board.totals.coming === 0 && !filter && <p className="tb-note" role="status" data-testid="timeline-coming-empty">
+    {!fs.waiting && live && fs.known.coming && board.totals.coming === 0 && !filter && <p className="tb-note" role="status" data-testid="timeline-coming-empty">
       Coming is empty: the feed lists no promises, proposals or next-up lane units yet, so only work from the agent roster is shown. It fills in as soon as the server lists them.</p>}
     <div className="tb-body">
     <div className="tb-main">
@@ -206,9 +207,11 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
         <div className="tb-now" aria-hidden="true"><span>NOW</span></div>
         {layout.lanes.map(lane => <Lane key={lane.laneId} lane={lane} filter={filter} now={now} selectedKey={shownSelection?.item.key ?? null} onSelect={onSelect}
           open={new Set([...open].filter(k => k.startsWith(`${lane.laneId}|`)).map(k => k.slice(lane.laneId.length + 1)))} onToggle={side => toggleSide(lane.laneId, side)} />)}
-        {!layout.lanes.length && <p className="tb-empty">{filter ? !fs.known[filter] ? `Cannot tell what is ${BUCKET_LABEL[filter].toLowerCase()}: part of the board did not load.`
+        {!layout.lanes.length && <p className="tb-empty">{filter ? !live ? <UnknownNote text="Status unknown: cannot tell." /> : !fs.known[filter] ? `Cannot tell what is ${BUCKET_LABEL[filter].toLowerCase()}: part of the board did not load.`
           : filter === "coming" ? "Nothing is listed as coming yet. Upcoming work appears once the feed lists promises or next-up lane units." : `Nothing ${BUCKET_LABEL[filter].toLowerCase()} right now.`
-          : allKnown ? "Nothing active, blocked or coming in this project right now." : "Cannot tell what is active, blocked or coming: part of the board did not load."}</p>}
+          : allKnown ? "Nothing active, blocked or coming in this project right now."
+            : !live ? <UnknownNote text="Status unknown: cannot tell what is active, blocked or coming." testId="timeline-board-unknown" />
+            : "Cannot tell what is active, blocked or coming: part of the board did not load."}</p>}
       </div>
     </>}
     </div>

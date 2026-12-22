@@ -3382,7 +3382,7 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-tra
   font-size: 13px;
   line-height: 18px;
 }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-hold-button:not(:disabled) {
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-hold-button[data-held]:not(:disabled) {
   border-color: var(--st-attn);
   background: color-mix(in srgb, var(--cockpit-warning) 14%, var(--surface-1));
   color: var(--cockpit-warning);

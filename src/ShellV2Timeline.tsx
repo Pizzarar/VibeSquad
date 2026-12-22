@@ -1,5 +1,5 @@
-import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
-import { agentsCopy, liveRunning, liveClaim, lastKnownText, type RunnerLink } from "./workingSignalLogic";
+import { UnknownNote, WorkingSignal, useRunnerLink } from "./WorkingSignal";
+import { agentsCopy, liveRunning, liveClaim, liveness, lastKnownText, type RunnerLink } from "./workingSignalLogic";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type DragEvent, type RefObject,
@@ -627,6 +627,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const open = model.spaces.filter(space => !complete.includes(space));
   const done = model.cards.filter(card => card.wave === "shipped").length;
   const runnerLink = useRunnerLink();
+  const gate = liveness(runnerLink, !!scheduler.status && !scheduler.error);
   const building = liveRunning(timelineLiveAgents(model), runnerLink);
   const working = liveRunning(model.pulse.working, runnerLink);
   const blocked = model.cards.filter(card => card.blocked).length;
@@ -723,11 +724,13 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const liveNow = runnerLink === "up" && building + working > 0;
   const boardSummary = `${lastKnownText(runnerLink, `${board.totals.active} active`)} · ${board.totals.blocked} blocked · ${board.totals.coming} coming`;
   // With no Promise cards the card pulse is all zeros. When the Board has live work, say that instead of "0 building".
-  const projectPulse = !model.cards.length && boardLive > 0 ? boardSummary
+  const projectPulse = !gate.known ? `${gate.note === "Status unknown" ? "Status unknown" : gate.note} · counts last known`
+    : !model.cards.length && boardLive > 0 ? boardSummary
     : runnerLink !== "up" ? `${liveClaim(runnerLink, 0).note} · ${attentionSpaces} blocked/needs-you`
     : `${agentsCopy(building, working)} · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
   const projectDetails = model.cards.length
     ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
+    : !gate.known ? "Status unknown: cannot tell what is active, blocked or coming. Promise cards appear here once work is scheduled or proposed."
     : boardLive > 0
       ? `No Promise cards yet, so the waves below are empty. The project has Board items (${boardSummary})${liveNow ? ", with agents running" : ""}; switch to Board to see it.`
       : "Nothing is active, blocked or coming in this project right now. Promise cards appear here once work is scheduled or proposed.";
@@ -793,7 +796,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             </button>)}
           </div>
           <div className="tl-rows">
-            {!model.cards.length && <p className="tl-empty">{boardLive > 0 ? "No Promise cards yet. Active, blocked and coming work is on the Board view." : "No Promise cards in this project, and nothing is active, blocked or coming."}</p>}
+            {!model.cards.length && <p className="tl-empty">{!gate.known ? <UnknownNote text="Status unknown: cannot tell what is active, blocked or coming." /> : boardLive > 0 ? "No Promise cards yet. Active, blocked and coming work is on the Board view." : "No Promise cards in this project, and nothing is active, blocked or coming."}</p>}
             {open.map(space => renderRow(space))}
             {complete.length > 0 && <div className="tl-complete-band"><button type="button" aria-expanded={showComplete}
               onClick={() => setShowComplete(value => !value)}>{showComplete ? "▾" : "▸"} Complete · {complete.length} {complete.length === 1 ? "space" : "spaces"}</button><span /></div>}
