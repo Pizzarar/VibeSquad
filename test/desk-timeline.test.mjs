@@ -961,6 +961,20 @@ test("B: the first load stalls at 20 s, and a late first response completes the 
   });
 });
 
+test("A: the Active tile says how many agents run in visible and in hidden lanes, and no line when none is hidden", { timeout: 120_000, skip: browserSkip }, async t => {
+  const hiddenReg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: tm.lanes.map(l => l.id === "riffbot" ? { ...l, hidden: true } : l) } : tm) };
+  const routes = swapRoute(boardRoutes(), "/api/teams", r => r.fulfill({ json: hiddenReg }));
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const plain = await openBoard(openPage, baseUrl, { status: boardStatus });
+    await plain.board.locator(".tb-lane").first().waitFor();
+    const tile = b => b.locator('.tb-tile[data-bucket="active"] i');
+    assert.doesNotMatch(await tile(plain.board).innerText(), /visible lanes|hidden lanes/, "no agent in a hidden lane: no line");
+    const hid = await openBoard(openPage, baseUrl, { routes });
+    await hid.board.locator(".tb-lane").first().waitFor();
+    assert.match(await tile(hid.board).innerText(), /\d+ in visible lanes · [1-9]\d* in hidden lanes/);
+  });
+});
+
 test("R5: details follow the current board: a refreshed reason shows in Selected and in Ask about this; a vanished card closes the details", { timeout: 120_000, skip: browserSkip }, async t => {
   let status = boardStatus;
   const routes = swapRoute(boardRoutes(), "scheduler/status", route => route.fulfill({ json: status }));
