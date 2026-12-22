@@ -4433,9 +4433,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // idea-3172: `grant:<id>` is an owner-minted single-use grant (the Desk's "Grant review override" button). It is
               // bound to caller + lane, expires in 15 min and is consumed atomically here; it never passes a provider/model pin.
               if (isGrantRef(ref)) {
-                const used = callerId
-                  ? consumeGrant({ team: roundTeam, ref, caller: callerId, lane: roundLane })
-                  : { ok: false as const, reason: "a grant needs a verified agent caller" };
+                // Sol r1 M2: the Squad is the verified caller's own (as the runner assigns it), never the request's labels/env,
+                // and the checked team/lane ride the dispatch (vs.override-team/-lane) so runner/runner.mjs spawnMetaForAgent
+                // refuses the spawn if the caller was reassigned before dispatch.
+                const grantTeam = caller?.kind === "agent" && caller.team ? teamIdOf(caller.team, currentTeams()) : "";
+                const used = !callerId
+                  ? { ok: false as const, reason: "a grant needs a verified agent caller" }
+                  : !grantTeam
+                    ? { ok: false as const, reason: "the caller has no Squad to redeem a grant in" }
+                    : consumeGrant({ team: grantTeam, ref, caller: callerId, lane: roundLane });
+                if (used.ok) reviewOverrideScope = { team: grantTeam, lane: roundLane };
                 if (!used.ok) {
                   throw Object.assign(
                     new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}: override ${ref} refused (${used.reason}). Ask the owner again: \`vs log needs-you "<ask>" --review-override-ask\`.`),

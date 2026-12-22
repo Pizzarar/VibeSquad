@@ -17,7 +17,7 @@ const lane = "bug-chaser";
 const logFile = join(home, "teams", team, "log.jsonl");
 mkdirSync(join(home, "teams", team), { recursive: true });
 writeFileSync(join(home, "teams.json"), JSON.stringify({
-  teams: [{ id: team, lanes: [{ id: team }, { id: lane }] }],
+  teams: [{ id: team, lanes: [{ id: team }, { id: lane }] }, { id: "squad-b", lanes: [{ id: "squad-b" }, { id: lane }] }],
 }));
 process.env.VIBESQUAD_PROFILES_PATH = join(home, "profiles.json");
 writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }));
@@ -72,7 +72,7 @@ function makeRoster(agents, timelines = {}) {
   };
 }
 
-function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false } = {}) {
+function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false, mutate = (req) => req } = {}) {
   resetLog();
   const cwd = customCwd ?? `/home/u/.vibesquad/worktrees/VibeSquad/${branch}`;
   const handlers = new Map();
@@ -100,7 +100,7 @@ function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false
   });
   backend.fetchAgent = async id => ({ agent: { id, ...posts.at(-1), labels: posts.at(-1).meta.labels } });
   backend.refreshLaneWhosHere = async () => {};
-  const create = req => backend.createAgent({ ...req, caller });
+  const create = req => backend.createAgent({ ...mutate(req), caller });
   const ctx = createContext({
     env: {}, cwd, exp14: false,
     identity: { team, lane, ...(caller && { agentId: caller.id, token: caller.token }) },
@@ -527,10 +527,10 @@ function askOverride({ agent = lead.id, tagged = true, text = "Allow Review roun
   return logItemId(team, entry);
 }
 
-const capRig = (t, branch) => {
+const capRig = (t, branch, record = lead, opts = {}) => {
   resetDecisionStateForTest();
   clearGrants();
-  const r = rig(t, branch);
+  const r = rig(t, branch, record, opts);
   r.setPaseo(makeRoster([hubAgent, leadAgent, r.writer]));
   logVerdict({ reviewer: "rn-r1", branch, line: "FAIL 1/0/0 aaaaaaa" });
   logVerdict({ reviewer: "rn-r2", branch, line: "FAIL 1/1/0 bbbbbbb" });
@@ -723,4 +723,28 @@ test("Sol r1 M1: an Answer that arrives while the button reads the card is rejec
   assert.equal(status, 200, JSON.stringify(body));
   assert.equal(prompts.length, 1);
   assert.equal(liveGrants().length, 1);
+});
+
+test("Sol r1 M2: redemption uses the caller's verified Squad, not the request's; a reassigned caller cannot redeem the old Squad's grant", async t => {
+  // The caller was minted a grant in `team`, then reassigned to squad-b; its spawn request still names `team` (labels + env).
+  const moved = { ...lead, team: "squad-b" };
+  const stale = (req) => ({ ...req, labels: { ...req.labels, team, lane }, env: { ...req.env, VS_TEAM: team, VS_LANE: lane } });
+  const { posts, spawnReview } = capRig(t, "unit-grant-moved", moved, { mutate: stale });
+  const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000077" });
+  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${grant.id}` }), err => {
+    assert.equal(err.code, "REVIEW_ROUND_CAP");
+    assert.match(err.message, /unknown or expired grant/);
+    return true;
+  });
+  assert.equal(posts.length, 0);
+  assert.equal(liveGrants().length, 1, "the old Squad's grant is not burned");
+});
+
+test("Sol r1 M2: a redeemed grant carries the checked Squad and lane to the runner", async t => {
+  const { posts, spawnReview } = capRig(t, "unit-grant-scope");
+  const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000078" });
+  await spawnReview({ overrideAuthRef: `grant:${grant.id}` });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].meta.labels["vs.override-team"], team);
+  assert.equal(posts[0].meta.labels["vs.override-lane"], lane);
 });
