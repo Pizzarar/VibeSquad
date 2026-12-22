@@ -15,6 +15,7 @@ import {
   snapSafeTmpdir,
 } from "../../runner/browser-env.mjs";
 import { killTree } from "../orphan-guard.mjs";
+import { acquireBrowserSlot, runWithSlotHeld, slotAlreadyHeld } from "./browser-slots.mjs";
 
 export { findBrowser, isSnapBrowser, SNAP_RUN_MAX_AGE_MS, snapSafeTmpdir } from "../../runner/browser-env.mjs";
 
@@ -143,6 +144,21 @@ function applySnapSafeTmpdir(exe = findBrowser()) {
  */
 export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir } = {}) {
   if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
+  // idea-3277: plain chromium.launch() callers occupy a browser slot when one is free (frees when the browser disconnects) so
+  // withBrowserSession queuers see them, but never wait: their launch sits inside the caller's own step/hook deadline.
+  const withSlot = async (launch) => {
+    if (slotAlreadyHeld()) return launch();
+    const slot = await acquireBrowserSlot({ waitMs: 0 });
+    try {
+      const b = await launch();
+      if (typeof b?.on === "function") b.on("disconnected", () => slot.release());
+      else slot.release();
+      return b;
+    } catch (err) {
+      slot.release();
+      throw err;
+    }
+  };
   const injectExe = (options) => {
     const opts = options ?? {};
     const resolvedExe = opts.executablePath ?? (opts.channel ? undefined : exe);
@@ -153,7 +169,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   const wrappedChromium = new Proxy(mod.chromium, {
     get(target, prop) {
       if (prop === "executablePath") return () => exe;
-      if (prop === "launch") return (options) => target.launch(injectExe(options));
+      if (prop === "launch") return (options) => withSlot(() => target.launch(injectExe(options)));
       if (prop === "launchPersistentContext") return (userDataDir, options) => target.launchPersistentContext(userDataDir, injectExe(options));
       if (prop === "launchServer") return (options) => target.launchServer(injectExe(options));
       const v = Reflect.get(target, prop, target);
@@ -528,6 +544,7 @@ export async function withBrowserSession({
     return [...spawnedKids];
   };
 
+  let slot = null; // idea-3277: held from launch to teardown so only a few Chromium sessions run at once suite-wide
   let gracefulCleanup = null;
   let forcedCleanup = null;
   const teardown = (force = false) => {
@@ -573,10 +590,12 @@ export async function withBrowserSession({
       baseUrl = served?.baseUrl ?? "";
     }
     applySnapSafeTmpdir(exe);
+    // Only a real Playwright BrowserType queues: the hang-guard tests inject fakes under 2s deadlines that a queue wait would eat.
+    if (typeof chromium?.name === "function") slot = await acquireBrowserSlot({ signal }); // outside any step(): queueing must not eat the launch/step deadlines
     preLaunchKids = activeChildHandles();
-    const launchPromise = Promise.resolve().then(() =>
+    const launchPromise = Promise.resolve().then(() => runWithSlotHeld(() =>
       chromium.launch({ executablePath: exe, headless, args, timeout: launchTimeoutMs }),
-    );
+    ));
     launchPromise.then(
       (b) => {
         if (forceClose || signal?.aborted) {
@@ -616,7 +635,11 @@ export async function withBrowserSession({
     return await fn({ browser, server, baseUrl, step, openPage });
   } finally {
     if (signal) signal.removeEventListener("abort", onAbort);
-    await teardown(forceClose || !!signal?.aborted);
+    try {
+      await teardown(forceClose || !!signal?.aborted);
+    } finally {
+      slot?.release();
+    }
   }
 }
 
