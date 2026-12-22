@@ -25,6 +25,7 @@ import { defaultRunRemotePs, judgeRemoteScratch, scratchCandidateFilter, sweepRe
 import {
   acquireSweepLock,
   defaultGit,
+  GIT_ACTIVITY_HOLD_MS,
   detectDefaultBranch,
   discoverSanctuaryRepos,
   holdAgentCwds,
@@ -35,6 +36,7 @@ import {
   sweepMergedWorktrees,
   throttledHoldCwds,
   throttledLiveCwds,
+  worktreeInUse,
 } from "./team-worktrees.mjs";
 
 export const AUTOSWEEP_TICK_MS = 10 * 60_000;
@@ -120,7 +122,7 @@ export const AUTOSWEEP_HEAVY = {
    * (throttledLiveCwds over `readRoster`, the sync runner roster: the worker injects listRunnerAgentsSync); a missing reader
    * or an unreadable roster keeps the dir (live-cwd-unknown).
    */
-  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null, forceScratch = false }) {
+  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null, forceScratch = false, gitActivityMs = GIT_ACTIVITY_HOLD_MS }) {
     const release = apply ? acquireSweepLock(root) : () => {};
     if (!release) return { busy: true, results: [] };
     try {
@@ -160,6 +162,9 @@ export const AUTOSWEEP_HEAVY = {
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds,
           refreshHoldCwds,
+          // idea-2253: keep a tree a live process sits in, or with a git op under way / recent git activity, even with no
+          // roster cwd there (a lead whose roster cwd is the main checkout merging in a merge worktree). Unknown keeps.
+          inUseProbe: (p) => worktreeInUse(p, { now: Date.now(), activityMs: gitActivityMs }),
         });
         for (const r of res.results) {
           const via = (heads.get(r.head) ?? names.get(r.branch) ?? "").slice(0, 8);
@@ -245,6 +250,7 @@ export function createWorktreeAutoSweep({
   scratchRoot = resolveManagedScratchRoot(),
   runPs = defaultRunRemotePs,
   readRoster = null,
+  gitActivityMs = GIT_ACTIVITY_HOLD_MS,
 } = {}) {
   // In-process steps get `readRoster` (tests; null: a scratch removal on apply is kept, live-cwd-unknown); the worker
   // path loads listRunnerAgentsSync itself (worktree-autosweep-worker.mjs).
@@ -306,7 +312,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch, gitActivityMs });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };

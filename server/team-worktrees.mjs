@@ -1247,6 +1247,94 @@ export function branchHasOwnCommit(repoRoot, branch, { git = defaultGit } = {}) 
  *  (realpath fails) but is lexically inside still holds the tree, so a live agent's worktree is never removed. */
 export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && (isInside(c, wtPath) || lexInside(c, wtPath)));
 
+/**
+ * idea-2253: how long a worktree's own git activity (HEAD / index / reflog / merge state mtimes) holds it. A lead whose roster
+ * cwd is the main checkout but who merges in a merge worktree leaves no roster trace there; its git writes do.
+ */
+export const GIT_ACTIVITY_HOLD_MS = 6 * 60 * 60_000;
+// An operation in progress (merge, cherry-pick, revert, rebase, bisect, a held index/HEAD lock) holds the tree at any age.
+const GIT_OP_MARKERS = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "index.lock", "HEAD.lock"];
+const GIT_ACTIVITY_FILES = ["HEAD", "index", join("logs", "HEAD"), "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "AUTO_MERGE"];
+
+/**
+ * idea-2253: cwds of every process this user can inspect (Linux /proc/<pid>/cwd). null = unknown (callers keep): /proc
+ * unreadable, or a cwd read failing with anything but "gone" / "not allowed". A process that exits mid-scan is skipped, and
+ * so is one we may not inspect (EACCES/EPERM): another user's process, or a non-dumpable one of ours (ssh-agent, systemd
+ * --user). Agents and their shells are ordinary dumpable processes of this user, so they are always readable.
+ * Other platforms: [] (no cheap process-cwd table; the git-op and git-activity signals still hold trees there).
+ */
+export function readProcessCwds({ procRoot = "/proc", platform = process.platform } = {}) {
+  if (platform !== "linux") return [];
+  let names;
+  try {
+    names = readdirSync(procRoot);
+  } catch {
+    return null;
+  }
+  const out = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      out.push(readlinkSync(join(procRoot, name, "cwd")));
+    } catch (e) {
+      if (e?.code === "ENOENT" || e?.code === "ESRCH" || e?.code === "EACCES" || e?.code === "EPERM") continue;
+      return null;
+    }
+  }
+  return out;
+}
+
+/**
+ * idea-2253: is a live agent using `wtPath` even though no roster cwd points at it? Signals, cheapest first:
+ *   git-op-in-progress   a merge / cherry-pick / revert / rebase / bisect is under way, or index.lock / HEAD.lock is held;
+ *   recent-git-activity  the worktree's HEAD, index, reflog or merge files changed within `activityMs`;
+ *   live-process         some process's cwd is the worktree or inside it (Linux /proc; `procCwds` seam).
+ * Returns the keep reason or null. Anything unreadable returns "in-use-unknown" (fail closed: keep).
+ */
+export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIVITY_HOLD_MS, procCwds = readProcessCwds } = {}) {
+  const gd = worktreeGitDir(wtPath);
+  if (!gd) return "in-use-unknown";
+  try {
+    if (!statSync(gd).isDirectory()) return "in-use-unknown";
+  } catch {
+    return "in-use-unknown";
+  }
+  for (const m of GIT_OP_MARKERS) {
+    try {
+      if (lstatSync(join(gd, m), { throwIfNoEntry: false })) return "git-op-in-progress";
+    } catch {
+      return "in-use-unknown";
+    }
+  }
+  if (activityMs > 0) {
+    for (const f of GIT_ACTIVITY_FILES) {
+      let st;
+      try {
+        st = statSync(join(gd, f), { throwIfNoEntry: false });
+      } catch {
+        return "in-use-unknown";
+      }
+      if (st && now - st.mtimeMs < activityMs) return "recent-git-activity";
+    }
+  }
+  let cwds;
+  try {
+    cwds = procCwds();
+  } catch {
+    cwds = null;
+  }
+  if (!Array.isArray(cwds)) return "in-use-unknown";
+  const real = normPath(wtPath);
+  const lex = lexKey(wtPath);
+  const under = (c, p) => p && (c === p || c.startsWith(p + "/"));
+  for (const raw of cwds) {
+    const c = String(raw ?? "").replace(/ \(deleted\)$/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const k = process.platform === "win32" ? c.toLowerCase() : c;
+    if (under(k, real) || under(k, lex)) return "live-process";
+  }
+  return null;
+}
+
 /** Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock. */
 export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [] } = {}) {
   const home = runnerHome(env);
@@ -1751,6 +1839,8 @@ function stepGit(git, step, clock = Date.now) {
  *   onProgress     optional (event) => void: { type: "repo" | "worktree" | "result", ... } as the sweep goes (CLI progress).
  *   approveRemoval optional predicate inside the runner lock, for revalidating a scoped approval.
  *   prune          false skips repo-wide worktree metadata pruning after a scoped apply.
+ *   inUseProbe     optional (wtPath) => reason | null (worktreeInUse): checked last before a removal (and before a would-remove);
+ *                  a reason keeps the tree, a throw keeps it ("in-use-unknown").
  * Returns { repoRoot, apply, defaultBranch, refs, results }. Branch refs are never deleted.
  */
 export function sweepMergedWorktrees(
@@ -1775,6 +1865,7 @@ export function sweepMergedWorktrees(
     onProgress = null,
     approveRemoval = null,
     prune = true,
+    inUseProbe = null,
   } = {},
 ) {
   const repoRootAbs = resolve(repoRoot);
@@ -1847,7 +1938,18 @@ export function sweepMergedWorktrees(
         return keep(dirt.error ? "unreadable" : "dirty");
       }
       if (sizes) r.bytes = dirBytesNoFollow(wt.path);
+      // idea-2253: a live agent using the tree without a roster cwd there (worktreeInUse). A throw keeps it.
+      const inUse = () => {
+        if (typeof inUseProbe !== "function") return null;
+        try {
+          return inUseProbe(wt.path) || null;
+        } catch {
+          return "in-use-unknown";
+        }
+      };
       if (!apply) {
+        const u = inUse();
+        if (u) return keep(u);
         r.action = "would-remove";
         if (!liveKnown) r.liveCheck = "unknown";
         return;
@@ -1876,6 +1978,11 @@ export function sweepMergedWorktrees(
         }
         if (!Array.isArray(fresh)) return keep("hold-cwd-unknown");
         if (cwdHoldsWorktree(wt.path, fresh)) return keep("in-use-no-commits");
+      }
+      {
+        // idea-2253: probed last, right before removal, so a process that cd'd in during the sweep is seen.
+        const u = inUse();
+        if (u) return keep(u);
       }
       if (pinned()) return keep("pinned");
       // The removal itself uses plain git (its own timeout): a `git worktree remove` killed half way would leave a half-deleted

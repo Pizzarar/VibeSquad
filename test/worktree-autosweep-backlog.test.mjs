@@ -115,3 +115,59 @@ test("idea-2797: no roster reader on apply keeps every worktree (fail closed)", 
   assert.equal(r.reason, "live-cwd-unknown");
   assert.ok(existsSync(wt));
 });
+
+test("idea-2253: a lead whose roster cwd is the main checkout keeps its merge worktree (recent git activity, then its live shell)", async (t) => {
+  const { sanct, repo } = fixture(t, "vs-3470-2253-");
+  const mwt = addWorktree(repo, sanct, "merge-unit");
+  commitFile(mwt, "m.txt", "m"); // the lead's merge work, done in the merge worktree just now
+  const lead = [{ id: "lead", status: "running", cwd: repo }]; // roster says: main checkout
+  const mk = (extra = {}) => createWorktreeAutoSweep({ root: sanct, apply: true, backlogEveryMs: Infinity, listAgents: async () => lead, readRoster: () => lead, log: () => {}, ...extra });
+  const sweep = mk();
+  await sweep.tick();
+  merge(repo, "merge-unit");
+  let r = byBranch(await sweep.tick())["merge-unit"];
+  assert.equal(r.reason, "recent-git-activity", JSON.stringify(r));
+  assert.ok(existsSync(mwt));
+
+  if (process.platform === "linux") {
+    // hours later, git quiet, but the lead's shell still sits in the merge worktree: live-process keeps it
+    age(mwt);
+    const { spawn } = await import("node:child_process");
+    const shell = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: join(mwt), stdio: "ignore" });
+    t.after(() => shell.kill());
+    await new Promise((r) => setTimeout(r, 200));
+    const s2 = mk();
+    const res = await s2.backlog();
+    r = byBranch(res)["merge-unit"];
+    assert.equal(r.reason, "live-process", JSON.stringify(r));
+    assert.ok(existsSync(mwt));
+    shell.kill();
+    await new Promise((r) => shell.once("exit", r));
+    r = byBranch(await s2.backlog())["merge-unit"];
+    assert.equal(r.action, "removed", JSON.stringify(r));
+    assert.ok(branchExists(repo, "merge-unit"));
+  }
+});
+
+test("idea-2253: worktreeInUse fails closed and sees git ops in progress", async (t) => {
+  const { worktreeInUse, readProcessCwds } = await import("../server/team-worktrees.mjs");
+  const { sanct, repo } = fixture(t, "vs-3470-2253b-");
+  const wt = addWorktree(repo, sanct, "probe");
+  age(wt);
+  assert.equal(worktreeInUse(wt, { procCwds: () => [] }), null);
+  assert.equal(worktreeInUse(wt, { procCwds: () => null }), "in-use-unknown");
+  assert.equal(worktreeInUse(wt, { procCwds: () => { throw new Error("x"); } }), "in-use-unknown");
+  assert.equal(worktreeInUse(wt, { procCwds: () => [join(wt, "sub", "dir")] }), "live-process");
+  assert.equal(worktreeInUse(wt, { procCwds: () => [wt + "-other"] }), null, "a sibling prefix is not inside");
+  assert.equal(worktreeInUse(join(sanct, "repo", "missing"), { procCwds: () => [] }), "in-use-unknown");
+  const gd = git(["rev-parse", "--absolute-git-dir"], wt);
+  writeFileSync(join(gd, "MERGE_HEAD"), "0".repeat(40) + "\n");
+  assert.equal(worktreeInUse(wt, { procCwds: () => [] }), "git-op-in-progress");
+  rmSync(join(gd, "MERGE_HEAD"));
+  writeFileSync(join(gd, "index.lock"), "");
+  assert.equal(worktreeInUse(wt, { procCwds: () => [] }), "git-op-in-progress");
+  rmSync(join(gd, "index.lock"));
+  assert.equal(readProcessCwds({ procRoot: join(sanct, "no-proc"), platform: "linux" }), null, "unreadable /proc = unknown");
+  assert.deepEqual(readProcessCwds({ platform: "darwin" }), []);
+  if (process.platform === "linux") assert.ok(readProcessCwds().includes(process.cwd()), "sees its own cwd");
+});
