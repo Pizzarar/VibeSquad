@@ -822,3 +822,9 @@ html[data-vibe="boring"] .shell-v2-open-lane {
 /* Desk shellv2 r4 m2: the Direction/Needs-you column is scrollable, so the whole ask (e.g. a merge action) shows unclamped; no Show more is needed. */
 html[data-vibe="boring"] .shell-v2-center .boring-needs-reason:not(.expanded),
 html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-reason:not(.expanded) { display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
+
+/* UX R5 M2 (ported from e5ac4c708): the Direction-queue copy of an ask is a one-line jump row while the Needs-you column owns the controls. */
+html[data-vibe="boring"] .boring-decision-compact { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
+html[data-vibe="boring"] .boring-decision-compact .boring-decision-ask { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-vibe="boring"] .boring-decision-compact { flex-wrap: wrap; }
+html[data-vibe="boring"] .boring-decision-compact .boring-decision-staged-mark { flex: 1 0 100%; font-size: 0.85em; color: var(--accent, var(--text-2)); }
