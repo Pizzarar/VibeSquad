@@ -1159,6 +1159,9 @@ export function crossLineBlocker({ waived = false, family = "", writers = [], wr
   if (writersUnresolved) return "writer-family-unknown";
   // Waive only independence. The caller still checks the actual reviewer model, tier and availability.
   if (waived && isTierAStakes(stakes)) return "";
+  // idea-3379 (Hub54 12-22): a tierA-invariant scope written by two families still waits for an independent family; only a
+  // single-family scope takes the binding same-family review (normal stakes keep the B3 cross-line rule for mixed writers).
+  if (normalizeStakes(stakes) === "tierA-invariant" && new Set(writers.map((w) => canonicalFamily(w) || w)).size > 1) return "mixed-writers";
   const capped = capRouteFamilies(caps);
   // idea-3379/3369: only routes with an active rung for this role and tier count as an independent reviewer that is up.
   const scope = { ...(role ? { role } : {}), ...(chain ? { chain } : {}), ...(ladder ? { ladder } : {}), ...(routingModes ? { routingModes } : {}) };

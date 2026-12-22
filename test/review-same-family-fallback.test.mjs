@@ -155,7 +155,7 @@ test("tierA-invariant (4): an unknown writer family still waits", () => {
   assert.equal(crossLineBlocker({ family: "claude", writers: ["claude"], writersUnresolved: true, stakes: INV }), "writer-family-unknown");
 });
 
-test("tierA-invariant (4): records that disagree on the writer lines still wait; mixed writers follow the normal-stakes rule", () => {
+test("tierA-invariant (4): records that disagree on the writer lines still wait; mixed writers wait (normal stakes keep the cross-line review)", () => {
   const pre = { family: "claude", writers: ["claude"], caps: [...REVIEW_PEERS, "agy-claude"], stakes: INV, reviewerModel: "claude-opus-5-5" };
   const v = crossLineVerdict({ ...pre, writerModels: [], records: [["opus"], ["sonnet"]], writerModelsKnown: false });
   assert.equal(v.ok, false);
@@ -168,7 +168,11 @@ test("tierA-invariant (4): records that disagree on the writer lines still wait;
       crossLines: { claude: claudeCross, codex: { models: [], records: [], modelsKnown: false } } });
     return [r.reviewWaits?.kind ?? null, r.route?.crossLine?.family ?? null];
   };
-  assert.deepEqual(mixed(INV), mixed("normal"));
+  // Hub54 12-22: mixed writers (two families) WAIT at tierA-invariant; normal stakes keep the Claude cross-line review.
+  assert.deepEqual(mixed("normal"), [null, "claude"]);
+  assert.deepEqual(mixed(INV), ["capped", null]);
+  assert.equal(crossLineBlocker({ family: "claude", writers: ["claude", "codex"], caps: [...REVIEW_PEERS, "agy-claude"], stakes: INV }), "mixed-writers");
+  assert.equal(crossLineBlocker({ family: "claude", writers: ["claude", "codex"], caps: [...REVIEW_PEERS, "agy-claude"], stakes: "normal" }), "");
 });
 
 test("tierA-invariant (5): risk classifier: only an effective tierA-security requires an independent reviewer", () => {
