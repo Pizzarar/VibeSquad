@@ -115,7 +115,7 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
       await page.waitForFunction(() => document.activeElement?.closest('[data-need-id="blocked:gate-1"]'));
     });
 
-    await t.test("item 6 (B6): no Direction tab; the rail card answers in place and All projects still opens the Decision Desk", async () => {
+    await t.test("item 6 (B6): no Direction tab; the rail card answers in place and All projects stays in the cockpit", async () => {
       for (const viewport of [{ width: 1440, height: 900 }, { width: 840, height: 900 }]) {
         const page = await open(openPage, baseUrl, { items: mk(2), withChat: true, viewport: { width: 1440, height: 900 } });
         await page.setViewportSize(viewport);
@@ -126,10 +126,11 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
         await card.waitFor();
         if (await card.locator(".shell-v2-right-fold").getAttribute("aria-expanded") !== "true") await card.locator(".shell-v2-right-fold").click();
         assert.ok(await card.locator(".boring-decision-choice").count() >= 3, "the answers live on the rail card");
-        await page.getByTestId("shell-v2-right-stack").getByRole("link", { name: "All projects" }).click();
-        const desk = page.getByTestId("boring-decision-desk");
-        await desk.getByText("Decision number 0: which way do we go?").first().waitFor();
-        assert.equal(await desk.getByTestId("decision-do").count(), 0);
+        await page.getByTestId("shell-v2-right-stack").getByRole("button", { name: "All projects" }).click();
+        await card.waitFor();
+        assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "All projects never opens the classic Decision Desk");
+        assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0);
+        assert.equal(await page.locator("#station-tab-direction").count(), 0);
       }
     });
 

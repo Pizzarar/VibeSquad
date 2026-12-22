@@ -436,7 +436,15 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   useEffect(() => {
     const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); if (decisionCount === 0 && hiddenAsks === 0) { setZeroOpen(true); setMoreOpen(true); }
       // The chip revealed the rail: focus lands on the Needs you header (the keyboard owner is not left on a button that has just moved the view).
-      requestAnimationFrame(() => requestAnimationFrame(() => stack.current?.querySelector<HTMLElement>('section[aria-label="Needs you"] .shell-v2-right-disclosure')?.focus({ preventScroll: true })));
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        stack.current?.querySelector<HTMLElement>('section[aria-label="Needs you"] .shell-v2-right-disclosure')?.focus({ preventScroll: true });
+        // At 0 asks the chip's job is Done recently: land it in the More body's own scroll region (not the page).
+        if (decisionCount === 0 && hiddenAsks === 0) {
+          const body = stack.current?.querySelector<HTMLElement>(".shell-v2-right-more-body");
+          const done = body?.querySelector<HTMLElement>('section[aria-label="Done recently"]');
+          if (body && done) body.scrollTop += done.getBoundingClientRect().top - body.getBoundingClientRect().top;
+        }
+      }));
     };
     window.addEventListener(NEEDS_CHIP_OPEN_EVENT, open);
     return () => window.removeEventListener(NEEDS_CHIP_OPEN_EVENT, open);
@@ -545,7 +553,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
           {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
       </button>
-      {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels" data-decision-open={decisionOpen || undefined}>
+      {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels" data-decision-open={decisionOpen || undefined} data-more-open={(cockpit && !!more && showNeeds && moreOpen) || undefined}>
         {showPanels && canDecide && !collapsed && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
@@ -559,7 +567,11 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
             {scopeAll && allScope && projectCards.length > 0 && <button type="button" className="shell-v2-right-expand" onClick={() => setAllScope(false)}>This project only</button>}
             {cockpit && more && showNeeds && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-more-toggle" aria-expanded={moreOpen}
               aria-controls={`${needsId}-more`} onClick={() => setMoreOpen(value => !value)}>More</button>}
-            <a href="?view=decisions" onClick={decideClick(onDecide)}>All projects</a>
+            {cockpit
+              // Cockpit: "All projects" is a scope switch on this same list (rows answer in place), never a way out to the classic Decision Desk.
+              ? <button type="button" className="shell-v2-right-expand" data-testid="needs-you-all-projects" aria-pressed={scopeAll}
+                onClick={() => { setAllScope(true); setNeedsOpen(true); }}>All projects</button>
+              : <a href="?view=decisions" onClick={decideClick(onDecide)}>All projects</a>}
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
           <div id={needsId} ref={listBody} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>

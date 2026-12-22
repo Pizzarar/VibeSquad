@@ -27,8 +27,13 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     const settled = await Promise.all(teamIds.map(async (teamId) => {
       try {
         const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`);
-        const body = await res.json();
-        if (!res.ok || !body.ok || !Array.isArray(body.items)) throw new Error(body?.error ?? `HTTP ${res.status}`);
+        let body: { ok?: boolean; error?: string; items?: unknown } | null = null;
+        try { body = await res.json(); } catch { /* not JSON: reported below with the status */ }
+        // "HTTP 200" is never a failure: a success status with the wrong body says what was wrong with the body.
+        if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+        if (!body) throw new Error("the reply was not JSON");
+        if (!body.ok) throw new Error(body.error ?? "the server refused the request");
+        if (!Array.isArray(body.items)) throw new Error("the reply had no proposal list");
         return { teamId, items: (body.items as ApplyItem[]).filter(isWaiting) };
       } catch (e) { return { teamId, error: (e as Error).message }; }
     }));
