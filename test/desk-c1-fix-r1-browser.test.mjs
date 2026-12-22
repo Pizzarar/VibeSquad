@@ -62,7 +62,7 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
       assert.equal(await page.getByTestId("shell-v2-decide-sheet").count(), 0, "no fallback sheet opened");
     });
 
-    await t.test("M2: the chip count is this project's rail count; an ask only in another project is still listed, and 'N other' / 'This project only' scope it", async () => {
+    await t.test("M2: the chip count is this project's rail count; an ask only in another project is still listed, and the \"N more in other lanes/projects → Decision Desk\" line says where the rest is", async () => {
       const state = { items: [item("ny-b", "Which colour?", { squad: "other" })] };
       const page = await open(openPage, baseUrl, { state, viewport: { width: 1440, height: 900 } });
       // Nothing in this project: the rail lists the other project's ask, and the chip number is the rail's number.
@@ -75,12 +75,13 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
       await page2.locator('[data-need-id="ny-c"]').waitFor();
       const head = (await page2.getByTestId("needs-chip-count").innerText()).trim();
       const rail = (await page2.locator('section[aria-label="Needs you"] .shell-v2-right-count').innerText()).trim();
-      assert.equal(head, "1");
+      assert.equal(head, "2", "one number everywhere: the Decide total, this project's ask plus the other project's");
       assert.equal(head, rail);
-      assert.match(await page2.getByTestId("shell-v2-needs-chip").innerText(), /\+1 other/);
+      assert.match(await page2.getByTestId("needs-you-elsewhere").innerText(), /^1 more in other lanes\/projects → Decision Desk$/);
       assert.equal(await page2.locator('[data-need-id="ny-d"]').count(), 0, "the other project's ask is not in this project's list");
-      await page2.getByTestId("shell-v2-needs-chip").click();
-      await page2.locator('[data-need-id="ny-d"]').waitFor();
+      assert.equal(await page2.getByText(/hidden by filter|This project only/).count(), 0);
+      await page2.getByTestId("needs-you-elsewhere").getByRole("link").click();
+      await page2.locator('[data-need-id="ny-d"], [data-testid="boring-decision-card-ny-d"]').first().waitFor();
     });
 
     await t.test("M3: an owner action is a rail row (Direction is gone) and is not run until the owner asks", async () => {

@@ -51,7 +51,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     assert.equal(await strip.getByRole("button").count(), 17);
     assert.equal(await strip.getByRole("button", { name: /, Next$/ }).count(), 0);
     const panel = page.getByTestId("shell-v2-station-panel");
-    const attention = page.locator('[aria-labelledby="shell-v2-attention-title"]');
+    const attention = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }); // the one Needs-you lives in the rail
     const monitor = page.locator(".shell-v2-center");
     const usage = strip.getByRole("button", { name: "Usage", exact: true });
     await usage.click();
