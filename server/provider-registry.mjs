@@ -812,6 +812,7 @@ const providerEntries = {
         bestRoles: roles(["implement", "mid", "default"], ["pre-check", "mid", "default"], ["review", "normal", "default"]),
         source: "GO_BAKEOFF_1213: shared mid rung for Implement, Pre-check and cross-family Review",
       }),
+      goRow("kimi-k3.2-flash", "kimi", "watch", { goMonthlyCap: 20, modalities: ["text"], ...GO_PRIVATE, source: "drift idea-3397: listed by opencode models 12-22; no Go v1/models row yet, cap unverified (flash-tier copy of deepseek-v4.1-flash-fast), @usa research pending" }),
       goRow("glm-5.3", "glm", "active", { goMonthlyCap: 200, ...GO_PRIVATE,
         ...prior(95, "2026-08-14", { implement: 68, "pre-check": 59 }),
         bestRoles: roles(["implement", "mid", "medium"], ["pre-check", "mid", "medium"]) }),
