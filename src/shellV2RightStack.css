@@ -338,23 +338,19 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 }
 .shell-v2-right-chat-decision { padding: 0; }
 .shell-v2-right-chat-decision > .decision-card { margin: 0; border-radius: 0; }
-.shell-v2-right-need-open {
-  display: grid;
-  gap: 2px;
-  width: 100%;
-  box-sizing: border-box;
-  padding: 8px;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  cursor: pointer;
+/* Needs you cards (mock .nd): small caps `<kind> · <lane>`, one line of text, the action inline. */
+.shell-v2-right-need-kind {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.75em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
-.shell-v2-right-need-open > span:not(.shell-v2-right-need-go) { color: var(--muted); font-size: 0.9em; }
-.shell-v2-right-need-go { color: var(--st-attn); font-size: 0.9em; font-weight: 700; }
-.shell-v2-right-need-open:hover { background: var(--surface-2); }
-.shell-v2-right-need-open:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.shell-v2-right-need-text { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.shell-v2-right-need { display: grid; gap: 4px; padding: 8px; }
+.shell-v2-right-need .shell-v2-right-actions { margin-top: 2px; }
+.shell-v2-right-decision[data-folded] > .shell-v2-right-need-kind { display: none; }
 
 .shell-v2-right-fold {
   display: flex;
@@ -371,7 +367,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 }
 .shell-v2-right-chat-decision > h3, .shell-v2-right-decision[data-folded] > h3 { margin: 0; }
 .shell-v2-right-chat-decision > h3 { padding: 8px; }
-.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-error, .decision-card) { display: none; }
+.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .boring-decision-grant, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-error, .decision-card) { display: none; }
 .shell-v2-right-chat-decision .dc-summary { display: none; }
 .shell-v2-right-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 

@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useCockpitColumns } from "./ShellV2ChatSplitter";
-import { CockpitNeedsContext, isDecisionDeskNeed, revealRailNeedsYou } from "./shellV2CockpitNeeds";
+import { CockpitNeedsContext, publishCockpitExtras, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import {
   BuildStationIcon,
   ShellV2BuildTimelineStrip,
   useBuildPageModel,
   type BuildPageModel,
 } from "./ShellV2BuildTimelineStrip";
+import type { NeedsYouRow } from "./BoringInbox";
 import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logic";
 import "./shellV2CockpitGrid.css";
 
@@ -20,18 +21,8 @@ type CockpitCenterProps = {
   onOpenLane: (projectId: string, laneId: string) => void;
   proposal?: ProposedSlot;
   onRefresh: () => void;
+  openAttention?: (row: NeedsYouRow) => void;
 };
-
-function openDirectionQueue() {
-  const tab = document.getElementById("station-tab-direction");
-  if (tab instanceof HTMLButtonElement) {
-    tab.click();
-    return;
-  }
-  const decide = document.querySelector<HTMLAnchorElement>('a[href="?view=decisions"]');
-  if (decide) decide.click();
-  else window.location.assign("?view=decisions");
-}
 
 function BuildOverview({ model, projectId, onOpenLane }: {
   model: BuildPageModel;
@@ -97,9 +88,16 @@ export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: C
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
     toggle?.setAttribute("aria-label", build ? `Needs you and ${toggle.getAttribute("data-chat-label") ?? "Overlord chat"}` : "Needs you, Bugs and Overlord");
   });
-  const onOpenDecide = openDirectionQueue;
+  const onOpenDecide = useCallback(() => { revealRailNeedsYou(); }, []);
   const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, !build);
-  const needs = useMemo(() => ({ extra: model.needs.filter(need => !isDecisionDeskNeed(need)), onOpen: onOpenDecide }), [model.needs]);
+  // The rail's cards cover decisions, chat offers and attention rows themselves; the model contributes blocked promises and the proposal.
+  const extra = useMemo(() => model.needs.filter(need => need.id.startsWith("blocked:") || need.id.startsWith("proposal:")), [model.needs]);
+  const { projectId, proposal, onRefresh, openAttention, onOpenLane } = center;
+  const needs = useMemo(() => ({ extra, onOpen: onOpenDecide, openAttention, onOpenLane, proposal, onRefresh }),
+    [extra, onOpenDecide, openAttention, onOpenLane, proposal, onRefresh]);
+  // The project's rail badge counts the same blocked/proposal cards the rail lists.
+  useEffect(() => { publishCockpitExtras({ projectId, extra }); });
+  useEffect(() => () => publishCockpitExtras(null), []);
   return <CockpitNeedsContext.Provider value={needs}>
   <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>

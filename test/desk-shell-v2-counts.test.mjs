@@ -4,6 +4,7 @@ import { hasRecordedSpend } from "../src/shellV2Logic.ts";
 import { readFileSync } from "node:fs";
 import { attentionBadges, decideBadgeCount } from "../src/shellV2AttentionCounts.ts";
 import { withoutChatDecisionMirrors } from "../src/attentionItems.ts";
+import { cockpitNeeds } from "../src/shellV2CockpitNeeds.ts";
 
 const card = (workId, fields = {}) => ({ workId, project: "Studio", lane: "desk", state: "active", ...fields });
 
@@ -53,8 +54,12 @@ test("a hub chat offer suppresses its mirrored decision record on Home (resolved
   const offers = [{ id: "offer-1" }];
   assert.deepEqual(withoutChatDecisionMirrors(items, "vibesquad", offers).map(i => i.id), ["d2"]);
   assert.equal(withoutChatDecisionMirrors(items, null, offers).length, 2, "null project mirrors nothing: the caller must pass the hub id");
+  // B4: the rail goes through the one selector; on Home (projectId null) it must still mirror-suppress against the resolved hub id.
+  const decisions = [{ id: "d1", squad: "vibesquad", decisionId: "offer-1", ask: "Pick", kind: "answer" }, { id: "d2", squad: "other", ask: "Other", kind: "answer" }];
+  const home = cockpitNeeds({ decisions, projectId: null, chatProjectId: "vibesquad", offers: [{ id: "offer-1", summary: "Pick", answered: false }], attention: [], extra: [] });
+  assert.deepEqual(home.map(card => card.id), ["offer-1", "d2"]);
   const stack = readFileSync(new URL("../src/ShellV2RightStack.tsx", import.meta.url), "utf8");
-  assert.match(stack, /withoutChatDecisionMirrors\(projectDecisions, chatProjectId, chatOffers\)/);
+  assert.match(stack, /chatProjectId, attention: attentionRows/);
 });
 
 test("the All-projects / no-Overlord fallback chat only ever targets the hub Overlord, never another project's", async () => {

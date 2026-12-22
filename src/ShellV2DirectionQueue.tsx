@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
+import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
 import { BoringDecisionDesk, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
@@ -18,6 +19,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
   const canDecide = enabled && owner && !readOnly;
   const open = useOpenDecisions();
   const proposals = useProposalCounts();
+  const published = usePublishedExtras();
   const [snapshots, setSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
   const noteOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
     setSnapshots(previous => {
@@ -43,10 +45,16 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
     const askers = new Set(visibleItems.map(item => item.asker?.id ?? item.askerId));
     const unanswered = offers.filter(offer => !offer.answered);
     if (member && unanswered.length) askers.add(member.agent.id);
-    const rows = needsYouRows([view], now).filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
-    const extra = unanswered.length + rows.filter(({ item }) => isCountedAttention(item)).length;
+    const allRows = needsYouRows([view], now);
+    const rows = allRows.filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
+    // The project's count IS its Needs you card list (cockpitNeeds). Blocked and proposal cards are known only for the project on screen;
+    // other projects fall back to the shared proposal count.
+    const onScreen = published?.projectId.toLowerCase() === project;
+    const cards = cockpitNeeds({ decisions: open, projectId: project, offers, offerAgentId: member?.agent.id, attention: allRows, extra: onScreen ? published.extra : [] });
+    const kinds = cockpitNeedKinds(cards);
+    const extra = kinds.offer + kinds.attention;
     if (extra > 0) queueOnly.set(view.team.id, extra);
-    const count = visibleItems.length + (proposals[project] ?? 0) + extra;
+    const count = cards.length + (onScreen ? 0 : proposals[project] ?? 0);
     projects.set(project, { offers, rows });
     counts.set(project, count);
     return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
