@@ -406,6 +406,7 @@ export function parseArgs(argv) {
     "pass",
     "digest",
     "digestHook",
+    "reviewOverrideAsk",
     "help",
     "fromBrainstorm",
     "splitDump",
@@ -694,7 +695,7 @@ Usage:
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
-  vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
+  vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen] [--review-override-ask]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id; --review-override-ask tags a Review round-cap override ask: only its card shows the owner a "Grant review override" button, which sends you a single-use 15-min grant:<id> ref for your next Review spawn; lean/option/reply answers never grant)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
   vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
@@ -921,8 +922,8 @@ async function commandLog(flags) {
   if (plan && type !== "handoff" && type !== "done") throw new Error("--plan applies to handoff and done entries only");
   if (flags.pass && type !== "done") throw new Error("--pass applies to done entries only");
   const hasActionFlags = flags.verb !== undefined || flags.args !== undefined;
-  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined || hasActionFlags;
-  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--decides, --lean, --alt, --kind, --verb and --args apply to needs-you entries only");
+  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined || hasActionFlags || flags.reviewOverrideAsk === true;
+  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--decides, --lean, --alt, --kind, --review-override-ask, --verb and --args apply to needs-you entries only");
   let action;
   if (hasActionFlags) {
     if (typeof flags.verb !== "string") throw new Error("--verb requires an owner action verb");
@@ -937,7 +938,7 @@ async function commandLog(flags) {
     action = { verb: flags.verb, args };
   }
   const needsYou = hasNeedsYouFlags
-    ? validateNeedsYouFields(type, text, { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action })
+    ? validateNeedsYouFields(type, text, { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action, ...(flags.reviewOverrideAsk === true ? { reviewOverrideAsk: true } : {}) })
     : null;
   for (const w of needsYouWarnings(type, text, needsYou)) {
     process.stderr.write(`warning: ${w} (logged anyway)\n`);

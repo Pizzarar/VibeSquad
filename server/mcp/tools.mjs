@@ -261,7 +261,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
     // Direct disk append only for the owner's shell (local token in hand) when the server is down. Returns the entry.
     // G2: `closes` (decision id or "last") goes to the server, which checks it against the verified caller; the returned entry
     // carries the answer's `decisionId` (needs-you) and `close` result next to the stored fields.
-    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, closes }) {
+    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, reviewOverrideAsk, closes }) {
       // `agent` names the owner's entry only (the CLI passes the configured user name); the server ignores it for an agent.
       const name = ctx.identity.agentId || clean(agent);
       // `team`/`lane` override the target only for the owner's shell (no lane identity); an agent always logs to its own.
@@ -273,6 +273,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         ...(alt !== undefined ? { alt } : {}),
         ...(kind !== undefined ? { kind } : {}),
         ...(action !== undefined ? { action } : {}),
+        ...(reviewOverrideAsk === true ? { reviewOverrideAsk: true } : {}),
       };
       const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(name ? { agent: name } : {}) };
       const withMeta = (r) => (r?.entry && typeof r.entry === "object" ? { ...r.entry, ...(r.decisionId ? { decisionId: r.decisionId } : {}), ...(r.close ? { close: r.close } : {}) } : r?.entry);
@@ -1024,7 +1025,7 @@ async function reportTool(ctx, args = {}) {
   const text = clean(args.text);
   if (!text) throw new Error("text is required");
   // @desk D1: optional structured needs-you fields (decides / do = lean / alt / kind), same validation as `vs log needs-you`.
-  const structured = { decides: args.decides, do: args.do, alt: args.alt, kind: args.kind };
+  const structured = { decides: args.decides, do: args.do, alt: args.alt, kind: args.kind, reviewOverrideAsk: args.reviewOverrideAsk };
   const given = Object.entries(structured).filter(([, v]) => v !== undefined);
   if (given.length && type !== "needs-you") throw new Error(`${given.map(([k]) => k).join(", ")} only apply to type needs-you`);
   const fields = validateNeedsYouFields(type, text, structured);
@@ -1546,7 +1547,7 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
-    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: either a 15-min caller-bound `review-override-auth caller=<agent-id> lane=<lane-id>` issued with `vs log decision --override-caller <id> --override-lane <lane>`, or a standing lane-scoped window `review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>]` up to 12h issued with `vs log decision --override-lanes '<prefix*>' --override-until <ISO|+Nh> [--override-model <id>]`; optional `; <note>`). Returns {id, title}.",
+    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: either a 15-min caller-bound `review-override-auth caller=<agent-id> lane=<lane-id>` issued with `vs log decision --override-caller <id> --override-lane <lane>`, or a standing lane-scoped window `review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>]` up to 12h issued with `vs log decision --override-lanes '<prefix*>' --override-until <ISO|+Nh> [--override-model <id>]`; optional `; <note>`). At the Review round cap, overrideAuthRef also takes grant:<id>, the single-use 15-min owner grant from the Decision Desk's \"Grant review override\" button (bound to you and your lane; Review round cap only, never a pin). Returns {id, title}.",
     inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM, promiseRef: PROMISE_REF_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },
@@ -1569,8 +1570,8 @@ export const VS_TOOLS = {
   },
   status: { description: "Agent status, title and its last assistant message (compact ~600 chars by default; full:true up to 64KB). To wait on many agents use watch, not repeated status.", inputSchema: obj({ id: S, full: { type: "boolean" } }, ["id"]), run: statusTool },
   report: {
-    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen). The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to close that card because it is no longer needed; the server honours it only from the card's asker or its lane's live lead or Buddy, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
-    inputSchema: obj({ type: { type: "string", enum: REPORT_TYPES }, text: S, decides: S, do: S, alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS }, closes: S }, ["type", "text"]),
+    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen), reviewOverrideAsk (true when the ask is a Review round-cap override ask: its card shows the owner a \"Grant review override\" button that sends you a single-use 15-min overrideAuthRef grant:<id> for your next Review spawn; lean/option/reply answers never grant). The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to close that card because it is no longer needed; the server honours it only from the card's asker or its lane's live lead or Buddy, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
+    inputSchema: obj({ type: { type: "string", enum: REPORT_TYPES }, text: S, decides: S, do: S, alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS }, reviewOverrideAsk: { type: "boolean" }, closes: S }, ["type", "text"]),
     run: reportTool,
   },
   handoff_lead: {
