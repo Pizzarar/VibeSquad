@@ -3276,6 +3276,9 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary {
   gap: 4px;
   padding: 8px 8px 6px;
 }
+@container (max-width: 420px) {
+  html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary .shell-v2-tile {
   box-sizing: border-box;
   padding: 3px 7px 4px;

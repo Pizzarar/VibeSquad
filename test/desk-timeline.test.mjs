@@ -208,7 +208,7 @@ test("Timeline lenses, elastic focus, inspector selection, local replan and Undo
     const { page, station } = await openTimeline(openPage, baseUrl);
     assert.equal(await station.locator(".tl-lens").count(), 7);
     // Demo roster: 10 running workers (9 in vibesquad + 1 in ui-bois). worker-1 is only in the dispatch fixture with no running roster entry, so it is not counted.
-    assert.equal(await station.locator(".tl-build-pulse").innerText(), "10 building");
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "10 agents building");
     assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
     assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle", "worker-1 is only named by an open attempt, not running in the roster");
     // riffbot has only a running Buddy and lead: working, not building.
@@ -218,8 +218,9 @@ test("Timeline lenses, elastic focus, inspector selection, local replan and Undo
     for (const idle of ["art-direction", "runner-pilot", "wiki"]) assert.equal(await station.locator(`[data-space-row="${idle}"] .tl-space-activity`).innerText(), "Idle", idle);
     assert.equal(await station.locator('[data-space-row="track"] .tl-space-activity').innerText(), "Needs you");
     assert.equal(await station.locator('[data-space-row="try"] .tl-space-activity').innerText(), "Blocked");
-    assert.equal(await station.locator(".tl-project-summary > strong").innerText(), "10 building · 5 idle spaces · 4 blocked/needs-you");
+    assert.equal(await station.locator(".tl-project-summary > strong").innerText(), "10 agents building · 5 idle spaces · 4 blocked/needs-you");
     assert.equal(await page.getByText("Fake data", { exact: true }).count(), 0);
+    assert.equal(await station.locator('.tl-lens[data-lens="building"] span').innerText(), "Building cards", "filter counts cards, pulse counts agents");
     await station.locator('.tl-lens[data-lens="building"]').click();
     assert.deepEqual(await station.locator('.tl-card[data-lens-match="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.timelineCard)), ["work:timeline"]);
     await station.locator('.tl-lens[data-lens="issues"]').click();
@@ -328,7 +329,7 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     assert.equal(await station.locator(".tl-links > path").count(), 0);
     assert.equal(await station.locator(".tl-inspector-head strong").innerText(), "Whole project");
     // No cards, but the demo roster's 10 running workers still pulse the header.
-    assert.equal(await station.locator(".tl-build-pulse").innerText(), "10 building");
+    assert.equal(await station.locator(".tl-build-pulse").innerText(), "10 agents building");
     assert.equal(await station.locator(".tl-build-pulse").getAttribute("data-active"), "true");
     assert.equal(await station.locator(".tl-project-summary > strong").innerText(), "13 active · 4 blocked · 0 coming");
     const spaceRows = station.locator("[data-space-row]");
@@ -359,7 +360,7 @@ test("Timeline header reads quiet when the whole roster is idle and there are no
     const station = page.getByTestId("shell-v2-timeline");
     await station.getByText("No Promise cards yet. Active, blocked and coming work is on the Board view.").waitFor();
     const pulse = station.locator(".tl-build-pulse");
-    assert.equal(await pulse.innerText(), "0 building · quiet");
+    assert.equal(await pulse.innerText(), "0 agents building · quiet");
     assert.equal(await pulse.getAttribute("data-active"), "false");
     assert.equal(await pulse.getAttribute("aria-label"), "Nothing building · lanes idle");
     assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Idle");
@@ -1138,5 +1139,27 @@ test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: 
     await f.page.screenshot({ path: out("first-load-failure-1440-dark.png"), animations: "disabled" });
     const wv = await openTimeline(openPage, baseUrl, { viewport: { width: 1440, height: 900 }, theme: "dark" });
     await (wv.page ?? wv).screenshot({ path: out("waves-1440-dark.png"), animations: "disabled" });
+  });
+});
+
+test("R4: axis heading names live and finished work; Promise tiles show in full at 1440 and 840; Coming titles wrap on the Board", { timeout: 150_000, skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) for (const width of [1440, 840]) {
+      const { page, board } = await openBoard(openPage, baseUrl, { status: boardStatus, viewport: { width, height: 900 }, theme });
+      await board.locator(".tb-lane").first().waitFor();
+      if (width === 1440) {
+        assert.equal(await board.locator(".tb-axis span").first().innerText().then(s => s.toLowerCase()), "active · recently finished");
+        assert.equal(await board.locator(".tb-axis span").first().evaluate(el => el.getClientRects()[0].height < 2 * parseFloat(getComputedStyle(el).lineHeight || "16")), true, "axis heading does not wrap");
+        const clippedTitles = await board.evaluate(root => [...root.querySelectorAll(".tb-coming .tb-it b")].filter(el => /quota left/.test(el.textContent) && (el.scrollHeight > el.clientHeight + 1 || getComputedStyle(el).textOverflow === "ellipsis" && el.scrollWidth > el.clientWidth + 1)).map(el => el.textContent));
+        assert.deepEqual(clippedTitles, [], "the Honor-manual-picks Coming title shows its condition (wraps to two lines)");
+        assert.ok(await board.locator(".tb-coming .tb-it b", { hasText: "quota left" }).count() > 0, "that Coming card is on the default Board");
+      }
+      const tiles = page.locator(".shell-v2-tile");
+      if (await tiles.count()) {
+        const cut = await tiles.evaluateAll(nodes => nodes.flatMap(n => [...n.children].filter(c => c.scrollWidth > c.clientWidth + 1).map(c => c.textContent)));
+        assert.deepEqual(cut, [], `${theme} ${width}: tile labels and values are not cut`);
+      }
+      await page.context().close();
+    }
   });
 });

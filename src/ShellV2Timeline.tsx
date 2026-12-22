@@ -706,7 +706,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   </div>;
   };
 
-  const projectFacts: [string, string | number][] = [["Cards", model.cards.length], ["Shipped", done], ["Building", building], ["Built", `${built}%`]];
+  const projectFacts: [string, string | number][] = [["Cards", model.cards.length], ["Shipped", done], ["Agents building", building], ["Built", `${built}%`]];
   const spaceCards = selectedSpace?.cards ?? [];
   const cardWaits = selectedCard ? timelineDependencies(selectedCard, model.cards) : [];
   const cardOuts = selectedCard ? timelineUnblocks(selectedCard, model.cards) : [];
@@ -720,7 +720,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const boardSummary = `${board.totals.active} active · ${board.totals.blocked} blocked · ${board.totals.coming} coming`;
   // With no Promise cards the card pulse is all zeros. When the Board has live work, say that instead of "0 building".
   const projectPulse = !model.cards.length && boardLive > 0 ? boardSummary
-    : `${building} building · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
+    : `${building} ${building === 1 ? "agent" : "agents"} building · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
   const projectDetails = model.cards.length
     ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
     : boardLive > 0
@@ -750,11 +750,11 @@ export function ShellV2Timeline({ project }: { project: string }) {
         aria-label={building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building or reviewing`
           : working > 0 ? `${working} ${working === 1 ? "lead or Buddy" : "leads and Buddies"} working, nothing building` : "Nothing building · lanes idle"}
         title={building > 0 ? "Agents building or reviewing" : working > 0 ? "Leads and Buddies are working; nothing is building" : "Nothing building · lanes idle"}>
-        <i aria-hidden="true" /><strong>{building > 0 ? `${building} building` : working > 0 ? `${working} working` : "0 building · quiet"}</strong>
+        <i aria-hidden="true" /><strong>{building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building` : working > 0 ? `${working} working` : "0 agents building · quiet"}</strong>
       </span>
       <div className="tl-lenses" role="group" aria-label="Timeline filters">
         {TIMELINE_LENSES.map(item => {
-          const label = item === "needs" ? "Needs you" : item[0].toUpperCase() + item.slice(1);
+          const label = item === "needs" ? "Needs you" : item === "building" ? "Building cards" : item[0].toUpperCase() + item.slice(1);
           const count = item === "all" ? model.cards.length : item === "issues" ? issueCount : model.cards.filter(card => timelineLensMatch(item, card)).length;
           return <button type="button" key={item} className="tl-lens" data-lens={item} aria-pressed={lens === item}
             onClick={() => setLens(current => current === item ? "all" : item)}><span>{label}</span><b>{count}</b></button>;

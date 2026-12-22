@@ -171,7 +171,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     {!fs.waiting && fs.known.coming && board.totals.coming === 0 && !filter && <p className="tb-note" role="status" data-testid="timeline-coming-empty">
       Coming is empty: the feed lists no promises, proposals or next-up lane units yet, so only work from the agent roster is shown. It fills in as soon as the server lists them.</p>}
     {!fs.waiting && <>
-      <div className="tb-axis" aria-hidden="true"><span>Finished</span><span>Blocked · coming next</span></div>
+      <div className="tb-axis" aria-hidden="true"><span>Active · recently finished</span><span>Blocked · coming next</span></div>
       <div className="tb-lanes">
         <div className="tb-now" aria-hidden="true"><span>NOW</span></div>
         {layout.lanes.map(lane => <Lane key={lane.laneId} lane={lane} filter={filter} now={now} selectedKey={shownSelection?.item.key ?? null} onSelect={onSelect}

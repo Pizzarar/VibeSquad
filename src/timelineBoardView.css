@@ -146,3 +146,7 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb[data-filter="coming"] .tb-it, .tb[data-filter="coming"] .tb-hd { flex-wrap: wrap; align-items: baseline; }
 .tb[data-filter="coming"] .tb-name b { display: block; -webkit-line-clamp: unset; overflow: visible; }
 .tb[data-filter="coming"] .tb-name :is(code, small) { overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+
+/* Default Board: a Coming card title wraps to two lines so a trailing condition ("with quota left") is not cut. */
+.tb:not([data-filter="coming"]) .tb-coming .tb-it b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+.tb-coming .tb-it { height: auto; }
