@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { routesOfFamily } from "../server/provider-registry.mjs";
 import { quotaWindowCaps } from "../server/provider-failover.mjs";
-import { createIdleLaneKick, openPlanBlocks, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
+import { createIdleLaneKick, openPlanBlocks, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
 const MIN = 60_000;
@@ -304,6 +304,39 @@ test("laneOpenWork (idea-2236): held/parkedAt skipped; a bounced/delivered never
   ]));
   const items = await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home, cappedFamilies: () => [] });
   assert.deepEqual(items, ["idea-2 bounced", "idea-4 accepted"]);
+});
+
+test("laneOpenWork (idea-3400): a fresh blocker naming a card holds it (accepted too); updated-after, a later decision/done, TTL and other cards unhold", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  fs.mkdirSync(path.join(home, "logs"));
+  const now = Date.now(), at = (ms) => new Date(now - ms).toISOString();
+  const card = (id, extra = {}) => ({ id, title: id, teamId: "vs", laneId: "bug", status: "accepted", updatedAt: at(5 * 24 * 3_600_000), ...extra });
+  const write = (cards, entries) => {
+    fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify(cards));
+    fs.writeFileSync(path.join(home, "logs", "vs--bug.jsonl"), entries.map((e) => JSON.stringify({ agent: "lead", ...e })).join("\n") + "\n");
+  };
+  const run = async () => laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home, cappedFamilies: () => [] });
+  const blocker = (ms, text = "waiting on idea-1 external") => ({ type: "blocker", ts: at(ms), text });
+  // fresh blocker holds the accepted card; a blocker naming another card does not
+  write([card("idea-1"), card("idea-2")], [blocker(60_000)]);
+  assert.deepEqual(await run(), ["idea-2 idea-2"]);
+  // card updated after the blocker is unheld
+  write([card("idea-1", { updatedAt: at(1_000) }), card("idea-2")], [blocker(60_000)]);
+  assert.deepEqual(await run(), ["idea-1 idea-1", "idea-2 idea-2"]);
+  // a later decision / done naming it releases; an earlier one does not
+  write([card("idea-1")], [blocker(60_000), { type: "decision", ts: at(1_000), text: "idea-1 unblocked" }]);
+  assert.deepEqual(await run(), ["idea-1 idea-1"]);
+  write([card("idea-1")], [blocker(60_000), { type: "done", ts: at(1_000), text: "idea-1 shipped", pass: true }]);
+  assert.deepEqual(await run(), ["idea-1 idea-1"]);
+  write([card("idea-1")], [{ type: "decision", ts: at(120_000), text: "idea-1 noted" }, blocker(60_000)]);
+  assert.deepEqual(await run(), []);
+  // TTL: a 7h-old blocker no longer holds
+  write([card("idea-1")], [blocker(7 * 3_600_000)]);
+  assert.deepEqual(await run(), ["idea-1 idea-1"]);
+  assert.equal(blockerHeldFromLogText(JSON.stringify(blocker(60_000)), now, 30_000).size, 0);
+  // a blocker-held card is the only open item: the lane is not kicked
+  write([card("idea-1")], [blocker(60_000)]);
+  assert.deepEqual(await run(), []);
 });
 
 test("laneOpenWork (idea-2236): claude-cross skipped while gemini capped via the REAL cap reader, counted when uncapped or unreadable", async () => {
