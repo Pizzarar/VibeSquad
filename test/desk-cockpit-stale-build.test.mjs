@@ -48,8 +48,8 @@ test("older-build notice sits above the cockpit and leaves Overlord chat clear",
       assert.ok(header.y + header.height <= bounds.y, `${width}px: LAN pill must remain clear`);
     }
 
-    await grid.getByText(/No (scheduled|authorized) work in VibeSquad/).waitFor();
-    await grid.getByText("No registered web preview for this project.").waitFor();
+    // L1 cockpit layout (f4fa0a4c) replaced the Promise/Try empty-state panels in the grid with Build flow.
+    await grid.getByText("Build flow").waitFor();
 
     await page.setViewportSize({ width: 640, height: 700 });
     const cdp = await context.newCDPSession(page);
