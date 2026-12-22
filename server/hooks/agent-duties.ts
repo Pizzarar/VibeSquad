@@ -4417,18 +4417,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             risk?.branch || reqLabels["vs.review-branch"] || reqLabels.branch || reqLabels.unit || reviewWriter?.branch || reviewWriter?.tipBranch,
           );
           if (roundBranch) {
-            const roundScope = reviewOverrideScope ?? teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || "", lane: reqLabels.lane || env?.VS_LANE || "" }, cwd);
+            // idea-3172 Sol r2 M3: for a verified agent caller the cap counts FAILs in the caller's own Squad (as the runner
+            // assigns its child), the same Squad a grant is redeemed in; never the request's labels/env, which could name a
+            // Squad with no FAILs and skip the cap (and the redemption + scope stamp) for an unpinned Review.
+            const caller = await reviewCaller?.().catch(() => null);
+            const callerId = caller?.kind === "agent" ? caller.id : "";
+            const callerTeam = caller?.kind === "agent" ? (caller.team ? teamIdOf(caller.team, currentTeams()) : UNASSIGNED_TEAM_ID) : "";
+            const roundScope = callerTeam
+              ? { team: callerTeam }
+              : reviewOverrideScope ?? teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || "", lane: reqLabels.lane || env?.VS_LANE || "" }, cwd);
             const roundTeam = roundScope?.team || UNASSIGNED_TEAM_ID;
             let roundAgents: any[] = [];
             try { roundAgents = await loadAgents(); } catch { /* fail open: still check team log */ }
             const failCount = await countBranchReviewFails(paseoApi, roundTeam, roundBranch, roundAgents, isWorkerBusy, lastReviewTurn, currentTeams());
             if (failCount >= REVIEW_ROUND_CAP) {
               const ref = String(reqLabels[OVERRIDE_AUTH_REF] || reqLabels.overrideRef || reqLabels.overrideDecision || env?.VS_OVERRIDE_AUTH_REF || env?.VS_OVERRIDE_REF || "").trim();
-              const caller = ref ? await reviewCaller?.().catch(() => null) : null;
-              const callerId = caller?.kind === "agent" ? caller.id : "";
               const roundLane = caller?.kind === "agent"
                 ? (caller.overlord ? (String(reqLabels.lane || env?.VS_LANE || "").trim() || caller.lane || "") : (caller.lane || ""))
-                : String(reqLabels.lane || env?.VS_LANE || roundScope?.lane || "").trim();
+                : String(reqLabels.lane || env?.VS_LANE || (roundScope as any)?.lane || "").trim();
               const roundModel = String(admission.model || next.model || "").trim();
               // idea-3172: `grant:<id>` is an owner-minted single-use grant (the Desk's "Grant review override" button). It is
               // bound to caller + lane, expires in 15 min and is consumed atomically here; it never passes a provider/model pin.
@@ -4436,7 +4442,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 // Sol r1 M2: the Squad is the verified caller's own (as the runner assigns it), never the request's labels/env,
                 // and the checked team/lane ride the dispatch (vs.override-team/-lane) so runner/runner.mjs spawnMetaForAgent
                 // refuses the spawn if the caller was reassigned before dispatch.
-                const grantTeam = caller?.kind === "agent" && caller.team ? teamIdOf(caller.team, currentTeams()) : "";
+                const grantTeam = callerTeam && callerTeam !== UNASSIGNED_TEAM_ID ? callerTeam : "";
                 const used = !callerId
                   ? { ok: false as const, reason: "a grant needs a verified agent caller" }
                   : !grantTeam

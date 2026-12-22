@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
@@ -31,8 +31,8 @@ const resetLog = () => writeFileSync(logFile, "");
 let seq = Date.now() - 60_000;
 const nextIso = () => new Date(seq++).toISOString();
 
-function logVerdict({ reviewer, branch, line, profile = "Review - Gemini" }) {
-  appendFileSync(logFile, JSON.stringify({
+function logVerdict({ reviewer, branch, line, profile = "Review - Gemini", file = logFile }) {
+  appendFileSync(file, JSON.stringify({
     ts: nextIso(),
     type: "done",
     agent: reviewer,
@@ -734,6 +734,11 @@ test("Sol r1 M2: redemption uses the caller's verified Squad, not the request's;
   const moved = { ...lead, team: "squad-b" };
   const stale = (req) => ({ ...req, labels: { ...req.labels, team, lane }, env: { ...req.env, VS_TEAM: team, VS_LANE: lane } });
   const { posts, spawnReview } = capRig(t, "unit-grant-moved", moved, { mutate: stale });
+  // The branch is capped in squad-b too (the cap counts in the caller's own Squad, Sol r2 M3).
+  const fileB = join(home, "teams", "squad-b", "log.jsonl");
+  mkdirSync(dirname(fileB), { recursive: true });
+  logVerdict({ reviewer: "rn-b1", branch: "unit-grant-moved", line: "FAIL 1/0/0 ccccccc", file: fileB });
+  logVerdict({ reviewer: "rn-b2", branch: "unit-grant-moved", line: "FAIL 1/0/0 ddddddd", file: fileB });
   const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000077" });
   await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${grant.id}` }), err => {
     assert.equal(err.code, "REVIEW_ROUND_CAP");
@@ -784,4 +789,17 @@ test("Sol r2 M2: a resend whose asker retired since the first (failed) delivery 
   assert.equal(again.status, 409, JSON.stringify(again.body));
   assert.deepEqual(prompts, []);
   assert.deepEqual(liveGrants(), [], "the retired asker's grant is revoked");
+});
+
+test("Sol r2 M3: an unpinned Review naming a decoy Squad in labels/env is still capped by the caller's own Squad's FAILs", async t => {
+  // The caller is verified in `team` (2 FAILs on the branch); its request names squad-b, where the branch has none.
+  const decoy = (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane }, env: { ...req.env, VS_TEAM: "squad-b", VS_LANE: lane } });
+  const { posts, spawnReview } = capRig(t, "unit-grant-decoy", lead, { mutate: decoy });
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  assert.equal(posts.length, 0);
+  // And a grant redeems in the same (verified) Squad the cap counted in, with the scope stamp.
+  const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000079" });
+  await spawnReview({ overrideAuthRef: `grant:${grant.id}` });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].meta.labels["vs.override-team"], team);
 });
