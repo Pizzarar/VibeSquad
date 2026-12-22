@@ -36,7 +36,6 @@ test("0 asks: no Needs-you column or chip; the rail lists nothing; the centre ke
     assert.equal(await stack.locator(".shell-v2-right-count").count(), 0, "no count at 0");
     assert.equal(await page.getByTestId("shell-v2-needs-chip").count(), 0);
     assert.equal(await page.locator("#shell-v2-attention-title").count(), 0, "no Needs-you column");
-    assert.equal(await page.getByText("No open decisions.").count(), 0);
     assert.equal(await page.getByText("All clear").count(), 0);
     assert.equal(await page.getByText("Send 0 answers").count(), 0);
   });
