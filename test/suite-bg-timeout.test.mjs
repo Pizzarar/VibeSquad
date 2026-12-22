@@ -8,43 +8,37 @@ import { suiteBgRefusal, isFullSuiteCommand } from '../runner/drain-hook.mjs';
 
 const bg = (command, extra = {}) => ({ tool_name: 'Bash', tool_input: { command, run_in_background: true, ...extra } });
 
-test('background queue/full suite without a 2h timeout is refused', () => {
-  for (const c of ['npm test -- --queue', 'npm test', 'cd /x && npm test -- --queue', 'npm run test -- --queue 2>&1 | tail -5']) {
+test('background suite shapes without a 2h timeout are refused (raw text, no parsing)', () => {
+  const ps = (command, extra = {}) => ({ tool_name: 'PowerShell', tool_input: { command, run_in_background: true, ...extra } });
+  for (const c of [
+    'npm test -- --queue', 'npm test', 'npm t', 'npm run test', 'pnpm test', 'yarn test', 'node scripts/run-tests.mjs', 'cd /x && npm test -- --queue',
+    'npm run test -- --queue 2>&1 | tail -5', 'cd /x && TMPDIR=~/.cache/u npm test -- --queue > log 2>&1', 'env TMPDIR=/a npm test -- --queue',
+    // Bug128 shapes
+    'cd /x\nnpm test -- --queue', 'TMPDIR="/a" npm test -- --queue', 'npm test -- "--queue"', 'if true; then npm test -- --queue; fi',
+    'timeout 7200 npm test -- --queue', 'sudo npm test -- --queue', 'echo "npm test -- --queue"',
+  ]) {
     assert.match(suiteBgRefusal(bg(c)), /timeout: 7200000/, c);
     assert.match(suiteBgRefusal(bg(c, { timeout: 1800000 })), /7200000/, c);
   }
+  assert.match(suiteBgRefusal(ps('cd C:\\x\nnpm test -- --queue')), /7200000/);
+  assert.match(suiteBgRefusal(ps('$env:TMPDIR="C:\\t"; npm test -- --queue')), /7200000/);
 });
-test('env-assignment prefixes and redirects (Bug126 H1)', () => {
-  const live = 'cd /x && TMPDIR=~/.cache/vs-test-tmp/u npm test -- --queue > log 2>&1';
-  for (const c of [live, 'TMPDIR=/a npm test -- --queue', 'FOO=1 BAR=2 npm test', 'env TMPDIR=/a npm test -- --queue', 'npm test > log 2>&1', 'cd /x && env A=b npm test -- --queue 2>&1 | tail -3']) {
-    assert.match(suiteBgRefusal(bg(c)), /7200000/, c);
-  }
-  assert.match(suiteBgRefusal(bg(live, { timeout: 3600000 })), /7200000/);
-  assert.equal(suiteBgRefusal(bg(live, { timeout: 7200000 })), null);
-  assert.equal(suiteBgRefusal(bg('TMPDIR=/a npm test -- test/a.test.mjs > log 2>&1')), null);
-});
-test('quoted operands are file args (Bug126 M1)', () => {
-  for (const c of ['npm test -- "test/a.test.mjs"', "npm test -- 'test/a.test.mjs'", 'npm test -- "test/with space/a.test.mjs"', 'X=1 npm test -- "test/with space/a.test.mjs" > log 2>&1']) {
+test('targeted runs naming a test file pass', () => {
+  for (const c of ['npm test -- test/a.test.mjs', 'npm test -- "test/with space/a.test.mjs"', "npm test -- 'test/a.test.mjs'", 'TMPDIR=/a npm test -- test/a.test.mjs > log 2>&1', 'node --test test/a.test.mjs', 'npm test -- --queue test/a.test.ts']) {
     assert.equal(suiteBgRefusal(bg(c)), null, c);
   }
+  assert.equal(suiteBgRefusal({ tool_name: 'PowerShell', tool_input: { command: 'npm test -- "test/a.test.mjs"', run_in_background: true } }), null);
 });
-test('PowerShell background npm test is gated too (Bug126 L2)', () => {
-  const ps = (command, extra = {}) => ({ tool_name: 'PowerShell', tool_input: { command, run_in_background: true, ...extra } });
-  assert.match(suiteBgRefusal(ps('npm test -- --queue')), /7200000/);
-  assert.match(suiteBgRefusal(ps('$env:TMPDIR="C:\\t"; npm test -- --queue')), /7200000/);
-  assert.equal(suiteBgRefusal(ps('npm test -- --queue', { timeout: 7200000 })), null);
-  assert.equal(suiteBgRefusal(ps('npm test -- "test/a.test.mjs"')), null);
-});
-test('2h timeout, foreground, targeted files, and other commands pass', () => {
+test('2h timeout, foreground, and unrelated commands pass; errors fail open', () => {
   assert.equal(suiteBgRefusal(bg('npm test -- --queue', { timeout: 7200000 })), null);
   assert.equal(suiteBgRefusal(bg('npm test -- --queue', { timeout: 9000000 })), null);
   assert.equal(suiteBgRefusal({ tool_name: 'Bash', tool_input: { command: 'npm test -- --queue' } }), null);
-  assert.equal(suiteBgRefusal(bg('npm test -- test/a.test.mjs')), null);
   assert.equal(suiteBgRefusal(bg('npm run typecheck')), null);
-  assert.equal(suiteBgRefusal(bg('echo "npm test -- --queue"')), null);
   assert.equal(suiteBgRefusal({ tool_name: 'Read', tool_input: {} }), null);
   assert.equal(suiteBgRefusal(null), null);
-  assert.equal(isFullSuiteCommand('git commit -m "npm test"'), false);
+  assert.equal(isFullSuiteCommand('git commit -m "fix"'), false);
+  const boom = { tool_name: 'Bash', get tool_input() { throw new Error('boom'); } };
+  assert.equal(suiteBgRefusal(boom), null);
 });
 test('hook process: exit 2 with no drain, only --suite-guard; exit 0 with the 2h timeout', () => {
   const run = (input) => spawnSync(process.execPath, [DRAIN_HOOK_SCRIPT, '--suite-guard', '-'], { input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000 });
