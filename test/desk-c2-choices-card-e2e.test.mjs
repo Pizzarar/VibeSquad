@@ -399,8 +399,10 @@ test("L3 e2e: Use all leans skips bare-letter leans ('need a look'); Sent list s
       const id5 = "ny-00000000000000000005";
       await page.waitForSelector(`[data-testid="boring-decision-card-${id5}"]`);
       // idea-1161: 3 sendable leans (2,3,4); the bare "C" lean (no option C) is skipped and counted separately
+      // The batch bar appears once an answer is queued (needs-collapse): hand-stage card 3's lean, then the bar offers the other two.
+      await page.locator('[data-testid="boring-decision-lean-ny-00000000000000000003"]').click();
       const btn = page.locator('[data-testid="boring-decision-stage-leans"]');
-      assert.equal((await btn.textContent())?.trim(), "Use all leans (3)");
+      assert.equal((await btn.textContent())?.trim(), "Use all leans (2)");
       assert.equal((await page.locator('[data-testid="boring-decision-need-look"]').textContent())?.trim(), "1 need a look");
       await btn.click();
       assert.equal(await page.locator('[data-testid="boring-decision-send-btn"]').textContent(), "Send 3 answers");
@@ -555,6 +557,8 @@ test("S2 e2e (idea-1081, idea-1164, idea-1165): rail 8-char code fit, need-a-loo
       assert.deepEqual(railCheck.evTrunc, [], `0 rail events truncated at 1920: ${JSON.stringify(railCheck.evTrunc)}`);
 
       // idea-1164: "2 need a look" is a button; clicks scroll, focus, flash, and cycle through id5 -> id6 -> id5
+      // The bar (with its need-a-look button) exists once an answer is queued: hand-stage card 3's lean first.
+      await page.locator('[data-testid="boring-decision-lean-ny-00000000000000000003"]').click();
       const needBtn = page.locator('[data-testid="boring-decision-need-look"]');
       assert.equal(await needBtn.evaluate((el) => el.tagName), "BUTTON");
       assert.equal((await needBtn.textContent())?.trim(), "2 need a look");

@@ -70,7 +70,7 @@ test("Block D and remaining station icons replace Normal-mode text glyphs at the
     ["src/BoringStationBar.tsx", { home: 1, decide: 1, try: 1, conference: 1, search: 1, projects: 1, more: 1 }],
     ["src/BoringAde.tsx", { "search-chats": 1, split: 2 }],
     ["src/BoringAgentHeader.tsx", { "thumb-up": 1, warn: 1 }],
-    ["src/ShellV2BuildTimelineStrip.tsx", { warn: 1 }],
+    ["src/ShellV2BuildTimelineStrip.tsx", {}], // the build-gates bar (its warn icon) was cut
     ["src/Timeline.tsx", { copy: 1, compact: 1, file: 2, park: 2, subagent: 1 }],
     ["src/BoringInbox.tsx", { "needs-you": 1 }],
     ["src/ShellV2PromiseTrack.tsx", { "promise-track": 1 }],
@@ -84,7 +84,7 @@ test("Block D and remaining station icons replace Normal-mode text glyphs at the
     }
   }
   assert.match(read("src/ShellV2BuildTimelineStrip.tsx"), /<BuildStationIcon kind="broken-link"/);
-  assert.match(read("src/ShellV2CockpitGrid.tsx"), /<BuildStationIcon kind="needs-you"/);
+  // the cockpit grid no longer renders a needs-you BuildStationIcon (build-gates bar cut)
 });
 
 test("Timeline keeps legacy glyphs outside Normal mode while using UtilityIcon in Normal mode", () => {

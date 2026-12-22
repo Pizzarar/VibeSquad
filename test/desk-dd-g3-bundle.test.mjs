@@ -49,7 +49,7 @@ stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
-stub("attentionItems.mjs", "export const formatAge = () => '';");
+stub("attentionItems.mjs", "export const formatAge = () => ''; export const isCountedAttention = (item) => item.kind !== 'finished'; export const withoutChatDecisionMirrors = (items) => items;");
 stub("etTime.mjs", "export const etDateTime = () => '';");
 stub("teams.mjs", "export const isHubLane = () => false;");
 stub("boringLocation.mjs", "export const laneCode = () => ''; export const laneDisplayName = (_t, id) => id;");
@@ -61,6 +61,8 @@ writeFileSync(
   path.join(COMP_DIR, "decisionFilter.mjs"),
   transformSync("decisionFilter.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionFilter.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`),
 );
+writeFileSync(path.join(COMP_DIR, "shellV2RightStackLogic.mjs"), transformSync("shellV2RightStackLogic.ts", readFileSync(path.join(REPO_ROOT, "src", "shellV2RightStackLogic.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(path.join(COMP_DIR, "shellV2CockpitNeeds.mjs"), transformSync("shellV2CockpitNeeds.ts", readFileSync(path.join(REPO_ROOT, "src", "shellV2CockpitNeeds.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`).replace(/from "\.\/(\w+)\.ts"/g, (_m, n) => `from "./${n}.mjs"`));
 writeFileSync(path.join(COMP_DIR, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
 writeFileSync(path.join(COMP_DIR, "CardPayloadLine.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("CardPayloadLine.tsx", readFileSync(path.join(REPO_ROOT, "src", "CardPayloadLine.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 writeFileSync(path.join(COMP_DIR, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(path.join(REPO_ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);

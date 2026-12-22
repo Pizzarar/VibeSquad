@@ -1,12 +1,13 @@
+import { WorkingSignal, LiveProjectState, StatusUnknownState } from "./WorkingSignal";
 import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
-import { useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { ShellV2NeedsChip } from "./shellV2NeedsChip";
 import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header and the Promise track beside the workspace.
 // Flipping it reads and writes one localStorage key.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
-import { TeamEmblem } from "./pixel";
 import { ShellV2StationStrip } from "./ShellV2StationStrip";
 import type { StudioLaneStages } from "./laneStage";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
@@ -14,6 +15,7 @@ import { ShellV2PromiseTrack, usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
+import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import {
   applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
@@ -358,6 +360,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const homeRail = !cockpit && workspace;
   const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
+  // No scheduler snapshot, or the last read failed: the header makes no live "Building" claim (the strip uses the same rule).
+  const statusUnknown = owner && (!feed.status || feed.error);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
   const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
@@ -376,17 +380,13 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
     awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} canOpenLane={canOpenLane} />;
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
+  // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
+  const railNeeds = usePublishedRailNeeds();
+  const decideCount = cockpit
+    ? (railNeeds && railNeeds.projectId === (project?.id ?? null) ? railNeeds.count : project ? attention.counts.get(project.id.toLowerCase()) ?? 0 : attention.total)
+    : attention.total;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
-      {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">
-        {railProject.id.toLowerCase() === "vibesquad"
-          ? <svg viewBox="0 0 8 8" width={20} height={20} shapeRendering="crispEdges">
-              <path fill={railProject.color} d="M0 0h8v8H0z" />
-              <path fill="#12101f" d="M2 2h1v2H2zM5 2h1v2H5z" />
-              <path fill="#f4f0ff" d="M1 5h1v1H1zM6 5h1v1H6zM2 6h4v1H2z" />
-            </svg>
-          : <TeamEmblem name={railProject.name} color={railProject.color} size={24} />}
-      </span>}
       <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
       <span className={cockpit ? "shell-v2-selection-hidden" : "shell-v2-sub"} data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
         {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}`
@@ -394,11 +394,15 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       </span>
       {cockpit && <>
         <span className="shell-v2-sub">Wave {waveNumber ?? "—"}</span>
-        {railProject && <span className="shell-v2-project-state" data-state={railProject.state}>{railProject.state}</span>}
+        {railProject && (statusUnknown
+          ? <StatusUnknownState className="shell-v2-project-state" running={railProject.running} />
+          : <LiveProjectState className="shell-v2-project-state" state={railProject.state} />)}
+        {railProject && !statusUnknown && railProject.state !== "asleep" && <WorkingSignal running={railProject.running} labelled testId="header-working-signal" />}
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-    {attention.canDecide && <ShellV2Decide items={attention.items} count={attention.total}
+    {cockpit && <ShellV2NeedsChip />}
+    {attention.canDecide && !cockpit && <ShellV2Decide items={attention.items} count={decideCount}
       queueOnly={attention.queueOnly} projectId={project?.id} onOpenQueue={id => {
         if (id !== project?.id) onProject(id);
         setDirectionRequested(true);
@@ -439,15 +443,16 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   );
 
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} renderCockpit={(tabs, station) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
-      <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station}
-        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} />}
-        status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
-        onRefresh={() => { pending.refresh(); feed.refresh(); }} />
+      <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station} stationId={stationId}
+        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
+        status={feed.status} error={feed.error} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
+        onRefresh={() => { pending.refresh(); feed.refresh(); }}
+        more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
     </main>
   </>} />;
 

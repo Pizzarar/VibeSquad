@@ -1,0 +1,18 @@
+/* Working signal: a mint dot with a slow ripple (Hypnospace-ish concentric ring), reusing the global boring-run-pulse keyframes. */
+.vs-working-signal { --ws: var(--rail-mint, #3fcf9a); display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--ws); font-size: 11px; font-weight: 700; line-height: 1; }
+html[data-theme="light"] .vs-working-signal, .light .vs-working-signal { --ws: #0b6b4a; }
+.vs-working-signal > i { position: relative; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.vs-working-signal[data-motion="animated"] > i { animation: boring-run-pulse 1.6s ease-in-out infinite; }
+.vs-working-signal[data-motion="animated"] > i::after { content: ""; position: absolute; inset: -1px; border-radius: 50%; border: 1.5px solid currentColor; opacity: 0; animation: vs-working-ripple 1.6s ease-out infinite; }
+.vs-working-offline { --ws: #8a8a99; }
+html[data-theme="light"] .vs-working-offline, .light .vs-working-offline { --ws: #595968; }
+.vs-working-text { white-space: nowrap; }
+.vs-working-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@keyframes vs-working-ripple { 0% { transform: scale(1); opacity: .65; } 100% { transform: scale(2.6); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .vs-working-signal > i, .vs-working-signal > i::after { animation: none !important; }
+}
+.shell-v2-rail-working { position: absolute; top: -3px; left: -3px; padding: 2px; border-radius: 999px; background: var(--rail-canvas, #12101f); }
+.tb-name > .vs-working-signal { margin-right: 6px; }
+.tl-space-meta > .vs-working-signal { margin-left: 4px; }
+.vs-working-label-only { display: block; gap: 0; max-width: 100%; font-size: 10px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

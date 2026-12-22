@@ -29,7 +29,7 @@ test("Shell v2 opens the live Decide sheet from a cold desktop load and restores
     });
     const trigger = page.getByTestId("shell-v2-decide-open");
     await trigger.click();
-    const sheet = page.getByRole("dialog", { name: "Decide", exact: true });
+    const sheet = page.getByRole("dialog", { name: "Needs you", exact: true });
     await sheet.waitFor();
     await sheet.getByRole("region", { name: "Decision feed" }).waitFor();
     assert.equal(await sheet.getByRole("button", { name: "Close", exact: true }).evaluate(el => el === document.activeElement), true);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
+import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
 import { BoringDecisionDesk, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
@@ -18,6 +19,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
   const canDecide = enabled && owner && !readOnly;
   const open = useOpenDecisions();
   const proposals = useProposalCounts();
+  const published = usePublishedExtras();
   const [snapshots, setSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
   const noteOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
     setSnapshots(previous => {
@@ -43,10 +45,16 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
     const askers = new Set(visibleItems.map(item => item.asker?.id ?? item.askerId));
     const unanswered = offers.filter(offer => !offer.answered);
     if (member && unanswered.length) askers.add(member.agent.id);
-    const rows = needsYouRows([view], now).filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
-    const extra = unanswered.length + rows.filter(({ item }) => isCountedAttention(item)).length;
+    const allRows = needsYouRows([view], now);
+    const rows = allRows.filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
+    // The project's count IS its Needs you card list (cockpitNeeds). Blocked and proposal cards are known only for the project on screen;
+    // other projects fall back to the shared proposal count.
+    const onScreen = published?.projectId.toLowerCase() === project;
+    const cards = cockpitNeeds({ decisions: open, projectId: project, offers, offerAgentId: member?.agent.id, attention: allRows, extra: onScreen ? published.extra : [] });
+    const kinds = cockpitNeedKinds(cards);
+    const extra = kinds.offer + kinds.attention;
     if (extra > 0) queueOnly.set(view.team.id, extra);
-    const count = visibleItems.length + (proposals[project] ?? 0) + extra;
+    const count = cards.length + (onScreen ? 0 : proposals[project] ?? 0);
     projects.set(project, { offers, rows });
     counts.set(project, count);
     return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
@@ -71,9 +79,9 @@ export function DirectionQueueSummary({ counts, projectId, onOpen }: {
   if (!target) return null;
   const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
   return <div className="boring-decision-card">
-    <span role="status">{total} {total === 1 ? "item" : "items"} in Direction queue</span>
+    <span role="status">{total} {total === 1 ? "chat-only item" : "chat-only items"}</span>
     <div className="boring-decision-choices">
-      <button type="button" className="btn" onClick={() => onOpen(target)}>Open Direction queue</button>
+      <button type="button" className="btn" onClick={() => onOpen(target)}>Open chat-only items</button>
     </div>
   </div>;
 }
@@ -99,7 +107,20 @@ export function ShellV2DirectionQueue({ queue, onOpen }: {
   if (!canDecide) return <p className="shell-v2-station-empty">The Direction queue is available to the owner with editing enabled.</p>;
 
   return <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded answerInRail
-    attention={<BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow
+    attention={<BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow hideEmpty
       chat={{ offers, render: (offer, agentId) => <DecisionCard agentId={agentId} variant="queue" offer={offer} answerInRail /> }} />}
   />;
+}
+
+/** The Needs-you panel's More body: filters, standing waivers, Live status and Done recently. The cards themselves are the panel's. */
+export function ShellV2NeedsMore({ queue, onOpen }: {
+  queue: ReturnType<typeof useDirectionQueue>;
+  onOpen: (row: NeedsYouRow) => void;
+}) {
+  const { canDecide, views, scope, rows, now } = queue;
+  if (!views.length || !canDecide) return <p className="shell-v2-station-empty">Available to the owner with editing enabled.</p>;
+  return <div data-testid="needs-you-more-body">
+    <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded answerInRail moreOnly />
+    <BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow doneOnly />
+  </div>;
 }

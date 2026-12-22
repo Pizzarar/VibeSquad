@@ -189,7 +189,7 @@ export function InboxChatDecisions({ member, onChange }: {
   return null;
 }
 
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat, doneOnly = false, noDone = false, hideEmpty = false }: { doneOnly?: boolean; noDone?: boolean; hideEmpty?: boolean; views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -262,15 +262,15 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
     );
   };
   return (
-    <section className="boring-needs-you" data-testid="boring-needs-you" aria-label="Needs you">
+    <section className="boring-needs-you" data-testid="boring-needs-you" aria-label={doneOnly ? "Done recently" : "Needs you"}>
       {!chat && overlords.map(({ member }) => <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatDecisions} />)}
-      <div className="boring-section-label boring-needs-head">
+      {!doneOnly && <div className="boring-section-label boring-needs-head">
         <span title={decisionCount === undefined ? "Permissions, errors and stalls. Decisions live in Decisions." : "Permissions, errors, stalls and decisions."}><UtilityIcon kind="needs-you" /> Needs you</span>
         {count > 0 && <span className="badge boring-badge" data-testid="boring-needs-you-count">{count}</span>}
         <kbd className="boring-kbd" title="Open the top NEEDS YOU agent">Ctrl+J</kbd>
-      </div>
+      </div>}
       {err && <div className="boring-needs-err" role="alert">{err}</div>}
-      {count === 0 ? (
+      {doneOnly ? null : count === 0 ? (hideEmpty ? null :
         <>{showVignette && <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />}<p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p></>
       ) : rows.length > 0 && (
         <ul className="boring-needs-rows">
@@ -307,12 +307,12 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
           })}
         </ul>
       )}
-      {!showEveryRow && rows.length > NEEDS_YOU_VISIBLE && (
+      {!doneOnly && !showEveryRow && rows.length > NEEDS_YOU_VISIBLE && (
         <button type="button" className="boring-idle-toggle" data-testid="boring-needs-you-more" aria-expanded={showAll} onClick={() => setShowAll((v) => !v)}>
           {showAll ? "▾ Show fewer" : `▸ ${moreLabel(rows.length - NEEDS_YOU_VISIBLE)}`}
         </button>
       )}
-      {!showAll && <div className="boring-recent-done" data-testid="boring-recent-done">
+      {!showAll && !noDone && <div className="boring-recent-done" data-testid="boring-recent-done">
         <button type="button" className="boring-idle-toggle" data-testid="boring-recent-done-toggle" aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
           {doneOpen ? "▾" : "▸"} {doneLabel(done.length)}
         </button>

@@ -40,5 +40,5 @@ test("Try sends an attributable, idempotent apply through the existing Riff inta
   assert.deepEqual(await sendTryHit(input, request), { cardId: "ib-1", delivered: false });
   await assert.rejects(sendTryHit(input, async () => new Response(null, { status: 403 })), /unavailable in this session/);
   await assert.rejects(sendTryHit(input, async () => new Response(null, { status: 409 })), /no Bugs intake lane/);
-  await assert.rejects(sendTryHit(input, async () => Response.json({ ok: true })), /Pin not sent/);
+  await assert.rejects(sendTryHit(input, async () => Response.json({ ok: true })), /Couldn't confirm the pin was filed/);
 });

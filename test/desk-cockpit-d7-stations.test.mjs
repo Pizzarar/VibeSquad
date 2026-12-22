@@ -47,7 +47,7 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { tim
     });
 
     const strip = page.getByTestId("shell-v2-station-strip");
-    await page.locator(".shell-v2-cockpit-stations summary").click();
+    await page.locator(".shell-v2-cockpit-stations > summary").click();
     await strip.waitFor();
     const panel = page.getByTestId("shell-v2-station-panel");
 
@@ -74,21 +74,22 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { tim
     assert.doesNotMatch(await galleryBody.innerText(), /Moth|Quill|Brick/);
 
     await page.route("**/ui/busts/busts.json", (route) => route.fulfill({ status: 503 }));
-    await page.locator(".shell-v2-cockpit-stations summary").click();
+    await page.locator(".shell-v2-cockpit-stations > summary").click();
     await strip.getByRole("button", { name: "Try", exact: true }).click();
-    await page.locator(".shell-v2-cockpit-stations summary").click();
+    await page.locator(".shell-v2-cockpit-stations > summary").click();
     await galleryTab.click();
     await galleryBody.getByText("Could not load the mascot cast.").waitFor();
     assert.equal(await galleryBody.getByRole("listitem").count(), 0);
 
     // Usage: Live in D-6 frame
-    await page.locator(".shell-v2-cockpit-stations summary").click();
+    await page.locator(".shell-v2-cockpit-stations > summary").click();
     await strip.getByRole("button", { name: "Usage", exact: true }).click();
     await panel.getByText("Live", { exact: true }).waitFor();
 
     // Inbox: Live in D-6 frame
-    await page.locator(".shell-v2-cockpit-stations summary").click();
-    await strip.getByRole("button", { name: "Inbox", exact: true }).click();
+    await page.locator(".shell-v2-cockpit-stations > summary").click();
+    await page.locator("details.shell-v2-station-more > summary").click(); // Inbox lives behind More
+    await page.locator("details.shell-v2-station-more").getByRole("button", { name: "Inbox", exact: true }).click();
     await panel.getByText("Live", { exact: true }).waitFor();
   });
 });

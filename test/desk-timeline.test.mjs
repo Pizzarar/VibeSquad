@@ -36,6 +36,7 @@ async function loadTimelineModule() {
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
+    "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
     "./timelineBoardLogic": new URL("../src/timelineBoardLogic.ts", import.meta.url).href,
     "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
@@ -43,6 +44,7 @@ async function loadTimelineModule() {
     "./teams": moduleUrl("export const countsAsNeedsYou = member => !!member.attention, isHiddenLane = (_team, lane) => lane.hidden === true;"),
     "./userName": moduleUrl("export const useDeviceRole = () => 'owner', useLocalReadOnly = () => false;"),
     "./shellV2Timeline.css": empty,
+    "./WorkingSignal": moduleUrl("export const WorkingSignal = () => null, useRunnerLink = () => 'up';"),
   };
   const rewritten = code.replace(/from "([^"]+)"/g, (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)
     .replace(/import "([^"]+)";/g, (_match, id) => `import ${JSON.stringify(imports[id] ?? import.meta.resolve(id))};`);
@@ -674,6 +676,17 @@ test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, q
     await more.scrollIntoViewIfNeeded();
     assert.ok(await inView(page, more), "the without-details line is visible on screen");
     assert.match(await tile("blocked").innerText(), /4 without details/);
+    // B2: one row of tiles with the Board/Waves toggle in it, no board "Timeline" heading, inspector absent until a chip is clicked.
+    const rowBoxes = await Promise.all(["active", "blocked", "coming"].map(b => tile(b).boundingBox()));
+    const toggleBox = await page.getByTestId("shell-v2-timeline").locator(".tb-counts .tb-viewtoggle").boundingBox();
+    assert.ok(rowBoxes.every(b => Math.abs(b.y - rowBoxes[0].y) < 8) && Math.abs(toggleBox.y - rowBoxes[0].y) < 24, "tiles and the view toggle share one row");
+    assert.equal(await page.getByTestId("shell-v2-timeline").locator(".tb-head, header strong", { hasText: /^Timeline$/ }).count(), 0, "no Timeline heading text inside the board");
+    assert.equal(await board.locator(".tb-detail").count(), 0, "inspector is absent until a row is selected");
+    await board.locator("button.tb-it").first().click();
+    assert.equal(await board.locator(".tb-detail").count(), 1, "inspector opens on row select");
+    assert.equal(await board.locator(".tb-detail").getByRole("button", { name: "Open in Try" }).count(), 1);
+    await board.getByRole("button", { name: "Close details" }).click();
+    assert.equal(await board.locator(".tb-detail").count(), 0);
     // Count tile filter on, then off.
     const lanesBefore = await board.locator(".tb-lane").count();
     await tile("blocked").click();
@@ -687,7 +700,8 @@ test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, q
     const fold = board.locator(".tb-quiet > button");
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     await fold.click();
-    assert.equal(await board.locator(".tb-quiet ul").isVisible(), true);
+    assert.equal(await board.locator(".tb-quiet-list").isVisible(), true);
+    assert.match(await board.locator(".tb-quiet").innerText(), /^\d+ idle lanes? hidden/, "the line reads 'N idle lanes hidden · show/hide'");
     await page.reload();
     await board.waitFor();
     assert.equal(await board.locator(".tb-quiet > button").getAttribute("aria-expanded"), "true");
@@ -790,11 +804,11 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     assert.equal(await empty.board.locator(".tb-notice").count(), 0);
     await empty.board.locator('.tb-tile[data-bucket="coming"]').click();
     assert.match(await empty.board.locator(".tb-empty").innerText(), /Nothing is listed as coming yet/);
-    // Failed first load: the roster's rows still show, counts are marked partial, and the notice says what is missing.
+    // Failed first load: the roster's rows still show, the Active count says "Status unknown", and the notice says what is missing.
     const down = await openBoard(openPage, baseUrl, { routes: boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r) });
     await down.board.locator(".tb-notice").waitFor();
     assert.match(await down.board.locator(".tb-notice").innerText(), /Some work couldn't load\. Active and Blocked counts may be incomplete, and upcoming work may be missing\./);
-    assert.match(await down.board.locator(".tb-tile[data-bucket=\"active\"]").innerText(), /partial/);
+    assert.match(await down.board.locator(".tb-tile[data-bucket=\"active\"]").innerText(), /Status unknown/);
     assert.equal(await down.board.locator('.tb-tile[data-bucket="coming"] b').innerText(), "—", "Coming has nothing to show and its feed is down: a dash, not 0");
     assert.ok(await down.board.locator(".tb-lane").count() > 0, "the roster's rows still show");
     assert.equal(await down.board.getByTestId("timeline-coming-empty").count(), 0);
@@ -1033,6 +1047,7 @@ test("R6: Exploring lists Needs you, then Running, then passive rows; +N more is
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1440, height: 900 } }, initScript: boardInit(), routeHandlers: routes, defaultTimeout: 8000 });
+    await page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
     const list = page.getByRole("region", { name: "Exploring" });
     const more = list.getByRole("button", { name: /^\+\d+ more$/ });
     await more.waitFor();
@@ -1154,6 +1169,7 @@ test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: 
     await com.page.screenshot({ path: out("coming-filter-840-light.png"), animations: "disabled" });
     const ex = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" }, initScript: boardInit(), routeHandlers: expRoutes, defaultTimeout: 8000 });
+    await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
     await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^\+\d+ more$/ }).waitFor();
     await ex.page.screenshot({ path: out("exploring-overflow-1440-dark.png"), animations: "disabled" });
     const f = await openBoard(openPage, baseUrl, { routes: down, viewport: { width: 1440, height: 900 }, theme: "dark" });

@@ -309,7 +309,9 @@ for (const cfg of [
       assert.equal(await chip.getAttribute("title"), "@import, @ux, @core-2");
       assert.equal(await page.locator(`[data-testid="boring-decision-asked-by-${fixtureIds.desk1}"]`).count(), 0);
 
-      // 2. Note box sits beside Send with matching control geometry and zero bar overflow.
+      // 2. The batch bar only exists once an answer is queued (needs-collapse): stage capHead's lean first. Note box sits beside Send with matching control geometry and zero bar overflow.
+      assert.equal(await page.locator('[data-testid="boring-decision-bar"]').count(), 0, "no bar before an answer is queued");
+      await page.locator(`[data-testid="boring-decision-lean-${fixtureIds.capHead}"]`).click();
       const noteInput = page.locator('[data-testid="boring-decision-note-input"]');
       const sendBtn = page.locator('[data-testid="boring-decision-send-btn"]');
       assert.equal(await noteInput.getAttribute("placeholder"), "Note to all…");
@@ -337,7 +339,6 @@ for (const cfg of [
 
       // 3. Stage 1 answer + note -> "Send 1 answer + note", then stage 3 more -> "Send 4 answers + note".
       const sharedNote = "Hold merges until CI smoke is green";
-      await page.locator(`[data-testid="boring-decision-lean-${fixtureIds.capHead}"]`).click();
       assert.equal(await sendBtn.textContent(), "Send 1 answer");
       await noteInput.fill(sharedNote);
       assert.equal(await sendBtn.textContent(), "Send 1 answer + note");

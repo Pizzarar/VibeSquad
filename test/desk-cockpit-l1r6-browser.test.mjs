@@ -87,10 +87,35 @@ test("L1 r6: long answers with 12 decisions, reply beside options, Retry keeps t
           for (let i = 0; i < await buttons.count(); i++) assert.ok(await fullyVisible(page, buttons.nth(i)), `${url} ${scheme}: answer ${i} fully visible`);
           const none = page.locator('[data-need-id="ny-long"] .boring-decision-choice.is-not');
           for (let i = 0; i < await none.count(); i++) assert.ok(await fullyVisible(page, none.nth(i)), "None of these fully visible");
-          assert.equal(await listBox(page).evaluate(e => e.scrollTop), await listBox(page).evaluate(e => e.scrollTop));
+          // The open row's title sits at the list's top edge (scrollRowIntoList), so its first action is in view without scrolling the list further.
+          const rowTop = await page.locator('[data-need-id="ny-long"] .shell-v2-right-fold').boundingBox(), listTop = await listBox(page).boundingBox();
+          assert.ok(rowTop.y - listTop.y >= -1 && rowTop.y - listTop.y <= 20, `${url} ${scheme}: open row title at the list top (${rowTop.y} vs ${listTop.y})`);
           await page.close();
         }
       }
+    });
+
+    await t.test("4b: dragged to 260px at 1280x800 the long answers and None of these stay fully visible", async () => {
+      const page = await open(openPage, baseUrl, { items: twelve(), viewport: { width: 1280, height: 800 } });
+      await page.addStyleTag({ content: ".shell-v2-cockpit-grid { --cockpit-chat-width: 260px !important; }" });
+      await page.locator('[data-need-id="ny-long"]').waitFor();
+      await reveal(page, "ny-long");
+      await page.waitForTimeout(400);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/rail-260-1280x800.png` });
+      assert.ok(Math.abs((await railBox(page)).width - 260) <= 2, "rail is 260px wide");
+      // Header h2 at 260px: the count stays inside the header (the scope gives way first), clear of Expand.
+      const head = await page.evaluate(() => {
+        const header = document.querySelector('section[aria-label="Needs you"] > header'), box = node => node?.getBoundingClientRect();
+        const count = box(header.querySelector(".shell-v2-right-count")), expand = box(header.querySelector(".shell-v2-right-expand")), h = box(header);
+        return { count, expand, h, overflow: header.scrollWidth > header.clientWidth + 1 };
+      });
+      assert.ok(head.count && head.count.width > 0 && (head.count.right <= head.expand.left + 1 || head.count.bottom <= head.expand.top + 1) && head.count.right <= head.h.right && head.count.left >= head.h.left, `count visible in header: ${JSON.stringify(head)}`);
+      assert.equal(head.overflow, false, "header does not overflow at 260px");
+      const buttons = page.locator('[data-need-id="ny-long"] .boring-decision-choice');
+      assert.ok(await buttons.count() >= 4);
+      for (let i = 0; i < await buttons.count(); i++) assert.ok(await fullyVisible(page, buttons.nth(i)), `answer ${i} fully visible at 260px`);
+      const none = page.locator('[data-need-id="ny-long"] .boring-decision-choice.is-not');
+      for (let i = 0; i < await none.count(); i++) assert.ok(await fullyVisible(page, none.nth(i)), "None of these fully visible at 260px");
     });
 
     await t.test("1: with three folded decisions the transcript keeps its 180px floor at 1440x900, titles keep two lines (half-rail with two decisions: l1-columns test)", async () => {
@@ -133,14 +158,31 @@ test("L1 r6: long answers with 12 decisions, reply beside options, Retry keeps t
       await send.click();
       await page.waitForTimeout(400);
       assert.equal(bodies.length, 1);
-      assert.deepEqual(JSON.parse(JSON.stringify(bodies[0])).answers?.[0] ?? bodies[0], bodies[0].answers?.[0] ?? bodies[0]);
-      assert.ok(JSON.stringify(bodies[0]).includes('"reply"') && JSON.stringify(bodies[0]).includes("Cinder"), JSON.stringify(bodies[0]));
+      const sent = bodies[0].answers?.[0] ?? bodies[0];
+      assert.equal(sent.id, "ny-opts", JSON.stringify(bodies[0]));
+      assert.equal(sent.choice, "reply", JSON.stringify(bodies[0]));
+      assert.equal(sent.text, "Cinder", JSON.stringify(bodies[0]));
     });
 
     await t.test("2 null path: a yes/no decision with options gets no reply box", async () => {
       const page = await open(openPage, baseUrl, { items: [deskItem("ny-yn", "Ship tonight?")], viewport: { width: 1440, height: 900 } });
       await page.locator('[data-need-id="ny-yn"] .boring-decision-choice').first().waitFor();
       assert.equal(await page.getByRole("textbox", { name: /Ship tonight/ }).count(), 0);
+    });
+
+    await t.test("C1: a yes/no without a lean has no textarea; an owner-action row has its own control, not an Open Decision Desk link", async () => {
+      const yn = { ...deskItem("ny-yn2", "Ship it without a lean?"), lean: "", alts: [] };
+      const action = { ...deskItem("ny-act", "Delete the stale scratch directories"), kind: "action", lean: "", alts: [],
+        action: { verb: "sweep-apply", args: { project: "vibesquad" } } };
+      const page = await open(openPage, baseUrl, { items: [yn, action], viewport: { width: 1440, height: 900 } });
+      await page.locator('[data-need-id="ny-act"]').waitFor();
+      await reveal(page, "ny-yn2");
+      await page.waitForTimeout(300);
+      assert.equal(await page.getByRole("textbox", { name: /Ship it without a lean/ }).count(), 0, "no textarea for a yes/no");
+      await reveal(page, "ny-act");
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator('[data-need-id="ny-act"] a[href="?view=decisions"]').count(), 0, "no link out for an action row");
+      assert.ok(await page.locator('[data-need-id="ny-act"] button:not(.shell-v2-right-fold)').count() > 0, "action row carries its own controls");
     });
 
     await t.test("3: Retry during a Bugs hits peek does not overwrite the owner's closed choice", async () => {

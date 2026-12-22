@@ -77,6 +77,24 @@ export const fetchRunnerStatus = (): Promise<RunnerStatus | null> =>
     return s;
   }, () => null);
 
+/**
+ * THE single source of truth for "runner confirmed". Set only by the backend's own `connected` / `disconnected` stream events
+ * (its roster check) and cleared by stream error / watchdog. A stream open, a cached roster or a last-known count never set it.
+ */
+export type RunnerLinkState = "unknown" | "up" | "down";
+let runnerLink: RunnerLinkState = "unknown";
+const linkListeners = new Set<() => void>();
+export const getRunnerLink = (): RunnerLinkState => runnerLink;
+export const onRunnerLinkChange = (l: () => void): (() => void) => (linkListeners.add(l), () => void linkListeners.delete(l));
+function setRunnerLink(up: boolean, onConnection?: (connected: boolean) => void): void {
+  const next: RunnerLinkState = up ? "up" : "down";
+  if (next !== runnerLink) {
+    runnerLink = next;
+    for (const l of [...linkListeners]) l();
+  }
+  onConnection?.(up);
+}
+
 const statusListeners = new Set<() => void>();
 /** Fires when a /status probe changed the runner status, so stores that derive UI from getRunnerStatus() can re-render. */
 export const onRunnerStatusChange = (l: () => void): void => void statusListeners.add(l);
@@ -343,10 +361,19 @@ export function overlayRoster(agents: PaseoAgent[], now = Date.now()): PaseoAgen
  * every reconnect starts with a fresh roster, which also tells open timelines to refetch.
  */
 export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: string[], snapshot: boolean) => void, onConnection?: (connected: boolean) => void): void {
-  fetchRunnerStatus()
+  let statusBackoff = RECONNECT_MIN_MS;
+  const boot = (): void => {
+    fetchRunnerStatus()
     .then((s) => {
       resolveStatusLoaded();
-      if (!s || !s.enabled || typeof EventSource === "undefined") return; // runner off: stay inert for this page load
+      if (!s) {
+        // A transient first /status failure must not leave the bridge dead until a reload: retry with backoff.
+        const t = setTimeout(boot, statusBackoff);
+        statusBackoff = Math.min(statusBackoff * 2, RECONNECT_MAX_MS);
+        (t as { unref?: () => void }).unref?.();
+        return;
+      }
+      if (!s.enabled || typeof EventSource === "undefined") return; // runner off: stay inert for this page load
       const roster = new Map<string, PaseoAgent>();
       let es: EventSource | null = null;
       let backoff = RECONNECT_MIN_MS;
@@ -371,7 +398,7 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
         watchdog = setTimeout(() => {
           watchdog = null;
           es?.close?.();
-          onConnection?.(false);
+          setRunnerLink(false, onConnection);
           scheduleRetry();
         }, WATCHDOG_MS);
         (watchdog as { unref?: () => void }).unref?.(); // never keeps a Node process (tests, SSR) alive
@@ -387,13 +414,13 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
         cur.onopen = () => {
           backoff = RECONNECT_MIN_MS;
           touch();
-          onConnection?.(true);
+          // The HTTP stream opening is not runner confirmation: only the backend's "connected" event (after its roster check) sets the link up.
           notifyTimeline(undefined, true); // reconnect: anything emitted while the stream was down is lost
           notifyCommitmentChange();
         };
         cur.onerror = () => {
           if (es !== cur) return;
-          onConnection?.(false);
+          setRunnerLink(false, onConnection);
           if (cur.readyState === 2) scheduleRetry();
         };
         cur.onmessage = (m) => {
@@ -422,9 +449,9 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
         if (ev.kind === "tester-thread") return notifyTimeline();
         // Runner unreachable: the server says "disconnected" instead of an (empty) roster, so keep every agent we have.
         if (ev.kind === "disconnected" || ev.kind === "connected") batch.flush();
-        if (ev.kind === "disconnected") return onConnection?.(false);
+        if (ev.kind === "disconnected") return setRunnerLink(false, onConnection);
         if (ev.kind === "connected") {
-          onConnection?.(true);
+          setRunnerLink(true, onConnection);
           notifyCommitmentChange();
           return notifyTimeline(undefined, true);
         }
@@ -442,4 +469,6 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
       connect();
     })
     .catch(() => resolveStatusLoaded());
+  };
+  boot();
 }

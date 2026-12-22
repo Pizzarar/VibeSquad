@@ -355,13 +355,14 @@ for (const cfg of [
         assert.ok(!(await lean1.getAttribute("class")).includes("selected"), "unstaged lean is not selected");
         assert.equal(await lean1.evaluate((el) => getComputedStyle(el).borderTopStyle), "dashed", "unstaged lean has a dashed border");
         assert.match(await lean1.textContent(), /Lean/, "LEAN tag stays");
-        assert.equal(await page.locator('[data-testid="boring-decision-send-btn"]').isDisabled(), true, "Send 0 answers while nothing is staged");
-        assert.match(await page.locator(".boring-decision-bar-status").textContent(), /6 leans not included/);
-        assert.equal(await page.locator('[data-testid="boring-decision-stage-leans"]').textContent(), "Use all leans (6)");
+        assert.equal(await page.locator('[data-testid="boring-decision-bar"]').count(), 0, "the batch box is not shown while nothing is staged (needs-collapse rule)");
         await lean1.click();
         assert.equal(await lean1.getAttribute("aria-pressed"), "true", "tapped lean is pressed");
+        assert.match(await page.locator(".boring-decision-bar-status").textContent(), /1 ready to send · 5 leans not included/, "the box appears once an answer is queued and says what is not included");
+        assert.equal(await page.locator('[data-testid="boring-decision-stage-leans"]').textContent(), "Use all leans (5)");
         await lean1.click();
         assert.equal(await lean1.getAttribute("aria-pressed"), "false", "tapping again unstages it");
+        assert.equal(await page.locator('[data-testid="boring-decision-bar"]').count(), 0, "unstaging the only answer hides the box again");
 
         // 3. Flip 2 leans + answer 1 -> Send 3 answers
         await page.locator('[data-testid="boring-decision-not-ny-00000000000000000001"]').click();
@@ -459,7 +460,9 @@ test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision ca
     assert.ok(m && Number(m[1]) >= 20, `at least 20 idle lanes are folded (got ${m?.[0]})`);
     const geo = await page.evaluate(() => {
       const strip = document.querySelector('[data-testid="boring-decision-strip"]').getBoundingClientRect();
-      const bar = document.querySelector('[data-testid="boring-decision-bar"]').getBoundingClientRect();
+      // The batch box only exists once an answer is queued (needs-collapse rule): with none, the fold is the viewport bottom.
+      const barEl = document.querySelector('[data-testid="boring-decision-bar"]');
+      const bar = barEl ? barEl.getBoundingClientRect() : { top: innerHeight, bottom: innerHeight };
       const cards = [...document.querySelectorAll(".boring-decision-card")].map((c) => c.getBoundingClientRect());
       return { stripBottom: strip.bottom, barTop: bar.top, innerHeight, above: cards.filter((r) => r.top >= 0 && r.bottom <= bar.top).length };
     });
@@ -600,7 +603,9 @@ for (const cfg of [
         const off = offEl.getBoundingClientRect();
         const strip = stripEl.getBoundingClientRect();
         const fade = fadeEl ? fadeEl.getBoundingClientRect() : { height: 0 };
-        const bar = document.querySelector('[data-testid="boring-decision-bar"]').getBoundingClientRect();
+        // The batch box only exists once an answer is queued (needs-collapse rule): with none, the fold is the viewport bottom.
+      const barEl = document.querySelector('[data-testid="boring-decision-bar"]');
+      const bar = barEl ? barEl.getBoundingClientRect() : { top: innerHeight, bottom: innerHeight };
         const cards = [...document.querySelectorAll(".boring-decision-card")].map((c) => c.getBoundingClientRect());
         const eventSpans = [...document.querySelectorAll(".boring-decision-strip-event > span:last-child")].map((el) => ({
           text: el.textContent || "",

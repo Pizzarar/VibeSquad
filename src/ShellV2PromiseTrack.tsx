@@ -203,7 +203,8 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
   }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));
 }
 
-export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, canOpenLane }: {
+export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, canOpenLane, exploringExpanded = false }: {
+  exploringExpanded?: boolean;
   owner: boolean;
   project: { id: string; name: string } | null;
   pending: ReturnType<typeof usePendingPromises>;
@@ -223,6 +224,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const [exploringOpen, setExploringOpen] = useState(false);
+  const [exploringShown, setExploringShown] = useState(exploringExpanded);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const { hasScheduledWork, showSlots } = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
@@ -245,7 +247,10 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   // A lane the registry marks removed or hidden never returns through stale stage data. Lanes the registry doesn't know stay.
   const laneGone = ({ projectId, laneId }: { projectId: string; laneId: string }) => {
     const team = views.find(view => view.team.id.toLowerCase() === projectId.toLowerCase())?.team;
-    const definition = team?.lanes.find(item => item.id.toLowerCase() === laneId.toLowerCase());
+    // A stage row under an old alias of a removed or hidden lane is gone too.
+    const needle = laneId.toLowerCase();
+    const definition = team?.lanes.find(item => item.id.toLowerCase() === needle)
+      ?? team?.lanes.find(item => item.aliases?.some(alias => alias.toLowerCase() === needle));
     return !!team && !!definition && (definition.state === "removed" || isHiddenLane(team, definition));
   };
   const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations,
@@ -378,19 +383,20 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       })}
     </ol>}
     {exploring.length > 0 && <section className="shell-v2-exploring" aria-labelledby={exploringTitle}>
-      <h3 id={exploringTitle}>Exploring</h3>
-      <ul>
+      <h3 id={exploringTitle}><button type="button" className="shell-v2-exploring-head" aria-expanded={exploringShown}
+        onClick={() => setExploringShown(open => !open)}>Exploring · {exploring.length} <span aria-hidden="true">{exploringShown ? "▾" : "▸"}</span></button></h3>
+      {exploringShown && <ul>
         {visibleExploring.map(({ projectId, laneId, stage, state }) => {
           const key = exploringLaneKey(projectId, laneId);
           const name = laneLabel(projectId, laneId);
           const code = `@${laneId}`;
           const location = project ? code : `${code} · ${projectLabel?.(projectId) ?? projectId}`;
-          const title = `${name} · ${location} · ${explorationStages[stage]} · ${state}`;
+          const title = `${name} · ${location}${stage === "unknown" ? "" : ` · ${explorationStages[stage]}`} · ${state}`;
           const card = <>
             <span className="shell-v2-exploring-glyph" aria-hidden={state === "Exploring"}
               aria-label={state === "Exploring" ? undefined : state} role="img" />
             <span className="shell-v2-exploring-label"><b>{name}</b><small>{location}</small></span>
-            <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>
+            {stage !== "unknown" && <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>}
           </>;
           return <li key={key}>
             <button type="button" className="shell-v2-exploring-card" data-state={state}
@@ -403,7 +409,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
         {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">
           <button type="button" aria-expanded={exploringOpen} onClick={() => setExploringOpen(open => !open)}>
             {exploringOpen ? "Show fewer" : `+${exploring.length - EXPLORING_VISIBLE} more`}</button></li>}
-      </ul>
+      </ul>}
     </section>}
     {showFooter && <footer className="shell-v2-track-spend">
       {hasTodayData && <>

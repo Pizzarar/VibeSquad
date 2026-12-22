@@ -140,7 +140,19 @@ test("rendered Decide surfaces agree: rail badge equals the Decide queue, Direct
     // Open the project cockpit: Direction (this project's subset) never exceeds the portfolio total.
     await rail.locator("[data-rail-project]").first().click();
     await page.getByTestId("shell-v2-right-stack").waitFor({ timeout: 15_000 });
-    assert.equal(await badge(), total, "rail badge unchanged after selecting a project");
+    // B1: the project cockpit rail has no Decide link; per-project badges stay within the portfolio total.
+    assert.equal(await rail.getByRole("link", { name: /^Decide/ }).count(), 0, "cockpit rail has no Decide link");
+    const badges = await rail.locator(".shell-v2-rail-badge").allTextContents();
+    assert.ok(badges.reduce((sum, text) => sum + Number(text), 0) <= total, "project badges are within the Decide queue count");
+    // Cockpit rail: round initials badges, one Settings in the whole page, the gear is the last rail control.
+    const initialsText = await rail.locator('[data-testid="rail-initials"]').allTextContents();
+    assert.ok(initialsText.length > 0 && initialsText.every(text => /^\p{L}{1,2}$|^\p{N}/u.test(text.trim())), `badges render initials: ${initialsText}`);
+    assert.equal(await page.getByRole("button", { name: "Settings", exact: true }).count(), 1, "exactly one Settings in the cockpit DOM");
+    const gear = rail.getByRole("button", { name: "Settings", exact: true });
+    assert.equal(await gear.evaluate(el => {
+      const controls = [...el.closest("nav").querySelectorAll("button, summary, a[href]")].filter(c => c.offsetParent !== null);
+      return controls.at(-1) === el;
+    }), true, "the gear is the last control in the rail");
     const direction = page.locator(".shell-v2-decide-count");
     if (await direction.count()) {
       const subset = parseInt(await direction.first().innerText(), 10);

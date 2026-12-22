@@ -31,6 +31,7 @@ import { settingsPaletteItems, useKeyBindings } from "./prefs";
 import { FIXED_SHORTCUTS, KEY_COMMANDS, bindingLabel, comboFromEvent, firesWhileTyping, resolveCommand, type Bindings, type KeyScope } from "./keymap";
 import { openInFiles, QuickOpen, type NavAgent } from "./QuickOpen";
 import { FindInFiles } from "./FindInFiles";
+import { prefillOverlordChat } from "./prefillOverlordChat";
 import { bulkStopTargets, deleteGuard, getOpRequest, hardDeleteAgent, reloadAgent, requestAgentOp, runningCwds, stopAgents, subscribeOpRequest } from "./paseoAgentOps";
 
 // ---- pure helpers (mirrored in test/ade-batch-g.test.mjs) ---------------------------------
@@ -1203,6 +1204,7 @@ export function CommandPaletteHost(props: {
       setFeedback({ error: true, text: "No live recipient for this object." });
       return;
     }
+    // F13: where One Chat is on screen (fold flag on), an ask drafts into the project's One Chat and opens it.
     const draft = currentDraft();
     if (route.kind === "send" && draft) {
       setMode(null);
@@ -1211,6 +1213,14 @@ export function CommandPaletteHost(props: {
         history.pushState(null, "", `${location.pathname}${serializeUrlState({ team: draft.projectId, agent: null }, location.search)}${location.hash}`);
         window.dispatchEvent(new PopStateEvent("popstate"));
       });
+      return;
+    }
+    // Cockpit guard: with the fold on but no One Chat mounted yet, the cockpit still never sends from the palette, it only stages a draft.
+    // The draft store is keyed by agent. The F13 "off" flag is the explicit opt-out back to direct send, and non-cockpit pages keep sending on Enter.
+    if (route.kind === "send" && paletteFoldOn() && document.querySelector(".shell-v2-cockpit-grid")) {
+      prefillOverlordChat(route.agentId, route.text);
+      setQ("");
+      setFeedback({ text: `Added to the ${route.recipientName} chat draft. Nothing was sent.` });
       return;
     }
     const openSession = session.current;
