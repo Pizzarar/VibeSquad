@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { acquireBrowserSlot, browserSlotCount, DEFAULT_BROWSER_SLOTS } from "../scripts/ui-overlap/browser-slots.mjs";
+import { acquireBrowserSlot, browserSlotCount, browserSlotsDir, DEFAULT_BROWSER_SLOTS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const mk = () => fs.mkdtempSync(path.join(os.tmpdir(), "vs-slots-"));
 
@@ -87,4 +87,30 @@ test("withBrowserSession releases its slot on launch throw and on body throw", a
   } finally {
     for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
+});
+
+test("browserSlotsDir: default is the shared account-home dir; only VS_BROWSER_SLOTS_DIR overrides", () => {
+  const opts = { platform: "linux", home: "/home/acct" };
+  assert.equal(browserSlotsDir({}, opts), "/home/acct/.cache/vibesquad-test-lock/browser-slots");
+  assert.equal(browserSlotsDir({ VIBESQUAD_TEST_LOCK_DIR: "/hermetic/x" }, opts), "/home/acct/.cache/vibesquad-test-lock/browser-slots");
+  assert.equal(
+    browserSlotsDir({ LOCALAPPDATA: "C:\\Users\\a\\AppData\\Local", VIBESQUAD_TEST_LOCK_DIR: "D:\\h" }, { platform: "win32", home: "C:\\Users\\a" }),
+    "C:\\Users\\a\\AppData\\Local\\vibesquad-test-lock/browser-slots".replace("/", path.sep),
+  );
+  assert.equal(browserSlotsDir({ VS_BROWSER_SLOTS_DIR: "/custom", VIBESQUAD_TEST_LOCK_DIR: "/h" }, opts), "/custom");
+});
+
+test("browserSlotsDir: two hermetic test processes resolve the same slots dir", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const root = path.resolve(import.meta.dirname, "..");
+  const code = 'import("./scripts/ui-overlap/browser-slots.mjs").then(m=>console.log(JSON.stringify({d:m.browserSlotsDir(),l:process.env.VIBESQUAD_TEST_LOCK_DIR})))';
+  const run = () => {
+    const env = { ...process.env };
+    delete env.VIBESQUAD_TEST_LOCK_DIR; delete env.VS_BROWSER_SLOTS_DIR; delete env.VIBESQUAD_HOME; delete env.VIBESQUAD_RUNTIME_DIR;
+    return JSON.parse(execFileSync(process.execPath, ["--import", "./test/setup/hermetic.mjs", "-e", code], { cwd: root, env, encoding: "utf8" }).trim().split("\n").pop());
+  };
+  const a = run(), b = run();
+  assert.notEqual(a.l, b.l, "hermetic preload gives each process its own lock dir");
+  assert.equal(a.d, b.d);
+  assert.ok(!a.d.startsWith(a.l));
 });

@@ -33,10 +33,15 @@ export function browserSlotCount(env = process.env) {
   return n >= 1 ? n : DEFAULT_BROWSER_SLOTS;
 }
 
-export function browserSlotsDir(env = process.env) {
+/**
+ * VS_BROWSER_SLOTS_DIR is the only override. The default ignores VIBESQUAD_TEST_LOCK_DIR: the hermetic preload gives every
+ * test process its own, which would split the machine-wide cap into one dir per file.
+ */
+export function browserSlotsDir(env = process.env, opts) {
   const o = String(env.VS_BROWSER_SLOTS_DIR ?? "").trim();
   if (o) return o;
-  return path.join(testLockDir(env), "browser-slots");
+  const { VIBESQUAD_TEST_LOCK_DIR: _ignored, ...rest } = env;
+  return path.join(testLockDir(rest, opts), "browser-slots");
 }
 
 /** Remove the slot file only if it is still ours: pid AND token match (a reaped holder must not free the reaper's slot). */
