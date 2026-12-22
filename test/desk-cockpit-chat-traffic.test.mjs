@@ -35,7 +35,7 @@ test("timeline preserves server ping provenance on owner-priority inputs", () =>
 
 test("Council guest cards stay in the thread when their adjacent row is folded", async () => {
   const timeline = await readFile(new URL("../src/Timeline.tsx", import.meta.url), "utf8");
-  assert.match(timeline, /shown\.flatMap\(\(e, i\) => \[\s*\.\.\.\(guestSlots\.before\[i\] \?\? \[\]\)\.map.*CouncilGuestCard.*\n\s*\.\.\.\(agentTrafficRows\.has\(i\) \? \[\] : \[renderShownRow\(e, i\)\]\)/);
+  assert.match(timeline, /shown\.flatMap\(\(e, i\) => \[\s*\.\.\.\(guestSlots\.before\[i\] \?\? \[\]\)\.map.*CouncilGuestCard.*\n(?:\s*\.\.\.\(receiptSlots\.before\[i\] \?\? \[\]\)\.map.*\n)?\s*\.\.\.\(agentTrafficRows\.has\(i\) \? \[\] : \[renderShownRow\(e, i\)\]\)/);
 });
 
 test("compact Overlord chat folds inputs by sender and structured runtime markers", {

@@ -452,6 +452,7 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
+.one-chat-receipt-latest { margin-block-start: 2px; }
 .one-chat-receipt[data-tone="err"] { color: var(--st-err); }
 .one-chat-receipt > time { opacity: 0.7; margin-inline-end: 4px; font-variant-numeric: tabular-nums; }
 .one-chat-receipt > time::after { content: " · system"; }
