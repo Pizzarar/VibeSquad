@@ -4,7 +4,7 @@ import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 // C1 fix r3 (@desk-redesign): palette never posts in the cockpit (any recipient), embedded Direction is not a second Needs you surface,
-// full option text readable on keyboard focus, "All projects" never truncates. Helpers copied from desk-c1-fix-r1-browser.
+// full option text readable on keyboard focus, the needs-you-elsewhere Decision Desk link never truncates. Helpers copied from desk-c1-fix-r1-browser.
 // (r1 header): Decide reveals the rail at every layout (M1), header count = rail count (M2), Direction does not run owner
 // actions (M3), palette draft routing is cockpit only (M4), the rail keeps owner-action outcomes (M5), reply box in view at 1280x800 (L1).
 const pw = resolvePlaywright({ npx: false });
@@ -82,12 +82,12 @@ test("C1 fix r3", { skip, timeout: 280_000 }, async t => {
       assert.equal(await page.getByTestId("boring-decision-send-btn").count(), 0, "no batch Send");
     });
 
-    await t.test("O1/A1: at 1280x800 a focused long option shows in full, and All projects is not truncated", async () => {
+    await t.test("O1/A1: at 1280x800 a focused long option shows in full, and the Decision Desk link is not truncated", async () => {
       const long = ["Approve the whole stack and let the release lane merge every slice tonight without waiting for review",
         "Re-slice s0 into smaller reviewable pieces and hold the rest until the owner has looked at each one in turn",
         "Hold everything until the Monday sync and ask the Hub to collect the open questions from every lane first"];
       const open1 = item("ny-reply", "Which name should the release carry across every lane?", { kind: "answer", lean: long[0], alts: long.map(o => `${o}. ${o}.`) });
-      const page = await open(openPage, baseUrl, { state: { items: [open1] }, viewport: { width: 1280, height: 800 } });
+      const page = await open(openPage, baseUrl, { state: { items: [open1, item("ny-elsewhere", "An ask in another project", { squad: "other" })] }, viewport: { width: 1280, height: 800 } });
       await page.locator('[data-need-id="ny-reply"]').waitFor();
       await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:rail-reveal-need", { detail: { id: "ny-reply", n: 1 } })));
       const choices = page.locator('[data-need-id="ny-reply"] .boring-decision-choice');
@@ -98,8 +98,9 @@ test("C1 fix r3", { skip, timeout: 280_000 }, async t => {
       const full = await choice.evaluate(el => ({ h: el.getBoundingClientRect().height, clamp: getComputedStyle(el).webkitLineClamp, text: el.textContent }));
       assert.ok(full.h > folded + 4, `focused option grows past its three-line clamp (${folded} -> ${full.h})`);
       assert.equal(full.clamp, "none", "no line clamp on focus");
-      const link = page.locator('section[aria-label="Needs you"] > header > button', { hasText: "All projects" });
-      assert.ok(await link.evaluate(el => el.scrollWidth <= el.clientWidth), "All projects label is not truncated");
+      const link = page.getByTestId("needs-you-elsewhere").getByRole("link");
+      await link.waitFor();
+      assert.ok(await link.evaluate(el => el.scrollWidth <= el.clientWidth), "the Decision Desk link is not truncated");
     });
   });
 });

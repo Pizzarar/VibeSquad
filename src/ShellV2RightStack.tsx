@@ -622,7 +622,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project" + extraTip + ". This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project" + extraTip + ". The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects" + extraTip + ". The Decide screen also counts agent alerts."}>{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you{decisionCount > 0 && <span className="shell-v2-right-count" title={"The portfolio Decide total: " + listed + " listed here" + extraTip + (moreElsewhere > 0 ? ", plus " + moreElsewhere + " more in other lanes and projects (see the Decision Desk link below)" : "") + "." + (hubFallback ? " This project has no Overlord, so open asks in the hub chat shown here are not counted." : "")}>{decisionCount}</span>}
             </button></h2>
             {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
               onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}

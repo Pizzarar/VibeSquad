@@ -126,9 +126,9 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
         await card.waitFor();
         if (await card.locator(".shell-v2-right-fold").getAttribute("aria-expanded") !== "true") await card.locator(".shell-v2-right-fold").click();
         assert.ok(await card.locator(".boring-decision-choice").count() >= 3, "the answers live on the rail card");
-        await page.getByTestId("shell-v2-right-stack").getByRole("button", { name: "All projects" }).click();
+        assert.equal(await page.getByTestId("shell-v2-right-stack").getByRole("button", { name: "All projects" }).count(), 0, "no All projects control");
         await card.waitFor();
-        assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "All projects never opens the classic Decision Desk");
+        assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "the rail never opens the classic Decision Desk by itself");
         assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0);
         assert.equal(await page.locator("#station-tab-direction").count(), 0);
       }

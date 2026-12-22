@@ -221,6 +221,8 @@ for (const stageFixture of [false, true]) test(`An expanded Live track row keeps
       const chip = (await row.locator(".shell-v2-slot-chip").innerText()).trim();
       await row.locator(".shell-v2-slot-toggle").click();
       assert.equal(await page.getByTestId("shell-v2-live-lane-inspector").count(), 1, `row ${i}: one inline inspector`);
+      const inspectorText = (await page.getByTestId("shell-v2-live-lane-inspector").innerText()).trim();
+      assert.ok(inspectorText.includes(chip), `row ${i}: row chip says "${chip}", inspector says "${inspectorText}"`);
       assert.equal((await row.locator(".shell-v2-slot-chip").innerText()).trim(), chip, `row ${i}: the chip is the same state before and after opening`);
       assert.equal(await page.getByTestId("shell-v2-selected-lane-card").count(), 0);
       checked++;

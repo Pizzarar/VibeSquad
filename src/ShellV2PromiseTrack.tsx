@@ -205,6 +205,8 @@ function liveLaneRows(views: readonly TeamView[], logs: Record<string, FeedEntry
   }).sort((a, b) => laneUrgency.indexOf(a.state) - laneUrgency.indexOf(b.state));
 }
 
+const noLaneTarget = "No conversation for this lane yet.";
+
 export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld, awakeViews = [], projectLogs = {}, onOpenLane, onOpenExploringLane, canOpenLane, exploringExpanded = false }: {
   exploringExpanded?: boolean;
   owner: boolean;
@@ -335,8 +337,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               {errors.map(({ key: errKey, text }) => <p key={errKey} className="shell-v2-live-lane-error" title={text}>{text}</p>)}
               {event && <p title={event.text}>{event.text}</p>}
               {pressed && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-live-lane-inspector">
-                {workerTitles ? <p>{workerTitles}</p>
+                {workerTitles ? <><p>{`Status: ${state}`}</p><p>{workerTitles}</p></>
                   : <p>{`Status: ${state}`}{!leadLabel ? " · No active lead" : ""} · 0 workers in flight</p>}
+                {onOpenLane && canOpenLane && !canOpenLane(projectId, laneId) && <button type="button" className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open-disabled" disabled title={noLaneTarget}>Open lane</button>}
                 {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
                   href={slot
                     ? `?team=${encodeURIComponent(projectId)}&slot=${encodeURIComponent(slot)}`
@@ -411,6 +414,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             </button>
             {selected === key && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-exploring-inspector">
               <p>{state}{stage !== "unknown" ? ` · ${explorationStages[stage]}` : ""}</p>
+              {onOpenLane && canOpenLane && !canOpenLane(projectId, laneId) && <button type="button" className="shell-v2-open-lane" data-testid="shell-v2-exploring-open-disabled" disabled title={noLaneTarget}>Open lane</button>}
               {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-exploring-open"
                 href={`?team=${encodeURIComponent(projectId)}&lane=${encodeURIComponent(laneId)}`}
                 onClick={event => { event.preventDefault(); (onOpenExploringLane ?? onOpenLane)?.(projectId, laneId); }}>Open lane</a>}

@@ -80,8 +80,12 @@ test("one Needs-you: no middle Needs-you or Selected-card column, rail 1/5-1/4, 
           const rows = await rail.getByRole("list", { name: "Open decisions" }).locator("> li").count();
           const elsewhere = Number(/^(\d+) more in other lanes\/projects → Decision Desk$/.exec(await rail.getByTestId("needs-you-elsewhere").innerText().catch(() => "0 more in other lanes/projects → Decision Desk"))?.[1]);
           assert.equal(count, rows + elsewhere, `rail count ${count} = ${rows} listed + ${elsewhere} elsewhere`);
-          const badge = await page.evaluate(() => [...document.querySelectorAll('[aria-label^="Decide"]')].map(e => e.getAttribute("aria-label")));
-          for (const label of badge) assert.equal(Number(/(\d+)/.exec(label)?.[1]), count, `Decide badge ${label} equals the rail count`);
+          // The cockpit has no station bar, so the Decide badge on screen is the project rail tile's (published portfolio total).
+          const tiles = await page.locator(".shell-v2-project-rail .shell-v2-rail-badge").allInnerTexts();
+          assert.ok(tiles.length > 0 && tiles.every(text => text.trim() !== ""), `the Decide badge is on screen and not empty: ${JSON.stringify(tiles)}`);
+          assert.equal(Number(tiles[0]), count, `Decide badge ${tiles[0]} equals the rail count ${count}`);
+          const labels = await page.evaluate(() => [...document.querySelectorAll('[aria-label^="Decide"]')].map(e => e.getAttribute("aria-label")));
+          for (const label of labels) assert.equal(Number(/(\d+)/.exec(label)?.[1]), count, `Decide badge ${label} equals the rail count`);
           assert.equal(await rail.getByText("This project only").count(), 0);
         });
       }
