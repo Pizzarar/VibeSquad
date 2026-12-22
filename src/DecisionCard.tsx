@@ -63,11 +63,6 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   };
   useEffect(() => { if (focusTick && applyId) revealApply(applyId); }, [focusTick]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => pendingFocus.current?.(), []);
-  // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
-  const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
-  const canAnswer = role === "owner" && !readOnly;
-  const applySlot = canAnswer && applyId && applyTeam && !notNow &&
-    <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
   // Sticky mode keeps only the Apply slot in the transcript. After "Not now" the docked pin's Apply option reopens it through the same vs:reopen-apply event the promise fence uses (focusApplyControl).
   const reopenHost = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -77,6 +72,11 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
     node.addEventListener("vs:reopen-apply", reopen);
     return () => node.removeEventListener("vs:reopen-apply", reopen);
   }, [notNow]);
+  // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
+  const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
+  const canAnswer = role === "owner" && !readOnly;
+  const applySlot = canAnswer && applyId && applyTeam && !notNow &&
+    <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
   if (variant === "inline" && sticky && decisionStates?.has(offer.id)) {
     if (answered || hidden) {
       return <div className="dc-question-source" data-testid="decision-card-history">
