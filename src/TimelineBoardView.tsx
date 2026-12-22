@@ -1,6 +1,6 @@
 // Timeline board screen (idea-3147 T2b, option A: one row per lane around a NOW line). Rendering only: the data comes from
 // buildTimelineBoard and the rules from timelineBoardLayout, so a three-column view can replace this file's body alone.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
 import { agoText, BUCKET_LABEL, countNotes, feedStatus, foldLabel, foldSide, layoutBoard, needsOwner, resolveBoardSelection, sortBlocked, type BoardFeedState, type BoardFilter } from "./timelineBoardLayout";
@@ -93,7 +93,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
   </div>;
 }
 
-export function TimelineBoardView({ board, projectName, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onClose }: {
+export function TimelineBoardView({ board, projectName, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onOpenTry, onClose, asOf, viewToggle }: {
   board: TimelineBoard;
   projectName: string;
   now: number;
@@ -108,7 +108,12 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   onRetry: () => void;
   onAsk: (selection: NonNullable<BoardSelection>) => void;
   onOpenAgent?: (agentId: string) => void;
+  /** Opens the Try station (the monitor) from the inspector. */
+  onOpenTry?: () => void;
   onClose: () => void;
+  /** "as of 9:03 PM ET" text for the toolbar row, and the Board/Waves toggle that sits at its right end. */
+  asOf?: string;
+  viewToggle?: ReactNode;
 }) {
   const layout = layoutBoard(board, filter);
   // Folded sides the owner opened, as "<laneId>|<side>". Filtering or refreshing keeps them; only the lane list decides what shows.
@@ -151,16 +156,30 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   const allKnown = fs.known.active && fs.known.blocked && fs.known.coming;
   return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board" data-filter={filter ?? undefined}>
     <div className="tb-counts" role="group" aria-label="Filter by status">
-      {tiles.map(({ bucket, note, warn }) => <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} aria-pressed={filter === bucket}
-        title={filter === bucket ? `Showing only ${BUCKET_LABEL[bucket]}. Click to show everything.` : `Show only ${BUCKET_LABEL[bucket]}`}
-        onClick={() => onFilter(filter === bucket ? null : bucket)}>
-        <b>{dash(bucket) ? "—" : count(bucket)}</b><span>{BUCKET_LABEL[bucket]}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>
-        {warn && <em className="tb-warn" data-testid="tb-active-noagent">{warn}</em>}
-      </button>)}
+      {asOf && <small className="tb-asof">{asOf}</small>}
+      {tiles.map(({ bucket, note, warn }) => {
+        const noteText = note.join(" · ");
+        const label = BUCKET_LABEL[bucket];
+        return <button type="button" key={bucket} className="tb-tile" data-bucket={bucket} aria-pressed={filter === bucket}
+          title={`${dash(bucket) ? "—" : count(bucket)} ${label.toLowerCase()} · ${noteText}${warn ? ` · ${warn}` : ""}. ${filter === bucket ? "Click to show everything." : `Show only ${label}.`}`}
+          onClick={() => onFilter(filter === bucket ? null : bucket)}>
+          <b>{dash(bucket) ? "—" : count(bucket)}</b><span>{label}</span><i>{note.map((part, k) => <span key={k}><bdi>{part}</bdi>{k < note.length - 1 && " · "}</span>)}</i>
+          {warn && <em className="tb-warn" data-testid="tb-active-noagent">{warn}</em>}
+        </button>;
+      })}
+      <span className="tb-spring" />
+      {viewToggle}
+    </div>
+    <div className="tb-subrow">
       <ul className="tb-legend" aria-label="Legend">
         <li data-k="fin">Finished</li><li data-k="run">Building</li><li data-k="rev">Review</li><li data-k="blk">Blocked</li><li data-k="com">Coming</li>
       </ul>
+      {!fs.waiting && layout.quiet.length > 0 && <div className="tb-quiet" data-open={quietOpen || undefined}>
+        <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"} hidden{!allKnown ? " (part of the board did not load)" : ""} ·</span>
+        <button type="button" aria-expanded={quietOpen} onClick={onQuietToggle}>{quietOpen ? "hide" : "show"}</button>
+      </div>}
     </div>
+    {!fs.waiting && quietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" aria-label="Idle lanes">{layout.quiet.map(l => <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
     {fs.problems.length > 0 && <div className="tb-notice" role="alert">
       <span>{fs.problems.join(" ")}</span>
       <button type="button" onClick={onRetry}>Retry</button>
@@ -170,6 +189,8 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       <button type="button" onClick={() => onFilter(null)}>Show everything</button></p>}
     {!fs.waiting && fs.known.coming && board.totals.coming === 0 && !filter && <p className="tb-note" role="status" data-testid="timeline-coming-empty">
       Coming is empty: the feed lists no promises, proposals or next-up lane units yet, so only work from the agent roster is shown. It fills in as soon as the server lists them.</p>}
+    <div className="tb-body">
+    <div className="tb-main">
     {!fs.waiting && <>
       <div className="tb-axis" aria-hidden="true"><span>Active · recently finished</span><span>Blocked · coming next</span></div>
       <div className="tb-lanes">
@@ -180,14 +201,8 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
           : filter === "coming" ? "Nothing is listed as coming yet. Upcoming work appears once the feed lists promises or next-up lane units." : `Nothing ${BUCKET_LABEL[filter].toLowerCase()} right now.`
           : allKnown ? "Nothing active, blocked or coming in this project right now." : "Cannot tell what is active, blocked or coming: part of the board did not load."}</p>}
       </div>
-      {layout.quiet.length > 0 && <div className="tb-quiet" data-open={quietOpen || undefined}>
-        <button type="button" aria-expanded={quietOpen} onClick={onQuietToggle}>
-          <b>{layout.quiet.length} quiet {layout.quiet.length === 1 ? "lane" : "lanes"}</b>
-          <span>{allKnown ? "nothing active, blocked or coming" : "nothing known; part of the board did not load"}</span><i aria-hidden="true">{quietOpen ? "▾" : "▸"}</i>
-        </button>
-        {quietOpen && <ul>{layout.quiet.map(l => <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
-      </div>}
     </>}
+    </div>
     {shownSelection && <aside className="tb-detail" aria-label="Selected item">
       <div><strong title={shownSelection.item.title}>{shownSelection.item.title}</strong>
         <span>{shownSelection.laneName} · {BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent ? " · no agent running" : ""}</span>
@@ -198,8 +213,10 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       <div className="tb-detail-actions">
         <button type="button" className="tb-ask" onClick={() => onAsk(shownSelection)}>Ask about this</button>
         {shownSelection.item.agentId && onOpenAgent && <button type="button" onClick={() => onOpenAgent(shownSelection.item.agentId!)}>Open agent</button>}
-        <button type="button" onClick={close} aria-label="Close details">Close</button>
+        {onOpenTry && <button type="button" onClick={onOpenTry}>Open in Try</button>}
       </div>
+      <button type="button" className="tb-detail-x" onClick={close} aria-label="Close details" title="Close">×</button>
     </aside>}
+    </div>
   </section>;
 }
