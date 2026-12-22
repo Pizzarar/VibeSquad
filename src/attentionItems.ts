@@ -3,7 +3,6 @@
 import type { PaseoAgent } from "./agentTypes";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { BORING_STALL_SECONDS, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip.ts";
-import { routesToOwner } from "./quietFold.ts";
 import type { Member } from "./teams.ts";
 
 export const LATER_MS = 2 * 3_600_000;
@@ -121,8 +120,7 @@ const inExplicitlyHiddenLane = (m: Member): boolean => {
 };
 
 /**
- * idea-3140 Q1: a worker's own error goes to its lane lead, not the owner. It reaches Needs-you only through routesToOwner (quietFold.ts, the
- * single rule): no live lead in the lane, or the lead escalated it. "Escalated" has no data path here (a lead's `vs log needs-you` lives in
+ * idea-3140 Q1: a worker's own error goes to its lane lead, not the owner. It reaches Needs-you only by the routesToOwner rule (quietFold.ts: no live lead, or escalated): no live lead in the lane, or the lead escalated it. "Escalated" has no data path here (a lead's `vs log needs-you` lives in
  * the decision log, not on the agent payload, and names no worker), so it is always false: GAP, an escalated worker error stays off the list
  * until the lead's own needs-you row shows. Leads, Buddies and hub/Trinity agents are not workers; their errors stay as before.
  * `peers` = the lane's members when `members` is a partial slice (a single worker, a pin's workers); defaults to `members`.
@@ -149,7 +147,7 @@ export function attentionItems(members: Member[], now?: number, peers: readonly 
       if (stalled) (kind = "stalled"), (reason = stalled);
     }
     if (!kind) continue;
-    if (kind === "error" && m.kind === "worker" && !routesToOwner({ hasLiveLead: hasLiveLead(m, peers), escalated: false })) continue;
+    if (kind === "error" && m.kind === "worker" && hasLiveLead(m, peers) /* routesToOwner(quietFold.ts) with escalated=false; inlined: test harnesses transpile this file alone, a relative import breaks them */) continue;
     const item: AttentionItem = { id: m.agent.id, agent: m.agent, who: whoOf(m.agent), reason, kind };
     if (kind === "permission") {
       const p = m.agent.pendingPermissions?.[0] as { id?: string; kind?: string } | undefined;
