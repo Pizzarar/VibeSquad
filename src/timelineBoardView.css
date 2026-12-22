@@ -16,6 +16,7 @@ html[data-theme="light"] .tb, .light .tb { --tb-teal: #0a6458; --tb-teal-bg: #d9
 .tb-tile b { color: var(--c); grid-row: 1 / span 2; font-size: 24px; line-height: 1.1; font-weight: 800; min-width: 1.1ch; text-align: center; }
 .tb-tile > span { font-size: 14px; font-weight: 600; line-height: 1.2; color: var(--text-1); text-transform: lowercase; }
 .tb-tile i { font-style: normal; font-size: 12.5px; line-height: 1.2; color: var(--text-2); white-space: nowrap; }
+.tb-tile[data-unknown] { --c: var(--tl-amber); --bg: var(--tl-amber-bg); border-color: var(--tl-amber); }
 .tb-tile[aria-pressed="true"] { outline: 2px solid var(--c); outline-offset: 1px; }
 .tb-subrow { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 2px 16px; padding: 0 4px; }
 .tb-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; flex: 1 1 auto; margin: 0; padding: 0 2px; list-style: none; color: var(--text-2); font-size: 12.5px; line-height: 1.2; }

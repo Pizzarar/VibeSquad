@@ -6547,6 +6547,9 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-health.ok { background: var(--emerald); }
 .phone-health.warn { background: var(--amber); }
 .phone-health.bad { background: var(--hot-pink); }
+.phone-health-word { font-size: 12px; font-weight: 700; white-space: nowrap; }
+.phone-health-word.warn { color: var(--amber); }
+.phone-health-word.bad { color: var(--hot-pink); }
 .phone-more {
   min-width: 44px;
   min-height: 44px;

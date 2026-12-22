@@ -16,7 +16,7 @@ const agents = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`;
 /** The signal moves only while a runner is connected: a stale cached roster never pulses. `offline` marks a known-down runner. */
 export function workingSignalState(running: number | null | undefined, reducedMotion: boolean, runner: RunnerLink = "up"): WorkingSignalState & { offline: boolean } {
   const count = typeof running === "number" && Number.isFinite(running) && running > 0 ? Math.floor(running) : 0;
-  if (runner !== "up") return { on: false, motion: "off", running: 0, label: runner === "down" ? "Runner offline" : "Idle", offline: runner === "down" && count > 0 };
+  if (runner !== "up") return { on: false, motion: "off", running: 0, label: runner === "down" ? "Runner offline" : "Status unknown", offline: runner === "down" && count > 0 };
   if (count === 0) return { on: false, motion: "off", running: 0, label: "Idle", offline: false };
   return { on: true, motion: reducedMotion ? "still" : "animated", running: count, label: reducedMotion ? "Running" : `${agents(count)} running`, offline: false };
 }
@@ -46,7 +46,8 @@ export function lastKnownText(link: RunnerLink, text: string): string {
 }
 
 /** Project state ("building" is a live claim) as shown to the owner: with the link not up, "building" becomes "last known". */
-export function liveProjectState<S extends string>(link: RunnerLink, state: S): { state: S | "stale"; text: string; short: string } {
+export function liveProjectState<S extends string>(link: RunnerLink, state: S): { state: S | "stale" | "unknown"; text: string; short: string } {
+  if (state === "idle" && link !== "up") return { state: "unknown", text: "status unknown", short: "unknown" };
   if (state === "building" && link !== "up") return { state: "stale", text: "last known: building", short: "last known" };
   return { state, text: state, short: state };
 }

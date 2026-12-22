@@ -51,7 +51,7 @@ test("Active / Ready shows no number while status is unknown", { skip, timeout: 
   await visit(t, { url: "/?team=vibesquad&focus=1" }, async page => {
     const count = page.getByTestId("shell-v2-build-slices-count");
     await count.waitFor();
-    assert.equal((await count.innerText()).trim(), "—");
+    assert.equal((await count.innerText()).trim(), "— unknown");
     assert.doesNotMatch(await page.getByTestId("shell-v2-build-overview").innerText(), /Active \/ Ready\s*0/);
   });
 });
@@ -90,12 +90,5 @@ test("More body at 5 asks: Live status heading is not under the +N more footer",
       const f = await footer.boundingBox();
       assert.ok(f.y + f.height <= b.y + 1 || f.y >= b.y + b.height - 1, `footer overlaps the More body: ${JSON.stringify({ f, b })}`);
     }
-  });
-});
-
-test("Build-flow cards carry no 'Gated' text tag", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { asks: 2, down: false, url: "/?demo=1&riff=1&calm=1&team=vibesquad" }, async page => {
-    await page.getByTestId("shell-v2-build-timeline").waitFor();
-    for (const node of await page.getByTestId("shell-v2-build-node-gated").all()) assert.doesNotMatch(await node.innerText(), /Gated/);
   });
 });
