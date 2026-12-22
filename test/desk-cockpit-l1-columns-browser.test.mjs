@@ -35,6 +35,8 @@ async function open(t, openPage, baseUrl, url, viewport) {
       ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
       ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
       ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } })],
+      // The Bugs hits section fetches this; unmocked, dist's index.html answers, the fetch fails and the section's height flips mid-measure.
+      ["**/__vibesquad/inbox?*", route => route.fulfill({ json: { ok: true, cards: [] } })],
       ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
       [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
     ],
