@@ -899,7 +899,9 @@ function handleTeamsPatch(req, res, rootDir, directionTeamId) {
       const edit = directionTeamId
         ? { op: "setDirection", teamId: directionTeamId, direction: op, revision: req.headers["if-match"] }
         : op;
-      result = await patchTeamsRegistryAsync(edit, rootDir);
+      // F2: controller flips mint / revert-all clears the project's controller-run id in scheduler state.
+      result = await patchTeamsRegistryAsync(edit, rootDir, undefined, {
+        controllerRun: (action, teamId) => scheduler.setControllerRun(teamId, action, { rootDir }) });
     } catch (e) {
       console.warn(`[vibesquad] teams.json patch failed: ${e?.message ?? e}`);
       return sendJson(res, 503, { error: "teams registry busy or unwritable; retry", retryable: true });

@@ -848,7 +848,51 @@ function refuseDispatch(code, reason = code) {
   throw Object.assign(new Error(reason), { code, status: 409, spawnRefused: true });
 }
 
-function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch) {
+// Feature waves F2: one controller-run id per project (state.projects[key].controllerRun), minted only server-side
+// (a lane flipping to one-chat via PATCH /api/teams, or a wave start) and cleared by revert-all. A caller holding an
+// older id, or none while one is stored, is a stale controller: CONTROLLER_STALE. No stored id and none supplied keeps
+// the pre-F2 behavior. Pure on `state`, so dispatchGrant runs it under the same state lock as the grant.
+const storedRunId = (state, project) => {
+  const key = typeof project === "string" ? project.toLowerCase() : "";
+  const p = key && Object.hasOwn(state?.projects ?? {}, key) ? state.projects[key] : null;
+  return typeof p?.controllerRun?.runId === "string" ? p.controllerRun.runId : null;
+};
+function checkRunId(state, project, runId) {
+  if (runId != null && typeof runId !== "string") fail("invalid runId");
+  if ((runId ?? null) !== storedRunId(state, project)) refuseDispatch("CONTROLLER_STALE");
+}
+
+/** F2: throws CONTROLLER_STALE unless `runId` is the project's stored controller-run id. Pass `opts.state` to check a locked read. */
+export function assertRunId(project, runId, opts = {}) {
+  checkRunId(opts.state ?? readSchedulerState(opts), project, runId);
+  return true;
+}
+
+/**
+ * F2: `action` "mint" stores a fresh crypto.randomUUID() run id for the project (any older id goes stale), "clear"
+ * removes it. One write under the scheduler state lock. Server-only: no worker API reaches it. Returns the run id or null.
+ */
+export function setControllerRun(project, action, opts = {}) {
+  if (typeof project !== "string" || !/^[\w-]+$/.test(project) || project.toLowerCase() === "__proto__") fail("invalid project");
+  if (!["mint", "clear"].includes(action)) fail("invalid controller-run action");
+  const file = stateFile(opts);
+  return withFileLock(file, lock => {
+    const state = readSchedulerState(opts);
+    const key = project.toLowerCase();
+    const saved = Object.hasOwn(state.projects, key) ? state.projects[key] : null;
+    if (action === "clear" && !saved?.controllerRun) return null;
+    const runId = action === "mint" ? randomUUID() : null;
+    const at = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+    const { controllerRun: _old, ...rest } = saved ?? {};
+    state.projects[key] = runId ? { ...rest, controllerRun: { runId, mintedAt: at, reason: opts.reason ?? "flip" } } : rest;
+    lock.assertOwned();
+    writeFileAtomic(file, JSON.stringify(state) + "\n");
+    return runId;
+  });
+}
+
+function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch, state, runId) {
+  checkRunId(state, w.project, runId);
   const gate = checkStudioSpawnGate({ ...opts, team: w.project, lane: w.lane, workId: w.workId,
     role: "worker", profile, tier: profile ? routeTierOf(profile, stakes) : undefined,
     kind: w.kind, promiseRef: w.promiseRef, action: "merge", targetBranch });
@@ -987,6 +1031,7 @@ export async function dispatchUnit(workId, input, opts) {
     refuseDispatch("AUTHORITY_REQUIRED");
   const targetBranch = input.targetBranch.replace(/^refs\/heads\//, "");
   if (typeof input.cwd !== "string" || !input.cwd.trim()) fail("missing unit checkout");
+  if (input.runId != null && typeof input.runId !== "string") fail("invalid runId");
   if (!Number.isSafeInteger(retryCap) || retryCap < 0 || retryCap > MAX_UNIT_RETRIES) fail("invalid retry cap");
   if (!STAKES_VALUES.includes(stakes) || (stakes.startsWith("tierA-") && !(stakesReason?.trim().length >= 8)))
     fail("invalid stakes or missing stakes reason");
@@ -1021,7 +1066,7 @@ export async function dispatchUnit(workId, input, opts) {
       const pending = last && !last.outcome;
       const replay = last?.outcome === "passed";
       const profile = pending ? last.profile : !last || last.outcome === "failed" ? "Implement" : "Review";
-      const auth = dispatchGrant(w, cfg, opts, replay ? null : profile, stakes, targetBranch);
+      const auth = dispatchGrant(w, cfg, opts, replay ? null : profile, stakes, targetBranch, state, input.runId);
       if (!w.nextAction?.trim()) fail("missing unit nextAction");
       const binding = { cwd, targetBranch, revision: w.authRevision, targetSha: auth.targetSha,
         retryCap, stakes, stakesReason, nextAction: w.nextAction };
@@ -1121,7 +1166,7 @@ export async function dispatchUnit(workId, input, opts) {
     if (writer && resolveInRepo({ cwd })(tip, step.tip) !== tip) refuseDispatch("NO_UNIT_COMMIT");
     const receipt = await update((w, state, cfg, ts) => {
       const active = current(w);
-      dispatchGrant(w, cfg, opts, null, stakes, targetBranch);
+      dispatchGrant(w, cfg, opts, null, stakes, targetBranch, state, input.runId);
       if (w.authRevision !== d.revision || w.targetSha !== d.targetSha || w.nextAction !== d.nextAction) refuseDispatch("DISPATCH_STALE");
       if (!writer && (!w.writerProvenance.length || w.writerProvenance.some(a =>
         !a.family || a.family === family || a.agentId === agent.id))) refuseDispatch("REVIEW_NOT_INDEPENDENT");

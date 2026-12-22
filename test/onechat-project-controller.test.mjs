@@ -182,8 +182,11 @@ test("owner HTTP PATCH and `vs controller set-project`; agents refused", async t
     return text;
   };
   assert.match(await cli("set-project", "classic", "--team", "site"), /site: project default classic; 3 lane\(s\) changed: art, web, ui/);
-  const json = JSON.parse(await cli("set-project", "one-chat", "--team", "site", "--json"));
+  const { runId, ...json } = JSON.parse(await cli("set-project", "one-chat", "--team", "site", "--json"));
   assert.deepEqual(json, { teamId: "site", controller: "one-chat", changed: ["art", "web", "ui"], overrides: [], revision: teamsRevision(file) });
+  // Feature waves F2: the server mints the controller-run id on the flip and stores it in scheduler state.
+  assert.match(runId, /^[0-9a-f-]{36}$/);
+  assert.equal(JSON.parse(readFileSync(join(homeDir, "studio-scheduler", "state.json"), "utf8")).projects.site.controllerRun.runId, runId);
   await assert.rejects(cli("set-project", "one-chat", "--team", "site", "--revision", "0".repeat(40)), /409/);
   await assert.rejects(cli("set-project", "preview", "--team", "site"), /usage: vs controller revert-all[\s\S]*set-project/);
   await assert.rejects(cli("set-project"), /usage/);

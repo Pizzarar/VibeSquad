@@ -393,7 +393,7 @@ export function parseArgs(argv) {
   ]);
   const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
-    "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
+    "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes", "runId"]);
   const commitmentFields = new Set([
     "sourceMsgId", "sourceIndex", "state", "waitReason", "waitNext", "workId", "sha", "previewRef",
     "expectedRevision", "buildRevision", "stampCommit", "currentStampCommit", "by", "supersededBy",
@@ -741,7 +741,7 @@ Usage:
   vs scheduler slots | allocate | caps [--deliver-slots N] [--explore-slots N] [--max-deliver-per-project N]
     [--spend-cap-usd N] [--project-spend-cap-usd N] [--deadline-preempt-window-ms N] [--json]
   vs scheduler caps --project <project> --spend-cap-usd N
-  vs scheduler work dispatch <id> --cwd <unit-worktree> --target-branch <feature> [--retries 0..2] [--stakes <s> --stakes-reason <text>]
+  vs scheduler work dispatch <id> --cwd <unit-worktree> --target-branch <feature> [--retries 0..2] [--stakes <s> --stakes-reason <text>] [--run-id <id>]
     One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
   vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
     Find the attempt with work show <id>. Reset preserves the retry cap. Exhaustion requires a new authorized revision.
@@ -4713,8 +4713,8 @@ export async function commandController(flags, ctx = createContext(), out = s =>
   if (setLane) {
     const controller = mode === "inherit" ? null : mode === "one_chat" ? "one-chat" : mode;
     const result = await patchToVsServer(ctx, "/api/teams", { op: "setLaneController", teamId, laneId, controller, ...revision });
-    if (flags.json) out(JSON.stringify({ teamId, laneId, controller, revision: result.revision }) + "\n");
-    else out(`${teamId}/${laneId}: ${controller ?? "inherits project default"}\n`);
+    if (flags.json) out(JSON.stringify({ teamId, laneId, controller, revision: result.revision, ...(result.runId && { runId: result.runId }) }) + "\n");
+    else out(`${teamId}/${laneId}: ${controller ?? "inherits project default"}${result.runId ? `; run ${result.runId}` : ""}\n`);
     return 0;
   }
   if (setProject) {
@@ -4722,9 +4722,9 @@ export async function commandController(flags, ctx = createContext(), out = s =>
     const changed = Array.isArray(result.changed) ? result.changed : [];
     const overrides = Array.isArray(result.overrides) ? result.overrides : [];
     const id = result.teamId ?? teamId;
-    if (flags.json) out(JSON.stringify({ teamId: id, controller: value, changed, overrides, revision: result.revision }) + "\n");
+    if (flags.json) out(JSON.stringify({ teamId: id, controller: value, changed, overrides, revision: result.revision, ...(result.runId && { runId: result.runId }) }) + "\n");
     else out(`${id}: project default ${value}; ${changed.length} lane(s) changed${changed.length ? `: ${changed.join(", ")}` : ""}` +
-      (overrides.length ? `; kept own override: ${overrides.join(", ")}` : "") + "\n");
+      (overrides.length ? `; kept own override: ${overrides.join(", ")}` : "") + (result.runId ? `; run ${result.runId}` : "") + "\n");
     return 0;
   }
   const body = { op: "revertAllControllers", teamId, ...revision };
@@ -4785,7 +4785,8 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       if (reset && d?.attempts.at(-1)?.id !== flags.attempt) throw new Error("DISPATCH_STALE");
       const cwd = reset ? d.cwd : fs.realpathSync.native(flags.cwd);
       const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
-        retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason };
+        retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason,
+        ...(flags.runId !== undefined && { runId: String(flags.runId) }) };
       result = await slotPool.withDispatchSlot(cwd, () => ctx.withBackend({ requireRunner: true }, async backend => {
         if (reset) return resetDispatch(value, flags.attempt, { ...opts, backend });
         if (!await backend.hookHost()) throw new Error("scheduler dispatch requires runner spawn guards");

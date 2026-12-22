@@ -356,7 +356,7 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
  * every lane is effectively classic; the listener fires once per lane that was effectively one-chat. body.reverted lists
  * those lane ids, body.cleared the lanes whose override was removed; nothing to change = no write.
  */
-export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverride) {
+export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverride, { controllerRun } = {}) {
   if (!op || typeof op !== "object" || Array.isArray(op)) return { status: 400, body: { error: "body must be an object" } };
   const file = fileOverride ?? resolveTeamsWritePath(rootDir);
   return withFileLock(file, (lock) => {
@@ -375,15 +375,48 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
       return { status: r.status, file: readPath, prevTeams: cur.teams,
         body: { error: r.error, ...(r.code && { code: r.code }), ...(r.collisions && { collisions: r.collisions }) } };
     }
-    // Idempotent controller ops: no write, no revision bump, no listener.
-    if (r.noop) return { status: 200, file: readPath, prevTeams: cur.teams, body: { ...r.noop, revision: currentRevision } };
-    // W2-2 R6 (I5): a PATCH keeps the exact bytes of every row it does not touch (server/json-splice.mjs contract).
-    let raw;
-    try { raw = path.resolve(readPath) === path.resolve(file) ? fs.readFileSync(readPath, "utf8") : undefined; } catch { raw = undefined; }
-    const result = commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders, raw });
-    if (r.extra) result.body = { ...result.body, ...r.extra };
-    return result;
+    // Idempotent controller ops: no write, no revision bump, no listener (a revert-all still clears a stored run id).
+    if (r.noop) {
+      const out = { status: 200, file: readPath, prevTeams: cur.teams, body: { ...r.noop, revision: currentRevision } };
+      return controllerRun && op.op === "revertAllControllers" ? clearRun(controllerRun, r.noop.teamId).then(() => out) : out;
+    }
+    // Feature waves F2: a flip that makes a lane effectively one-chat mints the project's run id BEFORE the write (a
+    // failed write only stales the old run); revert-all, or the last one-chat lane leaving, clears it after the write.
+    const run = controllerRun ? controllerRunAction(op, cur.teams, r) : null;
+    // Without a hook the callback stays synchronous (unchanged lock timing).
+    if (run?.action === "mint") return Promise.resolve(controllerRun("mint", run.teamId)).then(runId => write(runId));
+    return write();
+    function write(runId) {
+      // W2-2 R6 (I5): a PATCH keeps the exact bytes of every row it does not touch (server/json-splice.mjs contract).
+      let raw;
+      try { raw = path.resolve(readPath) === path.resolve(file) ? fs.readFileSync(readPath, "utf8") : undefined; } catch { raw = undefined; }
+      const result = commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders, raw });
+      if (r.extra) result.body = { ...result.body, ...r.extra };
+      if (runId) result.body = { ...result.body, runId };
+      if (run?.action === "clear" && result.status === 200) return clearRun(controllerRun, run.teamId).then(() => result);
+      return result;
+    }
   });
+}
+
+// A failed clear leaves the lanes classic (CONTROLLER_CHANGED still refuses) and the next flip mints a fresh id.
+async function clearRun(controllerRun, teamId) {
+  try { await controllerRun("clear", teamId); } catch (e) { console.warn(`[vibesquad] controller run clear failed for ${teamId}: ${e?.message ?? e}`); }
+}
+
+const CONTROLLER_OPS = new Set(["setLaneController", "setProjectController", "revertAllControllers"]);
+/** F2, pure: `{ action: "mint" | "clear", teamId }` for a committed controller op, or null when the run id stays. */
+export function controllerRunAction(op, prevTeams, planned) {
+  if (!CONTROLLER_OPS.has(op?.op) || !planned?.teams) return null;
+  if (op.op === "revertAllControllers") return { action: "clear", teamId: planned.extra.teamId };
+  const oneChat = t => new Set((Array.isArray(t?.lanes) ? t.lanes : [])
+    .filter(l => effectiveLaneController(t, l) === "one-chat").map(l => l.id));
+  for (const next of planned.teams) {
+    const before = oneChat((prevTeams ?? []).find(t => t?.id === next.id)), after = oneChat(next);
+    if ([...after].some(id => !before.has(id))) return { action: "mint", teamId: next.id };
+    if (before.size && !after.size) return { action: "clear", teamId: next.id };
+  }
+  return null;
 }
 
 /**
