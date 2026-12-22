@@ -593,3 +593,30 @@ test('M1: a second waitForFinish after a resend does not return on the previous 
   assert.equal(tail.item.text, 'Logged.', 'returned only after turn 2 produced its reply');
   assert.deepEqual(f.archived, [], 'no autoArchive requested: the handle never archives');
 });
+
+// idea-3140 Q1: a worker turn that fails for good is relayed to its live lane lead (queueWake [done] line) and stamped vs.err-relayed.
+test('idea-3140 Q1: a failed worker turn (no retry) wakes the live lane lead and stamps vs.err-relayed; no lead = no relay, no stamp', async () => {
+  const run = async (withLead) => {
+    const workerId = withLead ? 'rn-w-fail-lead' : 'rn-w-fail-nolead';
+    const lead = { id: `rn-lead-${withLead}`, title: 'Lead', cwd: CWD, provider: 'claude', status: 'idle', archivedAt: null, labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'lead' } };
+    const f = fakeRunner([], workerId, { workerFinal: null, extraAgents: withLead ? [lead] : [] });
+    const stamped = [];
+    f.backend.updateAgent = async (id, patch) => { stamped.push([id, patch?.labels ?? {}]); };
+    const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+    f.setHost(host);
+    try {
+      await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'failed', error: { message: 'tool exploded: boom' } } });
+      if (withLead) await until(() => f.sends.find((x) => x.id === lead.id && /worker turn failed/.test(x.text)), 3000, 'lead wake for the failed worker');
+      else await sleep(400);
+      return { sends: f.sends, stamped };
+    } finally {
+      host.dispose();
+    }
+  };
+  const a = await run(true);
+  assert.ok(a.sends.some((x) => /worker turn failed/.test(x.text) && /boom/.test(x.text)));
+  assert.ok(a.stamped.some(([id, l]) => id === 'rn-w-fail-lead' && l['vs.err-relayed']), 'worker stamped');
+  const b = await run(false);
+  assert.equal(b.sends.some((x) => /worker turn failed/.test(x.text)), false);
+  assert.equal(b.stamped.some(([, l]) => l['vs.err-relayed']), false, 'no stamp without a lead');
+});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STALLED_IN_NEEDS_YOU, attentionItems, openToolOf, clearItem, needsYouCount, needsYouTotal, stalledCount, stalledReason } from "../src/attentionItems.ts";
-import { attentionOf } from "../src/teams.ts";
+import { STALLED_IN_NEEDS_YOU, attentionItems, isInNeedsYou, openToolOf, clearItem, needsYouCount, needsYouTotal, stalledCount, stalledReason } from "../src/attentionItems.ts";
+import { attentionOf, countsAsNeedsYou } from "../src/teams.ts";
 import { dismissLocal, resetAttentionLocal } from "../src/attentionLocal.ts";
 
 const NOW = Date.parse("2026-11-15T12:00:00Z");
@@ -60,6 +60,7 @@ test("R3.2: needsYouCount == the counted rows (finished excluded) and matches th
   const c = member(agent("c", { status: "idle", requiresAttention: true, attentionReason: "finished" }));
   const all = [a, b, c];
   assert.equal(needsYouCount(all, NOW), attentionItems(all, NOW).filter((i) => i.kind !== "finished").length);
+  // Split-sum holds for these fixtures (no worker error): a relayed worker error is lead-relative (its lead must be in the same slice), so splits can differ for those; see the idea-3140 Q1 test.
   assert.equal(needsYouCount(all, NOW), needsYouCount([a], NOW) + needsYouCount([b, c], NOW));
 });
 
@@ -246,7 +247,7 @@ test("idea-3140 Q1: a worker error routes to a live lead, not Needs you; no live
   const team = { id: "p", name: "P", lanes: [{ id: "ln" }, { id: "other" }, { id: "hh", hidden: true }] };
   const mk = (id, kind, laneId, extra = {}) => ({ ...member(agent(id, { status: "error", ...extra })), kind, team, laneId });
   const okLead = (id, laneId, extra = {}) => ({ ...member(agent(id, { status: "idle", ...extra })), kind: "lead", team, laneId });
-  const w = mk("w", "worker", "ln");
+  const w = mk("w", "worker", "ln", { labels: { "vs.err-relayed": "2026-11-15T11:00:00Z" } });
   // live lead: worker error stays off the list and the count (badges and rows agree)
   assert.deepEqual(attentionItems([w, okLead("l", "ln")], NOW).map((i) => i.id), []);
   assert.equal(needsYouCount([w, okLead("l", "ln")], NOW), 0);
@@ -261,6 +262,21 @@ test("idea-3140 Q1: a worker error routes to a live lead, not Needs you; no live
   assert.deepEqual(attentionItems([mk("b", "brainstorm", "ln"), okLead("l", "ln")], NOW).map((i) => i.id), ["b"]);
   const perm = member(agent("pw", { status: "idle", requiresAttention: true, attentionReason: "permission", pendingPermissions: [{ id: "r", kind: "tool" }] }));
   assert.deepEqual(attentionItems([{ ...perm, team, laneId: "ln" }, okLead("l", "ln")], NOW).map((i) => i.id), ["pw"]);
+  // the lead never got it (no vs.err-relayed delivery label): the owner row stays even with a live lead
+  const undelivered = mk("u", "worker", "ln");
+  assert.deepEqual(attentionItems([undelivered, okLead("l", "ln")], NOW).map((i) => i.id), ["u"]);
+  assert.equal(needsYouCount([undelivered, okLead("l", "ln")], NOW), 1);
+  // a closed (not archived) lead is not live: the relayed worker error shows
+  assert.deepEqual(attentionItems([w, okLead("l", "ln", { status: "closed" })], NOW).map((i) => i.id), ["w"]);
+  // isInNeedsYou with the lane's members as peers (BoringAde's call shape)
+  assert.equal(isInNeedsYou(w, NOW, [w, okLead("l", "ln")]), false);
+  assert.equal(isInNeedsYou(w, NOW, [w]), true);
+  assert.equal(isInNeedsYou(w, NOW), true);
+  // counts agree: countsAsNeedsYou (pin / Decision Desk / phone badge) uses the same rule
+  assert.equal(countsAsNeedsYou(w, [w, okLead("l", "ln")]), false);
+  assert.equal(countsAsNeedsYou(w, [w]), true);
+  assert.equal(countsAsNeedsYou(undelivered, [undelivered, okLead("l", "ln")]), true);
+  assert.deepEqual([w].filter(countsAsNeedsYou).length, 1); // bare .filter callback (index as 2nd arg): no peers, counted
   // hidden-lane rule still wins over "no lead"
   assert.deepEqual(attentionItems([mk("hw", "worker", "hh")], NOW).map((i) => i.id), []);
 });

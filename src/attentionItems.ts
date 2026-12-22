@@ -120,7 +120,7 @@ const inExplicitlyHiddenLane = (m: Member): boolean => {
 };
 
 /**
- * idea-3140 Q1: a worker's own error goes to its lane lead, not the owner. It reaches Needs-you only by the routesToOwner rule (quietFold.ts: no live lead, or escalated): no live lead in the lane, or the lead escalated it. "Escalated" has no data path here (a lead's `vs log needs-you` lives in
+ * idea-3140 Q1: a worker's own error goes to its lane lead, not the owner. It reaches Needs-you when there is no live lead in the lane, the server did not relay it to the lead (no `vs.err-relayed` label), or the lead escalated it. "Escalated" has no data path here (a lead's `vs log needs-you` lives in
  * the decision log, not on the agent payload, and names no worker), so it is always false: GAP, an escalated worker error stays off the list
  * until the lead's own needs-you row shows. Leads, Buddies and hub/Trinity agents are not workers; their errors stay as before.
  * `peers` = the lane's members when `members` is a partial slice (a single worker, a pin's workers); defaults to `members`.
@@ -132,6 +132,15 @@ export function hasLiveLead(m: Member, peers: readonly Member[]): boolean {
       p.kind === "lead" && p.team?.id === m.team?.id && p.laneId?.toLowerCase() === lane &&
       !p.agent.archivedAt && !p.agent.archived && p.agent.status !== "closed",
   );
+}
+
+/**
+ * A worker error the owner's Needs-you skips: the lane has a live lead AND the server relayed the failure to it (`vs.err-relayed` label,
+ * set in agent-duties relayWorkerFailure). Without that delivery the owner row stays. One rule for the list, pin counts, Decision Desk and badges.
+ */
+export function errorRoutedToLead(m: Member, peers: readonly Member[]): boolean {
+  const labels = (m.agent.labels ?? {}) as Record<string, string>;
+  return m.kind === "worker" && kindOfAttention(m) === "error" && !!labels["vs.err-relayed"] && hasLiveLead(m, peers);
 }
 
 export function attentionItems(members: Member[], now?: number, peers: readonly Member[] = members): AttentionItem[] {
@@ -147,7 +156,7 @@ export function attentionItems(members: Member[], now?: number, peers: readonly 
       if (stalled) (kind = "stalled"), (reason = stalled);
     }
     if (!kind) continue;
-    if (kind === "error" && m.kind === "worker" && hasLiveLead(m, peers) /* routesToOwner(quietFold.ts) with escalated=false; inlined: test harnesses transpile this file alone, a relative import breaks them */) continue;
+    if (kind === "error" && errorRoutedToLead(m, peers)) continue; // routesToOwner(quietFold.ts) with escalated=false, inlined: test harnesses transpile this file alone
     const item: AttentionItem = { id: m.agent.id, agent: m.agent, who: whoOf(m.agent), reason, kind };
     if (kind === "permission") {
       const p = m.agent.pendingPermissions?.[0] as { id?: string; kind?: string } | undefined;
