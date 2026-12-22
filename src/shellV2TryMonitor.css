@@ -92,7 +92,6 @@ html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-center) .shell-v
 
 .shell-v2-try :is(a, input):focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-center) .shell-v2-try button[aria-pressed="true"] { border-color: var(--focus); }
-html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-center) .shell-v2-try button[type="submit"]:enabled { border-color: #bd5074; }
 
 .shell-v2-try-feedback {
   margin: 0;

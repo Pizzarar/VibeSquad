@@ -71,14 +71,19 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     await monitor.getByRole("alert").waitFor();
     assert.equal(await monitor.locator(".shell-v2-try-marker").count(), 1);
 
+    // Arm the picker, then retry: the picker must go away while the retry is pending so the marker cannot be swapped.
+    await monitor.getByRole("button", { name: "Tag a spot" }).click();
+    await monitor.getByRole("button", { name: /Tag a preview spot/ }).waitFor();
     const retry = nextSubmission();
     await monitor.getByRole("button", { name: "Retry pin" }).click();
     await retry;
     await sending.waitFor();
+    assert.equal(await monitor.getByRole("button", { name: /Tag a preview spot/ }).count(), 0);
     assert.deepEqual(submissions[1], submissions[0]);
     answer(200);
     await monitor.getByText("Hit filed in the Bugs inbox. Delivery is pending.").waitFor();
     assert.equal(await monitor.locator(".shell-v2-try-marker").count(), 0);
+    await monitor.getByRole("button", { name: "Cancel tag" }).click();
 
     // Exercise the desktop monitor under the phone-width constraint, including simulated side insets.
     await page.addStyleTag({ content: ".shell-v2-try { width: 296px; margin-inline: 12px; }" });

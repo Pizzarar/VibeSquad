@@ -70,7 +70,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   }
 
   return (
-    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" aria-labelledby={`station-tab-${tab.id}`}>
+    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} aria-labelledby={`station-tab-${tab.id}`}>
       <header className="shell-v2-station-header">
         <img src={bustUrl(tab.role)} alt="" width={24} height={24} title={agentName || undefined} />
         <strong>{label}</strong>

@@ -74,6 +74,8 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     await panel.getByRole("heading", { name: "Concept: coming later" }).click();
     // The station hit bar is gone: the only chat is the right-side One Chat.
     assert.equal(await panel.getByRole("textbox").count(), 0);
+    // The pinned spot is the context that Ask Overlord drops into the One Chat draft.
+    assert.equal(await panel.getAttribute("data-looking-at"), "Concept: coming later");
     assert.equal(await panel.getByRole("button", { name: /Send hit|Looks wrong|Tell Bugs/ }).count(), 0);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
@@ -91,6 +93,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&agent=wireframe%3Amock%3Aartifact-1");
     try {
       await panel.waitFor();
+      assert.equal(await panel.getAttribute("data-looking-at"), "Mock artifact-1");
       assert.equal(new URL(page.url()).searchParams.get("agent"), "wireframe:mock:artifact-1");
     } catch (error) {
       t.diagnostic(JSON.stringify({ url: page.url(), selected: await strip.locator("[aria-pressed=true]").allTextContents(),

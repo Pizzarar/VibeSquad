@@ -3,7 +3,6 @@ import type { ReturnDigest } from "./returnDigest";
 
 export type TryBuild = { versionId: string; label: string; href: string };
 export type TryTag = { clickedPoint: { x: number; y: number }; viewport: { w: number; h: number } };
-export const TRY_HIT_TEXT_LIMIT = 4000; // Preview-hit text cap, also applied by fileRiffHit.
 
 export function selectTryBuild(digest: ReturnDigest, projectId: string): TryBuild | null {
   if (!Array.isArray(digest?.projects) || digest.registryFault) throw new Error("Playable results unavailable");

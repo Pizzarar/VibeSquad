@@ -174,6 +174,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
 
   function mark(event: MouseEvent<HTMLButtonElement>) {
     const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
+    if (pending.current) return;
     const point = event.detail === 0 ? tagTryPoint(width / 2, height / 2, width, height)
       : tagTryPoint(event.clientX - left, event.clientY - top, width, height);
     if (!point) return;
@@ -194,7 +195,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
       if (attempt.current?.payload !== payload) attempt.current = { payload, id: crypto.randomUUID() };
       const result = await sendTryHit({ projectId, build, text, tag: point, clientReportId: attempt.current.id });
       attempt.current = null;
-      setTag(null);
+      setTag(current => current === point ? null : current);
       setFeedback({ text: result.delivered ? "Hit sent to Bugs." : "Hit filed in the Bugs inbox. Delivery is pending." });
     } catch (cause) {
       setFeedback({ text: cause instanceof TryHitError ? cause.message : "Could not confirm the hit. Pin again to retry.", failed: true });
@@ -222,7 +223,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
         <div className="shell-v2-try-viewport" data-phone={phone || undefined}>
           <iframe key={revision} src={build.href} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock"
             referrerPolicy="no-referrer" inert={tagging} />
-          {tagging && <button ref={picker} className="shell-v2-try-picker" type="button" onClick={mark}
+          {tagging && !sending && <button ref={picker} className="shell-v2-try-picker" type="button" onClick={mark}
             aria-label="Tag a preview spot, or press Enter to tag the center"
             onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTagging(false); } }} />}
           {tag && <span className="shell-v2-try-marker" style={{ left: `${x}%`, top: `${y}%` }} aria-hidden="true" />}
