@@ -445,7 +445,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station}
-        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} />}
+        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
         status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />
     </main>

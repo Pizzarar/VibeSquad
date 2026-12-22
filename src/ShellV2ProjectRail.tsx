@@ -44,7 +44,7 @@ function RailDecide({ count, onDecide }: { count: number; onDecide?: () => void 
 const COLLAPSED_KEY = "vs.rail.collapsedFolders";
 const TOP_LEVEL = "";
 type FolderDialog =
-  | { kind: "move"; project: RailProject }
+  | { kind: "move"; project: RailProject; folder?: string }
   | { kind: "create"; pair?: [RailProject, RailProject] }
   | { kind: "manage"; folder: FolderDef };
 
@@ -56,7 +56,7 @@ function readCollapsed(): Record<string, boolean> {
   return {};
 }
 
-export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings, onDecide }: {
+export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings, onDecide, variant }: {
   projects: RailProject[];
   decideCount: number;
   folders: FolderDef[];
@@ -65,12 +65,15 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   onNewProject?: () => void;
   onSettings: () => void;
   onDecide?: () => void;
+  /** "cockpit": one ghost + menu and a bottom Settings gear, no Decide link. Anything else keeps the classic utilities. */
+  variant?: "cockpit";
 }) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);
   const list = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLSpanElement>(null);
   const phoneHint = useRef<HTMLDetailsElement>(null);
+  const cockpit = variant === "cockpit";
   const theme = useTheme();
   const nextTheme = theme === "dark" ? "light" : "dark";
   const role = useDeviceRole();
@@ -270,7 +273,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   };
 
   return (
-    <nav className="shell-v2-project-rail" aria-label="Projects"
+    <nav className="shell-v2-project-rail" aria-label="Projects" data-variant={variant}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(null); }}>
       <span className="shell-v2-rail-logo" title="VibeSquad" aria-hidden="true"><RailMark rows={logo} color="var(--rail-accent)" size={32} /></span>
       <div className="shell-v2-rail-scroll" data-more-below={moreBelow || undefined}>
@@ -313,7 +316,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
         <form onSubmit={submitFolder}>
           <h2 id="shell-v2-rail-dialog-title">{dialog.kind === "move" ? "Move to folder…" : dialog.kind === "manage" ? "Manage folder" : "New folder"}</h2>
           {dialog.kind === "move" ? <label>{dialog.project.name}
-            <select name="folder" defaultValue={folders.some(folder => folder.name === dialog.project.folder) ? dialog.project.folder : TOP_LEVEL} autoFocus>
+            <select name="folder" defaultValue={dialog.folder ?? (folders.some(folder => folder.name === dialog.project.folder) ? dialog.project.folder : TOP_LEVEL)} autoFocus>
               <option value={TOP_LEVEL}>Top level</option>
               {folders.map(folder => <option key={folder.name} value={folder.name}>{folder.name}</option>)}
             </select>
@@ -337,7 +340,41 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           </div>
         </form>
       </dialog>}
-      <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
+      {cockpit ? <>
+        <details ref={phoneHint} className="shell-v2-rail-plus"
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+          }}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !event.currentTarget.open) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }}>
+          <summary aria-label="Add or manage projects" title="New project, folder, sleep">+</summary>
+          <div className="shell-v2-rail-plus-menu" role="group" aria-label="Project actions">
+            {onNewProject && <button type="button" title="New project" aria-haspopup="dialog" data-testid="shell-v2-new-project-btn"
+              onClick={() => { if (phoneHint.current) phoneHint.current.open = false; onNewProject(); }}>New project</button>}
+            {canEdit && <button type="button" onClick={() => {
+              if (phoneHint.current) phoneHint.current.open = false;
+              openDialog({ kind: "create" });
+            }}>New folder</button>}
+            {canEdit && active && folders.some(folder => folder.asleep) && <button type="button" onClick={() => {
+              if (phoneHint.current) phoneHint.current.open = false;
+              openDialog({ kind: "move", project: active, folder: SLEEP_FOLDER_NAME });
+            }}>Sleep {active.name}…</button>}
+            <div className="shell-v2-rail-plus-foot">
+              <button type="button" title={`Switch to ${nextTheme} theme`} onClick={() => setPref("app.theme", nextTheme)}>
+                {theme === "dark" ? "Light" : "Dark"}
+              </button>
+              <p>Phone: open a playable build in Try and choose Phone under Preview size.</p>
+            </div>
+          </div>
+        </details>
+        <span className="shell-v2-rail-spacer" aria-hidden="true" />
+        <button type="button" className="shell-v2-rail-gear" aria-label="Settings" title="Settings" onClick={onSettings}>⚙</button>
+      </> : <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
         {onNewProject && <button type="button" className="shell-v2-rail-new-project" title="New project"
           aria-label="New project" aria-haspopup="dialog" data-testid="shell-v2-new-project-btn"
           onClick={onNewProject}><UtilityIcon kind="new-project" /><span>New project</span></button>}
@@ -362,7 +399,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           onClick={() => setPref("app.theme", nextTheme)}>
           {theme === "dark" ? "Light" : "Dark"}
         </button>
-      </div>
+      </div>}
     </nav>
   );
 }

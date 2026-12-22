@@ -128,7 +128,10 @@ test("rendered Decide surfaces agree: rail badge equals the Decide queue, Direct
     // Open the project cockpit: Direction (this project's subset) never exceeds the portfolio total.
     await rail.locator("[data-rail-project]").first().click();
     await page.getByTestId("shell-v2-right-stack").waitFor({ timeout: 15_000 });
-    assert.equal(await badge(), total, "rail badge unchanged after selecting a project");
+    // B1: the project cockpit rail has no Decide link; per-project badges stay within the portfolio total.
+    assert.equal(await rail.getByRole("link", { name: /^Decide/ }).count(), 0, "cockpit rail has no Decide link");
+    const badges = await rail.locator(".shell-v2-rail-badge").allTextContents();
+    assert.ok(badges.reduce((sum, text) => sum + Number(text), 0) <= total, "project badges are within the Decide queue count");
     const direction = page.locator(".shell-v2-decide-count");
     if (await direction.count()) {
       const subset = parseInt(await direction.first().innerText(), 10);
