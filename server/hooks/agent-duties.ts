@@ -163,7 +163,7 @@ import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, reportsFailure, reviewTurnText, reviewVerdict, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, reportsFailure, reviewTurnText, reviewVerdict, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1278,6 +1278,10 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null): str
       const snippet = capDigestLine(extra, room);
       return snippet ? `${stamped} — ${snippet}` : stamped;
     }
+    // idea-3401: an untyped reviewer FAIL (`VERDICT: FAIL 4/3/0`, no target) carries the same UNTYPED_FAIL_TAG as
+    // digestVerdictText, so untypedFailLine (watch/display only) reads FAIL from the digest. Still NO-VERDICT for the gate.
+    const failLine = failureVerdictLine(raw);
+    if (failLine) return capDigestLine(`NO-VERDICT: ${UNTYPED_FAIL_TAG} ${failLine}`);
     const firstRev = lines.find((l) => !INLINE_PURE_HEADING_RE.test(l)) ?? lines[0];
     return capDigestLine(`NO-VERDICT: ${firstRev}`);
   }

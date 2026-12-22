@@ -740,3 +740,24 @@ test('idea-3394: lead has a vs watch armed on the worker -> still one ping, work
   assert.equal(r.pings[0].text.match(/worker turn failed/g).length, 1, 'no duplicate folded into the ping: ' + r.pings[0].text);
   assert.ok(r.stamped.some(([aid, l]) => aid === id && l['vs.err-relayed']));
 });
+
+test('idea-3401: the inline reviewer digest tags an untyped FAIL so a report-only watch reads FAIL, never NO VERDICT', async () => {
+  const { untypedFailLine, reviewVerdict } = await import('../server/verdict.mjs');
+  const { itemVerdict } = await import('../server/watch-sets.mjs');
+  const real = readFileSync(new URL('./fixtures/review-final-rn-b7f53029fa4f.txt', import.meta.url), 'utf8');
+  const rev = { profile: 'Review', labels: { role: 'worker', profile: 'Review' } };
+  const item = (report) => ({ kind: 'agent', ref: 'rn-r', state: 'done', labels: { role: 'worker', profile: 'Review' }, report });
+  const d = formatInlineDigest(real, rev);
+  assert.match(d, /^NO-VERDICT: untyped FAIL \(no PASS\|FAIL H\/M\/L <target> line\): VERDICT: FAIL 4\/3\/0/);
+  assert.ok(d.length <= INLINE_DIGEST_MAX);
+  assert.equal(reviewVerdict(d), null, 'the merge gate still refuses the digest');
+  assert.equal(untypedFailLine(d), 'VERDICT: FAIL 4/3/0');
+  assert.equal(itemVerdict(item(d)), 'FAIL (untyped) VERDICT: FAIL 4/3/0');
+  // The FAIL line below prose (not the first line) is still the one carried.
+  const proseFirst = formatInlineDigest('Reviewed the range.\n\nVERDICT: FAIL 2/0/1\nH1 ...', rev);
+  assert.equal(untypedFailLine(proseFirst), 'VERDICT: FAIL 2/0/1');
+  // Null paths: no FAIL keeps the plain NO-VERDICT snippet; a typed FAIL keeps its line; never a PASS.
+  assert.equal(formatInlineDigest('PASS looks fine to me', rev), 'NO-VERDICT: PASS looks fine to me');
+  assert.equal(itemVerdict(item(formatInlineDigest('looked fine, nothing to flag', rev))), null);
+  assert.match(formatInlineDigest('FAIL 0/1/0 c03a33d3', rev), /^FAIL 0\/1\/0 c03a33d3/);
+});
