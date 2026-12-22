@@ -371,7 +371,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 }
 .shell-v2-right-chat-decision > h3, .shell-v2-right-decision[data-folded] > h3 { margin: 0; }
 .shell-v2-right-chat-decision > h3 { padding: 8px; }
-.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-error, .decision-card) { display: none; }
+.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-reply-chat, .shell-v2-right-error, .decision-card) { display: none; }
 .shell-v2-right-chat-decision .dc-summary { display: none; }
 .shell-v2-right-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
@@ -388,6 +388,17 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 .shell-v2-right-reply { display: grid; gap: 4px; margin-top: 6px; }
 .shell-v2-right-reply textarea { box-sizing: border-box; width: 100%; min-height: 40px; resize: vertical; font: inherit; }
 .shell-v2-right-reply button { justify-self: end; }
+/* One Chat fold F1: the row's own box is replaced by this button; armed = outlined, with the hint beside it. */
+.shell-v2-right-reply-chat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 6px;
+
+  > .btn[aria-pressed="true"] { outline: 2px solid var(--text); outline-offset: 1px; }
+  > span { font-size: 12px; color: var(--text); }
+}
 .shell-v2-right-show-more { padding: 0; border: 0; background: none; color: var(--link, inherit); font: inherit; text-decoration: underline; cursor: pointer; }
 
 /* In a short window (Timeline's rail is as tall as the window) an open decision needs the Bugs hits header's line too; it returns when the decision folds. */
