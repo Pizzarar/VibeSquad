@@ -88,6 +88,18 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     await panel.waitFor({ state: "detached" });
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
+    // Try must get focus and then HOLD it past focusOneChat's 1.5s window, so a late tick that steals it back is caught.
+    await tryTab.evaluate(node => new Promise(resolve => {
+      const start = Date.now();
+      let since = 0;
+      const check = () => {
+        const now = Date.now();
+        if (document.activeElement === node) since = since || now; else since = 0;
+        if ((since && now - since >= 1600) || now - start > 3500) resolve();
+        else setTimeout(check, 25);
+      };
+      check();
+    }));
     assert.equal(await tryTab.evaluate(node => document.activeElement === node), true);
 
     // Resize the strip itself to the narrowest desktop fallback. A real phone uses PhoneCockpit.
