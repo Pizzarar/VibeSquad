@@ -1,0 +1,21 @@
+.shell-v2-needs-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid var(--border-strong, currentColor);
+  border-radius: 999px;
+  background: var(--surface-1, transparent);
+  color: var(--text-2, inherit);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+button.shell-v2-needs-chip { cursor: pointer; border-color: var(--st-attn, #ffc46c); color: var(--text-1, inherit); }
+button.shell-v2-needs-chip:hover { background: color-mix(in srgb, var(--st-attn, #ffc46c) 16%, var(--surface-1, transparent)); }
+.shell-v2-needs-chip[data-empty] { opacity: 0.7; }
+.shell-v2-needs-chip-hidden { color: var(--st-attn, #ffc46c); font-weight: 600; }
+.shell-v2-right-more { margin-block-start: 6px; }
+.shell-v2-right-more > button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--text-2, inherit); cursor: pointer; padding: 4px 2px; }
+.shell-v2-right-more-body { max-height: 46vh; overflow: auto; margin-block-start: 4px; }

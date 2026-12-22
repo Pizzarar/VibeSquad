@@ -1774,6 +1774,7 @@ export function BoringDecisionDesk({
   inWorkspace = false,
   embedded = false,
   answerInRail = false,
+  moreOnly = false,
 }: {
   views: TeamView[];
   now: number;
@@ -1787,6 +1788,8 @@ export function BoringDecisionDesk({
   embedded?: boolean;
   /** Shell v2 Direction: show each decision and its context, but answer it in the right rail (one link instead of buttons). */
   answerInRail?: boolean;
+  /** Needs-you panel's More: only the filters, summary, standing waivers and Live status; the cards and the batch bar live elsewhere. */
+  moreOnly?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
@@ -2350,7 +2353,7 @@ export function BoringDecisionDesk({
         <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
           {store.loading ? "Refreshing…" : "Refresh"}
         </button>
-        {!embedded && pills.all.length > 0 && (
+        {(!embedded || moreOnly) && pills.all.length > 0 && (
           <div className="boring-decision-pills" data-testid="boring-decision-pills" role="region" aria-label="Filter by project">
             <div className="boring-decision-pill-presets">
               <button
@@ -2444,7 +2447,7 @@ export function BoringDecisionDesk({
         nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
-      <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
+      {moreOnly ? (!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
         <div className="boring-decision-section-head">
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
@@ -2539,10 +2542,10 @@ export function BoringDecisionDesk({
             <div className="boring-decision-deferred-cards">{renderSquadFeed(deferredFeed, "boring-decision-deferred-squad")}</div>
           </details>
         )}
-      </section>
+      </section>}
 
       {/* 2. Off-screen strip: hands-on test, money/keys, release (follows feed in both stacked & tab order) */}
-      {offscreenItems.length > 0 && (
+      {!moreOnly && offscreenItems.length > 0 && (
         <section className="boring-decision-offscreen" data-testid="boring-decision-offscreen" aria-label="Off-screen items">
           <div className="boring-decision-section-head">
             <h2 className="boring-decision-section-title">Off-screen · Test, money &amp; release</h2>
@@ -2618,7 +2621,7 @@ export function BoringDecisionDesk({
       )}
 
       {/* 3. Live Status Strip: one line per lane, grouped by Squad (after off-screen & scroll-capped < 1900px; right rail in .is-wide) */}
-      {!embedded && <section
+      {(!embedded || moreOnly) && <section
         ref={stripRef}
         className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
         data-testid="boring-decision-strip"
@@ -2695,7 +2698,7 @@ export function BoringDecisionDesk({
       </section>}
 
       {/* 4. Sticky batch Send bar with 5s Undo */}
-      <footer className="boring-decision-bar" data-testid="boring-decision-bar">
+      {!moreOnly && (batch.length > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar">
         <div className="boring-decision-bar-status" role="status" aria-live="polite">
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">
@@ -2809,7 +2812,7 @@ export function BoringDecisionDesk({
             </>
           )}
         </div>
-      </footer>
+      </footer>}
     </div>
   );
 }

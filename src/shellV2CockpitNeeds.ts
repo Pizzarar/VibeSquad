@@ -1,4 +1,4 @@
-import { createContext, useSyncExternalStore } from "react";
+import { createContext, useSyncExternalStore, type ReactNode } from "react";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems.ts";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import type { DecisionItem } from "./BoringDecisionDesk";
@@ -23,6 +23,10 @@ export type CockpitNeeds = {
   /** The project's pending proposal, for the card's Approve (opens ApprovalDialog). */
   proposal?: ProposedSlot;
   onRefresh?: () => void;
+  /** Set only by the cockpit grid: the right stack then collapses at 0 asks and keeps the extras behind "More". */
+  cockpit?: boolean;
+  /** The More body: project filters, standing waivers, Done recently and Live status (not cards). */
+  more?: ReactNode;
 };
 export const CockpitNeedsContext = createContext<CockpitNeeds>({ extra: [], onOpen: () => undefined });
 

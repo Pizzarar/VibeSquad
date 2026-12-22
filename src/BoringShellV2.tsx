@@ -1,7 +1,8 @@
 import { WorkingSignal } from "./WorkingSignal";
 import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
-import { useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { ShellV2NeedsChip } from "./shellV2NeedsChip";
 import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header and the Promise track beside the workspace.
@@ -400,6 +401,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
+    {cockpit && <ShellV2NeedsChip />}
     {attention.canDecide && <ShellV2Decide items={attention.items} count={attention.total}
       queueOnly={attention.queueOnly} projectId={project?.id} onOpenQueue={id => {
         if (id !== project?.id) onProject(id);
@@ -449,7 +451,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station} stationId={stationId}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
         status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
-        onRefresh={() => { pending.refresh(); feed.refresh(); }} />
+        onRefresh={() => { pending.refresh(); feed.refresh(); }}
+        more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
     </main>
   </>} />;
 
