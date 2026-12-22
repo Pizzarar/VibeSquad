@@ -27,7 +27,7 @@ export type VerbContext = {
 export type VerbHandler = (text: string, ctx: VerbContext) => Promise<void | "keep">;
 
 export const ONE_CHAT_VERBS: ReadonlyArray<{ verb: OneChatVerb; usage: string; hint: string }> = [
-  { verb: "idea", usage: "<text>", hint: "Park an idea in the Inbox" },
+  { verb: "idea", usage: "<text> (or --new-team <name> <text>)", hint: "Park an idea in the Inbox, or pin a new team" },
   { verb: "log", usage: "<type> <text>", hint: "Add a line to the Squad log" },
   { verb: "council", usage: "<question>", hint: "Ask a second model" },
   { verb: "spawn", usage: "<role> <prompt>", hint: "Start an agent" },
@@ -47,7 +47,33 @@ const firstWord = (text: string): [string, string] => {
 const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s);
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** `--new-team <name> <text>` (F12): the name is one word or "quoted words"; with no text the name is the idea, as in the old box. */
+export function parseNewTeam(text: string): { name: string; idea: string } | null {
+  const m = /^--new-team(?=\s|$)\s*(?:"([^"]+)"|(\S+))?\s*([\s\S]*)$/.exec(text.trim());
+  if (!m) return null;
+  const name = (m[1] ?? m[2] ?? "").trim();
+  return { name, idea: m[3]!.trim() || name };
+}
+
+/** The text the "Start it in chat" button leaves in the composer. */
+export const newTeamVerbDraft = (name: string): string => {
+  const n = name.trim();
+  return `/idea --new-team ${n ? (/\s/.test(n) ? `"${n}"` : n) + " " : ""}`;
+};
+
 const idea: VerbHandler = async (text, ctx) => {
+  const nt = parseNewTeam(text);
+  if (nt) {
+    if (!nt.name) throw new Error('Name the team: /idea --new-team <name> <text>  (use "quotes" for a name with spaces)');
+    // The route the old "New idea" box used for a new team: pin it, then start its Buddy.
+    // Loaded here: the pin modules need the browser, and most verbs never pin.
+    const [{ createPin, getLastBrainstormProfile }, { spinUpPin }] = await Promise.all([import("./pinActions"), import("./pinFocus")]);
+    const profile = getLastBrainstormProfile("");
+    const pin = await createPin(ctx.teamId, nt.name, nt.idea, { lastProfile: profile || undefined });
+    ctx.note(`Pinned ${pin.lane.name}: ${nt.idea}`);
+    await spinUpPin(pin, profile || undefined);
+    return;
+  }
   const res = await parkIdeasInInbox({ text, splitDump: true, defaultLaneId: ctx.laneId, teamId: ctx.teamId, source: "ui" });
   ctx.note(res.summary);
 };
