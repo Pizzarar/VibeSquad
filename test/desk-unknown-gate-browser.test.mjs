@@ -191,7 +191,7 @@ for (const cond of CONDITIONS) {
       assert.doesNotMatch(await pulse.innerText() + await pulse.getAttribute("aria-label") + await pulse.getAttribute("title"), /Nothing building|lanes idle|quiet/i);
       assert.doesNotMatch(await page.locator(".tl-project-summary").innerText(), /counts last known/);
       const card = page.locator("[data-timeline-card][data-blocked]").first();
-      if (!await card.count()) return; // scheduler down: no cards to select
+      if (!await card.count()) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: no cards to select
       await card.click();
       assert.match(await page.locator(".tl-inspector-head span").first().innerText(), /Blocked · last known/);
       assert.match(await card.getAttribute("aria-label"), /Blocked · last known/);
@@ -201,7 +201,7 @@ for (const cond of CONDITIONS) {
   test(`unknown gate: ${cond.name}: non-blocked active card and waves card label never say Building`, { skip, timeout: 90_000 }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
       const card = page.locator("[data-timeline-card]:not([data-blocked])", { hasText: "Build page layout" }).first();
-      if (!await card.count()) return; // scheduler down: no cards
+      if (!await card.count()) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: no cards
       assert.doesNotMatch(await card.getAttribute("aria-label"), /building/i, "card aria-label");
       assert.match(await card.getAttribute("aria-label"), /last known|status unknown/i);
       await card.click();
@@ -284,5 +284,40 @@ test("unknown gate: Usage station with the scheduler down shows no Live badge", 
 test("unknown gate: Usage station healthy keeps the Live badge", { skip, timeout: 90_000 }, async t => {
   await visit(t, { ...HEALTHY, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-track" }, async page => {
     assert.ok(await page.locator(".shell-v2-station-badge", { hasText: /^Live$/ }).count() > 0, "Live badge when healthy");
+  });
+});
+
+// residual-sweep: fold (more than 3 active rows), Waves empty column, Ask prefill under unknown.
+const MANY = Array.from({ length: 5 }, (_, i) => ({ workId: `m${i}`, project: "vibesquad", lane: "desk", state: "active", nextAction: `Row ${i}` }));
+const BOARD = "/?team=vibesquad&focus=1&agent=station%3Atimeline";
+test("unknown gate: more than 3 active rows fold, and the fold never says 'no agent running' under unknown", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "timeline-board", work: MANY }, async page => {
+    const fold = page.getByTestId("timeline-board").locator(".tb-fold").first();
+    assert.equal(await fold.count(), 1, "the active side folds past 3 rows");
+    const text = await fold.innerText();
+    assert.match(text, /\+2 more/);
+    assert.doesNotMatch(text, /no agent running/i);
+  });
+});
+test("unknown gate: healthy fold keeps the 'no agent running' count for rows without an agent", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { ...HEALTHY, width: 1440, height: 900, url: BOARD, wait: "timeline-board", work: MANY }, async page => {
+    assert.match(await page.getByTestId("timeline-board").locator(".tb-fold").first().innerText(), /\+2 more.*no agent running/i);
+  });
+});
+test("unknown gate: Waves empty Shipped column says 'Status unknown' under unknown, 'nothing yet' when healthy", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "shell-v2-timeline", extraInit: WAVES, work: MANY }, async page => {
+    const none = page.locator(".tl-none");
+    assert.ok(await none.count() > 0, "an empty Shipped column renders");
+    for (const text of await none.allInnerTexts()) assert.doesNotMatch(text, /nothing yet/i);
+    assert.match((await none.allInnerTexts()).join(" "), /Status unknown/);
+  });
+  await visit(t, { ...HEALTHY, width: 1440, height: 900, url: BOARD, wait: "shell-v2-timeline", extraInit: WAVES, work: MANY }, async page => {
+    assert.match((await page.locator(".tl-none").allInnerTexts()).join(" "), /nothing yet/i);
+  });
+});
+test("unknown gate: Waves lens counts and fact tiles show a dash, not zero, under unknown", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
+    const lens = page.locator(".tl-lens:not([data-lens='all']) b");
+    for (const text of await lens.allInnerTexts()) assert.equal(text.trim(), "—");
   });
 });

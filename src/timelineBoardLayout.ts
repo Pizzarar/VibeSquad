@@ -162,8 +162,8 @@ export function countNotes(board: TimelineBoard) {
 }
 
 /** Plain-language context for the "Ask about this" prefill. */
-export function itemContext(item: BoardItem, laneName: string, project: string, now: number): string {
-  const kind = item.bucket === "active" ? (item.noConfirmedAgent ? "Active, no agent confirmed running" : "Active") : item.bucket === "blocked" ? "Blocked" : "Coming";
+export function itemContext(item: BoardItem, laneName: string, project: string, now: number, live = true): string {
+  const kind = item.bucket === "active" ? (item.noConfirmedAgent && live ? "Active, no agent confirmed running" : live ? "Active" : "Active (last known)") : item.bucket === "blocked" ? (live ? "Blocked" : "Blocked (last known)") : live ? "Coming" : "Coming (last known)";
   const parts = [`${item.title} (lane ${laneName}, project ${project})`, kind];
   if (item.bucket === "blocked" && item.reason) parts.push(`reason: ${item.reason}`);
   if (item.waitsOn === "owner") parts.push("waits on the owner");

@@ -139,7 +139,7 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
     } : item) },
     projectId: "vibesquad", pending: [], views: [],
   });
-  assert.equal(quiet.cards.find(card => card.id === "work:timeline").status, "building", "Scheduler state stays active");
+  assert.equal(quiet.cards.find(card => card.id === "work:timeline").status, "queued", "A scheduler-only active row (no running agent) is queued for build, never building");
   assert.equal(quiet.pulse.building, 0, "No live dispatch means no active building pulse");
   assert.equal(timelineSpaceActivity(quiet.spaces.find(space => space.id === "shell")).state, "idle");
 

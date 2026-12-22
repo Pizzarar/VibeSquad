@@ -293,7 +293,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}><UtilityIcon kind="promise-track" /> Promise track</h2>
       {live || concept ? <span className="shell-v2-station-badge">{live ? (gate.known ? "Live" : "Last known") : "Concept"}</span>
-        : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
+        : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : gate.known ? `Wave ${track.wave}` : `Wave ${track.wave} · last known`}</span>}
     </div>
     {unknownTrack && showSlots && <UnknownNote text="Status unknown: Built, Cards and Scope are hidden until the link is confirmed." />}
     {owner && feed.status && showSlots && gate.known && <div className="shell-v2-tiles shell-v2-track-summary" role="group" aria-label="Wave summary">
@@ -328,7 +328,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           const key = exploringLaneKey(projectId, laneId);
           const pressed = selected === key;
           const name = [laneLabel(projectId, laneId), !project && (projectLabel?.(projectId) ?? projectId)].filter(Boolean).join(" · ");
-          const workerSummary = workers.length ? `${workers.length} ${workers.length === 1 ? "worker" : "workers"} in flight` : "";
+          const workerSummary = workers.length ? `${gate.known ? "" : "last known: "}${workers.length} ${workers.length === 1 ? "worker" : "workers"} in flight` : "";
           const workerTitles = workers.map(({ agent }) => agentDisplayName(agent)).filter(Boolean).join(" · ");
           const detail = [leadLabel, workerSummary].filter(Boolean).join(" · ");
           const hasSummary = Boolean(detail || reasons.length > 0 || errors.length > 0 || event);
@@ -345,8 +345,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               {errors.map(({ key: errKey, text }) => <p key={errKey} className="shell-v2-live-lane-error" title={text}>{text}</p>)}
               {event && <p title={event.text}>{event.text}</p>}
               {pressed && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-live-lane-inspector">
-                {workerTitles ? <><p>{`Status: ${state}`}</p><p>{workerTitles}</p></>
-                  : <p>{`Status: ${state}`}{!leadLabel ? " · No active lead" : ""} · {link === "up" ? "0 workers in flight" : <UnknownNote text="workers: status unknown" />}</p>}
+                {workerTitles ? <><p>{`Status: ${gate.known ? state : `last known: ${state}`}`}</p><p>{workerTitles}</p></>
+                  : <p>{`Status: ${gate.known ? state : `last known: ${state}`}`}{!leadLabel ? (gate.known ? " · No active lead" : " · no lead known") : ""} · {link === "up" ? "0 workers in flight" : <UnknownNote text="workers: status unknown" />}</p>}
                 {onOpenLane && canOpenLane && !canOpenLane(projectId, laneId) && <button type="button" className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open-disabled" disabled title={noLaneTarget}>Open lane</button>}
                 {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
                   href={slot
@@ -407,7 +407,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           const name = laneLabel(projectId, laneId);
           const code = `@${laneId}`;
           const location = project ? code : `${code} · ${projectLabel?.(projectId) ?? projectId}`;
-          const title = `${name} · ${location}${stage === "unknown" ? "" : ` · ${explorationStages[stage]}`} · ${state}`;
+          const title = `${name} · ${location}${stage === "unknown" ? "" : ` · ${explorationStages[stage]}`} · ${gate.known ? state : `last known: ${state}`}`;
           const card = <>
             <span className="shell-v2-exploring-glyph" aria-hidden={state === "Exploring"}
               aria-label={state === "Exploring" ? undefined : state} role="img" />
