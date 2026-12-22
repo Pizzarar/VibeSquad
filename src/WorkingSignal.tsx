@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { workingSignalState, liveProjectState, liveClaim, type RunnerLink } from "./workingSignal";
+import { workingSignalState, liveProjectState, liveClaim, type RunnerLink } from "./workingSignalLogic";
 import { DEMO } from "./paseo";
 import { getRunnerLink, onRunnerLinkChange } from "./runnerBridge";
 import "./workingSignal.css";
@@ -57,9 +57,10 @@ export function WorkingSignal({ running, labelled = false, marker, className = "
   if (s.offline && labelled) return <span className={`vs-working-signal vs-working-offline ${className}`.trim()} data-working="offline" data-motion="off"
     data-testid={testId ?? "working-signal"} role="status"><i aria-hidden="true" /><span className="vs-working-text">{s.label}</span></span>;
   if (!s.on) return null;
+  const textShown = labelled || s.motion === "still";
   return <span className={`vs-working-signal ${className}`.trim()} data-working="on" data-motion={s.motion}
     data-testid={testId ?? "working-signal"} role="status" title={`${s.running} running`}>
     <i aria-hidden="true" />
-    <span className={labelled || s.motion === "still" ? "vs-working-text" : "vs-working-text vs-working-sr"}>{s.label}</span>
+    <span className={textShown ? "vs-working-text" : "vs-working-text vs-working-sr"}>{s.label}</span>
   </span>;
 }

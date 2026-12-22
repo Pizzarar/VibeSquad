@@ -36,7 +36,7 @@ async function loadTimelineModule() {
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
-    "./workingSignal": new URL("../src/workingSignal.ts", import.meta.url).href,
+    "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
     "./timelineBoardLogic": new URL("../src/timelineBoardLogic.ts", import.meta.url).href,
     "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
@@ -804,11 +804,11 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     assert.equal(await empty.board.locator(".tb-notice").count(), 0);
     await empty.board.locator('.tb-tile[data-bucket="coming"]').click();
     assert.match(await empty.board.locator(".tb-empty").innerText(), /Nothing is listed as coming yet/);
-    // Failed first load: the roster's rows still show, counts are marked partial, and the notice says what is missing.
+    // Failed first load: the roster's rows still show, the Active count says "Status unknown", and the notice says what is missing.
     const down = await openBoard(openPage, baseUrl, { routes: boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r) });
     await down.board.locator(".tb-notice").waitFor();
     assert.match(await down.board.locator(".tb-notice").innerText(), /Some work couldn't load\. Active and Blocked counts may be incomplete, and upcoming work may be missing\./);
-    assert.match(await down.board.locator(".tb-tile[data-bucket=\"active\"]").innerText(), /partial/);
+    assert.match(await down.board.locator(".tb-tile[data-bucket=\"active\"]").innerText(), /Status unknown/);
     assert.equal(await down.board.locator('.tb-tile[data-bucket="coming"] b').innerText(), "—", "Coming has nothing to show and its feed is down: a dash, not 0");
     assert.ok(await down.board.locator(".tb-lane").count() > 0, "the roster's rows still show");
     assert.equal(await down.board.getByTestId("timeline-coming-empty").count(), 0);

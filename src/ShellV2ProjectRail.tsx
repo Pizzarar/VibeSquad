@@ -1,5 +1,5 @@
 import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
-import { liveProjectState } from "./workingSignal";
+import { liveProjectState } from "./workingSignalLogic";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";

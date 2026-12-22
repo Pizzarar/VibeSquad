@@ -7,7 +7,7 @@ import { RIGHT_STACK_DECISION_LIMIT, rightStackDecisions } from "./shellV2RightS
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
-import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignal";
+import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
 import { useRunnerLink } from "./WorkingSignal";
 import { UtilityIcon } from "./utilityIcons";
 

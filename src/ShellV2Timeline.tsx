@@ -1,5 +1,5 @@
 import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
-import { agentsCopy, liveRunning, liveClaim, lastKnownText, type RunnerLink } from "./workingSignal";
+import { agentsCopy, liveRunning, liveClaim, lastKnownText, type RunnerLink } from "./workingSignalLogic";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type DragEvent, type RefObject,

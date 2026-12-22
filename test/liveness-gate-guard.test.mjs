@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 // idea-3221: source-level guard. A cockpit liveness surface must read roster-derived "running / building / working" values through
-// the one gate in src/workingSignal.ts (liveClaim / liveRunning / liveProjectState / lastKnownText) or the shared <WorkingSignal>.
+// the one gate in src/workingSignalLogic.ts (liveClaim / liveRunning / liveProjectState / lastKnownText) or the shared <WorkingSignal>.
 // Line-based on purpose: each rule names the exact shape it forbids, and the self-check below proves the rules can fail.
 const FILES = ["ShellV2ProjectRail.tsx", "BoringShellV2.tsx", "ShellV2Timeline.tsx", "TimelineBoardView.tsx", "ShellV2BuildTimelineStrip.tsx"];
 const GATE = /\b(liveClaim|liveRunning|liveProjectState|lastKnownText|lastKnownCopy|useRunnerLink)\b|<WorkingSignal\b|<LiveProjectState\b|<StatusUnknownState\b/;

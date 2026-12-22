@@ -1,7 +1,7 @@
 // Timeline board screen (idea-3147 T2b, option A: one row per lane around a NOW line). Rendering only: the data comes from
 // buildTimelineBoard and the rules from timelineBoardLayout, so a three-column view can replace this file's body alone.
 import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
-import { liveClaim } from "./workingSignal";
+import { liveClaim } from "./workingSignalLogic";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";

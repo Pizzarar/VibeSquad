@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { transformSync } from "rolldown/utils";
-import { workingSignalState, runningCopy, agentsCopy, liveRunning, lastKnownCopy } from "../src/workingSignal.ts";
+import { workingSignalState, runningCopy, agentsCopy, liveRunning, lastKnownCopy } from "../src/workingSignalLogic.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 test("working signal: running -> on and animated", () => {
@@ -67,7 +67,7 @@ async function loadStrip() {
     "./shellV2CockpitNeeds": url("export const railRowId = id => id, revealRailNeedsYou = () => {};"),
     "./teams": url("export const countsAsNeedsYou = m => !!m.attention, isHiddenLane = () => false;"),
     "./ui": url("export const derived = () => ({ views: [] }), subscribeTree = () => () => {};"),
-    "./workingSignal": new URL("../src/workingSignal.ts", import.meta.url).href,
+    "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./WorkingSignal": url("export const useRunnerLink = () => 'up';"),
     "./utilityIcons": url("export const UtilityIcon = () => null;"),
   };
