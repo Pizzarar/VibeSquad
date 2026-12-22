@@ -122,6 +122,15 @@ export function spendSummary(status: SchedulerStatus | null, projectId: string |
   return { usd: sum(w => w.spend?.usd), tokens: sum(w => w.spend?.tokens), capUsd: cap("maxUsd"), capTokens: cap("maxTokens") };
 }
 
+/** True once the scheduler has actually recorded spend for this work. Nothing recorded is "no data", not "$0". */
+export function hasRecordedSpend(status: SchedulerStatus | null, projectId: string | null): boolean {
+  return workOf(status, projectId).some(w => {
+    const spend = w.spend;
+    return !!spend && ((typeof spend.usd === "number" && Number.isFinite(spend.usd) && spend.usd >= 0)
+      || (typeof spend.tokens === "number" && Number.isFinite(spend.tokens) && spend.tokens >= 0));
+  });
+}
+
 export function formatUsd(usd: number): string {
   return usd >= 100 || Number.isInteger(usd) ? `$${Math.round(usd).toLocaleString("en-US")}` : `$${usd.toFixed(2)}`;
 }

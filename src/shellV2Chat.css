@@ -41,6 +41,9 @@
   color: var(--muted);
 }
 
+/* The hub-fallback explanation wraps (and has a tooltip) instead of being clipped. */
+.shell-v2-right-chat-lanes[data-wrap] { flex: 1 1 8rem; overflow: visible; text-overflow: clip; white-space: normal; }
+
 .shell-v2-right-chat-panel > header > button {
   margin-inline-start: auto;
   flex: none;

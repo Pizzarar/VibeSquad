@@ -28,9 +28,14 @@ function RailMark({ rows, color, size }: { rows: readonly string[]; color: strin
   );
 }
 
-function RailDecide({ count }: { count: number }) {
+function RailDecide({ count, onDecide }: { count: number; onDecide?: () => void }) {
+  // In-app navigation keeps the session query (demo, riff) that a full-page link would drop.
   return (
-    <a href="?view=decisions" aria-label={`Decide (${count})`}>
+    <a href="?view=decisions" aria-label={`Decide (${count})`} onClick={onDecide ? event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+      event.preventDefault();
+      onDecide();
+    } : undefined}>
       Decide{count > 0 && <span className="shell-v2-rail-badge" aria-hidden="true">{count}</span>}
     </a>
   );
@@ -51,7 +56,7 @@ function readCollapsed(): Record<string, boolean> {
   return {};
 }
 
-export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings }: {
+export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings, onDecide }: {
   projects: RailProject[];
   decideCount: number;
   folders: FolderDef[];
@@ -59,6 +64,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   onProject: (id: string) => void;
   onNewProject?: () => void;
   onSettings: () => void;
+  onDecide?: () => void;
 }) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);
@@ -336,7 +342,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           aria-label="New project" aria-haspopup="dialog" data-testid="shell-v2-new-project-btn"
           onClick={onNewProject}><UtilityIcon kind="new-project" /><span>New project</span></button>}
         {canEdit && <button type="button" onClick={() => openDialog({ kind: "create" })}>+ New folder</button>}
-        {canEdit && <RailDecide count={decideCount} />}
+        {canEdit && <RailDecide count={decideCount} onDecide={onDecide} />}
         <details ref={phoneHint}
           onBlur={event => {
             if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;

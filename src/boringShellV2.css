@@ -526,6 +526,8 @@ html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) > * { flex-shri
 html[data-vibe="boring"] .shell-v2-center { container: shell-v2-center / size; }
 html[data-vibe="boring"] .shell-v2-center .home-columns[data-workspace] { grid-template-columns: minmax(0, 1fr); }
 html[data-vibe="boring"] .shell-v2-center .drawer > .composer { max-height: 40cqh; overflow-y: auto; }
+/* --measure-col (cqw based) resolves to 0 for the size-container composer row in a narrow lane chat; pin it to the footer width so the composer is never clipped. */
+html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-convo-col) > .composer > .boring-composer-row { align-self: stretch; width: 100%; max-width: 100%; box-sizing: border-box; }
 html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack {
   max-height: max(0px, calc(100% - 191px));
 }
@@ -795,3 +797,7 @@ html[data-vibe="boring"] .shell-v2-open-lane {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* Desk shellv2 r4 m2: the Direction/Needs-you column is scrollable, so the whole ask (e.g. a merge action) shows unclamped; no Show more is needed. */
+html[data-vibe="boring"] .shell-v2-center .boring-needs-reason:not(.expanded),
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-reason:not(.expanded) { display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
