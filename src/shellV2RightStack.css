@@ -270,6 +270,12 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* At 1091-1100px the rail is ~260px: title, Expand, More and "All projects" do not fit one row, so the link wraps under them rather than clipping. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { container-type: inline-size; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header { flex-wrap: wrap; row-gap: 2px; } /* only Needs you wraps; the chat and Bugs headers stay one row so the transcript keeps its height */
+  /* At ~260px Needs you's title, Expand, More and All projects still share one row, so an open decision keeps the height of the second row for its answers. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header { flex-wrap: nowrap; gap: 1px; padding-inline: 3px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header > h2 > .shell-v2-right-disclosure { gap: 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header .shell-v2-right-chevron::before { margin-inline-end: 3px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header .shell-v2-right-count { padding-inline: 3px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header > :is(a, button):not(.shell-v2-right-disclosure) { padding: 0 2px; font-size: 0.82em; }
   @container (max-width: 340px) {
     .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { display: none; }
     .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 0 0 auto; }

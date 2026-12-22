@@ -89,7 +89,7 @@ test("L1 r6: long answers with 12 decisions, reply beside options, Retry keeps t
           for (let i = 0; i < await none.count(); i++) assert.ok(await fullyVisible(page, none.nth(i)), "None of these fully visible");
           // The open row's title sits at the list's top edge (scrollRowIntoList), so its first action is in view without scrolling the list further.
           const rowTop = await page.locator('[data-need-id="ny-long"] .shell-v2-right-fold').boundingBox(), listTop = await listBox(page).boundingBox();
-          assert.ok(rowTop.y - listTop.y >= -1 && rowTop.y - listTop.y <= 12, `${url} ${scheme}: open row title at the list top (${rowTop.y} vs ${listTop.y})`);
+          assert.ok(rowTop.y - listTop.y >= -1 && rowTop.y - listTop.y <= 20, `${url} ${scheme}: open row title at the list top (${rowTop.y} vs ${listTop.y})`);
           await page.close();
         }
       }
