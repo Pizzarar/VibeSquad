@@ -717,19 +717,25 @@ export function reduceTurn(t, e) {
     if (!inTurn) {
       t.errSinceInput = false;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
-      t.cancelled = false;
+      t.cancelled = false; t.cancelNote = undefined;
     }
     t.awaiting = true;
     return null;
   }
   if (e.type === "error") { if (inTurn) { t.errored = true; t.error = e.message; t.errSinceInput = true; } return null; }
   if (e.type === "cancel") { if (inTurn) t.cancelled = true; return null; }
+  // idea-3380: an adapter turn that ends `cancelled` on its own (Grok after a refused tool, once idea-3372's re-prompts run out)
+  // did not complete: no digest may read its trailing text as a reviewer's missing verdict. The runner's note names the cause.
+  if (e.type === "turn_done") {
+    if (inTurn && e.stopReason === "cancelled") { t.cancelled = true; if (e.note) t.cancelNote = String(e.note); }
+    return null;
+  }
   if (e.type === "status" && e.status && e.resume === true) {
     // A prompt-less resume (Runner._settleResume / unwedge): the process came back (or gave up), no turn ran. Never a
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.cancelled = false; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -746,13 +752,14 @@ export function reduceTurn(t, e) {
     if (t.status === "running") {
       t.errored = false; // next turn began
       t.error = undefined;
-      t.cancelled = false;
+      t.cancelled = false; t.cancelNote = undefined;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       return wasRunning ? null : { kind: "turn_started" };
     }
     if (inTurn && t.status === "idle") {
       t.awaiting = false;
-      const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed") } } : t.cancelled ? { kind: "cancelled" } : { kind: "completed" };
+      const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed") } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
+      t.cancelNote = undefined;
       return { kind: "turn_ended", turnId: String(e.seq), outcome };
     }
     return null;

@@ -26,7 +26,7 @@ import { isDigestAgent, isRetiredRole } from "./identity.mjs";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 // rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
 // including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
-import { VERDICT_PREFIX_SRC, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix } from "./verdict.mjs";
+import { VERDICT_PREFIX_SRC, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
 
 export const WATCH_KINDS = Object.freeze(["agent", "suite", "restart"]);
 export const DEFAULT_STALL_MIN = 15;
@@ -448,7 +448,8 @@ export function classifyItem(item, set, ctx) {
       const attested = done.verdict?.reviewer === item.ref ? done.verdict.line : undefined;
       // A self-report suppresses duplicate delivery, not the final's verdict.
       // Empty means a final was available but did not contain a typed verdict.
-      const verdictLine = selfReported && o.finalText ? (reviewVerdict(o.finalText)?.line ?? "") : attested;
+      // idea-3381: an untyped FAIL line stays so itemVerdict still reads FAIL.
+      const verdictLine = selfReported && o.finalText ? (reviewVerdict(o.finalText)?.line ?? untypedFailLine(o.finalText) ?? "") : attested;
       return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: done.text, ...fin,
         ...(verdictLine !== undefined && { verdictLine }) };
     }
@@ -461,6 +462,9 @@ export function classifyItem(item, set, ctx) {
     // Bug A (11-13): a turn that ended with a non-empty final assistant message is a report, in any round (also after a
     // re-prompt). `finalText` is read from the timeline for an idle agent and cleared when a new turn starts.
     if (!busy && (o.archived || o.status !== "closed") && o.status !== "error" && o.finalText && (o.archived || Math.max(o.activeAt ?? -Infinity, o.progressAtMs ?? -Infinity) >= floor)) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: o.finalText, ...fin };
+    // idea-3380: the turn ended cancelled or failed with no report (Grok ends a Review turn `cancelled` after a refused tool,
+    // rn-ddcbc84a47dc / rn-bab3a43b3985): an early exit with no review output, not a reviewer that forgot its verdict line.
+    if (o.endedEarly) return { phase: o.archived ? "archived" : o.status || "idle", state: "stalled", reason: `ended-early (${o.endedEarly})` };
     if (o.archived) return { phase: "archived", state: "stalled", reason: "archived" };
     if (o.lossPendingAt !== undefined) {
       const ps = since("recovering", o.lossPendingAt);
@@ -675,7 +679,14 @@ export function itemVerdict(item) {
   // An orphan-sweep report ("UNVERIFIED (digest failed): FAIL 1/0/3 <sha>") still carries the final's verdict line.
   const source = item.final ?? item.verdictLine ?? stripUnverifiedPrefix(item.report).replace(/[ \t]+reviewer=.*/g, "");
   const v = reviewVerdict(source);
-  if (!v) return null;
+  if (!v) {
+    // idea-3381: a FAIL the gate cannot type (rn-b7f53029fa4f `VERDICT: FAIL 4/3/0`, no target) is still a FAIL, never NO VERDICT
+    // and never a PASS. It shows the reviewer's own line; the merge gate (vs verdict) still refuses it as untyped.
+    // Known implementers keep `done (impl)`: their FAIL words are reports, not review verdicts.
+    if (isImplItem(item)) return null;
+    const fail = untypedFailLine(source) ?? untypedFailLine(item.report);
+    return fail ? `FAIL (untyped) ${oneLine(fail, 120)}` : null;
+  }
   const prefix = v.kind === "plan" ? "plan:" : v.base ? v.base + ".." : "";
   return `${v.verdict} ${v.high}/${v.medium}/${v.low} ${prefix}${v.sha}`;
 }
@@ -1123,12 +1134,19 @@ export function createWatchEngine({
         o.activeAt = t;
         o.attention = false;
         o.finalText = "";
+        delete o.endedEarly;
       }
       if (ev.kind === "turn_ended" && ev.agentId) {
         const o = obsFor(String(ev.agentId));
         o.attention = false;
         o.activeAt = t;
         o.finalChecked = 0; // re-read the final message on the next tick
+        // idea-3380: remember a cancelled / failed end so a report-less item stalls as an early exit, not NO VERDICT.
+        const kind = ev.outcome?.kind;
+        if (kind === "cancelled" || kind === "failed") {
+          const why = String(ev.outcome?.reason ?? ev.outcome?.error?.message ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+          o.endedEarly = why ? `${kind}: ${why}` : kind;
+        } else if (kind) delete o.endedEarly;
       }
     } catch (e) {
       log(`watch runner event failed: ${e?.message ?? e}`);

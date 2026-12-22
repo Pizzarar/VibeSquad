@@ -1059,7 +1059,9 @@ test("unparseable, ambiguous or partial verdicts never yield a binding PASS", ()
     assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, lastMessage);
     assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null, lastMessage);
     assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }), null, lastMessage);
-    assert.equal(itemVerdict({ kind: "agent", final: lastMessage || "no verdict", report: pass }), null, lastMessage);
+    // idea-3381: the watch never reads a PASS here; a FAIL attempt (a PASS reporting highs, a garbled FAIL) reads FAIL (untyped).
+    const watched = itemVerdict({ kind: "agent", final: lastMessage || "no verdict", report: pass });
+    assert.ok(watched === null || watched.startsWith("FAIL (untyped) "), `${lastMessage} -> ${watched}`);
   }
 });
 
@@ -1099,7 +1101,8 @@ test("a watch self-report cannot supersede a failed or malformed final", () => {
     const info = classifyItem(item, { createdAt: done.ts }, {
       now: Date.parse(done.ts), reports: new Map([[item.ref, [done]]]), agents: new Map([[item.ref, { status: "idle", finalText }]]),
     });
-    assert.equal(itemVerdict({ ...item, ...info }), finalText.includes("missing") ? null : finalText);
+    // idea-3381: an untyped FAIL final stays a FAIL in the watch (it was NO VERDICT), never the self-report's PASS.
+    assert.equal(itemVerdict({ ...item, ...info }), finalText.includes("missing") ? "FAIL (untyped) FAIL missing counts" : finalText);
   }
 });
 
