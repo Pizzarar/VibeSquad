@@ -8,7 +8,7 @@ import { DEMO } from "./demoFlag";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal";
 import { runnerReloadTimeline } from "./runnerBridge";
 import { AgentTitleEdit } from "./QuickWinsUi";
-import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
+import { isImeComposing } from "./IdeaInbox";
 import { ConfirmButton, ago, shortPath, useTick } from "./ui";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { AGENT_TYPE_LABEL, TEAMS, isHubLaneId, kindOf } from "./teams";
@@ -46,13 +46,7 @@ export type BoringAgentHeaderProps = {
   onSuccessor?: (profileName?: string) => void;
   toggleSummary: () => void;
   summaryOpen: boolean;
-  setInboxPopoverOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  inboxPopoverOpen: boolean;
-  inboxDumpText: string;
-  setInboxDumpText: (v: string) => void;
-  inboxParking: boolean;
   inboxToast: string;
-  parkToInbox: (text: string, fromComposer: boolean) => void;
   summaryText: string;
   setSummaryText: (v: string) => void;
   summaryPath: string;
@@ -313,9 +307,6 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
                   <button type="button" role="menuitem" data-testid="boring-summary-btn" onClick={() => { p.toggleSummary(); close(); }}>
                     {p.summaryOpen ? "Hide summary" : "Summary"}
                   </button>
-                  <button type="button" role="menuitem" data-testid="brainstorm-park-inbox-btn" title="Dump ideas straight into the Idea Inbox (0 tokens)" onClick={() => { p.setInboxPopoverOpen((v) => !v); close(); }}>
-                    Park in Inbox
-                  </button>
                 </>
               )}
               <div className="boring-agent-menu-sep" role="separator" />
@@ -359,28 +350,6 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
           )}
         </div>
       </header>
-      {p.isBs && p.inboxPopoverOpen && (
-        <div className="boring-agent-panel" data-testid="brainstorm-inbox-popover">
-          <div className="boring-agent-panel-head">
-            <span className="muted small">One idea per line → Idea Inbox (0 tokens)</span>
-            <button type="button" className="boring-hdr-btn" disabled={p.inboxParking || !p.inboxDumpText.trim()} onClick={() => void p.parkToInbox(p.inboxDumpText, false)}>
-              {p.inboxParking ? "Parking…" : "Park in Inbox"}
-            </button>
-          </div>
-          <textarea
-            rows={3}
-            value={p.inboxDumpText}
-            onChange={(e) => p.setInboxDumpText(e.target.value)}
-            placeholder="One idea per line (Enter to park · Shift+Enter for newline)"
-            onKeyDown={(e) => {
-              if (shouldComposerSubmit(e) && p.inboxDumpText.trim()) {
-                e.preventDefault();
-                void p.parkToInbox(p.inboxDumpText, false);
-              }
-            }}
-          />
-        </div>
-      )}
       {p.isBs && p.inboxToast && (
         <div className="boring-agent-panel" role="status" data-testid="brainstorm-inbox-toast">{p.inboxToast}</div>
       )}

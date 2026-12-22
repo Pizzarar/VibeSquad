@@ -2011,25 +2011,6 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
   align-items: center;
   justify-content: space-between;
 }
-.brainstorm-inbox-popover {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  background: var(--well);
-  border: 1px dashed var(--cyan);
-}
-.brainstorm-inbox-popover textarea {
-  width: 100%;
-  box-sizing: border-box;
-  background: var(--navy);
-  color: var(--text);
-  border: 1px solid var(--line);
-  padding: 6px 8px;
-  font-family: var(--mono);
-  font-size: 11px;
-  resize: vertical;
-}
 .inbox-body {
   padding: 10px 12px 12px;
   display: flex;
@@ -2953,7 +2934,6 @@ html {
 .brainstorm-warn-banner,
 .brainstorm-handoff-banner,
 .brainstorm-feedback-bar,
-.brainstorm-inbox-popover textarea,
 .inbox-input,
 .inbox-card-text,
 .lane-topic-item,

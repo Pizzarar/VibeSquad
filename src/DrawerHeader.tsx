@@ -572,13 +572,7 @@ export type DrawerHeaderProps = {
   summaryLoading: boolean;
   summarySaving: boolean;
   saveSummary: () => Promise<void>;
-  inboxPopoverOpen: boolean;
-  setInboxPopoverOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  inboxDumpText: string;
-  setInboxDumpText: (v: string) => void;
-  inboxParking: boolean;
   inboxToast: string;
-  parkToInbox: (text: string, fromComposer: boolean) => void;
   restartedFrom: string;
   feedbackDismissed: boolean;
   onFeedback: (verdict: "good" | "lost") => Promise<void>;

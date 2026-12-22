@@ -17,6 +17,8 @@ export type BoringComposerBarProps = {
   stagedHint?: string | null;
   isBs: boolean;
   inboxParking: boolean;
+  /** Overrides the park button tooltip (an empty draft with no One Chat to hand it to). */
+  parkTitle?: string;
   running: boolean;
   sendDisabled: boolean;
   interruptDisabled: boolean;
@@ -50,7 +52,7 @@ export function BoringComposerBar(p: BoringComposerBarProps) {
           </button>
         )}
         {p.isBs && (
-          <button type="button" className="boring-composer-icon" data-testid="boring-composer-park-btn" title="Park draft into Idea Inbox (0 tokens)" aria-label="Park in Inbox" disabled={p.inboxParking} onClick={p.onPark}>
+          <button type="button" className="boring-composer-icon" data-testid="boring-composer-park-btn" title={p.parkTitle ?? "Park draft into Idea Inbox (0 tokens)"} aria-label="Park in Inbox" disabled={p.inboxParking} onClick={p.onPark}>
             <UtilityIcon kind="park" />
           </button>
         )}
