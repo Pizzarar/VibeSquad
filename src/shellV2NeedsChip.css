@@ -19,3 +19,9 @@ button.shell-v2-needs-chip:hover { background: color-mix(in srgb, var(--st-attn,
 .shell-v2-right-more { margin-block-start: 6px; }
 .shell-v2-right-more > button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--text-2, inherit); cursor: pointer; padding: 4px 2px; }
 .shell-v2-right-more-body { max-height: 46vh; overflow: auto; margin-block-start: 4px; }
+.shell-v2-center-chip { margin-inline-start: 10px; font-weight: 400; }
+html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace[data-no-needs] {
+  grid-template-columns: minmax(0, 1fr) clamp(190px, 22%, 320px);
+}
+html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-column[hidden] { display: none; }
+html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-station-panel { grid-area: 1 / 1 / 2 / -1; }

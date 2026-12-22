@@ -1736,25 +1736,37 @@ export function WorkspaceTitle({ id, children }: { id: string; children: React.R
   );
 }
 
-export function DecisionDeskWorkspace({ active, attention, centerTitle, children, selected }: {
+export function DecisionDeskWorkspace({ active, attention, centerTitle, children, selected, asks, onShowHidden }: {
   active: boolean;
   attention: React.ReactNode;
   centerTitle: string;
   children: React.ReactNode;
   selected: React.ReactNode;
+  /** Open asks (count) and asks the project filter hides. With neither, the Needs-you column folds away and a chip stays. */
+  asks?: { count: number; hidden: number };
+  onShowHidden?: () => void;
 }) {
+  const none = active && !!asks && asks.count + asks.hidden === 0;
+  const onlyHidden = active && !!asks && asks.count === 0 && asks.hidden > 0;
+  const chip = active && asks && (
+    asks.count + asks.hidden === 0
+      ? <span className="shell-v2-needs-chip" data-testid="shell-v2-needs-chip" data-empty="true">Needs you · <b data-testid="needs-chip-count">0</b></span>
+      : <button type="button" className="shell-v2-needs-chip" data-testid="shell-v2-needs-chip" onClick={onShowHidden}
+          title={asks.hidden > 0 ? `${asks.hidden} hidden by the project filter. Click to show all projects.` : `${asks.count} waiting`}>
+          Needs you · <b data-testid="needs-chip-count">{asks.count}</b>{asks.hidden > 0 && <span className="shell-v2-needs-chip-hidden"> +{asks.hidden} hidden</span>}</button>
+  );
   return (
     // Keep the workspace subtree mounted as the frame adds or removes its columns.
     <div className={active ? "boring-decision-desk shell-v2-workspace" : "boring-frame-content"}
-      data-testid={active ? "shell-v2-workspace" : undefined}>
-      <section className={active ? "shell-v2-column" : "boring-frame-content"}
+      data-testid={active ? "shell-v2-workspace" : undefined} data-no-needs={none || undefined} data-only-hidden={onlyHidden || undefined}>
+      <section className={active ? "shell-v2-column" : "boring-frame-content"} hidden={none || undefined}
         aria-labelledby={active ? "shell-v2-attention-title" : undefined}>
         {active && <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>}
         <div className={active ? "shell-v2-attention-body" : "boring-frame-content"}>{attention}</div>
       </section>
       <section className={active ? "shell-v2-column shell-v2-center" : "boring-frame-content"}
         aria-labelledby={active ? "shell-v2-center-title" : undefined}>
-        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>}
+        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}{chip && <span className="shell-v2-center-chip">{chip}</span>}</WorkspaceTitle>}
         {children}
       </section>
       {active && selected}

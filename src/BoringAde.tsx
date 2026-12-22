@@ -54,6 +54,7 @@ import { ThinkingSpacePill } from "./ThinkingSpacePill";
 import { applyFromConversation } from "./ApplyToPromiseSheet";
 import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
+import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, type DecisionItem } from "./BoringDecisionDesk";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -1407,6 +1408,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     openShellLane(projectId, laneId);
   };
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
+  // The Needs-you column earns its width only with asks: none (counting ones the project filter hides) collapses it to a chip.
+  const openAll = DecisionDesk.useOpenDecisions();
+  const asks = {
+    count: attentionRows.filter(({ item }) => isCountedAttention(item)).length + decisionScope.visibleItems.length + decisionScope.waitingProposals,
+    hidden: Math.max(0, openAll.length - decisionScope.visibleItems.length) + Math.max(0, decisionScope.totalProposals - decisionScope.waitingProposals),
+  };
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
       <BoringDecisionDesk views={allViews} scope={decisionScope} key={decisionProject ?? ""}
@@ -1417,7 +1424,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     </div>
   );
   const wrapWorkspace = (content: ReactNode) => (
-    <DecisionDesk.DecisionDeskWorkspace active={workspace}
+    <DecisionDesk.DecisionDeskWorkspace active={workspace} asks={asks} onShowHidden={() => decisionScope.updateOverrides(applyAllPreset(decisionScope.pills.all))}
       attention={!opening && (mode === "decisions" || (workspace && mode === "chat")) ? decisionDesk
         : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
