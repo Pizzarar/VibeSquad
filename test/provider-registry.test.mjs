@@ -10,7 +10,7 @@ import {
   capAliasRoute,
   providerModelRows,
 } from "../server/providers-catalog.mjs";
-import { OPENCODE_GO_POOL, modelRows, registryRow, validateModelRegistry, providerOfAlias, resolveRegisteredModel } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, modelRows, registryRow, validateModelRegistry, providerOfAlias, resolveModelRequest, resolveRegisteredModel } from "../server/provider-registry.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import { REVIEW_FAMILIES, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
 import { capKin, normalizeProviderFamily, pickRoleProfile } from "../server/provider-failover.mjs";
@@ -378,4 +378,35 @@ test("idea-2923 round 4 M3: a version-bound CLI guest (codex) and the grok acp g
   assert.equal(guestPlatformBlocked({ oneShotGuest: { kind: "cli", cli: "x" }, oneShotToolsOff: { cliVersions: [] } }, "win32"), false);
   assert.equal(guestPlatformBlocked({ oneShotGuest: { kind: "acp", cli: "grok" } }, "win32"), true);
   assert.equal(guestPlatformBlocked(undefined, "win32"), false);
+});
+
+// Grok L1/L2 rn-d39bbf225109: abbreviation expansion ranks live (active/trial) rows ahead of watch/off rows.
+const offOrWatch = (prefix) => modelRows().filter((r) => ["watch", "off"].includes(r.status) && r.id.startsWith(`${prefix}-`));
+
+test("resolveModelRequest: an abbreviation matching only watch/off rows still resolves", () => {
+  const [row] = offOrWatch("gemini-pro-orchestrator");
+  assert.ok(row, "precondition: a watch/off row extends gemini-pro-orchestrator-");
+  assert.equal(resolveModelRequest("gemini-pro-orchestrator", [{ id: row.id }]), row.id);
+  const off = modelRows().find((r) => r.status === "off" && r.id === "gpt-6.2-astra");
+  assert.ok(off, "precondition: gpt-6.2-astra is off");
+  assert.equal(resolveModelRequest("gpt-6.2", [{ id: "gpt-6.2-astra" }]), "gpt-6.2-astra");
+});
+
+test("resolveModelRequest: catalog-only ids keep catalog order (rank 0)", () => {
+  assert.equal(resolveModelRequest("zz-synthetic", [{ id: "zz-synthetic-b" }, { id: "zz-synthetic-a" }]), "zz-synthetic-b");
+  assert.equal(resolveModelRequest("zz-synthetic", [{ id: "zz-synthetic-high" }, { id: "zz-synthetic-medium" }]), "zz-synthetic-medium");
+});
+
+test("resolveModelRequest: a live variant beats a watch/off sibling regardless of catalog order", () => {
+  const [w] = offOrWatch("gemini-pro-orchestrator");
+  assert.ok(w);
+  assert.equal(resolveModelRequest("gemini-pro-orchestrator", [{ id: w.id }, { id: "gemini-pro-orchestrator-zz" }]), "gemini-pro-orchestrator-zz");
+  // live non-medium vs live medium: medium wins among live; watch/off never displaces either
+  assert.equal(resolveModelRequest("gemini-pro-orchestrator", [{ id: w.id }, { id: "gemini-pro-orchestrator-zz" }, { id: "gemini-pro-orchestrator-medium" }]), "gemini-pro-orchestrator-medium");
+});
+
+test("resolveModelRequest: mixed-case advertised ids rank by their registry row", () => {
+  const [w] = offOrWatch("gemini-pro-orchestrator");
+  assert.ok(w);
+  assert.equal(resolveModelRequest("gemini-pro-orchestrator", [{ id: w.id.toUpperCase() }, { id: "gemini-pro-orchestrator-ZZ" }]), "gemini-pro-orchestrator-ZZ");
 });
