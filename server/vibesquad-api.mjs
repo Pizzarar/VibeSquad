@@ -99,6 +99,7 @@ import {
 } from "./preferences.mjs";
 import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsGrantOverride, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
+import { revokeCardGrants } from "./review-override-grants.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
@@ -1809,26 +1810,37 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         : null;
       await drainedFeedbackGate(caller, who.type, text, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, text, opts.backend); // idea-883: text + server-attested reviewer verdict
-      const resEntry = appendVsLogEntry({
-        teamId,
-        laneId,
-        agent: who.agent,
-        type: who.type,
-        text: rec.text,
-        verdict: rec.verdict,
-        refs: who.refs,
-        plan: body.plan, // idea-454: validated + auto-filled in appendVsLogEntry (handoff/done only)
-        pass: body.pass === true,
-        summary: body.summary,
-        decides: body.decides,
-        do: body.do,
-        alt: body.alt,
-        kind: body.kind,
-        action: body.action,
-        reviewOverrideAsk: body.reviewOverrideAsk,
-        closes: close?.closed ? [close.id] : undefined,
-        reviewOverrideAuthority,
-      });
+      // idea-3172 Sol r2 M1: a close takes the card's Desk claim (the owner's Answer / Grant review override hold it while they
+      // run), so a close cannot land mid-issuance, and it revokes any live grant of the card: no live grant outlives its card.
+      // Taken after the last await before the append, so append + revoke run with no interleaving.
+      const releaseClose = close?.closed ? claimDecision(close.id) : () => {};
+      if (!releaseClose) return sendJson(res, 409, { ok: false, error: `the owner is answering ${close.id} on the Decision Desk right now; nothing was logged, retry in a moment` });
+      let resEntry;
+      try {
+        resEntry = appendVsLogEntry({
+          teamId,
+          laneId,
+          agent: who.agent,
+          type: who.type,
+          text: rec.text,
+          verdict: rec.verdict,
+          refs: who.refs,
+          plan: body.plan, // idea-454: validated + auto-filled in appendVsLogEntry (handoff/done only)
+          pass: body.pass === true,
+          summary: body.summary,
+          decides: body.decides,
+          do: body.do,
+          alt: body.alt,
+          kind: body.kind,
+          action: body.action,
+          reviewOverrideAsk: body.reviewOverrideAsk,
+          closes: close?.closed ? [close.id] : undefined,
+          reviewOverrideAuthority,
+        });
+        if (close?.closed) revokeCardGrants(close.id);
+      } finally {
+        releaseClose();
+      }
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
       const decisionId = resEntry.entry?.type === "needs-you" ? logItemId(teamId, resEntry.entry) : undefined;
       return sendJson(res, 200, { ok: true, entry: resEntry.entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}) }); // idea-242 L1: no host log path in the answer
