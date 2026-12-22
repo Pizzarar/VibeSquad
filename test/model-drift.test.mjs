@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { diffRegistry, isDriftOff, runDriftCheck, clearDriftOff, needsYouFor } from "../server/model-drift.mjs";
+import { logItemId } from "../server/decisions.mjs";
 import { validateModelRegistry } from "../server/provider-registry.mjs";
 
 const NOW = Date.parse("2026-12-12T12:00:00Z");
@@ -272,36 +273,41 @@ test("multi-id new card points at the full list per provider", () => {
   }
 });
 
-// idea-3426: a re-armed new / new-on-sub / gone / retiring key closes its needs-you card
+// idea-3426: a re-armed new / new-on-sub / gone / retiring key closes its needs-you card, through `log` only
 async function runClose(rows, l, file, extra = {}) {
-  const closed = [];
-  let n = 0;
-  const r = await runDriftCheck({ rows, probe: async () => l, log: () => `ny-${String(++n).padStart(20, "0")}`, close: (id) => closed.push(id), now: NOW, file, ...extra });
-  return { closed, r };
+  const entries = [];
+  const r = await runDriftCheck({ rows, probe: async () => l, log: (e) => { entries.push(e); }, now: NOW, file, ...extra });
+  const asks = entries.filter((e) => e.type !== "decision");
+  return { entries, asks, closes: entries.filter((e) => e.type === "decision"), r };
 }
 const cases = {
-  new: { rows: [row({ id: "a/x" })], on: lists(["a/x", "a/fresh"]), off: lists(["a/x"]), off2: { opencode: { loaded: false, ids: [] } } },
-  "new-on-sub": { rows: [row({ id: "a/x" }), row({ id: "a/w", status: "watch" })], on: lists(["a/x", "a/w"]), off: lists(["a/x"]), off2: { opencode: { loaded: false, ids: [] } } },
-  gone: { rows: [row({ id: "a/x" }), row({ id: "a/y" })], on: lists(["a/x"]), off: lists(["a/x", "a/y"]), off2: { opencode: { loaded: false, ids: [] } } },
-  retiring: { rows: [row({ id: "a/x", retireDate: "2026-12-15" })], on: lists(["a/x"]), off: lists(["a/x"]), off2: { opencode: { loaded: false, ids: [] } }, clear: [row({ id: "a/x", retireDate: null })] },
+  new: { rows: [row({ id: "a/x" })], on: lists(["a/x", "a/fresh"]), off: lists(["a/x"]) },
+  "new-on-sub": { rows: [row({ id: "a/x" }), row({ id: "a/w", status: "watch" })], on: lists(["a/x", "a/w"]), off: lists(["a/x"]) },
+  gone: { rows: [row({ id: "a/x" }), row({ id: "a/y" })], on: lists(["a/x"]), off: lists(["a/x", "a/y"]) },
+  retiring: { rows: [row({ id: "a/x", retireDate: "2026-12-15" })], on: lists(["a/x"]), off: lists(["a/x"]), clear: [row({ id: "a/x", retireDate: null })] },
 };
 for (const [kind, c] of Object.entries(cases)) {
-  test(`${kind}: the card closes when the condition clears; a failed probe does not close it`, async () => {
+  test(`${kind}: the card closes (via log, type decision) when the condition clears; a failed probe does not close it`, async () => {
     const file = tmp();
     const a = await runClose(c.rows, c.on, file);
-    assert.equal(a.r.raised.length, 1);
-    assert.deepEqual(a.closed, []);
-    const fail = await runClose(c.rows, c.off2, file);
-    assert.deepEqual(fail.closed, [], "a failed probe never closes");
+    assert.equal(a.asks.length, 1);
+    assert.equal(a.closes.length, 0);
+    const id = logItemId("vibesquad", a.asks[0]);
+    assert.match(id, /^ny-[0-9a-f]{20}$/);
+    const fail = await runClose(c.rows, { opencode: { loaded: false, ids: [] } }, file);
+    assert.equal(fail.closes.length, 0, "a failed probe never closes");
     const ok = await runClose(c.clear ?? c.rows, c.off, file);
-    assert.deepEqual(ok.closed, ["ny-00000000000000000001"]);
-    assert.deepEqual((await runClose(c.clear ?? c.rows, c.off, file)).closed, [], "closes once");
+    assert.equal(ok.closes.length, 1);
+    assert.equal(ok.closes[0].type, "decision");
+    assert.deepEqual(ok.closes[0].closes, [id]);
+    assert.equal((await runClose(c.clear ?? c.rows, c.off, file)).closes.length, 0, "closes once");
   });
 }
 
 test("a legacy raised entry with no item id re-arms without throwing or closing", async () => {
   const file = tmp();
   fs.writeFileSync(file, JSON.stringify({ raised: { "a/y|gone": { at: "2026-12-01T00:00:00Z", provider: "opencode" }, "a/z|new": "2026-12-01T00:00:00Z" }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
-  const { closed } = await runClose([row({ id: "a/x" }), row({ id: "a/y" })], lists(["a/x", "a/y"]), file, { rows: [row({ id: "a/x" }), row({ id: "a/y" })] });
-  assert.deepEqual(closed, []);
+  const rows = [row({ id: "a/x" }), row({ id: "a/y" })];
+  const { closes } = await runClose(rows, lists(["a/x", "a/y"]), file, { rows });
+  assert.deepEqual(closes, []);
 });

@@ -19,6 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isWorkaroundOverdue, modelRows, PROVIDERS } from "./provider-registry.mjs";
 import { validateNeedsYouFields } from "./needs-you-fields.mjs";
+import { logItemId } from "./decisions.mjs";
 
 export const DRIFT_RETIRE_WINDOW_DAYS = 14;
 export const DRIFT_WEEK_MS = 7 * 24 * 3600_000;
@@ -191,8 +192,8 @@ export function needsYouFor(c) {
 const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
 const changeKey = (c) => `${c.kind === "workaround-ttl" ? c.id : c.id.toLowerCase()}|${c.kind}`;
 
-/** @param {{ probe?: () => Promise<any>, log?: (e: any) => string | void, close?: (itemId: string, why: string) => void, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean, researchDir?: string }} [o] */
-export async function runDriftCheck({ probe, log, close, queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false, researchDir = RESEARCH_DIR } = {}) {
+/** @param {{ probe?: () => Promise<any>, log?: (e: any) => string | void, team?: string, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean, researchDir?: string }} [o] */
+export async function runDriftCheck({ probe, log, team = "vibesquad", queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false, researchDir = RESEARCH_DIR } = {}) {
   let lists = {};
   try { lists = (await probe()) ?? {}; } catch { lists = {}; }
   const st = readDriftState(file);
@@ -222,13 +223,20 @@ export async function runDriftCheck({ probe, log, close, queueResearch, now = Da
   const stillRaised = new Set(Object.values(st.raised).map((v) => entryOf(v).itemId));
   for (const itemId of cleared) {
     if (stillRaised.has(itemId)) continue;
-    try { close?.(itemId, "the drift condition cleared"); } catch { /* closing is best effort */ }
+    // closes through the same `log` sink (a decision entry by the card's own asker; the duties hook spreads the entry last)
+    try { log({ type: "decision", text: "Model drift cleared: the condition that raised this card no longer holds.", closes: [itemId] }); } catch { /* closing is best effort */ }
   }
   for (const k of Object.keys(st.off)) {
     const still = changes.some((c) => c.kind === "gone" && c.id.toLowerCase() === k);
     const row = allRows.find((r) => r.id.toLowerCase() === k);
     if (!still && (goneVisible(lists[row?.provider]) || row?.status !== "active")) delete st.off[k];
   }
+  // the card's id is derived (decisions.mjs logItemId) from the entry we stamp with our own ts; the duties hook keeps it
+  const logWithId = (entry) => {
+    const full = { ts: new Date(now).toISOString(), agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry };
+    log(full);
+    return logItemId(team, full);
+  };
   const raised = [];
   const research = [];
   const stamp = new Date(now).toISOString();
@@ -255,12 +263,12 @@ export async function runDriftCheck({ probe, log, close, queueResearch, now = Da
       replacement = replacements.get(c.id.toLowerCase()) ?? replacements.get(c.row.workaround.for.toLowerCase());
     }
     const entry = needsYouFor({ ...c, replacement });
-    mark(c, log(entry));
+    mark(c, logWithId(entry));
     raised.push(entry);
   }
   for (const [provider, cs] of newBy) {
     const entry = needsYouFor({ kind: "new", provider, id: cs[0].id, ids: cs.map((x) => x.id) });
-    const itemId = log(entry);
+    const itemId = logWithId(entry);
     for (const c of cs) mark(c, itemId); // every id counts as sent (the card says "+N more" past the field limit)
     raised.push(entry);
   }
