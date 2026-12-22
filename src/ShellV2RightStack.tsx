@@ -1,5 +1,5 @@
 import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { withoutChatDecisionMirrors } from "./attentionItems";
+import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
@@ -9,7 +9,8 @@ import {
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
-import { CockpitNeedsContext, RAIL_REVEAL_EVENT, type RailReveal } from "./shellV2CockpitNeeds";
+import { cockpitNeeds, CockpitNeedsContext, RAIL_REVEAL_EVENT, type CockpitNeedCard, type RailReveal } from "./shellV2CockpitNeeds";
+import { ApprovalDialog } from "./ShellV2PromiseTrack";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
@@ -18,7 +19,7 @@ import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
-import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
+import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError } from "./shellV2RightStackLogic";
 import { resolveRightChatTarget } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
@@ -142,6 +143,7 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionIt
 
   return (
     <li ref={row} className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined} data-need-id={item.id}>
+      <p className="shell-v2-right-need-kind">Decision · {item.lane || item.squadName || item.squad}</p>
       <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} title={item.ask} onClick={() => setFolded(value => !value)}>
         <span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{item.ask}</span></button></h3>
       <p className="shell-v2-right-reason" title={item.decides || undefined}>{item.decides || item.lane || item.squadName || item.squad}</p>
@@ -175,14 +177,27 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionIt
   );
 }
 
-function ExtraNeedRow({ need, reveal, onOpen }: { need: BuildNeed; reveal?: RailReveal; onOpen: () => void }) {
-  const { row } = useRailRow(need.id, false, reveal);
-  return <li ref={row} className="shell-v2-right-decision shell-v2-right-need" data-testid="needs-you-other" data-need-id={need.id}>
-    <button type="button" className="shell-v2-right-need-open" title={`${need.laneName} · ${need.title} — open Decide`} onClick={onOpen}>
-      <strong>{need.title}</strong>
-      <span>{need.laneName} · {need.reason}</span>
-      <span className="shell-v2-right-need-go">Decide <span aria-hidden="true">→</span></span>
-    </button>
+const kindLabel: Record<CockpitNeedCard["kind"], string> = { decision: "Decision", offer: "Chat ask", attention: "Attention", blocked: "Blocked", proposal: "Proposal" };
+
+/** Attention, blocked and proposal cards: small caps `<kind> · <lane>`, one line of text, the action inline. */
+function NeedCard({ card, reveal, onOpen, onAttention, onLane, onApprove }: {
+  card: CockpitNeedCard; reveal?: RailReveal; onOpen: () => void;
+  onAttention?: (row: NeedsYouRow) => void; onLane?: (laneId: string) => void; onApprove?: () => void;
+}) {
+  const { row } = useRailRow(card.id, false, reveal);
+  const reason = card.need?.reason ?? (card.row ? needsYouReason(card.row.item) : "");
+  const laneId = card.need?.laneId || card.row?.member.laneId || "";
+  return <li ref={row} className="shell-v2-right-decision shell-v2-right-need" data-testid="needs-you-other" data-need-id={card.id} data-kind={card.kind}>
+    <p className="shell-v2-right-need-kind">{kindLabel[card.kind]} · {card.who}</p>
+    <p className="shell-v2-right-need-text" title={reason ? `${card.text} — ${reason}` : card.text}>{card.text}</p>
+    {reason && <p className="shell-v2-right-reason" title={reason}>{reason}</p>}
+    <div className="shell-v2-right-actions" role="group" aria-label={card.text}>
+      {card.kind === "attention" && card.row && <button type="button" className="boring-decision-choice is-lean suggested shell-v2-right-need-open" onClick={() => onAttention ? onAttention(card.row!) : onOpen()}>Open</button>}
+      {card.kind === "blocked" && <button type="button" className="boring-decision-choice is-lean suggested shell-v2-right-need-open" onClick={() => onLane && laneId ? onLane(laneId) : onOpen()}>Open lane</button>}
+      {card.kind === "proposal" && (onApprove
+        ? <button type="button" className="boring-decision-choice is-lean suggested shell-v2-right-need-open" onClick={onApprove}>Approve…</button>
+        : <button type="button" className="boring-decision-choice is-lean suggested shell-v2-right-need-open" onClick={onOpen}>Open</button>)}
+    </div>
   </li>;
 }
 
@@ -247,7 +262,7 @@ function BugsHitsPanel({ projectId, openBugs, decisionOpen }: { projectId: strin
       <header>
         <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showHits}
           aria-controls={bugsId} onClick={() => decisionOpen ? setPeek(!showHits) : setOpen(!showHits)}>
-          <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits
+          <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits{!!data?.hits.length && <span className="shell-v2-right-scope"> · {data.hits.length}{data.more ? `+${data.more}` : ""} pinned</span>}
         </button></h2>
         {openBugs}
       </header>
@@ -321,7 +336,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
   const [chatDecisions, setChatDecisions] = useState<{ agentId: string; offers: ChatDecisionState[] }>();
-  const { extra: extraNeeds, onOpen: openExtraNeed } = useContext(CockpitNeedsContext);
+  const { extra: extraNeeds, onOpen: openExtraNeed, openAttention, onOpenLane: openNeedLane, proposal, onRefresh } = useContext(CockpitNeedsContext);
+  const [approving, setApproving] = useState(false);
   const [needsExpanded, setNeedsExpanded] = useState(false);
   const noteChatDecisions = useCallback((agentId: string, offers: ChatDecisionState[]) => {
     setChatDecisions({ agentId, offers });
@@ -362,15 +378,18 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const readOnly = useLocalReadOnly();
   const canDecide = role === "owner" && !readOnly;
   const chatOffers = chatDecisions?.agentId === overlord?.id ? chatDecisions?.offers ?? [] : [];
-  // In the hub fallback the shown chat is not this project's: its open asks stay in that chat, not under "this project".
-  const openChatOffers = hubFallback ? [] : chatOffers.filter(offer => !offer.answered);
   // Chat offers belong to the resolved chat project (the hub on Home), so mirror-suppress against it, not the null route.
   const chatProjectId = chatView?.team.id ?? projectId;
-  // Only mirror-suppress when those chat offers are listed above; in a fallback chat they are not, so the logged entry must stay.
-  const projectDecisions = rightStackDecisions(items, projectId);
-  const decisions = hubFallback ? projectDecisions : withoutChatDecisionMirrors(projectDecisions, chatProjectId, chatOffers);
-  const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
-  const extraTip = extraNeeds.length ? ` plus ${extraNeeds.length} more Needs you row${extraNeeds.length === 1 ? "" : "s"} (Build)` : "";
+  // One selector (cockpitNeeds) builds every card; this header count and the project's rail badge read the same list.
+  // In a hub fallback the shown chat is not this project's: its offers stay in that chat and mirror nothing.
+  const attentionRows = canDecide && view ? needsYouRows([view], Date.now()) : [];
+  const needsCards = cockpitNeeds({ decisions: items, projectId, offers: chatOffers, offersBelong: !hubFallback, offerAgentId: overlord?.id,
+    chatProjectId, attention: attentionRows, extra: extraNeeds });
+  const openChatOffers = needsCards.filter(card => card.offer).map(card => card.offer!);
+  const decisions = needsCards.filter(card => card.decision).map(card => card.decision!);
+  const otherCards = needsCards.filter(card => !card.offer && !card.decision);
+  const decisionCount = needsCards.length;
+  const extraTip = otherCards.length ? ` plus ${otherCards.length} more Needs you row${otherCards.length === 1 ? "" : "s"} (attention, blocked, proposals)` : "";
   const showNeeds = needsOpen ?? decisionCount > 0;
   const [showAll, setShowAll] = useState(false);
   const focusNew = useRef<string | null>(null);
@@ -393,7 +412,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const rowIds = useRef(new Set<string>());
   const allIds = useRef(new Set<string>());
   allIds.current = new Set(decisions.map(d => d.id));
-  rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...extraNeeds.map(n => n.id)]);
+  rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...otherCards.map(card => card.id)]);
 
   useLayoutEffect(() => {
     const cockpit = stack.current?.parentElement?.classList.contains("shell-v2-cockpit-grid");
@@ -494,7 +513,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                   </ChatDecisionContext.Provider>
                 </RailChatDecision>)}
                 {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} onDecide={onDecide} />)}
-                {extraNeeds.map(need => <ExtraNeedRow key={need.id} need={need} reveal={reveal} onOpen={openExtraNeed} />)}
+                {otherCards.map(card => <NeedCard key={card.id} card={card} reveal={reveal}
+                  onOpen={openExtraNeed} onAttention={openAttention} onLane={openNeedLane && projectId ? laneId => openNeedLane(projectId, laneId) : undefined}
+                  onApprove={proposal && card.kind === "proposal" ? () => setApproving(true) : undefined} />)}
               </ul>
               {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
@@ -541,6 +562,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
             </div>}
         </section>
       </div></OpenRowsContext.Provider>}
+      {approving && proposal && canDecide && <ApprovalDialog slot={proposal} close={() => setApproving(false)} refresh={() => onRefresh?.()} />}
     </aside>
   );
 }
