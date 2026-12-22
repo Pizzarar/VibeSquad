@@ -11,9 +11,12 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, useUserName } from "./userName";
 const canonType = (t: string) => (t === LEGACY_USER_TYPE ? "you" : t === LEGACY_NEEDS_LABEL ? "needs-you" : t);
 
 export const LOG_LIMIT = 240;
+/** What a person may log from the app (server UI_LOG_TYPES, minus the legacy names). */
+export const UI_LOG_TYPES = ["you", "needs-you", "handoff", "metric", "decision"] as const;
+export type UiLogType = (typeof UI_LOG_TYPES)[number];
 const TYPES = ["you", "done", "decision", "blocker", "needs-you", "handoff", "metric"] as const;
 
-export async function postLog(team: string, entry: { type: "you" | "handoff"; text: string; agent?: string; lane?: string; refs?: string[] }): Promise<FeedEntry> {
+export async function postLog(team: string, entry: { type: UiLogType; text: string; agent?: string; lane?: string; refs?: string[] }): Promise<FeedEntry> {
   if (DEMO) return { ts: new Date().toISOString(), agent: entry.agent ?? "you", lane: entry.lane ?? "", refs: [], ...entry };
   const res = await fetch("/__vibesquad/log", {
     method: "POST",
