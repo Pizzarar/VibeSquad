@@ -86,7 +86,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.equal(await grid.getByTestId("shell-v2-track").count(), 0);
     assert.equal(await grid.getByTestId("shell-v2-inspector").count(), 0);
     assert.equal(await grid.getByTestId("shell-v2-try-monitor").count(), 0);
-    assert.equal(await chat.getByRole("region", { name: "Decisions" }).count(), 0);
+    assert.equal(await chat.getByRole("region", { name: "Needs you" }).count(), 1, "the rail Needs you is the one Needs-you surface, also on Build");
     assert.equal(await chat.locator('section[aria-label="Bugs hits"]').isVisible(), false);
     assert.doesNotMatch(await overview.innerText(), /Backlog|Usage|Settings|raw log/i);
 
@@ -94,7 +94,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     await timeline.getByTestId("shell-v2-build-node-queued").first().waitFor();
     const gated = timeline.getByTestId("shell-v2-build-node-gated").first();
     await gated.waitFor();
-    assert.match(await gated.getByRole("button").getAttribute("aria-label"), /Gated — open Decide/);
+    assert.match(await gated.getByRole("button").getAttribute("aria-label"), /Gated — open in the right rail/);
     assert.ok(await timeline.getByTestId("shell-v2-build-node-active").count() >= 1);
     assert.ok(await overview.locator(".shell-v2-build-slices li").count() >= 3);
     assert.equal(await page.getByTestId("shell-v2-build-presence").getAttribute("data-quiet"), null);
@@ -102,7 +102,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
 
     const needs = page.getByTestId("shell-v2-build-needs");
     await needs.waitFor();
-    await needs.getByText(decision.ask, { exact: true }).waitFor();
+    await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).getByText(decision.ask, { exact: true }).waitFor();
     const needsIcon = needs.locator("img.shell-v2-build-icon-dark");
     assert.equal(await needsIcon.getAttribute("src"), "/ui/station-icons-b/needs-you-20-dark.png");
     assert.match(await needsIcon.getAttribute("srcset"), /needs-you-20-dark@2x\.png 2x/);
@@ -123,7 +123,8 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.ok(Math.abs(overviewBox.y - (timelineBox.y + timelineBox.height + 6)) <= 1);
     const chatShare = chatBox.width / (chatBox.width + centerBox.width + 6);
     t.diagnostic(`2560px: ${Math.round(overviewBox.width)}px overview / ${Math.round(centerBox.width)}px center / ${Math.round(chatBox.width)}px chat (${(chatShare * 100).toFixed(1)}%); ${await grid.evaluate(node => getComputedStyle(node).gridTemplateColumns)}`);
-    assert.ok(chatShare >= .55 && chatShare <= .60, `chat share ${chatShare}`);
+    assert.ok(chatShare >= .20 && chatShare <= .24, `chat share ${chatShare}`);
+    assert.ok(centerBox.width > chatBox.width * 2, "center is the widest column");
     assert.ok(chatBox.x > centerBox.x + centerBox.width);
 
     for (const [state, selector] of [["active", "active"], ["queued", "queued"], ["gated", "gated"]]) {
@@ -135,7 +136,10 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     const mintRatio = await textContrast(page, ".shell-v2-build-shipped > summary", ".shell-v2-build-shipped");
     assert.ok(mintRatio >= 4.5, `shipped text contrast ${mintRatio}`);
 
+    // A blocked promise is listed in the rail: its tile opens that row there. The pinned chip still opens Decide (Direction).
     await gated.getByRole("button").click();
+    await page.waitForFunction(() => document.activeElement?.closest('[data-need-id="blocked:owner-gate"]'));
+    await timeline.locator("header").getByRole("button", { name: /\d+ gated.*Decide/i }).click();
     await page.getByTestId("shell-v2-station-panel").waitFor();
     assert.equal(await page.locator("#station-tab-direction").getAttribute("aria-pressed"), "true");
     await page.locator("#station-tab-try").click();
@@ -163,9 +167,9 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
       await page.setViewportSize({ width, height });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px horizontal overflow`);
     }
-    const chatToggle = chat.getByRole("button", { name: "Overlord chat", exact: true });
+    const chatToggle = chat.getByRole("button", { name: "Needs you and Overlord chat", exact: true });
     await chatToggle.waitFor();
-    assert.equal(await chatToggle.evaluate(node => getComputedStyle(node, "::after").content), '"Overlord chat"');
+    assert.equal(await chatToggle.evaluate(node => getComputedStyle(node, "::after").content), '"Needs you and Overlord chat"');
     await chatToggle.click();
     await chat.getByRole("region", { name: "Overlord chat" }).waitFor();
   });
@@ -208,9 +212,9 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
     const gatedCount = await flow.getByTestId("shell-v2-build-node-gated").count();
     assert.ok(gatedCount >= 5);
     assert.match(await chip.innerText(), new RegExp(`\\b${gatedCount} gated\\b`));
-    const needCount = Number(await needs.locator("header .shell-v2-build-count").innerText());
+    const needCount = Number(await needs.locator(".shell-v2-build-count").innerText());
     assert.ok(needCount >= 5);
-    assert.equal(await rows.count(), 3);
+    assert.equal(await rows.count(), 0, "Build page keeps a count, not a second list");
     assert.equal(await flow.getByRole("listitem").first().getAttribute("data-state"), "gated");
 
     for (const [width, height] of [[1280, 800], [1440, 900], [2560, 1440], [1920, 1080]]) {
@@ -225,15 +229,17 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
       assert.ok(ready.y + ready.height <= height, `${width}px shows Active / Ready above the fold`);
     }
     await page.setViewportSize({ width: 1280, height: 800 });
-    const expand = needs.getByRole("button", { name: `Show ${needCount - 3} more`, exact: true });
-    assert.equal(await expand.getAttribute("aria-expanded"), "false");
-    await expand.click();
-    assert.equal(await rows.count(), needCount);
-    const collapse = needs.getByRole("button", { name: "Show less" });
-    assert.equal(await collapse.getAttribute("aria-expanded"), "true");
-    await collapse.click();
-    assert.equal(await rows.count(), 3);
-    await expand.click();
+    await needs.getByRole("button").click();
+    const railNeeds = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
+    await railNeeds.waitFor();
+    // Every gated row the Build page counts can be reached in the rail's Needs you list (scrolling it if needed).
+    const reached = await railNeeds.locator("[data-need-id]").evaluateAll(rows => rows.map(row => row.getAttribute("data-need-id")));
+    assert.equal(reached.length, needCount, `rail lists all ${needCount} gated rows: ${reached}`);
+    assert.equal(new Set(reached).size, needCount, "each gated row once");
+    for (let index = 0; index < needCount; index++) {
+      await railNeeds.locator("[data-need-id]").nth(index).scrollIntoViewIfNeeded();
+      assert.ok(await railNeeds.locator("[data-need-id]").nth(index).isVisible(), `gated row ${index} is reachable`);
+    }
     await timeline.locator(".shell-v2-build-flow[data-more-after]").waitFor();
     await flow.evaluate(node => { node.scrollLeft = node.scrollWidth; });
     await timeline.locator(".shell-v2-build-flow[data-more-before]:not([data-more-after])").waitFor();
@@ -243,7 +249,7 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
     assert.equal(await page.locator("#station-tab-direction").getAttribute("aria-pressed"), "true");
     await page.goto(buildUrl);
     await needs.waitFor();
-    assert.equal(await rows.count(), 3);
+    assert.equal(await rows.count(), 0);
 
     await page.setViewportSize({ width: 320, height: 800 });
     await page.reload();

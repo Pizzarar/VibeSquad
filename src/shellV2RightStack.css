@@ -14,15 +14,63 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   overflow-wrap: anywhere;
 }
 .shell-v2-right-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-1);
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
 }
+.shell-v2-right-toggle:hover { background: var(--surface-2); }
+.shell-v2-right-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.shell-v2-right-toggle-chevron::before { content: "▸"; }
+.shell-v2-right-toggle[aria-expanded="true"] .shell-v2-right-toggle-chevron::before { content: "▾"; }
+.shell-v2-right-toggle-label { flex: 1 1 auto; min-width: 0; }
+.shell-v2-right-toggle-count {
+  flex: none;
+  order: 2;
+  margin-inline-start: auto;
+  padding: 1px 7px;
+  border-radius: 8px;
+  color: var(--st-attn);
+  background: var(--st-attn-bg);
+  font-size: 13px;
+  font-weight: 700;
+}
+.shell-v2-right-toggle-waiting { font-weight: 400; }
+.shell-v2-right-toggle[aria-expanded="true"] .shell-v2-right-toggle-waiting { display: none; }
+.shell-v2-right-more-below {
+  /* Its own line under the list: never over a row or a button, and outside the list's scroll area. */
+  flex: none;
+  display: block;
+  width: 100%;
+  min-height: 22px;
+  padding: 1px 9px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--st-attn);
+  font: inherit;
+  font-size: 0.9em;
+  font-weight: 700;
+  text-align: end;
+  cursor: pointer;
+}
+.shell-v2-right-more-below:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .shell-v2-right-panels {
   display: grid;
   gap: 6px;
   padding-block: 8px;
 }
 .shell-v2-right-panels > section {
+  position: relative;
   min-width: 0;
   background: var(--surface-1);
   border: 1px solid var(--border);
@@ -47,6 +95,8 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   border-radius: 8px;
   color: var(--st-attn);
   background: var(--st-attn-bg);
+  white-space: nowrap; /* "12" never stacks into digits */
+  flex: none;
 }
 .shell-v2-right-panels > section > p,
 .shell-v2-right-disclosure-body > p,
@@ -58,6 +108,9 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   list-style: none;
   padding: 0;
   margin: 0;
+}
+.shell-v2-right-panels > section:has(.shell-v2-right-decision:not([data-folded])) > .shell-v2-right-disclosure-body {
+  max-height: min(48dvh, 420px); /* an open row keeps its answer buttons in reach */
 }
 .shell-v2-right-disclosure-body {
   max-height: min(24dvh, 180px);
@@ -73,6 +126,7 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   background: none;
   color: inherit;
   font: inherit;
+  white-space: nowrap; /* "Needs you" stays on one line; the header's other controls give way */
   cursor: pointer;
 }
 html[data-vibe="boring"] .shell-v2-right-stack :is(a, .shell-v2-right-disclosure):focus-visible {
@@ -83,7 +137,8 @@ html[data-vibe="boring"] .shell-v2-right-stack :is(a, .shell-v2-right-disclosure
   content: "▸";
   margin-inline-end: 5px;
 }
-.shell-v2-right-disclosure[aria-expanded="true"] .shell-v2-right-chevron::before {
+.shell-v2-right-disclosure[aria-expanded="true"] .shell-v2-right-chevron::before,
+.shell-v2-right-fold[aria-expanded="true"] .shell-v2-right-chevron::before {
   content: "▾";
 }
 .shell-v2-right-panels > section:has(.shell-v2-right-disclosure[aria-expanded="false"]) > header {
@@ -109,10 +164,15 @@ html[data-vibe="boring"] .shell-v2-right-stack :is(a, .shell-v2-right-disclosure
   margin-top: 6px;
 }
 html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
-  flex: 1 1 80px;
-  min-height: 24px;
+  flex: 1 1 min(100%, 12em);
+  box-sizing: border-box;
+  min-height: 28px;
+  height: auto;
   min-width: 0;
-  padding-inline: 5px;
+  max-width: 100%;
+  padding: 4px 5px;
+  line-height: 1.3;
+  overflow: visible;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -181,13 +241,159 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 }
 
 .shell-v2-right-chat-panel {
-  --cockpit-chat-type: clamp(15px, calc(11px + 0.24vw), 21px);
+  --cockpit-chat-type: 14px; /* fixed: the rail is a narrow column, never viewport-scaled */
 }
 
 @media (min-width: 1025px) {
   .shell-v2-right-disclosure-body { max-height: min(30dvh, 240px); }
 }
 
+/* L1: the transcript always gets the room. Needs you is a compact, scrolling list above it (Expand grows it on request);
+   Bugs hits is one line until it has hits or is opened. */
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section { flex: none; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { flex-wrap: nowrap; padding-block: 3px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > :is(a, button):not(.shell-v2-right-disclosure) {
+    flex: none;
+    min-height: 24px;
+    padding: 0 6px;
+    font-size: 0.9em;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { gap: 4px 6px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 1 1 auto; min-width: 0; }
+  /* The scope ("this project") gives way before the link and Expand do, so the header never overflows the rail. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { max-width: 100%; min-width: 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > h2 { flex: none; white-space: nowrap; }
+  .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > .shell-v2-right-chat-lanes { flex: 1 1 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"],
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+  }
+  /* The list gives up height before the transcript drops under its floor (below), so the chat never has to shrink past 120px. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] { flex: 0 1 auto; min-height: 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { flex: 0 1 auto; }
+  .shell-v2-cockpit-grid .shell-v2-right-chat .timeline { min-height: 180px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .timeline { min-height: 120px; } /* only an open decision may take it down */
+  /* Repeated class names outrank the Build/chat-panel flex rules: the chat takes what is left, never less than its floor. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
+    flex: 1 1 0;
+    min-height: 370px; /* header, prompts and composer (~190px) plus the 180px transcript; folded rows give way first */
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
+    min-height: 244px; /* an open decision keeps its answers on screen: the transcript may drop to 120px, the prompt chips step aside and the header and composer tighten */
+  }
+  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer > .composer { padding-block: 5px 6px; } /* the transcript gets the saved pixels (half the rail at 1440x900) */
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat-panel > header { padding-block: 2px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer { padding-block: 4px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > textarea { min-height: 32px; height: 32px; padding-block: 5px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > :is(.composer-more-tab, .shell-v2-chat-config-toggle, .btn.shell-v2-chat-send) { min-height: 32px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { min-height: 58px; }
+  /* The list keeps room for at least three folded rows and uses more of tall windows, then scrolls ("+N more" says how many are below);
+     an open row switches it to the taller height so its answer buttons are reachable. The chat takes what is left. */
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > .shell-v2-right-disclosure-body:not([hidden]) {
+    flex: none;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: max(160px, calc(20dvh - 20px)); /* three folded rows (two lines each) at 1440x900, more as the window grows */
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-decision[data-folded]:not(.shell-v2-right-chat-decision) { padding-block: 4px; }
+  .shell-v2-cockpit-grid .shell-v2-right-chat-decision[data-folded] > h3 { padding-block: 4px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"]:not([data-expanded]):has(.shell-v2-right-decision:not([data-folded], .shell-v2-right-need)) > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: none; /* an open decision takes all the room the chat's floor leaves: title, context and every answer; only a longer one scrolls inside */
+  }
+  /* An open row is tight: every answer plus the transcript's floor fits in the shortest rail we support. */
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]):not(.shell-v2-right-chat-decision) { padding-block: 6px; }
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions { gap: 3px; margin-top: 4px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-prompts { display: none; }
+  /* An open decision's reason is shown in full (it is what the answer changes); the transcript floor gives way before it clips. */
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { font-size: 0.85em; line-height: 1.3; margin-top: 2px; }
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice { min-height: 24px; padding-block: 2px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: 52dvh;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] > .shell-v2-right-disclosure-body:not([hidden]) {
+    max-height: 42px; /* one hit row; the rest scroll, so Bugs hits never takes the transcript below half the rail */
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-chat-panel > .shell-v2-right-chat:not([hidden]) {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer { flex: 1 1 auto; min-height: 0; }
+}
+.shell-v2-right-chat-decision { padding: 0; }
+.shell-v2-right-chat-decision > .decision-card { margin: 0; border-radius: 0; }
+.shell-v2-right-need-open {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.shell-v2-right-need-open > span:not(.shell-v2-right-need-go) { color: var(--muted); font-size: 0.9em; }
+.shell-v2-right-need-go { color: var(--st-attn); font-size: 0.9em; font-weight: 700; }
+.shell-v2-right-need-open:hover { background: var(--surface-2); }
+.shell-v2-right-need-open:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+.shell-v2-right-fold {
+  display: flex;
+  align-items: baseline;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+}
+.shell-v2-right-chat-decision > h3, .shell-v2-right-decision[data-folded] > h3 { margin: 0; }
+.shell-v2-right-chat-decision > h3 { padding: 8px; }
+.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-error, .decision-card) { display: none; }
+.shell-v2-right-chat-decision .dc-summary { display: none; }
+.shell-v2-right-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* A folded row is at most two lines (so titles sharing a prefix still differ): long asks end in an ellipsis (the full ask is the button's title and shows once the row opens). */
+.shell-v2-right-fold-text { min-width: 0; }
+.shell-v2-right-decision[data-folded] .shell-v2-right-fold-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.shell-v2-right-chevron { flex: none; }
+/* At the narrower rail widths "directing N lanes" would be cut to a stub; it stays as the tooltip on the Overlord title. */
+@media (min-width: 1091px) and (max-width: 1599px) {
+  .shell-v2-cockpit-grid .shell-v2-right-chat-lanes { display: none; }
+  .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > h2 { margin-inline-end: auto; }
+}
+
+.shell-v2-right-reply { display: grid; gap: 4px; margin-top: 6px; }
+.shell-v2-right-reply textarea { box-sizing: border-box; width: 100%; min-height: 40px; resize: vertical; font: inherit; }
+.shell-v2-right-reply button { justify-self: end; }
+.shell-v2-right-show-more { padding: 0; border: 0; background: none; color: var(--link, inherit); font: inherit; text-decoration: underline; cursor: pointer; }
+
+/* In a short window (Timeline's rail is as tall as the window) an open decision needs the Bugs hits header's line too; it returns when the decision folds. */
+@media (min-width: 1091px) and (max-height: 860px) {
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] > section[aria-label="Bugs hits"] { display: none; }
+}
 .shell-v2-right-scope { margin-left: 0.4em; font-weight: 400; font-size: 0.85em; opacity: 0.7; }
 
 /* Below the side-column width the stack is a collapsed bottom drawer; keep just the Overlord composer in view so there is always a chat to talk in. */
