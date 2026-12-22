@@ -2,7 +2,7 @@
 """U7 K1: render the ASCII grids in mascots.lua to PNG (dark/light, 1x/2x), check them, write review sheets.
   python3 art/ui/shell-v2/mascots/render.py export
   python3 art/ui/shell-v2/mascots/render.py check
-  python3 art/ui/shell-v2/mascots/render.py sheet|silrow <out.png> <role...>   (oversheet <out.png> <overlay...>)
+  python3 art/ui/shell-v2/mascots/render.py sheet|silrow <out.png> <role...>   (oversheet <out.png> <overlay...>, contact <out.png>)
 Same rules as build.lua (Aseprite): fills, then 1px 4-neighbour INK outline, '_' cells cleared."""
 import re, sys
 from pathlib import Path
@@ -126,10 +126,26 @@ def silrow(out, names):
             im = image(n, 'dark', s, True); o.paste(im, (i * 170 + dx, dy), im)
     o.save(out); print(out, o.size)
 
+def contact(out):
+    # every shipped grid (overlays on the coordinator + bare), dark row then light row, 4x + 2x + 1x
+    names = list(GRIDS)
+    o = Image.new('RGB', (1024, 4 * 160 + 8), (90, 90, 100))
+    for i, n in enumerate(names):
+        x, r = 8 + (i % 6) * 169, i // 6
+        for j, m in enumerate(MODES):
+            y = 8 + (r * 2 + j) * 160
+            o.paste(PAL[m][1], (x, y, x + 161, y + 152))
+            for s, dx, dy in ((5, 4, 4), (2, 110, 4), (1, 120, 54)):
+                im = image(n, m, s); o.paste(im, (x + dx, y + dy), im)
+            if n.startswith('overlay-'):
+                im = combo('coordinator', n[8:], m, 2); o.paste(im, (x + 110, y + 100), im)
+    o.save(out); print(out, o.size)
+
 if __name__ == '__main__':
     c = sys.argv[1]
     if c == 'export': export()
     elif c == 'check': check()
     elif c == 'oversheet': oversheet(sys.argv[2], sys.argv[3:])
+    elif c == 'contact': contact(sys.argv[2])
     elif c == 'silrow': silrow(sys.argv[2], sys.argv[3:])
     else: sheet(sys.argv[2], sys.argv[3:])
