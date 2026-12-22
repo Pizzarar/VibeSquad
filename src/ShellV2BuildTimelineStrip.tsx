@@ -313,7 +313,7 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
           {!model.loading && !stale && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
         {gatedCount > 0 && <button type="button" className="shell-v2-build-gated-chip" onClick={onOpenDecide}>
-          <UtilityIcon kind="warn" /> {gatedCount} gated <span aria-hidden="true">→</span> Decide
+          <UtilityIcon kind="warn" /> {gatedCount} gated <span aria-hidden="true">→</span> Needs you
         </button>}
         {model.loading && <button type="button" onClick={onRefresh}>Retry</button>}
       </div>
@@ -335,7 +335,7 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
                 return <li key={node.id} data-state={node.state} data-testid={`shell-v2-build-node-${node.state}`}>
         <button type="button" title={rail ? `${node.laneName} · ${node.title} — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
           aria-label={rail ? `${node.laneName} · ${node.title} · Gated — open in the right rail`
-            : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+            : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Needs you` : `${node.laneName} · ${node.title} · ${node.label}`}
           onClick={() => rail ? revealRailNeedsYou(railRowId(node.id)) : node.state === "gated" ? onOpenDecide() : onOpenLane(node.laneId)}>
           {node.state === "gated" ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">

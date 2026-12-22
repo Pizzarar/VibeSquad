@@ -139,14 +139,11 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     const mintRatio = await textContrast(page, ".shell-v2-build-shipped > summary", ".shell-v2-build-shipped");
     assert.ok(mintRatio >= 4.5, `shipped text contrast ${mintRatio}`);
 
-    // A blocked promise is listed in the rail: its tile opens that row there. The pinned chip still opens Decide (Direction).
+    // A blocked promise is listed in the rail: its tile opens that row there. The pinned chip reveals the rail\'s Needs you.
     await gated.getByRole("button").click();
     await page.waitForFunction(() => document.activeElement?.closest('[data-need-id="blocked:owner-gate"]'));
-    await timeline.locator("header").getByRole("button", { name: /\d+ gated.*Decide/i }).click();
-    await page.getByTestId("shell-v2-station-panel").waitFor();
-    assert.equal(await page.locator("#station-tab-direction").getAttribute("aria-pressed"), "true");
-    await page.locator("#station-tab-try").click();
-    await timeline.waitFor();
+    await timeline.locator("header").getByRole("button", { name: /\d+ gated.*Needs you/i }).click();
+    await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).waitFor();
 
     const shots = process.env.VS_TEST_BUILD_SHOTS;
     if (shots) await page.screenshot({ path: join(shots, "build-active-dark-2560x1369.png"), animations: "disabled" });
@@ -205,7 +202,7 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
       ],
     });
     const timeline = page.getByTestId("shell-v2-build-timeline");
-    const chip = timeline.locator("header").getByRole("button", { name: /\d+ gated.*Decide/i });
+    const chip = timeline.locator("header").getByRole("button", { name: /\d+ gated.*Needs you/i });
     const flow = timeline.getByRole("list");
     const gated = flow.getByTestId("shell-v2-build-node-gated").first();
     const needs = page.getByTestId("shell-v2-build-needs");
@@ -248,8 +245,7 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
     await timeline.locator(".shell-v2-build-flow[data-more-before]:not([data-more-after])").waitFor();
     assert.ok(await chip.isVisible());
     await chip.click();
-    await page.getByTestId("shell-v2-station-panel").waitFor();
-    assert.equal(await page.locator("#station-tab-direction").getAttribute("aria-pressed"), "true");
+    assert.ok(await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).locator("[data-need-id]").first().isVisible(), "chip reveals the rail's gated rows");
     await page.goto(buildUrl);
     await needs.waitFor();
     assert.equal(await rows.count(), 0);
@@ -278,19 +274,23 @@ test("Build quiet state is loud, needs-you auto-hides, and a failed status never
       ],
     });
     const presence = page.getByTestId("shell-v2-build-presence");
-    await presence.getByText("0 building · lanes idle", { exact: true }).waitFor();
-    assert.equal(await presence.getAttribute("data-quiet"), "true");
+    // No runner link is confirmed here, so the gated copy (liveness gate, idea-3221) replaces the old "0 building · lanes idle" claim:
+    // a quiet scheduler must be loud about being unconfirmed, never calm-idle.
+    await presence.getByText("Runner status unknown", { exact: true }).waitFor();
+    assert.equal(await presence.getAttribute("data-offline"), "true");
+    assert.equal(await presence.getAttribute("data-quiet"), null);
+    assert.equal(await presence.getByText("0 building · lanes idle", { exact: true }).count(), 0);
     assert.equal(await page.getByTestId("shell-v2-build-needs").count(), 0);
     assert.equal(await page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-active").count(), 0);
     assert.equal(await page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-gated").count(), 0);
-    assert.equal(await page.getByTestId("shell-v2-build-timeline").getByRole("button", { name: /gated.*Decide/i }).count(), 0);
+    assert.equal(await page.getByTestId("shell-v2-build-timeline").getByRole("button", { name: /gated.*Needs you/i }).count(), 0);
     const quietRatio = await textContrast(page, ".shell-v2-build-presence > strong", ".shell-v2-build-presence");
     assert.ok(quietRatio >= 4.5, `quiet text contrast ${quietRatio}`);
     const shots = process.env.VS_TEST_BUILD_SHOTS;
     if (shots) await page.screenshot({ path: join(shots, "build-quiet-dark-2560x1369.png"), animations: "disabled" });
 
     await selectTheme(page, "light");
-    await presence.getByText("0 building · lanes idle", { exact: true }).waitFor();
+    await presence.getByText("Runner status unknown", { exact: true }).waitFor();
     const lightRatio = await textContrast(page, ".shell-v2-build-presence > strong", ".shell-v2-build-presence");
     assert.ok(lightRatio >= 4.5, `light quiet text contrast ${lightRatio}`);
     if (shots) await page.screenshot({ path: join(shots, "build-quiet-light-2560x1369.png"), animations: "disabled" });
@@ -314,7 +314,7 @@ test("Build quiet state is loud, needs-you auto-hides, and a failed status never
     assert.equal(await timeline.getByRole("button", { name: "Retry", exact: true }).count(), 1);
     failStatus = false;
     await retry.click();
-    await presence.getByText("0 building · lanes idle", { exact: true }).waitFor();
+    await presence.getByText("Runner status unknown", { exact: true }).waitFor();
     assert.equal(await retry.count(), 0);
   });
 });
