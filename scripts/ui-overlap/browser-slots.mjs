@@ -6,6 +6,7 @@
 // BROWSER_SLOT_WAIT_MS proceeds without a slot rather than deadlocking a test that nests two sessions.
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { accountHome } from "../../cli/fifo-queue.mjs";
 import { pidAlive, readLock, releaseLock, tryCreateLock } from "../../runner/lock.mjs";
@@ -19,6 +20,13 @@ const held = new AsyncLocalStorage();
 /** Run `fn` marking that this async context already owns a slot (the proxy launch inside must not take a second one). */
 export const runWithSlotHeld = (fn) => held.run(true, fn);
 export const slotAlreadyHeld = () => held.getStore() === true;
+
+/**
+ * Slots exist for the test suite only: dev scripts (ui-overlap, ui-clicks, perf/typing-trace) and agent screenshot recipes must
+ * neither queue behind suites nor hold slots tests wait on. `node --test` sets NODE_TEST_CONTEXT in every test process.
+ * Always read from the real process env (the `env` option of acquireBrowserSlot only locates/sizes the slot dir).
+ */
+export const inTestContext = () => !!process.env.NODE_TEST_CONTEXT;
 
 export function browserSlotCount(env = process.env) {
   const n = Math.floor(Number(env.VS_BROWSER_SLOTS));
@@ -49,6 +57,7 @@ function reapIfStale(file, staleMs, now) {
  */
 export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_SLOT_WAIT_MS, staleMs = BROWSER_SLOT_STALE_MS, pollMs = POLL_MS, signal } = {}) {
   const noop = { release() {}, waitedMs: 0, slot: -1 };
+  if (!inTestContext()) return noop;
   const dir = browserSlotsDir(env);
   const n = browserSlotCount(env);
   try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return noop; }
@@ -58,10 +67,12 @@ export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_S
     for (let i = 0; i < n; i++) {
       const file = path.join(dir, `slot-${i}.lock`);
       try {
+        // Reap is read-then-rm, not atomic: two reapers can race and briefly over-admit. Accepted (soft cap, load shaper only).
         reapIfStale(file, staleMs, now);
-        if (tryCreateLock(file)) {
+        const token = randomUUID(); // ownership = pid + token: a holder reaped after staleMs must not free the reaper's slot
+        if (tryCreateLock(file, process.pid, { body: { token } })) {
           let done = false;
-          const exit = () => releaseLock(file);
+          const exit = () => releaseLock(file, process.pid, token);
           process.once("exit", exit);
           return {
             slot: i,
@@ -70,7 +81,7 @@ export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_S
               if (done) return;
               done = true;
               process.off("exit", exit);
-              try { releaseLock(file); } catch {}
+              try { releaseLock(file, process.pid, token); } catch {}
             },
           };
         }

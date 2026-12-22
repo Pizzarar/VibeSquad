@@ -45,3 +45,46 @@ test("wait budget exhausted: proceeds without a slot instead of deadlocking", as
   assert.equal(b.slot, -1);
   a.release();
 });
+
+test("outside a test context no slot is taken or waited on", async () => {
+  const dir = mk();
+  const { spawnSync } = await import("node:child_process");
+  const env = { ...process.env, VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" };
+  delete env.NODE_TEST_CONTEXT;
+  const mod = new URL("../scripts/ui-overlap/browser-slots.mjs", import.meta.url).href;
+  const code = `const m=await import(${JSON.stringify(mod)});const a=await m.acquireBrowserSlot();const b=await m.acquireBrowserSlot({waitMs:5000});console.log(JSON.stringify([a.slot,b.slot]));`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { env, encoding: "utf8", timeout: 20_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "[-1,-1]");
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("a reaped holder cannot free the reaper's slot (pid + token ownership)", async () => {
+  const env = { VS_BROWSER_SLOTS_DIR: mk(), VS_BROWSER_SLOTS: "1" };
+  const old = await acquireBrowserSlot({ env });
+  const file = path.join(env.VS_BROWSER_SLOTS_DIR, "slot-0.lock");
+  fs.rmSync(file); // reaped (same pid here, as in-process holders share it)
+  const fresh = await acquireBrowserSlot({ env });
+  assert.equal(fresh.slot, 0);
+  old.release(); // stale holder releases late
+  assert.ok(fs.existsSync(file), "the reaper's slot survives the old holder's release");
+  fresh.release();
+  assert.ok(!fs.existsSync(file));
+});
+
+test("withBrowserSession releases its slot on launch throw and on body throw", async () => {
+  const { withBrowserSession } = await import("../scripts/ui-overlap/env.mjs");
+  const dir = mk();
+  const prev = { d: process.env.VS_BROWSER_SLOTS_DIR, n: process.env.VS_BROWSER_SLOTS };
+  process.env.VS_BROWSER_SLOTS_DIR = dir; process.env.VS_BROWSER_SLOTS = "1";
+  try {
+    const base = { exe: "/bin/true", ensure: async () => {}, serve: null, stepTimeoutMs: 5_000, launchTimeoutMs: 5_000, closeTimeoutMs: 2_000 };
+    const fakeBrowser = { on() {}, close: async () => {}, process: () => null, contexts: () => [] };
+    await assert.rejects(withBrowserSession({ ...base, chromium: { name() { return "chromium"; }, launch: async () => { throw new Error("launch boom"); } } }, async () => {}), /launch boom/);
+    assert.deepEqual(fs.readdirSync(dir), [], "slot freed after launch throw");
+    await assert.rejects(withBrowserSession({ ...base, chromium: { name() { return "chromium"; }, launch: async () => fakeBrowser } }, async () => { throw new Error("body boom"); }), /body boom/);
+    assert.deepEqual(fs.readdirSync(dir), [], "slot freed after body throw");
+  } finally {
+    for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
