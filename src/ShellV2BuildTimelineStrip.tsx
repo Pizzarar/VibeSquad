@@ -138,6 +138,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   for (const item of work) {
     const node = makeNode(item, laneName(item.lane));
     if (!isLive && node.state === "active") node.label = "Status unknown";
+    else if (!isLive && item.state !== "done") node.label = `last known: ${node.label.toLowerCase()}`;
     if (item.state === "done") {
       shipped.push(node);
       continue;

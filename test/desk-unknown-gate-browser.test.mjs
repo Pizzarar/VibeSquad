@@ -45,13 +45,13 @@ const CONDITIONS = [
 ];
 const HEALTHY = { name: "healthy", sched: "up", link: "connected" };
 
-async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vibesquad&focus=1", wait = "shell-v2-build-timeline", shot = "" }, body) {
+async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vibesquad&focus=1", wait = "shell-v2-build-timeline", shot = "", extraInit = "" }, body) {
   const items = Array.from({ length: asks }, (_, i) => ask(i + 1));
   const events = link === "none" ? [] : [{ kind: link }];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");${extraInit}
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:[${JSON.stringify(agent)}]})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
@@ -174,3 +174,50 @@ for (const s of SURFACES) {
     });
   });
 }
+
+// desk105: Waves view, blocked tile colour, build-flow node labels and the selected-card label under unknown.
+const hueOf = css => { const m = css.match(/[\d.]+/g).map(Number); const [r, g, b] = m; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; if (!d) return [0, 0];
+  const h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; return [((h * 60) + 360) % 360, d / mx]; };
+const WAVES = 'localStorage.setItem("vs.timeline.view.v1","waves");';
+for (const cond of CONDITIONS) {
+  test(`unknown gate: ${cond.name}: Waves view pulse and selected card say unknown, never Nothing building or plain Blocked`, { skip, timeout: 90_000 }, async t => {
+    await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
+      const pulse = page.locator(".tl-build-pulse");
+      await pulse.waitFor();
+      assert.match(await pulse.innerText(), /unknown|offline/i);
+      assert.doesNotMatch(await pulse.innerText() + await pulse.getAttribute("aria-label") + await pulse.getAttribute("title"), /Nothing building|lanes idle|quiet/i);
+      assert.doesNotMatch(await page.locator(".tl-project-summary").innerText(), /counts last known/);
+      const card = page.locator("[data-timeline-card][data-blocked]").first();
+      if (!await card.count()) return; // scheduler down: no cards to select
+      await card.click();
+      assert.match(await page.locator(".tl-inspector-head span").first().innerText(), /Blocked · last known/);
+      assert.match(await card.getAttribute("aria-label"), /Blocked · last known/);
+      for (const label of await page.locator(".tl-space-activity").allInnerTexts()) assert.doesNotMatch(label, /^(Idle|\d+ building|Working)$/, "row activity is a scheduler claim");
+    });
+  });
+  test(`unknown gate: ${cond.name}: blocked tile is amber, not coral`, { skip, timeout: 90_000 }, async t => {
+    await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" }, async page => {
+      const tile = page.locator('.tb-tile[data-bucket="blocked"]');
+      const cs = await tile.evaluate(el => { const c = getComputedStyle(el); return { color: c.color, border: c.borderTopColor, unknown: el.hasAttribute("data-unknown") }; });
+      assert.ok(cs.unknown, "blocked tile is marked unknown");
+      const [h, sat] = hueOf(cs.border);
+      assert.ok(h >= 25 && h <= 55 && sat > 0.25, `blocked tile border is amber, got ${cs.border}`);
+    });
+  });
+  test(`unknown gate: ${cond.name}: build-flow nodes carry no raw scheduler label`, { skip, timeout: 90_000 }, async t => {
+    await visit(t, { ...cond, width: 1440, height: 900 }, async page => {
+      const nodes = page.locator(".shell-v2-build-flow li");
+      const n = await nodes.count();
+      for (let i = 0; i < n; i++) {
+        const text = await nodes.nth(i).innerText();
+        if (/\b(building|queued|ready|gated|held|parked)\b/i.test(text)) assert.match(text, /status unknown|last known/i, `node ${i} shows a raw state: ${text}`);
+      }
+    });
+  });
+}
+test("unknown gate: healthy: Waves view keeps the plain Blocked label", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { ...HEALTHY, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
+    await page.locator("[data-timeline-card][data-blocked]").first().click();
+    assert.equal((await page.locator(".tl-inspector-head span").first().innerText()).trim(), "Blocked");
+  });
+});

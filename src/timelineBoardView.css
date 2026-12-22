@@ -11,7 +11,7 @@ html[data-theme="light"] .tb, .light .tb { --tb-teal: #0a6458; --tb-teal-bg: #d9
   display: inline-grid; flex: none; grid-template-columns: auto auto auto; grid-auto-rows: auto; align-items: center; column-gap: 6px; row-gap: 0; text-align: left; max-width: 100%;
   padding: 3px 12px 3px 10px; border: 1px solid color-mix(in srgb, var(--c) 55%, transparent); border-radius: 16px; background: var(--bg); color: var(--c); white-space: nowrap;
 }
-.tb-tile[data-bucket="blocked"]:not([data-zero]) { --c: var(--tl-coral); --bg: var(--tl-coral-bg); }
+.tb-tile[data-bucket="blocked"]:not([data-zero]):not([data-unknown]) { --c: var(--tl-coral); --bg: var(--tl-coral-bg); }
 .tb-tile[data-bucket="coming"] { --c: var(--text-2); --bg: var(--surface-2); border-color: var(--border-strong); }
 .tb-tile b { color: var(--c); grid-row: 1 / span 2; font-size: 24px; line-height: 1.1; font-weight: 800; min-width: 1.1ch; text-align: center; }
 .tb-tile > span { font-size: 14px; font-weight: 600; line-height: 1.2; color: var(--text-1); text-transform: lowercase; }

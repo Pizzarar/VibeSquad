@@ -551,7 +551,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
                 }}
               >
                 <span className="phone-lane-name">{r.name}</span>
-                <span className="phone-lane-state">{r.state === "live" ? "live" : r.state === "idle" ? "idle" : "tap to start"}</span>
+                <span className="phone-lane-state">{r.state !== "none" && runnerConn !== "up" ? "status unknown" : r.state === "live" ? "live" : r.state === "idle" ? "idle" : "tap to start"}</span>
               </button>
             ))}
           </div>

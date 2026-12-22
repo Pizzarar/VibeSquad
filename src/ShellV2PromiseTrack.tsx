@@ -286,8 +286,8 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     <div className="shell-v2-track-heading">
       <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}><UtilityIcon kind="promise-track" /> Promise track</h2>
-      {live || concept ? <span className="shell-v2-station-badge">{live ? "Live" : "Concept"}</span>
-        : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
+      {live || concept ? <span className="shell-v2-station-badge">{live ? (gate.known ? "Live" : "Last known") : "Concept"}</span>
+        : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : gate.known ? `Wave ${track.wave}` : `Wave ${track.wave} · last known`}</span>}
     </div>
     {unknownTrack && showSlots && <UnknownNote text="Status unknown: Built, Cards and Scope are last known and hidden" />}
     {owner && feed.status && showSlots && gate.known && <div className="shell-v2-tiles shell-v2-track-summary" role="group" aria-label="Wave summary">
@@ -312,7 +312,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
     </div>}
     {live && <>
       <div className="shell-v2-tiles">
-        <Tile label="Lanes" value={liveLanes.length} />
+        <Tile label="Lanes" title="Lanes with live work" value={gate.known ? liveLanes.length : null} />
         <Tile label="Active" title="Lanes with running leads or workers" value={gate.known ? liveLanes.filter(lane => lane.running).length : null} />
         <Tile label="Workers" title="Workers in flight" value={gate.known ? liveLanes.reduce((count, lane) => count + lane.workers.length, 0) : null} />
         <Tile label="Blocked" title="Lanes that need you" value={gate.known ? liveLanes.filter(lane => lane.state === "Needs you").length : null} />
@@ -377,7 +377,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               <span className="shell-v2-slot-title">{slot.title}</span>
               {expanded ? <span className="shell-v2-slot-chip">{slotLabel(slot)}</span>
                 : slot.state === "proposed" ? <span className="shell-v2-slot-meta">{slot.cost === null ? "Cost —" : formatUsd(slot.cost)}</span>
-                : slot.state === "later" || slot.state === "held" || slot.state === "parked" || slot.state === "ready" || slot.state === "unknown"
+                : slot.state === "later" || slot.state === "held" || slot.state === "parked" || slot.state === "ready" || slot.state === "unknown" || !gate.known
                   ? <span className="shell-v2-slot-meta">{slotLabel(slot)}</span>
                   : <>
                     {slot.now.map(row => <AgentMark key={row.agent} agent={row.agent} />)}
