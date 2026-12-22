@@ -164,17 +164,26 @@ test("work: blocked on owner shows needs-owner; held too; blocked on other is qu
   assert.deepEqual(t.shown[0].ask, { id: null, text: "waiting for OK" });
 });
 
-test("idea-3420: parked work retired needs-owner PROMISE_UNAUTHORIZED, no blockReason: code shown, waits on owner", () => {
+test("idea-3420 + stopped: parked work retired needs-owner PROMISE_UNAUTHORIZED has no open ask: stopped, quiet, code kept", () => {
   const v = view([{ lane: L("a") }]);
   const s = status({ work: [w("w-p", "a", "parked", { nextAction: "Wave unit", parkedAt: "t9", retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" } })] });
   const t = run(s, [v]);
-  assert.equal(t.shown.length, 1);
-  const r = t.shown[0];
-  assert.equal(r.state, "needs-owner");
-  assert.equal(r.reasonCode, "PROMISE_UNAUTHORIZED");
+  assert.equal(t.shown.length, 0);
+  const r = t.quiet[0];
+  assert.deepEqual([r.state, r.stopped, r.ask, r.dismissAgent, r.reasonCode], ["errored", true, null, null, "PROMISE_UNAUTHORIZED"]);
   assert.match(r.reason, /^PROMISE_UNAUTHORIZED · the Promise has no owner authorization/);
-  assert.equal(r.ask.text, r.reason);
-  assert.equal(t.counts.needsYou, 1);
+  assert.equal(t.counts.needsYou, 0);
+});
+
+test("stopped: a held row (the owner can resume it) is a real ask and stays needs-owner, stopped false", () => {
+  const t = run(status({ work: [w("h1", "a", "held", { nextAction: "Held", heldAt: "t1", retired: { outcome: "needs-owner", reason: "X_Y" } })] }), [view([{ lane: L("a") }])]);
+  assert.deepEqual([t.shown[0].state, t.shown[0].stopped, t.counts.needsYou], ["needs-owner", false, 1]);
+  assert.ok(t.shown[0].ask);
+});
+
+test("stopped is false on a running row", () => {
+  const t = run(status(), [view([{ lane: L("a"), members: [member(agent("w1"))] }])]);
+  assert.equal(t.shown[0].stopped, false);
 });
 
 test("idea-3420: nothing recorded keeps 'No reason recorded' and does not wait on the owner", () => {
@@ -236,4 +245,105 @@ test("client without cwd or labels still works", () => {
   const a = agent("w1"); delete a.cwd; delete a.labels;
   const t = run(status(), [view([{ lane: L("a", { name: "Alpha" }), members: [member(a)] }])]);
   assert.equal(t.shown[0].name, "Alpha");
+});
+
+const dl = L("desk-redesign", { code: "Desk", name: "Desk" });
+const longTitle = "Feature-based Timeline (features and work state, lanes as plumbing) per Desk mock: src/ShellV2Timeline.tsx and a lot more words here";
+
+test("rule 4: a long work title is not a name; promise title, then unit id, then head phrase, then lane", () => {
+  const long = { nextAction: longTitle };
+  const p = { project: P, lane: "a", proposalId: "p1", title: "Promise name" };
+  let r = run(status({ work: [w("wrk_abc_123", "a", "parked", { ...long, promiseRef: "proposal:p1", parkedAt: "t" })], promises: [p] }), [view([{ lane: L("a") }])]).quiet[0];
+  assert.deepEqual([r.name, r.nameSource], ["Promise name", "promise"]);
+  r = run(status({ work: [w("bug-3453-watch-stale", "a", "parked", { ...long, parkedAt: "t" })] }), [view([{ lane: L("a") }])]).quiet[0];
+  assert.deepEqual([r.name, r.nameSource], ["Bug 3453 watch stale", "unit"]);
+  r = run(status({ work: [w("wrk_abc_123", "a", "parked", { ...long, parkedAt: "t" })] }), [view([{ lane: L("a", { name: "Feature wave" }) }])]).quiet[0];
+  assert.deepEqual([r.name, r.nameSource], ["Feature-based Timeline", "work"]);
+  assert.ok(r.next.startsWith("Feature-based Timeline"));
+  r = run(status({ work: [w("wrk_abc_123", "a", "parked", { nextAction: "Short title.", parkedAt: "t" })] }), [view([{ lane: L("a") }])]).quiet[0];
+  assert.deepEqual([r.name, r.next], ["Short title", null]);
+});
+
+test("rule 1: worktree name drops the lane prefix and -rN; reviewer and other jobs never rename it", () => {
+  const v = view([{ lane: dl, members: [
+    member(agent("r1", { cwd: WT("desk-decide-inline-r2"), labels: { job: "review-decide-inline" } }), { agentType: "review" }),
+    member(agent("w1", { cwd: WT("desk-feature-timeline"), labels: { job: "timeline-feature-names" } })),
+    member(agent("w2", { cwd: WT("desk-feature-timeline"), labels: { job: "timeline-ui-finish" } })),
+    member(agent("w3", { cwd: WT("plain-thing") })),
+  ] }]);
+  const t = run(status(), [v]);
+  const byAgent = id => t.shown.find(r => r.agentIds.includes(id));
+  assert.deepEqual([byAgent("r1").name, byAgent("r1").nameSource], ["Decide inline", "job"]);
+  assert.deepEqual([byAgent("w1").name, byAgent("w1").nameSource], ["Feature timeline", "job"]);
+  assert.equal(byAgent("w2"), byAgent("w1"));
+  assert.equal(byAgent("w3").name, "Plain thing");
+});
+
+test("rule 2: labels.feature joins agents across worktrees, ranks before the worktree, after a unit; reviewer joins", () => {
+  const v = view([{ lane: dl, members: [
+    member(agent("w1", { cwd: WT("desk-alpha"), labels: { feature: "Decide inline" } })),
+    member(agent("w2", { cwd: WT("desk-beta-r2"), labels: { feature: "decide inline" } })),
+    member(agent("r1", { cwd: WT("desk-alpha") }), { agentType: "review" }),
+    member(agent("w4", { cwd: WT("desk-other"), labels: { feature: "Other thing" } })),
+  ] }]);
+  const t = run(status(), [v]);
+  assert.equal(t.shown.length, 2);
+  const f = t.shown.find(r => r.agentIds.includes("w1"));
+  assert.deepEqual([f.agentIds.sort(), f.name, f.nameSource], [["r1", "w1", "w2"], "Decide inline", "job"]);
+  // a unit match outranks the feature label
+  const ln = { [`${P}/desk-redesign`]: [{ id: "u-1", goal: "Unit goal", status: "open" }] };
+  const t2 = run(status({ laneNext: ln }), [view([{ lane: dl, members: [member(agent("w1", { labels: { feature: "Decide inline", unit: "u-1" } }))] }])]);
+  assert.deepEqual([t2.shown[0].name, t2.shown[0].nameSource], ["Unit goal", "unit"]);
+});
+
+test("rule 3: a reviewer's job names a row only when nothing else can", () => {
+  const v = view([{ lane: dl, members: [member(agent("r1", { labels: { job: "review-thing" } }), { agentType: "review" }), member(agent("w1", { labels: { job: "write-thing" } }))] }]);
+  assert.equal(run(status(), [v]).shown[0].name, "Write thing");
+});
+
+test("rule 5: next clips on a word boundary near 110, null when empty, a bare slug, or only the name", () => {
+  const mk = na => run(status({ work: [w("wrk_x_1", "a", "parked", { nextAction: na, parkedAt: "t" })] }), [view([{ lane: L("a") }])]).quiet[0];
+  const words = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon";
+  const r = mk(`${words} more. Second sentence.`);
+  assert.ok(r.next.length <= 111 && r.next.endsWith("…"), r.next);
+  assert.ok(!/\s…$/.test(r.next) && words.startsWith(r.next.slice(0, -1)), "ends on a word boundary");
+  assert.equal(mk("").next, null);
+  assert.equal(mk("close-shared-draft").next, null);
+  assert.equal(mk("rn-051b6ec79eca").next, null);
+});
+
+test("rule 6: a lead alone in a lane with nothing recorded shows the lane name", () => {
+  const t = run(status(), [view([{ lane: L("a", { name: "Alpha" }), members: [member(agent("l1"), { kind: "lead", agentType: "lead" })] }])]);
+  assert.deepEqual([t.shown[0].name, t.shown[0].nameSource], ["Alpha", "lane"]);
+});
+
+test("approved: awaiting-start promises leave coming, keep order; landed is done; in-progress and others per rule", () => {
+  const v = view([{ lane: L("a") }]);
+  const pend = [{ teamId: P, laneId: "a", proposal: { id: "pp", title: "Prop one", status: "open", promise: {} } }];
+  const s = status({
+    promises: [
+      { project: P, lane: "a", proposalId: "p1", title: "First", state: "awaiting-start" },
+      { project: P, lane: "a", proposalId: "p2", title: "Gone", state: "landed" },
+      { project: P, lane: "a", proposalId: "p3", title: "Running", state: "in-progress" },
+      { project: P, lane: "a", proposalId: "p4", title: "Second", state: "awaiting-start" },
+      { project: P, lane: "a", proposalId: "p5", title: "No state", },
+    ],
+    work: [w("q1", "a", "queued", { nextAction: "Queued thing" })],
+    laneNext: { [`${P}/a`]: [{ id: "n1", goal: "Next one", status: "open" }] },
+  });
+  const t = run(s, [v], pend);
+  assert.deepEqual(t.approved.map(c => [c.name, c.source]), [["First", "promise"], ["Second", "promise"]]);
+  assert.deepEqual(t.coming.map(c => c.name), ["No state", "Queued thing", "Prop one", "Next one"]);
+  assert.equal(t.counts.coming, t.coming.length);
+  assert.equal(t.counts.done, 1, "the landed promise counts as done");
+  assert.equal(run(null, [v]).approved.length, 0);
+});
+
+test("running laneNext units: not coming, no invented row, name a running row by labels.unit", () => {
+  const ln = { [`${P}/a`]: [{ id: "u-run", goal: "Running goal", status: "running" }, { id: "u-open", goal: "Open goal", status: "open" }] };
+  const none = run(status({ laneNext: ln }), [view([{ lane: L("a") }])]);
+  assert.deepEqual(none.coming.map(c => c.name), ["Open goal"]);
+  assert.equal(none.shown.length + none.quiet.length, 0);
+  const named = run(status({ laneNext: ln }), [view([{ lane: L("a"), members: [member(agent("w1", { labels: { unit: "u-run" } }))] }])]);
+  assert.deepEqual([named.shown[0].name, named.shown[0].nameSource], ["Running goal", "unit"]);
 });

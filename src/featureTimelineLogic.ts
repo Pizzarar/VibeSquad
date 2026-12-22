@@ -3,7 +3,8 @@
 //
 // One FeatureRow = one thing being built or waiting, grouped from the roster (agents) and the scheduler (work, promises, units):
 //   (1) the work item that names the agent (dispatch attempts); (2) labels.unit matching a recorded unit (laneNext/laneBlocked/work id);
-//   (3) agents sharing a managed worktree (cwd .../worktrees/<project>/<unit>), reviewers included; (4) otherwise the lane.
+//   (3) agents sharing labels.feature (one project, any worktree); (4) agents sharing a managed worktree (cwd .../worktrees/<project>/<unit>), reviewers included; (5) otherwise the lane.
+// Name order: work title (only when short), promise, proposal, unit goal / unit id, labels.feature, worktree name (lane prefix and -rN dropped), writer's job, short head of a long work title, helper's job, lane.
 // A lead or Buddy never makes a row when its lane already has one.
 // done window: counts.done = work rows the scheduler still lists as landed for this project (doneWindow says so); it is not "today".
 import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
@@ -50,14 +51,17 @@ const NAME_MAX = 80;
 export const NO_REASON = "No reason recorded";
 
 type NameSource = FeatureRow["nameSource"];
-const NAME_ORDER: NameSource[] = ["work", "promise", "proposal", "unit", "job", "lane"];
+/** Internal rank of a name candidate; feature, worktree and job all report nameSource "job". Lower wins. */
+type Rank = "work" | "promise" | "proposal" | "unit" | "feature" | "worktree" | "writer" | "head" | "helper";
+const RANKS: Rank[] = ["work", "promise", "proposal", "unit", "feature", "worktree", "writer", "head", "helper"];
+const SOURCE_OF: Record<Rank, NameSource> = { work: "work", promise: "promise", proposal: "proposal", unit: "unit", feature: "job", worktree: "job", writer: "job", head: "work", helper: "job" };
 const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: string) => v.toLowerCase();
 const sameStr = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && low(a) === low(b);
 
 /** A worker name ("Desk160"), a raw id (rn-…, work-…, uuid, long hex, proposal:…) or a path/branch: never shown as a feature name. */
 function unshowable(text: string): boolean {
-  return !text || /^[A-Za-z]+\d+$/.test(text) || /^(?:rn|work|wk|run|agent|promise|proposal|unit|idea)[-_:]/i.test(text)
+  return !text || /^[A-Za-z]+\d+$/.test(text) || /^(?:rn|work|wrk|wk|run|agent|promise|proposal|unit|idea)[-_:]/i.test(text)
     || (!/\s/.test(text) && (/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(text) || /\b[0-9a-f]{10,}\b/i.test(text))) || (!/\s/.test(text) && /[\\/]/.test(text));
 }
 /** "close-shared-draft" -> "Close shared draft"; free text passes through. Returns "" when the text is not fit to show. */
@@ -71,6 +75,51 @@ export function featureName(raw: unknown): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+/** A work title is a name only when short and one sentence; otherwise it is the `next` line. */
+const NEXT_MAX = 110;
+function shortTitle(text: string): boolean {
+  const t = clean(text).replace(/[.!?]+$/, "");
+  return !!t && t.length <= NAME_MAX && !/[.!?]\s+\S/.test(t) && !/\n/.test(t);
+}
+/** First phrase of a long title ("Feature-based Timeline (features ...): src/x" -> "Feature-based Timeline"), when it is a usable name. */
+function headOf(text: string): string {
+  const t = clean(text).replace(/\s+/g, " ");
+  const cut = t.search(/\s*(?:\(|:|\.\s|\s[-–—]\s|\sper\s)/);
+  const head = cut > 0 ? t.slice(0, cut).trim() : "";
+  return head.length >= 4 && head.length <= NAME_MAX && head.length < t.length ? featureName(head) : "";
+}
+/** A unit id worth showing as a name: at least two words of real letters ("bug-3453-watch-stale-done"), not "w-1" or an opaque id. */
+const readableId = (id: string) => id.split(/[-_ ]+/).filter(w => /^[A-Za-z]{3,}$/.test(w)).length >= 2;
+/** Clip at a word boundary near NEXT_MAX; null when empty, a bare slug or id, or only the name again. */
+function nextLine(raw: string | null, name: string): string | null {
+  let t = clean(raw).replace(/\s+/g, " ");
+  if (!t) return null;
+  if (!/\s/.test(t) && (unshowable(t) || /^[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*$/.test(t))) return null;
+  const n = norm(t), nm = norm(name);
+  if (n === nm || (nm.startsWith(n) && n.length > 0)) return null;
+  if (t.length > NEXT_MAX) {
+    const cut = t.slice(0, NEXT_MAX - 1);
+    const sp = cut.lastIndexOf(" ");
+    t = `${(sp > NEXT_MAX * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/, "")}…`;
+  }
+  return t;
+}
+/** Leading names a lane's worktrees use: its code, id, the id's first segment and its aliases, all from the lane's own data. */
+function lanePrefixes(def: { id?: string; code?: string; aliases?: string[] } | undefined, laneId: string): string[] {
+  const out = new Set<string>();
+  for (const v of [def?.code, def?.id, laneId, ...(def?.aliases ?? [])]) {
+    const t = low(clean(v)); if (!t) continue;
+    out.add(t.replace(/[^a-z0-9]+/g, "-"));
+    const first = t.split(/[^a-z0-9]+/)[0]; if (first && first !== t) out.add(first);
+  }
+  return [...out].sort((a, b) => b.length - a.length);
+}
+/** "desk-decide-inline-r2" -> "decide-inline" (lane prefix and round suffix dropped); the unit itself when nothing is left. */
+export function worktreeSlug(unit: string, prefixes: readonly string[]): string {
+  let t = low(unit).replace(/-r\d+$/, "");
+  for (const p of prefixes) if (p && t.startsWith(`${p}-`) && t.length > p.length + 1) { t = t.slice(p.length + 1); break; }
+  return t;
+}
 
 const live = (m: Member) => m.kind !== "old-lead" && !m.agent.archivedAt && !m.agent.archived && m.agent.status !== "closed";
 const labelsOf = (a: PaseoAgent) => (a.labels ?? {}) as Record<string, string>;
@@ -87,11 +136,11 @@ function jobOf(m: Member): string {
   return title.includes("·") ? featureName(title) : "";
 }
 
-type Cand = { source: NameSource; text: string };
+type Cand = { rank: Rank; text: string };
 type Acc = {
-  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: { id: string; reason: string } }[];
+  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: { id: string; reason: string }; stopped?: boolean }[];
   next: string | null; reason: string | null; reasonCode: string | null; ask: FeatureRow["ask"]; tool: FeatureRow["tool"];
-  agentIds: string[]; laneIds: string[]; ids: Set<string>;
+  agentIds: string[]; laneIds: string[]; ids: Set<string>; rawNext: string | null;
 };
 const STATE_RANK: Record<WorkState, number> = { "needs-owner": 0, running: 1, errored: 2, unknown: 3, idle: 4, done: 5 };
 
@@ -101,9 +150,11 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const board = buildTimelineBoard({ status, projectId, pending, views });
   const hiddenLanes = new Set(board.lanes.filter(l => l.hidden).map(l => low(l.laneId)));
   const laneName = new Map<string, string>();
+  const laneDefs = new Map<string, { id: string; code?: string; aliases?: string[] }>();
   const registry = new Map<string, boolean>();
   for (const def of view?.team.lanes ?? []) {
     laneName.set(low(def.id), def.name || def.id);
+    laneDefs.set(low(def.id), def);
     registry.set(low(def.id), def.state === "removed" || isHiddenLane(view!.team, def));
   }
 
@@ -113,6 +164,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const lane = row.lane.id === "_other" ? "" : row.lane.id;
     if (lane) {
       laneName.set(low(lane), row.lane.name || lane);
+      if (!laneDefs.has(low(lane))) laneDefs.set(low(lane), row.lane);
       if (registry.get(low(lane)) ?? (row.lane.state === "removed" || isHiddenLane(view!.team, row.lane))) continue;
     }
     for (const m of row.members) if (live(m)) roster.push(Object.assign(m, { lane }));
@@ -144,7 +196,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const accs = new Map<string, Acc>();
   const acc = (key: string, lane: string): Acc => {
     let a = accs.get(key);
-    if (!a) { a = { key, cands: [], states: [], next: null, reason: null, reasonCode: null, ask: null, tool: null, agentIds: [], laneIds: [], ids: new Set() }; accs.set(key, a); }
+    if (!a) { a = { key, cands: [], states: [], next: null, reason: null, reasonCode: null, ask: null, tool: null, agentIds: [], laneIds: [], ids: new Set(), rawNext: null }; accs.set(key, a); }
     if (lane && !a.laneIds.some(l => sameStr(l, lane))) a.laneIds.push(lane);
     return a;
   };
@@ -159,20 +211,25 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       if (!w) continue;
       const a = acc(`work:${w.workId}`, item.lane === "_nolane" ? "" : item.lane);
       a.ids.add(low(w.workId));
-      const own = featureName(w.nextAction);
-      if (own) a.cands.push({ source: "work", text: own });
-      const pt = promiseTitle(w); if (pt) a.cands.push({ source: "promise", text: pt });
-      const pp = proposalTitle(w); if (pp) a.cands.push({ source: "proposal", text: pp });
-      const u = units.get(low(w.workId)); if (u && featureName(u.goal)) a.cands.push({ source: "unit", text: featureName(u.goal) });
-      const full = clean(w.nextAction).replace(/\s+/g, " ");
-      if (full && full !== a.cands.find(c => c.source === "work")?.text) a.next = full.length > 240 ? `${full.slice(0, 239).trimEnd()}…` : full;
+      const own = shortTitle(w.nextAction ?? "") ? featureName(clean(w.nextAction).replace(/[.!?]+$/, "")) : "";
+      if (own) a.cands.push({ rank: "work", text: own });
+      const pt = promiseTitle(w); if (pt) a.cands.push({ rank: "promise", text: pt });
+      const pp = proposalTitle(w); if (pp) a.cands.push({ rank: "proposal", text: pp });
+      const u = units.get(low(w.workId));
+      const unitText = featureName(u?.goal) || (readableId(w.workId) ? featureName(w.workId) : "");
+      if (unitText) a.cands.push({ rank: "unit", text: unitText });
+      const head = own ? "" : headOf(w.nextAction ?? ""); if (head) a.cands.push({ rank: "head", text: head });
+      if (!own) a.rawNext = clean(w.nextAction) || null;
       if (item.bucket === "active") {
         a.states.push({ state: item.noConfirmedAgent ? "idle" : "running" });
         if (item.noConfirmedAgent) { a.reason = "No running agent confirmed"; }
       } else {
-        a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
+        // Open ask the owner can answer = the scheduler row is "held" (the owner resumes it). A stopped or parked row whose retired /
+        // dispatch record only says needs-owner (e.g. PROMISE_UNAUTHORIZED) has no ask behind it: stopped, quiet, reason kept.
+        const realAsk = item.waitsOn === "owner" && w.state === "held";
+        a.states.push(realAsk ? { state: "needs-owner" } : { state: "errored", stopped: item.waitsOn === "owner" });
         a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
-        if (item.waitsOn === "owner") a.ask = { id: null, text: item.reason ?? NO_REASON };
+        if (realAsk) a.ask = { id: null, text: item.reason ?? NO_REASON };
       }
       // Agents the work names (any dispatch attempt) that are still in the roster.
       for (const att of w.dispatch?.attempts ?? []) if (att?.agentId && rosterById.has(att.agentId)) addAgent(a, att.agentId);
@@ -180,7 +237,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       const id = item.key.split(":").slice(2).join(":");
       const a = acc(`unit:${low(id)}`, item.lane);
       a.ids.add(low(id));
-      const goal = featureName(item.title); if (goal) a.cands.push({ source: "unit", text: goal });
+      const goal = featureName(item.title); if (goal) a.cands.push({ rank: "unit", text: goal });
       a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
       a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
       if (item.waitsOn === "owner") a.ask = { id: null, text: item.reason ?? NO_REASON };
@@ -205,6 +262,13 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     if (kind === "error" && !routesToOwner({ hasLiveLead: errorRoutedToLead(m, roster), escalated: false })) return { state: "errored" };
     return { state: m.agent.status === "running" ? "running" : "idle" };
   };
+  const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
+  // A worktree whose writer carries labels.feature: its reviewers and helpers join that feature row.
+  const featureOfWt = new Map<string, string>();
+  for (const m of roster) {
+    const wt = managedWorktree(m.agent.cwd), f = featureOf(m);
+    if (wt && f && sameStr(wt.project, projectId) && m.kind === "worker" && m.agentType !== "review") featureOfWt.set(wt.unit, `feat:${f}`);
+  }
   const targetOf = (m: Member & { lane: string }): string => {
     const named = workKeyOfAgent.get(m.agent.id);
     if (named) return named;
@@ -215,6 +279,9 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       if (accs.has(`work:${[...workById.keys()].find(id => low(id) === unit) ?? ""}`)) return `work:${[...workById.keys()].find(id => low(id) === unit)}`;
       if (units.has(unit) || [...accs.values()].some(a => a.ids.has(unit))) return [...accs.values()].find(a => a.ids.has(unit))?.key ?? `unit:${unit}`;
     }
+    const feat = featureOf(m);
+    if (feat) return `feat:${feat}`;
+    if (wt && sameStr(wt.project, projectId)) return featureOfWt.get(wt.unit) ?? `wt:${wt.project}/${wt.unit}`;
     if (wt) return `wt:${wt.project}/${wt.unit}`;
     return `lane:${low(m.lane)}`;
   };
@@ -225,10 +292,18 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     if (st.ask) a.ask = a.ask ?? { id: m.agent.id, text: st.ask };
     const unit = clean(labelsOf(m.agent).unit);
     const u = unit ? units.get(low(unit)) : undefined;
-    if (u) { a.ids.add(low(unit)); if (featureName(u.goal)) a.cands.push({ source: "unit", text: featureName(u.goal) }); }
+    if (u) { a.ids.add(low(unit)); if (featureName(u.goal)) a.cands.push({ rank: "unit", text: featureName(u.goal) }); }
+    // A reviewer or helper never names a row while the worktree or a writer can: its own feature/job ranks last.
+    const writer = m.kind === "worker" && m.agentType !== "review";
+    const feat = featureName(labelsOf(m.agent).feature);
+    if (feat) a.cands.push({ rank: writer ? "feature" : "helper", text: feat });
+    const wt = managedWorktree(m.agent.cwd);
+    if (wt && sameStr(wt.project, projectId)) {
+      const wn = featureName(worktreeSlug(wt.unit, lanePrefixes(laneDefs.get(low(m.lane)), m.lane)));
+      if (wn) a.cands.push({ rank: "worktree", text: wn });
+    }
     const job = jobOf(m);
-    if (job && m.kind === "worker" && m.agentType !== "review") a.cands.push({ source: "job", text: job });
-    else if (job) a.cands.push({ source: "job", text: job });
+    if (job) a.cands.push({ rank: writer ? "writer" : "helper", text: job });
     if (st.state === "running") {
       const t = openToolOf(m.agent, now);
       if (t && m.agent.openToolSince != null && (!a.tool || m.agent.openToolSince < a.tool.since)) a.tool = { name: t.name || "tool", since: m.agent.openToolSince };
@@ -263,17 +338,18 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const best = [...a.states].sort((x, y) => STATE_RANK[x.state] - STATE_RANK[y.state])[0];
     if (!best) continue;
     const state = best.state;
-    const pick = NAME_ORDER.flatMap(s => a.cands.filter(c => c.source === s))[0];
+    const pick = RANKS.flatMap(r => a.cands.filter(c => c.rank === r))[0];
     const lane = a.laneIds[0] ?? "";
-    const name = pick?.text ?? featureName(laneName.get(low(lane)) ?? lane) ?? "";
+    const name = pick?.text ?? featureName(laneName.get(low(lane)) ?? lane);
     // Only the owner-routed error is the owner's to dismiss; a mixed row dismisses only when it is itself errored.
     const dismiss = state === "errored" ? a.states.find(s => s.state === "errored" && s.dismiss)?.dismiss ?? null : null;
+    const finalName = name || (laneName.get(low(lane)) ?? "Unnamed work");
     rows.push({
-      key: a.key, name: name || (laneName.get(low(lane)) ?? "Unnamed work"), nameSource: pick?.source ?? "lane", state,
-      next: a.next, reason: state === "needs-owner" || state === "errored" || state === "idle" ? a.reason : null,
+      key: a.key, name: finalName, nameSource: pick ? SOURCE_OF[pick.rank] : "lane", state,
+      next: nextLine(a.rawNext, finalName), reason: state === "needs-owner" || state === "errored" || state === "idle" ? a.reason : null,
       reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
       ask: state === "needs-owner" ? a.ask : null, tool: state === "running" ? a.tool : null,
-      agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, stopped: false, _lane: lane,
+      agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, stopped: state === "errored" && a.states.filter(x => x.state === "errored").every(x => x.stopped === true), _lane: lane,
       hasOneTapAction: dismiss !== null, id: a.key,
     } as FeatureRow & { _lane: string });
   }
@@ -296,8 +372,18 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     .filter(i => i.source !== "work" || ["queued", "evidence-ready"].includes(workById.get(i.workId ?? "")?.state ?? ""))
     .sort((a, b) => rank[a.source as keyof typeof rank] - rank[b.source as keyof typeof rank] || (order.get(a.key) ?? 1e9) - (order.get(b.key) ?? 1e9));
   const comingOut: ComingRow[] = [];
+  const approvedOut: ComingRow[] = [];
+  const promiseOf = (workId: string | undefined) => {
+    const id = clean(workId).replace(/^promise:/, "");
+    return workId?.startsWith("promise:") ? (status?.promises ?? []).find(e => sameStr(e.project, projectId) && sameStr(e.proposalId, id)) : undefined;
+  };
   const seen = new Set<string>();
   for (const i of comingItems) {
+    // Work already under way is not coming: a laneNext unit with status "running" only names a running row (via labels.unit).
+    if (i.source === "laneNext" && low(clean(i.state)) === "running") continue;
+    const entry = i.source === "promise" ? promiseOf(i.workId) : undefined;
+    // Promise record state: "landed" is done, "in-progress" belongs with running work; only "awaiting-start" is approved. Nothing else is inferred.
+    if (entry && (entry.state === "landed" || entry.state === "in-progress")) continue;
     const w = i.workId ? workById.get(i.workId) : undefined;
     const laneId = i.lane === "_nolane" ? "" : i.lane;
     let text = "";
@@ -309,15 +395,20 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const dupKey = `${low(laneId)}|${norm(text)}`;
     if (seen.has(dupKey) || rowNames.has(dupKey)) continue;
     seen.add(dupKey);
-    comingOut.push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
+    (entry?.state === "awaiting-start" ? approvedOut : comingOut)
+      .push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
   }
 
   // The scheduler has never recorded a row as done, and the client holds no other finished-work record (laneNext lists open units only,
   // promises are awaiting-start or in-progress). Zero landed rows is therefore "unknown", not "nothing shipped".
   const landed = board.lanes.filter(l => !l.hidden).reduce((n, l) => n + l.recentlyFinished.length, 0);
-  const done = landed > 0 ? landed : null;
+  // A promise record the scheduler marks "landed" counts as done (unless one of its own work rows is already counted as landed).
+  const doneWork = new Set(work.filter(x => x.state === "done").map(x => x.workId));
+  const landedPromises = (status?.promises ?? []).filter(e => sameStr(e.project, projectId) && e.state === "landed"
+    && !(e.workIds ?? []).some(id => doneWork.has(id))).length;
+  const done = landed + landedPromises > 0 ? landed + landedPromises : null;
   const counts = known
     ? { now: shown.filter(r => r.state === "running").length, needsYou: shown.filter(r => r.state === "needs-owner").length, coming: comingOut.length, done }
     : { now: null, needsYou: null, coming: null, done: null };
-  return { known, shown, quiet, coming: known ? comingOut : [], approved: [], counts, doneWindow: DONE_WINDOW };
+  return { known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW };
 }
