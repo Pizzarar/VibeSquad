@@ -1,0 +1,203 @@
+{
+  "version": 1,
+  "palettes": {
+    "dark": "art/palette/pc98-dark.gpl",
+    "light": "art/palette/pc98-light.gpl"
+  },
+  "titlebar": {
+    "tile": [
+      4,
+      3
+    ],
+    "base": {
+      "neutral": "PANEL",
+      "needsYou": "VIOLET"
+    },
+    "dark": {
+      "file": "chrome-titlebar-dark.png",
+      "file2x": "chrome-titlebar-dark@2x.png"
+    },
+    "light": {
+      "file": "chrome-titlebar-light.png",
+      "file2x": "chrome-titlebar-light@2x.png"
+    }
+  },
+  "bevel": {
+    "size": [
+      2,
+      1
+    ],
+    "order": [
+      "hi",
+      "lo"
+    ],
+    "dark": {
+      "file": "chrome-bevel-dark.png",
+      "file2x": "chrome-bevel-dark@2x.png"
+    },
+    "light": {
+      "file": "chrome-bevel-light.png",
+      "file2x": "chrome-bevel-light@2x.png"
+    }
+  },
+  "pole": {
+    "tile": [
+      8,
+      3
+    ],
+    "frames": 4,
+    "fps": 3,
+    "loopPx": 4,
+    "static": {
+      "dark": {
+        "file": "chrome-pole-dark.png",
+        "file2x": "chrome-pole-dark@2x.png"
+      },
+      "light": {
+        "file": "chrome-pole-light.png",
+        "file2x": "chrome-pole-light@2x.png"
+      }
+    },
+    "anim": {
+      "dark": {
+        "file": "chrome-pole-anim-dark.png",
+        "file2x": "chrome-pole-anim-dark@2x.png"
+      },
+      "light": {
+        "file": "chrome-pole-anim-light.png",
+        "file2x": "chrome-pole-anim-light@2x.png"
+      }
+    },
+    "needsYou": {
+      "static": {
+        "dark": {
+          "file": "chrome-pole-needs-you-dark.png",
+          "file2x": "chrome-pole-needs-you-dark@2x.png"
+        },
+        "light": {
+          "file": "chrome-pole-needs-you-light.png",
+          "file2x": "chrome-pole-needs-you-light@2x.png"
+        }
+      },
+      "anim": {
+        "dark": {
+          "file": "chrome-pole-needs-you-anim-dark.png",
+          "file2x": "chrome-pole-needs-you-anim-dark@2x.png"
+        },
+        "light": {
+          "file": "chrome-pole-needs-you-anim-light.png",
+          "file2x": "chrome-pole-needs-you-anim-light@2x.png"
+        }
+      }
+    }
+  },
+  "stamps": [
+    {
+      "id": "promised",
+      "size": [
+        72,
+        20
+      ],
+      "dark": {
+        "file": "stamp-promised-dark.png"
+      },
+      "light": {
+        "file": "stamp-promised-light.png"
+      }
+    },
+    {
+      "id": "held",
+      "size": [
+        72,
+        20
+      ],
+      "dark": {
+        "file": "stamp-held-dark.png"
+      },
+      "light": {
+        "file": "stamp-held-light.png"
+      }
+    },
+    {
+      "id": "cross-checked",
+      "size": [
+        72,
+        20
+      ],
+      "dark": {
+        "file": "stamp-cross-checked-dark.png"
+      },
+      "light": {
+        "file": "stamp-cross-checked-light.png"
+      }
+    }
+  ],
+  "vignettes": [
+    {
+      "id": "door",
+      "size": [
+        80,
+        60
+      ],
+      "dark": {
+        "file": "vignette-door-dark.png",
+        "file2x": "vignette-door-dark@2x.png"
+      },
+      "light": {
+        "file": "vignette-door-light.png",
+        "file2x": "vignette-door-light@2x.png"
+      }
+    },
+    {
+      "id": "mall",
+      "size": [
+        80,
+        60
+      ],
+      "dark": {
+        "file": "vignette-mall-dark.png",
+        "file2x": "vignette-mall-dark@2x.png"
+      },
+      "light": {
+        "file": "vignette-mall-light.png",
+        "file2x": "vignette-mall-light@2x.png"
+      }
+    }
+  ],
+  "statbar": {
+    "tile": [
+      4,
+      4
+    ],
+    "track": {
+      "dark": {
+        "file": "statbar-track-dark.png",
+        "file2x": "statbar-track-dark@2x.png"
+      },
+      "light": {
+        "file": "statbar-track-light.png",
+        "file2x": "statbar-track-light@2x.png"
+      }
+    },
+    "fill": {
+      "dark": {
+        "file": "statbar-fill-dark.png",
+        "file2x": "statbar-fill-dark@2x.png"
+      },
+      "light": {
+        "file": "statbar-fill-light.png",
+        "file2x": "statbar-fill-light@2x.png"
+      }
+    },
+    "fillWarm": {
+      "dark": {
+        "file": "statbar-fill-warm-dark.png",
+        "file2x": "statbar-fill-warm-dark@2x.png"
+      },
+      "light": {
+        "file": "statbar-fill-warm-light.png",
+        "file2x": "statbar-fill-warm-light@2x.png"
+      }
+    }
+  }
+}
