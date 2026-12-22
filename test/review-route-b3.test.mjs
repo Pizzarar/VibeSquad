@@ -595,3 +595,55 @@ test("idea-3379 hook: UX Review with only rung-less grok-sub/opencode-go up -> C
     assert.match(sec.refused.message, /independent|review waits/i);
   }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL, OPENCODE_GO_POOL]);
 });
+
+// idea-3379 Hub54 live case (12-22, Overlord override 13:34:13Z): UX Review at normal stakes, Claude Sonnet 5.5 writer,
+// codex + antigravity capped, grok-sub / opencode-go up but rung-less for UX Review.
+test("idea-3379 Hub54 live case: UX Review normal, Sonnet writer -> unpinned and Haiku-pinned same-family pass; Grok pin refused", async () => {
+  const SONNET = { provider: "claude", model: "claude-sonnet-5-5" };
+  const up = [GROK_SUB_POOL, OPENCODE_GO_POOL].map(id => ({ id, status: "ok", usedPct: 10, remainingPct: 90, checkedAt: Date.now() }));
+  const labels = { profile: "UX Review", stakes: "normal" };
+  await withHook(SONNET, async ({ create }) => {
+    // No pin: the binding same-family Claude review.
+    const plain = await create({}, labels);
+    assert.ifError(plain.refused);
+    assert.equal(plain.config.provider, "claude", JSON.stringify(plain.config));
+    assert.match(String(plain.labels[CLAUDE_CROSS_LABEL] ?? ""), /mode=(cross|self)/);
+    // An authorized Haiku pin: every other family is capped or has no UX Review rung, so the pin is allowed.
+    const haiku = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: "claude", model: "claude-haiku-5-5" }) });
+    assert.ifError(haiku.refused);
+    assert.deepEqual([haiku.config.provider, haiku.config.model], ["claude", "claude-haiku-5-5"]);
+    assert.match(String(haiku.labels[CLAUDE_CROSS_LABEL] ?? ""), /^reviewer=haiku mode=(cross|self) /);
+    // An Opus pin at normal stakes stays refused by the Tier A-only review-model rule (idea-3382, not this unit).
+    const opus = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: "claude", model: "claude-opus-5-5" }) });
+    assert.match(String(opus.refused?.message ?? ""), /requires stakes=tierA-security or tierA-invariant for Opus\/Fable review/);
+    // A Grok pin: no grok-sub UX Review rung, refused.
+    const grok = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: GROK_SUB_POOL, model: "grok-4.7" }) });
+    assert.ok(grok.refused, JSON.stringify(grok.config ?? {}));
+    assert.match(String(grok.refused.message), /inactive-or-role-tier|No eligible pool/);
+  }, ["antigravity-cli", "agy-claude", "codex"], up);
+});
+
+// idea-3379 (owner rule ny-4313066e): tierA-invariant takes the binding same-family review with the spot-check after merge;
+// an effective tierA-security (vs.min-stakes floor over stakes=tierA-invariant) still fails closed.
+test("idea-3379 hook: tierA-invariant Claude self-review queues the spot-check; a tierA-security floor still refuses", async () => {
+  const OPUS = { provider: "claude", model: "claude-opus-5-5" };
+  const allCapped = ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL, OPENCODE_GO_POOL];
+  await withHook(OPUS, async ({ create, created, cards, metrics }) => {
+    for (const profile of ["Review", "UX Review"]) {
+      const out = await create({}, { profile, stakes: "tierA-invariant", stakesReason: "lock state machine" });
+      assert.ifError(out.refused);
+      assert.equal(out.config.provider, "claude", profile);
+      assert.notEqual(out.config.model, "claude-haiku-5-5", profile);
+      assert.match(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), /mode=(cross|self)/, profile);
+      assert.match(String(out.config.systemPrompt ?? ""), /Binding same-family/, profile);
+      await created({ ...out.config, labels: out.labels, id: `rn-inv-${profile.replace(" ", "")}` });
+    }
+    assert.equal(cards.length, 2, JSON.stringify(cards));
+    for (const c of cards) assert.match(c.body.ideas[0], /spot-check after merge/);
+    assert.ok(metrics().some(m => /spot-check queued/.test(m)), metrics().join("\n"));
+    const floor = await create({}, { profile: "Review", stakes: "tierA-invariant", stakesReason: "lock state machine", "vs.min-stakes": "tierA-security" }, { authorized: false });
+    assert.ok(floor.refused, JSON.stringify(floor.config ?? {}));
+    assert.equal(floor.refused.code, "REVIEW_WAITS_WRITER_FAMILY", floor.refused.message);
+    assert.match(floor.refused.message, /independent/i);
+  }, allCapped);
+});

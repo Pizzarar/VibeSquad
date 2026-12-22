@@ -829,7 +829,8 @@ test("idea-2731: Tier A role and legacy waits distinguish a manual-only rung fro
   });
   try {
     for (const profile of ["Review", "UX Review", "Review - Gemini"]) {
-      const labels = LABELS(profile, { stakes: "tierA-invariant", [WRITER_FAMILY_LABEL]: "claude" });
+      // idea-3379: tierA-security keeps the wait for every review role (tierA-invariant UX Review self-reviews, below).
+      const labels = LABELS(profile, { stakes: "tierA-security", [WRITER_FAMILY_LABEL]: "claude" });
       await assert.rejects(h.spawn({ provider: "antigravity-cli" }, { labels }), e => {
         assert.equal(e.code, "REVIEW_WAITS_WRITER_FAMILY", e.message);
         assert.match(e.message, /antigravity-cli capped/);
@@ -845,6 +846,12 @@ test("idea-2731: Tier A role and legacy waits distinguish a manual-only rung fro
         return true;
       }, profile);
     }
+    // idea-3379: a tierA-invariant UX Review has no independent UX Review route up (agy capped, agy-claude disabled, codex
+    // rung-less), so the claude writer gets the binding same-family review on a Tier A line (never Haiku).
+    const ux = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("UX Review", { stakes: "tierA-invariant", [WRITER_FAMILY_LABEL]: "claude" }) });
+    assert.equal(reviewFamilyOf(ux.config.provider, ux.config.model), "claude", JSON.stringify(ux.config));
+    assert.notEqual(claudeModelKeyOf(String(ux.config.model)), "haiku");
+    assert.match(String(ux.labels[CLAUDE_CROSS_LABEL] ?? ""), /mode=(cross|self)/);
   } finally {
     h.stop();
   }
@@ -896,7 +903,7 @@ test(
 );
 
 test(
-  "M3 + rn-db2035b45de2 L5: legacy Review - Gemini on a Claude-written branch, agy + codex capped -> the Review role's claude-cross route (Tier A waits, normal may be Haiku)",
+  "M3 + rn-db2035b45de2 L5: legacy Review - Gemini on a Claude-written branch, agy + codex capped -> the Review role's claude-cross route (tierA-security waits, tierA-invariant on Opus, normal may be Haiku)",
   withEnv(async () => {
     const usage = [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "codex", status: "exhausted", usedPct: 100 }, row("claude", 10)];
     // No git evidence: the writer models are unknown, so idea-2217 lets the old name land on a Claude line as a binding
@@ -909,13 +916,15 @@ test(
       [opusSonnet, "tierA-invariant", "opus"],
       [sonnetUnknown, undefined, "haiku"],
       [sonnetUnknown, "tierA-security", "opus"],
+      [sonnetUnknown, "tierA-invariant", "opus"],
     ]) {
       const h = harness({ usage, cappedProviders: AGY_CAPPED });
       try {
         await h.attachPaseo(writers);
         const why = `${writers.map((w) => w.model || "?").join("+")} ${stakes ?? "normal"}`;
         const extra = stakes ? { stakes } : {};
-        if (stakes) {
+        // idea-3379 (owner rule ny-4313066e): only tierA-security waits; tierA-invariant self-reviews on Opus (never Haiku).
+        if (stakes === "tierA-security") {
           for (const name of ["Review - Gemini", "Review"]) {
             await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS(name, extra) }), REFUSED);
           }
@@ -2539,7 +2548,7 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     const model = "claude-opus-5-5";
     const spawn = (extra = {}, who = caller, failure) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
       config: { title: "Review", cwd: repo, provider: "claude", model }, prompt: "review this diff",
-      labels: LABELS("Review", { stakes: "tierA-invariant", stakesReason: "Apply state machine",
+      labels: LABELS("Review", { stakes: "tierA-security", stakesReason: "Apply relay auth",
         "vs.override-reason": "independent family capped", "vs.override-auth-ref": authRef,
         [ROUTE_OVERRIDE_LABEL]: "provider=claude model=" + model, ...extra }),
     }, failure);
@@ -2721,7 +2730,7 @@ test("idea-2739: Implement borrows exact active coverage, only Review can spend 
   try {
     await h.attachPaseo(agents);
     const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
-    const stakes = "tierA-invariant";
+    const stakes = "tierA-security"; // idea-3379: only tierA-security still needs a waiver
     const spawn = (extra = {}, who = caller) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
       config: { title: "Implement", provider: "claude", cwd: repo }, prompt: "implement Apply",
       labels: LABELS("Implement", { ...scope, stakes, "vs.allow-main-checkout": "1", [ROUTE_OVERRIDE_LABEL]: "provider=claude", ...extra }),
