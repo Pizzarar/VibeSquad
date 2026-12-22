@@ -4844,7 +4844,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
 // every write. The owner ok is set here and nowhere else; no worker route reaches server/wave-loop.mjs.
 async function commandSchedulerWave(flags, ctx, out) {
   const [, sub = "status", project, unit, extra] = flags._;
-  const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick <project> [--file <wave.json>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
+  const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
   const withUnit = ["ok", "unok", "reset"].includes(sub);
   if (!project || extra || Boolean(unit) !== withUnit) usage();
   const wave = await import("../server/wave-loop.mjs");
@@ -4878,7 +4878,8 @@ async function commandSchedulerWave(flags, ctx, out) {
   else if (result?.units) {
     out([`${result.wave} ${result.project} -> ${result.integrationBranch} run ${result.runId ?? "none"}`,
       ...result.units.map(u => `  ${u.id} ${u.status}${u.waiting ? " " + u.waiting : ""}${u.reason ? " " + u.reason : ""}` +
-        `${u.ownerOk ? " ok:" + u.ownerOk.by : ""} ${u.branch}`)].join("\n") + "\n");
+        `${u.ownerOk ? " ok:" + u.ownerOk.by : ""} ${u.branch}`),
+      ...(result.lastStop ? [`  stopped ${result.lastStop.code}${result.lastStop.hint ? ": " + result.lastStop.hint : ""}`] : [])].join("\n") + "\n");
   } else out(JSON.stringify(result) + "\n");
   return 0;
 }

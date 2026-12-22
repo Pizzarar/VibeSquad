@@ -15,7 +15,7 @@ import {
   assertRunId, createWork, dispatchUnit, getWork, listWork, privateTeamsFile, projectPause, readSchedulerState, retireWork,
   setControllerRun, storedRunId, teams,
 } from "./studio-scheduler.mjs";
-import { laneControllerOf, patchTeamsRegistryAsync, vibesquadHome } from "./teams-file.mjs";
+import { laneControllerOf, patchTeamsRegistryAsync, planTeamsPatch, vibesquadHome } from "./teams-file.mjs";
 import { laneWorkingDir } from "./brief-path.mjs";
 import { repoRoot } from "./push-guard.mjs";
 import { resolveTeam } from "./registry-resolve.mjs";
@@ -44,7 +44,15 @@ const NEEDS_OWNER = new Set(["STALE_BRANCH", "AUTHORITY_REQUIRED", "OUTSIDE_REPO
   "INVALID_WORKER", "NO_UNIT_COMMIT", "SPAWN_UNCONFIRMED", "STALE_VERDICT", "OPEN_FINDINGS", "VERDICT_CHANGED",
   "RELEASE_PENDING", "DISPATCH_BUSY"]);
 // Refusals that mean this tick has no authority (or no room) left: stop the tick, leave the unit as it is.
-const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "SPEND_CAP"]);
+// LANE_NOT_OPEN (idea-3418): the wave never opened its lane (created before idea-3408, or its open failed); only
+// `vs scheduler wave start` opens it, never a tick.
+const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "LANE_NOT_OPEN", "SPEND_CAP"]);
+/** Owner-facing hint per tick stop reason (status / CLI rendering). */
+export const STOP_HINTS = Object.freeze({
+  LANE_NOT_OPEN: "the wave lane was never opened; run vs scheduler wave start <project>",
+  CONTROLLER_CHANGED: "the wave lane left one-chat (set-lane / revert-all); run vs scheduler wave start <project> to reopen",
+  CONTROLLER_STALE: "the bound controller-run id is gone or replaced; run vs scheduler wave start <project>",
+});
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const wavesDir = opts => join(home(opts), "studio-scheduler", "waves");
@@ -127,21 +135,32 @@ const readFileSyncUtf8 = file => readFileSync(file, "utf8").replace(/^﻿/, "");
  */
 export async function createWave(input, opts = {}) {
   const wave = normalizeWave(input);
+  // idea-3410 M1: under the tick lock, so a removeWave (or tick) never interleaves with the open + record.
+  return withTickLock(wave.project, opts, () => createWaveLocked(wave, opts));
+}
+
+async function createWaveLocked(wave, opts) {
   const file = wavePath(wave.project, opts);
   wave.createdAt = now(opts);
   wave.laneOpenPending = true;
   await updateJsonFile(file, prior => {
     const halfCreated = prior?.laneOpenPending === true && !prior.startedAt && !prior.laneOpen && prior.wave === wave.wave;
     if (prior && prior.wave && !halfCreated) waveFail(`project ${wave.project} already has wave ${prior.wave}`, "WAVE_EXISTS", 409);
+    // idea-3410 M2: a retry keeps the first attempt's pre-flip token (its open may have flipped the lane already).
+    if (halfCreated && prior.laneOpenPre) wave.laneOpenPre = prior.laneOpenPre;
     return wave;
   }, { fallback: null });
   // idea-3408: opened only after the wave file is ours, so a refused create (WAVE_EXISTS) never flips or mints. A
   // failure here leaves laneOpenPending set, so the retry above (or a startWave) finishes the open.
   const lane = await openWaveLane(wave.project, opts);
+  await opts.waveHooks?.afterCreateLaneOpen?.(); // test seam: the window between the flip and the record
   return updateJsonFile(file, w => {
+    // idea-3410 M1: never recreate a wave removed meanwhile (updateJsonFile's fallback would write a stub).
+    if (!w || w.wave !== wave.wave || w.createdAt !== wave.createdAt || !w.laneOpenPending)
+      waveFail("the wave changed or was removed while its lane opened", "WAVE_CHANGED", 409);
     delete w.laneOpenPending;
     return lane ? recordLaneOpen(w, lane, opts) : w;
-  });
+  }, { fallback: null });
 }
 
 // --- wave lane (idea-3408) ------------------------------------------------------------------------------------------
@@ -169,11 +188,36 @@ async function openWaveLane(project, opts) {
     if (laneControllerOf(project, WAVE_LANE, opts.teamsConfig) !== "one-chat") waveFail("wave lane is not one-chat", "WAVE_LANE_FAILED", 409);
     return null;
   }
+  await persistOpenToken(project, opts);
   return (await patchWaveLane(project, { open: true, controller: "one-chat" }, opts)).lane ?? null;
+}
+
+/**
+ * idea-3410 M2: before the flip, the wave file records what the open would undo (laneOpenPre, the same token the
+ * planner returns), unless an open token is already live or pending. If the flip lands but the record write fails, a
+ * retry/start sees the lane already one-chat (adopted) and recordLaneOpen uses this token instead, and removeWave can
+ * still close the lane. A registry that cannot be read leaves no token (the flip then fails too).
+ */
+async function persistOpenToken(project, opts) {
+  let pre = null;
+  try {
+    const plan = planTeamsPatch({ op: "setLaneController", teamId: project, laneId: WAVE_LANE, controller: "one-chat", open: true }, teams(opts));
+    pre = plan.noop?.lane ?? plan.extra?.lane ?? null;
+  } catch { pre = null; }
+  if (!pre) return;
+  await updateJsonFile(wavePath(project, opts), w => {
+    if (!w?.wave) waveFail("no wave for project", "NO_WAVE", 404);
+    if (w.laneOpenPre || (w.laneOpen && !w.laneOpen.closedAt)) return w;
+    w.laneOpenPre = { created: Boolean(pre.created), reopened: Boolean(pre.reopened), prev: pre.prev ?? null, adopted: Boolean(pre.adopted) };
+    return w;
+  }, { fallback: null });
 }
 
 function recordLaneOpen(w, lane, opts) {
   const old = w.laneOpen && !w.laneOpen.closedAt ? w.laneOpen : null;
+  // idea-3410 M2: an adopted (noop) open after our own earlier flip is that flip, not an adoption: use the pre token.
+  if (!old && w.laneOpenPre && lane.adopted && !w.laneOpenPre.adopted) lane = w.laneOpenPre;
+  delete w.laneOpenPre;
   w.laneOpen = { created: Boolean(old?.created || lane.created), reopened: Boolean(old?.reopened || lane.reopened),
     adopted: old ? Boolean(old.adopted) : Boolean(lane.adopted),
     prev: old ? old.prev : lane.prev ?? null, openedAt: old?.openedAt ?? now(opts), closedAt: null };
@@ -190,7 +234,10 @@ function recordLaneOpen(w, lane, opts) {
  */
 async function closeWaveLane(project, reason, opts) {
   const w = readWave(project, opts);
-  const rec = w?.laneOpen;
+  // idea-3410 M2: a pending open (flip may have landed, record did not) closes from its pre-flip token. An adopted
+  // pre token changed nothing, so it is left as it was.
+  const pending = !w?.laneOpen && w?.laneOpenPre && !w.laneOpenPre.adopted ? w.laneOpenPre : null;
+  const rec = w?.laneOpen ?? pending;
   if (!rec || rec.closedAt) return false;
   const removed = Boolean(rec.created || rec.reopened || rec.adopted);
   // After an external change the controller is someone else's call: never restore (an inherit could read one-chat
@@ -201,6 +248,15 @@ async function closeWaveLane(project, reason, opts) {
   }
   let marked = false;
   await updateJsonFile(wavePath(project, opts), x => {
+    if (pending) {
+      if (!x || x.laneOpen || !x.laneOpenPre) return x;
+      x.laneOpen = { ...x.laneOpenPre, openedAt: null, closedAt: now(opts) };
+      delete x.laneOpenPre;
+      delete x.laneOpenPending;
+      pushEvent(x, { ts: now(opts), event: "lane-closed", lane: WAVE_LANE, reason, pending: true });
+      marked = true;
+      return x;
+    }
     // r1 M3: mark closed only the token we closed; a token reopened meanwhile (new openedAt) stays open.
     if (!x?.laneOpen || x.laneOpen.closedAt || x.laneOpen.openedAt !== rec.openedAt) return x;
     x.laneOpen.closedAt = now(opts);
@@ -483,7 +539,7 @@ async function runTick(project, opts) {
   };
   const stop = async (code, extra = {}) => {
     await log({ event: "stop", code, ...extra });
-    return { ok: false, project, code, events };
+    return { ok: false, project, code, ...(STOP_HINTS[code] && { hint: STOP_HINTS[code].replace("<project>", project) }), events };
   };
   const max = opts.maxUnits ?? Number.POSITIVE_INFINITY;
 
@@ -563,7 +619,8 @@ function requireRun(project, wave, state) {
 
 function controllerFault(project, wave, opts) {
   const cfg = teams(opts);
-  if (laneControllerOf(project, WAVE_LANE, cfg) !== "one-chat") return "CONTROLLER_CHANGED";
+  // idea-3418: a wave whose lane was never opened (no laneOpen token) is not an external flip.
+  if (laneControllerOf(project, WAVE_LANE, cfg) !== "one-chat") return wave.laneOpen ? "CONTROLLER_CHANGED" : "LANE_NOT_OPEN";
   const state = readSchedulerState(opts);
   if (!wave.runId || storedRunId(state, project) !== wave.runId) return "CONTROLLER_STALE";
   if (projectPause(state, cfg, project).paused) return "PROJECT_PAUSED";
@@ -698,6 +755,13 @@ async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwn
 export function waveStatus(project, opts = {}) {
   const wave = readWave(project, opts);
   if (!wave) return null;
-  return { ...wave, units: wave.units.map(u => ({ ...u, ownerOk: u.ownerOk && { by: u.ownerOk.by, at: u.ownerOk.at,
+  // idea-3418: the latest tick stop since the last start, with its owner hint.
+  const evs = Array.isArray(wave.events) ? wave.events : [];
+  const startAt = evs.findLastIndex(e => e.event === "start");
+  const last = evs.findLastIndex(e => e.event === "stop");
+  const stopEv = last > startAt ? evs[last] : null;
+  const lastStop = stopEv && { code: stopEv.code, ts: stopEv.ts,
+    hint: STOP_HINTS[stopEv.code]?.replace("<project>", wave.project) ?? null };
+  return { ...wave, lastStop, units: wave.units.map(u => ({ ...u, ownerOk: u.ownerOk && { by: u.ownerOk.by, at: u.ownerOk.at,
     quote: u.ownerOk.quote, valid: ownerOkValid(wave, u, opts) } })) };
 }
