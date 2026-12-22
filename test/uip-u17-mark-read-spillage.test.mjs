@@ -83,7 +83,7 @@ describe("U17: markPinRead & clickable NeedsBadge in src/PinGrid.tsx and src/Pin
   test("PinGrid exports markPinRead and makes NeedsBadge a clickable button", () => {
     assert.match(pgSrc, /import \{[^}]*markAgentRead[^}]*\} from "\.\/paseo"/);
     assert.match(pgSrc, /export async function markPinRead\(pin: Pin\): Promise<void>/);
-    assert.match(pgSrc, /\.filter\(countsAsNeedsYou\)\.map\(\(m\) => markAgentRead\(m\.agent\)\)/);
+    assert.match(pgSrc, /\.filter\(\(m\) => countsAsNeedsYou\(m, members\)\)\.map\(\(m\) => markAgentRead\(m\.agent\)\)/);
 
     const badgeIdx = pgSrc.indexOf("export function NeedsBadge");
     assert.ok(badgeIdx > -1, "NeedsBadge found");

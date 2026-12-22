@@ -151,7 +151,7 @@ export async function markPinRead(pin: Pin): Promise<void> {
     ([pin.brainstorm, pin.lead, ...(pin.workers ?? []), ...(pin.topicBrainstorms ?? []), ...(pin.duplicateBrainstorms ?? [])].filter(
       Boolean,
     ) as Member[]);
-  await Promise.all(members.filter(countsAsNeedsYou).map((m) => markAgentRead(m.agent)));
+  await Promise.all(members.filter((m) => countsAsNeedsYou(m, members)).map((m) => markAgentRead(m.agent)));
 }
 
 export function NeedsBadge({ pin }: { pin: Pin }) {

@@ -168,7 +168,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
       if (member.kind === "old-lead" || member.agent.archivedAt || member.agent.archived) continue;
       const key = laneId.toLowerCase();
       const state = live.get(key) ?? { running: 0, gated: false };
-      if (countsAsNeedsYou(member)) {
+      if (countsAsNeedsYou(member, laneView.members)) {
         state.gated = true;
         state.reason ||= member.attention?.reason?.trim() || undefined;
       } else if (member.agent.status === "running") state.running += 1;

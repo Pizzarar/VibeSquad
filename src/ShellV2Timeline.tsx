@@ -211,7 +211,7 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
   const spaces = new Map<string, TimelineSpace>();
   for (const { lane, members, lead } of laneRows) {
     const live = members.filter(member => member.kind !== "old-lead" && !member.agent.archivedAt && !member.agent.archived && member.agent.status !== "closed");
-    const needs = live.filter(countsAsNeedsYou);
+    const needs = live.filter(member => countsAsNeedsYou(member, members));
     spaces.set(lane.id.toLowerCase(), {
       id: lane.id,
       name: lane.name || lane.id,
