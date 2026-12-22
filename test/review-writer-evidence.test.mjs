@@ -12,6 +12,9 @@ import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
+  CLAUDE_CROSS_LABEL,
+  claudeCrossLabelText,
+  claudeModelKeyOf,
   COMMIT_SLACK_AFTER_MS,
   cumulativeWriters,
   resolveWriterFamilies,
@@ -2242,4 +2245,66 @@ test("idea-3148: no provable fork (linear landing): label range judged only at a
   await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${root}..${tip}` }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { stakes: "tierA-security", reviewRange: `${safe}..${tip}` }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": safe }, tip), /verifiable full branch base/);
+}));
+
+// idea-3379 (owner rule ny-4313066e, Hub54 12-22): `vs verdict` accepts a binding same-family Tier A review only when the
+// server re-derives requiresIndependent=false for the tip AND the hook-only claude-cross stamp records mode=self|cross for
+// this reviewer family/model/branch/tip. tierA-security (caller, vs.min-stakes or path floor) keeps the independence refusal.
+const claudeReviewer = async (repo, tip, agents, { model = "claude-opus-5-5", mode = "self", stamp = {}, labels: extra = {} } = {}) => {
+  const labels = { branch: UNIT, ...extra };
+  const review = await inspectReview(repo, labels);
+  const writers = await promiseWriters(repo, labels, review, agents);
+  const cross = claudeCrossLabelText({ family: "claude", reviewer: claudeModelKeyOf(model), mode, model, writers: ["opus"],
+    scope: "branch", branch: UNIT, tip, ...stamp });
+  return { review, reviewer: { ...run("rn-claude-rev", "claude", model), cwd: repo,
+    labels: { ...extra, ...reviewStamp(review, writers), [CLAUDE_CROSS_LABEL]: cross } } };
+};
+const INDEPENDENT = /reviewer-ineligible=claude Tier A requires an independent reviewer/;
+
+test("idea-3379: a tierA-invariant same-family review stamped mode=self|cross passes vs verdict; a forged/mismatched stamp fails", async () => {
+  await withRepo(async ({ repo, root }) => {
+    git(repo, ["update-ref", "refs/remotes/origin/master", root]);
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    const tip = commitFile(repo, "storage.ts", T0 + 5 * MIN);
+    const agents = [{ ...CLAUDE, cwd: repo, createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0 + 9 * MIN).toISOString() }];
+    const self = await claudeReviewer(repo, tip, agents);
+    assert.deepEqual([self.review.stakes, self.review.requiresIndependent], ["tierA-invariant", false]);
+    await verifyReview(repo, tip, self.reviewer, async () => agents);
+    const cross = await claudeReviewer(repo, tip, agents, { model: "claude-sonnet-5-5", mode: "cross" });
+    await verifyReview(repo, tip, cross.reviewer, async () => agents);
+    // No stamp, or a stamp for another tip, branch, model, family or mode, fails closed.
+    const { [CLAUDE_CROSS_LABEL]: _drop, ...unstamped } = self.reviewer.labels;
+    await assert.rejects(verifyReview(repo, tip, { ...self.reviewer, labels: unstamped }, async () => agents), INDEPENDENT);
+    for (const stamp of [{ tip: "0".repeat(40) }, { tip: "" }, { branch: "other" }, { model: "claude-sonnet-5-5" }, { family: "codex" }]) {
+      const bad = await claudeReviewer(repo, tip, agents, { stamp });
+      await assert.rejects(verifyReview(repo, tip, bad.reviewer, async () => agents), INDEPENDENT, JSON.stringify(stamp));
+    }
+    const waivedNoAudit = await claudeReviewer(repo, tip, agents, { mode: "waived" });
+    await assert.rejects(verifyReview(repo, tip, waivedNoAudit.reviewer, async () => agents), /Unverified Tier A review waiver/);
+    // Mixed writers (a second family stamped at admission) still need an independent reviewer.
+    const mixed = { ...self.reviewer, labels: { ...self.reviewer.labels, "vs.review-writers": "claude+gemini" } };
+    await assert.rejects(verifyReview(repo, tip, mixed, async () => agents), INDEPENDENT);
+    // vs.min-stakes=tierA-security on the same tierA-invariant paths: independence again.
+    const floored = await claudeReviewer(repo, tip, agents, { labels: { stakes: "tierA-security", "vs.min-stakes": "tierA-security" } });
+    assert.equal(floored.review.requiresIndependent, true);
+    await assert.rejects(verifyReview(repo, tip, floored.reviewer, async () => agents), INDEPENDENT);
+  })();
+});
+
+test("idea-3379: a tierA-security same-family review fails vs verdict, also when the spawn said tierA-invariant over a security path floor", withRepo(async ({ repo, root }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", root]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const tip = commitFile(repo, "auth.ts", T0 + 5 * MIN);
+  const agents = [{ ...CLAUDE, cwd: repo, labels: { ...CLAUDE.labels, stakes: "tierA-security" },
+    createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0 + 9 * MIN).toISOString() }];
+  const sec = await claudeReviewer(repo, tip, agents);
+  assert.deepEqual([sec.review.stakes, sec.review.requiresIndependent], ["tierA-security", true]);
+  await assert.rejects(verifyReview(repo, tip, sec.reviewer, async () => agents), INDEPENDENT);
+  // The spawn said stakes=tierA-invariant; the path floor wins (stamped stakes must match the server's).
+  const inv = await claudeReviewer(repo, tip, agents, { labels: { stakes: "tierA-invariant" } });
+  assert.equal(inv.review.stakes, "tierA-security");
+  const invAgent = { ...inv.reviewer, labels: { ...inv.reviewer.labels, stakes: "tierA-invariant" } };
+  await assert.rejects(verifyReview(repo, tip, invAgent, async () => agents), /requires stakes=tierA-security/);
+  // And an independent (Gemini) reviewer still passes the same tip.
+  await verifyReview(repo, tip, { ...GEMINI, labels: { ...sec.reviewer.labels } }, async () => agents);
 }));

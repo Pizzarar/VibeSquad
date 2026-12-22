@@ -3091,3 +3091,26 @@ test("idea-2990 H1: explicitly stored 'UX Review' profile does not get path-risk
     assert.equal(isReviewerAgent({ ...storedFallbackOut.config, labels: storedFallbackOut.labels }), false);
   } finally { h.stop?.(); }
 }));
+
+// idea-3379 end to end (owner rule ny-4313066e): the hook's own stamp on a tierA-invariant same-family Review is what
+// `vs verdict` (verifyReview) accepts; the same record relabelled tierA-security, or with the stamp dropped, fails closed.
+test("idea-3379: tierA-invariant Claude self-review admitted by the hook passes verifyReview; stripped or tierA-security fails", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const tip = evGit(repo, ["rev-parse", "HEAD"]);
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h.attachPaseo(agents);
+    const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "tierA-invariant", stakesReason: "lock state machine" }),
+    });
+    assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude", JSON.stringify(out.config));
+    assert.match(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), new RegExp(`mode=(cross|self) .*tip=${tip}`));
+    assert.equal(out.labels["vs.review-tip"], tip);
+    const record = { ...out.config, labels: out.labels };
+    await verifyReview(repo, tip, record, async () => agents);
+    const { [CLAUDE_CROSS_LABEL]: _drop, ...stripped } = out.labels;
+    await assert.rejects(verifyReview(repo, tip, { ...record, labels: stripped }, async () => agents), /reviewer-ineligible=claude/);
+    const sec = { ...record, labels: { ...out.labels, stakes: "tierA-security", "vs.min-stakes": "tierA-security" } };
+    await assert.rejects(verifyReview(repo, tip, sec, async () => agents), /reviewer-ineligible=claude/);
+  } finally { h.stop?.(); }
+}));

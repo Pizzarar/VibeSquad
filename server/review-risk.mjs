@@ -227,7 +227,17 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
         waiverAudit?.(stamp.scope.slice("waiver:".length), stamped, reviewer) === true) return;
     throw new Error("Unverified Tier A review waiver");
   }
-  if (!reviewer || writers.includes(reviewer) || String(labels["vs.review-writers"] ?? "").split("+").includes(reviewer)) {
-    throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
-  }
+  const stampedWriters = String(labels["vs.review-writers"] ?? "").split("+").filter(Boolean);
+  if (reviewer && !writers.includes(reviewer) && !stampedWriters.includes(reviewer)) return;
+  // idea-3379 (owner rule ny-4313066e): a same-family reviewer is binding only when BOTH hold: (1) the server's own
+  // inspection of this tip says no independent family is required (requiresIndependent: not tierA-security by caller
+  // stakes, vs.min-stakes or a path floor, re-derived here, never read from the stamp), and (2) the hook-only claude-cross
+  // stamp (dropped from requests, re-stamped at final admission) records a mode=self|cross admission for this reviewer
+  // family, model, branch and reviewed tip. Mixed writers (two families) and unknown writers still need an independent one.
+  const model = agent.model || labels["vs.model"];
+  const writerSet = new Set([...writers, ...stampedWriters]);
+  if (reviewer && !review.requiresIndependent && writerSet.size === 1 && writerSet.has(reviewer) &&
+      stamp && (stamp.mode === "self" || stamp.mode === "cross") && stamp.family === reviewer &&
+      stamp.branch === review.branch && stamp.tip === reviewed && Boolean(model) && stamp.model === model) return;
+  throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
 }
