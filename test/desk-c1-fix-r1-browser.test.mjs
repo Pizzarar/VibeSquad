@@ -47,12 +47,12 @@ async function open(openPage, baseUrl, { state, viewport, url = "/?team=vibesqua
 
 test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
-    await t.test("M1: at 1024x800 with the rail collapsed, Decide mounts, expands and focuses Needs you", async () => {
+    await t.test("M1: at 1024x800 with the rail collapsed, the header Needs-you chip expands the rail and focuses Needs you", async () => {
       const page = await open(openPage, baseUrl, { state: { items: [item("ny-a", "Ship tonight?")] }, viewport: { width: 1024, height: 800 } });
       const toggle = page.locator(".shell-v2-right-toggle");
       assert.equal(await toggle.getAttribute("aria-expanded"), "false", "rail starts collapsed");
       assert.equal(await page.locator('section[aria-label="Needs you"]').count(), 0, "Needs you not mounted while collapsed");
-      await page.getByTestId("shell-v2-decide-open").click();
+      await page.getByTestId("shell-v2-needs-chip").click();
       const disclosure = page.locator('section[aria-label="Needs you"] .shell-v2-right-disclosure');
       await disclosure.waitFor();
       await page.waitForFunction(() => document.activeElement?.classList.contains("shell-v2-right-disclosure"));
@@ -61,36 +61,38 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
       assert.equal(await page.getByTestId("shell-v2-decide-sheet").count(), 0, "no fallback sheet opened");
     });
 
-    await t.test("M2: the header count is this project's rail count; a decision only in another project shows 'N in other projects' and the link lists it", async () => {
+    await t.test("M2: the chip count is this project's rail count; an ask only in another project is still listed, and 'N other' / 'This project only' scope it", async () => {
       const state = { items: [item("ny-b", "Which colour?", { squad: "other" })] };
       const page = await open(openPage, baseUrl, { state, viewport: { width: 1440, height: 900 } });
-      await page.locator('section[aria-label="Needs you"] p[role="status"]').waitFor({ state: "attached" });
-      assert.equal(await page.locator('section[aria-label="Needs you"]').getByText("No open decisions.").count(), 1);
-      assert.equal(await page.locator('[data-testid="shell-v2-decide-open"] .shell-v2-decide-count').count(), 0, "no project count in the header");
-      const others = page.getByTestId("shell-v2-decide-others");
-      await others.waitFor();
-      assert.match(await others.innerText(), /1 in other projects/);
-      await others.click();
-      await page.getByText("Which colour?").first().waitFor();
-      // Parity: one decision in this project: header number equals the rail number.
+      // Nothing in this project: the rail lists the other project's ask, and the chip number is the rail's number.
+      await page.locator('[data-need-id="ny-b"]').waitFor();
+      assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button");
+      assert.equal(await page.getByTestId("shell-v2-decide-others").count(), 0, "no separate other-projects link");
+      assert.equal((await page.getByTestId("needs-chip-count").innerText()).trim(), (await page.locator('section[aria-label="Needs you"] .shell-v2-right-count').innerText()).trim());
+      // Parity: one ask in this project, one elsewhere: chip count equals the rail count and the chip says '+1 other'.
       const page2 = await open(openPage, baseUrl, { state: { items: [item("ny-c", "Ship tonight?"), item("ny-d", "Which colour?", { squad: "other" })] }, viewport: { width: 1440, height: 900 } });
       await page2.locator('[data-need-id="ny-c"]').waitFor();
-      const head = (await page2.locator('[data-testid="shell-v2-decide-open"] .shell-v2-decide-count').innerText()).trim();
+      const head = (await page2.getByTestId("needs-chip-count").innerText()).trim();
       const rail = (await page2.locator('section[aria-label="Needs you"] .shell-v2-right-count').innerText()).trim();
       assert.equal(head, "1");
       assert.equal(head, rail);
-      assert.equal(await page2.getByTestId("shell-v2-decide-others").count(), 0);
+      assert.match(await page2.getByTestId("shell-v2-needs-chip").innerText(), /\+1 other/);
+      assert.equal(await page2.locator('[data-need-id="ny-d"]').count(), 0, "the other project's ask is not in this project's list");
+      await page2.getByTestId("shell-v2-needs-chip").click();
+      await page2.locator('[data-need-id="ny-d"]').waitFor();
     });
 
-    await t.test("M3: Direction links an owner action to the rail and does not run it", async () => {
-      const page = await open(openPage, baseUrl, { state: { items: [sweepItem] }, viewport: { width: 1440, height: 900 }, url: "/?team=vibesquad&focus=1&agent=station%3Adirection" });
-      const link = page.getByTestId("boring-decision-rail-link-ny-sweep");
-      await link.waitFor();
-      const card = page.getByTestId("boring-decision-card-ny-sweep");
-      assert.equal(await card.getByRole("button").count(), 0, "no buttons (Review/Approve/Dismiss) in the Direction card");
-      assert.equal(await card.locator(".boring-owner-action").count(), 0, "no owner-action card in Direction");
-      await link.click();
-      await page.locator('[data-need-id="ny-sweep"]').getByRole("button", { name: "Review sweep" }).waitFor();
+    await t.test("M3: an owner action is a rail row (Direction is gone) and is not run until the owner asks", async () => {
+      const run = [];
+      const page = await open(openPage, baseUrl, { state: { items: [sweepItem] }, viewport: { width: 1440, height: 900 }, url: "/?team=vibesquad&focus=1&agent=station%3Adirection",
+        routes: [["**/__vibesquad/owner-actions/run", route => { run.push(1); return route.fulfill({ json: { result: { outcomes: [] } } }); }]] });
+      const row = page.locator('[data-need-id="ny-sweep"]');
+      await row.getByRole("button", { name: "Review sweep" }).waitFor();
+      assert.equal(await page.getByTestId("boring-decision-card-ny-sweep").count(), 0, "no Direction card");
+      assert.equal(await page.getByTestId("boring-decision-rail-link-ny-sweep").count(), 0, "no Direction link");
+      assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab");
+      assert.equal(await row.getByRole("button", { name: /^(Approve|Confirm deletion)/ }).count(), 0, "the row only offers Review before the owner opens it");
+      assert.equal(run.length, 0, "nothing ran");
     });
 
     await t.test("M5: the rail keeps the sweep's kept/failed paths after the row refreshes away", async () => {
@@ -116,11 +118,13 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
       assert.equal(await page.getByTestId("sweep-result").count(), 0);
     });
 
-    await t.test("r2 M2: a local-only notice the portfolio counts but the rail filters out shows no 'other projects' link", async () => {
+    await t.test("r2 M2: a local-only notice the portfolio counts but the rail filters out shows no '+N other' on the chip", async () => {
       const notice = { id: "ny-notice", squad: "vibesquad", lane: "usage", ask: "72% left, resets 5pm", askerId: "plugin", ts: Date.now(), source: "log" };
       const page = await open(openPage, baseUrl, { state: { items: [notice] }, viewport: { width: 1440, height: 900 } });
-      await page.locator('section[aria-label="Needs you"] p[role="status"]').waitFor({ state: "attached" });
+      await page.getByTestId("shell-v2-needs-chip").waitFor();
       await page.waitForTimeout(400);
+      assert.equal((await page.getByTestId("needs-chip-count").innerText()).trim(), "0");
+      assert.equal(await page.locator(".shell-v2-needs-chip-hidden").count(), 0);
       assert.equal(await page.getByTestId("shell-v2-decide-others").count(), 0);
     });
 
