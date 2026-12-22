@@ -4,7 +4,7 @@ import type { defaultSpawnConfigFor } from "./antigravity";
 import { coordinatorSwitchChoices } from "./coordinatorChoices";
 import { DEMO } from "./demoFlag";
 import { successorSpawnRequest, type createSuccessorSpawn, type HandoffDraft } from "./handoffDraft";
-import { sendMessage, spawnTeamAgent, updateAgent } from "./paseo";
+import { getPaseoState, sendMessage, spawnTeamAgent, updateAgent } from "./paseo";
 import { getProfilesState, type Profile } from "./profiles";
 import { buildName } from "./TeamActions";
 import { postLog } from "./TeamFeed";
@@ -121,16 +121,22 @@ export async function finishLeadSuccessor({ plan, lead, title, packet, successor
   const { teamId, laneId, ord, oldTitle, workers } = plan;
   onStep?.("Retiring old lead…");
   await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord) } });
-  onStep?.(`Re-parenting ${workers.length} worker(s)…`);
-  for (const w of workers) {
-    await updateAgent(w.agent.id, { labels: { ...labelsOf(w), [PARENT]: successorId } });
+  // A worker that joined while the packet loaded or the successor spawned is not in the plan's list: re-read the live agents.
+  const known = new Set(workers.map((w) => w.agent.id));
+  const late = [...getPaseoState().agents.values()]
+    .filter((a) => !known.has(a.id) && a.status !== "closed" && !a.archivedAt && (a.labels as Record<string, string> | undefined)?.[PARENT] === lead.agent.id)
+    .map((a) => ({ agent: a }));
+  const toMove = [...workers.map((w) => ({ agent: w.agent })), ...late];
+  onStep?.(`Re-parenting ${toMove.length} worker(s)…`);
+  for (const w of toMove) {
+    await updateAgent(w.agent.id, { labels: { ...((w.agent.labels ?? {}) as Record<string, string>), [PARENT]: successorId } });
     await sendMessage(w.agent.id, `Report to ${title} (${successorId}).`).catch(() => {});
   }
   await postLog(teamId, {
     type: "handoff",
     agent: title,
     lane: laneId,
-    text: `ord${ord} -> ord${ord + 1}: successor spawned (trigger=self), ${workers.length} worker(s) re-parented.`.slice(0, 240),
+    text: `ord${ord} -> ord${ord + 1}: successor spawned (trigger=self), ${toMove.length} worker(s) re-parented.`.slice(0, 240),
     refs: [packet?.path ?? packetPathFor(teamId, laneId)],
   }).catch(() => {});
 }

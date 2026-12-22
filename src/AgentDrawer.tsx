@@ -360,7 +360,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const inPlaceSwap = !!compactOverlordChat && !!onSuccessor && !isBs && kindOf(agent) === "lead";
   const swap = useOneChatSwap(inPlaceSwap ? agent : null);
   const swapping = swap?.phase === "switching";
-  const swapBlocked = inPlaceSwap ? unfinishedSwapReason(swap) ?? swapBlockedReason(agent, queuedItems.length) : null;
+  const swapBlocked = inPlaceSwap ? unfinishedSwapReason(swap) ?? swapBlockedReason(agent, queuedItems.length, busy) : null;
   const stagedSwapBlocked = inPlaceSwap && stagedSwitch
     ? swapBlocked ?? (imgs.images.length ? "Images can't go with a switch. Remove them, or cancel the switch." : null)
     : null;

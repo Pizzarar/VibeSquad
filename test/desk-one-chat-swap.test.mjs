@@ -90,6 +90,7 @@ test("swap starts from idle only, with a reason", async () => {
   assert.match(M.swapBlockedReason({ status: "closed" }, 0) ?? "", /closed/);
   assert.match(M.swapBlockedReason({ status: "idle", pendingPermissions: [{}] }, 0), /permission/);
   assert.match(M.swapBlockedReason({ status: "idle" }, 1), /queued/);
+  assert.match(M.swapBlockedReason({ status: "idle" }, 0, true) ?? "", /sending/); // M2: a Send in flight blocks the switch
   const f = fixture();
   S.agents.set(f.agent.id, { ...f.agent, status: "running" }); // a turn began after the click's render
   M.startOneChatSwap({ ...f, profileName });
@@ -201,6 +202,17 @@ test("H1 r2: Retry of a failed one-click switch replays it as one-click, whateve
   assert.equal(M.swapRetryAction({ ...oneClick, fromDraft: true }, { provider: "codex" }), "staged-send");
   assert.equal(M.swapRetryAction({ ...oneClick, fromDraft: true }, null), "replay");
   assert.equal(M.swapRetryAction({ ...oneClick, fromDraft: true, successorId: "n" }, { provider: "codex" }), "replay");
+});
+
+test("M3 r3: a worker that joins while the successor spawns is re-pointed too", async () => {
+  const f = fixture();
+  const spawn = S.spawnTeamAgent;
+  S.spawnTeamAgent = async (r) => { S.agents.set("late1", { id: "late1", status: "running", labels: { "vs.parent": f.agent.id } }); return spawn(r); };
+  M.startOneChatSwap({ ...f, profileName });
+  await tick(() => !M.oneChatSwapFor(f.agent));
+  const moved = S.calls.filter(c => c[0] === "update" && c[2].labels["vs.parent"]).map(c => c[1]);
+  assert.deepEqual(moved.sort(), [f.worker.agent.id, "late1"].sort());
+  assert.ok(S.calls.some(c => c[0] === "send" && c[1] === "late1"), "told to report to the new lead");
 });
 
 test("an unavailable pick fails instead of switching to another provider", async () => {

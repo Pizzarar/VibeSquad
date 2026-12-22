@@ -54,7 +54,9 @@ export function useOneChatSwap(agent: Pick<PaseoAgent, "id" | "labels"> | null):
 }
 
 /** Why a switch cannot start now; null = the lead is idle with nothing waiting that a switch would strand. */
-export function swapBlockedReason(agent: Pick<PaseoAgent, "status" | "pendingPermissions">, queued: number): string | null {
+export function swapBlockedReason(agent: Pick<PaseoAgent, "status" | "pendingPermissions">, queued: number, sending = false): string | null {
+  // A Send still expanding its message would land on the retired lead if the switch spawned meanwhile.
+  if (sending) return "Can't switch while a message is sending.";
   if (agent.status === "running" || agent.status === "initializing") return "Can't switch until the current turn finishes.";
   if (agent.status === "error") return "Can't switch while this lead is in an error state. Get it back to idle first.";
   if (agent.status !== "idle") return "Can't switch: this lead's session is closed.";
