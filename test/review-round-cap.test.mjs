@@ -537,15 +537,15 @@ const capRig = (t, branch) => {
   return r;
 };
 
-async function pressGrant(id, { asker = lead.id, owner = true, prompts = [] } = {}) {
+async function pressGrant(id, { asker = lead.id, owner = true, prompts = [], appendLog = appendVsLogEntry, send = async () => {}, list = async () => {} } = {}) {
   let status = 0;
   let body = null;
   await handleDecisionsGrantOverride({ method: "POST", headers: { "content-type": "application/json" } }, {}, {
     owner,
     sendJson: (_res, s, b) => { status = s; body = b; },
     readBody: async () => ({ id, asker }),
-    backend: { listAgents: async () => [leadAgent], sendAgentPrompt: async (to, prompt) => { prompts.push({ to, prompt }); } },
-    appendLog: appendVsLogEntry,
+    backend: { listAgents: async () => { await list(); return [leadAgent]; }, sendAgentPrompt: async (to, prompt) => { prompts.push({ to, prompt }); await send(); } },
+    appendLog,
     pickLiveAgent: () => null,
   });
   return { status, body, prompts };
@@ -626,4 +626,101 @@ test("idea-3172: a grant for another caller or lane is refused and not burned; a
   });
   await assert.rejects(() => spawnReview({ overrideAuthRef: "grant:not-a-grant" }), /malformed grant ref/);
   assert.equal(posts.length, 0);
+});
+
+const gate = () => { let open; const p = new Promise(r => { open = r; }); return { wait: () => p, open: () => open() }; };
+
+test("Sol r1 M1: an Answer in flight for the card wins; the button mints nothing", async t => {
+  capRig(t, "unit-grant-race-answer");
+  const id = askOverride();
+  const g = gate();
+  const reached = gate();
+  const backend = { listAgents: async () => [leadAgent], sendAgentPrompt: async () => { reached.open(); await g.wait(); } };
+  const answering = answerDecisions([{ id, choice: "lean", altIndex: null, text: "" }], { backend, teams: deskTeams, appendLog: appendVsLogEntry, pickLiveAgent: () => null });
+  await reached.wait(); // the answer holds its claim and is mid-delivery
+  const pressed = await pressGrant(id);
+  assert.equal(pressed.status, 409, JSON.stringify(pressed.body));
+  assert.match(pressed.body.error, /no grant was issued/);
+  g.open();
+  assert.equal((await answering)[0].status, "delivered");
+  assert.deepEqual(liveGrants(), []);
+  assert.equal((await pressGrant(id)).status, 409); // answered: closed
+  assert.deepEqual(liveGrants(), []);
+});
+
+test("Sol r1 M1: the button claims the card first; an Answer racing it is rejected and only the grantee is sent to", async t => {
+  capRig(t, "unit-grant-race-button");
+  const id = askOverride();
+  const g = gate();
+  const prompts = [];
+  const reached = gate();
+  const pressing = pressGrant(id, { prompts, send: () => { reached.open(); return g.wait(); } });
+  await reached.wait(); // the button holds its claim, has minted and is mid-delivery
+  const sent = [];
+  const backend = { listAgents: async () => [leadAgent], sendAgentPrompt: async (to) => { sent.push(to); } };
+  const [ans] = await answerDecisions([{ id, choice: "lean", altIndex: null, text: "" }], { backend, teams: deskTeams, appendLog: appendVsLogEntry, pickLiveAgent: () => null });
+  assert.equal(ans.status, "rejected");
+  assert.deepEqual(sent, []);
+  g.open();
+  const { status, body } = await pressing;
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(prompts.map(p => p.to), [lead.id]);
+  assert.equal(liveGrants().length, 1);
+});
+
+test("Sol r1 M1: a close the asker logged before the press is seen after the claim; nothing is minted", async t => {
+  capRig(t, "unit-grant-closed-first");
+  const id = askOverride();
+  appendVsLogEntry({ teamId: team, laneId: lane, agent: lead.id, type: "decision", text: "split instead", closes: [id] });
+  const pressed = await pressGrant(id);
+  assert.equal(pressed.status, 409, JSON.stringify(pressed.body));
+  assert.deepEqual(liveGrants(), []);
+});
+
+test("Sol r1 H2: a card that reopens after its grant was consumed (close lost before a restart) mints no second grant", async t => {
+  const { posts, spawnReview } = capRig(t, "unit-grant-reopen");
+  const id = askOverride();
+  const failingLog = (e) => { if (e.type === "you") throw new Error("disk full"); return appendVsLogEntry(e); };
+  const first = await pressGrant(id, { appendLog: failingLog });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  await spawnReview({ overrideAuthRef: first.body.grant.ref });
+  assert.equal(posts.length, 1);
+  resetDecisionStateForTest(); // the restart: closedHere is gone and the `you` entry never landed, so the card is open again
+  const again = await pressGrant(id);
+  assert.equal(again.status, 409, JSON.stringify(again.body));
+  assert.match(again.body.error, /already issued its one grant/);
+  assert.deepEqual(liveGrants(), []);
+});
+
+test("Sol r1 H2: a reopened card whose grant is still live resends the same grant", async t => {
+  capRig(t, "unit-grant-reopen-live");
+  const id = askOverride();
+  const failingLog = (e) => { if (e.type === "you") throw new Error("disk full"); return appendVsLogEntry(e); };
+  const first = await pressGrant(id, { appendLog: failingLog });
+  resetDecisionStateForTest();
+  const again = await pressGrant(id);
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(again.body.grant.ref, first.body.grant.ref);
+  assert.equal(again.body.grant.reused, true);
+  assert.equal(liveGrants().length, 1);
+});
+
+test("Sol r1 M1: an Answer that arrives while the button reads the card is rejected; one outcome only", async t => {
+  capRig(t, "unit-grant-race-read");
+  const id = askOverride();
+  const g = gate();
+  const reading = gate();
+  const prompts = [];
+  const pressing = pressGrant(id, { prompts, list: () => { reading.open(); return g.wait(); } });
+  await reading.wait(); // the button is awaiting its agent / log read
+  const sent = [];
+  const backend = { listAgents: async () => [leadAgent], sendAgentPrompt: async (to) => { sent.push(to); } };
+  const [ans] = await answerDecisions([{ id, choice: "lean", altIndex: null, text: "" }], { backend, teams: deskTeams, appendLog: appendVsLogEntry, pickLiveAgent: () => null });
+  g.open();
+  const { status, body } = await pressing;
+  assert.equal(ans.status, "rejected", JSON.stringify(ans));
+  assert.deepEqual(sent, []);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(prompts.length, 1);
+  assert.equal(liveGrants().length, 1);
 });
