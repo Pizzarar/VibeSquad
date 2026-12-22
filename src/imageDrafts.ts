@@ -82,6 +82,8 @@ function subscribe(key: string, cb: () => void) {
   };
 }
 
+export const getImages = (key: string): DraftImageView[] => mem.get(key) ?? EMPTY;
+
 export function addImages(key: string, files: Array<File | Blob>) {
   const imgs = files.filter((f) => f.type.startsWith("image/"));
   if (!imgs.length) return;

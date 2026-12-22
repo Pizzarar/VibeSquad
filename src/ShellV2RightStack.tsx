@@ -17,6 +17,7 @@ import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
 import type { OpenSuccessor } from "./handoffDraft";
+import { startOneChatSwap } from "./oneChatSwap";
 import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
@@ -606,7 +607,12 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
                   chatOnly pinDecisions compactOverlordChat decisionsInRail={!hubFallback} compactTarget={isOverlord ? undefined : target.label}
-                  onSuccessor={onSuccessor ? (profileName, draft) => onSuccessor(overlord.id, profileName, draft) : undefined}
+                  onSuccessor={onSuccessor ? (profileName, draft) => {
+                    // A picked provider switches in place; without one, the Classic dialog asks which.
+                    const lead = chatView?.members.find(m => m.agent.id === overlord.id);
+                    if (profileName && chatView && lead) startOneChatSwap({ view: chatView, lead, profileName, draft });
+                    else onSuccessor(overlord.id, profileName, draft);
+                  } : undefined}
                   onChatDecisions={noteChatDecisions}
                   composerPrompts={canDecide && (
                     <div className="shell-v2-right-prompts" role="group" aria-label={isOverlord ? "Overlord prompts" : "Chat prompts"}>

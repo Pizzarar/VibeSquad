@@ -67,5 +67,9 @@ test("drawer defers optimistic clear and the modal uses the staged request for s
   assert.match(src("App"), /draft=\{successor\?\.draft\}/);
   const modal = src("HandoffModal");
   assert.match(modal, /handoffInFlight\.current\) return;\s*handoffInFlight\.current = true;/);
-  assert.match(modal, /spawnOnce\(\(prompt\) => spawnTeamAgent\(successorSpawnRequest\([\s\S]*?\}\)\), prompt, draft\)/);
+  assert.match(modal, /runLeadSuccessor\(\{[\s\S]*?\bdraft\b[\s\S]*?\bspawnOnce\b/);
+  const sequence = readFileSync(new URL("../src/leadSuccessor.ts", import.meta.url), "utf8");
+  assert.match(sequence, /spawnOnce\(\(prompt\) => \{\s*beforeSpawn\?\.\(\);\s*return spawnTeamAgent\(successorSpawnRequest\([\s\S]*?\}\)\);\s*\}, prompt, draft\)/);
+  // M2: a Send in flight (Composer busy) blocks the one-click switch
+  assert.match(src("AgentDrawer"), /swapBlockedReason\(agent, queuedItems\.length, busy\)/);
 });

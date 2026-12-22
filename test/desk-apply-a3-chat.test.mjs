@@ -1,6 +1,10 @@
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { rolldown } from "rolldown";
+import { findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { negatedApplyIds, negatedProseApplyIds, decisionApplyProposal, applyProposalIn, parsePromiseFence, proposalIdsIn } from "../src/proposalChatLogic.ts";
 
 test("vs:promise body needs a well-formed proposal id; lane is optional and validated", () => {
@@ -132,4 +136,79 @@ test("negated prose suppresses only the proposals governed by the negated Apply"
     assert.deepEqual(negatedProseApplyIds(text), text.startsWith("Never") ? [first, second] : [first]);
   }
   assert.deepEqual(negatedProseApplyIds(`Skip review and apply ${first}.`), []);
+});
+
+test("the docked pin reopens a Not-now Apply slot after its host unmounts and returns (idea-3257)", { timeout: 45_000 }, async t => {
+  const entry = fileURLToPath(new URL("./decision-reopen-harness.jsx", import.meta.url));
+  const stubs = {
+    "./paseo": 'export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => { globalThis.sent++; }; export const clearNeedsYou = async () => {};',
+    "./pinActions": 'export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const subscribeDismissed = () => () => {};',
+    "./ContextChip": "export const AgentContextChip = () => null;",
+    "./chatContext": "export const openContextAnswer = () => {};",
+    "./phoneCockpitLogic": "export const openBuddy = () => {};",
+    "./PinIdeas": 'export const findPinForAgent = () => ({ squad: { id: "fixture" } });',
+    "./shellV2CockpitNeeds": "export const openRailNeed = () => {};",
+    "./userName": 'export const getDeviceRole = () => "owner"; export const useDeviceRole = getDeviceRole; export const getLocalReadOnly = () => false; export const useLocalReadOnly = getLocalReadOnly;',
+    "./ProposalApplyCard": `import { createElement as h } from "react";
+      export const ProposalApplyCard = ({ proposalId, onDismiss }) => h("div", { "data-testid": "proposal-apply-card", "data-proposal-id": proposalId },
+        h("button", { "data-testid": "proposal-apply-btn" }, "Apply"), h("button", { "data-testid": "not-now", onClick: onDismiss }, "Not now"));`,
+  };
+  const bundle = await rolldown({
+    input: entry,
+    platform: "browser",
+    transform: { define: { "process.env.NODE_ENV": '"development"' } },
+    plugins: [{
+      name: "decision-reopen-fixture",
+      resolveId(source) {
+        if (source === entry) return entry;
+        if (Object.hasOwn(stubs, source)) return `\0stub:${source}`;
+      },
+      load(id) {
+        if (id.startsWith("\0stub:")) return stubs[id.slice(6)];
+        if (id !== entry) return;
+        return `
+          import { createRoot } from "react-dom/client";
+          import { flushSync } from "react-dom";
+          import { ChatDecisionContext, DecisionCard } from "../src/DecisionCard.tsx";
+          const root = createRoot(document.body.appendChild(document.createElement("div")));
+          const offer = { id: "d1", summary: "Apply it?", action: "Apply prop-a3000001", alternatives: [] };
+          const context = { hasHeader: true, sticky: true, decisionStates: new Map([["d1", false]]) };
+          globalThis.sent = 0;
+          globalThis.renderChat = props => flushSync(() => root.render(<ChatDecisionContext.Provider value={context}>
+            <DecisionCard agentId="a1" offer={offer} variant="inline" {...props} />
+            <DecisionCard agentId="a1" offer={offer} variant="pin" />
+          </ChatDecisionContext.Provider>));
+        `;
+      },
+    }],
+  });
+  try {
+    const { output } = await bundle.generate({ format: "iife" });
+    const { chromium } = resolvePlaywright({ npx: false });
+    await withBrowserSession({ chromium, exe: findBrowser(), signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+      const { page } = await openPage({ routes: null });
+      await page.addScriptTag({ content: output[0].code });
+      const render = props => page.evaluate(props => globalThis.renderChat(props), props);
+      const host = page.locator("[data-reopen-apply]");
+      const card = page.getByTestId("proposal-apply-card");
+      await render({});
+      for (const [name, gone] of [["no unmount", null], ["applyId falsy then back", { applyCard: false }], ["answered then back", { answered: true }]]) {
+        await page.getByTestId("not-now").click();
+        assert.equal(await card.count(), 0, `${name}: Not now hides the card`);
+        if (gone) {
+          await render(gone);
+          assert.equal(await host.count(), 0, `${name}: the reopen host unmounted`);
+          await render({});
+        }
+        assert.equal(await host.count(), 1, `${name}: still dismissed`);
+        await page.getByTestId("decision-do").click();
+        await card.waitFor({ timeout: 3_000 }).catch(() => assert.fail(`${name}: the pin's Apply option did not reopen the card`));
+        assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "proposal-apply-btn", `${name}: Apply has focus`);
+        assert.equal(await page.getByTestId("decision-apply-missing").count(), 0, `${name}: no missing note`);
+      }
+      assert.equal(await page.evaluate(() => globalThis.sent), 0, "reopening sends no reply");
+    });
+  } finally {
+    await bundle.close();
+  }
 });
