@@ -509,3 +509,121 @@ test("r3 M4: roster lookup error fails open with 0 team-log FAILs, but still enf
   await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
   assert.equal(posts.length, 1);
 });
+
+// idea-3172: the owner's "Grant review override" button mints a single-use grant:<id>; answers never mint.
+const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
+const { answerDecisions, handleDecisionsGrantOverride, logItemId, resetDecisionStateForTest } = await import("../server/decisions.mjs");
+const { GRANT_TTL_MS, mintGrant } = await import("../server/review-override-grants.mjs");
+const { readdirSync } = await import("node:fs");
+const deskTeams = [{ id: team, lanes: [{ id: team }, { id: lane }] }];
+const leadAgent = { id: lead.id, status: "idle", labels: { role: "lead", team, lane } };
+const grantDir = join(home, "teams", team, "override-grants");
+const liveGrants = () => { try { return readdirSync(grantDir).filter(n => /^[0-9a-f]{32}\.json$/.test(n)); } catch { return []; } };
+const clearGrants = () => { for (const n of (() => { try { return readdirSync(grantDir); } catch { return []; } })()) rmSync(join(grantDir, n), { force: true }); };
+const { rmSync } = await import("node:fs");
+
+function askOverride({ agent = lead.id, tagged = true, text = "Allow Review round 3 on this branch?", lean = "Allow one more Review round", alts = ["Split the branch instead"] } = {}) {
+  const { entry } = appendVsLogEntry({ teamId: team, laneId: lane, agent, type: "needs-you", text, do: lean, alt: alts, ...(tagged ? { reviewOverrideAsk: true } : {}) });
+  return logItemId(team, entry);
+}
+
+const capRig = (t, branch) => {
+  resetDecisionStateForTest();
+  clearGrants();
+  const r = rig(t, branch);
+  r.setPaseo(makeRoster([hubAgent, leadAgent, r.writer]));
+  logVerdict({ reviewer: "rn-r1", branch, line: "FAIL 1/0/0 aaaaaaa" });
+  logVerdict({ reviewer: "rn-r2", branch, line: "FAIL 1/1/0 bbbbbbb" });
+  return r;
+};
+
+async function pressGrant(id, { asker = lead.id, owner = true, prompts = [] } = {}) {
+  let status = 0;
+  let body = null;
+  await handleDecisionsGrantOverride({ method: "POST", headers: { "content-type": "application/json" } }, {}, {
+    owner,
+    sendJson: (_res, s, b) => { status = s; body = b; },
+    readBody: async () => ({ id, asker }),
+    backend: { listAgents: async () => [leadAgent], sendAgentPrompt: async (to, prompt) => { prompts.push({ to, prompt }); } },
+    appendLog: appendVsLogEntry,
+    pickLiveAgent: () => null,
+  });
+  return { status, body, prompts };
+}
+
+test("idea-3172: lean, option and reply answers on a tagged override ask mint nothing", async t => {
+  const { posts, spawnReview } = capRig(t, "unit-grant-answers");
+  const backend = { listAgents: async () => [leadAgent], sendAgentPrompt: async () => {} };
+  for (const [i, ans] of [{ choice: "lean" }, { choice: "alt", altIndex: 0 }, { choice: "reply", text: "grant it, go ahead" }, { choice: "not" }].entries()) {
+    const id = askOverride({ text: `Override ask ${i}?` });
+    const [res] = await answerDecisions([{ id, altIndex: null, text: "", ...ans }], { backend, teams: deskTeams, appendLog: appendVsLogEntry, pickLiveAgent: () => null });
+    assert.equal(res.status, "delivered", JSON.stringify(res));
+  }
+  assert.deepEqual(liveGrants(), []);
+  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  assert.equal(posts.length, 0);
+});
+
+test("idea-3172: button -> grant -> one Review passes the cap; a second use is refused", async t => {
+  const { posts, spawnReview } = capRig(t, "unit-grant-once");
+  const id = askOverride();
+  const { status, body, prompts } = await pressGrant(id);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.ok, true);
+  assert.match(body.grant.ref, /^grant:[0-9a-f]{32}$/);
+  assert.equal(body.grant.caller, lead.id);
+  assert.equal(body.grant.lane, lane);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].to, lead.id);
+  assert.ok(prompts[0].prompt.includes(`overrideAuthRef ${body.grant.ref}`), prompts[0].prompt);
+  // The answer closed the card: pressing again is refused, no second grant.
+  const again = await pressGrant(id);
+  assert.equal(again.status, 409);
+  assert.equal(liveGrants().length, 1);
+
+  await spawnReview({ overrideAuthRef: body.grant.ref });
+  assert.equal(posts.length, 1);
+  assert.deepEqual(liveGrants(), []);
+  await assert.rejects(() => spawnReview({ overrideAuthRef: body.grant.ref }), err => {
+    assert.equal(err.code, "REVIEW_ROUND_CAP");
+    assert.match(err.message, /already used \(single use\)/);
+    return true;
+  });
+  assert.equal(posts.length, 1);
+});
+
+test("idea-3172: the grant button refuses non-owners, untagged asks, a mismatched shown asker and owner-shell asks", async t => {
+  capRig(t, "unit-grant-refusals");
+  const tagged = askOverride();
+  assert.equal((await pressGrant(tagged, { owner: false })).status, 403);
+  assert.equal((await pressGrant(askOverride({ tagged: false, text: "Untagged?" }))).status, 409);
+  const wrong = await pressGrant(tagged, { asker: "rn-other" });
+  assert.equal(wrong.status, 409);
+  assert.match(wrong.body.error, /reload the Desk/);
+  const ownerAsk = await pressGrant(askOverride({ agent: "owner", text: "Owner shell ask?" }), { asker: "owner" });
+  assert.equal(ownerAsk.status, 409);
+  assert.equal((await pressGrant("ny-zzzz")).status, 400);
+  assert.deepEqual(liveGrants(), []);
+});
+
+test("idea-3172: a grant for another caller or lane is refused and not burned; an expired grant is refused", async t => {
+  const { posts, spawnReview } = capRig(t, "unit-grant-binding");
+  const other = mintGrant({ team, lane, caller: "rn-someone-else", cardId: "ny-00000000000000000001" });
+  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${other.grant.id}` }), err => {
+    assert.match(err.message, /bound to rn-someone-else/);
+    return true;
+  });
+  const otherLane = mintGrant({ team, lane: "other-lane", caller: lead.id, cardId: "ny-00000000000000000002" });
+  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${otherLane.grant.id}` }), err => {
+    assert.match(err.message, /bound to lane other-lane/);
+    return true;
+  });
+  assert.equal(liveGrants().length, 2); // refused uses do not consume
+  const stale = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000003", now: Date.now() - GRANT_TTL_MS - 1 });
+  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${stale.grant.id}` }), err => {
+    assert.match(err.message, /unknown or expired grant/);
+    return true;
+  });
+  await assert.rejects(() => spawnReview({ overrideAuthRef: "grant:not-a-grant" }), /malformed grant ref/);
+  assert.equal(posts.length, 0);
+});

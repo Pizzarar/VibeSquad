@@ -1,6 +1,7 @@
 import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
+import { consumeGrant, isGrantRef } from "../review-override-grants.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { leadContextNote } from "../lead-thresholds.mjs";
@@ -4429,12 +4430,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 ? (caller.overlord ? (String(reqLabels.lane || env?.VS_LANE || "").trim() || caller.lane || "") : (caller.lane || ""))
                 : String(reqLabels.lane || env?.VS_LANE || roundScope?.lane || "").trim();
               const roundModel = String(admission.model || next.model || "").trim();
-              const auth = ref ? await independentDecision(paseoApi, roundTeam, roundLane, ref, callerId, roundModel) : null;
-              if (!auth) {
-                throw Object.assign(
-                  new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}. Split into smaller reviewed slices or log \`vs log needs-you\` (or pass an Overlord/owner override ref).`),
-                  { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
-                );
+              // idea-3172: `grant:<id>` is an owner-minted single-use grant (the Desk's "Grant review override" button). It is
+              // bound to caller + lane, expires in 15 min and is consumed atomically here; it never passes a provider/model pin.
+              if (isGrantRef(ref)) {
+                const used = callerId
+                  ? consumeGrant({ team: roundTeam, ref, caller: callerId, lane: roundLane })
+                  : { ok: false as const, reason: "a grant needs a verified agent caller" };
+                if (!used.ok) {
+                  throw Object.assign(
+                    new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}: override ${ref} refused (${used.reason}). Ask the owner again: \`vs log needs-you "<ask>" --review-override-ask\`.`),
+                    { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
+                  );
+                }
+              } else {
+                const auth = ref ? await independentDecision(paseoApi, roundTeam, roundLane, ref, callerId, roundModel) : null;
+                if (!auth) {
+                  throw Object.assign(
+                    new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}. Split into smaller reviewed slices, or log \`vs log needs-you "<ask>" --review-override-ask\` (the owner's "Grant review override" button gives you a single-use grant:<id> ref), or pass an Overlord/owner override ref.`),
+                    { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
+                  );
+                }
               }
             }
           }

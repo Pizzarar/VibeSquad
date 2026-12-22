@@ -41,6 +41,7 @@ import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
 import { isTokenFlagItem } from "./token-flag.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
+import { GRANT_REF_PREFIX, mintGrant } from "./review-override-grants.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
 export const DECISION_REF_PREFIX = "decision:";
@@ -211,6 +212,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
         ...(action ? { action } : {}),
+        // idea-3172: a tagged Review round-cap override ask shows the owner's "Grant review override" button. loggedAskerId
+        // is the agent that logged it (a handoff rewrites askerId below; a grant binds to the logged asker only).
+        ...(structured && e.reviewOverrideAsk === true ? { reviewOverrideAsk: true, loggedAskerId: String(e.agent ?? "") } : {}),
         structured,
         ...typedMetaOf(e),
         rawText: text,
@@ -1372,4 +1376,90 @@ export async function handleDecisionsAnswer(req, res, ctx) {
   }
   const ok = results.every((r) => r.status === "delivered" || r.status === "dismissed");
   return sendJson(res, 200, { ok, results });
+}
+
+/**
+ * idea-3172: why a card cannot take a Review override grant, or "" when it can. Allowlist: only a still-open logged needs-you
+ * its agent asker tagged `reviewOverrideAsk`, not handed off since, whose asker the Desk showed (`shownAsker`) and is live.
+ */
+export function grantRefusal(item, { shownAsker, agents = [] } = {}) {
+  if (!item) return "unknown or closed decision id";
+  if (item.source !== "log" || item.reviewOverrideAsk !== true || item.action) return "this card is not a Review override ask";
+  const logged = String(item.loggedAskerId ?? "");
+  if (!logged.startsWith("rn-")) return "the ask has no agent asker to bind the grant to";
+  if (String(item.askerId ?? "") !== logged) return `this ask was handed off from ${logged}; have the lane ask again`;
+  if (shownAsker !== logged) return `the card showed ${shownAsker || "no asker"}, but the ask was logged by ${logged}; reload the Desk`;
+  const a = agents.find((x) => x?.id === logged);
+  if (!a || !isLiveAgent(a)) return `the asker ${logged} is not live; have the lane ask again`;
+  return "";
+}
+
+/** The reply the asker receives with its grant. */
+export function grantReplyText(grant) {
+  const ref = `${GRANT_REF_PREFIX}${grant.id}`;
+  return `Review override granted by the owner (Grant review override button). Pass overrideAuthRef ${ref} (CLI --override-auth-ref ${ref}) on your next Review spawn before ${grant.expiresAt}. Single use, bound to you (${grant.caller}) in lane ${grant.lane}; Review round cap only, not a provider/model pin.`;
+}
+
+/**
+ * idea-3172: POST /__vibesquad/decisions/grant-override { id, asker }. Owner-only (gated read + not in AGENT_WRITE_ALLOWLIST,
+ * then this check). Mints one single-use grant for the tagged card (a retry reuses its live grant) and delivers it to the asker
+ * as the card's answer, which closes the card. Only this handler mints; answers (lean/option/reply) never do.
+ */
+export async function handleDecisionsGrantOverride(req, res, ctx) {
+  const { owner, sendJson, readBody, backend, rootDir, appendLog, pickLiveAgent } = ctx;
+  if (!owner) return sendJson(res, 403, { ok: false, error: "forbidden: review override grants are owner-only" });
+  if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  if (!isJsonRequest(req)) return sendJson(res, 415, { ok: false, error: "content-type must be application/json" });
+  if (!postLimiter.take()) return sendJson(res, 429, { ok: false, error: `too many answer batches: ${DECISIONS_POSTS_PER_MIN} per minute` });
+  let id;
+  let shownAsker;
+  try {
+    const body = await readBody(req);
+    id = typeof body?.id === "string" ? body.id.trim() : "";
+    shownAsker = typeof body?.asker === "string" ? body.asker.trim().slice(0, 128) : "";
+  } catch (e) {
+    return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: "body must be JSON" });
+  }
+  if (!DECISION_ID_RE.test(id)) return sendJson(res, 400, { ok: false, error: "id must be a Decision Desk id" });
+  const now = ctx.now?.() ?? Date.now();
+  const teams = loadTeamsRegistry(rootDir);
+  let item;
+  let agents;
+  try {
+    agents = await backend.listAgents();
+    pruneClosed(now);
+    if (closedHere.has(id) || inFlight.has(id)) return sendJson(res, 409, { ok: false, error: "this card is already answered or being answered" });
+    const items = await collectOpenDecisions({ teams, agents, now, closedIds: new Set(closedHere.keys()) });
+    item = items.find((i) => i.id === id);
+  } catch (e) {
+    console.warn(`[vibesquad] decisions grant: could not read agents / logs: ${e?.message ?? e}`);
+    return sendJson(res, 503, { ok: false, error: "could not read the agent list or the logs; nothing was granted", retryable: true });
+  }
+  const refusal = grantRefusal(item, { shownAsker, agents });
+  if (refusal) return sendJson(res, 409, { ok: false, error: `${refusal}; no grant was issued` });
+  const ownerName = String(loadUserSettings().userName || "you");
+  let minted;
+  try {
+    minted = mintGrant({ team: item.squad, lane: item.lane, caller: item.loggedAskerId, cardId: item.id, issuer: ownerName, now });
+  } catch (e) {
+    console.warn(`[vibesquad] decisions grant: mint failed for ${id}: ${e?.message ?? e}`);
+    return sendJson(res, 500, { ok: false, error: "could not record the grant; nothing was issued" });
+  }
+  const { grant } = minted;
+  let results;
+  try {
+    results = await answerDecisions([{ id, choice: "reply", altIndex: null, text: grantReplyText(grant) }], {
+      backend, teams, appendLog, pickLiveAgent, ownerName, now,
+      ...(ctx.assistant ? { assistant: ctx.assistant } : {}),
+    });
+  } catch (e) {
+    console.warn(`[vibesquad] decisions grant: delivery failed for ${id}: ${e?.message ?? e}`);
+    results = [{ id, status: "failed", error: "delivery failed; the grant stays live until it expires, click again to resend it" }];
+  }
+  const delivered = results.every((r) => r.status === "delivered");
+  return sendJson(res, 200, {
+    ok: delivered,
+    grant: { ref: `${GRANT_REF_PREFIX}${grant.id}`, caller: grant.caller, lane: grant.lane, expiresAt: grant.expiresAt, reused: minted.reused },
+    results,
+  });
 }

@@ -97,7 +97,7 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsGrantOverride, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
@@ -1790,7 +1790,13 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
       const teamId = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
-      const laneId = body.laneId || body.lane || teamId;
+      let laneId = body.laneId || body.lane || teamId;
+      // idea-3172: a tagged Review override ask is bound to its verified agent caller's own lane (the lane its Review
+      // spawn is checked against), never the request's lane; the owner's shell cannot tag one.
+      if (body.reviewOverrideAsk === true) {
+        if (!caller || !caller.lane) return sendJson(res, 400, { ok: false, error: "reviewOverrideAsk: only a lane agent can tag a Review override ask" });
+        laneId = String(caller.lane);
+      }
       if (!TEAM_ID.test(String(teamId)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
       const type = body.type || "metric";
       const text = String(body.text ?? (type === "needs-you" ? body.summary : "") ?? "").trim();
@@ -1819,6 +1825,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         alt: body.alt,
         kind: body.kind,
         action: body.action,
+        reviewOverrideAsk: body.reviewOverrideAsk,
         closes: close?.closed ? [close.id] : undefined,
         reviewOverrideAuthority,
       });
@@ -4318,8 +4325,10 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
           error => sendCaughtError(req, res, error, "return digest", { rootDir }));
       }
       case "/__vibesquad/decisions":
-      case "/__vibesquad/decisions/answer": {
+      case "/__vibesquad/decisions/answer":
+      case "/__vibesquad/decisions/grant-override": { // idea-3172: owner-only single-use Review round-cap override grant
         const dctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, pickLiveAgent };
+        if (path === "/__vibesquad/decisions/grant-override") return handleDecisionsGrantOverride(req, res, dctx);
         return path === "/__vibesquad/decisions" ? handleDecisionsList(req, res, dctx) : handleDecisionsAnswer(req, res, dctx);
       }
       // Conference Ask2 B1 (tierA-security): the owner asks one guest model from the RiffBot. Owner-only like the Desk: gated reads +
