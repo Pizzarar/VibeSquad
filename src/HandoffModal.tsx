@@ -4,6 +4,7 @@ import { LEAD_PROFILE_OWNER_LABEL, automaticPickLabels } from "../server/coordin
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
+import { oneChatFoldOn } from "./oneChatPrefill";
 import { leadSuccessorPlan, packetPathFor, packetStatus, runLeadSuccessor, type Packet } from "./leadSuccessor";
 import { useProfiles } from "./profiles";
 import { Field, Modal, TITLE_LIMIT } from "./TeamActions";
@@ -73,6 +74,10 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
   const packetPath = packet?.path ?? packetPathFor(team.id, laneId);
   const defaultPrompt = plan.promptFor(packetPath);
   const prompt = promptDraft || defaultPrompt;
+  // One Chat fold F9 (idea-3240, flag vs.onechat.fold.f9, default ON): with One Chat on screen the first prompt is typed there as
+  // `/spawn lead <prompt>` (it arrives as `draft.text`), so the modal keeps only the provider/model choice. The phone provider
+  // picker and any screen without One Chat keep the textbox; flag off = base.
+  const promptInOneChat = oneChatFoldOn("f9") && !pickProvider && typeof document !== "undefined" && !!document.getElementById("shell-v2-overlord-chat");
 
   const go = async () => {
     if (!profile || !defaults || handoffInFlight.current) return;
@@ -158,9 +163,15 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
             {packet?.exists ? "Packet ready" : "No packet yet · confirming runs `vs handoff`"}
             <code>{packetPath}</code>
           </div>
-          <Field label="Initial prompt">
-            <textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-          </Field>
+          {promptInOneChat ? (
+            <div className="muted small" data-testid="handoff-prompt-in-onechat">
+              First prompt: the handoff brief{draft?.text ? " plus your message" : ""}. To say more, close this and type <code>/spawn lead &lt;prompt&gt;</code> in One Chat.
+            </div>
+          ) : (
+            <Field label="Initial prompt">
+              <textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+            </Field>
+          )}
         </>
       )}
     </Modal>
