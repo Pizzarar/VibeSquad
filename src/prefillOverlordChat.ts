@@ -59,7 +59,7 @@ export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): vo
           if (!free(box)) return;
           box.focus({ preventScroll: true });
           focusedBox = box;
-        } else if (document.activeElement !== box) return;
+        }
         window.setTimeout(tick, 20);
         return;
       }
