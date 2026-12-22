@@ -355,7 +355,7 @@ for (const theme of ["dark", "light"]) {
           const drawer = pinCard.closest(".drawer");
           const box = selector => drawer.querySelector(selector).getBoundingClientRect();
           const [stack, todo, transcript, composer] = [".decision-sticky-stack", ".tl-pinned-todo", ".timeline", ".composer"].map(box);
-          return { transcript: transcript.height, floor: Math.min(240, drawer.clientHeight * 0.4), pin: pinCard.getBoundingClientRect().height, todo: todo.height,
+          return { transcript: transcript.height, floor: Math.min(240, drawer.clientHeight * 0.4), pin: pinCard.querySelector(".dc-actions").getBoundingClientRect().bottom - pinCard.getBoundingClientRect().top, todo: todo.height,
             inFlow: stack.bottom <= todo.top + 1 && todo.bottom <= transcript.top + 1 && transcript.bottom <= composer.top + 1 };
         });
         const size = `${viewport.width}×${viewport.height}`;

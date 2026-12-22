@@ -64,6 +64,15 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   };
   useEffect(() => { if (focusTick && applyId) revealApply(applyId); }, [focusTick]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => pendingFocus.current?.(), []);
+  // A short docked stack scrolls: bring the card whose options just opened into its view.
+  useLayoutEffect(() => {
+    const card = decisionRef.current;
+    const body = open && variant === "pin" ? card?.closest(".decision-sticky-body") : null;
+    if (card && body) {
+      const [c, b] = [card.getBoundingClientRect(), body.getBoundingClientRect()];
+      if (c.bottom > b.bottom || c.top < b.top) body.scrollTop += c.top - b.top;
+    }
+  }, [open, variant]);
   // Sticky mode keeps only the Apply slot in the transcript. After "Not now" the docked pin's Apply option reopens it through the same vs:reopen-apply event the promise fence uses (focusApplyControl).
   // The host is state, not a ref object: it unmounts while applyId is empty or the decision is answered, and the listener must follow the new node (idea-3257).
   const [reopenHost, setReopenHost] = useState<HTMLDivElement | null>(null);
@@ -73,14 +82,6 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
     reopenHost.addEventListener("vs:reopen-apply", reopen);
     return () => reopenHost.removeEventListener("vs:reopen-apply", reopen);
   }, [notNow, reopenHost]);
-  // A short docked stack scrolls: bring the card whose options just opened into its view.
-  useLayoutEffect(() => {
-    const card = decisionRef.current;
-    const body = open && variant === "pin" ? card?.closest(".decision-sticky-body") : null;
-    if (!card || !body) return;
-    const [c, b] = [card.getBoundingClientRect(), body.getBoundingClientRect()];
-    if (c.bottom > b.bottom || c.top < b.top) body.scrollTop += c.top - b.top;
-  }, [open, variant]);
   // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
   const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
   const canAnswer = role === "owner" && !readOnly;
