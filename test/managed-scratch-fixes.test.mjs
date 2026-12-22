@@ -416,21 +416,26 @@ test("review L3 auto-sweep: forge scratch removal re-reads the roster right befo
       git(["commit", "-q", "-m", "a"], wt);
       const dir = createLocalScratch({ root, project: "repo", unit, branch: unit, repoRoot: repo, now: OLD }).path;
       const agents = [{ id: "w", cwd: tmp, status: "idle" }];
-      const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, apply: true, listAgents: async () => agents, log: () => {}, now: () => NOW, readRoster: readRoster && (() => readRoster(dir)) });
+      const sweep = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, scratchRoot: root, apply: true, listAgents: async () => agents, log: () => {}, now: () => NOW, readRoster: readRoster && (() => readRoster(dir)) });
       await sweep.tick(); // baseline
       git(["merge", "-q", "--no-ff", "-m", `Merge branch '${unit}'`, unit], repo);
       const res = await sweep.tick();
-      assert.equal(res.results.find((r) => r.branch === unit).action, "removed", "the worktree goes first");
-      return { row: res.scratch.find((r) => r.host === "local" && r.unit === unit), exists: existsSync(dir) };
+      const wtRow = res.results.find((r) => r.branch === unit);
+      return { wtRow, row: res.scratch.find((r) => r.host === "local" && r.unit === unit), exists: existsSync(dir) };
     };
     // An agent that cd'd into the scratch after the tick's roster read: only the fresh read sees it.
     const late = await run("u-late", (dir) => [{ id: "w", cwd: tmp, status: "idle" }, { id: "late", cwd: join(dir, "sub"), status: "running" }]);
+    assert.equal(late.wtRow.action, "removed", "the worktree goes first");
     assert.deepEqual([late.row?.action, late.row?.reason, late.exists], ["kept", "live-cwd", true]);
+    // idea-2797: the worktree removal re-reads the same roster first, so no reader (the hermetic runner roster is empty)
+    // or an empty roster now keeps the worktree itself; its scratch stays behind it.
     const none = await run("u-none", null);
-    assert.deepEqual([none.row?.action, none.row?.reason, none.exists], ["kept", "live-cwd-unknown", true]);
+    assert.deepEqual([none.wtRow.action, none.wtRow.reason], ["kept", "live-cwd-unknown"]);
+    assert.deepEqual([none.row?.action, none.row?.reason, none.exists], ["kept", "worktree-present", true]);
     const empty = await run("u-empty", () => []);
-    assert.deepEqual([empty.row?.reason, empty.exists], ["live-cwd-unknown", true]);
+    assert.deepEqual([empty.wtRow.reason, empty.row?.reason, empty.exists], ["live-cwd-unknown", "worktree-present", true]);
     const ok = await run("u-ok", () => [{ id: "w", cwd: tmp, status: "idle" }]);
+    assert.equal(ok.wtRow.action, "removed", "the worktree goes first");
     assert.deepEqual([ok.row?.action, ok.exists], ["removed", false]);
   }));
 

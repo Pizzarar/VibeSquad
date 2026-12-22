@@ -95,6 +95,7 @@ import {
   sweepAllRepos,
   throttledLiveCwds,
   throttledHoldCwds,
+  worktreeInUse,
   liveAgentCwds,
   holdAgentCwds,
   cleanupProjectsFolder,
@@ -4440,6 +4441,9 @@ function commandWorktree(flags) {
       refreshLiveCwds: apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null,
       // idea-1043: and the hold set (live + archived < 24h) before removing a tree with no commit of its own.
       refreshHoldCwds: apply ? throttledHoldCwds(() => listRunnerAgentsSync()) : null,
+      // idea-2253: on apply, the same in-use probe as the server auto-sweep (live process cwd, git op in progress, recent
+      // git activity) right before each removal. The dry-run report stays the plain merged/clean/live-cwd verdict.
+      inUseProbe: apply ? (p) => worktreeInUse(p) : null,
       sizes: Boolean(flags.sizes),
       repoFilter: flags.here ? (r) => path.resolve(r.repoRoot).toLowerCase() === here : null,
     });

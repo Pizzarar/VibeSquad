@@ -578,9 +578,9 @@ test("auto-sweep: dry run by default; with apply a lead's merge removes that uni
 
     const logs = [];
     let agents = [{ id: "w1", cwd: held, status: "idle" }];
-    const sweep = createWorktreeAutoSweep({ root: sanct, apply: true, listAgents: async () => agents, log: (t) => logs.push(t) });
+    const sweep = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t) });
     const dryLogs = [];
-    const dry = createWorktreeAutoSweep({ root: sanct, listAgents: async () => agents, log: (t) => dryLogs.push(t) });
+    const dry = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, listAgents: async () => agents, log: (t) => dryLogs.push(t) });
     assert.deepEqual((await sweep.tick()).results, [], "first tick records tips only");
     assert.deepEqual((await dry.tick()).results, []);
 
@@ -784,7 +784,7 @@ test("M4 + L2 auto-sweep in a worker thread: off the event loop, lock-aware, one
     commitFile(done, "d.txt", "d");
     const agents = [{ id: "other", status: "running", cwd: join(root, "elsewhere") }];
     const logs = [];
-    const sweep = createWorktreeAutoSweep({ root: sanct, apply: false, runHeavy: runHeavyInWorker, listAgents: async () => agents, log: (t) => logs.push(t) });
+    const sweep = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, apply: false, runHeavy: runHeavyInWorker, listAgents: async () => agents, log: (t) => logs.push(t) });
     assert.deepEqual((await sweep.tick()).results, []);
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'unit-w-done'", "unit-w-done"], repo);
     git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
@@ -795,7 +795,7 @@ test("M4 + L2 auto-sweep in a worker thread: off the event loop, lock-aware, one
     assert.ok(existsSync(done));
 
     // apply while a manual sweep holds the lock: skipped, nothing removed
-    const applier = createWorktreeAutoSweep({ root: sanct, apply: true, runHeavy: runHeavyInWorker, listAgents: async () => agents, log: () => {} });
+    const applier = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, apply: true, runHeavy: runHeavyInWorker, listAgents: async () => agents, log: () => {} });
     await applier.tick();
     commitFile(repo, "m.txt", "m");
     const held = acquireSweepLock(sanct);
@@ -965,7 +965,7 @@ test("R2 L tips: a skipped tick does not advance tips, so the merge is swept on 
     const wt = addWorktree(repo, sanct, "repo", "unit-retry");
     commitFile(wt, "r.txt", "r");
     let agents = null;
-    const sweep = createWorktreeAutoSweep({ root: sanct, listAgents: async () => agents, log: () => {} });
+    const sweep = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, listAgents: async () => agents, log: () => {} });
     await sweep.tick();
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'unit-retry'", "unit-retry"], repo);
     assert.deepEqual(await sweep.tick(), { skipped: "agents-unreadable" });
@@ -1057,7 +1057,7 @@ test("idea-2792: auto-sweep keeps an unpushed local merge until origin catches u
   const wt = addWorktree(repo, sanct, "repo", "local-only");
   commitFile(wt, "local.txt", "local");
   const agents = [{ id: "other", status: "running", cwd: join(root, "elsewhere") }];
-  const sweep = createWorktreeAutoSweep({ root: sanct, listAgents: async () => agents, log: () => {} });
+  const sweep = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, listAgents: async () => agents, log: () => {} });
   await sweep.tick();
   git(["merge", "-q", "--no-ff", "-m", "Merge branch 'local-only'", "local-only"], repo);
   const local = byBranch(await sweep.tick())["local-only"];
@@ -1073,5 +1073,5 @@ test("idea-2792: CLI gates removal before discovery and server removal requires 
   assert.match(cli, /if \(sub === "sweep"\) \{\s+if \(apply\) assertOwnerShell\("vs worktree sweep --apply"\)/);
   const serve = readFileSync(new URL("../server/serve.mjs", import.meta.url), "utf8");
   assert.match(serve, /if \(process\.env\.VS_WORKTREE_AUTOSWEEP !== "0"\)/);
-  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: process\.env\.VS_WORKTREE_AUTOSWEEP === "apply" \}\)/);
+  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: process\.env\.VS_WORKTREE_AUTOSWEEP === "apply", afterBacklog: compileCacheAfterBacklog\(\) \}\)/);
 });
