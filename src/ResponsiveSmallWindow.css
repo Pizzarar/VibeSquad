@@ -55,6 +55,8 @@
   .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar { height: auto; min-height: 44px; flex-wrap: wrap; row-gap: 2px; }
   .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar .pin-focus-slot { flex: 1 1 360px; }
   .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar .drawer-head-compact { flex-wrap: wrap; height: auto; min-height: 44px; row-gap: 8px; }
+  /* the subagent strip scrolls sideways: share the second row instead of taking a third */
+  .app.pin-focus:not(.sidebar-collapsed):not(.pin-rail-collapsed) .pin-focus-bar .drawer-subagents-bar { flex: 1 1 160px; }
 }
 
 @media (min-width: 2560px) {
