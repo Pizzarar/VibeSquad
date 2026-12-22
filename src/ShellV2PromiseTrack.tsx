@@ -48,10 +48,10 @@ export function usePendingPromises(projectIds: readonly string[]) {
         loadedAt: results.every(entry => entry.status === "fulfilled") ? Date.now() : previous.scope === scope ? previous.loadedAt : null,
       }));
     }
-    void load();
+    const onReturn = dedupedLoader(load);
+    onReturn();
     if (!ids.length) return;
     const timer = window.setInterval(load, 30_000);
-    const onReturn = dedupedLoader(load);
     const stopListening = listenTabReturn(onReturn);
     return () => { current = false; window.clearInterval(timer); stopListening(); };
   }, [scope, tick]);

@@ -136,12 +136,16 @@ test("hidden and removed lanes are dropped; unknown lanes are kept; totals match
   ]);
   const s = status({ work: [w("x1", "ghost", "queued"), w("x2", "ghost", "blocked"), w("x3", "h", "queued")] });
   const b = run(s, [v]);
-  assert.equal(byLane(b, "h"), undefined);
+  // A hidden lane shows only for work that is queued or active in the scheduler: x3 is queued, so "h" appears, tagged, with that row only.
+  assert.equal(byLane(b, "h").hidden, true);
+  assert.deepEqual(byLane(b, "h").coming.map(i => i.workId), ["x3"]);
+  assert.equal(byLane(b, "h").active.length, 0, "its running roster agent is counted, not listed");
   assert.equal(byLane(b, "gone"), undefined);
   assert.equal(byLane(b, "ghost").coming.length, 1);
   assert.equal(byLane(b, "ghost").blocked.length, 1);
-  assert.deepEqual([b.totals.active, b.totals.blocked, b.totals.coming], sum(b));
-  assert.deepEqual(sum(b), [1, 1, 1]);
+  assert.deepEqual([b.totals.active, b.totals.blocked, b.totals.coming], [3, 1, 2], "active is the project's 3 distinct running agents");
+  assert.deepEqual(sum(b), [1, 1, 2]);
+  assert.deepEqual(b.agents, { total: 3, building: 3, review: 0, working: 0, shown: 1, hidden: 2 });
 });
 
 test("recently finished from landed rows, newest first", () => {

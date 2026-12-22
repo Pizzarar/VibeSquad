@@ -35,6 +35,7 @@ async function loadTimelineModule() {
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
+    "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
     "./timelineBoardLogic": new URL("../src/timelineBoardLogic.ts", import.meta.url).href,
     "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
     "./stations/project": moduleUrl("export const useStationProject = () => undefined;"),
@@ -570,14 +571,15 @@ test("fold button names what it hides: building, no agent running, or both count
   const { foldSide, foldLabel, countNotes } = await import("../src/timelineBoardLayout.ts");
   const mk = (n, noAgent) => Array.from({ length: n }, (_, i) => item(`a${i}`, "active", { noConfirmedAgent: i >= n - noAgent }));
   const lab = (n, na) => { const f = foldSide(mk(n, na), false); return foldLabel(f.hidden, f.hiddenNoAgent, "building"); };
-  assert.equal(lab(10, 0), "+7 more building");
-  assert.equal(lab(10, 7), "+7 more, no agent running", "all hidden jobs have no agent");
-  assert.equal(lab(7, 4), "+4 more, no agent running", "the 4 hidden are exactly the no-agent ones");
-  assert.equal(lab(7, 0), "+4 more building");
-  assert.equal(lab(10, 4), "+7 more: 3 building, 4 no agent running", "mixed fold gives both counts");
-  const board = { lanes: [{ blockedMore: 0, active: mk(5, 2), blocked: [], coming: [] }], totals: { active: 5, blocked: 0, coming: 0 } };
+  assert.equal(lab(10, 0), "+7 more building rows");
+  assert.equal(lab(10, 7), "+7 more rows, no agent running", "all hidden jobs have no agent");
+  assert.equal(lab(7, 4), "+4 more rows, no agent running", "the 4 hidden are exactly the no-agent ones");
+  assert.equal(lab(7, 0), "+4 more building rows");
+  assert.equal(lab(10, 4), "+7 more rows: 3 building, 4 no agent running", "mixed fold gives both counts");
+  const board = { lanes: [{ blockedMore: 0, active: mk(5, 2), blocked: [], coming: [] }], totals: { active: 5, blocked: 0, coming: 0 },
+    agents: { total: 3, building: 3, review: 0, working: 0, shown: 3, hidden: 0 }, agentRoles: {} };
   const n = countNotes(board);
-  assert.equal(board.totals.active - n.noAgent, 3, "the big number is the confirmed-agent count");
+  assert.equal(n.agents, 3, "the big number is the distinct confirmed-agent count");
   assert.equal(n.noAgent, 2);
 });
 
@@ -736,7 +738,7 @@ test("Board at 1440x900: a busy lane folds to 3 rows with a working +N control, 
     assert.equal(await running.count(), 3);
     assert.equal(await waits.count(), 3);
     assert.ok(await lane.locator(".tb-it", { hasText: "Crowd owner call" }).isVisible(), "owner item stays visible although it is last in the feed");
-    const moreRun = lane.getByRole("button", { name: "+7 more, no agent running" }), moreBlk = lane.getByRole("button", { name: "+3 more blocked" });
+    const moreRun = lane.getByRole("button", { name: "+7 more rows, no agent running" }), moreBlk = lane.getByRole("button", { name: "+3 more blocked rows" });
     assert.equal(await moreRun.getAttribute("aria-expanded"), "false");
     // Tile counts are the true totals, whatever is folded.
     assert.ok(Number(activeTotal) >= 10 && Number(blockedTotal) >= 6);
@@ -755,7 +757,7 @@ test("Board at 1440x900: a busy lane folds to 3 rows with a working +N control, 
     await tile("blocked").click();
     assert.equal(await running.count(), 0);
     assert.equal(await lane.locator('.tb-it[data-bucket="blocked"]').count(), 3);
-    await lane.getByRole("button", { name: "+3 more blocked" }).click();
+    await lane.getByRole("button", { name: "+3 more blocked rows" }).click();
     assert.equal(await lane.locator('.tb-it[data-bucket="blocked"]').count(), 6);
     await tile("blocked").click();
     // The reason is on screen at 1440: on its own line under the title, not cut to a few letters.
@@ -789,7 +791,7 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     // Failed first load: the roster's rows still show, counts are marked partial, and the notice says what is missing.
     const down = await openBoard(openPage, baseUrl, { routes: boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r) });
     await down.board.locator(".tb-notice").waitFor();
-    assert.match(await down.board.locator(".tb-notice").innerText(), /counts are partial/);
+    assert.match(await down.board.locator(".tb-notice").innerText(), /Some work couldn't load\. Active and Blocked counts may be incomplete, and upcoming work may be missing\./);
     assert.match(await down.board.locator(".tb-tile[data-bucket=\"active\"]").innerText(), /partial/);
     assert.equal(await down.board.locator('.tb-tile[data-bucket="coming"] b').innerText(), "—", "Coming has nothing to show and its feed is down: a dash, not 0");
     assert.ok(await down.board.locator(".tb-lane").count() > 0, "the roster's rows still show");
@@ -800,9 +802,10 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     const good = await openBoard(openPage, baseUrl, { routes: flaky });
     await good.board.getByText("Dock rework").waitFor();
     fail = true;
+    await good.page.waitForTimeout(1200); // past the focus de-dupe gap
     await good.page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await good.board.locator(".tb-notice").waitFor();
-    assert.match(await good.board.locator(".tb-notice").innerText(), /Showing the last good board/);
+    assert.match(await good.board.locator(".tb-notice").innerText(), /^Couldn't refresh\. Showing the last available work data\./);
     assert.ok(await good.board.getByText("Dock rework").isVisible(), "last good data stays on screen");
     assert.notEqual(await good.board.locator('.tb-tile[data-bucket="blocked"] b').innerText(), "—");
     fail = false;

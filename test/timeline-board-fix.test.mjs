@@ -61,7 +61,7 @@ test("M4: a hidden lane with a held row or an owner ask shows on the board, tagg
   assert.deepEqual(sec.blocked.map(i => i.workId ?? i.agentId).sort(), ["ask", "held1"], "held row and owner ask kept");
   assert.equal(sec.coming.length, 1, "the pending approval stays");
   assert.equal(sec.active.length, 0, "its ordinary running agent stays hidden");
-  assert.equal(b.hiddenActiveAgents, 1, "but the board knows it exists");
+  assert.deepEqual([b.agents.total, b.agents.shown, b.agents.hidden], [2, 1, 1], "but the board counts it: project total 2, one shown, one in a hidden lane");
   assert.equal(lane(b, "_nolane").active[0].agentId, "loose");
   assert.equal(b.totals.blocked, 2);
 });
@@ -75,14 +75,14 @@ test("M5: a missing, stale or failed feed never claims nothing; the two feeds ar
   const down = feedStatus({ scheduler: { loadedAt: null, failed: true, loading: false }, proposals: ok }, now);
   assert.equal(down.partial, true);
   assert.deepEqual(down.known, { active: false, blocked: false, coming: false });
-  assert.match(down.problems.join(" "), /counts are partial/);
+  assert.match(down.problems.join(" "), /Active and Blocked counts may be incomplete/);
   const noProposals = feedStatus({ scheduler: ok, proposals: { loadedAt: null, failed: true } }, now);
   assert.deepEqual(noProposals.known, { active: true, blocked: true, coming: false });
-  assert.match(noProposals.problems.join(" "), /Proposals could not load/);
+  assert.match(noProposals.problems.join(" "), /proposals couldn't load/);
   const stalled = feedStatus({ scheduler: { loadedAt: now - STALE_MS - 1000, failed: false, loading: false }, proposals: ok }, now);
   assert.equal(stalled.known.active, false);
-  assert.match(stalled.problems.join(" "), /not completing/);
-  assert.match(stalled.problems.join(" "), /last loaded 2m ago/);
+  assert.match(stalled.problems.join(" "), /Couldn't refresh\. Showing the last available work data\./);
+  assert.doesNotMatch(stalled.problems.join(" "), /out of date|loaded/, "never out of date beside a loaded time");
   const first = feedStatus({ scheduler: { loadedAt: null, failed: false, loading: true }, proposals: ok }, now);
   assert.equal(first.waiting, true);
 });

@@ -352,9 +352,10 @@ function useTimelineScheduler(projectId: string) {
         if (current && at === revision) setState(previous => ({ ...previous, error: true, loading: false }));
       }
     };
-    void load();
+    const onReturn = dedupedLoader(load);
+    onReturn();
     const timer = window.setInterval(load, 30_000);
-    const stopListening = listenTabReturn(dedupedLoader(load));
+    const stopListening = listenTabReturn(onReturn);
     return () => { current = false; window.clearInterval(timer); stopListening(); };
   }, [projectId, attempt]);
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
