@@ -302,7 +302,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, canOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onOpenExploringLane, canOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -330,6 +330,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   work: SchedulerWork | null;
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
+  onOpenExploringLane?: (projectId: string, laneId: string) => void;
   canOpenLane?: (projectId: string, laneId: string) => boolean;
   onClassic: () => void;
   onCockpit?: () => void;
@@ -379,7 +380,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
-    awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} canOpenLane={canOpenLane} />;
+    awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} onOpenExploringLane={onOpenExploringLane} canOpenLane={canOpenLane} />;
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();

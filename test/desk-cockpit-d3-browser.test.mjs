@@ -68,7 +68,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     // A lone card opens itself while the other rows are still loading, so fold state is read, not assumed.
     const head = needs.getByRole("button", { name: "Which review goes first?" });
     await head.waitFor();
-    await needs.getByRole("heading", { level: 2, name: "Needs you this project 6" }).waitFor();
+    await needs.getByRole("heading", { level: 2, name: "Needs you 6" }).waitFor();
     if (await head.getAttribute("aria-expanded") !== "true") await head.click();
     await option.waitFor();
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
@@ -97,11 +97,11 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.equal(await hitsError.count(), 0);
     await option.click();
     await needs.getByRole("alert").filter({ hasText: "Recipient offline" }).waitFor();
-    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you this project 6" }).count(), 1);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 6" }).count(), 1);
     await option.click();
     // The answered decision leaves the list; the other five Needs-you cards (attention, blocked) keep the section open.
     await needs.locator('[data-need-id="d3"]').waitFor({ state: "detached" });
-    await needs.getByRole("heading", { level: 2, name: "Needs you this project 5" }).waitFor();
+    await needs.getByRole("heading", { level: 2, name: "Needs you 5" }).waitFor();
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
     assert.deepEqual(answers, [[{ id: "d3", choice: "alt:1" }], [{ id: "d3", choice: "alt:1" }]]);
     const main = await page.getByTestId("boring-main").boundingBox();
@@ -113,7 +113,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.equal(await toggle.getAttribute("aria-expanded"), "false");
     assert.equal(await needs.count(), 0);
     await toggle.click();
-    await needs.getByRole("heading", { level: 2, name: "Needs you this project 5" }).waitFor();
+    await needs.getByRole("heading", { level: 2, name: "Needs you 5" }).waitFor();
     assert.equal(await needs.locator('[data-need-id="d3"]').count(), 0);
     const narrowMain = await page.getByTestId("boring-main").boundingBox();
     const narrowStack = await stack.boundingBox();
@@ -133,7 +133,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     assert.equal(await needs.getByRole("listitem").count(), 10);
     assert.equal(await needs.locator("li.shell-v2-right-decision:not(.shell-v2-right-need)").count(), 5);
     // 11 decisions + 5 attention cards.
-    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you this project 16", exact: true }).count(), 1);
+    assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 16", exact: true }).count(), 1);
     for (const alert of alerts) assert.equal(await needs.getByText(alert.ask).count(), 0);
     await needs.getByRole("heading", { name: action.ask }).waitFor();
     await needs.getByRole("heading", { name: proposal.ask }).waitFor();

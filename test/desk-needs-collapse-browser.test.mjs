@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-// Needs you folds away with nothing to act on: 0 asks is a chip, never an empty column or "All clear" while asks exist.
+// One Needs-you (rail only): 0 asks folds it away; asks elsewhere count in the one number and point to the Decision Desk. No middle column, no chip.
 // ?calm=1 is the demo cast without anyone asking for the owner, so the 0-ask state is real.
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 const ask = (id, squad = "vibesquad") => ({ id, squad, lane: "desk", ask: `Ask ${id}`, kind: "yesno", decides: "Sets things.", lean: "Yes", alts: ["Yes", "No"], ts: Date.now() });
 const COCKPIT = "/?demo=1&riff=1&calm=1&team=vibesquad";
-const WORKSPACE = COCKPIT + "&focus=needs-you";
+const DESK = COCKPIT + "&view=decisions";
 
 async function visit(t, items, path, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
@@ -23,93 +23,60 @@ async function visit(t, items, path, body) {
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
-    await page.getByTestId("shell-v2-needs-chip").first().waitFor();
+    await page.getByTestId("shell-v2-right-stack").waitFor();
     await body(page);
   });
 }
-const chipCount = page => page.getByTestId("needs-chip-count").first().innerText();
-const centreWidth = async page => (await page.locator(".shell-v2-center").boundingBox()).width;
+const railCount = page => page.getByTestId("shell-v2-right-stack").locator(".shell-v2-right-count").first().innerText();
 
-test("0 asks: no Needs-you column or section, a chip reading 0, a wider centre", { skip, timeout: 90_000 }, async t => {
-  let withAsks;
-  await visit(t, [ask("a1"), ask("a2")], WORKSPACE, async page => { withAsks = await centreWidth(page); });
-  await visit(t, [], WORKSPACE, async page => {
-    assert.equal(await chipCount(page), "0");
-    assert.equal(await page.getByTestId("shell-v2-needs-chip").first().getAttribute("data-empty"), "true");
-    assert.equal(await page.getByTestId("shell-v2-workspace").getAttribute("data-no-needs"), "true");
-    assert.equal(await page.locator("#shell-v2-attention-title").isVisible(), false, "the Needs-you column title is gone");
-    assert.equal(await page.getByText("All clear").first().isVisible().catch(() => false), false);
-    assert.ok(await centreWidth(page) > withAsks + 100, "the centre takes the column's width");
-  });
+test("0 asks: no Needs-you column or chip; the rail lists nothing; the centre keeps the width", { skip, timeout: 90_000 }, async t => {
   await visit(t, [], COCKPIT, async page => {
     const stack = page.getByTestId("shell-v2-right-stack");
-    assert.equal(await chipCount(page), "0");
-    assert.equal(await page.getByTestId("shell-v2-needs-chip").first().getAttribute("data-empty"), "true");
-    assert.equal(await stack.getByRole("region", { name: "Needs you" }).count(), 0, "no Needs-you section in the rail");
-    assert.equal(await page.getByText("No open decisions.").count(), 0);
-    assert.equal(await page.getByText("Send 0 answers").count(), 0);
-  });
-});
-
-test("asks hidden by the project filter count on the chip and never read All clear", { skip, timeout: 90_000 }, async t => {
-  const other = [ask("h1", "studio"), ask("h2", "studio")];
-  await visit(t, other, WORKSPACE, async page => {
-    // The owner's filter hides the project the asks are in (pills live behind More).
-    assert.equal(await chipCount(page), "2");
-    const more = page.getByTestId("workspace-needs-more");
-    await more.getByRole("button", { name: "More" }).click();
-    await more.getByTestId("boring-decision-pill-studio").click();
-    const chip = page.getByTestId("shell-v2-needs-chip").first();
-    await page.waitForFunction(() => document.querySelector('[data-testid="needs-chip-count"]')?.textContent === "0");
-    assert.match(await chip.innerText(), /\+2 hidden/);
-    assert.equal(await chip.evaluate(el => el.tagName), "BUTTON", "the chip is the way in to the hidden asks");
-    assert.equal(await page.getByText("All clear").first().isVisible().catch(() => false), false);
-    await chip.click();
-    await page.getByText("Ask h1").first().waitFor();
-    assert.equal(await chipCount(page), "2");
-  });
-  await visit(t, other, COCKPIT, async page => {
-    const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
-    await needs.getByText("Ask h1").waitFor();
-    assert.equal(await chipCount(page), "2", "the chip and the panel read the same number");
+    assert.equal(await stack.getByRole("region", { name: "Needs you" }).getByRole("listitem").count(), 0, "nothing listed in the rail");
+    assert.equal(await stack.locator(".shell-v2-right-count").count(), 0, "no count at 0");
+    assert.equal((await page.getByTestId("needs-chip-count").first().innerText()).trim(), "0", "the header count is the same one number");
+    assert.equal(await page.locator("#shell-v2-attention-title").count(), 0, "no Needs-you column");
     assert.equal(await page.getByText("All clear").count(), 0);
+    assert.equal(await page.getByText("Send 0 answers").count(), 0);
   });
 });
 
-test("1+ asks: only the cards are on screen, with More closed", { skip, timeout: 90_000 }, async t => {
-  const items = [ask("a1"), ask("a2")];
-  const quiet = async (page, root) => {
-    for (const id of ["boring-decision-pills", "boring-decision-strip", "boring-recent-done", "boring-decision-bar", "boring-decision-summary"]) {
-      assert.equal(await root.getByTestId(id).count(), 0, `${id} stays behind More`);
-    }
-    assert.equal(await page.getByText("Send 0 answers").count(), 0);
-  };
-  await visit(t, items, WORKSPACE, async page => {
-    assert.equal(await chipCount(page), "2");
-    await page.getByText("Ask a1").first().waitFor();
-    await page.getByText("Ask a2").first().waitFor();
-    await quiet(page, page.getByTestId("shell-v2-workspace"));
-    assert.equal(await page.getByTestId("workspace-needs-more").getByRole("button", { name: "More" }).getAttribute("aria-expanded"), "false");
+test("asks in another project count in the one number and point to the Decision Desk; never hidden by filter", { skip, timeout: 90_000 }, async t => {
+  const other = [ask("h1", "studio"), ask("h2", "studio")];
+  await visit(t, [ask("a1"), ...other], COCKPIT, async page => {
+    const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
+    await needs.getByText("Ask a1").waitFor();
+    assert.equal((await railCount(page)).trim(), "3", "the Decide total");
+    assert.match(await needs.getByTestId("needs-you-elsewhere").innerText(), /^2 more in other lanes\/projects → Decision Desk$/);
+    assert.equal(await page.getByText(/hidden by filter|\+\d+ hidden/).count(), 0);
+    assert.equal(await page.getByText("All clear").count(), 0);
+    await needs.getByTestId("needs-you-elsewhere").getByRole("link").click();
+    await page.getByText("Ask h1").first().waitFor();
   });
-  await visit(t, items, COCKPIT, async page => {
+});
+
+test("1+ asks: only the cards are on screen in the rail, with More closed", { skip, timeout: 90_000 }, async t => {
+  await visit(t, [ask("a1"), ask("a2")], COCKPIT, async page => {
     const stack = page.getByTestId("shell-v2-right-stack");
     assert.equal(await stack.getByRole("region", { name: "Needs you" }).getByRole("listitem").count(), 2);
-    await quiet(page, stack);
+    for (const id of ["boring-decision-pills", "boring-decision-strip", "boring-recent-done", "boring-decision-bar", "boring-decision-summary"]) {
+      assert.equal(await stack.getByTestId(id).count(), 0, `${id} stays behind More`);
+    }
+    assert.equal(await page.getByText("Send 0 answers").count(), 0);
   });
 });
 
-test("the batch box shows only once an answer is queued", { skip, timeout: 90_000 }, async t => {
-  await visit(t, [ask("a1"), ask("a2")], WORKSPACE, async page => {
+test("the batch box shows only once an answer is queued (Decision Desk page)", { skip, timeout: 90_000 }, async t => {
+  await visit(t, [ask("a1"), ask("a2")], DESK, async page => {
     const bar = page.getByTestId("boring-decision-bar");
     assert.equal(await bar.count(), 0);
-    const card = page.getByTestId("shell-v2-workspace").getByRole("button", { name: "Yes", exact: true }).first();
-    await card.click();
+    await page.getByTestId("shell-v2-workspace").getByRole("button", { name: "Yes", exact: true }).first().click();
     await bar.waitFor();
     assert.match(await bar.innerText(), /Send 1 answer/);
   });
 });
 
-test("More holds the filters, Live status and Done recently", { skip, timeout: 90_000 }, async t => {
+test("More holds the filters, Live status and Done recently (they moved to the Decision Desk page; the rail keeps its own More)", { skip, timeout: 90_000 }, async t => {
   const holds = async (more, button) => {
     await button.click();
     assert.equal(await button.getAttribute("aria-expanded"), "true");
@@ -118,7 +85,7 @@ test("More holds the filters, Live status and Done recently", { skip, timeout: 9
     }
     // Standing waivers render only outside demo mode (their server route is not stubbed here); the cards instance never owns them.
   };
-  await visit(t, [ask("a1"), ask("a2")], WORKSPACE, async page => {
+  await visit(t, [ask("a1"), ask("a2")], DESK, async page => {
     const more = page.getByTestId("workspace-needs-more");
     await holds(more, more.getByRole("button", { name: "More" }));
   });

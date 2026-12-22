@@ -47,7 +47,7 @@ import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
-import { cockpitTrack, slotStateLabel, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
+import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
 import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
@@ -1410,12 +1410,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     openShellLane(projectId, laneId);
   };
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
-  // The Needs-you column earns its width only with asks: none (counting ones the project filter hides) collapses it to a chip.
-  const openAll = DecisionDesk.useOpenDecisions();
-  const asks = {
-    count: attentionRows.filter(({ item }) => isCountedAttention(item)).length + decisionScope.visibleItems.length + decisionScope.waitingProposals,
-    hidden: Math.max(0, openAll.length - decisionScope.visibleItems.length) + Math.max(0, decisionScope.totalProposals - decisionScope.waitingProposals),
-  };
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
@@ -1431,21 +1425,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     </div>
   );
   const wrapWorkspace = (content: ReactNode) => (
-    <DecisionDesk.DecisionDeskWorkspace active={workspace} asks={asks} onShowHidden={() => decisionScope.updateOverrides(applyAllPreset(decisionScope.pills.all))}
-      attention={!opening && (mode === "decisions" || (workspace && mode === "chat")) ? decisionDesk
-        : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
-      centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
-      selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        stateLabel={selectedWork ? slotStateLabel(schedulerFeed.status, shellProject?.id ?? null, selectedWork.workId) : undefined}
-        canOpen={selectedWork ? canOpenShellLane(selectedWork.project, selectedWork.lane)
-          : exploration ? canOpenShellLane(exploration.projectId, exploration.laneId) : true}
-        laneCard={validExploration && selectedLane ? selectedLane : null}
-        project={selectedWork ? shellProjectLabel(selectedWork.project) : validExploration && exploration ? shellProjectLabel(exploration.projectId) : ""}
-        lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : validExploration && exploration ? shellLaneName(exploration.projectId, exploration.laneId) : ""}
-        onOpenLane={() => {
-          if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane);
-          else if (validExploration && exploration) openSelectedLane(exploration.projectId, exploration.laneId);
-        }} />}>
+    <DecisionDesk.DecisionDeskWorkspace active={workspace} deskPage={mode === "decisions"}
+      attention={!opening && (mode === "decisions" || (workspace && mode === "chat")) && (mode === "decisions" || !workspace) ? decisionDesk : null}
+      centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}>
       {content}
     </DecisionDesk.DecisionDeskWorkspace>
   );
@@ -1461,10 +1443,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const exposure = bannerItems.find(banner => isValidElement<{ className?: string }>(banner)
     && banner.props.className === "exposed-network-banner");
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
-  // data-rail-wide: below 1600px a non-cockpit page still stacks the rail under the page (B22a's beside-the-page CSS, unit-bor-b22a-one-rail, is not on this branch),
-  // so a wide hook there opened every panel in the 42dvh bottom row and pushed the composer off-screen at 1280x720. Only the cockpit asks for the 1091px rail.
+  // data-rail-wide: Shell v2 lane/worker pages put the rail beside the page from 1091px (22% wide); Classic and phone keep the stacked rail.
   return (
-    <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 && cockpit ? "1091" : undefined} data-cockpit={cockpit || undefined}>
+    <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 ? "1091" : undefined} data-cockpit={cockpit || undefined}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
       {!cockpit && <BoringStationBar selection={sel} crumbs={crumbs}
         projectCrumb={!opening && !!selView && (mode === "project" || mode === "chat" || mode === "usage")}
@@ -1521,7 +1502,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           setShellCardId(undefined);
           focusClassic.current = true;
           setShell("classic");
-        }} onOpenLane={openShellLane} canOpenLane={canOpenShellLane} />}
+        }} onOpenLane={openShellLane} onOpenExploringLane={openSelectedLane} canOpenLane={canOpenShellLane} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (
         <dialog ref={returnDialog} className="boring-return-overlay" role="dialog" aria-modal="true"

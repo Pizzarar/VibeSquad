@@ -73,7 +73,7 @@ test("Done recently ignores malformed log payloads and renders valid entries", {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const entry = { type: "done", text: "UX audit verified", ts: "2026-12-19T22:00:00Z", agent: "worker" };
     const { page } = await openPage({
-      url: baseUrl + "/?focus=1",
+      url: baseUrl + "/?view=decisions&focus=1", // Done recently lives on the Decision Desk page only (one-needs-you)
       initScript: live + 'localStorage.setItem("vs.firstRunDone", "1");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: { ...TEAMS_REGISTRY, teams: [
@@ -84,7 +84,8 @@ test("Done recently ignores malformed log payloads and renders valid entries", {
       ],
     });
     const done = page.getByTestId("boring-recent-done-toggle");
-    // With 0 asks the Needs-you column is folded away (hidden), so the list is read from the DOM, not clicked on screen.
+    // Done recently lives under More on the Decision Desk page. With 0 asks the column may be folded away, so the list is read from the DOM.
+    await page.getByTestId("workspace-needs-more").getByRole("button", { name: "More" }).evaluate(button => button.click());
     await done.waitFor({ state: "attached" });
     await done.evaluate(button => button.click());
     await page.getByText(entry.text, { exact: true }).waitFor({ state: "attached" });

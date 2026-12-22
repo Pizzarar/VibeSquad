@@ -147,7 +147,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     await olderRow.getByTestId("decision-card-pin").waitFor();
 
     // B6: the Direction tab is gone from the cockpit; the queue lives on as Needs you cards, and the Decision Desk
-    // stays reachable by URL (the rail's "All projects" is an in-rail scope switch).
+    // stays reachable by URL (the rail has no scope switch).
     assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab in the cockpit strip");
     assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button in the cockpit header");
     const railCount = async n => needs.locator(".shell-v2-right-count").getByText(String(n), { exact: true }).waitFor();
@@ -155,9 +155,9 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     const usagePanel = page.getByTestId("shell-v2-station-panel").and(page.getByRole("region", { name: "Usage", exact: true }));
     await usagePanel.waitFor();
     assert.equal(await page.locator(".shell-v2-project-rail").getByRole("link", { name: /^Decide/ }).count(), 0, "no Decide link in the cockpit rail");
-    // C3: "All projects" is a scope switch inside the rail; the classic all-projects desk is reached by its own URL.
-    await needs.getByRole("button", { name: "All projects" }).click();
-    assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "All projects stays in the cockpit");
+    // The rail has no scope switch (one Needs you); the classic all-projects desk is reached by its own URL.
+    assert.equal(await needs.getByRole("button", { name: "All projects" }).count(), 0, "no All projects control in the rail");
+    assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "the cockpit stays the cockpit");
     const cockpitUrl = page.url();
     await page.goto(new URL("?view=decisions", cockpitUrl).href);
     const panel = page.getByTestId("boring-decision-desk");
@@ -282,9 +282,11 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     await page.reload();
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
     assert.equal(await stack.count(), 0);
-    await railCount(1);
+    // One number: the rail count is the portfolio Decide total, so the other project's ask counts and shows only as the elsewhere line.
+    await railCount(2);
     await needs.getByText(independent.ask).waitFor();
     assert.equal(await needs.getByText(otherProject.ask).count(), 0);
+    assert.match(await needs.getByTestId("needs-you-elsewhere").innerText(), /^1 more in other lanes\/projects → Decision Desk$/);
     // Only chat and live agent attention remain in this project and the portfolio.
     openLogs.length = 0;
     entries.push(row(decision("Chat-only choice", "Try it", "Hold it"), entries.length));

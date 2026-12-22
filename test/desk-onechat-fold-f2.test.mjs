@@ -59,7 +59,7 @@ test("permission answer and deny note: chips in One Chat; old boxes without the 
     return { server: p.httpServer, baseUrl: `http://127.0.0.1:${p.httpServer.address().port}` };
   };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
-    const wide = { width: 1920, height: 1080 }, narrow = { width: 1440, height: 900 };
+    const wide = { width: 1920, height: 1080 }, narrow = { width: 1000, height: 900 };
     const open = async ({ shell = "v2", theme = "dark", flags = {}, viewport = wide, perm = TOOL } = {}) => {
       const { page, context } = await openPage({
         url: `${baseUrl}/?demo=1&view=home`,

@@ -8,7 +8,7 @@ export const CENTER_MIN = 360;
 export const TRACK_MIN = 218;
 export const CHAT_MIN = 260;
 export const CHAT_FRACTION = 0.22;
-export const CHAT_KEY = "vs.cockpitChatWidth"; // pre-existing key: a width saved before L1 still applies
+export const CHAT_KEY = "vs.cockpitChatWidth.v2"; // versioned: a narrow width saved under the old key must not defeat the 22% default
 export const TRACK_KEY = "vs.desk.cols.track";
 
 export type ColumnPrefs = { track: number | null; chat: number | null };

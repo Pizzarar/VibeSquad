@@ -114,10 +114,10 @@ run("fold ON (default): lane and card asks are drafted with unchanged text, noth
   cleanupShotsDir(shots);
 });
 
-run("fold ON: an existing draft is kept, and a folded right stack opens beside a lane chat", async (session) => {
+run("fold ON: an existing draft is kept, and the right stack is open beside a lane chat", async (session) => {
   const ui = await open(session, { agentId: "rn-catalog-buddy", draft: "Half a thought" });
   await ui.page.locator(".shell-v2-center footer.composer textarea").first().waitFor();
-  assert.equal(await ui.box.count(), 0, "the One Chat starts folded at 1440 beside a lane chat");
+  assert.equal(await ui.box.count(), 1, "the One Chat is open at 1440 beside a lane chat (the rail is wide from 1091px)");
   await ui.bind("Catalog Buddy", "Catalog Buddy");
   await ui.input.fill("Pause for now.");
   await ui.input.press("Enter");

@@ -37,23 +37,23 @@ const inViewport = (page, locator) => locator.evaluate(el => {
   return { visible: r.height > 4 && r.top >= 0 && r.bottom <= innerHeight + 1, covered: !(top === el || el.contains(top) || top?.contains(el)), r: { top: r.top, bottom: r.bottom, h: r.height } };
 });
 
-test("All projects stays in the cockpit: same rail list, no Decide or Direction surface", { skip, timeout: 120_000 }, async t => {
+test("Other projects' asks are one line that points to the Decision Desk; the rail count is the Decide total", { skip, timeout: 120_000 }, async t => {
   await visit(t, { items: [ask("a1"), ask("o1", "studio"), ask("o2", "studio")] }, async page => {
     const rail = page.getByTestId("shell-v2-right-stack");
     const needs = rail.getByRole("region", { name: "Needs you" });
     await needs.locator('[data-need-id="a1"]').waitFor();
-    assert.equal(await needs.locator('[data-need-id="o1"]').count(), 0, "this project only before the switch");
-    const before = page.url();
-    await needs.getByRole("button", { name: "All projects" }).click();
-    await needs.locator('[data-need-id="o1"]').waitFor();
-    assert.equal(page.url(), before, "the URL does not change");
-    assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "no classic Decision Desk");
+    assert.equal(await needs.locator('[data-need-id="o1"]').count(), 0, "this project only is listed; no scope switch");
+    assert.equal(await needs.getByRole("button", { name: "All projects" }).count(), 0, "no All projects control");
+    assert.equal(await needs.getByText(/This project only|hidden by filter/).count(), 0);
+    assert.equal((await needs.locator(".shell-v2-right-count").innerText()).trim(), "3", "the Decide total");
+    const elsewhere = needs.getByTestId("needs-you-elsewhere");
+    assert.match(await elsewhere.innerText(), /^2 more in other lanes\/projects → Decision Desk$/);
     assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button");
     assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab");
-    assert.equal(await page.getByText(/Direction queue/).count(), 0, "no Direction queue count");
-    assert.equal(await needs.getByRole("button", { name: "All projects" }).getAttribute("aria-pressed"), "true");
-    assert.equal(await page.getByTestId("shell-v2-right-stack").count(), 1, "still in the cockpit");
     await shot(page, "all-projects-1440x900-dark");
+    await elsewhere.getByRole("link").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    assert.equal(await page.getByTestId("shell-v2-right-stack").count(), 1, "the rail stays beside the Decision Desk");
   });
 });
 

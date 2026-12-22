@@ -12,7 +12,7 @@ import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { cockpitNeeds, CockpitNeedsContext, RAIL_REVEAL_EVENT, type CockpitNeedCard, type RailReveal } from "./shellV2CockpitNeeds";
 import { NEEDS_CHIP_OPEN_EVENT, publishNeedsChip } from "./shellV2NeedsChip";
 import { ApprovalDialog } from "./ShellV2PromiseTrack";
-import { publishRailNeeds } from "./shellV2AttentionCounts";
+import { publishRailNeeds, usePublishedAttention } from "./shellV2AttentionCounts";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
@@ -476,14 +476,19 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const openChatOffers = needsCards.filter(card => card.offer).map(card => card.offer!);
   const decisions = needsCards.filter(card => card.decision).map(card => card.decision!);
   const otherCards = needsCards.filter(card => !card.offer && !card.decision);
-  const decisionCount = needsCards.length;
+  const listed = needsCards.length;
+  // One number: the Decide badge's (every surface shows the published portfolio total). The rail lists this project's rows
+  // and says how many more wait in other lanes and projects; the two always add up to the badge.
+  const published = usePublishedAttention();
+  const decisionCount = canDecide && published ? Math.max(listed, published.total) : listed;
+  const moreElsewhere = decisionCount - listed;
   const extraTip = otherCards.length ? ` plus ${otherCards.length} more Needs you row${otherCards.length === 1 ? "" : "s"} (attention, blocked, proposals)` : "";
   const showNeeds = needsOpen ?? (decisionCount > 0 || !!sweepResult || !!catchUpResult);
   // Cockpit: no asks anywhere means no Needs-you column, only the header chip.
   const collapsed = cockpit === true && decisionCount === 0 && !refreshError && !zeroOpen && !sweepResult && !catchUpResult; // an owner action's outcome outlives its row, so the column stays until it is closed
   useEffect(() => {
     if (!cockpit || !canDecide) return publishNeedsChip(null);
-    publishNeedsChip({ count: decisionCount, hidden: scopeAll ? 0 : hiddenAsks });
+    publishNeedsChip({ count: decisionCount, hidden: 0 });
   });
   useEffect(() => () => publishNeedsChip(null), []);
   // The header Decide count (non-cockpit pages and the C1 link) reads the same number as this list.
@@ -493,7 +498,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     return () => publishRailNeeds(null);
   }, [canDecide, projectId, decisionCount]);
   useEffect(() => {
-    const open = () => { setExpanded(true); setNeedsOpen(true); if (hiddenAsks > 0) setAllScope(true); if (decisionCount === 0 && hiddenAsks === 0) { setZeroOpen(true); setMoreOpen(true); }
+    const open = () => { setExpanded(true); setNeedsOpen(true); if (decisionCount === 0 && hiddenAsks === 0) { setZeroOpen(true); setMoreOpen(true); }
       // The chip revealed the rail: focus lands on the Needs you header (the keyboard owner is not left on a button that has just moved the view).
       requestAnimationFrame(() => requestAnimationFrame(() => {
         stack.current?.querySelector<HTMLElement>('section[aria-label="Needs you"] .shell-v2-right-disclosure')?.focus({ preventScroll: true });
@@ -534,7 +539,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   useLayoutEffect(() => {
     const host = stack.current?.parentElement;
     const cockpit = host?.classList.contains("shell-v2-cockpit-grid") || host?.dataset.railWide === "1091";
-    const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1600px)");
+    const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1091px)");
     const update = () => setWide(media.matches);
     update();
     media.addEventListener("change", update);
@@ -617,37 +622,31 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           <header>
             <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
               aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you <span className="shell-v2-right-scope">{projectId && !scopeAll ? "this project" : "all projects"}</span>{decisionCount > 0 && <span className="shell-v2-right-count" title={hubFallback ? "Logged decisions for this project" + extraTip + ". This project has no Overlord, so open asks in the hub chat shown here are not counted. The Decide screen counts all projects, plus agent alerts." : projectId ? "Open asks in this project's Overlord chat plus logged decisions for this project" + extraTip + ". The Decide screen counts all projects, plus agent alerts." : "Open asks in the hub Overlord's chat plus logged decisions from all projects" + extraTip + ". The Decide screen also counts agent alerts."}>{decisionCount}</span>}
+              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you{decisionCount > 0 && <span className="shell-v2-right-count" title={"The portfolio Decide total: " + listed + " listed here" + extraTip + (moreElsewhere > 0 ? ", plus " + moreElsewhere + " more in other lanes and projects (see the Decision Desk link below)" : "") + "." + (hubFallback ? " This project has no Overlord, so open asks in the hub chat shown here are not counted." : "")}>{decisionCount}</span>}
             </button></h2>
             {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
               onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}
-            {cockpit && projectId !== null && hiddenAsks > 0 && !scopeAll && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-show-all-projects"
-              onClick={() => setAllScope(true)}>+{hiddenAsks} in other projects</button>}
-            {scopeAll && allScope && projectCards.length > 0 && <button type="button" className="shell-v2-right-expand" onClick={() => setAllScope(false)}>This project only</button>}
             {cockpit && more && showNeeds && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-more-toggle" aria-expanded={moreOpen}
               aria-controls={`${needsId}-more`} onClick={() => setMoreOpen(value => !value)}>More</button>}
-            {cockpit
-              // Cockpit: "All projects" is a scope switch on this same list (rows answer in place), never a way out to the classic Decision Desk.
-              ? <button type="button" className="shell-v2-right-expand" data-testid="needs-you-all-projects" aria-pressed={scopeAll}
-                onClick={() => { setAllScope(true); setNeedsOpen(true); }}>All projects</button>
-              : <a href="?view=decisions" onClick={decideClick(onDecide)}>All projects</a>}
           </header>
           {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
           <div id={needsId} ref={listBody} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
             {sweepResult && <SweepResultCard result={sweepResult} headingRef={resultHeading} onClose={() => setSweepResult(null)} />}
             {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={resultHeading} onClose={() => setCatchUpResult(null)} />}
             {decisionCount > 0 ? <>
-              <ul aria-label="Open decisions">
-                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={decisionCount === 1} reveal={reveal}>
+              {listed > 0 && <ul aria-label="Open decisions">
+                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={listed === 1} reveal={reveal}>
                   <ChatDecisionContext.Provider value={{ hasHeader: true }}>
                     <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
                   </ChatDecisionContext.Provider>
                 </RailChatDecision>)}
-                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} chatReady={chatReady} onDecide={onDecide} results={ownerResults} />)}
+                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={listed === 1} reveal={reveal} chatReady={chatReady} onDecide={onDecide} results={ownerResults} />)}
                 {otherCards.map(card => <NeedCard key={card.id} card={card} reveal={reveal}
                   onOpen={openExtraNeed} onAttention={openAttention} onLane={openNeedLane && projectId ? laneId => openNeedLane(projectId, laneId) : undefined}
                   onApprove={proposal && card.kind === "proposal" ? () => setApproving(true) : undefined} />)}
-              </ul>
+              </ul>}
+              {moreElsewhere > 0 && <p className="shell-v2-right-elsewhere" data-testid="needs-you-elsewhere">
+                <a href="?view=decisions" onClick={decideClick(onDecide)}>{moreElsewhere} more in other lanes/projects → Decision Desk</a></p>}
               {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>

@@ -47,41 +47,47 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
         if (width < 768) {
           assert.equal(await workspace.count(), 0);
         } else {
-          const selected = id("shell-v2-selected-card");
-          await selected.waitFor();
-          assert.equal(await selected.getAttribute("data-work-id"), "alpha");
-          assert.equal((await selected.locator(".shell-v2-card-state").innerText()).trim().toLowerCase(), "queued for build"); // desk108 M4: a scheduler-only active row (no running agent) is not "building"
+          // One Needs-you: no Selected-card column. The picked slot expands inline on the track.
+          assert.equal(await id("shell-v2-selected-card").count(), 0);
+          assert.equal(await alpha.getAttribute("aria-expanded"), "true");
+          const alphaRow = id("shell-v2-track-row-alpha").or(alpha.locator("xpath=ancestor::li[1]"));
+          assert.equal((await alphaRow.locator(".shell-v2-slot-chip").innerText()).trim().toLowerCase(), "queued for build"); // desk108 M4: a scheduler-only active row (no running agent) is not "building"
           assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 0);
-          assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 0);
-          assert.equal(await selected.getByRole("button", { name: "Keep", exact: true }).isDisabled(), true);
-          assert.equal(await selected.getByRole("button", { name: "Reject", exact: true }).isDisabled(), true);
-          await id("shell-v2-promise-slot").filter({ hasText: "Review the first pass" }).click();
-          assert.equal(await selected.getAttribute("data-work-id"), "beta");
-          await selected.getByRole("button", { name: "Open lane" }).click();
+          assert.equal(await alphaRow.locator('[data-weird-slot="stamp"]').count(), 0);
+          const beta = id("shell-v2-promise-slot").filter({ hasText: "Review the first pass" });
+          await beta.click();
+          assert.equal(await beta.getAttribute("aria-expanded"), "true");
+          assert.equal(await alpha.getAttribute("aria-expanded"), "false");
+          await id("shell-v2-slot-open").click();
           await id("boring-chat-column").waitFor();
-          await workspace.getByTestId("boring-decision-desk").waitFor();
-          assert.equal(await selected.getAttribute("data-work-id"), "beta");
+          assert.match(await id("shell-v2-selection").innerText(), /Review the first pass/);
           const bounds = await workspace.locator(":scope > *").evaluateAll(columns =>
             columns.map(column => ({ left: column.getBoundingClientRect().left, right: column.getBoundingClientRect().right })));
-          assert.equal(bounds.length, 3);
+          assert.equal(bounds.length, 1, "the workspace is the center column alone outside the Decision Desk page");
+          // Decision answers live on the Decision Desk page (and in the rail); open it for the batch box.
+          await id("boring-station-bar").getByRole("button", { name: /^Decide/ }).click();
+          await workspace.getByTestId("boring-decision-desk").waitFor();
+          const deskBounds = await workspace.locator(":scope > *").evaluateAll(columns =>
+            columns.map(column => ({ left: column.getBoundingClientRect().left, right: column.getBoundingClientRect().right })));
+          assert.equal(deskBounds.length, 2);
           // The batch box appears once an answer is queued.
           assert.equal(await id("boring-decision-send-btn").count(), 0);
           await workspace.getByTestId("boring-decision-desk").locator(".boring-decision-choice").first().click();
           const send = id("boring-decision-send-btn");
           await send.scrollIntoViewIfNeeded();
           const sendBounds = await send.boundingBox();
-          assert.ok(sendBounds.x >= bounds[0].left && sendBounds.x + sendBounds.width <= bounds[0].right);
+          assert.ok(sendBounds.x >= deskBounds[0].left && sendBounds.x + sendBounds.width <= deskBounds[0].right);
           assert.ok(await send.evaluate(button => button.scrollWidth <= button.clientWidth));
-          assert.ok(bounds[0].right < bounds[1].left && bounds[1].right < bounds[2].left && bounds[2].right <= width);
+          assert.ok(deskBounds[0].right <= deskBounds[1].left + 1 && deskBounds[1].right <= width, JSON.stringify({ deskBounds, width }));
         }
       }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
       if (screenshots) await page.screenshot({ path: join(screenshots, `workspace-${width}x${height}-${colorScheme}.png`), animations: "disabled" });
       if (width >= 768) {
-        await id("boring-station-bar").getByRole("button", { name: /^Decide/ }).click();
+        if (!(await workspace.getByTestId("boring-decision-desk").count())) await id("boring-station-bar").getByRole("button", { name: /^Decide/ }).click();
         await workspace.getByTestId("boring-decision-desk").waitFor();
         assert.match(await workspace.getByRole("region", { name: "Chat", exact: true }).innerText(), /Open a lane to chat/);
-        assert.equal(await id("shell-v2-selected-card").getAttribute("data-work-id"), "beta");
+        assert.match(await id("shell-v2-selection").innerText(), /Review the first pass/);
         await id("shell-v2-back-classic").click();
         assert.equal(await workspace.count(), 0);
         await id("boring-decisions-view").waitFor();
@@ -120,7 +126,8 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
         await page.keyboard.press("Control+j");
 
         const chat = page.getByTestId("shell-v2-workspace").getByRole("region", { name: "Chat", exact: true });
-        for (const action of ["perm-allow-btn", "perm-deny-btn", "perm-deny-msg-input"]) {
+        // The deny note is typed in One Chat (always open from 1091px up), so the card holds its chip, not a second input.
+        for (const action of ["perm-allow-btn", "perm-deny-btn", "perm-deny-note-chat"]) {
           const control = chat.getByTestId(action);
           await control.waitFor();
           const visibleRatio = await control.evaluate(element => new Promise(resolve => {
@@ -161,7 +168,7 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
   });
 });
 
-test("Shell v2 clicking a lane row on the Promise track fills the Selected card (idea-3147)", { timeout: 60_000, skip }, async t => {
+test("Shell v2 clicking a lane row on the Promise track expands inline with its inspector (idea-3147)", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
@@ -176,20 +183,20 @@ test("Shell v2 clicking a lane row on the Promise track fills the Selected card 
     });
     const row = page.getByTestId("shell-v2-live-lane").first();
     await row.waitFor();
-    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 1);
+    assert.equal(await page.getByTestId("shell-v2-live-lane-inspector").count(), 0);
     const toggle = row.locator(".shell-v2-slot-toggle");
     const name = await toggle.getAttribute("title");
     await toggle.click();
-    const card = page.getByTestId("shell-v2-selected-lane-card");
+    const card = page.getByTestId("shell-v2-live-lane-inspector");
     await card.waitFor();
-    assert.ok(name && (await card.innerText()).includes(name.split(" · ")[0]));
-    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 0);
+    assert.ok(name);
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
     await toggle.click();
-    await page.getByText("Select a card, proposal or lane on the Promise track.").waitFor();
+    await card.waitFor({ state: "detached" });
   });
 });
 
-for (const stageFixture of [false, true]) test(`Selected lane card prints the exact state of its Live track row${stageFixture ? " with Exploring proposal stages and no scheduled work" : ""} (idea-3147 W1 M1/R3-M1)`, { timeout: 60_000, skip }, async t => {
+for (const stageFixture of [false, true]) test(`An expanded Live track row keeps its own state and shows one inspector${stageFixture ? " with Exploring proposal stages and no scheduled work" : ""} (idea-3147 W1 M1/R3-M1)`, { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
@@ -214,11 +221,11 @@ for (const stageFixture of [false, true]) test(`Selected lane card prints the ex
       const row = rows.nth(i);
       const chip = (await row.locator(".shell-v2-slot-chip").innerText()).trim();
       await row.locator(".shell-v2-slot-toggle").click();
-      const state = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
-      assert.equal(state, chip, `row ${i}: track says "${chip}", Selected says "${state}"`);
-      if (stageFixture && /art|riffbot/i.test(await row.locator(".shell-v2-slot-title").innerText())) {
-        assert.equal((await page.getByTestId("shell-v2-selected-lane-stage").innerText()).trim(), "Exploring");
-      }
+      assert.equal(await page.getByTestId("shell-v2-live-lane-inspector").count(), 1, `row ${i}: one inline inspector`);
+      const inspectorText = (await page.getByTestId("shell-v2-live-lane-inspector").innerText()).trim();
+      assert.ok(inspectorText.includes(chip), `row ${i}: row chip says "${chip}", inspector says "${inspectorText}"`);
+      assert.equal((await row.locator(".shell-v2-slot-chip").innerText()).trim(), chip, `row ${i}: the chip is the same state before and after opening`);
+      assert.equal(await page.getByTestId("shell-v2-selected-lane-card").count(), 0);
       checked++;
       await row.locator(".shell-v2-slot-toggle").click();
     }
@@ -226,7 +233,7 @@ for (const stageFixture of [false, true]) test(`Selected lane card prints the ex
   });
 });
 
-test("Selected Exploring lane keeps its stage and Open lane opens that lane, not the Desk audit worker (idea-3147 W1 M2/m1)", { timeout: 60_000, skip }, async t => {
+test("Expanded Exploring lane keeps its stage and Open lane opens that lane, not the Desk audit worker (idea-3147 W1 M2/m1)", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
@@ -251,24 +258,24 @@ test("Selected Exploring lane keeps its stage and Open lane opens that lane, not
       const rowState = await row.getAttribute("data-state");
       seen.push(rowState);
       await row.click();
-      const text = (await page.getByTestId("shell-v2-selected-lane-card").locator(".shell-v2-card-state").innerText()).trim();
-      assert.equal(text, rowState, `exploring row ${i}: row says "${rowState}", Selected says "${text}"`);
+      const text = (await page.getByTestId("shell-v2-exploring-inspector").innerText()).trim();
+      assert.ok(text.startsWith(rowState), `exploring row ${i}: row says "${rowState}", inspector says "${text}"`);
       await row.click();
     }
     assert.ok(seen.includes("Running"), `fixture needs a running exploring lane, saw ${seen}`); // RiffBot-only-running: the row says Running
     const riff = page.locator(".shell-v2-exploring-card").filter({ hasText: /riffbot/i }).first();
     await riff.waitFor();
     await riff.click();
-    const card = page.getByTestId("shell-v2-selected-lane-card");
-    assert.equal((await card.getByTestId("shell-v2-selected-lane-stage").innerText()).trim(), "Exploring"); // stage is its own line, the state stays the row's
-    await card.getByRole("button", { name: "Open lane" }).click();
+    const card = page.getByTestId("shell-v2-exploring-inspector");
+    assert.match((await card.innerText()).trim(), /^\w+ · Exploring/); // the row's state, then the stage
+    await card.getByRole("link", { name: "Open lane" }).click();
     await page.getByTestId("boring-crumb-lane").waitFor();
     assert.match(await page.getByTestId("boring-agent-name").innerText(), /^RiffBot/);
     assert.doesNotMatch(await page.getByTestId("boring-agent-name").innerText(), /Audit/);
   });
 });
 
-test("Exploring row for a legacy inbox lane (no registry entry) is selectable and fills the card (idea-3147 W1 code-review M1)", { timeout: 60_000, skip }, async t => {
+test("Exploring row for a legacy inbox lane (no registry entry) is selectable and expands inline (idea-3147 W1 code-review M1)", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
@@ -288,17 +295,14 @@ test("Exploring row for a legacy inbox lane (no registry entry) is selectable an
     await row.waitFor();
     await row.click();
     assert.equal(await row.getAttribute("aria-pressed"), "true");
-    const card = page.getByTestId("shell-v2-selected-lane-card");
+    const card = page.getByTestId("shell-v2-exploring-inspector");
     await card.waitFor();
-    assert.equal(await page.getByText("Select a card, proposal or lane on the Promise track.").count(), 0);
-    // No conversation/pin/lane view behind this lane: Open lane is disabled and says why instead of doing nothing.
-    const open = card.getByRole("button", { name: "Open lane" });
-    assert.equal(await open.isDisabled(), true);
-    assert.match(await open.getAttribute("title"), /No conversation/);
+    // No conversation/pin/lane view behind this lane: the inspector offers no Open lane link rather than a dead one.
+    assert.equal(await card.getByRole("link", { name: "Open lane" }).count(), 0);
   });
 });
 
-test("a pending proposal replacing the Live rows drops the selected lane card (idea-3147 W1 code-review M2)", { timeout: 60_000, skip }, async t => {
+test("a pending proposal replacing the Live rows drops the open lane inspector (idea-3147 W1 code-review M2)", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let calls = 0;
     const pending = { laneId: "desk", authorizationState: "none", proposal: {
@@ -323,12 +327,11 @@ test("a pending proposal replacing the Live rows drops the selected lane card (i
     const rows = page.getByTestId("shell-v2-live-lane");
     await rows.first().waitFor();
     await rows.first().locator(".shell-v2-slot-toggle").click();
-    await page.getByTestId("shell-v2-selected-lane-card").waitFor();
+    await page.getByTestId("shell-v2-live-lane-inspector").waitFor();
     calls = 100; // later loads succeed
     await page.getByRole("button", { name: "Retry proposals" }).click();
     await page.getByTestId("shell-v2-promise-slot").first().waitFor();
     assert.equal(await rows.count(), 0);
-    assert.equal(await page.getByTestId("shell-v2-selected-lane-card").count(), 0);
-    await page.getByText("Select a card, proposal or lane on the Promise track.").waitFor();
+    assert.equal(await page.getByTestId("shell-v2-live-lane-inspector").count(), 0);
   });
 });
