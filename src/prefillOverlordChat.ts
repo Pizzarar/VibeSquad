@@ -13,18 +13,26 @@ export function focusAtEnd(box: HTMLTextAreaElement, len = box.value.length): vo
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
 export function focusOneChat(targetId?: string, flash = false, minLen = 0): void {
   const started = Date.now();
+  let focused = false;
   const tick = () => {
     // Only the docked One Chat counts, never an agent's own pane.
     const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
     const to = panel?.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId;
     const box = panel?.querySelector<HTMLTextAreaElement>(".composer textarea");
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
-    if (ready && box!.value.length < minLen && Date.now() - started < 1500) {
-      box!.focus({ preventScroll: true }); // take focus now so early keystrokes land; the caret waits for the commit
-      window.setTimeout(tick, 20);
+    if (ready && box) {
+      const waiting = box.value.length < minLen && Date.now() - started < 1500;
+      if (waiting) {
+        // Take focus once so early keystrokes land; the caret waits for the commit. Stop waiting if focus moved elsewhere.
+        if (!focused) { box.focus({ preventScroll: true }); focused = true; }
+        else if (document.activeElement !== box) return;
+        window.setTimeout(tick, 20);
+        return;
+      }
+      focusAtEnd(box);
+      if (flash && box.dataset) { box.dataset.parkFlash = "1"; window.setTimeout(() => { delete box.dataset.parkFlash; }, 900); }
       return;
     }
-    if (ready && box) { focusAtEnd(box); if (flash && box.dataset) { box.dataset.parkFlash = "1"; window.setTimeout(() => { delete box.dataset.parkFlash; }, 900); } return; }
     if (Date.now() - started < 1500) window.setTimeout(tick, 50);
   };
   tick();
@@ -34,8 +42,9 @@ export function focusOneChat(targetId?: string, flash = false, minLen = 0): void
 export function prefillOverlordChat(overlordId: string, context: string): void {
   const key = `${overlordId}:draft`;
   const draft = getDraft(key);
-  setDraft(key, draft.trim() ? `${draft}\n${context}` : context);
-  focusOneChat(overlordId);
+  const next = draft.trim() ? `${draft}\n${context}` : context;
+  setDraft(key, next);
+  focusOneChat(overlordId, false, next.length);
 }
 
 /** Empty "Park in Inbox": start an idea in the docked One Chat (`/idea ` in its draft, cursor there). False = no One Chat composer on screen. */

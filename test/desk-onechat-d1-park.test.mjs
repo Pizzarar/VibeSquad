@@ -16,7 +16,7 @@ registerHooks({
   },
 });
 const { draftIdeaInOneChat } = await import("../src/prefillOverlordChat.ts");
-const { focusAtEnd, IDEA_STUB } = await import("../src/prefillOverlordChat.ts");
+const { focusAtEnd, IDEA_STUB, prefillOverlordChat } = await import("../src/prefillOverlordChat.ts");
 const { getDraft, setDraft } = await import("../src/drafts.ts");
 
 // D1 (idea-3240): the duplicate "park an idea" box is gone from both agent headers; an empty Park drafts `/idea ` in One Chat, or is off with no One Chat.
@@ -25,7 +25,7 @@ const src = (f) => readFileSync(resolve(ROOT, "src", f), "utf8");
 
 function fakeDom({ withChat, visible = true, flash = false, value = "/idea " }) {
   const focused = [];
-  const box = { dataset: {}, value, sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, offsetParent: visible ? {} : null, focus: () => focused.push(true), getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
+  const box = { dataset: {}, value, sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, offsetParent: visible ? {} : null, focus: () => { focused.push(true); globalThis.document.activeElement = box; }, getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
   globalThis.__box = box;
   const panel = {
     querySelector: (sel) => (sel === ".composer textarea" ? box : sel === "[data-target-id]" ? { dataset: { targetId: "ovl-1" } } : null),
@@ -121,6 +121,18 @@ test("One Chat caret waits for React to commit the value (box starts empty, fill
   await new Promise((r) => setTimeout(r, 120));
   assert.deepEqual(box.sel, [6, 6]);
   assert.ok(focused.length >= 1, "focused early so keystrokes land");
+});
+
+test("prefillOverlordChat: caret waits for the appended context to commit over the old value", async () => {
+  setDraft("ovl-1:draft", "half");
+  const focused = fakeDom({ withChat: true, value: "half" });
+  const box = globalThis.__box;
+  prefillOverlordChat("ovl-1", "CTX");
+  assert.equal(box.sel, null, "stale value: no caret yet");
+  box.value = "half\nCTX"; // the commit
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(box.sel, [8, 8]);
+  assert.equal(focused.length, 2, "once while waiting, once for the caret; not every poll");
 });
 
 test("Park flash ring survives the Normal-mode outline:none !important", () => {
